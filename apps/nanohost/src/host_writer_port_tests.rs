@@ -448,3 +448,198 @@ fn real_receipt_store_key_mismatch_and_retired_key_fail_closed() {
     assert!(GuardedMutation::readback(&store, &create()).is_err());
     assert!(store.seed_admitted_for_test(&create()).is_err());
 }
+
+fn receipt_answers(store: &SharedReceiptStore, key: &ReceiptKey) -> (&'static str, &'static str) {
+    let request = match key {
+        ReceiptKey::Create { request_id, .. } => request_id,
+        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+    };
+    let state = store.lookup_receipt(request).0;
+    let evidence = match GuardedMutation::readback(store, key) {
+        Ok(ReadbackEvidence::Absent) => "absent",
+        Ok(ReadbackEvidence::PendingAdmitted) => "admitted",
+        Ok(ReadbackEvidence::Settled(_)) => "settled",
+        Err(_) => "unknown",
+    };
+    (state, evidence)
+}
+
+#[tokio::test]
+async fn r2_02_quiet_empty_history_is_absent() {
+    let dir = root("quiet-empty");
+    let store = writer(&dir);
+    store.check_identity().unwrap();
+    for key in [create(), stop()] {
+        assert_eq!(receipt_answers(&store, &key), ("absent", "absent"));
+    }
+}
+
+#[tokio::test]
+async fn r2_02_untouched_key_stays_definite_during_write() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("other-key");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let active = create();
+    let untouched = stop();
+    assert_eq!(receipt_answers(&store, &untouched), ("absent", "absent"));
+    let (_guard, pause) = points::arm_writer_after_disk_commit();
+    let (_, during) = tokio::join!(
+        admit_without_settlement(&ctx, &store, active.clone()),
+        async {
+            timeout(LIMIT, pause.wait_arrived()).await.unwrap();
+            let observed = receipt_answers(&store, &untouched);
+            pause.release();
+            observed
+        },
+    );
+    assert_eq!(receipt_answers(&store, &active), ("admitted", "admitted"));
+    assert_eq!(receipt_answers(&store, &untouched), ("absent", "absent"));
+    assert_eq!(during, ("absent", "absent"), "an unrelated write hid a quiet key");
+}
+
+async fn admit_without_settlement(ctx: &ExecCtx, store: &SharedReceiptStore, key: ReceiptKey) {
+    let issue = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+        ctx,
+        store,
+        key,
+        |_| async { ValidateDecision::Proceed(()) },
+        |_, _| async {
+            IssueResult::Uncertain {
+                what: "no reply".into(),
+                inspection: "check receipt".into(),
+            }
+        },
+    );
+    let _ = timeout(LIMIT, issue).await.expect("admission did not finish");
+}
+
+#[tokio::test]
+async fn r2_02_settled_on_disk_is_unknown_until_publication() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("settled-unpublished");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let key = create();
+    let ReceiptKey::Create { request_id, .. } = &key else {
+        unreachable!()
+    };
+    let path = dir.0.join("receipts").join(format!("{request_id}.json"));
+    let (armed, ready) = tokio::sync::oneshot::channel();
+    let issue = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+        &ctx,
+        &store,
+        key.clone(),
+        |_| async { ValidateDecision::Proceed(()) },
+        |_, _| async move {
+            // Admission is published before issue. Pause only the settlement.
+            assert!(armed.send(points::arm_writer_before_index_publish()).is_ok());
+            IssueResult::proved_create_settled((), format!("sha256:{}", "e".repeat(64)))
+        },
+    );
+    let (_, observed) = tokio::join!(issue, async {
+        let (_guard, pause) = timeout(LIMIT, ready).await.unwrap().unwrap();
+        timeout(LIMIT, pause.wait_arrived()).await.unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(!disk["outcome"].is_null());
+        let observed = receipt_answers(&store, &key);
+        pause.release();
+        observed
+    });
+    assert_eq!(receipt_answers(&store, &key), ("settled", "settled"));
+    assert_eq!(observed, ("unknown", "unknown"), "unpublished settlement");
+}
+
+#[tokio::test]
+async fn r2_02_failed_rename_leaves_staging_unknown() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("rename-stage");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let key = create();
+    let ReceiptKey::Create { request_id, .. } = &key else {
+        unreachable!()
+    };
+    let files = dir.0.join("receipts");
+    let (_guard, fault) = points::arm_fail_receipt_rename_once();
+    admit_without_settlement(&ctx, &store, key.clone()).await;
+    store.check_identity().unwrap();
+    assert_eq!(fault.hits(), 1);
+    assert!(files.join(format!(".{request_id}.tmp")).is_file());
+    assert!(!files.join(format!("{request_id}.json")).exists());
+    assert_eq!(
+        receipt_answers(&store, &key),
+        ("unknown", "unknown"),
+        "staging remains after failed rename"
+    );
+}
+
+#[tokio::test]
+async fn r2_02_failed_ack_sync_after_unlink_is_unknown() {
+    use crate::boundary_tests::create_receipt_witness_tests::resident;
+    use crate::boundary_tests::host_u3_cases_a_tests::{send, session, status};
+    use crate::boundary_tests::host_u3_cases_b_tests::seed_stop;
+    use crate::boundary_tests::release_recut_tests::sandbox;
+    use crate::contract::HostObjectWant::{Absent, Forget};
+
+    if run_in_child() {
+        return;
+    }
+    let dir = root("ack-directory");
+    let (_host, mut s) = session(&dir.0);
+    let q = seed_stop(&s.shared_receipts, ID);
+    let key = ReceiptKey::Stop {
+        delete_request_id: q.clone(),
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+    };
+    resident(&mut s, "native-id".into());
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "absent");
+    assert_eq!(receipt_answers(&s.shared_receipts, &key), ("settled", "settled"));
+    let (_guard, fault) = points::arm_fail_ack_dir_sync_once();
+    send(&mut s, 3, vec![sandbox(ID, Forget)]).await;
+    s.shared_receipts.check_identity().unwrap();
+    assert_eq!(fault.hits(), 1);
+    let files = dir.0.join("receipts");
+    assert!(!files.join(format!("{q}.json")).exists());
+    let identity = std::fs::read_to_string(files.join(".store-identity.json")).unwrap();
+    assert!(identity.contains(&q));
+    assert_eq!(
+        receipt_answers(&s.shared_receipts, &key),
+        ("unknown", "unknown"),
+        "ACK directory sync did not complete"
+    );
+}
+
+#[tokio::test]
+async fn r2_02_stopped_writer_never_publishes_absence() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("writer-end");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let key = create();
+    let ReceiptKey::Create { request_id, .. } = &key else {
+        unreachable!()
+    };
+    let before = store.snapshot();
+    assert_eq!(before.lookup(request_id).0, "absent");
+    let (_guard, fault) = points::arm_stop_writer_after_admit_once();
+    admit_without_settlement(&ctx, &store, key.clone()).await;
+    assert_eq!(fault.hits(), 1);
+    assert!(dir.0.join("receipts").join(format!("{request_id}.json")).is_file());
+    assert!(store.check_identity().is_err());
+    for reader in [before, store.snapshot()] {
+        assert_eq!(reader.lookup(request_id).0, "unknown");
+        assert!(reader.readback(&key).is_err());
+    }
+}

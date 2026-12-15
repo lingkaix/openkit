@@ -1134,3 +1134,402 @@ async fn r2_07_settled_stop_uses_keyed_verification() {
     assert_eq!(constructed, 1);
     assert_eq!(keyed_verified, constructed, "settled Stop skipped verification");
 }
+
+async fn held_monitor() -> (
+    crate::epoch_runtime::OpenSandboxBridge,
+    crate::epoch_runtime::WorkerBootstrapMonitor,
+    tokio::task::AbortHandle,
+    std::sync::mpsc::Sender<()>,
+) {
+    let bridge = crate::epoch_runtime::OpenSandboxBridge::new(
+        tokio::spawn(std::future::pending()),
+        String::new(),
+        ID.into(),
+        true,
+    );
+    // Keep one poll running so requesting a stop cannot complete the join.
+    let (end, wait) = std::sync::mpsc::channel::<()>();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(4));
+        std::future::pending().await
+    });
+    let probe = task.abort_handle();
+    let monitor =
+        crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
+    timeout(LIMIT, ready).await.unwrap().unwrap();
+    (bridge, monitor, probe, end)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn r2_05_provider_release_waits_for_standing_monitor_exit() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("monitor-release");
+    let (_bridge, monitor, probe, end) = held_monitor().await;
+    let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
+    host.fixture_invalidation_reports(&dir.0);
+    let _calls = gateway_mode(&mut host, false, true).await;
+    let receipts = SharedReceiptStore::try_new(open(&dir.0, host.physical_epoch())).unwrap();
+    let mut s = fixture::session_with_store(&host, receipts);
+    seed_resident(&mut s, Some(monitor), false, None);
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    assert_eq!(s.control.provider_material_count(ID), 1);
+    assert_eq!(s.sandbox_deps.vault.standing_counts().2, 1);
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+    let early = timeout(Duration::from_secs(1), async {
+        loop {
+            crate::drain_object_events(&mut s, None, None).unwrap();
+            if status(&mut s, ID)["phase"] == "absent" {
+                break !probe.is_finished();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    end.send(()).expect("monitor hold expired");
+    assert_ne!(
+        early.ok(),
+        Some(true),
+        "provider release confirmed with the standing monitor still running"
+    );
+    timeout(LIMIT, async {
+        loop {
+            crate::drain_object_events(&mut s, None, None).unwrap();
+            if status(&mut s, ID)["phase"] == "absent" {
+                assert!(probe.is_finished());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Stop did not release after monitor exit");
+}
+
+#[tokio::test]
+async fn r2_05_session_end_does_not_lock_queued_publication_on_driver() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("end-queued");
+    let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
+    let mut member = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = member.stdin.take().unwrap();
+    host.fixture_invalidation_reports_with_members(
+        &dir.0,
+        dir.0.join("fence-started"),
+        vec![member],
+    );
+    let _calls = gateway_mode(&mut host, false, true).await;
+    let receipts = SharedReceiptStore::try_new(open(&dir.0, host.physical_epoch())).unwrap();
+    let mut s = fixture::session_with_store(&host, receipts);
+    fixture::resident(&mut s, "native-id".into());
+    points::clear_material_unit_observations();
+    start_import(&mut s, true, false).await;
+    timeout(LIMIT, async {
+        while s.owner_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider publication was not queued");
+    let queued_id = points::observe_material_units()
+        .into_iter()
+        .find(|unit| {
+            unit.kind == points::MaterialUnitKind::QueuedPublication
+                && !unit.revoked
+                && !unit.scrubbed
+                && !unit.read_denied
+        })
+        .expect("live queued material")
+        .id;
+
+    // End the watched member without polling another owner message.
+    let signal = host.member_failure_signal();
+    drop(input);
+    let start = std::time::Instant::now();
+    while !signal.is_failed() && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(signal.is_failed());
+    points::reset_secret_zero_now_try_lock_count();
+    let queued = s.owner_rx.len();
+    assert!(queued > 0);
+    s.shutdown_and_drain("nanohost epoch member failed").await;
+    assert!(s.owner_rx.is_empty());
+    assert!(s.cleanup_tasks.is_empty());
+    drop(s);
+    assert_eq!(
+        points::secret_zero_now_try_lock_count(),
+        0,
+        "driver tried to lock material during session end with {queued} queued"
+    );
+    let ended = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.id == queued_id)
+        .unwrap();
+    assert!(ended.scrubbed && ended.read_denied, "queued cleanup missing");
+}
+
+#[tokio::test]
+async fn r2_05_reconnect_preserves_standing_material() {
+    use crate::exec_core::ControlEvent;
+    let dir = root("material-reconnect");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    let view = s.control.provider_secret_views(ID).pop().unwrap();
+    let len = view.byte_len().unwrap();
+    assert!(len > 0);
+    s.step_and_dispatch_cleanup(ControlEvent::SessionDisconnected);
+    assert_eq!(view.byte_len().unwrap(), len);
+    let actions = s.control.step(
+        ControlEvent::SessionConnected {
+            physical_epoch: s.worker_env.physical_epoch.clone(),
+            connection_generation: 2,
+            receipt_store_id: s.shared_receipts.instance_id().unwrap(),
+        },
+        s.clock.now(),
+    );
+    s.apply_control_actions(actions, None, None).unwrap();
+    s.handle_tick(None, None).unwrap();
+    assert_eq!(status(&mut s, ID)["phase"], "running");
+    assert_eq!(s.control.provider_material_count(ID), 1);
+    assert_eq!(view.byte_len().unwrap(), len);
+    assert_eq!(
+        s.control.provider_secret_views(ID)[0].byte_len().unwrap(),
+        len
+    );
+}
+
+#[tokio::test]
+async fn r2_05_cleanup_failure_keeps_sandbox_slot() {
+    let dir = root("cleanup-failed");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+
+    // Keep the owner's actual object and token. Change only the outcome
+    // at the completion boundary to exercise the failure transition.
+    let mut message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    let crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
+        object_id, outcome, ..
+    } = &mut message else {
+        panic!("expected release cleanup completion");
+    };
+    assert_eq!(object_id, ID);
+    assert_eq!(*outcome, Ok(()));
+    *outcome = Err("cleanup failed".into());
+    s.handle_owner_msg(message, None, None).unwrap();
+    let report = status(&mut s, ID);
+    assert_eq!(report["phase"], "unknown");
+    assert_eq!(report["inspection"], "release_cleanup_failed");
+
+    // There are two Sandbox slots. A failed release leaves only one
+    // available to two new objects with independent storage and requests.
+    let third = "sbxi_00000000-0000-7000-8000-000000000003";
+    let mut next = sandbox(third, Run);
+    next.spec["createRequestId"] = json!("ef".repeat(32));
+    next.spec["deleteRequestId"] = json!("56".repeat(32));
+    next.spec["storage"]["storageRef"] = json!("storage-three");
+    next.spec["storage"]["targets"][0]["volumeRef"] = json!("storage-three-volume");
+    let event = frame(&mut s, 4, vec![sandbox(OTHER, Run), next]).await;
+    let actions = s.control.step(event, s.clock.now());
+    assert_eq!(status(&mut s, ID)["phase"], "unknown");
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(status(&mut s, OTHER)["phase"], "attempting");
+    assert_eq!(status(&mut s, third)["waitsFor"], json!(["slot:sandbox"]));
+}
+
+#[tokio::test]
+async fn r2_05_pending_cleanup_reports_cancel_unjoined_after_grace() {
+    use crate::exec_core::ControlEvent;
+    let dir = root("cleanup-grace");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+
+    // Hold the real completion message across T22 and T23.
+    let message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(
+        &message,
+        crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
+            outcome: Ok(()), ..
+        }
+    ));
+    let due = s.clock.now()
+        + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let actions = s.control.step(ControlEvent::Tick, due);
+    s.apply_control_actions(actions, None, None).unwrap();
+    assert_ne!(status(&mut s, ID)["step"], "cancel_unjoined");
+    let grace = due + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS + 1);
+    let actions = s.control.step(ControlEvent::Tick, grace);
+    s.apply_control_actions(actions, None, None).unwrap();
+    let report = status(&mut s, ID);
+    assert_eq!(report["phase"], "releasing");
+    assert_eq!(report["step"], "cancel_unjoined");
+    s.handle_owner_msg(message, None, None).unwrap();
+    assert_eq!(status(&mut s, ID)["phase"], "absent");
+}
+
+#[tokio::test]
+async fn r2_05_queued_publication_has_one_live_owner() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("publication-owner");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    points::clear_material_unit_observations();
+    start_import(&mut s, true, false).await;
+    timeout(LIMIT, async {
+        while s.owner_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected an owner publication");
+    let queued = points::observe_material_units()
+        .into_iter()
+        .find(|unit| {
+            unit.kind == points::MaterialUnitKind::QueuedPublication
+                && !unit.revoked
+                && !unit.read_denied
+                && !unit.scrubbed
+        })
+        .expect("live queued publication");
+    assert_eq!(s.owner_rx.len(), 1);
+    s.shutdown_and_drain("outer_session_terminal").await;
+    assert_eq!(
+        queued.live_worker_refs, 1,
+        "queued provider material still shared with worker handles"
+    );
+    let ended = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.id == queued.id)
+        .unwrap();
+    assert!(ended.scrubbed && ended.read_denied);
+}
+
+#[tokio::test]
+async fn r2_05_shutdown_leaves_no_cleanup_completion_queued() {
+    let dir = root("end-during-release");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    assert_eq!(s.control.provider_material_count(ID), 1);
+    let view = s.control.provider_secret_views(ID).pop().unwrap();
+    assert!(view.byte_len().unwrap() > 0);
+    let observed = view.wipe_observer();
+    drop(view);
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+
+    // The current-thread runtime has not polled the cleanup task yet.
+    // Its completion must not enter the queue once shutdown starts.
+    s.shutdown_and_drain("outer_session_terminal").await;
+    assert!(observed.is_wiped() && s.cleanup_tasks.is_empty());
+    assert_eq!(s.owner_rx.len(), 0, "owner message left after cleanup joined");
+    assert!(s.owner_rx.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+async fn r2_05_shutdown_refuses_late_provider_publication() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("late-publication");
+    let (_bridge, monitor, probe, end) = held_monitor().await;
+    let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
+    host.fixture_invalidation_reports(&dir.0);
+    let _calls = gateway_mode(&mut host, false, true).await;
+    let receipts = SharedReceiptStore::try_new(open(&dir.0, host.physical_epoch())).unwrap();
+    let mut s = fixture::session_with_store(&host, receipts);
+    seed_resident(&mut s, Some(monitor), false, None);
+
+    points::clear_material_unit_observations();
+    start_import(&mut s, true, false).await;
+    // Take the real proposal before the owner handles it. Forward it through
+    // the same session's provider publisher on its first poll during shutdown.
+    let message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    let crate::workers::ControlPublicationMsg::Publish { key, proposal, reply } = message else {
+        panic!("expected provider publication");
+    };
+    assert!(matches!(&proposal, crate::exec_core::PublicationProposal::NewProviderMaterial { .. }));
+    let publisher = crate::workers::TransferImportWorkerDeps::for_session(
+        s.worker_env.client.clone(),
+        s.worker_env.physical_epoch.clone(),
+        s.worker_env.docker_socket.clone(),
+        s.owner_bridge.clone(),
+        s.worker_env.file_staging_root.clone(),
+        s.sandbox_deps.vault.clone(),
+        None,
+    )
+    .provider_publisher
+    .unwrap();
+    let mut send = publisher.publish(key, proposal);
+    let id = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.kind == points::MaterialUnitKind::QueuedPublication)
+        .expect("publication ready")
+        .id;
+    assert!(s.owner_rx.is_empty());
+
+    // Hold the monitor so shutdown stays pending across the send.
+    let sent = {
+        let mut drain = Box::pin(s.shutdown_and_drain("outer_session_terminal"));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(drain.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(!probe.is_finished());
+        let result = std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
+        end.send(()).expect("monitor hold expired");
+        timeout(LIMIT, drain).await.expect("shutdown did not finish");
+        result
+    };
+    assert!(probe.is_finished() && s.cleanup_tasks.is_empty());
+    let unit = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.id == id)
+        .expect("late publication at shutdown return");
+    assert_eq!(
+        s.owner_rx.len(), 0,
+        "late publication queued after shutdown: wiped={}, refs={}",
+        unit.scrubbed, unit.live_worker_refs
+    );
+    assert!(unit.scrubbed, "late publication still live at shutdown return");
+    assert!(s.owner_rx.is_closed());
+    let std::task::Poll::Ready(decision) = sent else {
+        panic!("late publication waiting for a reply after shutdown");
+    };
+    assert!(matches!(
+        &decision,
+        crate::exec_core::PublicationDecision::Revoked(
+            crate::exec_core::PublicationRefusal::EpochInvalidated
+        )
+    ));
+    let _ = reply.send(decision);
+}

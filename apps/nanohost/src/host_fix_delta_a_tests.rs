@@ -167,15 +167,22 @@ async fn joined_return_cannot_install_another_targets_bridge() {
 async fn forget_cannot_retire_by_another_objects_sandbox_id() {
     let (_root, _host, mut s) = setup("retire");
     let mut live = sandbox(ID, Run);
-    live.id = "owner-a".into();
+    // The unrelated object id collides with the live Sandbox id, while
+    // both object ids still identify their own incarnations.
+    live.id = OTHER.into();
+    live.spec["incarnationId"] = json!(OTHER);
     let (grant, _) = admit(&mut s, live.clone());
-    crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
-        json!({"state":"created"}), Some(collection_facts("native-a".into())));
+    let mut facts = collection_facts("native-a".into());
+    facts.incarnation_id = OTHER.into();
+    crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(
+        &mut s, grant.key, json!({"state":"created"}), Some(facts),
+    );
     assert!(s.control.sandbox_facts(ID).is_some());
     let mut unrelated = sandbox(OTHER, Forget);
     unrelated.id = ID.into();
+    unrelated.spec["incarnationId"] = json!(ID);
     send(&mut s, 1, 2, vec![live, unrelated]);
-    assert_eq!(status(&mut s, "owner-a")["phase"], "running");
+    assert_eq!(status(&mut s, OTHER)["phase"], "running");
     assert!(s.control.sandbox_facts(ID).is_some(), "T03 removed another live target");
 }
 

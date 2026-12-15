@@ -715,7 +715,7 @@ fn w4_withdrawal_and_deadline_revoke_queued_credential_publication() {
         let pending = PublicationProposal::NewProviderMaterial {
             sandbox_id: "s".into(),
             binding: binding(),
-            material,
+            material: crate::exec_core::DeferredSecret::from_secret_for_test(material),
         };
         assert!(!d.h.observe().secret_wipes[0].1);
         match point {

@@ -1346,7 +1346,9 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 );
             let a = standing(create_a, coordinator.physical_epoch());
             let mut stale = absent(a.clone());
-            stale["spec"]["incarnationId"] = json!(SECOND_SBXI);
+            // Exercise stale target rejection after object identity decoding.
+            assert_eq!(stale["id"], stale["spec"]["incarnationId"]);
+            stale["spec"]["sandboxId"] = json!(SECOND_SBXI);
             stale["spec"]["storage"]["attachmentGeneration"] = json!(1);
             let mut rejected = step(vec![stale], VECTOR_SBXI, "rejected");
             rejected.observed = Some(Box::new({

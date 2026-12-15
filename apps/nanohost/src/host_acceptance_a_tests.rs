@@ -579,7 +579,7 @@ async fn refuse_provider_for_wrong_sandbox_and_wipe_it() {
             deployment: "d".into(), workspace: "ws".into(), grant: "g".into(),
             base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],
         },
-        material,
+        material: crate::exec_core::DeferredSecret::from_secret_for_test(material),
     }, s.clock.now());
     assert!(matches!(decision, PublicationDecision::Revoked(_)), "{decision:?}");
     assert!(observer.is_read_denied());

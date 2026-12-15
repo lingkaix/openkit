@@ -386,6 +386,20 @@ impl OpenSandboxBridge {
         self.bootstrap.sandbox_integration_binding_ref.clear();
         std::mem::take(&mut self.authorization_token)
     }
+
+    /// Cancels route carriage, clears retained binding material, and awaits route termination (R2-5).
+    pub(super) async fn abort_and_join(
+        mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        record_task_abort(MemberFailureSubject::HarnessRoute);
+        self.bootstrap.sandbox_integration_binding_ref.clear();
+        self.authorization_token.clear();
+        self.route_server
+            .abort_and_join(Some(MemberFailureSubject::HarnessRoute), deadline)
+            .await
+            .map_err(str::to_owned)
+    }
 }
 
 impl Drop for OpenSandboxBridge {

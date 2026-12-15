@@ -3,8 +3,8 @@
 use crate::contract::{StaticProviderBinding, sandbox_name};
 
 use super::{
-    OwnedSandboxState, ProviderMaterialEntry, RevocableView, SandboxFacts, SandboxStorageTuple,
-    SecretBuf, StandingCustodyHandle, StandingCustodyId, TargetTable,
+    DeferredSecret, OwnedSandboxState, ProviderMaterialEntry, RevocableView, SandboxFacts,
+    SandboxStorageTuple, SecretBuf, StandingCustodyHandle, StandingCustodyId, TargetTable,
 };
 
 impl TargetTable {
@@ -40,7 +40,7 @@ impl TargetTable {
         let sbx_name = sandbox_name(incarnation_id).unwrap_or_else(|_| incarnation_id.to_owned());
         let mut static_provider_names = Vec::new();
         if let Some((b, secret)) = binding {
-            let secret = secret.into_deferred();
+            let secret = DeferredSecret::from_secret_for_test(secret);
             let _ = secret.promote_to_standing();
             static_provider_names.push(b.provider_name.clone());
             self.provider_material

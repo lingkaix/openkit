@@ -376,6 +376,52 @@ impl<T> WatchedTask<T> {
         self.abort.abort();
     }
 
+    /// Requests cancellation and awaits the watched task's termination bounded by `deadline` (R2-5).
+    pub(super) async fn abort_and_join(
+        &self,
+        member: Option<MemberFailureSubject>,
+        deadline: std::time::Instant,
+    ) -> Result<(), &'static str> {
+        self.abort.abort();
+        let join = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if self.abort.is_finished() {
+            if let Some(join) = join
+                && let Err(error) = join.await
+                && let Some(member) = member
+            {
+                let outcome = if error.is_panic() {
+                    "panicked"
+                } else {
+                    "cancelled"
+                };
+                record_task_outcome(member, outcome, "none");
+            }
+            return Ok(());
+        }
+        let wait = async {
+            if let Some(join) = join {
+                if let Err(error) = join.await
+                    && let Some(member) = member
+                {
+                    let outcome = if error.is_panic() {
+                        "panicked"
+                    } else {
+                        "cancelled"
+                    };
+                    record_task_outcome(member, outcome, "none");
+                }
+            } else {
+                while !self.abort.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        crate::exec_core::ExecDeadline::from_std_deadline(deadline)
+            .run_cancellable(wait)
+            .await
+            .map_err(|_| "standing_monitor_join_timed_out")
+    }
+
     /// Observes only a ready JoinError, without waiting, catching panics or reading payloads.
     pub(super) fn record_join_failure(&self, member: MemberFailureSubject) {
         if self.is_finished() {

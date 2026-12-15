@@ -3006,7 +3006,7 @@ fn check_pending_receipt(
             let first: crate::contract::HostDesiredObject =
                 serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
             let (_guard, pause) = arm();
-            h::send(&mut s, 1, vec![first]).await;
+            h::send(&mut s, 1, vec![first.clone()]).await;
             tokio::time::timeout(h::LIMIT, pause.wait_arrived())
                 .await
                 .unwrap();
@@ -3014,20 +3014,18 @@ fn check_pending_receipt(
             let store = &s.shared_receipts;
             let ahead = p::observe_writer_commit_version(store) > store.snapshot().version();
             let observed = store.lookup_receipt(&q).0;
-            let mut other: crate::contract::HostDesiredObject =
-                serde_json::from_value(sandbox_object(
-                    retained_command(130, 130).1,
-                    "hepoch_019af583-ffff-7abc-8123-456789abcdef",
-                ))
-                .unwrap();
-            other.spec["createRequestId"] = json!(q);
-            // A second Run with this request id on the writer's session
-            // conflicts at admission. Observe the same pending index from
-            // a separate session so the prior-Epoch reader actually runs.
+            // Read this object's own request through the prior-Epoch path.
+            // The reader shares the writer's index but has a new session.
+            let mut prior = first;
+            prior.spec["originPhysicalEpoch"] =
+                json!("hepoch_019af583-ffff-7abc-8123-456789abcdef");
+            assert_eq!(prior.id, prior.spec["incarnationId"]);
+            assert_eq!(prior.spec["createRequestId"], q);
             let mut reader = session_with_store(&host, store.clone());
-            h::send(&mut reader, 1, vec![other.clone()]).await;
+            let id = prior.id.clone();
+            h::send(&mut reader, 1, vec![prior]).await;
             h::join(&mut reader).await;
-            let before = h::status(&mut reader, &other.id);
+            let before = h::status(&mut reader, &id);
             pause.release();
             h::join(&mut s).await;
             assert!(on_disk);
@@ -3196,6 +3194,271 @@ fn r2_01_second_run_conflicts_at_request_admission() {
                 assert_eq!(s.attempt_runtime.active_attempt_count(), 0);
                 assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
             }
+        })
+    });
+}
+
+async fn drive_first_session(
+    tag: &str,
+    observe: impl FnOnce(CorePeer) -> tokio::task::JoinHandle<()>,
+) {
+    use crate::boundary_tests::host_u3_cases_a_tests::root;
+    use crate::exec_core::test_points as points;
+
+    points::reset_outer_session_close_sent_count();
+    points::reset_outer_session_reconnect_decision_count();
+    points::clear_session_connected_generations();
+    let dir = root(tag);
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let observer = observe(peer);
+    tokio::select! {
+        _ = host.future.as_mut().unwrap().as_mut() => panic!("Host ended before restart"),
+        result = observer => result.unwrap(),
+    }
+}
+
+async fn wait_for_driver_event(count: fn() -> usize, label: &str) {
+    use crate::boundary_tests::host_u3_cases_a_tests::LIMIT;
+    tokio::time::timeout(LIMIT, async {
+        while count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect(label);
+}
+
+#[tokio::test]
+async fn r2_04_restart_observes_peer_end_during_readiness_commit() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, run_in_child};
+    use crate::exec_core::test_points as points;
+
+    if run_in_child() {
+        return;
+    }
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    crate::tests::install_readiness_commit_hook(move || {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(3 * LIMIT);
+    });
+    drive_first_session("commit-end", |peer| {
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, ready).await.unwrap().unwrap();
+            assert!(points::observed_session_connected_generations().is_empty());
+            drop(peer);
+            wait_for_driver_event(
+                points::outer_session_close_sent_count,
+                "H2 end during commit",
+            )
+            .await;
+            let initial = points::completed_ticks();
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            let ticks = points::completed_ticks() - initial;
+            let restarted = points::outer_session_reconnect_decision_count() > 0;
+            release.send(()).unwrap();
+            wait_for_driver_event(
+                points::outer_session_reconnect_decision_count,
+                "restart after commit",
+            )
+            .await;
+            assert!(
+                restarted && points::observed_session_connected_generations().is_empty(),
+                "peer ended during commit: ticks={ticks}, restart while held={restarted}, connected={:?}",
+                points::observed_session_connected_generations()
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_peer_end_during_event_drain_precludes_connected() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, run_in_child};
+    use crate::exec_core::test_points as points;
+
+    if run_in_child() {
+        return;
+    }
+    let (guard, pause) = points::arm_pre_connect_drain();
+    drive_first_session("drain-end", |peer| {
+        // The driver is paused on the test thread. End the real H2 session
+        // on a runtime worker and resume only once the end is observable.
+        tokio::spawn(async move {
+            let _guard = guard;
+            tokio::time::timeout(LIMIT, pause.wait_arrived())
+                .await
+                .expect("pre-connect event drain");
+            assert!(points::observed_session_connected_generations().is_empty());
+            drop(peer);
+            wait_for_driver_event(
+                points::outer_session_close_sent_count,
+                "H2 end during event drain",
+            )
+            .await;
+            // The H2 counter is recorded immediately before the close send.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pause.release();
+            wait_for_driver_event(
+                points::outer_session_reconnect_decision_count,
+                "restart after event drain",
+            )
+            .await;
+            assert!(
+                points::observed_session_connected_generations().is_empty(),
+                "SessionConnected issued after H2 ended"
+            );
+        })
+    })
+    .await;
+}
+
+#[test]
+fn r2_01_restart_preserves_both_receipt_names() {
+    check_durable_owner(false);
+}
+
+#[test]
+fn r2_01_successor_preserves_both_receipt_names() {
+    check_durable_owner(true);
+}
+
+fn check_durable_owner(successor: bool) {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+
+    witness(move || {
+        Box::pin(async move {
+            let mut missed = Vec::new();
+            for field in ["createRequestId", "deleteRequestId"] {
+                let root = WitnessRoot::new(field);
+                let receipts = receipt_root(&root.0);
+                let run = root.run(1);
+                let host = witness_coordinator(&receipts, &run);
+                let mut s = open_session(&run, &receipts, &host);
+                let (q, body) = retained_command(129, 129);
+                let original: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+                assert_eq!(original.id, original.spec["incarnationId"]);
+                h::send(&mut s, 1, vec![original.clone()]).await;
+                h::join(&mut s).await;
+                assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+                let path = receipts.join(format!("{q}.json"));
+                let committed = std::fs::read(&path).unwrap();
+                let store_id = s.shared_receipts.instance_id().unwrap();
+                drop(s);
+                drop(host);
+
+                let next = root.run(2);
+                let mut host = witness_coordinator(&receipts, &next);
+                if successor {
+                    host.fixture_successor_epoch();
+                }
+                let mut s = open_session(&next, &receipts, &host);
+                assert_eq!(s.shared_receipts.instance_id().unwrap(), store_id);
+                assert_eq!(s.worker_env.physical_epoch != EPOCH, successor);
+                assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+                let mut other: HostDesiredObject = serde_json::from_value(sandbox_object(
+                    retained_command(130, 130).1,
+                    &s.worker_env.physical_epoch,
+                ))
+                .unwrap();
+                assert_eq!(other.id, other.spec["incarnationId"]);
+                assert_ne!(other.id, original.id);
+                other.spec[field] = json!(q);
+                let event = h::frame(&mut s, 1, vec![other.clone()]).await;
+                let actions = s.control.step(event, s.clock.now());
+                let report = h::status(&mut s, &other.id);
+                if actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+                    || report["phase"] != "failed"
+                    || report["cause"] != "receipt_request_id_conflict"
+                {
+                    missed.push(field);
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), committed);
+            }
+            assert!(missed.is_empty(), "durable owner lost for {missed:?}");
+        })
+    });
+}
+
+#[test]
+fn r2_01_equal_create_and_delete_names_conflict_before_dispatch() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("equal-names");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let mut obj: HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            obj.spec["deleteRequestId"] = json!(q);
+            let event = h::frame(&mut s, 1, vec![obj.clone()]).await;
+            let actions = s.control.step(event, s.clock.now());
+            let report = h::status(&mut s, &obj.id);
+            assert_eq!(report["cause"], "receipt_request_id_conflict");
+            assert_eq!(report["phase"], "failed");
+            assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "absent");
+        })
+    });
+}
+
+#[test]
+fn r2_01_conflict_then_absent_never_starts_stop() {
+    check_conflict_withdrawal(crate::contract::HostObjectWant::Absent);
+}
+
+#[test]
+fn r2_01_conflict_then_forget_never_starts_stop() {
+    check_conflict_withdrawal(crate::contract::HostObjectWant::Forget);
+}
+
+fn check_conflict_withdrawal(want: crate::contract::HostObjectWant) {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+
+    witness(move || {
+        Box::pin(async move {
+            let root = WitnessRoot::new("conflict-withdraw");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let owner: HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            h::send(&mut s, 1, vec![owner.clone()]).await;
+            h::join(&mut s).await;
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+            let mut refused: HostDesiredObject =
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH)).unwrap();
+            refused.spec["deleteRequestId"] = owner.spec["deleteRequestId"].clone();
+            assert_ne!(owner.id, refused.id);
+            assert_ne!(owner.spec["createRequestId"], refused.spec["createRequestId"]);
+            h::send(&mut s, 2, vec![owner.clone(), refused.clone()]).await;
+            assert_eq!(
+                h::status(&mut s, &refused.id)["cause"],
+                "receipt_request_id_conflict"
+            );
+            refused.want = want;
+            let event = h::frame(&mut s, 3, vec![owner, refused.clone()]).await;
+            let actions = s.control.step(event, s.clock.now());
+            assert!(
+                !actions.iter().any(|a| matches!(
+                    a,
+                    ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == refused.id
+                )),
+                "withdrawal dispatched Stop for a refused object"
+            );
+            s.apply_control_actions(actions, None, None).unwrap();
+            s.shared_receipts.check_identity().unwrap();
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
         })
     });
 }

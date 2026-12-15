@@ -30,9 +30,9 @@ use super::kernel::{
     T24_DEADLINE_BEFORE_START_CAUSE,
 };
 use super::receipt_store::ReceiptIndexSnapshot;
-use super::staging::{DeferredSecret, MaterialRevocationScope, SecretBuf};
+use super::staging::{DeferredSecret, MaterialRevocationScope};
 #[cfg(test)]
-use super::staging::RevocableView;
+use super::staging::{RevocableView, SecretBuf};
 use crate::contract::{FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding, StorageTargetBinding};
 
 /// Monotonic Host physical Epoch health latch owned by `HostControl` (D1, I8).
@@ -103,6 +103,15 @@ mod target_table {
         pub(super) is_transfer_import: bool,
         pub(super) is_sandbox_owner: bool,
         pub(super) needs_carrier: bool,
+    }
+
+    /// Result of the single consuming release-hold extractor `take_release_holds` (R2-5 P2).
+    pub(super) enum ReleaseHolds {
+        Empty,
+        Pending {
+            custody_ids: Vec<StandingCustodyId>,
+            buffers: Vec<DeferredSecret>,
+        },
     }
 
     pub(super) struct TargetTable {
@@ -617,19 +626,32 @@ mod target_table {
         }
 
         pub(super) fn reclaim_loans(&mut self, key: &AttemptKey, loans: AttemptLoans) {
+            let AttemptLoans {
+                sandbox_id,
+                carrier,
+                bridge,
+                provider_secret_views,
+                static_provider_bindings: _,
+                has_live_sandbox_named: _,
+            } = loans;
+            for view in provider_secret_views {
+                if view.is_revoked() {
+                    self.defer_scrub_material(view.into_deferred_scrub());
+                }
+            }
             let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
                 return;
             };
-            if let Some(sbx_id) = loans.sandbox_id.as_deref()
+            if let Some(sbx_id) = sandbox_id.as_deref()
                 && sbx_id != binding.target_sandbox_id
             {
                 return;
             }
-            if let Some(carrier) = loans.carrier {
+            if let Some(carrier) = carrier {
                 owned.carrier = Some(carrier);
             }
             if binding.is_sandbox_owner
-                && let Some(bridge) = loans.bridge
+                && let Some(bridge) = bridge
             {
                 owned.bridge = Some(bridge);
             }
@@ -707,74 +729,83 @@ mod target_table {
                 && candidate.matches_admitted_identity(&owned.facts)
         }
 
-        pub(super) fn has_standing_provider_material(&self, object_id: &str) -> bool {
-            let Some((sandbox_key, _)) = self
-                .sandbox_state
-                .iter()
-                .find(|(_, owned)| owned.object_id == object_id)
-            else {
-                return false;
-            };
-            self.provider_material
-                .get(sandbox_key)
-                .is_some_and(|entries| !entries.is_empty())
+        /// Exhaustively destructures one `OwnedSandboxState`, retiring every standing custody
+        /// handle (bootstrap monitor, carrier, bridge, credential view custody). Adding any new
+        /// field to `OwnedSandboxState` is a compile error here (R2-5 P2).
+        fn collect_owned_custody(
+            owned: OwnedSandboxState,
+            retain_row: bool,
+            custody_ids: &mut Vec<StandingCustodyId>,
+        ) -> Option<OwnedSandboxState> {
+            let OwnedSandboxState {
+                object_id,
+                sandbox_name,
+                original_request,
+                lease_id,
+                storage_targets,
+                published: _,
+                mut facts,
+                carrier,
+                bridge,
+                bootstrap,
+                stop_in_progress,
+            } = owned;
+            if let Some(monitor) = bootstrap {
+                monitor.mark_retired();
+                custody_ids.push(monitor.id());
+            }
+            if let Some(carrier) = carrier {
+                carrier.mark_retired();
+                custody_ids.push(carrier.id());
+            }
+            if let Some(bridge) = bridge {
+                bridge.mark_retired();
+                custody_ids.push(bridge.id());
+            }
+            if let Some(view_id) = facts.credential_view_custody.take() {
+                custody_ids.push(view_id);
+            }
+            facts.static_provider_names.clear();
+            retain_row.then_some(OwnedSandboxState {
+                object_id,
+                sandbox_name,
+                original_request,
+                lease_id,
+                storage_targets,
+                published: false,
+                facts,
+                carrier: None,
+                bridge: None,
+                bootstrap: None,
+                stop_in_progress,
+            })
         }
 
-        /// R2-5: drains all standing provider material (marking each secret revoked lock-free) and
-        /// any remaining standing custody handles for `object_id` so the off-loop cleanup owner can
-        /// complete physical wipe/retirement before `HostKernel` commits `Absent` or T26 omission.
-        pub(super) fn drain_release_cleanup_for_object(
+        /// Single consuming release decider (R2-5 P2): consumes ALL standing holds for `object_id`
+        /// (bootstrap/monitor, carrier, bridge, credential view custody, and provider material).
+        /// Returns `ReleaseHolds::Empty` ONLY when zero holds remain (enabling synchronous T20/T26
+        /// at zero cost); otherwise returns `ReleaseHolds::Pending` for tracked off-loop cleanup.
+        pub(super) fn take_release_holds(
             &mut self,
             object_id: &str,
             retire_target_row: bool,
-        ) -> (Vec<StandingCustodyId>, Vec<DeferredSecret>) {
+        ) -> ReleaseHolds {
             let Some(sandbox_key) = self
                 .sandbox_state
                 .iter()
                 .find(|(_, owned)| owned.object_id == object_id)
                 .map(|(k, _)| k.clone())
             else {
-                return (Vec::new(), Vec::new());
+                return ReleaseHolds::Empty;
             };
             #[cfg(test)]
             super::super::test_points::hit_standing_monitor_custody_blocking();
             let mut custody_ids = Vec::new();
-            if retire_target_row {
-                if let Some(owned) = self.sandbox_state.remove(&sandbox_key) {
-                    if let Some(monitor) = owned.bootstrap {
-                        monitor.mark_retired();
-                        custody_ids.push(monitor.id());
-                    }
-                    if let Some(carrier) = owned.carrier {
-                        carrier.mark_retired();
-                        custody_ids.push(carrier.id());
-                    }
-                    if let Some(bridge) = owned.bridge {
-                        bridge.mark_retired();
-                        custody_ids.push(bridge.id());
-                    }
-                    if let Some(view_id) = owned.facts.credential_view_custody {
-                        custody_ids.push(view_id);
-                    }
-                }
-            } else if let Some(owned) = self.sandbox_state.get_mut(&sandbox_key) {
-                if let Some(monitor) = owned.bootstrap.take() {
-                    monitor.mark_retired();
-                    custody_ids.push(monitor.id());
-                }
-                if let Some(carrier) = owned.carrier.take() {
-                    carrier.mark_retired();
-                    custody_ids.push(carrier.id());
-                }
-                if let Some(bridge) = owned.bridge.take() {
-                    bridge.mark_retired();
-                    custody_ids.push(bridge.id());
-                }
-                if let Some(view_id) = owned.facts.credential_view_custody.take() {
-                    custody_ids.push(view_id);
-                }
-                owned.facts.static_provider_names.clear();
-                owned.published = false;
+            if let Some(owned) = self.sandbox_state.remove(&sandbox_key)
+                && let Some(retained) =
+                    Self::collect_owned_custody(owned, !retire_target_row, &mut custody_ids)
+            {
+                self.sandbox_state.insert(sandbox_key.clone(), retained);
             }
             let mut buffers = Vec::new();
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
@@ -783,11 +814,18 @@ mod target_table {
                     buffers.push(entry.secret);
                 }
             }
-            (custody_ids, buffers)
+            if custody_ids.is_empty() && buffers.is_empty() {
+                ReleaseHolds::Empty
+            } else {
+                ReleaseHolds::Pending {
+                    custody_ids,
+                    buffers,
+                }
+            }
         }
 
         /// U2 / U4: retires standing state (bootstrap monitor, static provider material, target row)
-        /// strictly for the target owned by `object_id` once Stop proves Absent or T18 forgets it.
+        /// strictly for the target owned by `object_id` on T18 Forget or post-cleanup omission.
         pub(super) fn retire_owned_by_object(&mut self, object_id: &str) {
             let Some(sandbox_key) = self
                 .sandbox_state
@@ -800,21 +838,7 @@ mod target_table {
             #[cfg(test)]
             super::super::test_points::hit_standing_monitor_custody_blocking();
             if let Some(owned) = self.sandbox_state.remove(&sandbox_key) {
-                if let Some(monitor) = owned.bootstrap {
-                    monitor.mark_retired();
-                    self.pending_retired_custody.push(monitor.id());
-                }
-                if let Some(carrier) = owned.carrier {
-                    carrier.mark_retired();
-                    self.pending_retired_custody.push(carrier.id());
-                }
-                if let Some(bridge) = owned.bridge {
-                    bridge.mark_retired();
-                    self.pending_retired_custody.push(bridge.id());
-                }
-                if let Some(view_id) = owned.facts.credential_view_custody {
-                    self.pending_retired_custody.push(view_id);
-                }
+                let _ = Self::collect_owned_custody(owned, false, &mut self.pending_retired_custody);
             }
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
@@ -823,37 +847,15 @@ mod target_table {
             }
         }
 
-        /// Discards the standing bootstrap monitor and clears static provider material for `object_id`
-        /// when Stop proves Absent (T20), while keeping the target record intact until T18 Forget (U4).
-        pub(super) fn finish_proved_stop_for_object(&mut self, object_id: &str) {
-            let Some(sandbox_key) = self
-                .sandbox_state
-                .iter()
-                .find(|(_, owned)| owned.object_id == object_id)
-                .map(|(k, _)| k.clone())
-            else {
-                return;
-            };
-            #[cfg(test)]
-            super::super::test_points::hit_standing_monitor_custody_blocking();
-            if let Some(owned) = self.sandbox_state.get_mut(&sandbox_key) {
-                if let Some(monitor) = owned.bootstrap.take() {
-                    monitor.mark_retired();
-                    self.pending_retired_custody.push(monitor.id());
-                }
-                owned.facts.static_provider_names.clear();
-                owned.published = false;
+        /// Drains EVERY standing custody handle and EVERY provider-material buffer across all
+        /// Sandboxes on Epoch close (R2-5 P4).
+        pub(super) fn retire_all_holds_for_epoch_close(&mut self) {
+            let drained_sandboxes = std::mem::take(&mut self.sandbox_state);
+            for (_, owned) in drained_sandboxes {
+                let _ = Self::collect_owned_custody(owned, false, &mut self.pending_retired_custody);
             }
-            if let Some(entries) = self.provider_material.remove(&sandbox_key) {
-                for entry in entries {
-                    self.defer_scrub_material(entry.secret);
-                }
-            }
-        }
-
-        pub(super) fn wipe_all_provider_material(&mut self) {
-            let drained = std::mem::take(&mut self.provider_material);
-            for entries in drained.into_values() {
+            let drained_material = std::mem::take(&mut self.provider_material);
+            for entries in drained_material.into_values() {
                 for entry in entries {
                     self.defer_scrub_material(entry.secret);
                 }
@@ -931,12 +933,9 @@ mod target_table {
     mod fixtures;
 }
 
-use target_table::TargetTable;
+use target_table::{ReleaseHolds, TargetTable};
 
-struct ControlKernelLookup<'a> {
-    index: &'a ReceiptIndexSnapshot,
-    targets: &'a TargetTable,
-}
+struct ControlKernelLookup<'a>(&'a ReceiptIndexSnapshot);
 
 impl super::kernel::SettledStopLookup for ControlKernelLookup<'_> {
     fn settled_stop_evidence(
@@ -946,15 +945,15 @@ impl super::kernel::SettledStopLookup for ControlKernelLookup<'_> {
         incarnation_id: &str,
     ) -> Option<(String, String, u64)> {
         <ReceiptIndexSnapshot as super::kernel::SettledStopLookup>::settled_stop_evidence(
-            self.index,
+            self.0,
             delete_request_id,
             sandbox_id,
             incarnation_id,
         )
     }
 
-    fn has_release_cleanup(&self, id: &str) -> bool {
-        self.targets.has_standing_provider_material(id)
+    fn requires_release_handoff(&self) -> bool {
+        true
     }
 }
 
@@ -971,11 +970,11 @@ enum PendingReleaseCleanupKind {
 /// Proposal submitted by an attempt to `HostControl::publish` (D7, Delta 1).
 #[allow(clippy::large_enum_variant)]
 pub enum PublicationProposal {
-    /// New in-memory provider material; gated by full D7 publication check.
+    /// New in-memory provider material; gated by full D7 publication check (R2-5 P1: queue-safe).
     NewProviderMaterial {
         sandbox_id: String,
         binding: StaticProviderBinding,
-        material: SecretBuf,
+        material: DeferredSecret,
     },
     /// New standing Sandbox facts; gated by full D7 publication check.
     NewSandboxFacts {
@@ -1129,6 +1128,7 @@ pub enum ControlAction {
         token: u64,
         custody_ids: Vec<StandingCustodyId>,
         buffers: Vec<DeferredSecret>,
+        deadline_at: Instant,
     },
     /// R2-7: route settled-Stop replay evidence through the sole keyed owner
     /// (`epoch_runtime::StopContainers::mint_exact_stop_proof`) and feed
@@ -1150,7 +1150,6 @@ struct ObjectControlMeta {
     kernel_exec_id: Option<u64>,
     running_attempt: Option<(AttemptId, u64)>,
     running_facts: Option<Value>,
-    late_release_proof: Option<ExactStopProof>,
 }
 
 /// Sole control-plane owner uniting `HostKernel`, standing Sandbox facts, provider material,
@@ -1251,7 +1250,7 @@ impl HostControl {
             self.epoch_health = EpochHealth::Invalidated {
                 reason: first_reason.clone(),
             };
-            self.targets.wipe_all_provider_material();
+            self.targets.retire_all_holds_for_epoch_close();
             let mut actions = self.drain_off_loop_cleanup();
             actions.push(ControlAction::EpochInvalidated {
                 reason: first_reason,
@@ -1374,7 +1373,6 @@ impl HostControl {
                 binding,
                 material,
             } => {
-                let material = material.into_deferred();
                 if let Err(refusal) = self.check_publication_gate(&key, now) {
                     self.targets.defer_scrub_material(material);
                     return PublicationDecision::Revoked(refusal);
@@ -1429,14 +1427,7 @@ impl HostControl {
                     .targets
                     .attach_late_evidence(&key, &sandbox_id, native_id, cleanup_facts)
                 {
-                    Ok(()) => {
-                        if let Some(proof) = release_proof
-                            && let Some(meta) = self.objects.get_mut(&key.object_id)
-                        {
-                            meta.late_release_proof = Some(proof);
-                        }
-                        PublicationDecision::Accepted
-                    }
+                    Ok(()) => PublicationDecision::Accepted,
                     Err(refusal) => PublicationDecision::Revoked(refusal),
                 }
             }
@@ -1481,12 +1472,8 @@ impl HostControl {
             meta.active_attempt = None;
             meta.active_op = None;
             meta.kernel_exec_id = None;
-            meta.late_release_proof = None;
         }
-        let lookup = ControlKernelLookup {
-            index: &self.driver_index,
-            targets: &self.targets,
-        };
+        let lookup = ControlKernelLookup(&self.driver_index);
         let kernel_actions = self.kernel.decide_with_index(
             KernelEvent::ExecutorFinished {
                 id: key.object_id,
@@ -1501,6 +1488,7 @@ impl HostControl {
             &lookup,
         );
         self.translate_kernel_actions(kernel_actions, now, &mut actions);
+        actions.extend(self.drain_off_loop_cleanup());
         actions
     }
 
@@ -1522,10 +1510,7 @@ impl HostControl {
                 receipt_store_id,
             } => {
                 self.active_generation = Some(connection_generation);
-                let lookup = ControlKernelLookup {
-                    index: &self.driver_index,
-                    targets: &self.targets,
-                };
+                let lookup = ControlKernelLookup(&self.driver_index);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionConnected {
                         physical_epoch,
@@ -1540,10 +1525,7 @@ impl HostControl {
             ControlEvent::SessionDisconnected => {
                 self.active_generation = None;
                 self.readiness_ready = false;
-                let lookup = ControlKernelLookup {
-                    index: &self.driver_index,
-                    targets: &self.targets,
-                };
+                let lookup = ControlKernelLookup(&self.driver_index);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionDisconnected,
                     now_ms,
@@ -1561,10 +1543,7 @@ impl HostControl {
             } => {
                 // H-P1 / U2: HostKernel validates session, connection_generation, revision,
                 // immutability, and wants FIRST. A refused snapshot has ZERO side effects.
-                let lookup = ControlKernelLookup {
-                    index: &self.driver_index,
-                    targets: &self.targets,
-                };
+                let lookup = ControlKernelLookup(&self.driver_index);
                 let (kernel_actions, withdrawn_ids) = self.kernel.decide_desired_with_budgets(
                     desired,
                     &core_remaining_ms,
@@ -1578,10 +1557,7 @@ impl HostControl {
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::ExchangeFailed => {
-                let lookup = ControlKernelLookup {
-                    index: &self.driver_index,
-                    targets: &self.targets,
-                };
+                let lookup = ControlKernelLookup(&self.driver_index);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::ExchangeFailed,
                     now_ms,
@@ -1590,10 +1566,7 @@ impl HostControl {
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::Tick => {
-                let lookup = ControlKernelLookup {
-                    index: &self.driver_index,
-                    targets: &self.targets,
-                };
+                let lookup = ControlKernelLookup(&self.driver_index);
                 let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::Tick,
                     now_ms,
@@ -1608,10 +1581,7 @@ impl HostControl {
                 facts,
             } => {
                 if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
-                    let lookup = ControlKernelLookup {
-                        index: &self.driver_index,
-                        targets: &self.targets,
-                    };
+                    let lookup = ControlKernelLookup(&self.driver_index);
                     let kernel_actions = self.kernel.decide_with_index(
                         KernelEvent::ExecutorProgress {
                             id: key.object_id,
@@ -1627,23 +1597,17 @@ impl HostControl {
                 }
             }
             ControlEvent::AttemptExited(notice) => {
-                let (key, mut outcome, returns, _residue, proof) = notice.into_parts();
+                let (key, outcome, returns, _residue, proof) = notice.into_parts();
                 // D4 / W3: fence returns, late physical evidence, and transitions by the exact
                 // active attempt key so a stale or duplicate exit cannot overwrite live state.
                 let Some(exec_id) = self.matching_kernel_exec_id(&key) else {
                     return actions;
                 };
-                let (active_op, staged_running_facts, staged_late_proof) = self
+                let (active_op, staged_running_facts) = self
                     .objects
                     .get_mut(&key.object_id)
-                    .map(|meta| {
-                        (
-                            meta.active_op,
-                            meta.running_facts.take(),
-                            meta.late_release_proof.take(),
-                        )
-                    })
-                    .unwrap_or((None, None, None));
+                    .map(|meta| (meta.active_op, meta.running_facts.take()))
+                    .unwrap_or((None, None));
                 let is_sandbox = self.kernel.object_kind(&key.object_id)
                     == Some(HostObjectKind::Sandbox);
                 self.targets.reclaim_returns(&key, returns);
@@ -1652,14 +1616,6 @@ impl HostControl {
                     handle.close();
                 }
                 self.attempt_to_object.remove(&key.attempt_id);
-                // R1 / A12: merge accepted late release proof into joined Stop exit when the exit
-                // itself carried no established absence proof.
-                if active_op == Some(AttemptOp::StopObject)
-                    && !matches!(&outcome, ExecutorOutcome::Absent { .. })
-                    && let Some(late_proof) = staged_late_proof
-                {
-                    outcome = ExecutorOutcome::Absent { proof: late_proof };
-                }
                 // O3 / F129 / W8: once Epoch is invalidated, suppress ALL unproved Stop results
                 // (Unknown, Failed, etc.); only an established PhysicalAbsence proof may report.
                 let has_established_absence =
@@ -1675,23 +1631,12 @@ impl HostControl {
                     meta.kernel_exec_id = None;
                 }
                 if !suppress_unproved_stop {
-                    // U4 / R2-5: when live Stop proves Absent with zero standing provider material,
-                    // retire any remaining custody immediately; when standing provider material
-                    // exists, HostKernel holds ReleaseCleanupPending and emits
-                    // PrepareStopReleaseCleanup so Absent waits for the off-loop cleanup event.
-                    let stop_proved_absent = is_sandbox
-                        && active_op == Some(AttemptOp::StopObject)
-                        && matches!(&outcome, ExecutorOutcome::Absent { proof } if self.kernel.verify_stop_absence_proof_for_id(&key.object_id, proof));
-                    if stop_proved_absent && !self.targets.has_standing_provider_material(&key.object_id) {
-                        self.targets.finish_proved_stop_for_object(&key.object_id);
-                    }
                     // H-P3 / Ruling (C) / R4 (A03): T08/T19 (`ExecutorRunning` / `release_transient_pools`)
                     // is reached EXCLUSIVELY here on the joined exit of Sandbox StartObject, and
                     // `running_attempt` is derived strictly from HostKernel's post-transition state.
-                    let lookup = ControlKernelLookup {
-                        index: &self.driver_index,
-                        targets: &self.targets,
-                    };
+                    // R2-5 P2: live Stop absence hands off through `PrepareStopReleaseCleanup` ->
+                    // `TargetTable::take_release_holds` with zero shortcuts.
+                    let lookup = ControlKernelLookup(&self.driver_index);
                     let kernel_actions = if is_sandbox
                         && active_op == Some(AttemptOp::StartObject)
                         && let ExecutorOutcome::Succeeded { result } = outcome
@@ -1765,10 +1710,7 @@ impl HostControl {
                     if let Some(meta) = self.objects.get_mut(&key.object_id) {
                         meta.running_attempt = None;
                     }
-                    let lookup = ControlKernelLookup {
-                        index: &self.driver_index,
-                        targets: &self.targets,
-                    };
+                    let lookup = ControlKernelLookup(&self.driver_index);
                     let kernel_actions = self.kernel.decide_with_index(
                         KernelEvent::StandingHealthLost {
                             id: key.object_id,
@@ -1799,7 +1741,6 @@ impl HostControl {
                             KernelEvent::SettledStopConfirmed {
                                 id: object_id,
                                 proof,
-                                already_cleaned: true,
                             }
                         }
                         (PendingReleaseCleanupKind::PriorEpochOmission, Ok(())) => {
@@ -1810,64 +1751,39 @@ impl HostControl {
                             what,
                         },
                     };
-                    let lookup = ControlKernelLookup {
-                        index: &self.driver_index,
-                        targets: &self.targets,
-                    };
+                    let lookup = ControlKernelLookup(&self.driver_index);
                     let kernel_actions = self.kernel.decide_with_index(event, now_ms, &lookup);
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
             }
             ControlEvent::SettledStopVerified { object_id, proof } => match proof {
                 Ok(proof) => {
-                    if self.targets.has_standing_provider_material(&object_id) {
-                        if self
+                    if self
+                        .kernel
+                        .verify_stop_absence_proof_for_id(&object_id, &proof)
+                    {
+                        let release_deadline_ms = self
                             .kernel
-                            .verify_stop_absence_proof_for_id(&object_id, &proof)
-                        {
-                            let (custody_ids, buffers) = self
-                                .targets
-                                .drain_release_cleanup_for_object(&object_id, false);
-                            let token = self.next_cleanup_token;
-                            self.next_cleanup_token = self.next_cleanup_token.saturating_add(1);
-                            self.pending_release_cleanups.insert(
-                                object_id.clone(),
-                                PendingReleaseCleanup {
-                                    token,
-                                    kind: PendingReleaseCleanupKind::StopProof(proof),
-                                },
-                            );
-                            actions.push(ControlAction::CompleteReleaseCleanup {
-                                object_id,
-                                token,
-                                custody_ids,
-                                buffers,
+                            .object_gate_state(&object_id)
+                            .and_then(|(_, _, deadline)| deadline)
+                            .unwrap_or_else(|| {
+                                now_ms.saturating_add(
+                                    crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                )
                             });
-                        } else {
-                            let lookup = ControlKernelLookup {
-                                index: &self.driver_index,
-                                targets: &self.targets,
-                            };
-                            let kernel_actions = self.kernel.decide_with_index(
-                                KernelEvent::ReleaseCleanupFailed {
-                                    id: object_id,
-                                    what: "sandbox_release_target_mismatch".to_owned(),
-                                },
-                                now_ms,
-                                &lookup,
-                            );
-                            self.translate_kernel_actions(kernel_actions, now, &mut actions);
-                        }
+                        self.finish_or_dispatch_stop_release_cleanup(
+                            object_id,
+                            proof,
+                            release_deadline_ms,
+                            now,
+                            &mut actions,
+                        );
                     } else {
-                        let lookup = ControlKernelLookup {
-                            index: &self.driver_index,
-                            targets: &self.targets,
-                        };
+                        let lookup = ControlKernelLookup(&self.driver_index);
                         let kernel_actions = self.kernel.decide_with_index(
-                            KernelEvent::SettledStopConfirmed {
+                            KernelEvent::ReleaseCleanupFailed {
                                 id: object_id,
-                                proof,
-                                already_cleaned: false,
+                                what: "sandbox_release_target_mismatch".to_owned(),
                             },
                             now_ms,
                             &lookup,
@@ -1876,10 +1792,7 @@ impl HostControl {
                     }
                 }
                 Err(what) => {
-                    let lookup = ControlKernelLookup {
-                        index: &self.driver_index,
-                        targets: &self.targets,
-                    };
+                    let lookup = ControlKernelLookup(&self.driver_index);
                     let kernel_actions = self.kernel.decide_with_index(
                         KernelEvent::ReleaseCleanupFailed {
                             id: object_id,
@@ -1918,6 +1831,56 @@ impl HostControl {
         actions
     }
 
+    /// Single stop-release hold handoff (R2-5 P2): consumes ALL standing holds for `object_id`
+    /// through `TargetTable::take_release_holds`. When `Empty`, confirms `SettledStopConfirmed`
+    /// synchronously (zero cost); when `Pending`, dispatches `CompleteReleaseCleanup` and waits
+    /// for its matching `ControlEvent::ReleaseCleanupCompleted`.
+    fn finish_or_dispatch_stop_release_cleanup(
+        &mut self,
+        object_id: String,
+        proof: ExactStopProof,
+        release_deadline_ms: u64,
+        now: Instant,
+        out: &mut Vec<ControlAction>,
+    ) {
+        let now_ms = self.clock_ms_for(now);
+        match self.targets.take_release_holds(&object_id, false) {
+            ReleaseHolds::Empty => {
+                let lookup = ControlKernelLookup(&self.driver_index);
+                let kernel_actions = self.kernel.decide_with_index(
+                    KernelEvent::SettledStopConfirmed {
+                        id: object_id,
+                        proof,
+                    },
+                    now_ms,
+                    &lookup,
+                );
+                self.translate_kernel_actions(kernel_actions, now, out);
+            }
+            ReleaseHolds::Pending {
+                custody_ids,
+                buffers,
+            } => {
+                let token = self.next_cleanup_token;
+                self.next_cleanup_token = self.next_cleanup_token.saturating_add(1);
+                self.pending_release_cleanups.insert(
+                    object_id.clone(),
+                    PendingReleaseCleanup {
+                        token,
+                        kind: PendingReleaseCleanupKind::StopProof(proof),
+                    },
+                );
+                out.push(ControlAction::CompleteReleaseCleanup {
+                    object_id,
+                    token,
+                    custody_ids,
+                    buffers,
+                    deadline_at: self.instant_for_ms(release_deadline_ms),
+                });
+            }
+        }
+    }
+
     /// Expires any `queued` (`want == Run`, never started) object whose admission deadline has
     /// elapsed (`T24`, Delta 1 D12). Single authority lives in `HostKernel`.
     fn translate_kernel_actions(
@@ -1946,27 +1909,18 @@ impl HostControl {
         for action in kernel_actions {
             match action {
                 KernelAction::SendExchange => out.push(ControlAction::SendExchange),
-                KernelAction::SettledStopRetired { id } => {
-                    self.targets.finish_proved_stop_for_object(&id);
-                }
-                KernelAction::PrepareStopReleaseCleanup { id, proof } => {
-                    let (custody_ids, buffers) =
-                        self.targets.drain_release_cleanup_for_object(&id, false);
-                    let token = self.next_cleanup_token;
-                    self.next_cleanup_token = self.next_cleanup_token.saturating_add(1);
-                    self.pending_release_cleanups.insert(
-                        id.clone(),
-                        PendingReleaseCleanup {
-                            token,
-                            kind: PendingReleaseCleanupKind::StopProof(proof),
-                        },
+                KernelAction::PrepareStopReleaseCleanup {
+                    id,
+                    proof,
+                    release_deadline_ms,
+                } => {
+                    self.finish_or_dispatch_stop_release_cleanup(
+                        id,
+                        proof,
+                        release_deadline_ms,
+                        now,
+                        out,
                     );
-                    out.push(ControlAction::CompleteReleaseCleanup {
-                        object_id: id,
-                        token,
-                        custody_ids,
-                        buffers,
-                    });
                 }
                 KernelAction::VerifySettledStop {
                     id,
@@ -1985,25 +1939,41 @@ impl HostControl {
                         attachment_generation,
                     });
                 }
-                KernelAction::PreparePriorEpochOmissionCleanup { id } => {
-                    let (custody_ids, buffers) =
-                        self.targets.drain_release_cleanup_for_object(&id, true);
-                    let token = self.next_cleanup_token;
-                    self.next_cleanup_token = self.next_cleanup_token.saturating_add(1);
-                    self.pending_release_cleanups.insert(
-                        id.clone(),
-                        PendingReleaseCleanup {
-                            token,
-                            kind: PendingReleaseCleanupKind::PriorEpochOmission,
-                        },
-                    );
-                    out.push(ControlAction::CompleteReleaseCleanup {
-                        object_id: id,
-                        token,
+                KernelAction::PreparePriorEpochOmissionCleanup {
+                    id,
+                    release_deadline_ms,
+                } => match self.targets.take_release_holds(&id, true) {
+                    ReleaseHolds::Empty => {
+                        let lookup = ControlKernelLookup(&self.driver_index);
+                        let kernel_actions = self.kernel.decide_with_index(
+                            KernelEvent::PriorEpochOmissionConfirmed { id },
+                            now_ms,
+                            &lookup,
+                        );
+                        self.translate_kernel_actions(kernel_actions, now, out);
+                    }
+                    ReleaseHolds::Pending {
                         custody_ids,
                         buffers,
-                    });
-                }
+                    } => {
+                        let token = self.next_cleanup_token;
+                        self.next_cleanup_token = self.next_cleanup_token.saturating_add(1);
+                        self.pending_release_cleanups.insert(
+                            id.clone(),
+                            PendingReleaseCleanup {
+                                token,
+                                kind: PendingReleaseCleanupKind::PriorEpochOmission,
+                            },
+                        );
+                        out.push(ControlAction::CompleteReleaseCleanup {
+                            object_id: id,
+                            token,
+                            custody_ids,
+                            buffers,
+                            deadline_at: self.instant_for_ms(release_deadline_ms),
+                        });
+                    }
+                },
                 KernelAction::PriorEpochReconciledOmitted { id } => {
                     // U4 / T26 / H5: retire the target record independently of receipt retention
                     // so prior-Epoch facts can never reach a subsequent grant for the same IDs.
@@ -2020,10 +1990,7 @@ impl HostControl {
                 } => {
                     // D1/I8 + D12: refuse new starts if Epoch is invalidated or deadline already elapsed.
                     if !self.is_epoch_healthy() {
-                        let lookup = ControlKernelLookup {
-                            index: &self.driver_index,
-                            targets: &self.targets,
-                        };
+                        let lookup = ControlKernelLookup(&self.driver_index);
                         let _ = self.kernel.decide_with_index(
                             KernelEvent::ExecutorFinished {
                                 id,
@@ -2040,10 +2007,7 @@ impl HostControl {
                         continue;
                     }
                     if now_ms >= deadline_ms {
-                        let lookup = ControlKernelLookup {
-                            index: &self.driver_index,
-                            targets: &self.targets,
-                        };
+                        let lookup = ControlKernelLookup(&self.driver_index);
                         let _ = self.kernel.decide_with_index(
                             KernelEvent::ExecutorFinished {
                                 id,
@@ -2075,7 +2039,6 @@ impl HostControl {
                     meta.active_attempt = Some(attempt_id);
                     meta.active_op = Some(AttemptOp::StartObject);
                     meta.kernel_exec_id = Some(kernel_exec_id);
-                    meta.late_release_proof = None;
                     self.attempt_to_object.insert(attempt_id, id.clone());
                     let cancel = AttemptCancelHandle::new();
                     let material_scope = MaterialRevocationScope::from_flags(
@@ -2137,7 +2100,6 @@ impl HostControl {
                     meta.active_op = Some(AttemptOp::StopObject);
                     meta.kernel_exec_id = Some(kernel_exec_id);
                     meta.running_attempt = None;
-                    meta.late_release_proof = None;
                     self.attempt_to_object.insert(attempt_id, id.clone());
                     let cancel = AttemptCancelHandle::new();
                     let material_scope = MaterialRevocationScope::from_flags(
@@ -2574,7 +2536,7 @@ mod tests {
                     expires_at_ms: None,
                     comparison_values: Vec::new(),
                 },
-                material: secret,
+                material: DeferredSecret::from_secret_for_test(secret),
             },
             clock.now(),
         );

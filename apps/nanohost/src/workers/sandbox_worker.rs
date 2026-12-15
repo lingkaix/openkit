@@ -1195,7 +1195,13 @@ async fn run_sandbox_start_inner(
                 retire_ids.push(id);
             }
             if !retire_ids.is_empty() {
-                deps.vault.retire_custody_ids(&retire_ids);
+                let rollback_deadline =
+                    crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                        + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                let _ = deps
+                    .vault
+                    .retire_and_join_custody_ids(&retire_ids, rollback_deadline)
+                    .await;
             }
             // Delta 1 D7: even when new authority is revoked on cancel/deadline, publish matching
             // late native_id evidence so subsequent Stop knows the exact physical target.
@@ -1376,8 +1382,13 @@ async fn run_sandbox_start_inner(
     if handle.adopt_standing(bridge_record.clone()).is_err()
         || handle.adopt_standing(bootstrap_record.clone()).is_err()
     {
-        deps.vault
-            .retire_custody_ids(&[bridge_custody_id, boot_custody_id]);
+        let rollback_deadline =
+            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let _ = deps
+            .vault
+            .retire_and_join_custody_ids(&[bridge_custody_id, boot_custody_id], rollback_deadline)
+            .await;
         return cancelled_after_create(&outcome_digest);
     }
 
@@ -1394,8 +1405,13 @@ async fn run_sandbox_start_inner(
         )
         .await;
     if bridge_pub != PublicationDecision::Accepted {
-        deps.vault
-            .retire_custody_ids(&[bridge_custody_id, boot_custody_id]);
+        let rollback_deadline =
+            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let _ = deps
+            .vault
+            .retire_and_join_custody_ids(&[bridge_custody_id, boot_custody_id], rollback_deadline)
+            .await;
         return cancelled_after_create(&outcome_digest);
     }
     let boot_service_pub = deps
@@ -1411,7 +1427,13 @@ async fn run_sandbox_start_inner(
         )
         .await;
     if boot_service_pub != PublicationDecision::Accepted {
-        deps.vault.retire_custody_ids(&[boot_custody_id]);
+        let rollback_deadline =
+            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let _ = deps
+            .vault
+            .retire_and_join_custody_ids(&[boot_custody_id], rollback_deadline)
+            .await;
         return cancelled_after_create(&outcome_digest);
     }
     let boot_attach = deps
@@ -1424,7 +1446,13 @@ async fn run_sandbox_start_inner(
         )
         .await;
     if boot_attach != PublicationDecision::Accepted {
-        deps.vault.retire_custody_ids(&[boot_custody_id]);
+        let rollback_deadline =
+            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let _ = deps
+            .vault
+            .retire_and_join_custody_ids(&[boot_custody_id], rollback_deadline)
+            .await;
         return cancelled_after_create(&outcome_digest);
     }
 
