@@ -153,6 +153,11 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
       return super.emit(event, ...args);
     }
     constructor(filename: string | URL, options?: WorkerOptions) {
+      // Only Core writer hosts carry hostIndex. A read-only snapshot COMMIT is not a writer ACK.
+      if (typeof options?.workerData?.hostIndex !== 'number') {
+        super(filename, options);
+        return;
+      }
       const require = createRequire(import.meta.url);
       const prelude = `
         const {workerData, parentPort} = require('node:worker_threads');
