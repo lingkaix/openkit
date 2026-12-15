@@ -1,0 +1,409 @@
+//! Generation ordering at the production session boundary. Each case runs in a
+//! fresh process: stderr, the diagnostic writer and the commit hook are global.
+use super::*;
+use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, root, run_in_child};
+use crate::exec_core::test_points::{self as points, SessionTransitionEvent::*};
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
+
+async fn until(condition: impl Fn() -> bool) {
+    timeout(LIMIT, async {
+        while !condition() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("session observation timed out");
+}
+
+async fn driving<T>(host: &mut Host, observe: impl Future<Output = T>) -> T {
+    tokio::select! {
+        ended = host.future.as_mut().unwrap().as_mut() => match ended {
+            Err(failure) => panic!("premature Host exit: {failure}"),
+            Ok(()) => panic!("premature Host success"),
+        },
+        result = observe => result,
+    }
+}
+
+// Drop the sender to release stderr, including during test unwinding.
+fn hold_stderr() -> std::sync::mpsc::Sender<()> {
+    let (ready, held) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _lock = std::io::stderr().lock();
+        ready.send(()).unwrap();
+        let _ = wait.recv_timeout(3 * LIMIT);
+    });
+    held.recv_timeout(LIMIT).unwrap();
+    release
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn r2_04_physical_end_precedes_blocked_stderr_and_publication() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("physical-end");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let monitor = tokio::process::Command::new("sleep")
+        .arg("20")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let inspection = crate::observe::InspectionState::new(
+        coordinator.physical_epoch().to_owned(),
+        monitor.id().unwrap(),
+    )
+    .unwrap();
+    coordinator.fixture_attach_inspection_state(inspection.clone());
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (guard, pause) = points::arm_pre_connect_drain();
+    // This gate blocks the driver thread. Run the observer independently.
+    let observer = tokio::spawn(async move {
+        let _guard = guard;
+        timeout(LIMIT, pause.wait_arrived()).await.unwrap();
+        assert_eq!(inspection.observed_generation(), Some(1));
+        let lock = hold_stderr();
+        peer.first_connection.get().unwrap().abort();
+        until(|| points::h2_driver_exit_count() == 1 && points::diagnostic_writer_entry_count() > 0)
+            .await;
+        let after_exit = inspection.observed_generation();
+        pause.release();
+        until(|| points::outer_session_reconnect_decision_count() > 0).await;
+        let published = points::observed_session_connected_generations();
+        let after_restart = inspection.observed_generation();
+        drop(lock);
+        assert!(
+            after_exit.is_none() && after_restart != Some(1) && !published.contains(&1),
+            "end behind stderr: inspection={after_exit:?}/{after_restart:?}, published={published:?}"
+        );
+    });
+    driving(&mut host, observer).await.unwrap();
+}
+
+#[tokio::test]
+async fn r2_04_publication_precedes_one_disconnect() {
+    if run_in_child() {
+        return;
+    }
+    drive_first_session("publish-first", |peer| {
+        tokio::spawn(async move {
+            until(|| peer.seen().iter().any(|e| e.path == EXCHANGE)).await;
+            assert_eq!(points::observed_session_transitions(), [Connected(1)]);
+            peer.first_connection.get().unwrap().abort();
+            until(|| peer.seen().iter().any(|e| e.connection == 1 && e.path == EXCHANGE)).await;
+            assert_eq!(
+                points::observed_session_transitions(),
+                [Connected(1), Disconnected(1), Connected(2)]
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn r2_04_full_diagnostics_drop_without_stalling_successors() {
+    if run_in_child() {
+        return;
+    }
+    points::set_diagnostic_queue_capacity_for_test(1);
+    let dir = root("full-diagnostics");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let mut peer = CorePeer::start(|s, _| {
+        if s.connection < 4 { Reply::Status(503) } else { exchange(s, 1, &[]) }
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let lock = hold_stderr();
+    let progress = host.wait(&mut peer, LIMIT, |log| {
+        log.iter().any(|e| e.connection == 4 && e.path == EXCHANGE)
+    }).await;
+    let writers = points::diagnostic_writer_entry_count();
+    let dropped = points::diagnostic_dropped_count();
+    let restarts = points::outer_session_reconnect_decision_count();
+    drop(lock);
+    assert!(
+        matches!(progress, Waited::Met) && writers == 1 && dropped > 0 && restarts == 4,
+        "{}: writers={writers}, dropped={dropped}, restarts={restarts}",
+        describe(&progress)
+    );
+}
+
+async fn pending_enable(root: &Path) -> (EpochCoordinator, CreateGatewayFixture) {
+    let mut coordinator = witness_coordinator(&receipt_root(root), root);
+    let (client, gateway) = create_gateway_fixture("fresh-empty").await;
+    coordinator.fixture_gateway(client);
+    coordinator.fixture_observe_writer_renewal(tokio::time::Instant::now() + LIMIT, true).unwrap();
+    assert_eq!(coordinator.inspect_storage("storage-one", 1)["state"], "attached");
+    (coordinator, gateway)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_lost_enable_result_faults_epoch() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("lost-enable");
+    let (coordinator, _gateway) = pending_enable(&dir.0).await;
+    let mut peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipt_root(&dir.0), &dir.0, &peer.url, coordinator);
+    crate::tests::install_readiness_commit_hook(|| panic!("lose commit-readiness result"));
+    let result = host.wait(&mut peer, LIMIT, |log| {
+        log.iter().any(|e| e.connection != 0 || e.path == EXCHANGE)
+    }).await;
+    assert!(
+        matches!(result, Waited::HostEnded(_))
+            && dir.0.join("fence-started").is_file()
+            && points::readiness_commit_return_count() == 1
+            && points::observed_session_transitions().is_empty()
+            && peer.dials.lock().unwrap().len() == 1,
+        "lost proof must fence, not reconnect: {}, transitions={:?}",
+        describe(&result), points::observed_session_transitions()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_returned_proof_retries_once_and_done_is_sticky() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("returned-proof");
+    let (coordinator, _gateway) = pending_enable(&dir.0).await;
+    let (_guard, fault) = points::arm_fail_readiness_writer_release_once();
+    let mut peer = CorePeer::start(|s, _| {
+        if s.connection == 1 { Reply::Status(503) } else { exchange(s, 1, &[]) }
+    })
+    .await;
+    let mut host = witness_host(&receipt_root(&dir.0), &dir.0, &peer.url, coordinator);
+    let result = host.wait(&mut peer, LIMIT, |log| {
+        log.iter().any(|e| e.connection == 2 && e.path == EXCHANGE)
+    }).await;
+    assert_eq!(fault.hits(), 1);
+    assert!(matches!(result, Waited::Met), "proof retry: {}", describe(&result));
+    assert_eq!(points::readiness_enable_attempt_count(), 2);
+    assert_eq!(points::observed_session_transitions(), [Connected(2), Disconnected(2), Connected(3)]);
+    let volumes = test_store(&dir.0.join("volumes"));
+    assert_eq!(volumes.inspect("storage-one", 1)["state"], "available");
+}
+
+fn hold_commit() -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (started, ready) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    crate::tests::install_readiness_commit_hook(move || {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(3 * LIMIT);
+    });
+    (ready, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_ended_commit_joins_before_successor_writer() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("joined-writer");
+    let (coordinator, _gateway) = pending_enable(&dir.0).await;
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipt_root(&dir.0), &dir.0, &peer.url, coordinator);
+    let (ready, release) = hold_commit();
+    driving(&mut host, async {
+        timeout(LIMIT, ready).await.unwrap().unwrap();
+        peer.first_connection.get().unwrap().abort();
+        until(|| points::outer_session_reconnect_decision_count() > 0).await;
+        // Longer than normal reconnect backoff. If g2 did start, exercise
+        // the late g1 renewal against an actual new on-disk attachment.
+        sleep(3 * crate::OUTER_SESSION_RECONNECT_DELAY).await;
+        let early_dials = peer.dials.lock().unwrap().len();
+        let serving = || peer.seen().iter().any(|e| e.connection == 1 && e.path == EXCHANGE);
+        let volumes = test_store(&dir.0.join("volumes"));
+        let attach = || {
+            crate::durable_store::tests::stored_association(&volumes, "storage-two", "writer-two", 2);
+        };
+        let early = serving();
+        if early {
+            attach();
+        }
+        release.send(()).unwrap();
+        until(|| serving() && points::readiness_commit_return_count() >= 2).await;
+        if !early {
+            attach();
+        }
+        let writer = volumes.inspect("storage-two", 2);
+        assert_eq!(
+            (early_dials, writer["attachment"]["sandboxId"].as_str()),
+            (1, Some("writer-two")),
+            "g2 dial before g1 joined or g1 detached g2: {writer}"
+        );
+        assert_eq!(peer.dials.lock().unwrap()[1].commits_returned, 1);
+        assert_eq!(points::readiness_enable_attempt_count(), 1);
+        assert_eq!(volumes.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(points::observed_session_transitions(), [Connected(2)]);
+    })
+    .await;
+}
+
+const BUILD: &str = "/api/nanohost/transport/objects/bytes/build-input";
+const ROUTE: &str = "/worker-control/heartbeat";
+
+fn image(id: &str, seconds: u64) -> Value {
+    let empty = format!("sha256:{:x}", Sha256::digest([]));
+    json!({
+        "id": id, "kind": "image", "want": "run",
+        "spec": {
+            "operation": "build", "contextRef": "empty", "contextDigest": empty,
+            "dockerfileDigest": empty, "dockerfileByteLength": 16,
+            "arguments": {}, "argumentsDigest": format!("sha256:{:x}", Sha256::digest(b"{}")),
+            "egress": [], "layerLimit": 16, "outputLimitBytes": 1024, "timeLimitSeconds": seconds
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_join_services_t24_before_next_dial() {
+    if run_in_child() {
+        return;
+    }
+    // g1 admits real work so there is a queued deadline during g2's commit.
+    let dir = root("join-t24");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let (_guard, paused) = points::arm_build_input_before_send();
+    let work = [image("img-a", 20), image("img-b", 2)];
+    let peer = CorePeer::start(move |s, _| match s.path.as_str() {
+        BUILD => Reply::Status(404),
+        _ => exchange(s, 1, &work),
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    driving(&mut host, async {
+        timeout(LIMIT, paused.wait_arrived()).await.expect("first image started");
+        let (ready, release) = hold_commit();
+        peer.first_connection.get().unwrap().abort();
+        timeout(LIMIT, ready).await.unwrap().unwrap();
+        assert!(points::observed_t24_expiries().is_empty());
+        peer.dials.lock().unwrap()[1].connection.abort();
+        until(|| points::outer_session_reconnect_decision_count() >= 2).await;
+        until(|| !points::observed_t24_expiries().is_empty()).await;
+        let expiries = points::observed_t24_expiries();
+        let dials = peer.dials.lock().unwrap().len();
+        let published = points::observed_session_connected_generations();
+        release.send(()).unwrap();
+        until(|| peer.seen().iter().any(|e| e.connection == 2 && e.path == EXCHANGE)).await;
+        let log = peer.seen();
+        let next = log.iter().find(|e| e.connection == 2 && e.path == EXCHANGE).unwrap();
+        assert_eq!(expiries.len(), 1);
+        let expiry = &expiries[0];
+        assert_eq!(expiry.object_id, "img-b");
+        assert!((expiry.deadline_ms..=expiry.deadline_ms + 500).contains(&expiry.now_ms));
+        assert_eq!(points::build_input_before_send_hits(), 1);
+        assert_eq!((dials, published), (2, vec![1]), "dial or publication before join");
+        assert_eq!(peer.dials.lock().unwrap()[2].commits_returned, 2);
+        assert_eq!(status(next, "img-b").unwrap()["detail"]["neverStarted"], true);
+        paused.release();
+    })
+    .await;
+}
+
+// Exercise the actual projection over nested H2, including forwarding the
+// response body rather than just observing the outer request at the peer.
+async fn nested_route(projection: crate::epoch_runtime::OuterRouteProjection) -> Option<u16> {
+    let (client, server) = tokio::io::duplex(65536);
+    let bridge = tokio::spawn(async move {
+        let mut h2 = h2::server::handshake(server).await.unwrap();
+        while let Some(Ok((request, reply))) = h2.accept().await {
+            let projection = projection.clone();
+            tokio::spawn(async move {
+                projection.forward(
+                    crate::contract::RouteFamily::WorkerControl,
+                    request, reply, "integration", "sandbox",
+                ).await
+            });
+        }
+    });
+    let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let request = http::Request::post(format!("http://nested{ROUTE}")).body(()).unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    let status = match response.await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let mut body = response.into_body();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.data().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            if status == 200 {
+                assert_eq!(bytes, br#"{"served":true}"#);
+            }
+            Some(status)
+        }
+        Err(_) => None,
+    };
+    connection.abort();
+    bridge.abort();
+    status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_business_end_seals_routes_and_worker_bytes_but_drains_admitted() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("business-end");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let projection = coordinator.outer_route_projection();
+    let (_guard, paused) = points::arm_build_input_before_send();
+    let (respond, gate) = oneshot::channel();
+    let mut first = Some(gate);
+    let old = image("img-a", 20);
+    let next = [old.clone(), image("img-b", 20)];
+    let peer = CorePeer::start(move |s, log| match s.path.as_str() {
+        ROUTE => match first.take() {
+            Some(gate) => Reply::Held(gate, json!({"served":true})),
+            None => Reply::Status(204),
+        },
+        BUILD => Reply::Status(404),
+        EXCHANGE if s.connection == 0 && log.iter().any(|e| e.path == ROUTE) => Reply::Status(503),
+        EXCHANGE if s.connection == 0 => exchange(s, 1, std::slice::from_ref(&old)),
+        _ => exchange(s, 2, &next),
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    driving(&mut host, async {
+        timeout(LIMIT, paused.wait_arrived()).await.expect("g1 build input");
+        let (ready, release) = hold_commit();
+        let admitted = tokio::spawn(nested_route(projection.clone()));
+        until(|| points::outer_session_reconnect_decision_count() == 1).await;
+        // Do not let g2 replace the projection and mask an open g1 sender.
+        timeout(LIMIT, ready).await.unwrap().unwrap();
+        assert_eq!(points::h2_driver_exit_count(), 0);
+        paused.release();
+        let late = timeout(LIMIT, nested_route(projection.clone())).await.unwrap();
+        respond.send(()).unwrap();
+        assert_eq!(timeout(LIMIT, admitted).await.unwrap().unwrap(), Some(200));
+        release.send(()).unwrap();
+        until(|| peer.seen().iter().any(|s| {
+            s.connection == 1 && status(s, "img-b").is_some_and(|o| o["phase"] == "failed")
+        })).await;
+        assert_eq!(timeout(LIMIT, nested_route(projection)).await.unwrap(), Some(204));
+        let log = peer.seen();
+        let routes: Vec<_> = log.iter().filter(|s| s.path == ROUTE).map(|s| s.connection).collect();
+        let bytes: Vec<_> = log.iter().filter(|s| s.path == BUILD)
+            .map(|s| (s.connection, s.body["objectId"].as_str().unwrap())).collect();
+        let reported = log.iter().rev().find(|s| s.connection == 1 && s.path == EXCHANGE).unwrap();
+        let phase = status(reported, "img-a").unwrap()["phase"].as_str();
+        assert!(matches!(phase, Some("failed" | "unknown")), "g2 lost g1 result: {phase:?}");
+        assert_eq!(
+            (routes, bytes, late),
+            (vec![0, 1], vec![(1, "img-b")], None),
+            "new request on ended g1 or replay on g2"
+        );
+        assert_eq!(points::build_input_before_send_hits(), 2);
+    })
+    .await;
+}

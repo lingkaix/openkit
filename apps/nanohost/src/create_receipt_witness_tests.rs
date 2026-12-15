@@ -35,6 +35,10 @@ use crate::epoch_runtime::tests::{
 };
 use crate::durable_store::tests::{stored_layout, test_store};
 
+#[cfg(target_os = "linux")]
+#[path = "host_u3_session_tests.rs"]
+mod host_u3_session_tests;
+
 const ADMIT: &str = "/api/nanohost/transport/session/admit";
 const READINESS: &str = "/api/nanohost/transport/session/readiness";
 const EXCHANGE: &str = "/api/nanohost/transport/objects/exchange";
@@ -475,6 +479,13 @@ pub(crate) struct CorePeer {
     pub(crate) version: tokio::sync::watch::Receiver<usize>,
     accept: tokio::task::JoinHandle<()>,
     first_connection: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
+    // Count physical dials, not just requests which got as far as admission.
+    dials: Arc<Mutex<Vec<AcceptedDial>>>,
+}
+
+struct AcceptedDial {
+    connection: tokio::task::AbortHandle,
+    commits_returned: usize,
 }
 
 impl CorePeer {
@@ -498,10 +509,13 @@ impl CorePeer {
         let log = seen.clone();
         let first_connection = Arc::new(std::sync::OnceLock::new());
         let first = first_connection.clone();
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let accepted = dials.clone();
         let accept = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             let mut index = 0;
             while let Ok((socket, _)) = listener.accept().await {
+                let commits_returned = crate::exec_core::test_points::readiness_commit_return_count();
                 let task = connections.spawn(serve_connection(
                     socket,
                     index,
@@ -510,6 +524,10 @@ impl CorePeer {
                     changed.clone(),
                     script.clone(),
                 ));
+                accepted.lock().unwrap().push(AcceptedDial {
+                    connection: task.clone(),
+                    commits_returned,
+                });
                 if index == 0 {
                     first.set(task).unwrap();
                 }
@@ -522,6 +540,7 @@ impl CorePeer {
             version,
             accept,
             first_connection,
+            dials,
         }
     }
 
