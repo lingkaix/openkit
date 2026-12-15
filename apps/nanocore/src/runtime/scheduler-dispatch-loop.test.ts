@@ -4214,7 +4214,7 @@ describe('scheduler dispatch loop', () => {
           toState: 'materialized',
           observedAt,
         });
-        seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
+        await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
         retainPreparedTestNanoHostSubmission(coreDb, {
           admission: entry,
           attemptId: attempt.attemptId,
@@ -4222,7 +4222,7 @@ describe('scheduler dispatch loop', () => {
           generation: String(target.connectionGeneration),
           observedAt,
         });
-        seedTestNanoHostWorkerLaunch(coreDb, attempt.attemptId, registration, observedAt);
+        await seedTestNanoHostWorkerLaunch(coreDb, attempt.attemptId, registration, observedAt);
         await turnExecutor.submit();
       };
       await publishTestAdmission(
@@ -4338,7 +4338,7 @@ describe('scheduler dispatch loop', () => {
         toState: 'materialized',
         observedAt,
       });
-      seedTestNanoHostCompletedWorkspaceHandoff(coreDb, lease.attemptId);
+      await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, lease.attemptId);
       retainPreparedTestNanoHostSubmission(coreDb, {
         admission: requireSchedulerAdmissionEntry(coreDb, lease.queueEntryId),
         attemptId: lease.attemptId,
@@ -4346,7 +4346,7 @@ describe('scheduler dispatch loop', () => {
         generation: String(target.connectionGeneration),
         observedAt,
       });
-      seedTestNanoHostWorkerLaunch(
+      await seedTestNanoHostWorkerLaunch(
         coreDb,
         lease.attemptId,
         {

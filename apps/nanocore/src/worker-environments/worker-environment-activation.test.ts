@@ -819,7 +819,7 @@ describe('Worker environment activation', () => {
     expect(deriveAffectedStorage(input)).toEqual([
       { expectedRevision: fixture.bindingRevision, storageRef: fixture.storageRef },
     ]);
-    mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite
         .prepare(
           `UPDATE worker_storage_contributors

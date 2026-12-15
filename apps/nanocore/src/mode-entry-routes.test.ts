@@ -2220,7 +2220,7 @@ describe('mode command failure diagnostics', () => {
             )
           : await store.createThread('ws_00000000-0000-7000-8000-000000000001', 'Task admission');
       // The generic App fixture admits synthetic defaults; retain acquisition but remove admission.
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite.prepare('UPDATE worker_image_settlements SET native_environment_json = NULL').run()
       );
       // Bypass this module's automatic admission wrapper at the actual scheduler preview seam.

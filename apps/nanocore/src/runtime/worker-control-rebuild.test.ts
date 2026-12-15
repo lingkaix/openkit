@@ -539,7 +539,7 @@ async function createClosedPredecessorFixture(
     authoredContentDigest: inputDigest,
     inputDigest,
   };
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     insertWorkerImageSettlementInTransaction(
       { sqlite },
       {
@@ -736,7 +736,7 @@ async function createClosedPredecessorFixture(
       JSON.stringify({ ...JSON.parse(acceptedPackageBytes), schemaVersion: 2 })
     );
   if (fault === 'shared-final-record')
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite
         .prepare(
           "UPDATE worker_control_records SET record_json = '{' WHERE operation = 'final_status'"
@@ -745,7 +745,7 @@ async function createClosedPredecessorFixture(
     );
   if (fault.endsWith('+shared-event-record'))
     // The final row stays valid; only the shared accepted event becomes undecodable.
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite
         .prepare(
           "UPDATE worker_control_records SET record_json = '{' WHERE operation = 'event_append'"
@@ -950,7 +950,7 @@ describe('closed predecessor restore isolation', () => {
     'holds every owner for a malformed shared receipt beside a closed replay fault: %s %s (#987)',
     async (fault, operation, recordJson) => {
       const f = await createClosedPredecessorFixture(fault);
-      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
         writeWorkerControlAcceptedRecord(
           { sqlite },
           {

@@ -258,7 +258,7 @@ export async function insertRestartHoldRunToken(
  * Reads the restart-hold facts through their owners and the persisted Sandbox and Harness tables.
  * The caller has stopped the fixture worker. A contract test does not open SQLite itself.
  */
-export function readRestartInterruptHoldFacts(input: {
+export async function readRestartInterruptHoldFacts(input: {
   readonly dataRoot: string;
   readonly effectedAttemptId: string;
   readonly noEffectAttemptId: string;
@@ -271,7 +271,7 @@ export function readRestartInterruptHoldFacts(input: {
     const noEffect = requireSchedulerExecutionAttempt(coreDb, input.noEffectAttemptId);
     const token = getOpenKitAccessTokenRecord(coreDb, input.tokenId);
     if (!token) throw new Error('Restart-hold run token is missing.');
-    const binding = readStoppedTestNanoHost({ dataRoot: input.dataRoot }, (sqlite) =>
+    const binding = await readStoppedTestNanoHost({ dataRoot: input.dataRoot }, (sqlite) =>
       getWorkerStorageBinding({ sqlite }, { storageRef: input.storageRef })
     );
     return {

@@ -158,11 +158,11 @@ function createFinalStatusAttempt(coreDb: ReturnType<typeof openCoreDb>): Promis
 }
 
 /** Runs a journal reader on the admitted NanoHost file so its own refusal stays observable. */
-function onJournal<Value>(
+async function onJournal<Value>(
   coreDb: ReturnType<typeof openCoreDb>,
   read: (owner: { sqlite: Database.Database }) => Value
-): Value {
-  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => read({ sqlite }));
+): Promise<Value> {
+  return await mutateAdmittedTestNanoHost(coreDb, (sqlite) => read({ sqlite }));
 }
 
 /** Writes a receipt through the Native owner's writer connection (its `sqlite` reads only). */
@@ -207,7 +207,7 @@ describe('worker final-status token binding', () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-final-status-binding-replay-')));
     applyMigrations(coreDb);
     await createFinalStatusAttempt(coreDb);
-    seedTestWorkerControlReceipt(coreDb, {
+    await seedTestWorkerControlReceipt(coreDb, {
       acceptedAt: '2026-07-15T00:00:03.000Z',
       lineage: { ...lineage, requestId: 'req_events_other' },
       operation: 'final_status',
@@ -236,7 +236,7 @@ describe('worker final-status token binding', () => {
         })
       ).toEqual({ reason: 'attempt-not-live', status: 'rejected' });
 
-      seedTestWorkerControlReceipt(coreDb, {
+      await seedTestWorkerControlReceipt(coreDb, {
         acceptedAt: '2026-07-15T00:00:05.000Z',
         lineage,
         operation: 'final_status',
@@ -437,8 +437,8 @@ describe('durable failure diagnostics', () => {
         recordKey: '1',
         sequence: 1,
       };
-      seedTestWorkerControlReceipt(coreDb, input);
-      seedTestWorkerControlReceipt(coreDb, {
+      await seedTestWorkerControlReceipt(coreDb, input);
+      await seedTestWorkerControlReceipt(coreDb, {
         acceptedAt: '2026-07-15T00:00:05.000Z',
         lineage,
         operation: 'final_status',
@@ -451,18 +451,18 @@ describe('durable failure diagnostics', () => {
         now: () => '2026-07-15T00:00:04.000Z',
         cause: 'worker-final-status',
       });
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite.exec("UPDATE worker_control_records SET schema_version = 2, record_json = '{'");
         sqlite.exec(`CREATE TRIGGER reject_unsupported_control_insert BEFORE INSERT ON worker_control_records
         BEGIN SELECT RAISE(FAIL, 'Unsupported control record reached an INSERT'); END`);
       });
-      expect(() =>
+      await expect(
         onJournal(coreDb, (owner) => listWorkerControlAcceptedEvents(owner, lineage))
-      ).toThrow('Unsupported retained record format.');
-      expect(() =>
+      ).rejects.toThrow('Unsupported retained record format.');
+      await expect(
         onJournal(coreDb, (owner) => getWorkerControlAcceptedFinalStatus(owner, lineage))
-      ).toThrow('Unsupported retained record format.');
-      expect(() => seedTestWorkerControlReceipt(coreDb, input)).toThrow(
+      ).rejects.toThrow('Unsupported retained record format.');
+      await expect(seedTestWorkerControlReceipt(coreDb, input)).rejects.toThrow(
         'Unsupported retained record format.'
       );
       vi.setSystemTime(new Date('2026-07-15T00:00:10.000Z'));
@@ -533,7 +533,7 @@ describe('durable worker final-status wait', () => {
       await Promise.resolve();
       expect(settled).toBe(false);
 
-      seedTestWorkerControlReceipt(coreDb, {
+      await seedTestWorkerControlReceipt(coreDb, {
         acceptedAt: '2026-07-15T00:01:01.000Z',
         lineage,
         operation: 'final_status',
@@ -560,7 +560,7 @@ describe('durable worker final-status wait', () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-final-status-lineage-')));
     applyMigrations(coreDb);
     await insertWorkerAttempt(coreDb);
-    seedTestWorkerControlReceipt(coreDb, {
+    await seedTestWorkerControlReceipt(coreDb, {
       acceptedAt: '2026-07-15T00:00:20.000Z',
       lineage: { ...lineage, packageSnapshotId: 'aepsnap_events_other' },
       operation: 'final_status',
@@ -577,7 +577,7 @@ describe('durable worker final-status wait', () => {
       )
     ).rejects.toThrow('expired before durable final status');
 
-    seedTestWorkerControlReceipt(coreDb, {
+    await seedTestWorkerControlReceipt(coreDb, {
       acceptedAt: '2026-07-15T00:00:25.000Z',
       lineage,
       operation: 'final_status',

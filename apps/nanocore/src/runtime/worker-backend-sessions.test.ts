@@ -336,7 +336,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
   const binding = (selectedStorageRef = storageRef) =>
     getWorkerStorageBinding(backendFixtureDb(coreDb), { storageRef: selectedStorageRef });
 
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     sqlite.exec(`CREATE TRIGGER fixture_abort_reservation_pin
     BEFORE UPDATE OF original_placement_json ON worker_backend_sessions
     BEGIN SELECT RAISE(ABORT, 'fixture aborted M4 pin'); END`)
@@ -344,7 +344,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
   await expect(reserve()).rejects.toThrow();
   expect(binding()).toBeNull();
   expect(placement()).toBeNull();
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     sqlite.exec('DROP TRIGGER fixture_abort_reservation_pin')
   );
 

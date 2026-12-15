@@ -2036,24 +2036,24 @@ describe('agent environment package resolver', () => {
       coreDb.sqlite
         .prepare('UPDATE scheduler_execution_attempts SET input_ref = ? WHERE turn_id = ?')
         .run(`aepsnap_${turn.id}_session_direct_1`, turn.id);
-      submitPreparedTestNanoHostLease(coreDb, {
+      await submitPreparedTestNanoHostLease(coreDb, {
         admission: requireSchedulerAdmissionEntry(coreDb, `queue_${turn.id}`),
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
         tokens: { control: 'c'.repeat(64), inference: 'd'.repeat(64), capability: 'e'.repeat(64) },
         observedAt: new Date().toISOString(),
       });
-      seedTestNanoHostHeartbeat(coreDb, {
+      await seedTestNanoHostHeartbeat(coreDb, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
         workerSequence: 0,
         workerProcessKeyHash: 'a'.repeat(43),
         heartbeatTimeoutMs: 30_000,
       });
-      seedTestNanoHostHeartbeat(coreDb, {
+      await seedTestNanoHostHeartbeat(coreDb, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
         workerSequence: 1,
         heartbeatTimeoutMs: 30_000,
       });
-      markTestNanoHostAwaitingReconnect(
+      await markTestNanoHostAwaitingReconnect(
         coreDb,
         testEntityId('attempt', `lease_${turn.id}`),
         '2099-01-01T00:00:00.000Z'

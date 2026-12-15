@@ -308,11 +308,14 @@ async function createFixture(
 }
 
 /** Seeds completed generations in the admitted Native fixture, not an active or unfenced writer. */
-function seedCompletedStorageHistory(fixture: Fixture, count: number): WorkerStorageBinding {
+async function seedCompletedStorageHistory(
+  fixture: Fixture,
+  count: number
+): Promise<WorkerStorageBinding> {
   // Reachable retained history: one visible Thread contributed once in each completed generation.
   // Seed the native rows directly instead of executing 1000 unrelated reserve/attach/release cycles.
   const expectedRevision = count * 3 + 1;
-  mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => {
     sqlite.transaction(() => {
       const insert = sqlite.prepare(`INSERT INTO worker_storage_contributors (
       contributor_ref, storage_ref, attachment_generation, workspace_id, responsible_user_id,
@@ -662,7 +665,7 @@ describe('Worker environment operations', () => {
       'conversation',
       { privateOwnerUserId: 'usr_00000000-0000-73d4-904a-d4c4b905df7c', visibility: 'private' }
     );
-    mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite
         .prepare('UPDATE worker_storage_contributors SET thread_id = ? WHERE storage_ref = ?')
         .run('thread_private_source', fixture.binding.storageRef)
@@ -1015,7 +1018,7 @@ describe('Worker environment operations', () => {
         })
       );
       const fixture = await createFixture({ purgeStorage });
-      const expectedRevision = seedCompletedStorageHistory(fixture, count).revision;
+      const expectedRevision = (await seedCompletedStorageHistory(fixture, count)).revision;
       const input = {
         confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${expectedRevision}`,
         expectedRevision,
@@ -1096,7 +1099,7 @@ describe('Worker environment operations', () => {
         }
       );
       const fixture = await createFixture({ purgeStorage });
-      const baseline = seedCompletedStorageHistory(fixture, 1000);
+      const baseline = await seedCompletedStorageHistory(fixture, 1000);
       retainedFile = join(fixture.coreDb.dataRoot, 'retained-purge-race.txt');
       const retainedBytes = 'Retained Volume bytes for the fake Host effect.';
       writeFileSync(retainedFile, retainedBytes);
@@ -1317,7 +1320,7 @@ describe('Worker environment operations', () => {
     try {
       await within(pause.reached);
       expect(pending).toMatchObject({ state: 'purge-pending' });
-      expect(bumpAdmittedTestStorageRevision(coreDb, pending)).toBe(1);
+      expect(await bumpAdmittedTestStorageRevision(coreDb, pending)).toBe(1);
     } finally {
       pause.release();
       pause.disarm();
@@ -1712,7 +1715,7 @@ describe('Worker environment operations', () => {
     const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
 
     await fixture.operations.purge(context, input);
-    mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite
         .prepare(
           `UPDATE worker_storage_contributors

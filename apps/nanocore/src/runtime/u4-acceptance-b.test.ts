@@ -308,7 +308,7 @@ it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or
   const admitted = await a.send();
   const send = () => f.sync(1, admitted.revision, success({ digest: imageDigest }));
   expect(f.receipt()).toBeNull();
-  mutateAdmittedTestNanoHost(f.core, (sqlite) =>
+  await mutateAdmittedTestNanoHost(f.core, (sqlite) =>
     sqlite.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'U4 handoff fault'); END"
     )
@@ -318,7 +318,7 @@ it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or
     expect(f.receipt()).toBeNull();
     expect.soft(f.object(objectId)?.want).not.toBe('forget');
   } finally {
-    mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
+    await mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
   }
   const replay = await send();
   expect(replay.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));

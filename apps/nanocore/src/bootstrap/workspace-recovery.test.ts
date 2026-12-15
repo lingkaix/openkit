@@ -646,7 +646,7 @@ describe('D0-3 actual next-boot admission', () => {
         if (pkg.runtime.image.kind !== 'reference')
           throw new Error('Boot fixture requires an exact reference image.');
         const imageRef = pkg.runtime.image.ref;
-        mutateAdmittedTestNanoHost(core, (sqlite) => {
+        await mutateAdmittedTestNanoHost(core, (sqlite) => {
           sqlite
             .prepare(
               'UPDATE worker_backend_sessions SET backend_session_id=?, staging_directory_ref=?, backend_lineage_json=?, worker_recovery_json=? WHERE attempt_id=?'

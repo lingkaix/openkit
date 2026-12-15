@@ -182,7 +182,7 @@ describe('retained worker image settlement format', () => {
     await write(localSettlement);
     await admit();
     const bytes = JSON.stringify({ ...environment, note: 'retained description' }, null, 2);
-    mutateAdmittedTestNanoHost(db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(db, (sqlite) =>
       sqlite.prepare('UPDATE worker_image_settlements SET native_environment_json = ?').run(bytes)
     );
     expect(
@@ -219,7 +219,7 @@ describe('retained worker image settlement format', () => {
     applyMigrations(db);
     const { write, admit } = await formatWriters(db);
     await write(localSettlement);
-    mutateAdmittedTestNanoHost(db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(db, (sqlite) =>
       sqlite.exec(
         "UPDATE worker_image_settlements SET schema_version = 2, native_environment_json = '{'"
       )
@@ -849,7 +849,7 @@ it('refuses image intent after its queued current Core Epoch loses authority', a
     // The existing native posting hold proves the command cannot already have decided SQL.
     expect(f.db.sqlite.prepare('SELECT * FROM control_executions').all()).toEqual([]);
     // Deliberate post-setup loss of current authority, never a fabricated successful record.
-    mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
       sqlite.exec(`UPDATE nanohost_runtime_targets
         SET ready = 0, fresh_empty = 0, physical_epoch = NULL`)
     );

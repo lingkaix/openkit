@@ -326,7 +326,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           .all()
       );
       expect(before).toHaveLength(1);
-      mutateAdmittedTestNanoHost(db, (sqlite) =>
+      await mutateAdmittedTestNanoHost(db, (sqlite) =>
         setTestNanoHostSandboxSlots(sqlite, 'nanohost-a1', 2)
       );
       await createTestHarnessOnReadySandbox(db, await fixtureHarnessWriter(db), {
@@ -517,7 +517,7 @@ describe('private NanoHost Harness records', () => {
         const before = read();
         expect(before.sandbox).toMatchObject({ lifecycle_state: 'closing' });
         expect(before.binding).toBeDefined();
-        const result = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        const result = await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           entry === 'harness'
             ? decideRemoveForHarness({ sqlite }, 'harness-1')
             : decideRemoveByBinding({ sqlite }, 'sandbox-binding-1')
@@ -1537,16 +1537,14 @@ describe('private NanoHost Harness records', () => {
   it('admits a positive aggregate Sandbox active-Turn bound above one', async () => {
     const coreDb = await openOpeningBindingDb('sandbox-concurrent-capacity-');
     try {
-      expect(() =>
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.exec('UPDATE sandbox_runtime_records SET max_active_turns = 8')
-        )
-      ).not.toThrow();
-      expect(() =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.exec('UPDATE sandbox_runtime_records SET max_active_turns = 8')
+      );
+      await expect(
         mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.exec('UPDATE sandbox_runtime_records SET max_active_turns = 0')
         )
-      ).toThrow();
+      ).rejects.toThrow();
     } finally {
       coreDb.sqlite.close();
     }
@@ -1954,7 +1952,7 @@ describe('private NanoHost Harness records', () => {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
       // The publication is the subject. Install the successor witness before offering the old Epoch.
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite
           .prepare(`UPDATE nanohost_runtime_targets
             SET connection_generation = connection_generation + 1, physical_epoch = ?, observed_at = ?
@@ -2668,9 +2666,9 @@ describe('private NanoHost Harness records', () => {
       });
       // Fault injection changes a real settled receipt; it creates no successful setup fact.
       const receipt = JSON.parse(retained.result_json) as Record<string, unknown>;
-      const writeFault = (value: Record<string, unknown>, fingerprint?: string) => {
+      const writeFault = async (value: Record<string, unknown>, fingerprint?: string) => {
         const bytes = JSON.stringify(value);
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
           sqlite
             .prepare('UPDATE harness_instance_records SET result_json = ?, result_fingerprint = ?')
             .run(bytes, fingerprint ?? createHash('sha256').update(bytes).digest('hex'));
@@ -2687,9 +2685,9 @@ describe('private NanoHost Harness records', () => {
         }
       };
       const { consumerContext: _namespace, ...withoutNamespace } = receipt;
-      writeFault(withoutNamespace);
+      await writeFault(withoutNamespace);
       expect(consumed()).toBe(false);
-      writeFault({
+      await writeFault({
         ...receipt,
         consumerContext: {
           workspaceId: testEntityId('ws', 'other-workspace'),
@@ -2697,11 +2695,11 @@ describe('private NanoHost Harness records', () => {
         },
       });
       expect(consumed()).toBe(false);
-      writeFault(receipt);
+      await writeFault(receipt);
       expect(consumed({ ...result, body: { ...result.body, privateState: 'present' } })).toBe(
         false
       );
-      writeFault(receipt, '0'.repeat(64));
+      await writeFault(receipt, '0'.repeat(64));
       expect(consumed()).toBe(false);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -2726,7 +2724,7 @@ describe('private NanoHost Harness records', () => {
     async (closedSession) => {
       const coreDb = await openActiveTurnDb('openkit-harness-close-occupancy-');
       try {
-        recordFinalStatus(coreDb, 'failed', 'error');
+        await recordFinalStatus(coreDb, 'failed', 'error');
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'c'.repeat(64),
           launchId: testEntityId('launch', 'agent-session-2'),
@@ -2900,7 +2898,7 @@ describe('private NanoHost Harness records', () => {
     async (disposition) => {
       const coreDb = await openActiveTurnDb('openkit-harness-close-unproved-');
       try {
-        recordFinalStatus(coreDb, 'failed', 'error');
+        await recordFinalStatus(coreDb, 'failed', 'error');
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
             launchId: testEntityId('launch', 'agent-session-1'),
@@ -3052,7 +3050,7 @@ describe('private NanoHost Harness records', () => {
           { childState: 'running', state: 'interrupted' }
         );
       }
-      recordFinalStatus(coreDb, 'failed', 'error');
+      await recordFinalStatus(coreDb, 'failed', 'error');
       if (inspection) {
         await settle(
           'session.inspect',
@@ -3996,7 +3994,7 @@ describe('private NanoHost Harness records', () => {
           .run(originalValue, attemptId);
       }
 
-      recordFinalStatus(coreDb, 'completed', 'completed');
+      await recordFinalStatus(coreDb, 'completed', 'completed');
       await expectRejected('accepted final status');
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite.prepare("DELETE FROM worker_control_records WHERE operation = 'final_status'").run();
@@ -4016,7 +4014,7 @@ describe('private NanoHost Harness records', () => {
           timestamp: now,
         })
       ).rejects.toThrow(/unsettled/i);
-      recordFinalStatus(coreDb, 'completed', 'completed');
+      await recordFinalStatus(coreDb, 'completed', 'completed');
       expect(harnessOperation(coreDb)).toEqual({ operation: 'turn.interrupt', state: 'queued' });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -4274,7 +4272,7 @@ describe('private NanoHost Harness records', () => {
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         setTestNanoHostSandboxSlots(sqlite, 'nanohost-a1', 2)
       );
       await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
@@ -4390,12 +4388,12 @@ function harnessOperation(coreDb: ReturnType<typeof openCoreDb>): {
 }
 
 /** Records one accepted final status for the active fixture lineage. */
-function recordFinalStatus(
+async function recordFinalStatus(
   coreDb: ReturnType<typeof openCoreDb>,
   status: 'completed' | 'failed',
   stopReason: 'completed' | 'error'
 ): void {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     writeWorkerControlAcceptedRecord(
       { sqlite },
       {
@@ -4627,7 +4625,7 @@ async function seedSubmittedAttempt(
     toState: 'materialized',
     observedAt: now,
   });
-  seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
+  await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
   const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
     getNanoHostRuntimeTarget({ sqlite }, 'nanohost-a1')
   );
@@ -4805,7 +4803,7 @@ describe('private Login removal Core receipt boundary', () => {
     const coreDb = await openActiveTurnDb('openkit-harness-login-removal-consumed-');
     onTestFinished(() => rmSync(coreDb.dataRoot, { recursive: true, force: true }));
     try {
-      recordFinalStatus(coreDb, 'failed', 'error');
+      await recordFinalStatus(coreDb, 'failed', 'error');
       const receiver = {
         harnessInstanceId: 'harness-1',
         harnessBindingRef: 'harness-binding-1',
@@ -4983,7 +4981,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
           : await openActiveTurnDb('oracle-s5-history-');
       const root = db.dataRoot;
       try {
-        if (state !== 'idle') recordFinalStatus(db, 'failed', 'error');
+        if (state !== 'idle') await recordFinalStatus(db, 'failed', 'error');
         if (state.endsWith('-history')) {
           // Fault injection after real owner-produced history: clearing Native occupancy must
           // never hide an unresolved prior attempt from the Core idle consumer.
@@ -5349,7 +5347,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
       ).rejects.toThrow();
 
       // Exercise the stale generation and contributor revision at the Native writer.
-      expect(() =>
+      await expect(
         mutateAdmittedTestNanoHost(db, (sqlite) =>
           releaseWorkerStorageAttachment(
             { sqlite },
@@ -5362,8 +5360,8 @@ describe('ORACLE S5 Harness consumption authority', () => {
             }
           )
         )
-      ).toThrow();
-      expect(() =>
+      ).rejects.toThrow();
+      await expect(
         mutateAdmittedTestNanoHost(db, (sqlite) =>
           admitWorkerStorageContributor(
             { sqlite },
@@ -5379,7 +5377,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
             }
           )
         )
-      ).toThrow();
+      ).rejects.toThrow();
 
       // B's occupancy, bytes, binding, lease and decision remain bit-for-bit unchanged.
       expect(snapshotB()).toEqual(beforeStale);

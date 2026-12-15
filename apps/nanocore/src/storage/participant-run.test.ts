@@ -36,7 +36,8 @@ async function allocation(seed: string, maxActiveTurns = 1) {
   let admitted = await openAdmittedTestNanoHost(core);
   const owner = {
     write: sandboxFixture(core),
-    setup: (write: (sqlite: Database.Database) => void) => mutateAdmittedTestNanoHost(core, write),
+    setup: async (write: (sqlite: Database.Database) => void) =>
+      await mutateAdmittedTestNanoHost(core, write),
     read: <T>(query: (sqlite: Database.Database) => T) => readAdmittedTestNanoHost(core, query),
     async reopen() {
       await shutdownControlStoreWorkerClient();

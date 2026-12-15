@@ -151,7 +151,7 @@ async function createFixture() {
   const { image } = environmentPackage.runtime;
   if (image.kind !== 'reference')
     throw new Error('Cancellation fixture expects a reference image.');
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     sqlite.prepare('UPDATE nanohost_runtime_targets SET deployment_id = ?').run(deploymentId);
     // The launched placement carries this package's image lineage, as Native materialization writes it.
     sqlite
@@ -951,7 +951,7 @@ describe('Core cancellation-only final admission', () => {
     try {
       fixture.close();
       // Inject the adapter's existing stale classification; no recovery owner is replaced.
-      mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
         sqlite
           .prepare(
             "UPDATE worker_backend_sessions SET worker_recovery_json = json_set(worker_recovery_json, '$.recoveryState', 'needs-evidence') WHERE attempt_id = ?"
