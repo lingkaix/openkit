@@ -110,7 +110,10 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { LaunchRetainedStorageSchema } from '../storage/workspace-file-records.js';
-import { findNamedAgentEnvironmentPackageSnapshotAtDataRoot } from './aep-snapshot-ledger.js';
+import {
+  findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
+  sessionCompatibilityKeyFromPackage,
+} from './aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
   isSandboxReleaseRefusalFenced,
@@ -665,6 +668,24 @@ export interface NanoHostHarnessContinuityInspection {
   /** Accepted ready proof is independent of current compatibility and reusability. */
   readonly nativeHandleDigest: string | null;
   readonly reusable: boolean;
+}
+
+/** Compute on the original digest-covered representation before any structured clone. */
+export function nanoHostPackageCompatibilityKeys(
+  pkg: Parameters<typeof nanoHostHarnessCompatibilityKey>[0]
+) {
+  const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(pkg);
+  return {
+    harnessCompatibilityKey,
+    sandboxCompatibilityKey: nanoHostSandboxCompatibilityKey(pkg),
+    bindingCompatibilityKey: deriveNanoHostBindingCompatibilityKey({
+      adapterId: pkg.control.adapter.targetRuntime,
+      adapterVersion: pkg.agent.runtimeVersion,
+      harnessCompatibilityKey,
+      sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg),
+      threadId: pkg.scope.threadId,
+    }),
+  };
 }
 
 /** Derives the private native-continuity key from the owning SessionCompatibilityKey. */

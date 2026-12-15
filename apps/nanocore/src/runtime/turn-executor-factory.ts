@@ -90,7 +90,6 @@ import {
   nanoHostPhysicalCleanupFenceRef,
 } from '../storage/nanohost-recovery-codecs.js';
 
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 
 import {
@@ -115,15 +114,16 @@ import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   findNamedAgentEnvironmentPackageSnapshotAsync,
-  requireAgentEnvironmentPackageSnapshotAsync,
-  sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import { assertCredentialBackendMatchesReference } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
-import { harnessSlotRequest } from './nanohost-harness-records.js';
+import {
+  harnessSlotRequest,
+  nanoHostPackageCompatibilityKeys,
+} from './nanohost-harness-records.js';
 import {
   assertProviderDelivery,
   collectionIdentityFromBinding,
@@ -209,7 +209,6 @@ import {
   claimNanoHostIdleSandboxDrain,
   copyNanoHostMeasuredHarnessIdentity,
   createNanoHostHarnessRuntime,
-  deriveNanoHostBindingCompatibilityKey,
   drainNanoHostHarnessAdmission,
   drainNanoHostSandboxAdmission,
   expireNanoHostHarnessQueuedOperation,
@@ -399,7 +398,6 @@ import {
   observeWorkspaceCaptureWrites,
   preserveRawWorkspaceCapture,
   type RawWorkspaceCapture,
-  readWorkspaceBaselineIdentity,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
   requireWorkspaceBaselineInitialization,
@@ -5899,11 +5897,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     let identity = await this.planSession(environmentPackage);
     this.failedPreSandboxPreparations.delete(identity.packageSnapshotId);
     const image = environmentPackage.runtime.image;
-    const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
-    const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(environmentPackage);
+    const { sandboxCompatibilityKey, harnessCompatibilityKey, bindingCompatibilityKey } =
+      nanoHostPackageCompatibilityKeys(environmentPackage);
     const adapterId = nanoHostAdapterId(environmentPackage);
     const adapterVersion = environmentPackage.agent.runtimeVersion;
-    const bindingCompatibilityKey = nanoHostBindingCompatibilityKey(environmentPackage);
     let providerBindings: WorkerProviderCredentialBinding[];
     try {
       providerBindings = requireWorkerProviderBindings(
@@ -6800,44 +6797,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         timestamp: environmentPackage.createdAt,
       });
     }
-    const cursorDb = borrowAdmittedWorkspaceReadDb(
-      this.coreDb.dataRoot,
-      environmentPackage.scope.workspaceId
-    );
     let workspaceBaseCommits: Record<string, string> | undefined;
-    const cursorRootRef = {
-      workspaceId: cursorDb.workspaceId,
-      databasePath: cursorDb.sqlite.name,
-    };
-    const cursor = readWorkspaceSnapshotCursor(
-      cursorDb,
-      await this.workspaceCollectionIdentity(
-        this.requireSession(environmentPackage.snapshotId),
-        'materialize'
-      )
-    );
-    const initial = cursor
-      ? readWorkspaceBaselineIdentity(
-          cursorDb,
-          await this.workspaceCollectionIdentity(
-            this.requireSession(environmentPackage.snapshotId),
-            'materialize'
-          )
-        )
-      : undefined;
+    const materializing = this.requireSession(environmentPackage.snapshotId);
+    const materialized = await this.workspaceCollectionIdentity(materializing, 'materialize');
+    const cut = await this.observations.snapshot('nanohost.core-workspace-baseline', [
+      materialized.workspaceId,
+      materialized,
+      { kind: 'materialize' },
+    ]);
+    if (
+      cut.kind !== 'materialize' ||
+      this.sessions.get(environmentPackage.snapshotId) !== materializing
+    )
+      throw new Error('Workspace baseline session changed during materialization.');
+    const { cursor, initialPackage } = cut;
     if (cursor) {
-      if (!initial)
+      if (!initialPackage)
         throw new WorkspaceCollectionError({
           outcome: 'recovery_required',
           cause: 'accepted_base_unknown',
         });
-      const initialPackage = (
-        await requireAgentEnvironmentPackageSnapshotAsync(
-          cursorRootRef,
-          initial.workspaceId,
-          initial.packageSnapshotId
-        )
-      ).snapshot;
+
       const sourceIdentity = (aep: AgentEnvironmentPackage) =>
         aep.workspace.inputs
           .filter((input) => input.access === 'read-write')
@@ -7757,7 +7737,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       readonly credentialBindings?: readonly WorkerCredentialFileBinding[];
     }
   ): Promise<ExecutionBackendObservation> {
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
+    input = structuredClone(input);
+    const session = this.requireSession(input.inputRef!);
+    const attempt = await this.observations.snapshot('nanohost.core-harness-attempt', [
+      input.attemptId,
+    ]);
     if (
       attempt.backendId !== this.id ||
       commandInputHash(schedulerExecutionCorrelation(attempt)) !==
@@ -7767,7 +7751,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       Date.parse(input.deadline) <= Date.now()
     )
       throw new Error('Native submit has no current exact attempt authority.');
-    const session = this.requireSession(input.inputRef!);
+    if (this.sessions.get(input.inputRef!) !== session)
+      throw new Error('Native submit owner changed.');
     await this.assertProviderProtection(session);
     const credentialReceipts = requireExecutionCredentialReceipts(
       input.credentialBindings ?? [],
@@ -7779,20 +7764,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Native submit binding contradicts its attempt.');
     await this.requireCurrentBackendPhysicalEpoch(session.identity);
-    const workspaceDb = borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
-    const workspaceRootRef = {
-      workspaceId: workspaceDb.workspaceId,
-      databasePath: workspaceDb.sqlite.name,
-    };
     const baselineIdentity = await this.workspaceCollectionIdentity(session, 'baseline');
-    const baseline = readWorkspaceBaselineIdentity(workspaceDb, baselineIdentity);
-    const baselineCursor = readWorkspaceSnapshotCursor(workspaceDb, baselineIdentity);
-    const retainedRecord = await findNamedAgentEnvironmentPackageSnapshotAsync(
-      workspaceRootRef,
+    const cut = await this.observations.snapshot('nanohost.core-workspace-baseline', [
       attempt.workspaceId,
-      attempt.launchId,
-      input.inputRef!
-    );
+      baselineIdentity,
+      { kind: 'submit', original: attempt },
+    ]);
+    if (cut.kind !== 'submit') throw new Error('Native submit lacks its baseline cut.');
+    const { baseline, cursor: baselineCursor, retainedRecord, baselineScope } = cut;
     if (!retainedRecord) {
       throw new Error(`Agent environment package snapshot not found: ${input.inputRef!}`);
     }
@@ -7802,24 +7781,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       retainedRecord
     );
     const retained = retainedRecord.snapshot;
-    const baselinePackage =
-      baseline &&
-      (
-        await findNamedAgentEnvironmentPackageSnapshotAsync(
-          workspaceRootRef,
-          baseline.workspaceId,
-          baseline.launchId,
-          baseline.packageSnapshotId
-        )
-      )?.snapshot;
+
     if (
       !baseline ||
-      !baselinePackage ||
+      !baselineScope ||
       baseline.workspaceId !== attempt.workspaceId ||
-      baselinePackage.scope.workspaceId !== baseline.workspaceId ||
-      baselinePackage.scope.threadId !== baseline.threadId ||
-      baselinePackage.scope.turnId !== baseline.turnId ||
-      baselinePackage.scope.launchId !== baseline.launchId
+      baselineScope.workspaceId !== baseline.workspaceId ||
+      baselineScope.threadId !== baseline.threadId ||
+      baselineScope.turnId !== baseline.turnId ||
+      baselineScope.launchId !== baseline.launchId
     ) {
       throw new Error(
         'Native submit lacks accepted baseline provenance; explicit reconciliation is required.'
@@ -7834,6 +7804,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const livenessDeadline = native?.heartbeatDeadline ?? nanoHostStartupDeadline(attempt);
     const observedAt = new Date().toISOString();
     if (
+      this.sessions.get(input.inputRef!) !== session ||
+      session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId) !== binding ||
       session.turnStarted ||
       session.pendingHarnessOperation ||
       this.initialSubmitOwners.has(session)
@@ -7842,30 +7814,33 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.initialSubmitOwners.add(session);
     if (livenessDeadline <= observedAt || (native !== null && native.recoveryState !== null)) {
       if (this.nanoHostOwner?.state === 'ready' && livenessDeadline <= observedAt) {
-        const target = await this.observations.snapshot('nanohost.runtime-target', {
-          targetId: session.identity.runtimeTargetId,
-        });
-        const original = readRetainedNanoHostSubmission(this.coreDb, attempt.attemptId);
+        const original = await this.observations.snapshot('nanohost.core-startup-refusal', [
+          attempt,
+          session.identity.runtimeTargetId,
+        ]);
         if (
           original &&
-          isDeepStrictEqual(original.lease.attempt, attempt) &&
           original.requestId === session.environmentPackage.scope.requestId &&
-          target?.physicalEpoch &&
-          target.deploymentId === session.identity.deploymentId &&
-          String(target.connectionGeneration) === original.lease.grant.generation
+          original.deploymentId === session.identity.deploymentId &&
+          this.nanoHostOwner?.state === 'ready' &&
+          session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId) ===
+            binding &&
+          this.sessions.get(input.inputRef!) === session
         )
           throw new NanoHostStartupRefused({
-            operationId: original.lease.grant.operationId,
+            operationId: original.operationId,
             requestId: original.requestId,
             runtimeBindingId: session.harnessHandleId,
             harnessInstanceId: session.harnessInstanceId,
-            physicalEpoch: target.physicalEpoch,
-            connectionGeneration: target.connectionGeneration,
+            physicalEpoch: original.physicalEpoch,
+            connectionGeneration: original.connectionGeneration,
             refusedAt: observedAt,
           });
       }
       throw new Error('Native submission liveness or adoption proof is unavailable.');
     }
+    if (Date.parse(input.deadline) <= Date.now())
+      throw new Error('Native submit deadline expired before delivery.');
     await withLifecycleStageTelemetry(
       {
         ...session.environmentPackage.scope,
@@ -8890,7 +8865,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const identity = await this.workspaceCollectionIdentity(session, 'baseline');
     const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, identity.workspaceId);
     try {
-      if (readWorkspaceSnapshotCursor(db, identity)) {
+      const cut = await this.observations.snapshot('nanohost.core-workspace-baseline', [
+        identity.workspaceId,
+        identity,
+        { kind: 'initialize', attemptId: session.attemptId },
+      ]);
+      if (
+        cut.kind !== 'initialize' ||
+        this.sessions.get(session.environmentPackage.snapshotId) !== session
+      )
+        throw new Error('Workspace initialization lost its original session.');
+      if (cut.cursor) {
         // Only this actual fresh session.open may check its private values before receipt settlement.
         if (opensNewBinding) await this.collectWorkspaceSnapshot(session, 'launch');
         else {
@@ -8942,9 +8927,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
         return;
       }
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
-      if (readReleasedSandboxRefusalPredecessor(this.coreDb, attempt, attempt.attemptId))
-        await authorizeWorkspaceBaselineInitialization(db, identity, true);
+      if (cut.canReplace) await authorizeWorkspaceBaselineInitialization(db, identity, true);
       requireWorkspaceBaselineInitialization(db, identity);
       const sources = session.environmentPackage.workspace.inputs.filter(
         (input) => input.access === 'read-write'
@@ -10325,7 +10308,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async requireDurableHarnessHandleProvenance(
     environmentPackage: AgentEnvironmentPackage,
     attemptId: string,
-    historical?: AgentEnvironmentPackageSnapshotReadRecord
+    historical?:
+      | AgentEnvironmentPackageSnapshotReadRecord
+      | {
+          snapshot: AgentEnvironmentPackage;
+          compatibility: ReturnType<typeof nanoHostPackageCompatibilityKeys>;
+        }
   ) {
     const scope = environmentPackage.scope;
     const proof = historical
@@ -10344,7 +10332,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           environmentPackage.snapshotId,
         ]);
     const { anchor, lease, attachment, admission, record, resume: restoredNativeResume } = proof;
-    const { retainedSnapshot, snapshot: normalizedSnapshot } = record;
+    const normalizedSnapshot = record.snapshot;
+    const keys =
+      'retainedSnapshot' in record
+        ? nanoHostPackageCompatibilityKeys(record.retainedSnapshot)
+        : record.compatibility;
     // First refusal wins in source order; only fixed predicate names enter App diagnostics.
     const reject: (failedCheck: WorkerNativeProofValidationError['failedCheck']) => never = (
       failedCheck
@@ -10369,11 +10361,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!admission) reject('package-binding-lineage/admission-missing');
     if (!isDeepStrictEqual(environmentPackage, normalizedSnapshot))
       reject('package-binding-lineage/normalized-package');
-    if (attachment.harnessCompatibilityKey !== nanoHostHarnessCompatibilityKey(retainedSnapshot))
+    if (attachment.harnessCompatibilityKey !== keys.harnessCompatibilityKey)
       reject('package-binding-lineage/harness-key');
-    if (attachment.bindingCompatibilityKey !== nanoHostBindingCompatibilityKey(retainedSnapshot))
+    if (attachment.bindingCompatibilityKey !== keys.bindingCompatibilityKey)
       reject('package-binding-lineage/binding-compatibility-key');
-    if (attachment.sandboxCompatibilityKey !== nanoHostSandboxCompatibilityKey(retainedSnapshot))
+    if (attachment.sandboxCompatibilityKey !== keys.sandboxCompatibilityKey)
       reject('package-binding-lineage/sandbox-key');
     if (!isDeepStrictEqual(scope.triggerActor, admission.triggerActor))
       reject('package-binding-lineage/actor');
@@ -11967,21 +11959,6 @@ function nanoHostSharedHarnessMapKey(
   harnessCompatibilityKey: string
 ): string {
   return `${sandboxCompatibilityKey}:${harnessCompatibilityKey}`;
-}
-
-/** Hashes only the exact inputs that decide one AgentSession's native continuity. */
-function nanoHostBindingCompatibilityKey(
-  environmentPackage: AgentEnvironmentPackagePreview
-): string {
-  // AEP policy paths are already materialized; only its embedded key preserves the admitted inputs.
-  const sessionCompatibilityKey = sessionCompatibilityKeyFromPackage(environmentPackage);
-  return deriveNanoHostBindingCompatibilityKey({
-    adapterId: nanoHostAdapterId(environmentPackage),
-    adapterVersion: environmentPackage.agent.runtimeVersion,
-    harnessCompatibilityKey: nanoHostHarnessCompatibilityKey(environmentPackage),
-    sessionCompatibilityKey,
-    threadId: environmentPackage.scope.threadId,
-  });
 }
 
 /** Checks the immutable reference/build inputs against persisted backend lineage. */

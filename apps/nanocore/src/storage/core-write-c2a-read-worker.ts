@@ -60,6 +60,7 @@ import {
   isSchedulerExecutionBusyRefusal,
   listOpenSchedulerExecutionAttempts,
   listSchedulerExecutionAttemptsForTurn,
+  readReleasedSandboxRefusalPredecessor,
   readSchedulerExecutionAttemptPrefix,
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
@@ -106,6 +107,7 @@ import {
   hasStoppedParticipantRun,
   inspectNanoHostHarnessContinuity,
   type NanoHostHarnessContinuityInspection,
+  nanoHostPackageCompatibilityKeys,
   readConsumedNanoHostHarnessResult,
   readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
@@ -156,6 +158,11 @@ import {
   WorkerStorageBindingError,
   type WorkerStorageSelectionInput,
 } from '../runtime/worker-storage-binding-records.js';
+import {
+  readWorkspaceBaselineIdentity,
+  readWorkspaceSnapshotCursor,
+  type WorkspaceCollectionIdentity,
+} from '../runtime/workspace-snapshot-chain.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import {
@@ -1627,6 +1634,28 @@ const pairedQueries = {
   'nanohost.core-package-attempt': ({ core }: NativeCorePair, snapshotId: string) => {
     const id = packageAttemptId(core, snapshotId);
     return id ? fixedEffectAttempt(core, id) : null;
+  },
+  'nanohost.core-startup-refusal': (
+    { core, sqlite }: NativeCorePair,
+    expected: SchedulerExecutionAttemptRecord,
+    targetId: string
+  ) => {
+    const original = readRetainedNanoHostSubmission(core, expected.attemptId);
+    const target = getNanoHostRuntimeTarget({ sqlite }, targetId);
+    if (
+      !original ||
+      !isDeepStrictEqual(original.lease.attempt, expected) ||
+      !target?.physicalEpoch ||
+      String(target.connectionGeneration) !== original.lease.grant.generation
+    )
+      return null;
+    return {
+      requestId: original.requestId,
+      operationId: original.lease.grant.operationId,
+      physicalEpoch: target.physicalEpoch,
+      deploymentId: target.deploymentId,
+      connectionGeneration: target.connectionGeneration,
+    };
   },
   'nanohost.core-placement-target': (
     { core, sqlite }: NativeCorePair,
@@ -3494,7 +3523,14 @@ const workspaceQueries = {
     const resume = proof.durableReservation
       ? reconstructDurableHarnessSessionSelection(pair.workspaceDb, proof.durableReservation).resume
       : null;
-    return { ...proof, record, resume };
+    return {
+      ...proof,
+      record: {
+        snapshot: record.snapshot,
+        compatibility: nanoHostPackageCompatibilityKeys(record.retainedSnapshot),
+      },
+      resume,
+    };
   },
   'nanohost.core-workspace-create-proof': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
@@ -3554,6 +3590,80 @@ const workspaceQueries = {
       ? cleanupObservation(evidence, attempt, unenqueued, evidence.workspaceDb)
       : null,
   'nanohost.core-workspace-epoch': readPriorEpochQualification,
+  'nanohost.core-workspace-baseline': (
+    { core, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    identity: WorkspaceCollectionIdentity,
+    purpose:
+      | { kind: 'materialize' }
+      | { kind: 'initialize'; attemptId: string }
+      | { kind: 'submit'; original: SchedulerExecutionAttemptRecord }
+  ) => {
+    if (identity.workspaceId !== workspaceId) throw new Error('Workspace baseline owner changed.');
+    const cursor = readWorkspaceSnapshotCursor(workspaceDb, identity);
+    if (purpose.kind === 'initialize') {
+      const attempt = requireSchedulerExecutionAttempt(core, purpose.attemptId);
+      if (
+        attempt.workspaceId !== workspaceId ||
+        attempt.turnId !== identity.turnId ||
+        attempt.launchId !== identity.launchId
+      )
+        throw new Error('Workspace baseline lost its original attempt.');
+      return {
+        kind: purpose.kind,
+        cursor,
+        canReplace:
+          !cursor && !!readReleasedSandboxRefusalPredecessor(core, attempt, purpose.attemptId),
+      };
+    }
+    const baseline = cursor ? readWorkspaceBaselineIdentity(workspaceDb, identity) : null;
+    if (baseline && baseline.workspaceId !== workspaceId)
+      throw new Error('Workspace baseline lineage changed.');
+    if (purpose.kind === 'materialize')
+      return {
+        kind: purpose.kind,
+        cursor,
+        initialPackage: baseline
+          ? requireAgentEnvironmentPackageSnapshot(
+              workspaceDb,
+              workspaceId,
+              baseline.packageSnapshotId
+            ).snapshot
+          : null,
+      };
+    const attempt = requireSchedulerExecutionAttempt(core, purpose.original.attemptId);
+    if (
+      !isDeepStrictEqual(attempt, purpose.original) ||
+      attempt.workspaceId !== workspaceId ||
+      attempt.launchId !== identity.launchId ||
+      attempt.inputRef !== identity.packageSnapshotId
+    )
+      throw new Error('Native submit lost its original attempt.');
+    const retainedRecord = findNamedAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      workspaceId,
+      identity.launchId,
+      identity.packageSnapshotId
+    );
+    const baselinePackage = baseline
+      ? findNamedAgentEnvironmentPackageSnapshot(
+          workspaceDb,
+          workspaceId,
+          baseline.launchId,
+          baseline.packageSnapshotId
+        )?.snapshot
+      : null;
+    return {
+      kind: purpose.kind,
+      cursor,
+      baseline,
+      retainedRecord: retainedRecord && {
+        snapshot: retainedRecord.snapshot,
+        compatibility: nanoHostPackageCompatibilityKeys(retainedRecord.retainedSnapshot),
+      },
+      baselineScope: baselinePackage?.scope,
+    };
+  },
   'nanohost.core-workspace-run': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
