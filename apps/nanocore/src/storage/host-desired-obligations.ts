@@ -372,7 +372,24 @@ function findDurableImageAcquireStepRef(
 ):
   | { readonly kind: 'none' }
   | { readonly kind: 'ambiguous' }
+  | { readonly kind: 'corrupt'; readonly reason: string }
   | { readonly kind: 'found'; readonly executionId: string; readonly stepId: string } {
+  const orphanOpenRoot = drizzle(db.sqlite).get<{ id: string }>(sql`
+    SELECT r.id
+    FROM control_executions r
+    WHERE r.definition_version = ${CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION}
+      AND r.phase <> 'closed'
+      AND NOT EXISTS (
+        SELECT 1 FROM control_execution_steps s WHERE s.execution_id = r.id
+      )
+    LIMIT 1
+  `);
+  if (orphanOpenRoot !== undefined) {
+    return {
+      kind: 'corrupt',
+      reason: `Open Core image acquisition root (${orphanOpenRoot.id}) is missing its execution step.`,
+    };
+  }
   const rows = drizzle(db.sqlite)
     .select({
       executionId: controlExecutionSteps.executionId,
@@ -385,18 +402,24 @@ function findDurableImageAcquireStepRef(
     .all();
   const matches: Array<{ readonly executionId: string; readonly stepId: string }> = [];
   for (const row of rows) {
+    let invocation: {
+      readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown };
+    };
     try {
-      const invocation = JSON.parse(row.invocationJson) as {
+      invocation = JSON.parse(row.invocationJson) as {
         readonly carriage?: { readonly operation?: unknown; readonly requestId?: unknown };
       };
-      if (
-        invocation.carriage?.operation === 'image.acquire' &&
-        invocation.carriage?.requestId === requestId
-      ) {
-        matches.push({ executionId: row.executionId, stepId: row.stepId });
-      }
     } catch {
-      // Unparseable invocationJson cannot match by carriage.requestId here.
+      return {
+        kind: 'corrupt',
+        reason: `Core image acquisition step (${row.executionId}/${row.stepId}) has corrupt invocation_json.`,
+      };
+    }
+    if (
+      invocation.carriage?.operation === 'image.acquire' &&
+      invocation.carriage?.requestId === requestId
+    ) {
+      matches.push({ executionId: row.executionId, stepId: row.stepId });
     }
   }
   if (matches.length === 0) return { kind: 'none' };
@@ -427,6 +450,9 @@ function resolveDurableImageAcquireBinding(
   }
   const durable = findDurableImageAcquireStepRef(db, input.objectId);
   if (durable.kind === 'none') return { kind: 'none' };
+  if (durable.kind === 'corrupt') {
+    return { kind: 'invalid', reason: durable.reason };
+  }
   if (durable.kind === 'ambiguous') {
     return {
       kind: 'invalid',
@@ -438,7 +464,7 @@ function resolveDurableImageAcquireBinding(
     targetId: input.targetId,
     objectId: input.objectId,
     meta: {
-      ...(input.meta ?? {}),
+      ...(input.meta !== null ? input.meta : {}),
       originalExecutionRef: {
         executionId: durable.executionId,
         stepId: durable.stepId,
@@ -451,54 +477,74 @@ function resolveDurableImageAcquireBinding(
 }
 
 /**
- * B-4 / B-5: Resolves `meta.originalExecutionRef` directly against `control_executions` AND
- * `control_execution_steps`. Distinguishes valid absence (`none`), verified fact-table binding
- * (`bound`), and invalid/mismatched/missing reference (`invalid`). Missing step target never matches.
+ * B-R5 / B-4 / B-5: Unconditional fact resolver against `control_executions`, `control_execution_steps`,
+ * and `scheduler_execution_attempts` for admit, withdraw, and reload — never gated on caller reference or kind.
  */
 function resolveCoreExecutionStepBinding(
   db: CoreDb,
   input: Parameters<HostDesiredSyncObligationHooks['resolveExecutionStepBinding']>[0]
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
+  let executionId: string;
+  let stepId: string;
   if (rawRef === undefined || rawRef === null) {
-    // B-F9: A bound Core image.acquire intent cannot be readmitted without its originalExecutionRef.
-    if (input.kind === 'image.acquire') {
+    if (input.kind === 'sandbox.allocate') {
+      const allocExecId = `sandbox-allocation:${input.expectedCreateRequestId}`;
+      if (!hasControlExecution(db, allocExecId)) {
+        return { kind: 'none' };
+      }
+      const stepRow = drizzle(db.sqlite).get<{ step_id: string }>(
+        sql`SELECT step_id FROM control_execution_steps WHERE execution_id = ${allocExecId} LIMIT 1`
+      );
+      if (!stepRow) {
+        return {
+          kind: 'invalid',
+          reason: `Open Core sandbox allocation root (${allocExecId}) is missing its execution step.`,
+        };
+      }
+      executionId = allocExecId;
+      stepId = stepRow.step_id;
+    } else {
       const durable = findDurableImageAcquireStepRef(db, input.objectId);
+      if (durable.kind === 'corrupt') {
+        return { kind: 'invalid', reason: durable.reason };
+      }
       if (durable.kind !== 'none') {
         return {
           kind: 'invalid',
-          reason: `Core image.acquire execution step exists for requestId ${input.objectId}; admission cannot omit originalExecutionRef.`,
+          reason: `Core image.acquire execution step exists for requestId ${input.objectId}; admission cannot omit originalExecutionRef or re-admit as ${input.kind}.`,
         };
       }
+      return { kind: 'none' };
     }
-    return { kind: 'none' };
+  } else {
+    if (input.kind === 'image.build') {
+      return {
+        kind: 'invalid',
+        reason:
+          'Image build has no Core execution step definition and cannot bind originalExecutionRef.',
+      };
+    }
+    if (typeof rawRef !== 'object' || Array.isArray(rawRef)) {
+      return { kind: 'invalid', reason: 'originalExecutionRef must be a plain object.' };
+    }
+    const refRecord = rawRef as Record<string, unknown>;
+    const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
+    if (
+      refKeys.length !== 2 ||
+      typeof refRecord.executionId !== 'string' ||
+      refRecord.executionId.length === 0 ||
+      typeof refRecord.stepId !== 'string' ||
+      refRecord.stepId.length === 0
+    ) {
+      return {
+        kind: 'invalid',
+        reason: 'originalExecutionRef must contain exact non-empty executionId and stepId strings.',
+      };
+    }
+    executionId = refRecord.executionId;
+    stepId = refRecord.stepId;
   }
-  if (input.kind === 'image.build') {
-    return {
-      kind: 'invalid',
-      reason:
-        'Image build has no Core execution step definition and cannot bind originalExecutionRef.',
-    };
-  }
-  if (typeof rawRef !== 'object' || Array.isArray(rawRef)) {
-    return { kind: 'invalid', reason: 'originalExecutionRef must be a plain object.' };
-  }
-  const refRecord = rawRef as Record<string, unknown>;
-  const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
-  if (
-    refKeys.length !== 2 ||
-    typeof refRecord.executionId !== 'string' ||
-    refRecord.executionId.length === 0 ||
-    typeof refRecord.stepId !== 'string' ||
-    refRecord.stepId.length === 0
-  ) {
-    return {
-      kind: 'invalid',
-      reason: 'originalExecutionRef must contain exact non-empty executionId and stepId strings.',
-    };
-  }
-  const executionId = refRecord.executionId;
-  const stepId = refRecord.stepId;
   if (!hasControlExecution(db, executionId)) {
     return {
       kind: 'invalid',
@@ -586,10 +632,15 @@ function resolveCoreExecutionStepBinding(
         deploymentId: ready.deploymentId,
         physicalEpoch: ready.physicalEpoch,
       })}`;
-      if (!step.control.authorityRefs.includes(expectedTargetAuthority)) {
+      const expectedTargetBinding = `nanohost-target/v1:${ready.deploymentId}:${ready.targetId}:${ready.connectionGeneration}:${ready.physicalEpoch}`;
+      if (
+        !step.control.authorityRefs.includes(expectedTargetAuthority) ||
+        !step.control.authorityRefs.includes(expectedTargetBinding) ||
+        step.carriage.bindingRef !== expectedTargetBinding
+      ) {
         return {
           kind: 'invalid',
-          reason: `Core execution step (${executionId}/${stepId}) authorityRefs disagree with current authoritative Ready target/epoch.`,
+          reason: `Core execution step (${executionId}/${stepId}) authorityRefs disagree with current authoritative Ready target/epoch/generation (${expectedTargetBinding}).`,
         };
       }
     }
@@ -650,12 +701,19 @@ function resolveCoreExecutionStepBinding(
       reason: `Core sandbox allocation step (${executionId}/${stepId}) is missing attemptId.`,
     };
   }
+  let attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
   try {
-    requireSchedulerExecutionAttempt(db, step.control.attemptId);
+    attempt = requireSchedulerExecutionAttempt(db, step.control.attemptId);
   } catch {
     return {
       kind: 'invalid',
       reason: `Core sandbox allocation step (${executionId}/${stepId}) references missing scheduler execution attempt ${step.control.attemptId}.`,
+    };
+  }
+  if (input.requireOpen && attempt.phase !== 'open') {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) references non-open scheduler execution attempt ${step.control.attemptId} (${attempt.phase}).`,
     };
   }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
@@ -701,8 +759,7 @@ export function withdrawCancelledImageDesiredObject(
     },
     obligationHooks,
     null,
-    new Date().toISOString(),
-    null
+    new Date().toISOString()
   );
 }
 
@@ -1062,11 +1119,22 @@ export function createCoreHostObligationHooks(
         spec,
       });
       if (hasControlExecution(db, executionId)) {
+        if (!hasControlExecutionStep(db, executionId, stepId)) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Core Sandbox allocation root ${executionId} is missing its execution step (${stepId}).`
+          );
+        }
+        const root = readExecutionJournalRoot(db, {
+          owner: { kind: 'server' },
+          executionId,
+        });
         const retained = readExecutionJournalInvocation(db, {
           execution: { owner: { kind: 'server' }, executionId },
           stepId,
         });
         if (
+          root.definitionVersion !== CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION ||
           retained.control.definitionVersion !== CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION ||
           retained.control.fingerprint !== fingerprint ||
           retained.carriage.operation !== NANOHOST_SANDBOX_OBJECT_OPERATIONS[0] ||
@@ -1076,6 +1144,12 @@ export function createCoreHostObligationHooks(
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_spec_conflict',
             `Sandbox allocation decision ${executionId} conflicts with its original intent.`
+          );
+        }
+        if (root.phase === 'closed' || retained.state !== 'intent') {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Sandbox allocation decision ${executionId} is already settled (${root.phase}/${retained.state}) and cannot be re-admitted.`
           );
         }
         return { executionId, stepId };
@@ -1441,9 +1515,7 @@ export function createCoreHostObligationHooks(
         meta,
       });
       if (binding.kind === 'invalid') {
-        // Fail closed: a durable image.acquire step exists for this objectId but could not be
-        // cleanly bound to this target/meta; never treat the obligation as closed/absent.
-        return true;
+        throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', binding.reason);
       }
       return (
         binding.kind === 'bound' && binding.rootPhase !== 'closed' && binding.stepState === 'intent'
@@ -1590,7 +1662,12 @@ export function readCoreSandboxAllocationByCreateKey(
   const stepRow = drizzle(db.sqlite).get<{ step_id: string }>(
     sql`SELECT step_id FROM control_execution_steps WHERE execution_id = ${executionId} LIMIT 1`
   );
-  if (!stepRow) return null;
+  if (!stepRow) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Open Core Sandbox allocation root ${executionId} is missing its execution step.`
+    );
+  }
   const step = readExecutionJournalInvocation(db, {
     execution: { owner: { kind: 'server' }, executionId },
     stepId: stepRow.step_id,
@@ -1600,9 +1677,19 @@ export function readCoreSandboxAllocationByCreateKey(
   const sandboxBindingRef = step.control.inputRefs[2];
   const originPhysicalEpoch = step.control.inputRefs[3];
   const storedTargetId = step.control.inputRefs[6];
-  if (!incarnationId || !attemptId || !sandboxBindingRef || !originPhysicalEpoch) return null;
-  // B-P3 / D17 / D21: Stored target_id is required on the allocation step; never default to caller input.
-  if (typeof storedTargetId !== 'string' || storedTargetId.length === 0) return null;
+  if (
+    !incarnationId ||
+    !attemptId ||
+    !sandboxBindingRef ||
+    !originPhysicalEpoch ||
+    typeof storedTargetId !== 'string' ||
+    storedTargetId.length === 0
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Core Sandbox allocation step ${executionId}/${stepRow.step_id} has incomplete or corrupt inputRefs.`
+    );
+  }
   const targetId = storedTargetId;
   if (expectedTargetId !== undefined && targetId !== expectedTargetId) return null;
   const desired = readNanoHostDesiredObject(db.sqlite, targetId, incarnationId);
@@ -1653,7 +1740,6 @@ export function withdrawCoreOnlySandboxAllocationInDb(
   if (!existingAny || !existingAny.desired) {
     return { withdrawn: false, want: null };
   }
-  const desired = existingAny.desired;
   if (input.targetId !== undefined && existingAny.targetId !== input.targetId) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_spec_conflict',
@@ -1672,8 +1758,7 @@ export function withdrawCoreOnlySandboxAllocationInDb(
     },
     obligationHooks,
     null,
-    input.observedAt,
-    null
+    input.observedAt
   );
   if (advanced.kind === 'advance-want' && advanced.record === null) {
     throw new NanoHostDesiredObjectsRefusal(
