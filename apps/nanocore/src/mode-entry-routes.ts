@@ -3356,16 +3356,29 @@ export function createConversationService({
     actor: Actor,
     readSteer?: (
       target: import('./runtime/types.js').TaskSteerRunTarget
-    ) => import('./runtime/types.js').TaskSteerAvailability
+    ) =>
+      | import('./runtime/types.js').TaskSteerAvailability
+      | Promise<import('./runtime/types.js').TaskSteerAvailability>
   ) {
-    const resident =
+    const readResident = () =>
       input.threadId && coreDb
-        ? await getControlStoreWorkerClient().readNanoHostSnapshot(
+        ? getControlStoreWorkerClient().readNanoHostSnapshot(
             coreDb.dataRoot,
             'nanohost.resident-worker',
             [{ workspaceId: input.workspaceId, threadId: input.threadId }]
           )
         : null;
+    const initial = await readResident();
+    const active = initial?.state === 'ready' ? initial.value : null;
+    const observed =
+      active?.occupiedTurnId && active.threadId && readSteer
+        ? await readSteer({
+            workspaceId: input.workspaceId,
+            threadId: active.threadId,
+            turnId: active.occupiedTurnId,
+          })
+        : null;
+    const resident = observed ? await readResident() : initial;
     store.getWorkspace(input.workspaceId);
     return conversationTargetCatalog(
       store,
@@ -3373,7 +3386,12 @@ export function createConversationService({
       input.threadId ?? null,
       actor.userId,
       resident?.state === 'ready' ? resident.value : null,
-      readSteer
+      observed && resident?.state === 'ready' && isDeepStrictEqual(active, resident.value)
+        ? (target) =>
+            target.turnId === active?.occupiedTurnId
+              ? observed
+              : { availability: 'unavailable', reason: 'steer_target_stale' }
+        : undefined
     );
   }
 

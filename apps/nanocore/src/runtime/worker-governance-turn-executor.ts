@@ -5281,7 +5281,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Projects exact current ownership; the backend alone interprets its adopted live adapter pin. */
-  public readSteerAvailability(store: FsStore, target: TaskSteerRunTarget): TaskSteerAvailability {
+  public async readSteerAvailability(
+    store: FsStore,
+    target: TaskSteerRunTarget
+  ): Promise<TaskSteerAvailability> {
     const unavailable = { availability: 'unavailable' as const, reason: 'steer_target_stale' };
     if (!this.coreDb || !this.workerControlGateway || !this.backend.readSteerAvailability)
       return { availability: 'unavailable', reason: 'steer_capability_unavailable' };
@@ -5318,6 +5321,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         attempts[0]!.inputRef !== packageSnapshotId
       )
         return unavailable;
+      const observed = await this.backend.readSteerAvailability(packageSnapshotId, target);
+      if (
+        !isDeepStrictEqual(session, readOccupiedWorker(this.coreDb, target)) ||
+        !isDeepStrictEqual(
+          snapshot,
+          this.workerControlGateway.getSessionSnapshot(packageSnapshotId)
+        ) ||
+        store.getTurnMetadata(target.workspaceId, target.threadId, target.turnId).status !==
+          'running' ||
+        !isDeepStrictEqual(
+          attempts,
+          listSchedulerExecutionAttemptsForTurn(this.coreDb, target).filter(
+            (attempt) => attempt.phase !== 'closed'
+          )
+        )
+      )
+        return unavailable;
       const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, target.workspaceId);
       try {
         const run = readTurnSandboxRun(db.sqlite, target);
@@ -5339,7 +5359,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       } finally {
         db.sqlite.close();
       }
-      return this.backend.readSteerAvailability(packageSnapshotId, target);
+      return observed;
     } catch {
       return unavailable;
     }

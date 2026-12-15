@@ -45,11 +45,11 @@ import {
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { bindServerWorkProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openWorkspaceReadDb, serverStoragePath } from './db.js';
+import { openServerOwnerReadConnection, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
-import { serverWorkProductScope } from './server-work-product-reads.js';
 import { readControlWorkObservations, readWorkObservations } from './work-observations.js';
 
 const observation = vi.hoisted(() => ({
@@ -313,6 +313,19 @@ it('keeps cold remote MCP and built-in Tool serving opens read-only while retain
   fence.assert();
 });
 
+/** Evidence reads stay off the serving-open fence. The worker reader is the challenged connection. */
+async function openUnobservedServerEvidence(dataRoot: string) {
+  const was = observation.active;
+  observation.active = false;
+  try {
+    return await openServerOwnerReadConnection(dataRoot, 'server-work', (identity) => {
+      if (!/^\d+:\d+$/.test(identity)) throw new Error('Server owner file identity is absent.');
+    });
+  } finally {
+    observation.active = was;
+  }
+}
+
 /** Reads the fixture's bounded capture through its product owner. */
 function readObservedRows(
   db: Parameters<typeof readWorkObservationBody>[0],
@@ -352,6 +365,10 @@ it('opens unborrowed Workspace and Server model capture as readers before native
     workspaceDbPath(f.dataRoot, f.workspace.id),
   ]);
   serverStore = await createTestServerWorkStore(f.coreDb);
+  const servingPath = serverStoragePath(f.dataRoot, 'server-work');
+  const servingSqlite = new Database(servingPath, { readonly: true, fileMustExist: true });
+  servingSqlite.pragma('query_only = ON');
+  bindServerWorkProductReadHandle(servingPath, servingSqlite).close();
   const expected: Array<{
     turn: typeof workspaceTurn | typeof serverTurn;
     rows: ReturnType<typeof readWorkObservations>;
@@ -381,10 +398,7 @@ it('opens unborrowed Workspace and Server model capture as readers before native
               ? {
                   scope: 'server-work' as const,
                   dataRoot: f.dataRoot,
-                  sqlite: new Database(serverWorkProductScope(f.dataRoot).path, {
-                    readonly: true,
-                    fileMustExist: true,
-                  }),
+                  sqlite: await openUnobservedServerEvidence(f.dataRoot),
                 }
               : context.workspaceDb;
           const rows = readObservedRows(db, turn);
@@ -421,10 +435,7 @@ it('opens unborrowed Workspace and Server model capture as readers before native
         ? {
             scope: 'server-work' as const,
             dataRoot: f.dataRoot,
-            sqlite: new Database(serverWorkProductScope(f.dataRoot).path, {
-              readonly: true,
-              fileMustExist: true,
-            }),
+            sqlite: await openUnobservedServerEvidence(f.dataRoot),
           }
         : openWorkspaceReadDb(f.dataRoot, f.workspace.id);
     try {

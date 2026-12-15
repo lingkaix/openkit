@@ -105,6 +105,18 @@ it.each(matrix)(
       expect(f.receipt()).toBeNull();
       return;
     }
+    // Contact 0 has not emitted. Claiming the local revision is a protocol fault (B-R3).
+    if (contact === 0) {
+      await expect(f.sync(seq, admitted.revision, status)).rejects.toMatchObject({
+        code: 'nanohost_object_protocol_fault',
+      });
+      expect(f.object(objectId)).toMatchObject({ contactLevel: 0, want: 'run' });
+      const settled = await f.storage.owner.readSnapshot('nanohost.image-settlement', {
+        requestId: objectId,
+      });
+      expect(settled).toMatchObject({ state: 'ready', value: null });
+      return;
+    }
     const reply = await f.sync(seq++, admitted.revision, status);
     const row = f.object(objectId)!;
     expect(row.contactLevel).toBe(2);

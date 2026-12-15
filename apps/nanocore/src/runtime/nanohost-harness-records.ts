@@ -37,7 +37,7 @@ import {
   hasCleanedParticipantWholeStopProof,
   readDurableOriginalCommitByKey,
 } from '../storage/lifecycle-commit-p03.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import type {
   bindIdleParticipantInTransaction,
@@ -1140,7 +1140,7 @@ export function fenceNanoHostSandboxRuntime(
 export function inspectNanoHostHarnessContinuity(
   coreDb: CoreDb,
   input: InspectNanoHostHarnessContinuityInput,
-  owner?: NanoHostHarnessDb
+  owner: NanoHostHarnessDb
 ): NanoHostHarnessContinuityInspection | null {
   requireIdentity(input.launchId, 'AgentSession');
   requireIdentity(input.threadId, 'Thread');
@@ -1242,7 +1242,7 @@ export function inspectNanoHostHarnessContinuity(
           readonly workspaceId: string;
         }
       | undefined;
-  const row = owner ? read(owner.sqlite) : requireNanoHostObservation(coreDb, read);
+  const row = read(owner.sqlite);
   if (!row) {
     if (hasActiveLease) {
       throw new Error('NanoHost AgentSession has a live lease without its durable binding.');
@@ -1502,28 +1502,41 @@ export function listNanoHostMeasuredHarnessIdentities(
     .filter((digest) => /^sha256:[0-9a-f]{64}$/.test(digest));
 }
 
-/**
- * Prepares exact native identity after serialization and before native child admission.
- * This owner reads current lineage without SQL writes. Raw credentials stay transient.
- */
-export function prepareNanoHostHarnessOperation(
-  coreDb: CoreDb,
-  input: PrepareNanoHostHarnessOperationInput,
-  owner?: NanoHostHarnessDb
-): PreparedNanoHostHarnessOperation {
-  const body = requireHarnessOperationBody(input.operation, input.body);
-  const inspect = (sqlite: NanoHostHarnessDb['sqlite']) => {
-    const native = { sqlite };
-    const harness = requireHarness(native, input.harnessInstanceId);
-    if (input.operation === 'turn.steer') {
-      if (!['idle', 'settled'].includes(harness.operation_state))
-        throw new Error('NanoHost Harness steer slot is busy.');
-      requireConsumedHarnessResult(coreDb, harness);
-    }
-    requireOperationLineage(coreDb, harness, input.operation, body, native);
-    return harness;
+/** Only normalized command fields cross the worker boundary, never generated credentials. */
+export function harnessSlotRequest(input: PrepareNanoHostHarnessOperationInput) {
+  return {
+    harnessInstanceId: input.harnessInstanceId,
+    operation: input.operation,
+    body: requireHarnessOperationBody(input.operation, input.body),
   };
-  const harness = owner ? inspect(owner.sqlite) : requireNanoHostObservation(coreDb, inspect);
+}
+
+/** Read the current sequence and lineage in the paired Core/Native snapshot. */
+export function readNanoHostHarnessSlot(
+  coreDb: CoreDb,
+  owner: NanoHostHarnessDb,
+  input: ReturnType<typeof harnessSlotRequest>
+) {
+  const body = requireHarnessOperationBody(input.operation, input.body);
+  const harness = requireHarness(owner, input.harnessInstanceId);
+  if (input.operation === 'turn.steer') {
+    if (!['idle', 'settled'].includes(harness.operation_state))
+      throw new Error('NanoHost Harness steer slot is busy.');
+    requireConsumedHarnessResult(coreDb, harness);
+  }
+  requireOperationLineage(coreDb, harness, input.operation, body, owner);
+  const { harness_instance_id, harness_binding_ref, next_sequence } = harness;
+  return { harness_instance_id, harness_binding_ref, next_sequence };
+}
+
+/** Materialize transient credentials only in the process that carries the command. */
+export function prepareNanoHostHarnessOperation(
+  input: PrepareNanoHostHarnessOperationInput,
+  harness: ReturnType<typeof readNanoHostHarnessSlot>
+): PreparedNanoHostHarnessOperation {
+  if (harness.harness_instance_id !== input.harnessInstanceId)
+    throw new Error('NanoHost Harness slot changed.');
+  const body = requireHarnessOperationBody(input.operation, input.body);
   let wireBody = body;
   if (input.operation === 'turn.start') {
     const token = input.routeToken ?? (() => randomBytes(32).toString('base64url'));
@@ -3143,7 +3156,7 @@ function redactHarnessWireBody(
 
 /** Derives identity from current binding, exact sequence and redacted instruction. */
 function harnessOperationId(
-  harness: HarnessRow,
+  harness: Pick<HarnessRow, 'harness_binding_ref'>,
   operation: NanoHostHarnessOperation,
   sequence: number,
   body: Readonly<Record<string, unknown>>
@@ -3327,14 +3340,13 @@ function idleHarnessConsumptionKey(harness: HarnessRow, result: NanoHostHarnessR
 
 /** Captures the existing exact Core receiver before its original close is queued. */
 export function readNanoHostHarnessCloseReceiver(
-  coreDb: CoreDb,
+  owner: NanoHostHarnessDb,
   input: {
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
     readonly launchId: string;
     readonly harnessHandleId: string;
-  },
-  owner?: NanoHostHarnessDb
+  }
 ): { readonly workspaceId: string; readonly threadId: string } {
   const command = requireDurableHarnessBody('session.close', {
     launchId: input.launchId,
@@ -3346,7 +3358,7 @@ export function readNanoHostHarnessCloseReceiver(
       throw new Error('NanoHost close receiver Harness binding conflicts.');
     return readHarnessConsumerContext(owner, harness, command);
   };
-  return owner ? read(owner) : requireNanoHostObservation(coreDb, (sqlite) => read({ sqlite }));
+  return read(owner);
 }
 
 /** Reads exact Workspace/Thread context before session.close removes the binding. */
@@ -4025,7 +4037,7 @@ function readConsumedNanoHostSessionOpen(
 export function readConsumedNanoHostHarnessResult(
   coreDb: CoreDb,
   result: NanoHostHarnessResult,
-  owner?: NanoHostHarnessDb
+  owner: NanoHostHarnessDb
 ): {
   readonly operations: readonly NanoHostHarnessOperation[];
   readonly receiver: { readonly workspaceId: string; readonly threadId: string } | null;
@@ -4035,15 +4047,11 @@ export function readConsumedNanoHostHarnessResult(
   } | null;
 } | null {
   const incoming = HarnessResultEnvelopeReaderSchema.parse(result);
-  const harness = owner
-    ? requireHarness(owner, incoming.harnessInstanceId)
-    : requireNanoHostObservation(coreDb, (sqlite) =>
-        requireHarness({ sqlite }, incoming.harnessInstanceId)
-      );
+  const harness = requireHarness(owner, incoming.harnessInstanceId);
   const receipt = readRetainedHarnessResult(harness);
   if (
     !receipt ||
-    ((!owner || !receipt.retained.preBindReceipt) &&
+    (!receipt.retained.preBindReceipt &&
       readCoreHarnessConsumption(coreDb, {
         harnessBindingRef: harness.harness_binding_ref,
         operationId: receipt.result.operationId,

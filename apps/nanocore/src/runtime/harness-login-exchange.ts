@@ -92,7 +92,7 @@ export function createHarnessLoginExchange(input: {
         const recheckObservation = async () => {
           request.signal.throwIfAborted();
           await authenticated.recheck();
-          const completed = input.runtime.readCompletedHarnessLoginSupply(context);
+          const completed = await input.runtime.readCompletedHarnessLoginSupply(context);
           if (
             completed.receiptId !== command.receiptId ||
             completed.materialGeneration !== command.materialGeneration ||

@@ -138,7 +138,6 @@ export type ReadCreateReceiptRecovery = (input: {
     readonly targetId: string;
   };
   readonly currentPhysicalEpoch: string;
-  readonly readNative: <Value>(read: (sqlite: import('better-sqlite3').Database) => Value) => Value;
   readonly retained: ReadonlyArray<{ readonly requestId: string; readonly attemptId?: string }>;
   /** A late result may recover this exact original only; never discover other attempts. */
   readonly exactRequestId?: string;

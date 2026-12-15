@@ -63,7 +63,9 @@ it.each(['INSERT ON host_native_handoff_outbox', 'UPDATE OF state ON control_exe
     const f = await open();
     const a = await acquire(f);
     const admitted = await a.send();
-    await shortCore(f, event, () => f.sync(1, admitted.revision, succeeded));
+    const emitted = await f.sync(1, 0);
+    expect(emitted.revision).toBe(admitted.revision);
+    await shortCore(f, event, () => f.sync(2, emitted.revision, succeeded));
     expect(f.receipt()).toBeNull();
     expect(a.steps()).toMatchObject([{ state: 'intent' }]);
   }
@@ -72,10 +74,12 @@ it.each(['INSERT ON host_native_handoff_outbox', 'UPDATE OF state ON control_exe
 it('[B-3] a short final blob delete rolls back cursor, closure, revision and receipt', async () => {
   const f = await open();
   const admitted = await build(f);
-  const reply = await f.sync(1, admitted.revision, succeeded);
-  const sent = await f.sync(2, reply.revision, succeeded);
+  const emitted = await f.sync(1, 0);
+  expect(emitted.revision).toBe(admitted.revision);
+  const reply = await f.sync(2, emitted.revision, succeeded);
+  const sent = await f.sync(3, reply.revision, succeeded);
   expect(sent.objects).toMatchObject([{ id: objectId, want: 'forget' }]);
-  await shortCore(f, 'DELETE ON host_object_blobs', () => f.sync(3, sent.revision));
+  await shortCore(f, 'DELETE ON host_object_blobs', () => f.sync(4, sent.revision));
 });
 
 it('[B-3] short Native settlement leaves Native unchanged and the earlier Core decision pending', async () => {
@@ -152,20 +156,16 @@ it('[B-3] closing one tombstone must not even attempt a delete of a shared blob'
       'SELECT digest,byte_length AS byteLength,content_base64 AS contentBase64 FROM host_object_blobs'
     )
     .get() as { digest: string; byteLength: number; contentBase64: string };
-  const revision = await f.exchange.upsertDesiredObject(
-    targetId,
-    object,
-    row.settlementMeta!,
-    blob
-  );
+  await f.exchange.upsertDesiredObject(targetId, object, row.settlementMeta!, blob);
   const live = { kind: 'image', id: sibling, phase: 'queued', waitsFor: [] };
-  const reply = await f.sync(1, revision, succeeded, live);
-  const sent = await f.sync(2, reply.revision, succeeded, live);
+  const emitted = await f.sync(1, 0);
+  const reply = await f.sync(2, emitted.revision, succeeded, live);
+  const sent = await f.sync(3, reply.revision, succeeded, live);
   expect(sent.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
   const event = ['DELETE ON host_object_blobs'];
   const count = countWrites(db, event);
   try {
-    const remaining = await f.sync(3, sent.revision, live);
+    const remaining = await f.sync(4, sent.revision, live);
     expect(remaining.objects).toStrictEqual([object]);
     expect(count()).toBe(0);
     expect(db.prepare('SELECT digest FROM host_object_blobs').pluck().all()).toEqual([blob.digest]);

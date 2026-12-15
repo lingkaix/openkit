@@ -413,7 +413,11 @@ describe('runtime config loading and reload planning', () => {
     writeServerConfig(dataRoot, '{ invalid unrelated Server');
     writeWorkspaceConfig(dataRoot, sibling, '{ invalid unrelated Workspace');
     writeFileSync(join(dataRoot, 'config', 'agents', 'runtime.agent.jsonc'), '{ invalid Agent');
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target, () => []);
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target,
+      () => []
+    );
     if (frozen.status !== 'frozen') throw new Error('Expected the target freeze.');
     refuseScope(dataRoot, { scope: 'workspace', id: target, check: 'recovery' });
     const after = manager.reloadRecoveredWorkspace(target, frozen);
@@ -469,7 +473,7 @@ describe('runtime config loading and reload planning', () => {
     frozen.release();
   });
 
-  it('retains the exact loaded snapshot when recovered Workspace input is invalid or required input is missing', () => {
+  it('retains the exact loaded snapshot when recovered Workspace input is invalid or required input is missing', async () => {
     const dataRoot = createDataRoot();
     const target = 'ws_00000000-0000-7000-8000-000000000001';
     writeWorkspaceConfig(dataRoot, target, '{"schemaVersion":1,"workspace":{"name":"Before"}}');
@@ -477,7 +481,11 @@ describe('runtime config loading and reload planning', () => {
     writeWorkspaceMcpServers(dataRoot, target, '{"schemaVersion":1,"servers":[]}');
     const manager = createRuntimeConfigManager({ dataRoot });
     const before = manager.current();
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target, () => []);
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target,
+      () => []
+    );
     if (frozen.status !== 'frozen') throw new Error('Expected the target freeze.');
     for (const relativePath of [
       'config/workspace.jsonc',
@@ -497,7 +505,7 @@ describe('runtime config loading and reload planning', () => {
     frozen.release();
   });
 
-  it('removes absent optional target entries only and rejects foreign or stale recovery freezes', () => {
+  it('removes absent optional target entries only and rejects foreign or stale recovery freezes', async () => {
     const dataRoot = createDataRoot();
     const target = 'ws_00000000-0000-7000-8000-000000000001';
     const sibling = 'ws_00000000-0000-7000-8000-000000000002';
@@ -512,8 +520,12 @@ describe('runtime config loading and reload planning', () => {
     }
     const manager = createRuntimeConfigManager({ dataRoot });
     const before = manager.current();
-    const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, target, () => []);
-    const foreign = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
+      dataRoot,
+      target,
+      () => []
+    );
+    const foreign = await getControlStoreWorkerClient().tryFreezeWorkspace(
       join(dataRoot, 'foreign-native-scope'),
       target,
       () => []

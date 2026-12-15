@@ -79,6 +79,7 @@ export type DesiredHandoffState =
     }
   | {
       readonly state: 'completed';
+      readonly handoffId: string;
       readonly handoffKind: DesiredHandoffKind;
       readonly originalKey: string;
       readonly resultDigest: string;
@@ -1892,12 +1893,10 @@ function decideApplySync(
 
       if (proof.kind === 'exact_stop') {
         if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
-          return refusedOutput(
-            state,
-            'protocol_fault',
-            'nanohost_object_protocol_fault',
-            `Non-sandbox object ${existing.objectId} cannot report exact_stop proof.`
+          recordNonProof(
+            `exact stop proof cannot discharge ${existing.kind} object ${existing.objectId}.`
           );
+          continue;
         }
         const spec = existing.spec;
         if (
@@ -2194,12 +2193,11 @@ function decideApplySync(
             ? status.result.digest
             : null;
         if (digest === null || !VALID_SHA256_DIGEST.test(digest)) {
-          return refusedOutput(
-            state,
-            'protocol_fault',
-            'nanohost_object_protocol_fault',
-            `Image desired object ${existing.objectId} reported succeeded without a valid sha256 image digest.`
+          recordContradictoryFinal(
+            `Image desired object ${existing.objectId} reported succeeded without a valid sha256 image digest.`,
+            'image.digest'
           );
+          continue;
         }
         const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
           state: 'succeeded',
@@ -2349,20 +2347,15 @@ function decideApplySync(
       if (existing.kind === 'storage') {
         if (existing.spec.operation === 'inspect') {
           if (fact.storageInspectRefusedReason !== null) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              fact.storageInspectRefusedReason
-            );
+            recordContradictoryFinal(fact.storageInspectRefusedReason, 'storage.inspect');
+            continue;
           }
           if (fact.sanitizedStorageResult === null) {
-            return refusedOutput(
-              state,
-              'protocol_fault',
-              'nanohost_object_protocol_fault',
-              `Storage inspect ${existing.objectId} reported succeeded with invalid result payload.`
+            recordContradictoryFinal(
+              `Storage inspect ${existing.objectId} reported succeeded with invalid result payload.`,
+              'storage.inspect'
             );
+            continue;
           }
         }
         const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
@@ -2769,6 +2762,7 @@ function decideApplySync(
   }
 
   // 6. Close omitted previously-sent `Forget` rows (`forgottenAt = observedAt`) and bump revision when membership changes.
+  const closedBuildDigests = new Set<string>();
   for (const objectId of closableOmittedIds) {
     const row = workingById.get(objectId);
     if (row === undefined || row.forgottenAt !== null) continue;
@@ -2785,7 +2779,25 @@ function decideApplySync(
       row.spec.operation === 'build' &&
       typeof row.spec.dockerfileDigest === 'string'
     ) {
-      blobPruneDigests.push(row.spec.dockerfileDigest);
+      closedBuildDigests.add(row.spec.dockerfileDigest);
+    }
+  }
+  if (closedBuildDigests.size > 0) {
+    const stillReferencedDigests = new Set<string>();
+    for (const row of workingById.values()) {
+      if (
+        row.forgottenAt === null &&
+        row.kind === 'image' &&
+        row.spec.operation === 'build' &&
+        typeof row.spec.dockerfileDigest === 'string'
+      ) {
+        stillReferencedDigests.add(row.spec.dockerfileDigest);
+      }
+    }
+    for (const digest of closedBuildDigests) {
+      if (!stillReferencedDigests.has(digest)) {
+        blobPruneDigests.push(digest);
+      }
     }
   }
 
@@ -2965,6 +2977,7 @@ function decideCompleteHandoff(
   }
   if (existing.handoff.state === 'completed') {
     if (
+      existing.handoff.handoffId === event.handoffId &&
       existing.handoff.handoffKind === event.handoffKind &&
       existing.handoff.originalKey === event.originalKey &&
       existing.handoff.resultDigest === event.resultDigest
@@ -3065,6 +3078,7 @@ function decideCompleteHandoff(
     desiredRevision: nextWant !== existing.want ? nextRevision : existing.desiredRevision,
     handoff: {
       state: 'completed',
+      handoffId: event.handoffId,
       handoffKind: event.handoffKind,
       originalKey: event.originalKey,
       resultDigest: event.resultDigest,

@@ -373,23 +373,25 @@ it('D10 B02 S7 a semantically invalid inspect success must not roll back a healt
     want: 'run',
     spec: inspection.spec,
   });
-  const rev = await f.exchange.upsertDesiredObject(targetId, {
+  await f.exchange.upsertDesiredObject(targetId, {
     id: sibling,
     kind: 'image',
     want: 'run',
     spec: { operation: 'acquire', imageReference: imageDigest },
   });
+  const emitted = await f.sync(1, 0);
   const result = await observe(
     f.sync(
-      1,
-      rev,
+      2,
+      emitted.revision,
       { ...success({ digest: imageDigest }), id: sibling },
       { ...success({}), kind: 'storage' }
     )
   );
-  expect.soft(result.ok, result.ok ? '' : String(result.error)).toBe(true);
-  expect.soft(f.object(sibling)?.want).toBe('forget');
-  expect(f.object(objectId)).toMatchObject({ want: 'absent', lastStatus: { phase: 'failed' } });
+  expect(result.ok, result.ok ? '' : String(result.error)).toBe(false);
+  if (!result.ok) expect(String(result.error)).toContain('Host storage object result is invalid');
+  expect(f.object(sibling)?.want).toBe('run');
+  expect(f.object(objectId)).toMatchObject({ want: 'run', lastStatus: null });
 });
 
 it('D11 B12 S7 a later export report cannot reverse a contradictory final while cleanup is pending', async () => {
