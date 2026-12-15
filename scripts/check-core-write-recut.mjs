@@ -565,72 +565,142 @@ function withinFunction(node, name) {
 
 // Register the owners, not individual violations. Check every source, including
 // modules newly introduced between an owner and its callers.
-function checkedForget(node) {
-  const condition = node.initializer.condition.getText();
-  const branch = inside(node, ts.isCaseClause)?.expression.text;
-  if (branch === 'complete-handoff') {
-    const body = inside(node, ts.isBlock)?.getText() ?? '';
+function guardedForget(node) {
+  const choice = node.initializer;
+  if (
+    !ts.isConditionalExpression(choice) ||
+    choice.condition.getText() !== 'forgettable' ||
+    choice.whenTrue.text !== 'forget'
+  )
+    return false;
+  const block = inside(node, ts.isBlock);
+  const gate = block?.statements
+    .flatMap((s) => (ts.isVariableStatement(s) ? [...s.declarationList.declarations] : []))
+    .find((d) => d.pos < node.pos && d.name.getText() === 'forgettable')?.initializer;
+  if (
+    !gate ||
+    !isCallTo(gate, 'canDischargeToForget') ||
+    gate.arguments.length !== 1 ||
+    !ts.isObjectLiteralExpression(gate.arguments[0])
+  )
+    return false;
+  const fields = new Map(
+    gate.arguments[0].properties.map((p) => [
+      p.name?.text,
+      p.initializer?.getText() ?? p.name?.text,
+    ])
+  );
+  if (
+    fields.get('want') !== 'existing.want' ||
+    !['existing.obligations', 'nextObligations', 'allObligations'].includes(
+      fields.get('obligations')
+    )
+  )
+    return false;
+  const pending = fields.get('hasPendingHandoff');
+  const release = fields.get('releaseProofVerified');
+  if (withinFunction(node, 'decideCompleteHandoff')) {
+    const scope = block.getText();
     return (
-      condition === 'canForget' &&
-      body.includes('!hasOpenDuty && releaseSatisfied') &&
-      body.includes('existing.releaseProved === true') &&
-      body.includes('handoff: completedHandoff')
+      pending === 'remainingOtherPending' &&
+      release === 'releaseProofVerified' &&
+      scope.includes('state.pendingOutbox.some(') &&
+      scope.includes("existing.lastStatus.phase === 'absent'") &&
+      scope.includes('existing.meta.retainedExactStopProof !== null')
     );
   }
-  if (!['sync-report', 'qualify-epoch-closure'].includes(branch)) return false;
-  const proof = node.parent.properties
-    .find((p) => p.name?.text === 'releaseProved')
-    ?.initializer?.getText();
-  const block = inside(
-    node,
-    (n) =>
-      ts.isBlock(n) &&
-      n.statements.some(
-        (s) =>
-          ts.isVariableStatement(s) &&
-          s.declarationList.declarations.some((d) => d.name.getText() === condition)
-      )
-  );
-  if (condition === 'normalNonWithdrawn')
-    return (
-      branch === 'sync-report' &&
-      proof === 'false' &&
-      block?.parent &&
-      ts.isIfStatement(block.parent) &&
-      block.parent.expression.getText() === "status.phase === 'succeeded'" &&
-      block.getText().includes("normalNonWithdrawn = existing.want === 'run'") &&
-      node.parent.properties.some(
-        (p) => p.name?.text === 'stepOutcome' && p.initializer?.getText() === 'successOutcome'
-      ) &&
-      node.parent.properties.some(
-        (p) => p.name?.text === 'obligations' && p.initializer?.getText() === 'nextObligations'
-      )
+  if (!withinFunction(node, 'decideApplySync')) return false;
+  const phase = (value) =>
+    inside(
+      node,
+      (n) => ts.isIfStatement(n) && n.expression.getText() === `status.phase === '${value}'`
     );
   return (
-    condition === 'canForget' &&
-    proof === 'true' &&
-    block?.getText().includes("existing.handoff.state !== 'pending'")
+    (phase('absent') &&
+      pending === 'hasPending' &&
+      release === 'true' &&
+      inside(
+        node,
+        (n) =>
+          ts.isIfStatement(n) &&
+          /^proof\.kind === '(never_started|exact_stop|epoch_replacement)'/.test(
+            n.expression.getText()
+          )
+      )) ||
+    (phase('succeeded') &&
+      pending === 'false' &&
+      release === 'false' &&
+      fields.get('lastStatus') === 'status')
   );
 }
 
+function checkedOmission(node) {
+  if (withinFunction(node, 'toStoredRecord'))
+    return node.initializer.getText() === 'rec.forgottenAt';
+  const fn = withinFunction(node, 'decideApplySync');
+  if (
+    !fn ||
+    node.initializer.getText() !== 'observedAt' ||
+    !inside(node, (n) => ts.isForOfStatement(n) && n.expression.getText() === 'closableOmittedIds')
+  )
+    return false;
+  const prefix = fn
+    .getText()
+    .slice(0, node.getStart() - fn.getStart())
+    .replace(/\s+/g, ' ');
+  return (
+    prefix.includes(
+      'const reported = reportedById.get(row.objectId); if (reported !== undefined) {'
+    ) &&
+    prefix.includes(
+      "continue; } const forgetWasSent = row.want === 'forget' && row.meta.forgetSentRevision !== null && row.meta.forgetSentRevision >= row.desiredRevision && row.meta.forgetSentRevision <= inventory.appliedRevision; if (forgetWasSent) { closableOmittedIds.add(row.objectId);"
+    ) &&
+    prefix.split('closableOmittedIds.add(').length === 2
+  );
+}
 function checkAuthority(path, node, report) {
+  if (
+    ts.isIdentifier(node) &&
+    node.text === 'registerScopeLifetime' &&
+    path !== 'storage/db.ts' &&
+    path !== 'storage/main-read-handles.ts'
+  )
+    report('A2iii', node, 'only the scope constructor may register a lifetime');
+  if (
+    path === decide &&
+    ts.isVariableDeclaration(node) &&
+    node.initializer?.getText().includes("'forget'") &&
+    node.name.getText() === 'nextWant' &&
+    !guardedForget(node)
+  )
+    report('B-2', node, 'Forget choice bypasses closed release authority');
+  if (
+    path === decide &&
+    ts.isFunctionDeclaration(node) &&
+    node.name?.text === 'canDischargeToForget'
+  ) {
+    const body = node.body.getText().replace(/\s+/g, ' ');
+    if (
+      !body.startsWith(
+        '{ if (input.hasPendingHandoff) return false; if (input.awaitsAttachedStorageDelete) return false; if (input.obligations.some((o) => o.open)) return false;'
+      ) ||
+      !body.includes("input.want === 'run' &&") ||
+      !body.includes("input.lastStatus.phase === 'succeeded'") ||
+      !body.endsWith('return input.releaseProofVerified; }')
+    )
+      report(
+        'B-2',
+        node,
+        'Forget gate must require release or normal success and no remaining duty or handoff'
+      );
+  }
   if (
     path === decide &&
     ts.isPropertyAssignment(node) &&
     node.name.getText() === 'forgottenAt' &&
     !['null', 'existing.forgottenAt'].includes(node.initializer.getText())
   ) {
-    const omission = inside(
-      node,
-      (n) => ts.isIfStatement(n) && n.expression.getText() === 'event.status === null'
-    );
-    const gate = inside(node, ts.isIfStatement)?.expression.getText();
-    if (
-      !omission ||
-      !gate?.includes("existing.want === 'forget'") ||
-      !gate.includes('existing.forgetSentRevision >= existing.desiredRevision') ||
-      !gate.includes('event.appliedDesiredRevision >= existing.forgetSentRevision')
-    )
+    if (!checkedOmission(node))
       report('B-2', node, 'closure requires sent and applied Forget followed by omission');
   }
   if (ts.isCallExpression(node)) {
@@ -756,9 +826,12 @@ function checkAuthority(path, node, report) {
         !(
           (args.length === 1 && args[0].getText() === 'decision') ||
           (args.length === 2 &&
-            withinFunction(node, 'commitDesiredObjectBatchInTx') &&
-            args[0].getText() === 'orm' &&
-            args[1].getText() === 'decision')
+            withinFunction(node, 'runDesiredTransaction') &&
+            args[0].getText() === 'sqlite' &&
+            args[1].getText() === 'decision' &&
+            inside(node, ts.isBlock)
+              ?.getText()
+              .includes('const decision = decideDesiredObjectTransition(state, event);'))
         )
       )
         report('B-1', node, 'unauthorized decision apply or extra patch');
@@ -797,12 +870,25 @@ function checkAuthority(path, node, report) {
   ) {
     const fn = withinFunction(node, 'reconcileNativeHandoffOutboxInner');
     const before = fn && fn.getText().slice(0, node.getStart() - fn.getStart());
+    const reply = withinFunction(node, 'decideCompleteHandoff');
+    const proof = reply && reply.getText().slice(0, node.getStart() - reply.getStart());
+    const verifiedReply =
+      path === decide &&
+      node.parent.parent.name?.text === 'reply' &&
+      proof &&
+      [
+        "event.receiverDecision === 'pending'",
+        "event.receiverDecision === 'refused'",
+        "event.handoffKind === 'image-prepared' && !event.stepTerminalVerified",
+        "kind: 'complete', handoffId: event.handoffId",
+      ].every((term) => proof.includes(term));
     if (
-      path !== desired ||
-      !before ||
-      !['verifyNativeHandoffReceipt', 'isBoundCoreExecutionStepTerminal'].every((x) =>
-        before.includes(x)
-      )
+      !verifiedReply &&
+      (path !== desired ||
+        !before ||
+        !['verifyNativeHandoffReceipt', 'isBoundCoreExecutionStepTerminal'].every((x) =>
+          before.includes(x)
+        ))
     )
       report('B-5', node, 'completion without Native and Core verification');
   }
@@ -903,16 +989,15 @@ function checkAuthority(path, node, report) {
     if (
       path !== decide ||
       !(
-        (withinFunction(node, 'decideDesiredObjectTransitionCore') &&
-          (ts.isConditionalExpression(node.initializer)
-            ? checkedForget(node)
-            : inside(
-                node,
-                (n) =>
-                  ts.isIfStatement(n) &&
-                  /contactLevel === 0/.test(n.expression.getText()) &&
-                  n.expression.getText().includes("handoff.state !== 'pending'")
-              ))) ||
+        (withinFunction(node, 'decideWithdrawRecord') &&
+          inside(
+            node,
+            (n) =>
+              ts.isIfStatement(n) &&
+              n.expression.getText() ===
+                "existing.contactLevel === 0 && existing.handoff.state !== 'pending'" &&
+              n.thenStatement.getText().includes('closeOpenObligations(')
+          )) ||
         (fn &&
           ['releaseProof', 'hasBlockingDuty', 'pendingNativeHandoff'].every((p) =>
             fn.getText().includes(p)

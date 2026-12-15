@@ -2519,10 +2519,13 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             schedule: runtimeConfig().openKitConfig.knowledgeMaintenance?.schedule,
           },
         ],
-        listTurns: () =>
-          sharedStore
-            .listServerThreads()
-            .flatMap((thread) => sharedStore.listServerThreadTurns(thread.id))
+        listTurns: async () => {
+          const threads = await sharedStore.listServerThreads();
+          const turns = await Promise.all(
+            threads.map((thread) => sharedStore.listServerThreadTurns(thread.id))
+          );
+          return turns
+            .flat()
             .filter((turn) => turn.startedAt !== null)
             .map((turn) => ({
               startedAt: turn.startedAt!,
@@ -2537,7 +2540,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                       : ('request' as const),
                 },
               },
-            })),
+            }));
+        },
         prepare: async (_scope, startedAt) => {
           const requestActor = currentServerMaintenanceActor(
             coreDb,

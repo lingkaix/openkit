@@ -441,6 +441,7 @@ export interface BoundedSnapshotReadRequest<
   readonly databaseKey: string;
   readonly expectedOpeningGeneration: OpeningGeneration;
   readonly queryName: QueryName;
+  readonly userScope?: { readonly dataRoot: string; readonly userId: string };
   readonly params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>;
   readonly deadline: AbsoluteMonotonicDeadline;
 }

@@ -307,6 +307,7 @@ import {
   mutateAdmittedTestNanoHost,
   mutateStoppedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedNanoHostAggregate,
   readAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
   readStoppedTestNanoHost,
@@ -685,6 +686,46 @@ async function createFactoryCoreDb() {
       createTestAgentSetup({ imageRef: `sha256:${digit.repeat(64)}` }).manifest
     );
   return coreDb;
+}
+
+/** Reads one storage binding through the admitted owner's named snapshot. */
+async function readFactoryStorageBinding(
+  coreDb: ReturnType<typeof openCoreDb>,
+  storageRef: string
+) {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.storage-binding-by-ref', { storageRef });
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
+}
+
+/** Reads the workspace storage ledger through the admitted owner's named snapshot. */
+async function readFactoryWorkspaceBindings(
+  coreDb: ReturnType<typeof openCoreDb>,
+  workspaceId: string
+) {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.worker-storage-binding', { workspaceId });
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
 }
 
 // Collection runs in worker threads without the control-store client; seed once before the cases.
@@ -7050,11 +7091,10 @@ describe('createConfiguredTurnExecutor', () => {
         return { entry, attemptId, launchId, candidateLaunchId: launchId };
       };
       const occupancy = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            'SELECT COUNT(*) AS count, SUM(active_turn_count) AS active FROM harness_instance_records'
-          )
-          .get());
+        readAdmittedNanoHostAggregate<{ count: number; active: number }>(
+          coreDb,
+          'SELECT COUNT(*) AS count, SUM(active_turn_count) AS active FROM harness_instance_records'
+        );
       const physicalEffects = () =>
         native.effects.filter((e) => e.kind === 'bridge.close' || e.kind === 'sandbox.delete');
       try {
@@ -7078,11 +7118,10 @@ describe('createConfiguredTurnExecutor', () => {
         const first = cohort[0]!;
         expect(occupancy()).toEqual({ count: 1, active: 1 });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare(
-              'SELECT COUNT(*) AS count, MAX(max_active_turns) AS capacity FROM sandbox_runtime_records'
-            )
-            .get())
+          readAdmittedNanoHostAggregate<{ count: number; capacity: number }>(
+            coreDb,
+            'SELECT COUNT(*) AS count, MAX(max_active_turns) AS capacity FROM sandbox_runtime_records'
+          )
         ).toEqual({ count: 1, capacity: bound });
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -19412,10 +19451,10 @@ describe('createConfiguredTurnExecutor', () => {
       await publishFactoryAdmission(store, entry);
       return entry;
     };
-    const selected = (storageRef: string, reuseWorkSlotRef?: string) => ({
+    const selected = async (storageRef: string, reuseWorkSlotRef?: string) => ({
       kind: 'selected' as const,
       storageRef,
-      expectedRevision: readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }))!.revision,
+      expectedRevision: (await readFactoryStorageBinding(coreDb, storageRef))!.revision,
       reuseWorkSlotRef,
       purpose: 'work' as const,
       goalId: null,
@@ -19453,10 +19492,7 @@ describe('createConfiguredTurnExecutor', () => {
       code: string
     ) => {
       const entry = await entryFor(label, threadId, choice);
-      const retained = readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, {
-        workspaceId,
-        authorizeContributor: () => true,
-      }));
+      const retained = await readFactoryWorkspaceBindings(coreDb, workspaceId);
       const prior = threadProof(coreDb, entry);
       const before = [native.effects.length, commands.mock.calls.length];
       const launchesBefore = native.executor.launches;
@@ -19473,9 +19509,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(refusedTurn.status).toBe('failed');
       expect(refusedTurn.error).not.toBeNull();
       expect([native.effects.length, commands.mock.calls.length]).toEqual(before);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, { workspaceId, authorizeContributor: () => true }))
-      ).toEqual(retained);
+      expect(await readFactoryWorkspaceBindings(coreDb, workspaceId)).toEqual(retained);
       expect(threadProof(coreDb, entry)).toEqual(prior);
       expect(readPublishedTurnRun(workspaceDb.sqlite,entry)).toBeNull();
     };
@@ -19487,7 +19521,7 @@ describe('createConfiguredTurnExecutor', () => {
       const workSlotRef = workerStorageDefaultWorkSlotRef(workspaceId, p);
       expect(original.workSlotRef).toBe(workSlotRef);
       const peer = await thread('peer');
-      const peerChoice = selected(original.storageRef, workSlotRef);
+      const peerChoice = await selected(original.storageRef, workSlotRef);
       await refuse(
         'peer_stale',
         peer,
@@ -19515,7 +19549,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(native.effects.filter((e) => e.kind === 'sandbox.create')).toHaveLength(1);
       expect(native.effects.filter((e) => e.kind === 'sandbox.delete')).toHaveLength(0);
       expect(commands.mock.calls.filter(([c]) => c.operation === 'session.open')).toHaveLength(1);
-      const peerEntry = await entryFor('peer', peer, selected(original.storageRef));
+      const peerEntry = await entryFor('peer', peer, await selected(original.storageRef));
       const peerWork = await admit(peerEntry);
       let peerRelease: ReleaseCommand['input'] | undefined;
       const peerReleaseHook = observeRelease(peerWork.attempt.attemptId, async (command, send) => {
@@ -19529,7 +19563,8 @@ describe('createConfiguredTurnExecutor', () => {
       expect(peerSession.retainedStorage).toEqual({
         storageRef: original.storageRef,
         workSlotRef: peerSlot,
-        attachmentGeneration: readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!.attachmentGeneration,
+        attachmentGeneration: (await readFactoryStorageBinding(coreDb, original.storageRef))!
+          .attachmentGeneration,
       });
       // Under custody D2, a compatible peer Thread selecting the resident Volume reuses the warm Sandbox.
       expect(native.effects.filter((e) => e.kind === 'sandbox.create')).toHaveLength(1);
@@ -19543,14 +19578,15 @@ describe('createConfiguredTurnExecutor', () => {
       const completing = finish(qEntry, qWork);
       await Promise.race([released.promise, qWork.execution]);
       expect(attempts.requireSchedulerExecutionAttempt(coreDb, heldAttempt).phase).toBe('closing');
-      const qBinding = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite },
-        originalLaunch(coreDb,qWork.pkg.scope).retainedStorage
+      const qBinding = (await readFactoryStorageBinding(
+        coreDb,
+        originalLaunch(coreDb, qWork.pkg.scope).retainedStorage!.storageRef
       ))!;
       expect(qBinding.storageRef).not.toBe(original.storageRef);
-      const idleOriginal = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!;
+      const idleOriginal = (await readFactoryStorageBinding(coreDb, original.storageRef))!;
       expect(idleOriginal.state).toBe('idle');
       const r = await thread('r');
-      const other = await entryFor('other', r, selected(original.storageRef, workSlotRef));
+      const other = await entryFor('other', r, await selected(original.storageRef, workSlotRef));
       const beforeBusy = native.effects.length;
       const busyAttempt = testEntityId('attempt', 'shared_choice_busy');
       const busy = await runSchedulerDispatchLoop({
@@ -19572,17 +19608,15 @@ describe('createConfiguredTurnExecutor', () => {
       expect(pending.status).toBe('pending');
       expect(store.getTurnLineage(pending)?.launchId).toBeNull();
       expect(native.effects).toHaveLength(beforeBusy);
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))).toEqual(idleOriginal);
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, qBinding))).toEqual(qBinding);
+      expect(await readFactoryStorageBinding(coreDb, original.storageRef)).toEqual(idleOriginal);
+      expect(await readFactoryStorageBinding(coreDb, qBinding.storageRef)).toEqual(qBinding);
       proceed.resolve();
       await completing;
       const otherWork = await admit(other);
       expect(peerRelease && 'workspaceSteps' in peerRelease).toBe(true);
       if (!peerRelease || !('workspaceSteps' in peerRelease))
         throw new Error('Fixture has no original release.');
-      const beforeReplay = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, original)
-      );
+      const beforeReplay = await readFactoryStorageBinding(coreDb, original.storageRef);
       const reopened = openCoreReadDb(coreDb.dataRoot);
       try {
         const receipt = inspectCoreNanoHostTerminalRelease(reopened, peerRelease);
@@ -19611,16 +19645,12 @@ describe('createConfiguredTurnExecutor', () => {
         expect(journalOwners.kernelSchedulerScopeIsHeld(reopened, [original.storageRef])).toBe(
           true
         );
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, original)
-          )
-        ).toEqual(beforeReplay);
+        expect(await readFactoryStorageBinding(coreDb, original.storageRef)).toEqual(beforeReplay);
       } finally {
         reopened.sqlite.close();
       }
       const otherSession = await finish(other, otherWork);
-      const replaced = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!;
+      const replaced = (await readFactoryStorageBinding(coreDb, original.storageRef))!;
       expect(otherSession.retainedStorage).toEqual({
         ...original,
         attachmentGeneration: replaced.attachmentGeneration,
@@ -19632,8 +19662,8 @@ describe('createConfiguredTurnExecutor', () => {
         attachmentGeneration: idleOriginal.attachmentGeneration + 1,
         revision: idleOriginal.revision + 1,
       });
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, qBinding))?.state).toBe('idle');
-      const sameChoice = selected(original.storageRef, workSlotRef);
+      expect((await readFactoryStorageBinding(coreDb, qBinding.storageRef))?.state).toBe('idle');
+      const sameChoice = await selected(original.storageRef, workSlotRef);
       const backend = native.executor.executionBackend as WorkerGovernanceBackend;
       expect(await backend.readThreadHandleLaunch!({ workspaceId, threadId: p })).toBeNull();
       const absentP = threadProof(coreDb,first)!;
@@ -19673,17 +19703,17 @@ describe('createConfiguredTurnExecutor', () => {
       await refuse(
         'native_other_conflict',
         p,
-        selected(qBinding.storageRef),
+        await selected(qBinding.storageRef),
         'worker_storage_choice_conflict'
       );
       await refuse(
         'native_slot_conflict',
         p,
-        selected(original.storageRef, peerSlot),
+        await selected(original.storageRef, peerSlot),
         'worker_storage_choice_conflict'
       );
       const invalidOther = await thread('other-invalid');
-      const otherChoice = selected(qBinding.storageRef, qBinding.currentWorkSlotRef!);
+      const otherChoice = await selected(qBinding.storageRef, qBinding.currentWorkSlotRef!);
       await refuse(
         'other_stale',
         invalidOther,
@@ -19697,7 +19727,7 @@ describe('createConfiguredTurnExecutor', () => {
         'authorization_denied'
       );
       const h = await thread('handoff');
-      const handoff = await entryFor('handoff', h, selected(original.storageRef, peerSlot));
+      const handoff = await entryFor('handoff', h, await selected(original.storageRef, peerSlot));
       const beforeHandoff = native.effects.length;
       const handoffWork = await admit(handoff);
       let lostReleaseAcknowledgement = false;
@@ -19731,9 +19761,7 @@ describe('createConfiguredTurnExecutor', () => {
           });
           await held({ ...input, coveredScopeRefs: input.coveredScopeRefs.slice(0, -1) });
 
-          const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, original)
-          )!;
+          const storage = (await readFactoryStorageBinding(coreDb, original.storageRef))!;
           const contributor = storage.contributors.find(
             (entry) =>
               entry.threadId === h &&
@@ -19750,11 +19778,11 @@ describe('createConfiguredTurnExecutor', () => {
               await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
                 expect(sqlite.prepare(sql).run(value, key).changes).toBe(1)
               );
-            set(wrong);
+            await set(wrong);
             try {
               await held();
             } finally {
-              set(old);
+              await set(old);
             }
           };
           await change(
@@ -19783,11 +19811,7 @@ describe('createConfiguredTurnExecutor', () => {
           );
           expect(await decide(input)).toMatchObject({ state: 'settled' });
           expect(root().exclusionRefs).toEqual([]);
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getWorkerStorageBinding({ sqlite }, original)
-            )
-          ).toEqual(storage);
+          expect(await readFactoryStorageBinding(coreDb, original.storageRef)).toEqual(storage);
           lostReleaseAcknowledgement = true;
           throw new ControlStoreWorkerError('commit-unknown', 'unknown');
         }
@@ -19801,7 +19825,7 @@ describe('createConfiguredTurnExecutor', () => {
         workSlotRef: peerSlot,
         attachmentGeneration: replaced.attachmentGeneration + 1,
       });
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))).toMatchObject({
+      expect(await readFactoryStorageBinding(coreDb, original.storageRef)).toMatchObject({
         state: 'attached',
         targets: replaced.targets,
         currentWorkSlotRef: peerSlot,
@@ -19824,7 +19848,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(freshSession.retainedStorage!.workSlotRef).toBe(
         workerStorageDefaultWorkSlotRef(workspaceId, c)
       );
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))?.state).toBe('idle');
+      expect((await readFactoryStorageBinding(coreDb, original.storageRef))?.state).toBe('idle');
       for (const [command] of commands.mock.calls.filter(([c]) => c.operation === 'session.open')) {
         expect(command.body).toMatchObject({ resume: null });
         expect(command.body).not.toHaveProperty('storageRef');

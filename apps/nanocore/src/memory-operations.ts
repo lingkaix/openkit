@@ -144,11 +144,13 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
         ...writer,
         producer: { kind: 'user' as const, id: writer.userDb.userId },
       };
-      const externallyInfluenced = notebookWritingContextInfluence(provenance);
+      const externallyInfluenced = await notebookWritingContextInfluence(provenance);
+      const revalidateInfluence = async () => {
+        if (!externallyInfluenced && (await notebookWritingContextInfluence(provenance)))
+          throw new NotebookError('conflict');
+      };
       const revalidate = () => {
         admitMemoryContext(writer, 'knowledge.write');
-        if (!externallyInfluenced && notebookWritingContextInfluence(provenance))
-          throw new NotebookError('conflict');
         const maintenance = writer.runtimeConfigManager
           .current()
           .userConfigs.find(({ userId }) => userId === writer.userDb.userId)
@@ -169,6 +171,7 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
           notebookRoot: owner.notebookRoot,
           owner: { kind: 'user', userDb: writer.userDb },
           files: { [path]: input.content },
+          revalidateInfluence,
           revalidate,
           initialization: {
             requestId: input.requestId,

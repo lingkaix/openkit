@@ -29,7 +29,11 @@ export interface PreparedKnowledgeMaintenanceScheduleRun {
 export interface DailyKnowledgeMaintenanceInput<Scope extends KnowledgeMaintenanceScheduleScope> {
   readonly now: string;
   readonly scopes: Iterable<Scope>;
-  readonly listTurns: (scope: Scope) => readonly KnowledgeMaintenanceScheduleTurn[];
+  readonly listTurns: (
+    scope: Scope
+  ) =>
+    | readonly KnowledgeMaintenanceScheduleTurn[]
+    | Promise<readonly KnowledgeMaintenanceScheduleTurn[]>;
   /**
    * Awaits native scheduled maintenance admission before returning execution, or retains a visible failed/skipped outcome before returning null.
    * This boundary performs finite local preparation and current single-writer admission, never a Provider call.
@@ -54,7 +58,7 @@ export async function scanDailyKnowledgeMaintenance<
   for (const scope of input.scopes) {
     if (!scope.schedule?.enabled) continue;
     try {
-      const alreadyAdmitted = input.listTurns(scope).some((turn) => {
+      const alreadyAdmitted = (await input.listTurns(scope)).some((turn) => {
         const execution = turn.internalExecution;
         const knowledge = execution?.knowledge;
         return (
