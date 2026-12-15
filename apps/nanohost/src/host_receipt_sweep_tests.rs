@@ -459,3 +459,6 @@ mod lifetime;
 
 #[path = "host_receipt_memory_tests.rs"]
 mod memory;
+
+#[path = "host_receipt_proof_tests.rs"]
+mod proof;
