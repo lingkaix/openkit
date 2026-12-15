@@ -1551,7 +1551,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             workId,
             authorize,
           }) {
-            if (!authorize()) throw new Error('Worker image authorization changed.');
+            if (!(await authorize())) throw new Error('Worker image authorization changed.');
             await imageExchange.admitImageObject({
               objectId,
               operation,

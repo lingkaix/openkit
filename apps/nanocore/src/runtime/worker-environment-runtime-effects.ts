@@ -95,13 +95,13 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly actor: Readonly<ActorRef>;
     /** Canonical publication Turn id, never inferred from an input hash or trace. */
     readonly workId: string;
-    readonly authorize: () => boolean;
+    readonly authorize: () => boolean | Promise<boolean>;
     readonly candidate: WorkerEnvironmentCandidateRef;
     readonly image: AgentEnvironmentPackage['runtime']['image'];
   }): Promise<PreparedWorkerEnvironmentImage>;
   /** Re-inspects a confirmed image without acquisition, building or mutable-reference resolution. */
   inspectImage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
   }): Promise<PreparedWorkerEnvironmentImage>;
@@ -129,7 +129,8 @@ export function createWorkerEnvironmentRuntimeEffects(
 ): BoundWorkerEnvironmentEffects {
   const effects: BoundWorkerEnvironmentEffects = {
     async prepareImage(input) {
-      requireAuthorized(input.authorize);
+      const assertImage = deliveryAuthority(input.authorize);
+      await assertImage();
       requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const image = input.image;
       const preparationId = workerEnvironmentPreparationIdentity(input.candidate, image);
@@ -153,7 +154,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             : null;
         let imageDigest: string;
         if (image.kind === 'reference') {
-          requireAuthorized(input.authorize);
+          await assertImage();
           imageDigest = requireDigest(
             await objectExchange.runImageObject({
               objectId: effectRequestId(preparationId, 'image.acquire'),
@@ -193,7 +194,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             outputLimitBytes: image.outputLimitBytes,
             timeLimitSeconds: image.timeLimitSeconds,
           };
-          requireAuthorized(input.authorize);
+          await assertImage();
           imageDigest = requireDigest(
             await objectExchange.runImageObject({
               objectId: effectRequestId(preparationId, 'image.build'),
@@ -207,7 +208,7 @@ export function createWorkerEnvironmentRuntimeEffects(
             })
           );
         }
-        requireAuthorized(input.authorize);
+        await assertImage();
         const inspection = parseNanoHostImageInspection(
           await objectExchange.runImageObject({
             objectId: effectRequestId(preparationId, 'image.inspect'),
@@ -243,7 +244,7 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
 
     async inspectImage(input) {
-      requireAuthorized(input.authorize);
+      await deliveryAuthority(input.authorize)();
       requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const imageDigest = requiredDigest(input.imageDigest, 'image');
       if (!dispatch.objectExchange) {

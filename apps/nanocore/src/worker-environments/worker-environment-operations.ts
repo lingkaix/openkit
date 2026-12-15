@@ -48,10 +48,7 @@ import {
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  requireNanoHostObservation,
-  requireNanoHostSnapshot,
-} from '../storage/nanohost-observation.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 
 /** Current user and target Workspace supplied to one in-process environment operation. */
 export interface WorkerEnvironmentOperationContext {
@@ -79,28 +76,6 @@ export class WorkerEnvironmentOperationError extends Error {
     super(message);
     this.name = 'WorkerEnvironmentOperationError';
   }
-}
-
-/** Returns a product refusal only after the admitted Native read finishes successfully. */
-export function observeWorkerEnvironment<Value>(
-  coreDb: Pick<CoreDb, 'dataRoot'>,
-  query: (sqlite: CoreDb['sqlite']) => Value,
-  read?: Parameters<typeof requireNanoHostObservation>[2]
-): Value {
-  const result = requireNanoHostObservation(
-    coreDb,
-    (sqlite) => {
-      try {
-        return { kind: 'value', value: query(sqlite) } as const;
-      } catch (error) {
-        if (!(error instanceof WorkerEnvironmentOperationError)) throw error;
-        return { kind: 'refusal', error } as const;
-      }
-    },
-    read
-  );
-  if (result.kind === 'refusal') throw result.error;
-  return result.value;
 }
 
 /** In-process Worker environment operations shared by public routes and private administration. */

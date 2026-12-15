@@ -64,6 +64,7 @@ import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
 import {
   getWorkerStorageBinding,
+  getWorkerStorageBindingForSandbox,
   listWorkerStorageBindings,
   selectWorkerStorageBinding,
   WorkerStorageBindingError,
@@ -393,6 +394,50 @@ const ownerQueries = {
           c.workspaceId === workspaceId && c.responsibleUserId === userId,
       }
     ),
+  'nanohost.environment-group': (
+    sqlite: Database.Database,
+    replaceNow: { workspaceId: string; threadId: string }
+  ) => {
+    const selectedRows = drizzle(
+      sqlite
+    ).all(sql`SELECT b.thread_id AS threadId, b.occupied_turn_id AS turnId,
+              s.sandbox_runtime_id AS sandboxRuntimeId,
+              s.sandbox_binding_ref AS sandboxBindingRef
+       FROM harness_residency b
+       JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+       WHERE b.workspace_id = ${replaceNow.workspaceId} AND b.thread_id = ${replaceNow.threadId}
+         AND b.participant_state='claimed'`) as Array<{
+      readonly sandboxBindingRef: string;
+      readonly sandboxRuntimeId: string;
+      readonly threadId: string;
+      readonly turnId: string | null;
+    }>;
+    if (selectedRows.length !== 1) return null;
+    const selected = selectedRows[0]!;
+    const memberRows = drizzle(
+      sqlite
+    ).all(sql`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
+              b.occupied_turn_id AS turnId
+       FROM harness_residency b
+       JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+       WHERE h.sandbox_runtime_id = ${selected.sandboxRuntimeId}
+         AND b.participant_state IS NOT NULL
+       ORDER BY b.thread_id, b.harness_handle_id`) as Array<{
+      readonly threadId: string;
+      readonly turnId: string | null;
+      readonly workspaceId: string;
+    }>;
+    const binding = getWorkerStorageBindingForSandbox(
+      { sqlite },
+      {
+        sandboxBindingRef: selected.sandboxBindingRef,
+      }
+    );
+    return { selected, memberRows, binding };
+  },
+  'nanohost.environment-audiences': (sqlite: Database.Database, storageRefs: readonly string[]) =>
+    storageRefs.map((storageRef) => getWorkerStorageBinding({ sqlite }, { storageRef })),
   'nanohost.environment-selection': (
     sqlite: Database.Database,
     input: Omit<WorkerStorageSelectionInput, 'layout' | 'authorizeContributor'>
