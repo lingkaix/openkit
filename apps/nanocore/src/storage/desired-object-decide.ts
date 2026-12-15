@@ -130,6 +130,7 @@ export interface DesiredObjectRecordState {
   readonly lastObservedAttempt?: number | null | undefined;
   /** B-2: Desired-set revision at which `want === 'forget'` was actually sent to the Host in a committed Sync reply. */
   readonly forgetSentRevision?: number | null | undefined;
+  readonly lastSentRevision?: number | null | undefined;
   /** B-1: Complete durable settlement metadata computed solely by `decideDesiredObjectTransition`. */
   readonly settlementMeta?: Readonly<Record<string, unknown>> | null | undefined;
   readonly refusalRecords: readonly DesiredRefusalRecord[];
@@ -224,7 +225,6 @@ export type DesiredObjectDecideEvent =
       readonly kind: 'complete-handoff';
       readonly originalKey: CoreWriteOriginalKey;
       readonly inputDigest: string;
-      readonly handoffId?: string | undefined;
       readonly handoffKind: DesiredHandoffKind;
       readonly handoffOriginalKey: string;
       readonly resultDigest: string;
@@ -479,6 +479,7 @@ function computeSettlementMeta(
   delete next.releaseProved;
   delete next.retainedExactStopProof;
   delete next.forgetSentRevision;
+  delete next.lastSentRevision;
   delete next.pendingNativeHandoff;
   delete next.completedNativeHandoff;
   if (nextObject.stepOutcome.state !== 'open') {
@@ -492,6 +493,9 @@ function computeSettlementMeta(
   }
   if (typeof nextObject.forgetSentRevision === 'number') {
     next.forgetSentRevision = nextObject.forgetSentRevision;
+  }
+  if (typeof nextObject.lastSentRevision === 'number') {
+    next.lastSentRevision = nextObject.lastSentRevision;
   }
   if (nextObject.handoff.state === 'pending') {
     const prevPending = isPlainObject(baseMeta?.pendingNativeHandoff)
@@ -625,7 +629,7 @@ function finalizeDecisionOutput(
     event.kind === 'complete-handoff' && event.receiverDecision === 'committed'
       ? [
           {
-            handoffId: event.handoffId ?? canonicalHandoffId,
+            handoffId: canonicalHandoffId,
             handoffKind: event.handoffKind,
             originalKey: event.handoffOriginalKey,
             resultDigest: event.resultDigest,
@@ -804,18 +808,30 @@ function decideDesiredObjectTransitionCore(
         event.sentRevision !== undefined &&
         (typeof existing.forgetSentRevision !== 'number' ||
           existing.forgetSentRevision < existing.desiredRevision);
-      if (nextContactLevel === existing.contactLevel && !shouldRecordForgetSent) {
+      const shouldRecordLastSent =
+        event.sentRevision !== undefined &&
+        (typeof existing.lastSentRevision !== 'number' ||
+          existing.lastSentRevision < existing.desiredRevision);
+      if (
+        nextContactLevel === existing.contactLevel &&
+        !shouldRecordForgetSent &&
+        !shouldRecordLastSent
+      ) {
         return noChangeOutput(state);
       }
       const nextForgetSentRevision = shouldRecordForgetSent
         ? event.sentRevision
         : existing.forgetSentRevision;
+      const nextLastSentRevision = shouldRecordLastSent
+        ? event.sentRevision
+        : existing.lastSentRevision;
       const nextObject: DesiredObjectRecordState = {
         ...existing,
         contactLevel: nextContactLevel,
         ...(nextForgetSentRevision !== undefined
           ? { forgetSentRevision: nextForgetSentRevision }
           : {}),
+        ...(nextLastSentRevision !== undefined ? { lastSentRevision: nextLastSentRevision } : {}),
         updatedAt: event.observedAt,
       };
       return {
@@ -932,6 +948,7 @@ function decideDesiredObjectTransitionCore(
       }
 
       // Exposed withdrawal (`contactLevel >= 1`): advance `want -> 'absent'`, bump revision, keep duties OPEN.
+      // B-F5: withdrawing from `run` always requires an independent release proof (never reuses prior success).
       const nextRevision =
         existing.want === 'run' ? state.currentRevision + 1 : state.currentRevision;
       const nextObject: DesiredObjectRecordState = {
@@ -939,6 +956,7 @@ function decideDesiredObjectTransitionCore(
         want: 'absent',
         desiredRevision: existing.want === 'run' ? nextRevision : existing.desiredRevision,
         obligations: mergedObligations,
+        releaseProved: existing.want === 'run' ? false : existing.releaseProved,
         updatedAt: event.observedAt,
       };
       return {
@@ -962,6 +980,15 @@ function decideDesiredObjectTransitionCore(
           `Desired object ${state.objectId} not found.`
         );
       }
+      const canonicalHandoffId = `${state.targetId}:${state.objectId}:${event.handoffKind}`;
+      const suppliedHandoffId = (event as { readonly handoffId?: unknown }).handoffId;
+      if (suppliedHandoffId !== undefined && suppliedHandoffId !== canonicalHandoffId) {
+        return refusedOutput(
+          state,
+          'handoff_mismatch',
+          `Completion handoffId ${String(suppliedHandoffId)} does not match expected ${canonicalHandoffId}.`
+        );
+      }
       if (existing.handoff.state === 'completed') {
         if (
           existing.handoff.handoffKind === event.handoffKind &&
@@ -974,14 +1001,6 @@ function decideDesiredObjectTransitionCore(
           state,
           'handoff_mismatch',
           'Completed handoff identity does not match completion event.'
-        );
-      }
-      const canonicalHandoffId = `${state.targetId}:${state.objectId}:${event.handoffKind}`;
-      if (event.handoffId !== undefined && event.handoffId !== canonicalHandoffId) {
-        return refusedOutput(
-          state,
-          'handoff_mismatch',
-          `Completion handoffId ${event.handoffId} does not match expected ${canonicalHandoffId}.`
         );
       }
       if (
@@ -1029,14 +1048,13 @@ function decideDesiredObjectTransitionCore(
         resultDigest: event.resultDigest,
         completedAt: event.observedAt,
       };
-      // B-2 (R8): Exposed object in withdrawn/cleanup/failed/unknown context requires valid release proof
-      // before advancing to `forget`. Normal non-withdrawn success completion proves completion (T:149).
+      // B-2 / B-F5 (R8): Exposed object in withdrawn/cleanup/failed/unknown context requires an independent
+      // release proof before advancing to `forget`. Normal non-withdrawn (`want === 'run'`) success completion
+      // forgets only if the object was never withdrawn before completion.
       const hasOpenDuty =
         existing.obligations.some((o) => o.open) || existing.allocationState === 'open';
       const normalSuccessCompleted =
-        existing.want === 'run' &&
-        existing.stepOutcome.state === 'succeeded' &&
-        existing.releaseProved !== false;
+        existing.want === 'run' && existing.stepOutcome.state === 'succeeded';
       const releaseSatisfied =
         existing.contactLevel === 0 || existing.releaseProved === true || normalSuccessCompleted;
       const canForget = !hasOpenDuty && releaseSatisfied;
@@ -1350,6 +1368,13 @@ function decideDesiredObjectTransitionCore(
           }
           if (event.syncEpoch !== existing.originEpochId) {
             return { ok: false, reason: 'never_started_wrong_epoch' };
+          }
+          if (
+            existing.lastSentRevision === null ||
+            (typeof existing.lastSentRevision === 'number' &&
+              existing.lastSentRevision < existing.desiredRevision)
+          ) {
+            return { ok: false, reason: 'never_started_withdrawal_not_sent' };
           }
           if (event.appliedDesiredRevision < existing.desiredRevision) {
             return { ok: false, reason: 'never_started_before_withdrawal_revision' };
@@ -1915,9 +1940,9 @@ function decideDesiredObjectTransitionCore(
               obligations: nextObligations,
               lastStatus: status,
               ...observedCoords,
-              // B-2 scope note (T:149): normal non-withdrawn build/acquire success proves completion;
-              // withdrawn image stays unproved until release proof.
-              releaseProved: normalNonWithdrawn,
+              // B-F5: normal success is NEVER a durable release proof; if withdrawn before completion,
+              // an independent release proof is required.
+              releaseProved: false,
               settledAt: event.observedAt,
               forgottenAt: null,
               updatedAt: event.observedAt,
@@ -1952,7 +1977,7 @@ function decideDesiredObjectTransitionCore(
             obligations: nextObligations,
             lastStatus: status,
             ...observedCoords,
-            releaseProved: normalNonWithdrawn,
+            releaseProved: false,
             settledAt: event.observedAt,
             forgottenAt: null,
             updatedAt: event.observedAt,
@@ -2054,7 +2079,7 @@ function decideDesiredObjectTransitionCore(
           obligations: nextObligations,
           lastStatus: status,
           ...observedCoords,
-          releaseProved: normalNonWithdrawn,
+          releaseProved: false,
           settledAt: event.observedAt,
           forgottenAt: null,
           updatedAt: event.observedAt,
