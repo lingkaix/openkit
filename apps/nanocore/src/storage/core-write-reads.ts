@@ -301,6 +301,16 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly spanJson: string;
     } | null;
   };
+  readonly 'workspace.worker-turn-coverage': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+    };
+    readonly result: ReturnType<
+      typeof import('./work-observations.js').readControlWorkObservationTurnBinding
+    >['coverage'];
+  };
   readonly 'workspace.worker-turn-journal': {
     readonly params: {
       readonly workspaceId: string;

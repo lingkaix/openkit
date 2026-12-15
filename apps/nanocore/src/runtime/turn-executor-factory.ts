@@ -11030,12 +11030,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (closeOwner?.pending === pending) closeOwner.pending = null;
       }
     }
-    const admittedDb = openAdmittedWorkspaceReadDb(
-      this.coreDb.dataRoot,
-      session.environmentPackage.scope.workspaceId
-    );
-    const workspaceScope = { dataRoot: admittedDb.dataRoot, workspaceId: admittedDb.workspaceId };
-    admittedDb.sqlite.close();
+    const workspaceScope = {
+      dataRoot: this.coreDb.dataRoot,
+      workspaceId: session.environmentPackage.scope.workspaceId,
+    };
+    assertScopeAdmitted(workspaceScope.dataRoot, 'workspace', workspaceScope.workspaceId);
     const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
     session.pendingHarnessOperation = pending;
     if (closeOwner) closeOwner.pending = pending;

@@ -41,6 +41,7 @@ import {
   isArtifactVisible,
   isThreadVisible,
 } from '../auth/thread-visibility.js';
+import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { prepareArtifactSourceInputs } from '../context/artifact-source-files.js';
 import { openBoundedSourceView } from '../context/bounded-source-view.js';
@@ -119,10 +120,7 @@ import {
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
-import {
-  readWorkObservationTurnBinding,
-  readWorkspaceObservationCutoff,
-} from '../storage/work-observations.js';
+import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
 import {
   captureSandboxTurnRunningRead,
   readPublishedTurnRun,
@@ -2534,7 +2532,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Reads durable admission before preview or dispatch; missing history cannot become default-off. */
-  private requireTurnCaptureCoverage(
+  private async requireTurnCaptureCoverage(
     turn: Pick<import('@openkit/protocol').Turn, 'owner' | 'threadId' | 'id'>
   ) {
     if (!this.coreDb)
@@ -2544,16 +2542,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     try {
-      const workspaceDb = borrowAdmittedWorkspaceReadDb(
-        this.coreDb.dataRoot,
-        workspaceIdForOwner(turn.owner)
+      const { dataRoot } = this.coreDb;
+      const workspaceId = workspaceIdForOwner(turn.owner);
+      assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+      const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+        dataRoot,
+        workspaceId,
+        'workspace.worker-turn-coverage',
+        {
+          workspaceId,
+          threadId: turn.threadId,
+          turnId: turn.id,
+        }
       );
-      const binding = readWorkObservationTurnBinding(workspaceDb, {
-        threadId: turn.threadId,
-        turnId: turn.id,
-      });
-      if (!binding.coverage) throw new Error('Missing persisted capture coverage');
-      return binding.coverage;
+      assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+      if (result.state !== 'value' || !result.value)
+        throw new Error('Missing persisted capture coverage');
+      return result.value;
     } catch {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -3691,7 +3696,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
       const resolvedLaunchId = launchId ?? this.createLaunchId();
       launchId = resolvedLaunchId;
-      const captureCoverage = this.requireTurnCaptureCoverage(turn);
+      const captureCoverage = await this.requireTurnCaptureCoverage(turn);
       const launchPreparation: PrepareLaunchForTurnInput = {
         ...(context.harnessLoginSelection
           ? { harnessLoginSelection: context.harnessLoginSelection }

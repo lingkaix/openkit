@@ -299,7 +299,10 @@ import {
   readThreadReadReceiptByteSize,
 } from './thread-read-membership-native.js';
 import { userProductQueries } from './user-memory-records.js';
-import { readControlWorkObservations } from './work-observations.js';
+import {
+  readControlWorkObservations,
+  readControlWorkObservationTurnBinding,
+} from './work-observations.js';
 import {
   readQueuedSandboxTurn,
   reconstructDurableHarnessSessionSelection,
@@ -4523,6 +4526,27 @@ function executeSnapshot(
           value,
         };
       }
+    );
+  }
+  if (request.queryName === 'workspace.worker-turn-coverage') {
+    const { workspaceId, threadId, turnId } =
+      request.params as CoreWriteReadQueryMap['workspace.worker-turn-coverage']['params'];
+    if (!opening.dataRoot || opening.path !== workspaceDbPath(opening.dataRoot, workspaceId))
+      return { state: 'failed-verification' as const, reason: 'Invalid Worker capture Workspace.' };
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => ({
+        state: 'value',
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: readControlWorkObservationTurnBinding(
+          sqlite,
+          { kind: 'workspace', workspaceId },
+          { threadId, turnId }
+        ).coverage,
+      })
     );
   }
   if (request.queryName === 'workspace.worker-turn-journal') {
