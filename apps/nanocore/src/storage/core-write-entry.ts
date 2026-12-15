@@ -77,6 +77,7 @@ import {
   freezeCallOptions,
   freezeEntry,
   freezePlainEntryValue,
+  freezeTurnPublicationInput,
 } from './core-write-command.js';
 import {
   attachDecisionCellObserverMetadata,
@@ -515,6 +516,7 @@ export interface CoreWriteEntry<
   hasPendingForPath(physicalPath: string): boolean;
   coreJournalClassified: CoreWriteClientPort['coreJournalClassified'];
   copyPublicInput<T>(databaseKey: string, value: T): T;
+  copyTurnPublicationInput<T>(value: T): T;
   estimateProgressCopyBytes(
     database: string,
     progressPublication: Extract<ControlWorkerCommand, { operation: 'item' }>['input'],
@@ -1429,6 +1431,24 @@ export function createCoreWriteEntry<
   const copyPublicInput = <T>(_databaseKey: string, value: T): T => {
     try {
       return freezePlainEntryValue(value);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError(
+          'invalid-request',
+          'not-committed',
+          undefined,
+          undefined,
+          undefined,
+          { cause: error }
+        );
+      }
+      throw error;
+    }
+  };
+
+  const copyTurnPublicationInput = <T>(value: T): T => {
+    try {
+      return freezeTurnPublicationInput(value);
     } catch (error) {
       if (error instanceof CoreWriteEntryError) {
         throw new ControlStoreWorkerError(
@@ -4383,6 +4403,7 @@ export function createCoreWriteEntry<
       return false;
     },
     copyPublicInput,
+    copyTurnPublicationInput,
     estimateProgressCopyBytes: (database, progressPublication, target) =>
       Math.max(
         controlWorkerInputBytes({

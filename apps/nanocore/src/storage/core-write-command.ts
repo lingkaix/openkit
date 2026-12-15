@@ -925,6 +925,24 @@ export function freezePlainEntryValue<T>(value: T, capsOverride?: Partial<CoreWr
   return cloneAndFreezePlainValue(value, 0, caps, counters, new Set()).privateValue as T;
 }
 
+const TURN_PUBLICATION_ENTRY_CAPS: CoreWriteEntryCaps = Object.freeze({
+  ...DEFAULT_CORE_WRITE_ENTRY_CAPS,
+  maxStringBytes: 32 * 1024 * 1024,
+  maxTotalBytes: 64 * 1024 * 1024,
+});
+
+/**
+ * Synchronously validates and deep-freezes a Turn publication queue payload up to the Turn
+ * byte budget (`32 MiB` immutable body / `64 MiB` total), enforcing R2/X1 (no accessors,
+ * proxies, functions, cycles, or aliased DAG references) before same-Turn tail enrollment.
+ * Wire commands still enforce `DEFAULT_CORE_WRITE_ENTRY_CAPS` after file externalization.
+ */
+export function freezeTurnPublicationInput<T>(value: T): T {
+  const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
+  return cloneAndFreezePlainValue(value, 0, TURN_PUBLICATION_ENTRY_CAPS, counters, new Set())
+    .privateValue as T;
+}
+
 /** Frozen live-control + business call options snapshot produced synchronously before any `await` (R1, R2). */
 export interface FrozenCoreWriteCallOptions {
   readonly signal?: AbortSignal | undefined;
