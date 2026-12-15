@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type HostDesiredSet,
   type HostObjectStatus,
   type HostSandboxObjectSpec,
   HostSandboxObjectSpecSchema,
@@ -489,8 +490,14 @@ export function createRealBackedModeledNanoHostExchange(
     return parsed.success ? parsed.data : undefined;
   };
 
-  /** Simulated Host posting one full-snapshot inventory into the real Core exchange. */
-  const reportHostStatus = async (targetId: string, status: HostObjectStatus): Promise<void> => {
+  /**
+   * Simulated Host posting one full-snapshot inventory into the real Core exchange.
+   * A null status is a plain poll: the Host reports only objects Core has already sent.
+   */
+  const reportHostStatus = async (
+    targetId: string,
+    status: HostObjectStatus | null
+  ): Promise<HostDesiredSet> => {
     // A reconnected Host must include the resident created by the previous exchange.
     // Read the full committed set before claiming its revision in this Sync.
     const desired = await realExchange.readDesiredSet(targetId);
@@ -498,6 +505,8 @@ export function createRealBackedModeledNanoHostExchange(
     for (const obj of desired.objects) {
       if (obj.want === 'forget') continue;
       const stored = await realExchange.readDesiredObject(targetId, obj.id);
+      // A real Host cannot report an object Core has not sent (contactLevel 0).
+      if (stored?.contactLevel === 0) continue;
       if (stored?.lastStatus) {
         byId.set(obj.id, stored.lastStatus);
       } else {
@@ -509,7 +518,7 @@ export function createRealBackedModeledNanoHostExchange(
         });
       }
     }
-    byId.set(status.id, status);
+    if (status !== null) byId.set(status.id, status);
     let seq: number;
     if (shared && coreDb) {
       seq = readNextSharedSyncSeq(coreDb, targetId, activePhysicalEpoch, connectionGeneration);
@@ -546,6 +555,7 @@ export function createRealBackedModeledNanoHostExchange(
       epoch: reply.session.physicalEpoch,
       revision: reply.revision,
     };
+    return reply;
   };
 
   const gateOptional = async (request: {
@@ -724,6 +734,14 @@ export function createRealBackedModeledNanoHostExchange(
           ...(request.targetId ? { targetId: request.targetId } : {}),
         });
         admittedTargetId = admitted.targetId;
+        const polled = await reportHostStatus(admittedTargetId, null);
+        if (
+          !polled.objects.some(
+            (object) => object.id === parsedSpec.data.incarnationId && object.want === 'run'
+          )
+        ) {
+          throw new Error('Modeled Host polled before Core sent Run.');
+        }
       }
       const rawSpec = request.spec as Record<string, unknown>;
       const consume = trackConsume(request.consumeResult);
