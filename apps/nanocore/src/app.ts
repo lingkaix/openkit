@@ -303,10 +303,7 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from './storage/control-store-worker-client.js';
-import {
-  captureSecurityCanaryAuditObservation,
-  nanoHostTerminalReleaseWorkspaceStep,
-} from './storage/core-journal-native.js';
+
 import { deadlineFromTimeoutMs, resolveCoreWriteClientPort } from './storage/core-write-ports.js';
 import {
   type CoreDb,
@@ -858,12 +855,8 @@ export async function prepareNanoHostOwner(
   const owner = await writer.bindNanoHostOwner(
     coreDb.dataRoot,
     {
-      captureCanaryAuditObservation: captureSecurityCanaryAuditObservation,
       inspectWorkerFinalIntake: true,
       isEnrollmentAdministrator: true,
-      terminalRelease: {
-        projectStep: nanoHostTerminalReleaseWorkspaceStep,
-      },
     },
     gate
   );

@@ -100,10 +100,9 @@ import { sandboxReleaseRefusalExecutionId } from '../runtime/core-journal-record
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import {
   type ControlExecutionJournalInput,
-  createExecutionStepJournalReader,
   decodeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
-import type { ExecutionStepKind, ExecutionStepRef } from '../runtime/execution-step-journal.js';
+import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import type { ControlGoalCommandResult, ControlGoalInput } from '../runtime/goal-codecs.js';
 import { GoalCommandError } from '../runtime/goal-error.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
@@ -203,7 +202,6 @@ import {
   commandInputHash,
   frameControlScalarText,
   hashNanoHostRecoveryObservation,
-  readWorkerCollectionLoss,
 } from './control-store-input.js';
 import type { ControlPendingTransition } from './control-store-pending.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
@@ -221,11 +219,7 @@ import {
   type ControlTerminalTransition,
   nativeUserDatabasePath,
 } from './control-store-products.js';
-import {
-  listWorkspaceExecutionIdsByWorkId,
-  openWorkspaceReleaseReadDb,
-  runDeferredSqliteRead,
-} from './control-store-read-metadata.js';
+
 import type {
   ControlRecoveryCaptureInput,
   ControlRecoveryCapturePinInput,
@@ -352,11 +346,7 @@ import {
   type RetirementInspectionIntent,
   RetirementInspectionIntentSchema,
 } from './core-journal-codecs.js';
-import type {
-  admitNanoHostWorkerFinalInDb,
-  captureSecurityCanaryAuditObservation,
-  nanoHostTerminalReleaseWorkspaceStep,
-} from './core-journal-native.js';
+import type { admitNanoHostWorkerFinalInDb } from './core-journal-native.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { ControlEvaluationCandidate } from './evaluation-candidate-codecs.js';
 import {
@@ -662,57 +652,9 @@ interface NanoHostJournalReceiverBinding {
   resume(): void;
 }
 
-/** Projects only the six acknowledged Workspace occurrences needed by the Core release owner. */
-async function prepareNanoHostReleaseWorkspace(
-  db: WorkspaceDb,
-  attempt: SchedulerExecutionAttemptRecord,
-  projectStep: typeof nanoHostTerminalReleaseWorkspaceStep
-): Promise<Pick<ControlNanoHostTerminalReleaseInput, 'workspaceExecutionId' | 'workspaceSteps'>> {
-  const executions = listWorkspaceExecutionIdsByWorkId(db, attempt.turnId);
-  if (executions.length !== 1)
-    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-  const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
-  const ref = { owner, executionId: executions[0]!.id };
-  const reader = createExecutionStepJournalReader(db, owner);
-  const ended = await reader.readEndedSteps(ref);
-  const completed = await Promise.all(
-    ended
-      .filter((step) => step.state === 'completed' && step.control.attemptId === attempt.attemptId)
-      .map(async (step) => ({ step, carriage: (await reader.readInvocation(step.ref)).carriage }))
-  );
-  const proof = (kind: ExecutionStepKind, operation: string) => {
-    const matches = completed.filter(
-      ({ step, carriage }) =>
-        carriage.operation === operation &&
-        (step.control.kind === kind ||
-          (kind === 'collect' &&
-            step.control.kind === 'inspect-cleanup' &&
-            readWorkerCollectionLoss(step.control.outputRefs)?.operation === operation))
-    );
-    if (matches.length !== 1)
-      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-    return projectStep(matches[0]!.step, matches[0]!.carriage);
-  };
-  return {
-    workspaceExecutionId: ref.executionId,
-    workspaceSteps: {
-      terminal: proof('terminal-publication', 'worker.terminal-publication'),
-      output: proof('collect', 'worker.collect.publication'),
-      evidence: proof('collect', 'worker.collect.transcript'),
-      collection: proof('collect', 'worker.collect.capture'),
-      consume: proof('consume-receipt', 'turn.start'),
-      release: proof('release', 'worker.release'),
-    },
-  };
-}
-
-/** NanoHost composition supplies the landed readers over the admitted query-only connection. */
+/** Capabilities enabled by the admitted NanoHost composition. */
 interface NanoHostOwnerReaders {
-  readonly captureCanaryAuditObservation?: typeof captureSecurityCanaryAuditObservation;
   readonly inspectWorkerFinalIntake?: true;
-  readonly terminalRelease?: {
-    readonly projectStep: typeof nanoHostTerminalReleaseWorkspaceStep;
-  };
   readonly isEnrollmentAdministrator?: true;
 }
 
@@ -977,7 +919,6 @@ interface Opening extends CoreWriteEntryOpening {
     input: ControlAccessTokenVerification
   ): Promise<ControlAccessTokenVerificationResult>;
   postCanaryAudit?(
-    coreDb: CoreDb,
     input: ControlStandaloneAuditInput,
     authenticatedCapabilityHash?: string
   ): Promise<void>;
@@ -3825,30 +3766,19 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         });
       };
 
-      opening.postCanaryAudit = async (coreDb, rawInput, authenticatedCapabilityHash) => {
+      opening.postCanaryAudit = async (rawInput, authenticatedCapabilityHash) => {
         const input = freezeEntry(rawInput);
-        const capture = readers.captureCanaryAuditObservation;
-        const lineage = input.canaryLineage;
-        if (!capture || !lineage)
-          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        if (!input.canaryLineage || input.canaryObservation !== undefined)
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
         await onHost0CoreAndNative(async (core, _openingRequestId, ownerIdentity) => {
-          const canaryObservation = readCurrent((native) =>
-            runDeferredSqliteRead(coreDb.sqlite, () =>
-              runDeferredSqliteRead(native, () =>
-                capture(coreDb, native, lineage, authenticatedCapabilityHash)
-              )
-            )
-          );
-          if (!canaryObservation)
-            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          const json = JSON.stringify({ ...input, canaryObservation });
+          const json = JSON.stringify(input);
           const reply = await this.#entry.execute(
             {
               operation: 'standalone-audit',
               database: core.command.database,
               input: frameControlScalarText(json),
               content: new ArrayBuffer(0),
-              context: { nanoHostOwnerIdentity: ownerIdentity },
+              context: { nanoHostOwnerIdentity: ownerIdentity, authenticatedCapabilityHash },
             },
             { materialParts: [json] }
           );
@@ -3935,9 +3865,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         fenceRef,
         mode
       ) => {
-        const terminalRelease = readers.terminalRelease;
-        if (!terminalRelease)
-          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
         await onHost0CoreAndNative((core, openingRequestId, nanoHostIdentity) =>
           withWorkspaceForAttempt(attemptId, async (workspaceIdentity) => {
             const ctxSnapshot = await this.#entry.readCoreSnapshotAtRoot(
@@ -3963,25 +3890,28 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
             if (!target?.physicalEpoch || !target.connectionGeneration)
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            const workspace = openWorkspaceReleaseReadDb(root, attempt.workspaceId);
             const preparation =
               mode === 'unused-preparation' ||
               mode === 'ready-binding' ||
               (mode === 'recovery' && attempt.disposition !== 'accepted');
-            let evidence: Awaited<ReturnType<typeof prepareNanoHostReleaseWorkspace>> | undefined;
-            try {
-              if (
-                readPhysicalDatabaseIdentity(workspace.sqlite.name).identity !== workspaceIdentity
-              )
+            let evidence:
+              | Pick<ControlNanoHostTerminalReleaseInput, 'workspaceExecutionId' | 'workspaceSteps'>
+              | undefined;
+            if (!preparation) {
+              const snapshot = await this.readWorkspaceSnapshotAtRoot(
+                root,
+                attempt.workspaceId,
+                'workspace.release-steps',
+                {
+                  attemptId: attempt.attemptId,
+                  turnId: attempt.turnId,
+                  workspaceId: attempt.workspaceId,
+                  workspaceIdentity,
+                }
+              );
+              if (snapshot.state !== 'value')
                 throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-              if (!preparation)
-                evidence = await prepareNanoHostReleaseWorkspace(
-                  workspace,
-                  attempt,
-                  terminalRelease.projectStep
-                );
-            } finally {
-              workspace.sqlite.close();
+              evidence = snapshot.value;
             }
             const original = {
               attemptId,
@@ -8597,7 +8527,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           const opening = this.#openings.get(nativeDatabase);
           if (db.scope !== 'core' || !opening?.postCanaryAudit)
             throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          return opening.postCanaryAudit(db, parsed.data, authenticatedCapabilityHash);
+          return opening.postCanaryAudit(parsed.data, authenticatedCapabilityHash);
         }
         // The original shared-disable resource can exceed the structured envelope.
         // Validate its closed stage first, then use the existing bounded scalar carrier.

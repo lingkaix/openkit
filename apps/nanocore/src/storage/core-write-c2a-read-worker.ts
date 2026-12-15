@@ -1,8 +1,20 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
+import {
+  readExecutionJournalEndedStep,
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+} from '../runtime/execution-journal.js';
+import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { readPendingPairingAuditInDb } from './communication-pairing-native.js';
-import { readSandboxResidentByBindingRefs } from './control-store-read-metadata.js';
+import { readWorkerCollectionLoss } from './control-store-input.js';
+import {
+  listWorkspaceExecutionIdsByWorkId,
+  readSandboxResidentByBindingRefs,
+} from './control-store-read-metadata.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { nanoHostTerminalReleaseWorkspaceStep } from './core-journal-native.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import { executeProductReadback } from './core-write-readback-worker.js';
@@ -13,7 +25,8 @@ import type {
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
-import { serverStoragePath } from './fs-layout.js';
+import { bindWorkspaceSqlite, type WorkspaceDb } from './db.js';
+import { serverStoragePath, workspaceDbPath } from './fs-layout.js';
 import {
   executeBoundedSnapshotRead,
   executeCaptureGateRead,
@@ -80,11 +93,84 @@ export type OwnerReadQueries = {
   };
 };
 
+/** Project the six original occurrences from a single verified Workspace WAL snapshot. */
+function releaseSteps(
+  db: WorkspaceDb,
+  attempt: CoreWriteReadQueryMap['workspace.release-steps']['params']
+): CoreWriteReadQueryMap['workspace.release-steps']['result'] {
+  const executions = listWorkspaceExecutionIdsByWorkId(db, attempt.turnId);
+  if (executions.length !== 1)
+    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+  const ref = {
+    owner: { kind: 'workspace' as const, workspaceId: attempt.workspaceId },
+    executionId: executions[0]!.id,
+  };
+  const root = readExecutionJournalRoot(db, ref);
+  const rows = db.sqlite
+    .prepare(
+      "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
+    )
+    .all(ref.executionId) as { step_id: string }[];
+  const completed = rows
+    .map(({ step_id }) =>
+      readExecutionJournalEndedStep(db, { execution: ref, stepId: step_id }, root)
+    )
+    .filter((step) => step.state === 'completed' && step.control.attemptId === attempt.attemptId)
+    .map((step) => ({ step, carriage: readExecutionJournalInvocation(db, step.ref).carriage }));
+  const proof = (kind: ExecutionStepKind, operation: string) => {
+    const matches = completed.filter(
+      ({ step, carriage }) =>
+        carriage.operation === operation &&
+        (step.control.kind === kind ||
+          (kind === 'collect' &&
+            step.control.kind === 'inspect-cleanup' &&
+            readWorkerCollectionLoss(step.control.outputRefs)?.operation === operation))
+    );
+    if (matches.length !== 1)
+      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+    return nanoHostTerminalReleaseWorkspaceStep(matches[0]!.step, matches[0]!.carriage);
+  };
+  return {
+    workspaceExecutionId: ref.executionId,
+    workspaceSteps: {
+      terminal: proof('terminal-publication', 'worker.terminal-publication'),
+      output: proof('collect', 'worker.collect.publication'),
+      evidence: proof('collect', 'worker.collect.transcript'),
+      collection: proof('collect', 'worker.collect.capture'),
+      consume: proof('consume-receipt', 'turn.start'),
+      release: proof('release', 'worker.release'),
+    },
+  };
+}
+
 function executeSnapshot(
   opening: VerifiedReadOpening,
   request: BoundedSnapshotReadRequest,
   readerGeneration: ReaderGeneration
 ) {
+  if (request.queryName === 'workspace.release-steps') {
+    const params = request.params as CoreWriteReadQueryMap['workspace.release-steps']['params'];
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        if (
+          !opening.dataRoot ||
+          opening.identity !== params.workspaceIdentity ||
+          opening.path !== workspaceDbPath(opening.dataRoot, params.workspaceId)
+        )
+          return { state: 'failed-verification', reason: 'Invalid workspace release binding.' };
+        const db = bindWorkspaceSqlite(sqlite, opening.dataRoot, params.workspaceId);
+        return {
+          state: 'value',
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: releaseSteps(db, params),
+        };
+      }
+    );
+  }
   if (!Object.hasOwn(ownerQueries, request.queryName))
     return executeBoundedSnapshotRead(opening, request, readerGeneration);
   const name = request.queryName as keyof OwnerQueries;

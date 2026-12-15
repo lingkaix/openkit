@@ -92,6 +92,18 @@ export interface SandboxRuntimeSnapshotRow {
  * Zero `unknown` result types: every query name fixes both its params and concrete return shape.
  */
 export interface CoreWriteReadQueryMap extends OwnerReadQueries {
+  readonly 'workspace.release-steps': {
+    readonly params: {
+      readonly attemptId: string;
+      readonly turnId: string;
+      readonly workspaceId: string;
+      readonly workspaceIdentity: string;
+    };
+    readonly result: Pick<
+      import('./core-journal-codecs.js').ControlNanoHostTerminalReleaseInput,
+      'workspaceExecutionId' | 'workspaceSteps'
+    >;
+  };
   // 1. Runtime targets
   readonly 'nanohost.runtime-target': {
     readonly params: { readonly targetId?: string | undefined };

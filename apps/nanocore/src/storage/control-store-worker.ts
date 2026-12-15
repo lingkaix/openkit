@@ -375,6 +375,7 @@ import {
   applyCoreNanoHostRecoveryReleaseInDb,
   applyOriginalNanoHostRetirement,
   applyUndeliveredRefusalSuccessorInDb,
+  captureSecurityCanaryAuditObservation,
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
@@ -5277,7 +5278,20 @@ const transactionHandlers: {
       const identity = request.context?.nanoHostOwnerIdentity;
       if (core.scope !== 'core' || !identity) throw new ControlProductPreconditionError();
       withCurrentPeerRead(serverStoragePath(core.dataRoot, 'nanohost'), identity, (native) =>
-        native.transaction(() => applyStandaloneAuditInDb(core, audit, native)).deferred()
+        native
+          .transaction(() => {
+            if (!audit.canaryLineage || audit.canaryObservation !== undefined)
+              throw new ControlProductPreconditionError();
+            const canaryObservation = captureSecurityCanaryAuditObservation(
+              core,
+              native,
+              audit.canaryLineage,
+              request.context?.authenticatedCapabilityHash
+            );
+            if (!canaryObservation) throw new ControlProductPreconditionError();
+            applyStandaloneAuditInDb(core, { ...audit, canaryObservation }, native);
+          })
+          .deferred()
       );
     } else {
       if (request.context?.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
