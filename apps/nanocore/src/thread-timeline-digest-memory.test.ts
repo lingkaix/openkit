@@ -42,7 +42,7 @@ describe('in-memory timeline digest snapshot', () => {
       type: 'assistant-message',
       text: 'x'.repeat(70_000),
     });
-    const response = readThreadTimeline({
+    const response = await readThreadTimeline({
       store,
       actor: { userId: FIXTURE_LOCAL_USER_ID, kind: 'local' },
       administratorEligible: true,
@@ -86,7 +86,7 @@ describe('in-memory timeline digest snapshot', () => {
       createdAt: '2026-11-12T05:30:00.000Z',
       completedAt: '2026-11-12T05:30:00.000Z',
     });
-    const response = readThreadTimeline({
+    const response = await readThreadTimeline({
       store,
       actor: { userId: FIXTURE_LOCAL_USER_ID, kind: 'local' },
       administratorEligible: true,

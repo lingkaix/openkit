@@ -294,10 +294,12 @@ describe('Independent TB-EXT items 6 and 7 regressions', () => {
       actor: viewer,
       administratorEligible: isCurrentDeploymentAdministrator(f.coreDb, viewer),
     };
-    const full = readHumanAttention({
-      ...input,
-      repositoryWorkspaceDb: () => openWorkspaceDb(f.root, DEMO_WORKSPACE_ID),
-    }).items.find((row) => row.id === `question:${requestId}`);
+    const full = (
+      await readHumanAttention({
+        ...input,
+        repositoryWorkspaceDb: () => openWorkspaceDb(f.root, DEMO_WORKSPACE_ID),
+      })
+    ).items.find((row) => row.id === `question:${requestId}`);
     const scoped = readScopedHumanAttention({ ...input, threadIds: [thread.id] }).items.find(
       (row) => row.id === `question:${requestId}`
     );

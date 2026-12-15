@@ -2610,14 +2610,16 @@ describe('action center app API', () => {
       ]);
     onTestFinished(() => materialized.mockRestore());
 
-    const rows = readHumanAttention({
-      actor: { kind: 'local', userId },
-      administratorEligible: true,
-      coreDb,
-      repositoryWorkspaceDb: (id) => openWorkspaceDb(coreDb.dataRoot, id),
-      store,
-      workspaceId,
-    }).items;
+    const rows = (
+      await readHumanAttention({
+        actor: { kind: 'local', userId },
+        administratorEligible: true,
+        coreDb,
+        repositoryWorkspaceDb: (id) => openWorkspaceDb(coreDb.dataRoot, id),
+        store,
+        workspaceId,
+      })
+    ).items;
     const emittedKinds = new Set(rows.map((row) => row.kind));
     const emittedActions = new Set(rows.flatMap((row) => row.actions.map((action) => action.kind)));
     const reservedRowKinds = new Set<string>();
