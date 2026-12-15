@@ -333,14 +333,13 @@ export function withdrawCancelledImageDesiredObject(
 
 function idleDeleteOccurrenceMatchesScope(
   occurrence: NonNullable<ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>>,
-  scope?: {
+  scope: {
     readonly targetId: string;
     readonly incarnationId: string;
     readonly sandboxBindingRef?: string | undefined;
     readonly attemptId?: string | undefined;
   }
 ): boolean {
-  if (!scope) return true;
   if (
     occurrence.original.control.target?.targetId &&
     occurrence.original.control.target.targetId !== scope.targetId
@@ -389,7 +388,11 @@ export function createCoreHostObligationHooks(
         throw error;
       }
     },
-    cancelOpenIdleDeleteObligation(deleteRequestId, _decision?: DesiredStepTransition, scope?) {
+    cancelOpenIdleDeleteObligation(
+      deleteRequestId,
+      _decision: DesiredStepTransition | undefined,
+      scope
+    ) {
       let occurrence: ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>;
       try {
         occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
@@ -502,6 +505,39 @@ export function createCoreHostObligationHooks(
         }
         throw error;
       }
+    },
+    cancelOpenRetirementInspectionObligation(requestId, _decision?: DesiredStepTransition) {
+      let original: ReturnType<typeof readRetirementInspectionIntentForSync>;
+      try {
+        original = readRetirementInspectionIntentForSync(db, requestId);
+      } catch (error) {
+        if (error instanceof CoreJournalRefusal) {
+          throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', error.message);
+        }
+        throw error;
+      }
+      if (!original) return false;
+      if (original.root.phase === 'closed' || original.step.state !== 'intent') {
+        return original.step.state === 'cancelled';
+      }
+      const retained = readRetainedExecutionJournalIntent(db, original.step.ref);
+      const nowNs = BigInt(Date.now()) * 1_000_000n;
+      const endedAt = maxBigInt(nowNs, retained.span.startTimeUnixNano);
+      writers.settleInspectionResult(db, {
+        ref: original.step.ref,
+        expectedExecutionRevision: original.root.revision,
+        state: 'cancelled',
+        outputRefs: [],
+        span: {
+          ...retained.span,
+          endTimeUnixNano: endedAt,
+          status: { code: 'UNSET' },
+        },
+        nextPhase: 'closed',
+        terminalCause: 'cancelled',
+        exclusionRefs: [],
+      });
+      return true;
     },
     prepareRetirementInspectionSettlement({ requestId, result, observer }) {
       let original: ReturnType<typeof readRetirementInspectionIntentForSync>;
