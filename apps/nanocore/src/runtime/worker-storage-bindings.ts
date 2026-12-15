@@ -18,6 +18,7 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
   prepareWorkerStorageContributor,
+  resolveWorkerStorageWorkSlotRef,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
@@ -160,6 +161,29 @@ export type WorkerStorageAudienceSelection = Omit<
     contributors: readonly WorkerStorageContributor[]
   ) => Promise<readonly string[]>;
 };
+
+/** Reuse requires authorization for the complete ordered set, including earlier contributors. */
+export async function allowsWorkerStorageAudience(
+  binding: WorkerStorageBinding,
+  select: WorkerStorageAudienceSelection['authorizeContributors']
+) {
+  const authorized = await select(binding.contributors);
+  return binding.contributors.every(
+    (contributor, index) => authorized[index] === contributor.contributorRef
+  );
+}
+
+/** An explicit reattachment to a different slot needs a new Sandbox, not a warm member. */
+export function selectsResidentWorkerStorageSlot(
+  binding: WorkerStorageBinding,
+  selection: Parameters<typeof resolveWorkerStorageWorkSlotRef>[1]
+): boolean {
+  const { responsibleUserId, threadId } = selection;
+  return (
+    resolveWorkerStorageWorkSlotRef(binding, selection) ===
+    resolveWorkerStorageWorkSlotRef(binding, { responsibleUserId, threadId })
+  );
+}
 
 /** Freezes only the exact contributor identities admitted by the existing current-authority callback. */
 async function admittedSelection<

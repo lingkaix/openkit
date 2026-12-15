@@ -329,10 +329,12 @@ import {
 import {
   type AdmittedWorkerStorageAttachment,
   admitWorkerStorageContributor,
+  allowsWorkerStorageAudience,
   createAndReserveWorkerStorageAttachment,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   resolveWorkerStorageWorkSlotRef,
+  selectsResidentWorkerStorageSlot,
   type WorkerStorageAudienceSelection,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -11710,29 +11712,6 @@ function requireNanoHostResultString(result: Record<string, unknown>, name: stri
     throw new Error(`NanoHost effect result ${name} is required.`);
   }
   return value;
-}
-
-/** Reuse requires authorization for the complete ordered set, including earlier contributors. */
-async function allowsWorkerStorageAudience(
-  binding: WorkerStorageBinding,
-  select: WorkerStorageAudienceSelection['authorizeContributors']
-) {
-  const authorized = await select(binding.contributors);
-  return binding.contributors.every(
-    (contributor, index) => authorized[index] === contributor.contributorRef
-  );
-}
-
-/** An explicit reattachment to a different slot needs a new Sandbox, not a warm member. */
-function selectsResidentWorkerStorageSlot(
-  binding: WorkerStorageBinding,
-  selection: Parameters<typeof resolveWorkerStorageWorkSlotRef>[1]
-): boolean {
-  const { responsibleUserId, threadId } = selection;
-  return (
-    resolveWorkerStorageWorkSlotRef(binding, selection) ===
-    resolveWorkerStorageWorkSlotRef(binding, { responsibleUserId, threadId })
-  );
 }
 
 /** Selects the stable private work slot admitted for one exact Thread and responsible user. */

@@ -1550,17 +1550,21 @@ export async function withNativeThreadTimelineSnapshotCooperative<T>(
   }
 }
 
+/** Completes a paged product read for callers that already own the synchronous cut. */
+export function completeProductRead<T>(steps: Generator<void, T, void>): T {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
 /** Reads a complete native revision or transcript stream, with exact immutable proof on every row. */
 export function readNativeProductEntries(
   scope: NativeProductScope,
   turnId: string,
   kind: 'item' | 'event'
 ) {
-  const steps = readNativeProductEntriesSteps(scope, turnId, kind);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-  }
+  return completeProductRead(readNativeProductEntriesSteps(scope, turnId, kind));
 }
 
 /**
@@ -1748,11 +1752,7 @@ export function readNativeTurnWriteHead(
 
 /** Reconstructs current Items in original first-seen order and retains every native revision. */
 export function readNativeTurnHistory(scope: NativeProductScope, turnId: string) {
-  const steps = readNativeTurnHistorySteps(scope, turnId);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-  }
+  return completeProductRead(readNativeTurnHistorySteps(scope, turnId));
 }
 
 /**

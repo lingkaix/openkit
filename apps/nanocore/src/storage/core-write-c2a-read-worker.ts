@@ -107,6 +107,7 @@ import {
 } from '../runtime/nanohost-create-settlement.js';
 import {
   deriveNanoHostSandboxDeleteRequestId,
+  NANOHOST_SANDBOX_DELETE_OPERATION,
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
@@ -1258,6 +1259,14 @@ const localOwnerQueries = {
     }
   },
   'server-work.intent': readServerWorkIntent,
+  'server-work.observation-binding': (
+    sqlite: Database.Database,
+    threadId: string,
+    turnId: string
+  ) => readControlWorkObservationTurnBinding(sqlite, { kind: 'server' }, { threadId, turnId }),
+  'server-work.observation-cutoff': (sqlite: Database.Database, threadId: string, turnId: string) =>
+    readControlWorkObservationTurnBinding(sqlite, { kind: 'server' }, { threadId, turnId }).turn
+      .observationCutoff?.summary,
   'server-work.staged': readStagedServerWork,
   'server-work.local-receipt': readServerWorkLocalReceipt,
   'server-work.usage-ids': readServerCallUsageIds,
@@ -1901,7 +1910,7 @@ const pairedQueries = {
       target.predecessorFenced &&
       target.physicalEpoch === anchor.originPhysicalEpoch;
     const release =
-      original.carriage.operation === 'sandbox.delete'
+      original.carriage.operation === NANOHOST_SANDBOX_DELETE_OPERATION
         ? idleRelease({ core, sqlite }, anchor)
         : null;
     return { ...owner, root, consumedOperation, sameEpoch, release };

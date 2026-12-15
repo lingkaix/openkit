@@ -16,7 +16,6 @@ import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import { readServerTurnAdmission } from './server-work-intents.js';
 import { serverWorkProductScope } from './server-work-product-reads.js';
-import { readControlWorkObservationTurnBinding } from './work-observations.js';
 import {
   assertImmutableItemAttribution,
   type CaptureCoverageBindingSchema,
@@ -170,11 +169,6 @@ export const serverWorkProductQueries = {
     return history && { history, events: readServerTurnEvents(scope, history.turn) };
   },
   'server-work.turn-admission': readServerTurnAdmission,
-  'server-work.observation-binding': (sqlite: ServerSqlite, threadId: string, turnId: string) =>
-    readControlWorkObservationTurnBinding(sqlite, { kind: 'server' }, { threadId, turnId }),
-  'server-work.observation-cutoff': (sqlite: ServerSqlite, threadId: string, turnId: string) =>
-    readControlWorkObservationTurnBinding(sqlite, { kind: 'server' }, { threadId, turnId }).turn
-      .observationCutoff?.summary,
   'server-work.calls': (sqlite: ServerSqlite) =>
     sqlite.prepare('SELECT * FROM capability_calls ORDER BY started_at, call_id').all(),
   'server-work.usage': (sqlite: ServerSqlite) =>
