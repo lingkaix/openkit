@@ -22079,7 +22079,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           });
           const revision = readPublishedWorkspaceRevision(coreDb, workspace.id);
           const client = getControlStoreWorkerClient();
-          const freeze = client.tryFreezeWorkspace(coreDb.dataRoot, workspace.id, () => []);
+          const freeze = await client.tryFreezeWorkspace(coreDb.dataRoot, workspace.id, () => []);
           if (freeze.status !== 'frozen') throw new Error('Idle test Workspace must freeze.');
           try {
             await client.workspaceDeletion(
@@ -23913,7 +23913,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         }
         expect(nativeStorage.value.owner.receiveEffectResult).toEqual(expect.any(Function));
         expect(nativeStorage.value.owner.receiveEffectResult).not.toBe(receiverBeforeBackup);
-        const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+        const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
           dataRoot,
           DEMO_WORKSPACE_ID,
           () => []
