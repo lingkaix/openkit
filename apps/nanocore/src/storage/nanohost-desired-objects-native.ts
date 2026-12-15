@@ -1243,6 +1243,104 @@ function parseCompleteApplySyncCursorReply(
   return parsed as Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
 }
 
+function isCompleteAuthoritativeReadyContext(
+  value: DesiredAuthoritativeReadyContext | null | undefined
+): value is DesiredAuthoritativeReadyContext {
+  return (
+    value !== null &&
+    value !== undefined &&
+    typeof value.targetId === 'string' &&
+    value.targetId.length > 0 &&
+    typeof value.deploymentId === 'string' &&
+    value.deploymentId.length > 0 &&
+    typeof value.identityId === 'string' &&
+    value.identityId.length > 0 &&
+    typeof value.physicalEpoch === 'string' &&
+    value.physicalEpoch.length > 0 &&
+    typeof value.connectionGeneration === 'number' &&
+    Number.isSafeInteger(value.connectionGeneration) &&
+    value.connectionGeneration >= 1 &&
+    typeof value.receiptStoreId === 'string' &&
+    value.receiptStoreId.length > 0 &&
+    typeof value.connectionId === 'string' &&
+    value.connectionId.length > 0
+  );
+}
+
+/**
+ * B-F8: Validates that `apply-sync` carries complete, matching authoritative Ready and pinned
+ * Ready facts, and that both `inventory.session` and `observer` agree with the current Ready
+ * session BEFORE any decision, emission, or exposure write.
+ */
+function assertCompleteMatchingAuthoritativeReadyForSync(input: {
+  readonly targetId: string;
+  readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
+  readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
+  readonly session: {
+    readonly physicalEpoch: string;
+    readonly connectionGeneration: number;
+    readonly receiptStoreId: string;
+  };
+  readonly observer:
+    | {
+        readonly identityId: string;
+        readonly deploymentId: string;
+        readonly receiptStoreId: string;
+      }
+    | undefined;
+}): DesiredAuthoritativeReadyContext {
+  const { targetId, authoritativeReady, pinnedReady, session, observer } = input;
+  if (!isCompleteAuthoritativeReadyContext(authoritativeReady)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync for ${targetId} requires complete authoritative Ready facts.`
+    );
+  }
+  if (!isCompleteAuthoritativeReadyContext(pinnedReady)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync for ${targetId} requires a complete pinned Ready context.`
+    );
+  }
+  if (
+    authoritativeReady.targetId !== targetId ||
+    pinnedReady.targetId !== targetId ||
+    authoritativeReady.deploymentId !== pinnedReady.deploymentId ||
+    authoritativeReady.identityId !== pinnedReady.identityId ||
+    authoritativeReady.physicalEpoch !== pinnedReady.physicalEpoch ||
+    authoritativeReady.connectionGeneration !== pinnedReady.connectionGeneration ||
+    authoritativeReady.receiptStoreId !== pinnedReady.receiptStoreId ||
+    authoritativeReady.connectionId !== pinnedReady.connectionId
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync pinned Ready disagrees with the current authoritative Ready session for ${targetId}.`
+    );
+  }
+  if (
+    session.physicalEpoch !== authoritativeReady.physicalEpoch ||
+    session.connectionGeneration !== authoritativeReady.connectionGeneration ||
+    session.receiptStoreId !== authoritativeReady.receiptStoreId
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync inventory session disagrees with the current authoritative Ready session for ${targetId}.`
+    );
+  }
+  if (
+    observer !== undefined &&
+    (observer.identityId !== authoritativeReady.identityId ||
+      observer.deploymentId !== authoritativeReady.deploymentId ||
+      observer.receiptStoreId !== authoritativeReady.receiptStoreId)
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync observer identity disagrees with the current authoritative Ready session for ${targetId}.`
+    );
+  }
+  return authoritativeReady;
+}
+
 function readDurableMaxSentRevision(orm: ReturnType<typeof drizzle>, targetId: string): number {
   const rows = orm
     .select({ settlementMetaJson: hostDesiredObjects.settlementMetaJson })
@@ -3309,6 +3407,15 @@ function applyNanoHostDesiredObjectsMutationInner(
   for (const row of activeRows) {
     decodeStoredRow(row);
   }
+  // B-F8: Verify current authoritative Ready matches pinnedReady and inventory.session BEFORE
+  // any cursor replay, decision, emission, or exposure write.
+  const syncAuthoritativeReady = assertCompleteMatchingAuthoritativeReadyForSync({
+    targetId: input.targetId,
+    authoritativeReady: obligationHooks.readAuthoritativeReadyFacts(input.targetId),
+    pinnedReady,
+    session: inventory.session,
+    observer: input.observer,
+  });
   const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
   // B-F1 (K6 / R9): Enforce authoritative Sync cursor inside this single transaction.
   // `workerSyncCursor` is closed (`DesiredWorkerSyncCursor | null`): undefined or partial is refused.
@@ -3697,7 +3804,7 @@ function applyNanoHostDesiredObjectsMutationInner(
           kind: freshRow.kind,
           currentRevision: nextRevision,
           existing: freshRow,
-          authoritativeReady: null,
+          authoritativeReady: syncAuthoritativeReady,
           obligationHooks,
         }),
         event: {
