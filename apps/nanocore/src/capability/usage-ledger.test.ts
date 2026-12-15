@@ -13,6 +13,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
@@ -1912,21 +1913,15 @@ it.each(['recordUsage', 'finishMcpToolCall'] as const)(
         event: string | symbol,
         ...args: unknown[]
       ) {
-        const reply = args[0] as { id?: number; status?: string; operation?: string } | undefined;
+        const reply = controlWorkerReply(args[0]);
         if (
           !droppedAck &&
           event === 'message' &&
-          reply?.operation === 'capability' &&
-          reply.status === 'ok'
+          reply?.status === 'ok' &&
+          reply.operation === 'capability'
         ) {
           droppedAck = true;
-          return emit.call(this, 'message', {
-            version: 99,
-            id: reply.id ?? 1,
-            status: 'ok',
-            operation: 'capability',
-            result: null,
-          });
+          return emit.call(this, 'message', { ...(args[0] as object), protocolVersion: 99 });
         }
         return emit.apply(this, [event, ...args]);
       });

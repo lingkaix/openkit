@@ -50,6 +50,7 @@ import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
@@ -1975,12 +1976,12 @@ describe('ProviderSubscriptionAccountManager', () => {
       value,
       transferList
     ) {
-      const command = value as {
+      const command = controlWorkerRequest(value) as {
         operation?: string;
         input?: { kind?: string; record?: { referenceId?: string } };
       };
       if (
-        command.operation === 'vault' &&
+        command?.operation === 'vault' &&
         command.input?.kind === 'reference-create' &&
         command.input.record?.referenceId === 'vault_00000000-0000-74ca-9472-d99dcaf4497c'
       ) {
@@ -4175,13 +4176,8 @@ describe('ProviderSubscriptionAccountManager', () => {
         Reflect.get(args[2], 'resource') ===
           `provider-subscription:${rawAuditPair.subscriptionProviderId}:${rawAuditPair.accountSlotId}`
       ) {
-        const failingPublication: Parameters<typeof rawAuditWriter.vault> = [...args];
-        failingPublication[3] = async () => {
-          await args[3]?.();
-          rawAuditFailureEntered = true;
-          throw new Error(rawAuditCanary);
-        };
-        return publishRawAudit(...failingPublication);
+        rawAuditFailureEntered = true;
+        return Promise.reject(new Error(rawAuditCanary));
       }
       return publishRawAudit(...args);
     });

@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 
-// Independent outside-repository draft. UNRUN / not type-qualified.
 import { randomUUID } from 'node:crypto';
 import {
   cpSync,
@@ -26,6 +25,11 @@ import {
 import { createRemainingKernelOperationImplementations } from '../generative-operations.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+// Independent outside-repository draft. UNRUN / not type-qualified.
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { createDemoStore, createDemoWorkspaceForUser } from '../test-support/demo-store.js';
 import {
   createTestCoreDb,
@@ -203,13 +207,14 @@ vi.mock('node:worker_threads', async (load) => {
             worker: this,
             seq: ++observation.sequence,
             direction: 'request',
-            value: args[0],
+            value: controlWorkerRequest(args[0]) ?? args[0],
             control,
           });
         this.pendingControl = undefined;
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const message = args[0];
+        const frame = args[0];
+        const message: unknown = controlWorkerReply(frame) ?? frame;
         if (event === 'message' && object(message)) {
           const control = observation.control;
           if (this.selectedCapture && message.__q03Fact === 'enumeration-read') {
@@ -224,10 +229,10 @@ vi.mock('node:worker_threads', async (load) => {
           const replay =
             (control?.coreReleased &&
               control.coreHeld?.worker === this &&
-              control.coreHeld.message === message) ||
+              control.coreHeld.message === frame) ||
             (control?.nativeReleased &&
               control.nativeHeld?.worker === this &&
-              control.nativeHeld.message === message);
+              control.nativeHeld.message === frame);
           if (!replay)
             observation.wires.push({
               worker: this,
@@ -266,8 +271,8 @@ vi.mock('node:worker_threads', async (load) => {
                 wire.value.operation === 'open' &&
                 wire.value.database === control.database
             );
-            if (offered && !control.nativeHeld) {
-              control.nativeHeld = { worker: this, message };
+            if (offered && object(frame) && !control.nativeHeld) {
+              control.nativeHeld = { worker: this, message: frame };
               control.nativeReached.resolve(undefined);
               return true;
             }

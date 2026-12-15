@@ -96,7 +96,9 @@ describe('human Token verification through the native Core owner', () => {
         this: Worker,
         ...args: Parameters<Worker['postMessage']>
       ) {
-        const serialized = JSON.stringify(args[0]);
+        const serialized = JSON.stringify(args[0], (_key, part) =>
+          typeof part === 'bigint' ? String(part) : part
+        );
         // Keep only Boolean observations: a failing assertion must not disclose credential material.
         commands.push({
           hasBearer: serialized.includes(f.issued.secret) || serialized.includes('okt_'),
