@@ -23,7 +23,6 @@ import {
   readRetainedV1,
   responsibleUserIdForActor,
   type WorkOwner,
-  workspaceIdForOwner,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -40,11 +39,6 @@ import {
 } from '@openkit/worker-protocol';
 
 import { ArtifactAuthorityError } from '../artifact-authority.js';
-import {
-  currentScheduledTurnWorkspaceAuthority,
-  readCurrentWorkspacePolicy,
-} from '../auth/operation-authorizer.js';
-import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
 import { cleanupNanoHostPreparation } from '../bootstrap/nanohost-recovery.js';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
@@ -71,6 +65,7 @@ import {
   openAdmittedWorkspaceReadDb,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { coreDbPath } from '../storage/fs-layout.js';
 import {
   ControlStoreWorkerError,
   isControlWorkerCommitUnknown,
@@ -127,7 +122,6 @@ export { readTurnNanoHostRuntimeTarget };
 import {
   acceptSchedulerExecutionObservation,
   commitClosingSchedulerAttemptFence,
-  listSchedulerExecutionAttemptsForTurn,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
@@ -339,10 +333,10 @@ import {
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   resolveWorkerStorageWorkSlotRef,
+  type WorkerStorageAudienceSelection,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
-  type WorkerStorageSelectionInput,
   type WriteNanoHostStorageAttachment,
   type WriteNanoHostStorageRelease,
   type WriteNanoHostStorageTransition,
@@ -460,11 +454,6 @@ export interface CreateConfiguredTurnExecutorOptions {
         readonly harnessTurnLifecycle?: AdmittedNanoHostHarnessTurnLifecycle;
         readonly idleSandbox?: AdmittedNanoHostIdleSandbox;
         readonly advanceIdleCleanup?: (selection: IdleCleanupSelection) => Promise<void>;
-        /** Runs a pre-bind grant read with current membership from the Workspace owner. */
-        readonly readWithWorkspaceMembership?: <T>(
-          workspaceId: string,
-          read: () => T
-        ) => Promise<T>;
         /** Attempts held by boot recovery, shared by admission and idle cleanup. */
         readonly isRestartHeld?: (attemptId: string) => boolean;
       }
@@ -696,8 +685,7 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostRecovery?.harnessTurnLifecycle,
     nanoHostRecovery?.writeStorageAttachment,
     nanoHostRecovery?.idleSandbox,
-    nanoHostRecovery?.isRestartHeld,
-    nanoHostRecovery?.readWithWorkspaceMembership
+    nanoHostRecovery?.isRestartHeld
   );
   const advanceIdleCleanup = async (selection: IdleCleanupSelection): Promise<void> => {
     if (nanoHostRecovery?.advanceIdleCleanup)
@@ -1251,10 +1239,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     private readonly admittedHarnessTurn?: AdmittedNanoHostHarnessTurnLifecycle,
     private readonly writeStorageAttachment?: WriteNanoHostStorageAttachment,
     private readonly admittedIdleSandbox?: AdmittedNanoHostIdleSandbox,
-    private readonly isRestartHeld?: (attemptId: string) => boolean,
-    private readonly readWithWorkspaceMembership?: NonNullable<
-      CreateConfiguredTurnExecutorOptions['nanoHostRecovery']
-    >['readWithWorkspaceMembership']
+    private readonly isRestartHeld?: (attemptId: string) => boolean
   ) {
     this.observations = new TurnNanoHostReads(this.coreDb.dataRoot, this.nanoHostOwner);
   }
@@ -1317,21 +1302,44 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return this.observations.snapshot('nanohost.core-submitted-attempt', [attemptId]);
   }
 
-  private workerStorageAudienceAuthorizer(environmentPackage: AgentEnvironmentPackagePreview) {
-    return currentWorkerStorageAudienceAuthorizer(
-      this.coreDb,
-      environmentPackage,
-      this.readRuntimeConfig,
-      this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot })
-    );
+  private workerStorageAudienceAuthorizer(
+    environmentPackage: AgentEnvironmentPackagePreview
+  ): WorkerStorageAudienceSelection['authorizeContributors'] {
+    const { scope } = environmentPackage;
+    return async (contributors) => {
+      if (!contributors.length) return [];
+      const config = this.readRuntimeConfig?.().workspaceConfigs.find(
+        (entry) => entry.workspaceId === scope.workspaceId
+      );
+      const policy = config
+        ? (config.config.workspace.policy?.mediation ?? { schemaVersion: 1, statements: [] })
+        : null;
+      return this.observations.snapshot('nanohost.core-workspace-storage-audience', [
+        scope.workspaceId,
+        {
+          workspaceId: scope.workspaceId,
+          threadId: scope.threadId,
+          turnId: scope.turnId,
+          triggerActor: scope.triggerActor,
+          launchId: scope.launchId,
+          packageSnapshotId: environmentPackage.snapshotId,
+          agentId: environmentPackage.agent.agentId,
+        },
+        policy,
+        contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+          workspaceId,
+          threadId,
+          contributorRef,
+        })),
+      ]);
+    };
   }
 
   /** Captures the original materialization placement for the Native attachment post. */
   private async storageAttachmentAdmission(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
-    physicalEpoch: string,
-    authorizeContributor: AdmittedWorkerStorageAttachment['authorizeContributor']
+    physicalEpoch: string
   ): Promise<AdmittedWorkerStorageAttachment | undefined> {
     if (!this.nanoHostOwner) return undefined;
     const owner = this.nanoHostOwner;
@@ -1357,7 +1365,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       target,
       write,
       readSnapshot: owner.value.readSnapshot,
-      authorizeContributor,
       expectedAttempt: {
         expectedAttemptBackendId: this.id,
         expectedAttemptBindingRef: original.bindingRef ?? '',
@@ -2716,9 +2723,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     environmentPackage: AgentEnvironmentPackagePreview,
     choice: SchedulerWorkerStorageChoice | undefined,
     responsibleUserId: string,
-    authorizeContributor: WorkerStorageSelectionInput['authorizeContributor']
+    authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors']
   ):
-    | (Omit<WorkerStorageSelectionInput, 'layout'> & {
+    | (Omit<WorkerStorageAudienceSelection, 'layout'> & {
         readonly reuseWorkSlotRef?: string;
       })
     | undefined {
@@ -2727,7 +2734,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ...(choice.adjudicatedThreadIds
             ? { adjudicatedThreadIds: choice.adjudicatedThreadIds }
             : {}),
-          authorizeContributor,
+          authorizeContributors,
           expectedRevision: choice.expectedRevision,
           ...(choice.goalId === undefined ? {} : { goalId: choice.goalId }),
           purpose: choice.purpose,
@@ -2745,7 +2752,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async validateWorkerStorageSelection(
     environmentPackage: AgentEnvironmentPackagePreview,
     sandboxBindingRef: string,
-    selection: Omit<WorkerStorageSelectionInput, 'layout'> & {
+    selection: Omit<WorkerStorageAudienceSelection, 'layout'> & {
       readonly reuseWorkSlotRef?: string;
     }
   ): Promise<WorkerStorageBinding> {
@@ -2753,9 +2760,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       storageRef: selection.storageRef,
     });
     if (!binding) throw new Error('Worker storage association was not found.');
+    const authorized = new Set(await selection.authorizeContributors(binding.contributors));
+    const checked = {
+      ...selection,
+      authorizeContributor: (item: WorkerStorageContributor) => authorized.has(item.contributorRef),
+    };
     if (binding.currentSandboxBindingRef === sandboxBindingRef)
-      authorizeReplacementSnapshot(binding, { ...selection, sandboxBindingRef });
-    else assertSelectable(binding, { ...selection, layout: binding.layout });
+      authorizeReplacementSnapshot(binding, { ...checked, sandboxBindingRef });
+    else assertSelectable(binding, { ...checked, layout: binding.layout });
     if (
       resolveWorkerStorageWorkSlotRef(binding, selection) !==
       packageWorkerStorageWorkSlotRef(environmentPackage)
@@ -3907,6 +3919,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Executes exactly one selected leaf, with no normal cleanup classifier or recursive join. */
   public async advanceIdleCleanup(selection: IdleCleanupSelection): Promise<void> {
     const { identity, candidate, originPhysicalEpoch, sandboxBindingRef } = selection;
+    const pump = async (targetId: string, objectId: string) => {
+      await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
+        databaseKey: `core:${coreDbPath(this.coreDb.dataRoot)}`,
+        targetId,
+        objectId,
+        handoffKind: 'sandbox-runtime',
+      });
+    };
+    if (selection.action === 'pump') {
+      const retained = await this.observations.snapshot('nanohost.core-idle-owner', [
+        identity.packageSnapshotId,
+        candidate,
+      ]);
+      if (
+        !retained.release?.stopped ||
+        !retained.release.pending ||
+        retained.anchor.sandboxBindingRef !== sandboxBindingRef ||
+        !isDeepStrictEqual(this.durableBackendSessionIdentity(retained.anchor), identity)
+      )
+        throw new NanoHostCleanupFencePendingError();
+      return pump(retained.release.observer.targetId, retained.release.result.incarnationId);
+    }
     // This includes the original first delivery and registered result-only waiters.
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     const { anchor, refusal, closed } = await this.observations.snapshot(
@@ -3981,11 +4015,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (
       (selection.action === 'delete' && consumedOperation !== 'bridge.close') ||
-      (selection.action === 'release' &&
-        sameEpoch &&
-        consumedOperation !== NANOHOST_SANDBOX_DELETE_OPERATION)
+      (selection.action === 'release' && (!current.release || current.release.stopped))
     )
-      throw new Error('Selected idle cleanup has no exact consumed physical proof.');
+      throw new Error('Selected idle cleanup has no exact physical authority.');
     if (selection.action === 'delete') {
       await this.idleCleanupEffect(
         identity,
@@ -4085,7 +4117,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               const consumed = await this.observations.snapshot('nanohost.core-idle-delete', [
                 anchor,
               ]);
-              if (consumed?.requestId !== intent.carriage.requestId) return;
+              if (consumed?.requestId !== intent.carriage.requestId) {
+                const owner = await this.observations.snapshot('nanohost.core-idle-owner', [
+                  identity.packageSnapshotId,
+                  candidate,
+                ]);
+                if (owner.release?.result.requestId !== intent.carriage.requestId) return;
+              }
             }
             this.idleCleanup.onCommit();
           },
@@ -4146,7 +4184,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
         return;
       }
-      const stop = await this.observations.snapshot('nanohost.core-idle-delete', [anchor]);
+      const stop = current.release;
       if (!stop) throw new NanoHostCleanupFencePendingError();
       let storageInspectionRequestId: string | undefined;
       if (storage) {
@@ -4212,6 +4250,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       });
       throw error;
     }
+    // A lost Core acknowledgement leaves the pending handoff recoverable. Native is already stopped.
+    if (current.release?.pending)
+      await pump(current.release.observer.targetId, current.release.result.incarnationId);
   }
 
   /** Widens live cleanup through the bridge and Sandbox without returning capacity early. */
@@ -4560,11 +4601,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             'Original adopted Volume changed.'
           );
 
-        await yieldToMain();
-        const currentAudience = binding.contributors.every.bind(
-          binding.contributors,
-          this.workerStorageAudienceAuthorizer(environmentPackage)
-        );
         // Leave ineligible residents to the existing capacity and retirement paths.
         if (
           binding.state === 'attached' &&
@@ -4578,9 +4614,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           sandbox.lifecycleState === 'open' &&
           sandbox.drainState === 'accepting' &&
           sandbox.cleanupState === 'clean' &&
-          (this.readWithWorkspaceMembership
-            ? await this.readWithWorkspaceMembership(workspaceId, currentAudience)
-            : currentAudience())
+          (await allowsWorkerStorageAudience(
+            binding,
+            this.workerStorageAudienceAuthorizer(environmentPackage)
+          ))
         ) {
           const bootId = executionJournalProcessWitness();
           const receipts: { participantId: string; operationId: string; sequence: number }[] = [];
@@ -5228,12 +5265,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const responsibleUserId = responsibleUserIdForActor(scope.triggerActor);
     if (!responsibleUserId) throw new Error('Idle retirement lacks requester authority.');
     await yieldToMain();
-    const authorizeContributor = this.workerStorageAudienceAuthorizer(environmentPackage);
+    const authorizeContributors = this.workerStorageAudienceAuthorizer(environmentPackage);
     const replacement = this.workerStorageReplacementSelection(
       environmentPackage,
       input.workerStorageChoice,
       responsibleUserId,
-      authorizeContributor
+      authorizeContributors
     );
     await yieldToMain();
     const sandbox = this.sharedSandboxes.get(resident.sandboxCompatibilityKey);
@@ -5253,7 +5290,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       resident.bindings.length === 1 &&
       sandbox &&
       !sandbox.oneShotCredentials &&
-      sandbox.workerStorageBinding.contributors.every(authorizeContributor) &&
+      (await allowsWorkerStorageAudience(sandbox.workerStorageBinding, authorizeContributors)) &&
+      this.sharedSandboxes.get(resident.sandboxCompatibilityKey) === sandbox &&
       !departureReference &&
       proof.environmentPackage.credentials.declarations.length === 0 &&
       environmentPackage.credentials.declarations.length === 0 &&
@@ -5318,7 +5356,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     environmentPackage: AgentEnvironmentPackagePreview,
     admissionAttemptId: string,
     forceRetirement = false,
-    replacementSelection?: Omit<WorkerStorageSelectionInput, 'layout'> & {
+    replacementSelection?: Omit<WorkerStorageAudienceSelection, 'layout'> & {
       readonly reuseWorkSlotRef?: string;
     },
     provedPredecessor?: {
@@ -5876,12 +5914,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const choice = context.workerStorageChoice;
     await yieldToMain();
-    const authorizeContributor = this.workerStorageAudienceAuthorizer(environmentPackage);
+    const authorizeContributors = this.workerStorageAudienceAuthorizer(environmentPackage);
     const replacementSelection = this.workerStorageReplacementSelection(
       environmentPackage,
       choice,
       responsibleUserId,
-      authorizeContributor
+      authorizeContributors
     );
     await yieldToMain();
     if (
@@ -5977,7 +6015,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !existingContributor &&
       sharedSandbox &&
       context.sandboxBindingRef === sharedSandbox.sandboxBindingRef &&
-      sharedSandbox.workerStorageBinding.contributors.every(authorizeContributor)
+      sharedStorage &&
+      (await allowsWorkerStorageAudience(sharedStorage, authorizeContributors)) &&
+      sharedSandbox.workerStorageBinding === sharedStorage
         ? {
             storageRef: sharedSandbox.workerStorageBinding.storageRef,
             expectedRevision: sharedSandbox.workerStorageBinding.revision,
@@ -5985,7 +6025,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             threadId: environmentPackage.scope.threadId,
             responsibleUserId,
             purpose: 'work' as const,
-            authorizeContributor,
+            authorizeContributors,
           }
         : undefined;
     let replaceSharedSandbox =
@@ -6171,15 +6211,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ...contributorSelection,
           layout: sharedSandbox.workerStorageBinding.layout,
         },
-        await this.storageAttachmentAdmission(
-          identity,
-          attemptId,
-          originPhysicalEpoch,
-          authorizeContributor
-        )
+        await this.storageAttachmentAdmission(identity, attemptId, originPhysicalEpoch)
       );
       // The native acknowledgement yields; current audience must still authorize later effects.
-      if (!admitted.contributors.every(authorizeContributor)) {
+      if (!(await allowsWorkerStorageAudience(admitted, authorizeContributors))) {
         throw new WorkerStorageBindingError(
           'authorization_denied',
           'Worker storage contributor audience is no longer authorized.'
@@ -6302,8 +6337,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         attachment = await this.storageAttachmentAdmission(
           identity,
           attemptId,
-          originPhysicalEpoch,
-          authorizeContributor
+          originPhysicalEpoch
         );
         // A stale selection can be refused before any reservation request is recorded.
         if (selected && selected.revision !== selectedChoice?.expectedRevision)
@@ -6382,7 +6416,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   ? { adjudicatedThreadIds: selectedChoice.adjudicatedThreadIds }
                   : {}),
                 launchId: environmentPackage.scope.launchId,
-                authorizeContributor,
+                authorizeContributors,
                 expectedRevision: selectedChoice.expectedRevision,
                 ...(selectedChoice.goalId === undefined ? {} : { goalId: selectedChoice.goalId }),
                 layout: imageInspection.layout,
@@ -6405,7 +6439,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               this.coreDb,
               {
                 launchId: environmentPackage.scope.launchId,
-                authorizeContributor,
+                authorizeContributors,
                 deploymentId: identity.deploymentId,
                 storageRef,
                 ...(choice?.kind === 'fresh' ? { goalId: choice.goalId } : {}),
@@ -6458,7 +6492,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         )
           throw new Error('NanoHost Create reservation conflicts with its committed intent.');
         await yieldToMain();
-        if (!storageBinding.contributors.every(authorizeContributor)) {
+        if (!(await allowsWorkerStorageAudience(storageBinding, authorizeContributors))) {
           throw new WorkerStorageBindingError(
             'authorization_denied',
             'Worker storage contributor audience is no longer authorized.'
@@ -6510,12 +6544,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               .slice(0, 24)}`,
           },
           attachment: () =>
-            this.storageAttachmentAdmission(
-              identity,
-              attemptId,
-              originPhysicalEpoch,
-              authorizeContributor
-            ),
+            this.storageAttachmentAdmission(identity, attemptId, originPhysicalEpoch),
         });
       } catch (error) {
         if (
@@ -6847,12 +6876,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const storage = await this.observations.snapshot('nanohost.sandbox-storage', [
       session.sharedHarness.sandbox.sandboxBindingRef,
     ]);
-    const authorizeContributor = this.workerStorageAudienceAuthorizer(session.environmentPackage);
+    const authorizeContributors = this.workerStorageAudienceAuthorizer(session.environmentPackage);
     await yieldToMain();
     if (
       !storage ||
       storage.state !== 'attached' ||
-      !storage.contributors.every(authorizeContributor)
+      !(await allowsWorkerStorageAudience(storage, authorizeContributors)) ||
+      currentScopeLifetime(workspaceDb, true) !== opening
     ) {
       throw new WorkerStorageBindingError(
         'authorization_denied',
@@ -11682,101 +11712,15 @@ function requireNanoHostResultString(result: Record<string, unknown>, name: stri
   return value;
 }
 
-/** Rechecks the preparing attempt and each contributor's current Thread audience. */
-function currentWorkerStorageAudienceAuthorizer(
-  coreDb: CoreDb,
-  environmentPackage: AgentEnvironmentPackagePreview,
-  readRuntimeConfig: (() => PublicNetworkConfiguration) | undefined,
-  store: FsStore
-): (contributor: WorkerStorageContributor) => boolean {
-  const { scope } = environmentPackage;
-  const requesterUserId = responsibleUserIdForActor(scope.triggerActor);
-  const lineage = {
-    workspaceId: scope.workspaceId,
-    threadId: scope.threadId,
-    turnId: scope.turnId,
-    launchId: scope.launchId,
-    packageSnapshotId: environmentPackage.snapshotId,
-    requestId: scope.requestId,
-    triggerActor: scope.triggerActor,
-  };
-  return (contributor) => {
-    if (
-      !requesterUserId ||
-      contributor.workspaceId !== scope.workspaceId ||
-      !currentScheduledTurnWorkspaceAuthority(coreDb, lineage, 'runtime.launch', true)
-    )
-      return false;
-    const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, lineage).filter(
-      (attempt) => attempt.phase !== 'closed'
-    );
-    const attempt = attempts.length === 1 ? attempts[0] : null;
-    if (
-      !attempt ||
-      attempt.phase !== 'open' ||
-      attempt.disposition === 'unknown' ||
-      (attempt.launchId !== null && attempt.launchId !== scope.launchId) ||
-      (attempt.inputRef !== null && attempt.inputRef !== environmentPackage.snapshotId)
-    )
-      return false;
-    // Retirement, materialization and prepareLaunch all precede execution submission.
-    // A delayed attachment callback cannot borrow the subsequently issued Worker route.
-    if (
-      attempt.deadline !== null ||
-      (attempt.launchId !== null && nanoHostStartupDeadline(attempt) <= new Date().toISOString())
-    )
-      return false;
-    // These Store readers recheck committed metadata without reconstructing unrelated content.
-    const workspace = store.getWorkspace(scope.workspaceId);
-    const readThread = (threadId: string) => {
-      try {
-        return store.getThread(scope.workspaceId, threadId);
-      } catch {
-        return undefined;
-      }
-    };
-    const thread = readThread(contributor.threadId);
-    if (!thread || workspaceIdForOwner(thread.owner) !== scope.workspaceId) return false;
-    const scopeThread =
-      contributor.threadId === scope.threadId ? thread : (readThread(scope.threadId) ?? null);
-    let cachedWorkspacePolicy:
-      | {
-          readonly workspaceId: string;
-          readonly policy: ReturnType<typeof readCurrentWorkspacePolicy>;
-        }
-      | undefined;
-    const audienceOwner = {
-      getDataRoot: () => store.getDataRoot(),
-      getWorkspace: () => workspace,
-      getThread: (workspaceId: string, threadId: string) => store.getThread(workspaceId, threadId),
-      getWorkspaceResourceAccess: (workspaceId: string) => {
-        if (cachedWorkspacePolicy?.workspaceId === workspaceId) return cachedWorkspacePolicy.policy;
-        if (!readRuntimeConfig) throw new Error('Current Workspace Policy is unavailable.');
-        const loaded = readRuntimeConfig().workspaceConfigs.find(
-          (entry) => entry.workspaceId === workspaceId
-        );
-        if (!loaded) throw new Error('Current Workspace Policy is unavailable.');
-        const policy = readCurrentWorkspacePolicy({
-          coreDb,
-          workspaceId,
-          policy: loaded.config.workspace.policy?.mediation ?? {
-            schemaVersion: 1 as const,
-            statements: [],
-          },
-        });
-        cachedWorkspacePolicy = { workspaceId, policy };
-        return policy;
-      },
-    };
-    return (
-      isThreadVisible(audienceOwner, thread, requesterUserId, false, 'thread.read', {
-        kind: 'agent',
-        userId: requesterUserId,
-        agentId: environmentPackage.agent.agentId,
-        processId: scope.launchId,
-      }) && canDiscloseThreadToAudience(audienceOwner, thread, scopeThread)
-    );
-  };
+/** Reuse requires authorization for the complete ordered set, including earlier contributors. */
+async function allowsWorkerStorageAudience(
+  binding: WorkerStorageBinding,
+  select: WorkerStorageAudienceSelection['authorizeContributors']
+) {
+  const authorized = await select(binding.contributors);
+  return binding.contributors.every(
+    (contributor, index) => authorized[index] === contributor.contributorRef
+  );
 }
 
 /** An explicit reattachment to a different slot needs a new Sandbox, not a warm member. */

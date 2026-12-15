@@ -1,5 +1,4 @@
 import { lstat } from 'node:fs/promises';
-import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
@@ -18,7 +17,6 @@ import type {
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
-  type AuthorizeWorkerStorageContributor,
   prepareWorkerStorageContributor,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -105,7 +103,6 @@ export interface AdmittedWorkerStorageAttachment {
   readonly target: NanoHostRuntimeTargetRecord;
   readonly readSnapshot: AdmittedNanoHostTransportStorage['owner']['readSnapshot'];
   readonly write: WriteNanoHostStorageAttachment;
-  readonly authorizeContributor: AuthorizeWorkerStorageContributor;
   /** Durable Core attempt lineage checked inside the worker deciding transaction (class a). */
   readonly expectedAttempt?:
     | Pick<
@@ -154,9 +151,19 @@ async function bindingWriter(coreDb: CoreDb) {
   return { client, database };
 }
 
+/** Main submits one ordered batch. The Native writer receives the checked prefix and unchanged CAS. */
+export type WorkerStorageAudienceSelection = Omit<
+  WorkerStorageSelectionInput,
+  'authorizeContributor'
+> & {
+  readonly authorizeContributors: (
+    contributors: readonly WorkerStorageContributor[]
+  ) => Promise<readonly string[]>;
+};
+
 /** Freezes only the exact contributor identities admitted by the existing current-authority callback. */
-function admittedSelection<
-  T extends Omit<WorkerStorageSelectionInput, 'storageRef' | 'expectedRevision'> & {
+async function admittedSelection<
+  T extends Omit<WorkerStorageAudienceSelection, 'storageRef' | 'expectedRevision'> & {
     readonly reuseWorkSlotRef?: string;
   },
 >(
@@ -170,13 +177,8 @@ function admittedSelection<
 ) {
   const proposed = prepareWorkerStorageContributor(binding, input, now, generation);
   const contributors = [...binding.contributors, proposed];
-  const authorizedContributorRefs: string[] = [];
-  // Preserve the original first-denied predicate order without replacing its native refusal.
-  for (const contributor of contributors) {
-    if (!input.authorizeContributor(contributor)) break;
-    authorizedContributorRefs.push(contributor.contributorRef);
-  }
-  const { authorizeContributor: _callback, ...facts } = input;
+  const authorizedContributorRefs = [...(await input.authorizeContributors(contributors))];
+  const { authorizeContributors: _callback, ...facts } = input;
   return {
     contributors,
     input: {
@@ -194,8 +196,7 @@ function admittedSelection<
 /** Uses the existing pre-post authority boundary. The Native transaction still decides the CAS. */
 async function prepareAttachmentPublisher(
   coreDb: CoreDb,
-  admitted: AdmittedWorkerStorageAttachment | undefined,
-  authorizeContributor: AuthorizeWorkerStorageContributor | undefined
+  admitted: AdmittedWorkerStorageAttachment | undefined
 ) {
   if (!admitted) {
     const { client, database } = await bindingWriter(coreDb);
@@ -350,15 +351,15 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
-  const snapshot = { ...structuredClone(facts), authorizeContributor };
+  const { authorizeContributors, ...facts } = input;
+  const snapshot = { ...structuredClone(facts), authorizeContributors };
   return publishAllocationWithReadback(
     coreDb,
     async () => {
-      const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+      const publish = await prepareAttachmentPublisher(coreDb, owner);
       const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
       const now = snapshot.now ?? new Date().toISOString();
-      const admitted = admittedSelection(
+      const admitted = await admittedSelection(
         {
           storageRef,
           workspaceId: snapshot.workspaceId,
@@ -387,7 +388,7 @@ export async function createAndReserveWorkerStorageAttachment(
 /** Publishes the V1 (Ready -> Attached) Volume transition together with Sandbox(Allocating) in one FULL transaction. */
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
-  input: WorkerStorageSelectionInput & {
+  input: WorkerStorageAudienceSelection & {
     readonly launchId: string;
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
@@ -397,15 +398,20 @@ export async function reserveWorkerStorageAttachment(
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
-  const snapshot = { ...structuredClone(facts), authorizeContributor };
+  const { authorizeContributors, ...facts } = input;
+  const snapshot = { ...structuredClone(facts), authorizeContributors };
   return publishAllocationWithReadback(
     coreDb,
     async () => {
-      const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+      const publish = await prepareAttachmentPublisher(coreDb, owner);
       const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
       const now = snapshot.now ?? new Date().toISOString();
-      const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
+      const admitted = await admittedSelection(
+        binding,
+        snapshot,
+        now,
+        binding.attachmentGeneration + 1
+      );
       return publish(
         { ...admitted.input, kind: 'reserve-existing' },
         binding,
@@ -423,15 +429,15 @@ export async function reserveWorkerStorageAttachment(
 /** Publishes the existing exact admitWorkerStorageContributor transition after its covering FULL acknowledgement. */
 export async function admitWorkerStorageContributor(
   coreDb: CoreDb,
-  input: WorkerStorageSelectionInput & { readonly reuseWorkSlotRef?: string },
+  input: WorkerStorageAudienceSelection & { readonly reuseWorkSlotRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
-  const snapshot = { ...structuredClone(facts), authorizeContributor };
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+  const { authorizeContributors, ...facts } = input;
+  const snapshot = { ...structuredClone(facts), authorizeContributors };
+  const publish = await prepareAttachmentPublisher(coreDb, owner);
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = new Date().toISOString();
-  const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
+  const admitted = await admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
   return publish({ ...admitted.input, kind: 'admit-contributor' }, binding, admitted.contributors);
 }
 
@@ -453,7 +459,7 @@ export async function activateWorkerStorageAttachment(
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
   const snapshot = structuredClone(input);
-  const publish = await prepareAttachmentPublisher(coreDb, owner, undefined);
+  const publish = await prepareAttachmentPublisher(coreDb, owner);
   const prior = owner ? await readAttachmentBinding(coreDb, snapshot.storageRef, owner) : undefined;
   return publish(
     {

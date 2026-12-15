@@ -597,6 +597,7 @@ export interface CoreWriteEntry<
         >['input'];
       }
     | { readonly success: false };
+  pinInspectionConnection(dataRoot: string, targetId: string): HostTenureBinding | null;
   revokeConnectionCommands(connectionId: string): number;
   reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
   bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
@@ -969,6 +970,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-run': true,
     'nanohost.core-workspace-baseline': true,
     'nanohost.core-workspace-prebind': true,
+    'nanohost.core-workspace-storage-audience': true,
     'nanohost.core-workspace-close-replay': true,
     'nanohost.core-workspace-login-departure': true,
     'nanohost.core-workspace-login-thread': true,
@@ -4997,6 +4999,13 @@ export function createCoreWriteEntry<
       return parsed.success
         ? { success: true as const, data: parsed.data }
         : { success: false as const };
+    },
+    pinInspectionConnection(dataRoot, targetId) {
+      // Freeze only the issued identity. The writer still decides against its own live slot.
+      const barrier = publicationBarrierByDataRoot.get(resolve(dataRoot));
+      return freezeEntry(
+        barrier?.listActiveConnections?.().find((binding) => binding.targetId === targetId) ?? null
+      );
     },
     revokeConnectionCommands,
     reattachIsolatedHost,
