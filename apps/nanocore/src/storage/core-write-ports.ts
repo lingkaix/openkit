@@ -522,7 +522,9 @@ export interface CoreWriteControlStoreDecisionPort {
 export interface BindAdmittedNanoHostOwnerV2Input {
   readonly dataRoot: string;
   /** Shared per-target publication barrier owned by C3 (`nanohost-transport-owner.ts`) and injected into C1 for both close entries (A1, D1-W7). */
-  readonly publicationBarrier: TargetPublicationBarrier;
+  readonly publicationBarrier: TargetPublicationBarrier & {
+    invalidateReady(connectionId?: string): void;
+  };
 }
 
 /**
@@ -538,6 +540,10 @@ export interface AdmittedNanoHostOwnerV2 {
   readonly client: CoreWriteClientPort;
   /** The exact C3-injected `TargetPublicationBarrier` shared across `session-close` and `close-disconnected` (A1, D1-W7). */
   readonly publicationBarrier: TargetPublicationBarrier;
+
+  /** Wake only: consumers re-read committed facts from the same physical Core opening. */
+  subscribeCoreCommits(onCommit: () => void): () => void;
+  readCoreSnapshot: AdmittedNanoHostOwnerV2['readNanoHostSnapshot'];
 
   /** Typed off-Main bounded snapshot read using the admitted `nanoHostOpening` automatically (A1, W6). */
   readNanoHostSnapshot<QueryName extends CoreWriteReadQueryName>(

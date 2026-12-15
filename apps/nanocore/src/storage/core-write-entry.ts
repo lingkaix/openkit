@@ -707,6 +707,10 @@ export function createCoreWriteEntry<
   const nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   const armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   const connectionRegistry = new CoreWriteC1ConnectionRegistry();
+  const commitWaiters = new Map<string, Set<() => void>>();
+  const emitSharedCommitNotice = (database: string) => {
+    for (const notify of commitWaiters.get(database) ?? []) queueMicrotask(notify);
+  };
   const publicationBarrierByDataRoot = new Map<
     string,
     BindAdmittedNanoHostOwnerV2Input['publicationBarrier']
@@ -1512,7 +1516,8 @@ export function createCoreWriteEntry<
     try {
       postToWorkerHost(host0, 'ordinary', message);
     } catch {
-      // Worker exited concurrently; state will replay on next startWorker(hosts[0]).
+      // A replacement writer starts without any Ready connections.
+      fail(host0);
     }
   };
 
@@ -1667,6 +1672,9 @@ export function createCoreWriteEntry<
     }
     if (host.failed) return;
     host.failed = true;
+    if (host.index === 0) {
+      for (const barrier of publicationBarrierByDataRoot.values()) barrier.invalidateReady();
+    }
     reconciler.isolateHost(host.index, 'worker-host-failed');
     for (const opening of deps.openings.values()) {
       if (opening.hostIndex === host.index) deps.invalidateSchemaHandoff(opening);
@@ -1970,6 +1978,10 @@ export function createCoreWriteEntry<
     const emitAckTransitions = () => {
       observeDecisionCellWorkerSettlement(entry.stagePlan ?? entry.decisionCell, ack);
     };
+    // A-5: notify even if the caller stopped waiting. A replay is not a new commit.
+    if (entry.command.operation === 'core-journal' && ack.productWritten && !ack.exactReplay) {
+      emitSharedCommitNotice(entry.command.database);
+    }
     if (entry.callerSettledEarly) {
       if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
         emitAckTransitions();
@@ -2142,6 +2154,12 @@ export function createCoreWriteEntry<
           opening.openingRequestId = reply.id;
         }
         reconciler.markHostReattached(host.index, failedIncarnation);
+        if (host.index === 0) {
+          for (const [database, opening] of openingsOnHost) {
+            if (opening.acknowledged && opening.command.initialize === 'core')
+              emitSharedCommitNotice(database);
+          }
+        }
         return true;
       } catch {
         fail(host);
@@ -3215,11 +3233,17 @@ export function createCoreWriteEntry<
         const commandFamily = resolveHostAuthorityWriteFamily(command);
         if (
           expectedTenure?.connectionId &&
+          !connectionRegistry.isRevoked(expectedTenure.connectionId) &&
           (commandFamily === null || requiresCurrentReadyTenure(commandFamily))
         ) {
           entry.detachConnection = connectionRegistry.register(
             expectedTenure.connectionId,
-            stagePlan ?? decisionCell
+            stagePlan ?? decisionCell,
+            () => {
+              if (pending.get(id) !== entry) return;
+              if (entry.posted) armHostSupervision();
+              else complete(id, undefined, new ControlStoreWorkerError('unavailable', 'unknown'));
+            }
           );
         }
         if (command.operation === 'close' && database !== undefined) {
@@ -3574,6 +3598,20 @@ export function createCoreWriteEntry<
               cause: error,
             });
       const workerAck = workerErr.ack ?? null;
+      const attempted = command as ControlWorkerCommand;
+      if (
+        workerErr.commit === 'unknown' &&
+        attempted.operation === 'core-journal' &&
+        attempted.input.kind === 'host-desired-objects' &&
+        attempted.input.mutation.kind === 'apply-sync' &&
+        callOptions?.expectedTenure?.connectionId
+      ) {
+        const root = deps.openings.get(attempted.database)?.command.dataRoot;
+        if (root)
+          publicationBarrierByDataRoot
+            .get(resolve(root))
+            ?.invalidateReady(callOptions.expectedTenure.connectionId);
+      }
       const baseClassified = classifyControlStoreWorkerFailure({
         originalKey,
         ack: workerAck,
@@ -3623,9 +3661,17 @@ export function createCoreWriteEntry<
       const nanoHostDatabase = `server-owner:${serverStoragePath(root, owner)}`;
       const coreOpening = getOpeningRef(coreDatabase);
       const nanoHostOpening = getOpeningRef(nanoHostDatabase);
+      const boundCore = deps.openings.get(coreDatabase);
+      const coreIdentity = boundCore?.identity;
       const boundNanoHostOpening = deps.openings.get(nanoHostDatabase);
       const boundNanoHostIdentity = boundNanoHostOpening?.identity;
-      if (!coreOpening || !nanoHostOpening || !boundNanoHostOpening) {
+      if (
+        !coreOpening ||
+        !boundCore ||
+        !coreIdentity ||
+        !nanoHostOpening ||
+        !boundNanoHostOpening
+      ) {
         return { state: 'unavailable', owner, reason: 'recovery-required' };
       }
       const resolveLiveNanoHostOpening = () => {
@@ -3902,6 +3948,39 @@ export function createCoreWriteEntry<
         nanoHostOpening,
         client: deps.getClientPort(),
         publicationBarrier,
+        subscribeCoreCommits: (notify: () => void) => {
+          let waiters = commitWaiters.get(coreDatabase);
+          if (!waiters) {
+            waiters = new Set();
+            commitWaiters.set(coreDatabase, waiters);
+          }
+          waiters.add(notify);
+          return () => {
+            if (waiters.delete(notify) && waiters.size === 0) commitWaiters.delete(coreDatabase);
+          };
+        },
+        readCoreSnapshot: async <QueryName extends CoreWriteReadQueryName>(
+          queryName: QueryName,
+          params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
+          deadline: AbsoluteMonotonicDeadline,
+          signal?: AbortSignal
+        ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> => {
+          const current = deps.openings.get(coreDatabase);
+          if (current !== boundCore || current.identity !== coreIdentity) {
+            return { state: 'unavailable', kind: 'opening-mismatch', reason: 'Core file changed.' };
+          }
+          return reader.readSnapshot(
+            {
+              commandClass: 'read',
+              databaseKey: coreDatabase,
+              expectedOpeningGeneration: current.openingGeneration,
+              queryName,
+              params,
+              deadline,
+            },
+            signal
+          );
+        },
         readNanoHostSnapshot: <QueryName extends CoreWriteReadQueryName>(
           queryName: QueryName,
           params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
@@ -4223,6 +4302,7 @@ export function createCoreWriteEntry<
       unbindTestSeams();
       connectionRegistry.clear();
       publicationBarrierByDataRoot.clear();
+      commitWaiters.clear();
       reconciler.clear();
       for (const ticket of backupTickets.values()) {
         ticket.state = 'cancelled';

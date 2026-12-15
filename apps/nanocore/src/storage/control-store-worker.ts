@@ -928,7 +928,10 @@ interface OwnedDatabase {
     }
   >;
   /** Root-scoped active Ready connection per target, synchronized from this root's publication barrier (K5b). */
-  readonly activeConnectionByTarget: Map<string, HostTenureBinding>;
+  readonly activeConnectionByTarget: Map<
+    string,
+    HostTenureBinding & { state: 'active' | 'closed' }
+  >;
   closing: boolean;
   immediate: ReturnType<typeof setImmediate> | null;
   poisoned: boolean;
@@ -8344,15 +8347,23 @@ function receive(value: unknown, privateResultPort = false): void {
   }
   if (isCoreWriteWireActiveConnectionMessage(value)) {
     if (value.action === 'register' && value.binding && value.dataRoot) {
-      revokedConnectionIds.delete(value.binding.connectionId);
+      if (revokedConnectionIds.has(value.binding.connectionId)) return;
       for (const db of databases.values()) {
         const ownerRoot = db.scopeDb?.dataRoot ?? db.serverOwnerDataRoot;
         if (ownerRoot !== undefined && resolve(ownerRoot) === value.dataRoot) {
-          db.activeConnectionByTarget.set(value.binding.targetId, value.binding);
+          db.activeConnectionByTarget.set(value.binding.targetId, {
+            ...value.binding,
+            state: 'active',
+          });
         }
       }
     } else if (value.action === 'revoke' && value.connectionId) {
       revokedConnectionIds.add(value.connectionId);
+      for (const db of databases.values()) {
+        for (const slot of db.activeConnectionByTarget.values()) {
+          if (slot.connectionId === value.connectionId) slot.state = 'closed';
+        }
+      }
     }
     return;
   }

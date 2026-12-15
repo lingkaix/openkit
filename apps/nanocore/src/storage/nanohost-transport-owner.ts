@@ -74,6 +74,8 @@ export interface TargetPublicationRecoveryObligation {
 export interface TargetPublicationBarrierController extends TargetPublicationBarrier {
   /** Records the currently authenticated `HostTenureBinding` for `binding.targetId`. */
   registerActiveConnection(binding: HostTenureBinding): void;
+  /** Losing the worker or a Sync ACK ends live authority without inventing a transport close. */
+  invalidateReady(connectionId?: string): void;
   /** Binds C1's `CoreWriteClientPort.revokeConnectionCommands` so synchronous session revocation races W4 decision words (A1, D1-W5). */
   bindConnectionCommandRevoker(revoker: (connectionId: string) => number): void;
   /** Observes active Ready connection registrations so the Core write entry and host-0 worker verify connectionId (K5 / A06). */
@@ -130,7 +132,7 @@ export function createTargetPublicationBarrier(
 ): TargetPublicationBarrierController {
   const ownerName = options.owner ?? 'nanohost-transport-owner';
   const maxDiagnostics = options.maxDiagnostics ?? 256;
-  let connectionRevoker = options.revokeConnectionCommands;
+  let connectionRevoker = options.revokeConnectionCommands ?? getDefaultRevokeConnectionCommands();
 
   const activeByTarget = new Map<string, ActivePublicationEntry>();
   const lastPublishedGenerationByTarget = new Map<string, number>();
@@ -401,8 +403,22 @@ export function createTargetPublicationBarrier(
       );
     },
 
+    invalidateReady(connectionId): void {
+      for (const slot of activeConnectionByTarget.values()) {
+        if (
+          slot.state !== 'active' ||
+          (connectionId !== undefined && slot.binding.connectionId !== connectionId)
+        )
+          continue;
+        slot.state = 'closed';
+        revokedConnections.add(slot.binding.connectionId);
+        connectionRevoker?.(slot.binding.connectionId);
+      }
+    },
+
     registerActiveConnection(rawBinding): void {
       const binding = freezePlainEntryValue(rawBinding);
+      if (revokedConnections.has(binding.connectionId)) return;
       const previous = activeConnectionByTarget.get(binding.targetId);
       if (previous?.state === 'active' && previous.binding.connectionId !== binding.connectionId) {
         // A-3: replacing a connection revokes the decision cells of the old connection before the new one is published.
@@ -410,7 +426,6 @@ export function createTargetPublicationBarrier(
         revokedConnections.add(previous.binding.connectionId);
         connectionRevoker?.(previous.binding.connectionId);
       }
-      revokedConnections.delete(binding.connectionId);
       activeConnectionByTarget.set(binding.targetId, { state: 'active', binding });
       for (const observer of activeConnectionObservers) {
         observer(binding);
@@ -491,7 +506,7 @@ const defaultBarriersByOwner = new WeakMap<object, TargetPublicationBarrierContr
 
 /** Registers the single shared `TargetPublicationBarrierController` for an admitted owner at creation time (B-P6 / B14 / D14). */
 export function registerOwnerPublicationBarrier(
-  owner: Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>,
+  owner: object,
   barrier: TargetPublicationBarrierController
 ): void {
   defaultBarriersByOwner.set(owner, barrier);
@@ -504,7 +519,7 @@ export function registerOwnerPublicationBarrier(
 export function resolveTargetPublicationBarrier(
   storageOrOwner:
     | AdmittedNanoHostTransportStorage
-    | Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readIngressSealed'>
     | undefined
 ): TargetPublicationBarrierController | undefined {
   if (!storageOrOwner) return undefined;
