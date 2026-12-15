@@ -782,7 +782,7 @@ async function retainIncarnationLease(
     });
     return { attempt: requireSchedulerExecutionAttempt(f.coreDb, attemptId), thread, turn };
   }
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     f.coreDb,
     entry,
     input.bindingRef,

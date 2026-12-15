@@ -571,7 +571,7 @@ describe('D0-3 actual next-boot admission', () => {
           triggerActor: actor,
           text: 'Recover the original submitted Worker.',
         });
-        ({ attemptId } = submitTestNanoHostWorkerLease(
+        ({ attemptId } = await submitTestNanoHostWorkerLease(
           core,
           entry,
           'original-boot-binding',

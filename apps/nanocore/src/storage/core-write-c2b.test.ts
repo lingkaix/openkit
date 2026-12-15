@@ -710,7 +710,7 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
           },
         },
       });
-      expect(f.receipt()).toBeNull();
+      expect(await f.receipt()).toBeNull();
       const bad = await observe(
         settlePreparedNanoHostImage(
           f.core,
@@ -725,7 +725,7 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
         )
       );
       expect(bad.ok).toBe(false);
-      expect(f.receipt()).toBeNull();
+      expect(await f.receipt()).toBeNull();
       expect(f.object(objectId)?.want).toBe('run');
     });
     const request = await acquire(f);
@@ -734,11 +734,11 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     if (!delivery) throw new Error('Native delivery was never attempted');
     const expected = f.object(objectId);
     expect(expected?.want).toBe('forget');
-    const receipt = f.receipt();
+    const receipt = await f.receipt();
     expect(receipt).toMatchObject({ outcome: { kind: 'success', imageDigest } });
     // Replay the original delivery. It cannot create a second effect or change the revision.
     await settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, delivery);
-    expect(f.receipt()).toEqual(receipt);
+    expect(await f.receipt()).toEqual(receipt);
     expect(f.object(objectId)).toEqual(expected);
   }, 20000);
 });

@@ -104,7 +104,7 @@ it('replays the original committed abandonment while the next Host generation is
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');
     const target = ready.value;
     expect(target.ready).toBe(true);
-    const attempt = submitTestNanoHostWorkerLease(
+    const attempt = await submitTestNanoHostWorkerLease(
       coreDb,
       admission,
       `reconnect-binding-${randomUUID()}`,
@@ -432,7 +432,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
     });
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');
     const target = ready.value;
-    const attempt = submitTestNanoHostWorkerLease(
+    const attempt = await submitTestNanoHostWorkerLease(
       coreDb,
       admission,
       `cold-abandon-binding-${randomUUID()}`,

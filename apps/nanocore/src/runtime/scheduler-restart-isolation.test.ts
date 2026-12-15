@@ -87,7 +87,7 @@ function attempt(db: CoreDb, suffix: string, submitted = false, backendId = 'nan
 }
 
 /** Retains the original submitted Native lease used by isolation's recovery censuses. */
-function _retainedLease(
+async function _retainedLease(
   db: CoreDb,
   suffix: string,
   workspace: string,
@@ -96,7 +96,7 @@ function _retainedLease(
 ) {
   const admission = isolationAdmission(db, suffix, backendId, workspace);
   const launchId = testEntityId('launch', suffix);
-  return submitTestNanoHostWorkerLease(
+  return await submitTestNanoHostWorkerLease(
     db,
     admission,
     `binding_${suffix}`,

@@ -317,7 +317,7 @@ it.each(stepFaults)(
     else {
       const attempt = await observe(deliver(f, input));
       expect.soft(attempt.ok).toBe(false);
-      expect.soft(f.receipt()).toBeNull();
+      expect.soft(await f.receipt()).toBeNull();
     }
     pending(f);
   }
@@ -331,7 +331,7 @@ it('[B-5] Native cannot fall back to caller metadata with no committed outbox', 
   ).toBe(1);
   const attempt = await observe(deliver(f, input));
   expect.soft(attempt.ok).toBe(false);
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
   expect(outbox(f)).toBeUndefined();
   expect(f.object(objectId)?.want).not.toBe('forget');
   expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');

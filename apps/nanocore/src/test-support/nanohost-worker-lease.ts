@@ -14,10 +14,7 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from '../runtime/nanohost-attempt-clocks.js';
-import {
-  getNanoHostRuntimeTarget,
-  type NanoHostRuntimeTargetRecord,
-} from '../runtime/nanohost-runtime-target-records.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import {
   recordWorkerBackendSessionMaterializing,
   transitionWorkerBackendSessionState,
@@ -31,11 +28,11 @@ import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
 import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
-import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
@@ -212,7 +209,7 @@ export async function prepareTestNanoHostHarnessSubmission(
 }
 
 /** Gives a route fixture its original Core submission and the matching admitted Native lease. */
-export function submitTestNanoHostWorkerLease(
+export async function submitTestNanoHostWorkerLease(
   coreDb: CoreDb,
   admission: CoreSchedulerQueueEntry,
   bindingRef: string,
@@ -245,9 +242,9 @@ export function submitTestNanoHostWorkerLease(
     const current =
       fixture.admittedTarget !== undefined
         ? fixture.admittedTarget
-        : readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getNanoHostRuntimeTarget({ sqlite }, readyTarget.targetId)
-          );
+        : await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+            targetId: readyTarget.targetId,
+          });
     if (
       !current?.ready ||
       !current.freshEmpty ||
@@ -538,13 +535,10 @@ export async function removeTestNativeWorkerAnchor(
 }
 
 /** Reads the native liveness facts by their acknowledged Core submission. */
-export function readTestNanoHostWorkerLease(coreDb: CoreDb, attemptId: string) {
+export async function readTestNanoHostWorkerLease(coreDb: CoreDb, attemptId: string) {
   const original = readRetainedNanoHostSubmission(coreDb, attemptId);
   if (!original) throw new Error('Fixture has no original submitted Worker grant.');
-  return readAdmittedTestNanoHost(
-    coreDb,
-    (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).attempt
-  );
+  return readAdmittedNanoHostNamed(coreDb, 'nanohost.core-submitted-attempt', [attemptId]);
 }
 
 /** Reads the exact attempt and retained proofs for failed-start inspection in tests. */

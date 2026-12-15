@@ -932,7 +932,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
       `W1 target snapshot: ${admitted.state === 'unavailable' ? admitted.reason : admitted.state}`
     );
   }
-  const attempt = submitTestNanoHostWorkerLease(
+  const attempt = await submitTestNanoHostWorkerLease(
     coreDb,
     admission,
     `w1-binding-${randomUUID()}`,

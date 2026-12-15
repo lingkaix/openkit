@@ -142,7 +142,7 @@ it('[B-2] Q3 R8: a failed prepared build is not a release proof for an exposed, 
   const actual = {
     want: row?.want,
     completed: !!row?.settlementMeta?.completedNativeHandoff,
-    native: f.receipt()?.outcome.kind,
+    native: (await f.receipt())?.outcome.kind,
     revision: admission.revision,
   };
   expect(row?.want, JSON.stringify(actual)).toBe('absent');
@@ -216,7 +216,7 @@ it('[B-4] Q5 R10: the typed journal cannot publish Run when the projection canno
   const actual = {
     accepted: admitted.ok,
     want,
-    native: !!f.receipt(),
+    native: !!(await f.receipt()),
     pending: !!f.object(objectId)?.settlementMeta?.pendingNativeHandoff,
   };
   expect(actual, JSON.stringify(actual)).toMatchObject({ accepted: false, want: undefined });
@@ -256,7 +256,7 @@ it('[B-4/B-5] Q6 R10: a real execution root does not authenticate a caller-inven
   const result = await observe(f.sync(2, sent.revision, success({ digest: imageDigest })));
   const actual = {
     sync: result.ok,
-    native: !!f.receipt(),
+    native: !!(await f.receipt()),
     completed: !!f.object(objectId)?.settlementMeta?.completedNativeHandoff,
     step: state(),
   };
@@ -288,7 +288,7 @@ it('[B-4/B-5] Q7 R10: admission must not leave a pending build with an unresolva
   const actual = {
     admitted: admitted.ok,
     sync: result.ok,
-    native: !!f.receipt(),
+    native: !!(await f.receipt()),
     pending: !!f.object(objectId)?.settlementMeta?.pendingNativeHandoff,
   };
   expect(actual, JSON.stringify(actual)).not.toMatchObject({

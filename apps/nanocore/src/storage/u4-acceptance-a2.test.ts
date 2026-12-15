@@ -374,7 +374,7 @@ it('D12 a Ready owner can publish the next heartbeat for its admitted worker', a
   const packageSnapshotId = 'pkg_demo';
   const readyTarget = h.target();
   if (!readyTarget?.ready) throw new Error('not ready');
-  submitTestNanoHostWorkerLease(
+  await submitTestNanoHostWorkerLease(
     coreDb,
     admission,
     sandboxBindingRef,
@@ -408,7 +408,7 @@ it('D12 a Ready owner can publish the next heartbeat for its admitted worker', a
     observedAt,
   });
   expect(ack.duplicate).toBe(false);
-  expect(readTestNanoHostWorkerLease(coreDb, attemptId)).toMatchObject({
+  expect(await readTestNanoHostWorkerLease(coreDb, attemptId)).toMatchObject({
     lastAcceptedHeartbeatAt: observedAt,
     lastWorkerSequence: 4,
   });

@@ -45,7 +45,7 @@ it.each([
 ])('[B-3] admission rolls back a short %s', async (event) => {
   const f = await open();
   await shortCore(f, event, () => build(f));
-  expect(f.receipt()).toBeNull();
+  expect(await f.receipt()).toBeNull();
 });
 
 it.each(['UPDATE ON host_desired_objects', 'UPDATE OF revision ON host_desired_revisions'])(
@@ -66,7 +66,7 @@ it.each(['INSERT ON host_native_handoff_outbox', 'UPDATE OF state ON control_exe
     const emitted = await f.sync(1, 0);
     expect(emitted.revision).toBe(admitted.revision);
     await shortCore(f, event, () => f.sync(2, emitted.revision, succeeded));
-    expect(f.receipt()).toBeNull();
+    expect(await f.receipt()).toBeNull();
     expect(a.steps()).toMatchObject([{ state: 'intent' }]);
   }
 );
@@ -120,7 +120,7 @@ it('[B-3] completion short by one rolls back only the final Core command', async
   });
   const admitted = await build(f);
   await expect(f.sync(1, admitted.revision, succeeded)).rejects.toThrow();
-  const receipt = f.receipt();
+  const receipt = await f.receipt();
   expect(receipt?.outcome).toEqual({ kind: 'success', imageDigest });
   expect(
     f.core.sqlite
@@ -136,7 +136,7 @@ it('[B-3] completion short by one rolls back only the final Core command', async
       handoffKind: 'image-prepared',
     })
   );
-  expect(f.receipt()).toStrictEqual(receipt);
+  expect(await f.receipt()).toStrictEqual(receipt);
 });
 
 it('[B-3] closing one tombstone must not even attempt a delete of a shared blob', async () => {

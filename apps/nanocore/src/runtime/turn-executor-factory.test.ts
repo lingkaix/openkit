@@ -14100,7 +14100,7 @@ describe('createConfiguredTurnExecutor', () => {
           ),
           triggerActor: { kind: 'user', id: ownerUserId },
         });
-        const submitted = submitTestNanoHostWorkerLease(
+        const submitted = await submitTestNanoHostWorkerLease(
           coreDb,
           entry,
           'fixture-terminal-inspection-binding',
