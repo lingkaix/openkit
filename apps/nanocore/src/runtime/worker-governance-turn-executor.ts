@@ -190,6 +190,7 @@ import {
   markSchedulerExecutionAttemptClosing,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttemptAsync,
   schedulerExecutionCorrelation,
   withSchedulerPreparationPublication,
 } from './execution-attempts.js';
@@ -3604,7 +3605,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     if (!this.coreDb || !context.attemptId)
       throw new Error('Governed execution requires its exact durable attempt.');
-    const executionAttempt = requireSchedulerExecutionAttempt(this.coreDb, context.attemptId);
+    context = { ...context };
+    const executionAttempt = await requireSchedulerExecutionAttemptAsync(
+      this.coreDb,
+      context.attemptId!
+    );
     if (
       executionAttempt.phase !== 'open' ||
       executionAttempt.turnId !== turnId ||
@@ -4680,7 +4685,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         !materializationPublished &&
         !journalAdmitted &&
         !backendCleanupRequired &&
-        requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!).operationId === null
+        (await requireSchedulerExecutionAttemptAsync(this.coreDb!, context.attemptId!))
+          .operationId === null
       ) {
         workspaceDb?.sqlite.close();
         throw primaryError;
@@ -4688,7 +4694,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (primaryFailed) errors.unshift(primaryError);
       let beforeFailure: ReturnType<typeof requireSchedulerExecutionAttempt>;
       try {
-        beforeFailure = requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!);
+        beforeFailure = await requireSchedulerExecutionAttemptAsync(
+          this.coreDb!,
+          context.attemptId!
+        );
       } catch (error) {
         if (!primaryFailed) throw error;
         // An unreadable owner cannot publish or clean up. Keep the earlier failure as the cause.
@@ -4723,7 +4732,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             primaryError,
             this.now
           )
-        : requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!);
+        : await requireSchedulerExecutionAttemptAsync(this.coreDb!, context.attemptId!);
       if (
         backendCleanupRequired &&
         failedAttempt &&
@@ -4982,7 +4991,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(
       accepted,
-      requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).terminalCause
+      (await requireSchedulerExecutionAttemptAsync(this.coreDb, session.attemptId)).terminalCause
     );
     const recoveredStatus = turnStatusForCanonicalWorkerStopReason(stopReason);
     const workspaceDb = this.openWorkspaceDb(environmentPackage.scope.workspaceId);
@@ -5166,24 +5175,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       )
         await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
     };
-    let attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    let attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, attemptId);
     if (attempt.deadline === null && attempt.operationId !== null && this.readNanoHostEnvironment) {
-      const observed = await requireNanoHostSnapshot(
+      const cleanedAt = await requireNanoHostSnapshot(
         this.coreDb,
-        'nanohost.cleanup-only',
+        'nanohost.core-unused-fence',
         [attempt],
         this.readNanoHostEnvironment
       );
-      if (!isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(this.coreDb, attemptId)))
-        throw nanoHostCloseoutHeld();
-      const proof = observed?.proof;
-      if (
-        observed?.session.state === 'cleaned' &&
-        proof?.physicalCleanup &&
-        (proof.imageDecision || (proof.occurrence && !proof.readyBindingProof))
-      ) {
+      if (cleanedAt !== null) {
         if (!this.releaseTerminalScopes) throw nanoHostCloseoutHeld();
-        const fenceRef = `worker-backend:${attempt.attemptId}:${proof.physicalCleanup.observedAt}`;
+        const fenceRef = `worker-backend:${attempt.attemptId}:${cleanedAt}`;
         await acknowledgeRelease(attempt, fenceRef);
         if (attempt.phase !== 'closed')
           await this.releaseTerminalScopes(attemptId, fenceRef, 'unused-preparation');
@@ -5650,7 +5652,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!workspaceDb) throw new Error('Worker collection requires its native journal owner.');
     const attempt =
       backendLifecycle.session && this.coreDb
-        ? requireSchedulerExecutionAttempt(this.coreDb, backendLifecycle.session.attemptId)
+        ? await requireSchedulerExecutionAttemptAsync(
+            this.coreDb,
+            backendLifecycle.session.attemptId
+          )
         : undefined;
     const collectionCarriage = {
       operation: 'worker.collect.transcript',
@@ -5827,7 +5832,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           'collect',
           { ...collectionCarriage, operation: 'worker.collect.capture' },
           backendLifecycle.session && this.coreDb
-            ? requireSchedulerExecutionAttempt(this.coreDb, backendLifecycle.session.attemptId)
+            ? await requireSchedulerExecutionAttemptAsync(
+                this.coreDb,
+                backendLifecycle.session.attemptId
+              )
             : undefined
         );
         let workspaceChanges: readonly WorkerGovernanceWorkspaceChangeRecord[];
@@ -5860,7 +5868,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           'collect',
           { ...collectionCarriage, operation: 'worker.collect.publication' },
           backendLifecycle.session && this.coreDb
-            ? requireSchedulerExecutionAttempt(this.coreDb, backendLifecycle.session.attemptId)
+            ? await requireSchedulerExecutionAttemptAsync(
+                this.coreDb,
+                backendLifecycle.session.attemptId
+              )
             : undefined
         );
         const publishesArtifacts = Boolean(workspaceChanges.length);
@@ -6271,7 +6282,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'inspect-cleanup',
         undefined,
         lifecycle.session && this.coreDb
-          ? requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId)
+          ? await requireSchedulerExecutionAttemptAsync(this.coreDb, lifecycle.session.attemptId)
           : undefined
       );
       const workspaceProof = closeout
@@ -6762,7 +6773,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     attemptId: string
   ): Promise<void> {
     if (!this.coreDb) throw new Error('Worker outcome requires its Core attempt.');
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    const attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, attemptId);
     if (
       attempt.workspaceId !== workspaceIdForOwner(turnScope.owner) ||
       attempt.threadId !== turnScope.threadId ||

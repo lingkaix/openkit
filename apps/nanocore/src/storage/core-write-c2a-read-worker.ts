@@ -206,6 +206,7 @@ import {
   hasClosedNanoHostImageRefusalRelease,
   inspectAcceptedNanoHostFinalInDb,
   nanoHostTerminalReleaseWorkspaceStep,
+  readCoreWorkerFailureClose,
   readOriginalWorkerRetirementCover,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
@@ -929,7 +930,6 @@ const localOwnerQueries = {
       sql`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=${binding} AND (${epoch} IS NULL OR origin_physical_epoch=${epoch}) AND lifecycle_state<>'stopped'`
     ),
   'nanohost.launch-committed': hasParticipantLaunchOriginalCommit,
-  'nanohost.cleanup-only': readNanoHostCleanupOnly,
   'nanohost.worker-events': (sqlite: Database.Database, lineage: WorkerControlLineage) =>
     listWorkerControlAcceptedEvents({ sqlite }, lineage),
   'nanohost.refusal-anchor': (
@@ -2961,6 +2961,25 @@ const pairedQueries = {
           attempt.terminalCause === 'turn-start-failed'));
     return retirable && hasLiveSandboxTurnReservation(sqlite, attemptId);
   },
+  'nanohost.core-unused-fence': (
+    { core, sqlite }: NativeCorePair,
+    expected: SchedulerExecutionAttemptRecord
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, expected.attemptId);
+    if (
+      !isDeepStrictEqual(attempt, expected) ||
+      attempt.deadline !== null ||
+      attempt.operationId === null
+    )
+      throw new Error('Worker preparation changed before release.');
+    const observed = readNanoHostCleanupOnly(sqlite, attempt);
+    const proof = observed?.proof;
+    return observed?.session.state === 'cleaned' &&
+      proof?.physicalCleanup &&
+      (proof.imageDecision || (proof.occurrence && !proof.readyBindingProof))
+      ? proof.physicalCleanup.observedAt
+      : null;
+  },
   'nanohost.core-unused-attempt': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
     const attempt = requireSchedulerExecutionAttempt(core, attemptId);
     return readNanoHostCleanupOnly(sqlite, attempt) ? attempt : null;
@@ -4465,6 +4484,33 @@ function executeSnapshot(
           ref
         ),
       })
+    );
+  }
+  if (
+    request.queryName === 'core.scheduler-attempt' ||
+    request.queryName === 'core.worker-failure-close'
+  ) {
+    const { attemptId, path } =
+      request.params as CoreWriteReadQueryMap['core.scheduler-attempt']['params'];
+    const root = opening.dataRoot;
+    if (!root || opening.path !== path || opening.path !== coreDbPath(root))
+      return { state: 'failed-verification' as const, reason: 'Invalid Core attempt binding.' };
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const core = bindCoreSqlite(sqlite, root);
+        return {
+          state: 'value',
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value:
+            request.queryName === 'core.worker-failure-close'
+              ? readCoreWorkerFailureClose(core, attemptId)
+              : requireSchedulerExecutionAttempt(core, attemptId),
+        };
+      }
     );
   }
   if (request.queryName === 'core.cleanup-view') {

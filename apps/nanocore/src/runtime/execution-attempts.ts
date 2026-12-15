@@ -7,6 +7,7 @@ import {
   type ControlExecutionAttemptCommand,
   ExecutionAttemptRefusal,
 } from '../storage/execution-attempt-codecs.js';
+import { currentScopeLifetime } from '../storage/main-read-handles.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import * as records from './execution-attempt-records.js';
 import type { ExecutionBackendCorrelation } from './execution-backend.js';
@@ -29,6 +30,35 @@ export {
   type SchedulerExecutionAttemptRecord,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
+
+async function readAttemptEvidence(
+  db: CoreDb,
+  attemptId: string,
+  query: 'core.scheduler-attempt' | 'core.worker-failure-close'
+) {
+  const opening = currentScopeLifetime(db, true);
+  if (!opening) throw new Error('Core attempt owner is unavailable.');
+  const result = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(db.dataRoot, query, {
+    attemptId,
+    path: opening.path,
+  });
+  if (result.state !== 'value' || currentScopeLifetime(db, true) !== opening)
+    throw new Error('Core attempt evidence is unavailable.');
+  return result.value;
+}
+
+/** Inspect one decoded Scheduler attempt. This observation never grants runtime.launch. */
+export async function requireSchedulerExecutionAttemptAsync(db: CoreDb, attemptId: string) {
+  const attempt = await readAttemptEvidence(db, attemptId, 'core.scheduler-attempt');
+  if (!attempt || attempt.attemptId !== attemptId)
+    throw new Error('Original Scheduler attempt is unavailable.');
+  return attempt;
+}
+
+/** An uncertain failure close needs the original disposition and final-intake exclusion together. */
+export async function readWorkerFailureCloseAsync(db: CoreDb, attemptId: string) {
+  return readAttemptEvidence(db, attemptId, 'core.worker-failure-close');
+}
 
 const preparationPublicationTails = new Map<string, Promise<void>>();
 

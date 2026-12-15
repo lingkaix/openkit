@@ -366,6 +366,14 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly lifecycle: string | undefined;
     } | null;
   };
+  readonly 'core.scheduler-attempt': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: SchedulerExecutionAttemptRecord;
+  };
+  readonly 'core.worker-failure-close': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: SchedulerExecutionAttemptRecord | null;
+  };
   readonly 'core.attempt-workspace-id': {
     readonly params: { readonly attemptId: string };
     readonly result: { readonly workspaceId: string };

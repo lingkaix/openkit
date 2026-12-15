@@ -9,15 +9,13 @@ import { sql } from 'drizzle-orm';
 
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import {
-  hasCoreWorkerFinalIntake,
-  readCoreWorkerFailureClose,
-} from '../storage/core-journal-native.js';
+import { hasCoreWorkerFinalIntake } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import {
   closeSchedulerExecutionAttemptWithoutEffects,
   markSchedulerExecutionAttemptClosing,
-  requireSchedulerExecutionAttempt,
+  readWorkerFailureCloseAsync,
+  requireSchedulerExecutionAttemptAsync,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempts.js';
 import {
@@ -61,7 +59,7 @@ export async function requireWorkerFailureClose(
   now?: () => string
 ): Promise<SchedulerExecutionAttemptRecord> {
   try {
-    const original = requireSchedulerExecutionAttempt(db, attemptId);
+    const original = await requireSchedulerExecutionAttemptAsync(db, attemptId);
     if (original.operationId === null) {
       await closeSchedulerExecutionAttemptWithoutEffects(db, {
         attemptId,
@@ -74,7 +72,7 @@ export async function requireWorkerFailureClose(
     }
   } catch (closeError) {
     if (closeError instanceof ControlStoreWorkerError && closeError.commit === 'unknown') {
-      const proved = readCoreWorkerFailureClose(db, attemptId);
+      const proved = await readWorkerFailureCloseAsync(db, attemptId).catch(() => null);
       if (proved) return proved;
     }
     throw new WorkerFailurePublicationHeld(
@@ -83,7 +81,7 @@ export async function requireWorkerFailureClose(
       })
     );
   }
-  const proved = readCoreWorkerFailureClose(db, attemptId);
+  const proved = await readWorkerFailureCloseAsync(db, attemptId).catch(() => null);
   if (!proved) throw new WorkerFailurePublicationHeld(error);
   return proved;
 }
