@@ -1436,12 +1436,12 @@ describe('private NanoHost Harness records', () => {
         launchId: testEntityId('launch', 'agent-session-1'),
         threadId: testEntityId('th', 'thread-1'),
       };
-      expect(() => inspectNanoHostHarnessContinuity(coreDb, active)).toThrow();
+      expect(() => inspectFixtureHarnessContinuity(coreDb, active)).toThrow();
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite.exec('UPDATE harness_instance_records SET active_turn_count = 1');
       });
       expect(
-        inspectNanoHostHarnessContinuity(coreDb, {
+        inspectFixtureHarnessContinuity(coreDb, {
           ...scope,
           sessionCompatibilityKey: `sha256:${'b'.repeat(64)}`,
         })
@@ -2647,14 +2647,14 @@ describe('private NanoHost Harness records', () => {
         lifecycleState: 'open',
       });
       // DX Physical Receipt Consumption: idle close consumes through Core, without a Turn.
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
       const retained = readTestEvidence(coreDb, (sqlite) =>
         sqlite.prepare('SELECT result_json, result_fingerprint FROM harness_instance_records').get()
       ) as { result_json: string; result_fingerprint: string };
       const root = coreDb.dataRoot;
       coreDb.sqlite.close();
       coreDb = openCoreDb(root);
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
       expect(await settle()).toBe('replayed');
       expect(
         readTestEvidence(coreDb, (sqlite) =>
@@ -2691,7 +2691,7 @@ describe('private NanoHost Harness records', () => {
         incoming: Parameters<typeof readConsumedNanoHostHarnessResult>[1] = result
       ) => {
         try {
-          return readConsumedNanoHostHarnessResult(coreDb, incoming) !== null;
+          return readFixtureConsumedNanoHostHarnessResult(coreDb, incoming) !== null;
         } catch {
           return false;
         }
@@ -2805,7 +2805,7 @@ describe('private NanoHost Harness records', () => {
             threadId: testEntityId('th', `thread-${closedSession}`),
           });
         }
-        expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(
+        expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(
           closedSession === 2
         );
         expect(stored.result_fingerprint).toBe(
@@ -4384,6 +4384,36 @@ function interruptBody(): Readonly<Record<string, unknown>> {
   };
 }
 
+/** Reads Harness continuity as assertion-only Native evidence. */
+function inspectFixtureHarnessContinuity(
+  coreDb: ReturnType<typeof openCoreDb>,
+  input: Parameters<typeof inspectNanoHostHarnessContinuity>[1]
+) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    inspectNanoHostHarnessContinuity(coreDb, input, { sqlite })
+  );
+}
+
+/** Reads consumed Harness provenance as assertion-only Native evidence. */
+function readFixtureConsumedNanoHostHarnessResult(
+  coreDb: ReturnType<typeof openCoreDb>,
+  result: Parameters<typeof readConsumedNanoHostHarnessResult>[1]
+) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    readConsumedNanoHostHarnessResult(coreDb, result, { sqlite })
+  );
+}
+
+/** Reads the pre-close Harness receiver as assertion-only Native evidence. */
+function readFixtureHarnessCloseReceiver(
+  coreDb: ReturnType<typeof openCoreDb>,
+  receiver: Parameters<typeof readNanoHostHarnessCloseReceiver>[1]
+) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    readNanoHostHarnessCloseReceiver({ sqlite }, receiver)
+  );
+}
+
 /** Reads the single Harness operation slot used by interrupt compare-and-set checks. */
 function harnessOperation(coreDb: ReturnType<typeof openCoreDb>): {
   operation: string;
@@ -4830,7 +4860,7 @@ describe('private Login removal Core receipt boundary', () => {
         launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
       };
-      expect(readNanoHostHarnessCloseReceiver(coreDb, receiver)).toEqual({
+      expect(readFixtureHarnessCloseReceiver(coreDb, receiver)).toEqual({
         workspaceId: testEntityId('ws', 'workspace-1'),
         threadId: testEntityId('th', 'thread-1'),
       });
@@ -4875,12 +4905,12 @@ describe('private Login removal Core receipt boundary', () => {
       expect(
         readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, removal))
       ).toBeNull();
-      expect(() => readNanoHostHarnessCloseReceiver(coreDb, receiver)).toThrow();
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(false);
+      expect(() => readFixtureHarnessCloseReceiver(coreDb, receiver)).toThrow();
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(false);
       await expect(requireFixtureLoginRemoval(coreDb, removal)).rejects.toThrow();
       await consumeFixtureWorkspaceResult(coreDb, result);
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
-      expect(readConsumedNanoHostHarnessResult(coreDb, result)).toEqual({
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result)).toEqual({
         operations: ['session.close'],
         receiver: { workspaceId: removal.workspaceId, threadId: removal.threadId },
         close: {
@@ -4958,7 +4988,7 @@ describe('private Login removal Core receipt boundary', () => {
         sequence: command.sequence,
         completedAt: settlement.timestamp,
       };
-      expect(readConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
+      expect(readFixtureConsumedNanoHostHarnessResult(coreDb, result) !== null).toBe(true);
       expect(
         readTestEvidence(coreDb, (sqlite) => readNanoHostThreadHandleLaunch({ sqlite }, removal))
       ).toBeNull();
@@ -5053,7 +5083,9 @@ describe('ORACLE S5 Harness consumption authority', () => {
         ).toBeNull();
         db.sqlite.close();
         db = openCoreDb(root);
-        expect(readConsumedNanoHostHarnessResult(db, result) !== null).toBe(expectedConsumed);
+        expect(readFixtureConsumedNanoHostHarnessResult(db, result) !== null).toBe(
+          expectedConsumed
+        );
         if (expectedConsumed) {
           expect(await requireFixtureLoginRemoval(db, removal)).toBe(now);
           await expect(
@@ -5066,7 +5098,9 @@ describe('ORACLE S5 Harness consumption authority', () => {
           await expect(requireFixtureLoginRemoval(db, removal)).rejects.toThrow();
         }
         expect(await settleNanoHostHarnessOperation(db, settlement)).toBe('replayed');
-        expect(readConsumedNanoHostHarnessResult(db, result) !== null).toBe(expectedConsumed);
+        expect(readFixtureConsumedNanoHostHarnessResult(db, result) !== null).toBe(
+          expectedConsumed
+        );
       } finally {
         if (db.sqlite.open) db.sqlite.close();
       }
@@ -5104,7 +5138,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         timestamp: now,
       };
       await settleNanoHostHarnessOperation(db, settlement);
-      expect(readConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
+      expect(readFixtureConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
       const readAcknowledgements = () =>
         db.sqlite
           .prepare(
@@ -5159,7 +5193,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
             .get(command.harnessInstanceId)
         );
       const original = readOriginal();
-      expect(readConsumedNanoHostHarnessResult(db, result)).toBeNull();
+      expect(readFixtureConsumedNanoHostHarnessResult(db, result)).toBeNull();
       // This existing double represents only the external Workspace ACK, not its transaction.
       await acknowledgeTestExternalWorkspaceConsumer(db, {
         result,
@@ -5169,7 +5203,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         turnId: testEntityId('tu', 'turn-1'),
         timestamp: now,
       });
-      expect(readConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
+      expect(readFixtureConsumedNanoHostHarnessResult(db, result)).not.toBeNull();
       expect(readOriginal()).toEqual(original);
       await acknowledgeTestExternalWorkspaceConsumer(db, {
         result,
