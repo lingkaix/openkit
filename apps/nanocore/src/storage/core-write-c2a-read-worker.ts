@@ -795,10 +795,6 @@ const localOwnerQueries = {
     backendSessionId: string,
     attemptId: string
   ) => readNanoHostCreatorForMember({ sqlite }, backendSessionId, attemptId),
-  'nanohost.backend-epoch': (sqlite: Database.Database, targetId: string, attemptId: string) => ({
-    session: getWorkerBackendSession({ sqlite }, attemptId),
-    target: getNanoHostRuntimeTarget({ sqlite }, targetId),
-  }),
   'nanohost.original-placement': (
     sqlite: Database.Database,
     input: Parameters<typeof readNanoHostOriginalPlacementForSandbox>[1]
@@ -1365,6 +1361,15 @@ function submittedAttempt({ core, sqlite }: NativeCorePair, attemptId: string) {
   if (!original) throw new Error('Missing original NanoHost submission.');
   return readNanoHostRecoveryLease(sqlite, original.lease).attempt;
 }
+/** A snapshot belongs to the latest admitted attempt for its immutable input. */
+function packageAttemptId(core: CoreDb, packageSnapshotId: string) {
+  const row = drizzle(core.sqlite).get<{ attemptId: string }>(sql`
+    SELECT attempt_id AS attemptId FROM scheduler_execution_attempts
+    WHERE input_ref = ${packageSnapshotId}
+    ORDER BY created_at DESC, attempt_id DESC LIMIT 1`);
+  return row?.attemptId ?? null;
+}
+
 function harnessProvenance({ core, sqlite }: NativeCorePair, attemptId: string, launchId: string) {
   const anchor = getWorkerBackendSession({ sqlite }, attemptId);
   const durableReservation = readParticipantRunReservation(sqlite, attemptId);
@@ -1422,7 +1427,8 @@ function harnessProvenance({ core, sqlite }: NativeCorePair, attemptId: string, 
   const admission = lease
     ? requireSchedulerExecutionAttemptAdmissionContext(core, attemptId)
     : undefined;
-  return { anchor, durableReservation, attachment, lease, admission };
+  const packageAttempt = lease?.inputRef ? packageAttemptId(core, lease.inputRef) : null;
+  return { anchor, durableReservation, attachment, lease, admission, packageAttempt };
 }
 function releaseProof(
   { core, sqlite }: NativeCorePair,
@@ -1515,6 +1521,26 @@ function releaseProof(
   return physical;
 }
 const pairedQueries = {
+  'nanohost.core-package-attempt': ({ core }: NativeCorePair, snapshotId: string) => {
+    const id = packageAttemptId(core, snapshotId);
+    if (!id) return null;
+    const { attemptId, phase, bindingRef, workspaceId } = requireSchedulerExecutionAttempt(
+      core,
+      id
+    );
+    return { attemptId, phase, bindingRef, workspaceId };
+  },
+  'nanohost.core-backend-epoch': (
+    { core, sqlite }: NativeCorePair,
+    targetId: string,
+    snapshotId: string
+  ) => {
+    const attemptId = packageAttemptId(core, snapshotId);
+    return {
+      session: attemptId ? getWorkerBackendSession({ sqlite }, attemptId) : null,
+      target: getNanoHostRuntimeTarget({ sqlite }, targetId),
+    };
+  },
   'nanohost.core-idle-candidates': ({ core, sqlite }: NativeCorePair, cursor: string | null) =>
     listExecutionCandidates(
       core,
@@ -1811,6 +1837,7 @@ const pairedQueries = {
       session.runtimeTargetId !== targetId ||
       session.originPhysicalEpoch !== originPhysicalEpoch ||
       attempt.inputRef !== session.packageSnapshotId ||
+      packageAttemptId(core, input.packageSnapshotId) !== attemptId ||
       attempt.backendId !== input.backendId
     )
       return null;
