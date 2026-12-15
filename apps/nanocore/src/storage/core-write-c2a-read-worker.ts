@@ -36,6 +36,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   hasNanoHostAttemptPreEffectProof,
   hasNanoHostUnusedFailedStartAnchorProof,
@@ -97,8 +98,15 @@ import type {
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
-import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
+import {
+  bindCoreSqlite,
+  bindWorkspaceSqlite,
+  type CoreDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from './db.js';
 import { coreDbPath, serverStoragePath, workspaceDbPath } from './fs-layout.js';
+import { readActiveParticipantLaunchesWithJoinCommit } from './lifecycle-commit-p03.js';
 import {
   createNanoHostCoreReads,
   executeBoundedSnapshotRead,
@@ -188,6 +196,7 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.resident-worker': readResidentWorker,
   'nanohost.deletion-volume': (sqlite: Database.Database, storageRef: string) => {
     const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
     const target =
@@ -440,6 +449,11 @@ const ownerQueries = {
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-residents': ({ core, sqlite }: NativeCorePair, workspaceId: string) => {
+    const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation;
+    if (!generation) throw new Error('Worker generation is unavailable.');
+    return readActiveParticipantLaunchesWithJoinCommit(sqlite, workspaceId, generation);
+  },
   'nanohost.core-archive-census': (
     { core: coreDb, sqlite }: NativeCorePair,
     workspaceId: string,
