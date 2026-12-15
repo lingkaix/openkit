@@ -4951,8 +4951,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           workerImage: async (input) => {
             await write({ kind: 'worker-image', input });
           },
-          settlePreparedImage: async (input) => {
-            await write({ kind: 'prepared-image-result', input });
+          settlePreparedImage: async (rawInput) => {
+            const { settlement, target, acquisitionDecisionDigest } = freezeEntry(rawInput);
+            await write({
+              kind: 'prepared-image-result',
+              input: { settlement, target, acquisitionDecisionDigest },
+            });
           },
           backendSession: async (input) => {
             if (input.kind === 'handoff')
@@ -10749,12 +10753,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         await awaitPreCommit(this.drainScopePublications(opening));
         if (opening) {
-          await awaitPreCommit(
-            this.#entry.drainAndUnregisterOpeningReads(database, opening.openingGeneration)
-          );
           while (opening.inFlightReads.size > 0) {
             await awaitPreCommit(Promise.allSettled([...opening.inFlightReads]));
           }
+          await awaitPreCommit(
+            this.#entry.drainAndUnregisterOpeningReads(database, opening.openingGeneration)
+          );
           await awaitPreCommit(Promise.resolve());
           assertPreCommitLive();
           await awaitPreCommit(this.closeNanoHostReader(opening));

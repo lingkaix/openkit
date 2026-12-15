@@ -52,7 +52,6 @@ import {
 } from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
-  cancelMonotonicTimer,
   deadlineFromTimeoutMs,
   hasRemainingTime,
   nowMonotonicMs,
@@ -877,6 +876,7 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
  */
 export class CoreWriteC1ReadWorkerClient {
   private worker: Worker | null = null;
+  private stopping = false;
   private nextId = 0;
   private readonly pending = new Map<
     number,
@@ -890,6 +890,7 @@ export class CoreWriteC1ReadWorkerClient {
   constructor(private readonly postToWorker: (worker: Worker, message: unknown) => void) {}
 
   private ensureWorker(): Worker {
+    if (this.stopping) throw new Error('Bounded read worker is stopping.');
     if (this.worker) return this.worker;
     let worker: Worker;
     if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
@@ -910,9 +911,9 @@ export class CoreWriteC1ReadWorkerClient {
       worker = new Worker(new URL('./core-write-c2a-read-worker.js', import.meta.url));
     }
     const failAll = (reason: string) => {
-      if (this.worker === worker) {
-        this.worker = null;
-      }
+      if (this.worker !== worker) return;
+      this.worker = null;
+      this.stopping = false;
       this.registered.clear();
       const entries = [...this.pending.values()];
       this.pending.clear();
@@ -921,15 +922,19 @@ export class CoreWriteC1ReadWorkerClient {
       }
     };
     worker.on('message', (reply: CoreWriteReadWorkerReply) => {
+      if (this.worker !== worker) return;
       const entry = this.pending.get(reply.id);
       if (!entry) return;
       this.pending.delete(reply.id);
       entry.resolve(reply);
     });
-    worker.on('messageerror', () => failAll('Bounded read worker messageerror.'));
-    worker.on('error', (error) =>
-      failAll(error instanceof Error ? error.message : 'Bounded read worker error.')
-    );
+    const stop = () => {
+      if (this.worker !== worker || this.stopping) return;
+      this.stopping = true;
+      void worker.terminate();
+    };
+    worker.on('messageerror', stop);
+    worker.on('error', stop);
     worker.on('exit', () => failAll('Bounded read worker exited.'));
     this.worker = worker;
     return worker;
@@ -945,55 +950,18 @@ export class CoreWriteC1ReadWorkerClient {
     }
     const worker = this.ensureWorker();
     const id = ++this.nextId;
+    if (deadline && deadline.deadlineMs <= nowMonotonicMs()) {
+      return Promise.reject(new Error('Read deadline expired.'));
+    }
+    // A-6: after post, only this worker's matching reply or its real exit ends the flight.
+    // The entry supervises the caller's deadline and signal independently of this promise.
     return new Promise<CoreWriteReadWorkerReply>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-      const cleanup = () => {
-        if (timer !== undefined) {
-          cancelMonotonicTimer(timer);
-          timer = undefined;
-        }
-        if (onAbort && signal) {
-          signal.removeEventListener('abort', onAbort);
-          onAbort = undefined;
-        }
-      };
-      const finishResolve = (reply: CoreWriteReadWorkerReply) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(reply);
-      };
-      const finishReject = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
-      };
-      if (deadline !== undefined) {
-        const remaining = Math.max(0, Math.ceil(deadline.deadlineMs - nowMonotonicMs()));
-        if (remaining <= 0) {
-          finishReject(new Error('Read deadline expired.'));
-          return;
-        }
-        timer = scheduleMonotonicTimer(() => {
-          finishReject(new Error('Read deadline expired.'));
-        }, remaining);
-        timer.unref?.();
-      }
-      if (signal) {
-        onAbort = () => {
-          finishReject(new Error('Read signal aborted.'));
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      this.pending.set(id, { resolve: finishResolve, reject: finishReject });
+      this.pending.set(id, { resolve, reject });
       try {
         this.postToWorker(worker, build(id));
       } catch (error) {
         this.pending.delete(id);
-        finishReject(error instanceof Error ? error : new Error('Failed to post to read worker.'));
+        reject(error);
       }
     });
   }
@@ -1275,8 +1243,7 @@ export class CoreWriteC1ReadWorkerClient {
   async shutdown(): Promise<void> {
     const worker = this.worker;
     if (!worker) return;
-    this.worker = null;
-    this.registered.clear();
+    this.stopping = true;
     try {
       const id = ++this.nextId;
       await Promise.race([
@@ -1301,8 +1268,7 @@ export class CoreWriteC1ReadWorkerClient {
         }),
       ]);
     } finally {
-      this.pending.clear();
-      await worker.terminate().catch(() => undefined);
+      await worker.terminate();
     }
   }
 }

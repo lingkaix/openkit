@@ -14,6 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -821,10 +822,11 @@ export function createCoreWriteEntry<
     database: string,
     options?: CoreWriteCallOptions
   ): Promise<void> => {
-    let hold = activeDatabaseHold(database);
-    while (hold !== undefined) {
-      await awaitSupervised(hold.released, options);
-      hold = activeDatabaseHold(database);
+    while (hasConflictingBackupTicket([database])) {
+      const hold = [...backupTickets.values()].find(
+        (ticket) => ticket.state !== 'waiting' && ticketCoversDatabase(ticket, database)
+      );
+      if (hold) await awaitSupervised(hold.released, options);
     }
   };
 
@@ -869,7 +871,7 @@ export function createCoreWriteEntry<
     }
   };
 
-  const submitRead = ((
+  const submitRead = (async (
     input:
       | {
           readonly kind: 'snapshot';
@@ -921,23 +923,75 @@ export function createCoreWriteEntry<
       input.kind === 'product-readback'
         ? input.databaseKey
         : (input.trackDatabaseKey ?? input.opening.databaseKey);
-    const readPromise: Promise<unknown> =
-      input.kind === 'snapshot'
-        ? readWorkerClient.readSnapshot(input.opening, input.request, signal)
-        : input.kind === 'capture-gate'
-          ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
-          : readWorkerClient.readProductReadback({
-              opening: input.opening,
-              databaseKey: input.databaseKey,
-              originalKey: input.originalKey,
-              inputDigest: input.inputDigest,
-              frozenCommand: input.frozenCommand,
-              expectedProductDigest: input.expectedProductDigest,
-              writerRealEndObserved: input.writerRealEndObserved,
-              attemptStartedAtMs: input.attemptStartedAtMs,
-              deadline: input.deadline,
-            });
-    return readPromise;
+    const deadline = input.kind === 'product-readback' ? input.deadline : input.request.deadline;
+    const options = { signal, deadline };
+    try {
+      while (hasConflictingBackupTicket([trackKey]))
+        await waitForDatabaseHoldReleased(trackKey, options);
+      assertAdmitted(options);
+      const opening = deps.openings.get(trackKey);
+      const transient = input.kind === 'snapshot' && input.trackDatabaseKey !== undefined;
+      if (
+        !transient &&
+        (!opening?.acknowledged ||
+          opening.retirement ||
+          opening.closing ||
+          input.opening?.openingGeneration !== opening.openingGeneration)
+      ) {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      }
+
+      // Admission and registration are synchronous. A caller stop cannot release a physical flight.
+      const reads =
+        opening?.inFlightReads ??
+        transientInFlightReads.get(trackKey) ??
+        new Set<Promise<unknown>>();
+      if (!opening) transientInFlightReads.set(trackKey, reads);
+      const flight = Promise.withResolvers<unknown>();
+      reads.add(flight.promise);
+      const release = () => {
+        reads.delete(flight.promise);
+        if (!opening && !reads.size) transientInFlightReads.delete(trackKey);
+        completeBackupDrain();
+      };
+      flight.promise.then(release, release);
+      const dispatch = async () => {
+        try {
+          return await (input.kind === 'snapshot'
+            ? readWorkerClient.readSnapshot(input.opening, input.request, signal)
+            : input.kind === 'capture-gate'
+              ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
+              : readWorkerClient.readProductReadback({
+                  opening: input.opening,
+                  databaseKey: input.databaseKey,
+                  originalKey: input.originalKey,
+                  inputDigest: input.inputDigest,
+                  frozenCommand: input.frozenCommand,
+                  expectedProductDigest: input.expectedProductDigest,
+                  writerRealEndObserved: input.writerRealEndObserved,
+                  attemptStartedAtMs: input.attemptStartedAtMs,
+                  deadline: input.deadline,
+                }));
+        } finally {
+          if (transient)
+            await readWorkerClient.drainAndUnregisterOpening(
+              input.opening.databaseKey,
+              input.opening.openingGeneration
+            );
+        }
+      };
+      flight.resolve(dispatch());
+      return await awaitSupervised(flight.promise, options);
+    } catch (error) {
+      if (!(error instanceof ControlStoreWorkerError)) throw error;
+      return input.kind === 'product-readback'
+        ? { kind: 'still-unknown', originalKey: input.originalKey, reason: 'incomplete-history' }
+        : {
+            state: 'unavailable',
+            kind: signal?.aborted ? 'closing' : 'busy-timeout',
+            reason: 'Snapshot admission ended.',
+          };
+    }
   }) as {
     <QueryName extends CoreWriteReadQueryName>(
       input: {
@@ -1170,12 +1224,9 @@ export function createCoreWriteEntry<
         pendingHostCensusQueries.delete(queryId);
         reject(signal?.reason ?? new Error('Host census read aborted.'));
       };
-      const cleanup = signal
-        ? () => {
-            signal.removeEventListener('abort', onAbort);
-          }
-        : undefined;
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      const abort = signal ? addAbortListener(signal, onAbort) : undefined;
+      const cleanup = () => abort?.[Symbol.dispose]();
+      if (signal?.aborted) return onAbort();
       pendingHostCensusQueries.set(queryId, {
         host,
         resolve: (census) => {
@@ -1560,19 +1611,22 @@ export function createCoreWriteEntry<
     return await new Promise<T>((resolvePromise, rejectPromise) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
+      let abort: Disposable | undefined;
       const cleanup = () => {
         if (timer !== undefined) {
           cancelMonotonicTimer(timer);
           timer = undefined;
         }
-        if (onAbort && options?.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-          onAbort = undefined;
-        }
+        abort?.[Symbol.dispose]();
       };
       const finishResolve = (value: T) => {
         if (settled) return;
+        try {
+          assertAdmitted(options);
+        } catch (error) {
+          finishReject(error);
+          return;
+        }
         settled = true;
         cleanup();
         resolvePromise(value);
@@ -1584,8 +1638,10 @@ export function createCoreWriteEntry<
         rejectPromise(error);
       };
       if (options?.signal) {
-        onAbort = () => finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
-        options.signal.addEventListener('abort', onAbort, { once: true });
+        const onAbort = () =>
+          finishReject(new ControlStoreWorkerError('precondition', 'not-committed'));
+        abort = addAbortListener(options.signal, onAbort);
+        if (options.signal.aborted) onAbort();
       }
       if (options?.deadline) {
         const waitMs = Math.max(0, Math.ceil(remainingTimeMs(options.deadline, nowMonotonicMs())));
@@ -3040,6 +3096,7 @@ export function createCoreWriteEntry<
         for (const reservation of capacity) targetHost.capacity.add(reservation);
         for (const lease of workspaceLeases) targetHost.capacity.add(lease);
         if (closeout) closeout.borrowing = true;
+        let publicationAbort: Disposable | undefined;
         const cancelUnposted = publicationGuard
           ? () => {
               if (!pending.get(id)?.posted) {
@@ -3073,8 +3130,7 @@ export function createCoreWriteEntry<
                 productPublication: {
                   guard: publicationGuard,
                   receipt: Promise.withResolvers<void>(),
-                  detach: () =>
-                    publicationGuard.signal.removeEventListener('abort', cancelUnposted),
+                  detach: () => publicationAbort?.[Symbol.dispose](),
                 },
               }
             : {}),
@@ -3287,7 +3343,8 @@ export function createCoreWriteEntry<
           outstanding.set(database, (outstanding.get(database) ?? 0) + 1);
         }
         if (publicationGuard && cancelUnposted) {
-          publicationGuard.signal.addEventListener('abort', cancelUnposted, { once: true });
+          publicationAbort = addAbortListener(publicationGuard.signal, cancelUnposted);
+          if (publicationGuard.signal.aborted) return cancelUnposted();
         }
         worker.ref();
         if (ready !== undefined) {
@@ -4444,13 +4501,17 @@ export function createCoreWriteEntry<
     readCoreSnapshotAtRoot: async (dataRoot, queryName, params, timeoutMs = 10_000) => {
       const corePath = coreDbPath(dataRoot);
       const coreKey = `core:${corePath}`;
+      params = freezeEntry(params);
+      const deadline = deadlineFromTimeoutMs(timeoutMs);
+      while (hasConflictingBackupTicket([coreKey]))
+        await waitForDatabaseHoldReleased(coreKey, { deadline });
       const existing = deps.openings.get(coreKey);
       const existingHost = existing ? hosts[existing.hostIndex] : undefined;
       if (existing?.acknowledged && existingHost?.reattachPromise) {
         await awaitSupervised(
           existingHost.reattachPromise.catch(() => false),
           {
-            deadline: deadlineFromTimeoutMs(timeoutMs),
+            deadline,
           }
         );
       }
@@ -4461,7 +4522,7 @@ export function createCoreWriteEntry<
           expectedOpeningGeneration: existing.openingGeneration,
           queryName,
           params,
-          deadline: deadlineFromTimeoutMs(timeoutMs),
+          deadline,
         });
       }
       const physical = deps.readPhysicalDatabaseIdentity(corePath);
@@ -4473,32 +4534,26 @@ export function createCoreWriteEntry<
         };
       }
       const openingGeneration = 1 as OpeningGeneration;
-      const transientKey = `cold-read:${coreKey}:${physical.identity}`;
-      try {
-        return await submitRead({
-          kind: 'snapshot',
-          trackDatabaseKey: coreKey,
-          opening: {
-            databaseKey: transientKey,
-            path: physical.path,
-            identity: physical.identity,
-            openingGeneration,
-            dataRoot,
-          },
-          request: {
-            commandClass: 'read',
-            databaseKey: transientKey,
-            expectedOpeningGeneration: openingGeneration,
-            queryName,
-            params,
-            deadline: deadlineFromTimeoutMs(timeoutMs),
-          },
-        });
-      } finally {
-        await readWorkerClient
-          .drainAndUnregisterOpening(transientKey, openingGeneration)
-          .catch(() => undefined);
-      }
+      const transientKey = `cold-read:${coreKey}:${physical.identity}:${++nextReaderGeneration}`;
+      return submitRead({
+        kind: 'snapshot',
+        trackDatabaseKey: coreKey,
+        opening: {
+          databaseKey: transientKey,
+          path: physical.path,
+          identity: physical.identity,
+          openingGeneration,
+          dataRoot,
+        },
+        request: {
+          commandClass: 'read',
+          databaseKey: transientKey,
+          expectedOpeningGeneration: openingGeneration,
+          queryName,
+          params,
+          deadline,
+        },
+      });
     },
     shutdownHosts,
   };

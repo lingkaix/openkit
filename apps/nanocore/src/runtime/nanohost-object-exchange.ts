@@ -459,7 +459,6 @@ export interface CreateNanoHostObjectExchangeInput {
       | { readonly kind: 'success'; readonly imageDigest: string }
       | { readonly kind: 'failure'; readonly failureCode: 'effect_failed' };
     readonly readiness: NanoHostExchangeReadiness;
-    readonly originalExecutionRef?: DurableExecutionStepRefMeta | undefined;
     /** True when Core `image-result` already committed inside `apply-sync` (S3/S8). */
     readonly coreSettled?: boolean | undefined;
     /** Exact Core acquisition decision digest emitted by committed `apply-sync` handoff (B-P5 / D30). */
@@ -1743,15 +1742,11 @@ export function createNanoHostObjectExchange(
                     kind: 'success' as const,
                     imageDigest: requireSha256Field(handoff.resultDigest, 'image digest'),
                   };
-            const originalExecutionRef = parseExecutionStepRefMeta(
-              record.settlementMeta?.originalExecutionRef
-            );
             await deps.settlePreparedImage({
               objectId: record.objectId,
               meta,
               outcome,
               readiness,
-              ...(originalExecutionRef ? { originalExecutionRef } : {}),
               coreSettled: true,
               ...(handoff.acquisitionDecisionDigest !== undefined
                 ? { acquisitionDecisionDigest: handoff.acquisitionDecisionDigest }
@@ -3216,10 +3211,12 @@ export function createNanoHostObjectExchange(
     const combinedController =
       request.deliveryDeadlineUnixMs !== undefined ? new AbortController() : null;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let externalAbort: Disposable | undefined;
     const onExternalAbort = () => combinedController?.abort(request.signal?.reason);
     if (combinedController) {
       if (request.signal) {
-        request.signal.addEventListener('abort', onExternalAbort, { once: true });
+        externalAbort = addAbortListener(request.signal, onExternalAbort);
+        if (request.signal.aborted) onExternalAbort();
       }
       const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs! - Date.now());
       deadlineTimer = setTimeout(() => combinedController.abort(), remainingMs);
@@ -3261,9 +3258,7 @@ export function createNanoHostObjectExchange(
       throw error;
     } finally {
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-      if (combinedController && request.signal) {
-        request.signal.removeEventListener('abort', onExternalAbort);
-      }
+      externalAbort?.[Symbol.dispose]();
     }
   }
 
@@ -3480,17 +3475,17 @@ export function createNanoHostObjectExchange(
         : undefined;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let combinedController: AbortController | undefined;
-    let onExternalAbort: (() => void) | undefined;
+    let externalAbort: Disposable | undefined;
     let externalSignal: AbortSignal | undefined;
     try {
       request = freezeEntry(request);
       externalSignal = request.signal;
       if (request.deliveryDeadlineUnixMs !== undefined) {
         combinedController = new AbortController();
-        onExternalAbort = () => combinedController?.abort(externalSignal?.reason);
+        const onExternalAbort = () => combinedController?.abort(externalSignal?.reason);
         if (externalSignal) {
-          if (externalSignal.aborted) combinedController.abort(externalSignal.reason);
-          else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          externalAbort = addAbortListener(externalSignal, onExternalAbort);
+          if (externalSignal.aborted) onExternalAbort();
         }
         const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs - Date.now());
         deadlineTimer = setTimeout(() => combinedController?.abort(), remainingMs);
@@ -3571,9 +3566,7 @@ export function createNanoHostObjectExchange(
       }
     } finally {
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-      if (combinedController && externalSignal && onExternalAbort) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
-      }
+      externalAbort?.[Symbol.dispose]();
       callerImportBody?.fill(0);
     }
   }
@@ -3630,15 +3623,6 @@ export function createNanoHostObjectExchange(
     runTransferObject,
     createNodeDriver,
   };
-}
-
-function parseExecutionStepRefMeta(value: unknown): DurableExecutionStepRefMeta | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.executionId !== 'string' || typeof candidate.stepId !== 'string') {
-    return null;
-  }
-  return { executionId: candidate.executionId, stepId: candidate.stepId };
 }
 
 function parseDurableWriterHold(value: unknown): DurableStorageWriterHoldSnapshot | null {

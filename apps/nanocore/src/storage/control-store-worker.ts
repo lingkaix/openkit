@@ -2773,7 +2773,7 @@ function applyNanoHostOwnerMutation(
         value: applyControlWorkerImage({ sqlite }, mutation.input),
       };
     case 'prepared-image-result': {
-      const { settlement, target, acquisitionDecisionDigest, originalExecution } = mutation.input;
+      const { settlement, target, acquisitionDecisionDigest } = mutation.input;
       // WB3 / DB14 / UB8: Native prepared-image receipt requires a matching committed Core handoff
       // (including original execution identity when present) for `(target.targetId, settlement.requestId)`.
       if (
@@ -2782,8 +2782,7 @@ function applyNanoHostOwnerMutation(
           openCurrentPeerRead,
           owner.serverOwnerDataRoot,
           target.targetId,
-          settlement,
-          originalExecution
+          settlement
         )
       ) {
         throw new ControlProductPreconditionError();
