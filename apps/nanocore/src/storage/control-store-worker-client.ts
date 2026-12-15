@@ -247,11 +247,7 @@ import {
   type CoreWriteHostIndex,
   createCoreWriteEntry,
 } from './core-write-entry.js';
-import type {
-  CaptureGeneration,
-  OpeningGeneration,
-  ReaderGeneration,
-} from './core-write-lifecycle.js';
+import type { CaptureGeneration, OpeningGeneration } from './core-write-lifecycle.js';
 import {
   type CoreWriteClientPort,
   type CoreWritePerCallContext,
@@ -902,8 +898,6 @@ interface Opening extends CoreWriteEntryOpening {
   readonly hostIndex: CoreWriteHostIndex;
   readonly path: string;
   openingGeneration: OpeningGeneration;
-  readerGeneration: ReaderGeneration;
-  activeReaders: number;
   closing?: boolean;
   readonly inFlightReads: Set<Promise<unknown>>;
   identity: string | undefined;
@@ -6648,8 +6642,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         command: binding,
         ...physical,
         openingGeneration,
-        readerGeneration: 0 as ReaderGeneration,
-        activeReaders: 0,
         closing: false,
         inFlightReads: new Set(),
         acknowledged: false,
@@ -10985,6 +10977,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
           closeWorkspaceProductReadHandles(opening.path);
           while (opening.inFlightReads.size) await Promise.allSettled([...opening.inFlightReads]);
+          await this.#entry.drainAndUnregisterOpeningReads(database, opening.openingGeneration);
         }
         const reply = await this.#entry.execute(
           { operation: 'recovery-seal', database },

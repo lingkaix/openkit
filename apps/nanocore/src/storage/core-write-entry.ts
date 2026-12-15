@@ -95,7 +95,7 @@ import {
   tryMainRevokeStagePlan,
 } from './core-write-decision-word.js';
 import { settleAttemptFromFinalAck } from './core-write-final-ack.js';
-import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
+import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { deriveTableOriginalKey } from './core-write-operation-table.js';
 import {
   type CoreWriteOriginalKey,
@@ -225,8 +225,6 @@ export interface CoreWriteEntryOpening {
     | undefined;
   openingGeneration: OpeningGeneration;
   openingRequestId?: number | undefined;
-  readerGeneration?: ReaderGeneration | undefined;
-  activeReaders: number;
   readonly inFlightReads: Set<Promise<unknown>>;
 }
 
@@ -664,7 +662,7 @@ export function createCoreWriteEntry<
 >(deps: CoreWriteEntryDeps<TOpening, TRecovery>): CoreWriteEntry<TOpening, TRecovery> {
   const clientIncarnationId = randomUUID().slice(0, 12);
   let nextId = 0;
-  let nextReaderGeneration = 0;
+  let nextColdReadId = 0;
   let nextBackupTicketId = 0;
 
   const hosts: WriterHost[] = Array.from({ length: 5 }, (_, rawIndex): WriterHost => {
@@ -1041,6 +1039,9 @@ export function createCoreWriteEntry<
         : (input.trackDatabaseKey ?? input.opening.databaseKey);
     const deadline = input.kind === 'product-readback' ? input.deadline : input.request.deadline;
     const options = { signal, deadline };
+    // Pin the owner before resolving any peer or waiting behind a backup ticket.
+    const opening = deps.openings.get(trackKey);
+    const transient = input.kind === 'snapshot' && input.trackDatabaseKey !== undefined;
     try {
       // Every peer shares this physical read flight. Resolve names only from the admitted root.
       const peers: CoreWriteEntryOpening[] = [];
@@ -1076,33 +1077,30 @@ export function createCoreWriteEntry<
         if (!blocked) break;
         await waitForDatabaseHoldReleased(blocked, options);
       }
-      if (
-        peers.some(
-          (peer, i) =>
-            !peer.acknowledged ||
-            !peer.identity ||
-            peer.retirement ||
-            peer.closing ||
-            deps.openings.get(peer.command.database) !== peer ||
-            peer.identity !== bindings[i]!.identity ||
-            peer.openingGeneration !== bindings[i]!.openingGeneration ||
-            hosts[peer.hostIndex]!.failed ||
-            reconciler.isHostIsolated(peer.hostIndex)
-        )
-      )
-        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      // Product readback may be the recovery operation for a failed writer.
+      const current = (
+        owner: CoreWriteEntryOpening,
+        binding: { identity?: string | undefined; openingGeneration: OpeningGeneration }
+      ) =>
+        owner.acknowledged &&
+        deps.openings.get(owner.command.database) === owner &&
+        owner.identity === binding.identity &&
+        owner.openingGeneration === binding.openingGeneration &&
+        (input.kind === 'product-readback' ||
+          (!hosts[owner.hostIndex]!.failed && !reconciler.isHostIsolated(owner.hostIndex)));
+      const registeredSetCurrent = () =>
+        !!opening &&
+        !!input.opening &&
+        current(opening, input.opening) &&
+        peers.every((peer, index) => current(peer, bindings[index]!));
       assertAdmitted(options);
-      const opening = deps.openings.get(trackKey);
-      const transient = input.kind === 'snapshot' && input.trackDatabaseKey !== undefined;
       if (
         !transient &&
-        (!opening?.acknowledged ||
-          ((opening.retirement || opening.closing) && opening !== admittedUser) ||
-          input.opening?.openingGeneration !== opening.openingGeneration ||
-          input.opening.identity !== opening.identity)
-      ) {
+        (!registeredSetCurrent() ||
+          ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
+          peers.some((peer) => peer.retirement || peer.closing))
+      )
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
-      }
 
       // Admission and registration are synchronous. A caller stop cannot release a physical flight.
       const reads =
@@ -1138,20 +1136,7 @@ export function createCoreWriteEntry<
                   deadline: input.deadline,
                 }));
           // A result belongs to the exact registered opening set, not a successor on the same path.
-          if (
-            input.kind !== 'product-readback' &&
-            !transient &&
-            (!opening ||
-              deps.openings.get(trackKey) !== opening ||
-              opening.openingGeneration !== input.opening.openingGeneration ||
-              opening.identity !== input.opening.identity ||
-              peers.some(
-                (peer, index) =>
-                  deps.openings.get(peer.command.database) !== peer ||
-                  peer.openingGeneration !== bindings[index]!.openingGeneration ||
-                  peer.identity !== bindings[index]!.identity
-              ))
-          )
+          if (input.kind !== 'product-readback' && !transient && !registeredSetCurrent())
             return {
               state: 'unavailable',
               kind: 'opening-mismatch',
@@ -1594,48 +1579,38 @@ export function createCoreWriteEntry<
         state: 'failed-verification',
         reason: 'Snapshot query does not belong to this opening.',
       };
-    const readerGeneration = ++nextReaderGeneration as ReaderGeneration;
-    opening.readerGeneration = readerGeneration;
-    opening.activeReaders += 1;
-    try {
-      const binding = {
-        databaseKey: opening.command.database,
-        path: opening.path,
-        identity: opening.identity,
-        openingGeneration: opening.openingGeneration,
-        dataRoot: opening.command.dataRoot,
-      };
-      if (request.queryName === 'nanohost.capture-gate') {
-        if (opening.openingRequestId === undefined)
-          return {
-            state: 'unavailable',
-            kind: 'not-open',
-            reason: 'NanoHost opening is not ready.',
-          };
-        const result = await submitRead(
-          {
-            kind: 'capture-gate',
-            opening: binding,
-            request: {
-              commandClass: 'read',
-              databaseKey: request.databaseKey,
-              expectedOpeningGeneration: request.expectedOpeningGeneration,
-              input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
-              deadline: request.deadline,
-            },
+
+    const binding = {
+      databaseKey: opening.command.database,
+      path: opening.path,
+      identity: opening.identity,
+      openingGeneration: opening.openingGeneration,
+      dataRoot: opening.command.dataRoot,
+    };
+    if (request.queryName === 'nanohost.capture-gate') {
+      if (opening.openingRequestId === undefined)
+        return {
+          state: 'unavailable',
+          kind: 'not-open',
+          reason: 'NanoHost opening is not ready.',
+        };
+      const result = await submitRead(
+        {
+          kind: 'capture-gate',
+          opening: binding,
+          request: {
+            commandClass: 'read',
+            databaseKey: request.databaseKey,
+            expectedOpeningGeneration: request.expectedOpeningGeneration,
+            input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
+            deadline: request.deadline,
           },
-          signal
-        );
-        return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
-      }
-      return await submitRead(
-        { kind: 'snapshot', opening: binding, request },
-        signal,
-        admittedUser
+        },
+        signal
       );
-    } finally {
-      opening.activeReaders = Math.max(0, opening.activeReaders - 1);
+      return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
     }
+    return await submitRead({ kind: 'snapshot', opening: binding, request }, signal, admittedUser);
   };
   const reader: BoundedSnapshotReader = {
     readSnapshot: <QueryName extends CoreWriteReadQueryName>(
@@ -5012,8 +4987,12 @@ export function createCoreWriteEntry<
     waitForDatabaseHoldReleased,
     hasConflictingBackupTicket,
     pauseForDataRootBackup,
-    drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
-      readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration),
+    drainAndUnregisterOpeningReads: async (databaseKey, openingGeneration) => {
+      // A cold read can precede the first writer reservation on this file.
+      const cold = transientInFlightReads.get(databaseKey);
+      if (cold?.size) await Promise.allSettled([...cold]);
+      await readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration);
+    },
     ownerSnapshot,
     async readWorkspaceSnapshotAtRoot<
       Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
@@ -5080,19 +5059,29 @@ export function createCoreWriteEntry<
       const corePath = coreDbPath(dataRoot);
       const coreKey = `core:${corePath}`;
       const deadline = deadlineFromTimeoutMs(timeoutMs);
-      while (hasConflictingBackupTicket([coreKey]))
+      // Bind an existing reservation before any hold wait. Never substitute a cold
+      // reader for a pending, failed or superseded OPEN.
+      while (!deps.openings.has(coreKey) && hasConflictingBackupTicket([coreKey]))
         await waitForDatabaseHoldReleased(coreKey, { deadline });
       const existing = deps.openings.get(coreKey);
-      const existingHost = existing ? hosts[existing.hostIndex] : undefined;
-      if (existing?.acknowledged && existingHost?.reattachPromise) {
-        await awaitSupervised(
-          existingHost.reattachPromise.catch(() => false),
-          {
-            deadline,
-          }
-        );
-      }
-      if (existing?.acknowledged) {
+      if (existing) {
+        if (!existing.acknowledged)
+          await awaitSupervised(
+            existing.promise.catch(() => undefined),
+            { deadline }
+          );
+        const reattach = hosts[existing.hostIndex]!.reattachPromise;
+        if (existing.acknowledged && reattach)
+          await awaitSupervised(
+            reattach.catch(() => false),
+            { deadline }
+          );
+        if (!existing.acknowledged || deps.openings.get(coreKey) !== existing)
+          return {
+            state: 'unavailable',
+            kind: 'not-open',
+            reason: 'Core opening is not available.',
+          };
         return reader.readSnapshot({
           commandClass: 'read',
           databaseKey: coreKey,
@@ -5111,7 +5100,7 @@ export function createCoreWriteEntry<
         };
       }
       const openingGeneration = 1 as OpeningGeneration;
-      const transientKey = `cold-read:${coreKey}:${physical.identity}:${++nextReaderGeneration}`;
+      const transientKey = `cold-read:${coreKey}:${physical.identity}:${++nextColdReadId}`;
       return submitRead({
         kind: 'snapshot',
         trackDatabaseKey: coreKey,
