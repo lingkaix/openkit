@@ -407,7 +407,7 @@ it.each(['Native', 'Core'])(
       expect(native.ok).toBe(false);
       if (!native.ok) expect(native.error).toMatchObject({ code: 'recovery_required' });
     } else {
-      expectJournalRefusal(await observe(pump(f)), 'disagrees with desired image metadata');
+      expectJournalRefusal(await observe(pump(f)), 'projection_json is invalid');
     }
     expect(await receipt(f)).toStrictEqual(nativeBefore);
     expect(rawWant(f)).not.toBe('forget');
