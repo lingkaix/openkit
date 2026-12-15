@@ -16,6 +16,7 @@ import {
   isNanoHostTransportIdentityActive,
 } from '../auth/nanohost-transport-token-store.js';
 import {
+  currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
   DeploymentAdminRequiredError,
@@ -167,7 +168,10 @@ import {
   type WorkspaceCollectionIdentity,
   type WorkspaceSnapshotCursor,
 } from '../runtime/workspace-snapshot-chain.js';
-import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
+import {
+  findSchedulerAdmissionForTurn,
+  requireSchedulerExecutionAttemptAdmissionContext,
+} from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import {
   getVaultInjectionReceipt,
@@ -980,18 +984,6 @@ const localOwnerQueries = {
     backendSession: getWorkerBackendSession({ sqlite }, attemptId),
     accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   }),
-  'nanohost.prebind-selection': (
-    sqlite: Database.Database,
-    sandboxCompatibilityKey: string,
-    storageRef: string | null
-  ) => {
-    const owner = { sqlite };
-    if (storageRef === null) return readNanoHostPreBindCensus(owner, { sandboxCompatibilityKey });
-    const sandboxBindingRef = getWorkerStorageBinding(owner, {
-      storageRef,
-    })?.currentSandboxBindingRef;
-    return sandboxBindingRef ? readNanoHostPreBindCensus(owner, { sandboxBindingRef }) : null;
-  },
   'nanohost.thread-handle': (
     sqlite: Database.Database,
     scope: Parameters<typeof readNanoHostThreadHandleLaunch>[1]
@@ -1585,6 +1577,29 @@ function carriageCredentials(core: CoreDb, consumer: CredentialConsumer) {
 }
 
 const pairedQueries = {
+  'nanohost.core-prebind-selection': (
+    { core, sqlite }: NativeCorePair,
+    lineage: Parameters<typeof findSchedulerAdmissionForTurn>[1],
+    sandboxCompatibilityKey: string
+  ) => {
+    const incoming = findSchedulerAdmissionForTurn(core, lineage);
+    const choice = incoming?.workerStorageChoice;
+    if (!incoming || choice?.kind === 'fresh') return null;
+    const owner = { sqlite };
+    const binding =
+      choice?.kind === 'selected'
+        ? getWorkerStorageBinding(owner, { storageRef: choice.storageRef })
+        : null;
+    const selected =
+      choice?.kind !== 'selected'
+        ? readNanoHostPreBindCensus(owner, { sandboxCompatibilityKey })
+        : binding?.currentSandboxBindingRef
+          ? readNanoHostPreBindCensus(owner, {
+              sandboxBindingRef: binding.currentSandboxBindingRef,
+            })
+          : null;
+    return { queueEntryId: incoming.queueEntryId, choice, selected };
+  },
   'nanohost.core-handle-evidence': (
     { sqlite }: NativeCorePair,
     input: {
@@ -2983,6 +2998,36 @@ type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 // verified read. No second opener, retained connection or membership cache.
 let membershipPeer: WorkspaceDb | undefined;
 const membershipQueries = {
+  'nanohost.core-workspace-prebind': (
+    { core, sqlite }: WorkspaceEvidence,
+    workspaceId: string,
+    lineage: Parameters<typeof currentScheduledTurnWorkspaceAuthority>[1],
+    expected: Pick<
+      NonNullable<ReturnType<(typeof pairedQueries)['nanohost.core-prebind-selection']>>,
+      'queueEntryId' | 'choice'
+    >,
+    sandboxBindingRef: string
+  ) => {
+    const queued = findSchedulerAdmissionForTurn(core, lineage);
+    if (
+      workspaceId !== lineage.workspaceId ||
+      queued?.queueEntryId !== expected.queueEntryId ||
+      !isDeepStrictEqual(queued.workerStorageChoice, expected.choice)
+    )
+      return null;
+    const preparing = listSchedulerExecutionAttemptsForTurn(core, lineage).find(
+      (attempt) => attempt.queueEntryId === expected.queueEntryId && attempt.phase === 'open'
+    );
+    if (
+      !preparing ||
+      preparing.disposition !== 'not_accepted' ||
+      preparing.operationId !== null ||
+      preparing.deadline !== null ||
+      !currentScheduledTurnWorkspaceAuthority(core, lineage, 'runtime.launch', true)
+    )
+      return null;
+    return readNanoHostPreBindCensus({ sqlite }, { sandboxBindingRef });
+  },
   'nanohost.core-workspace-steer': (
     pair: WorkspaceEvidence,
     workspaceId: string,

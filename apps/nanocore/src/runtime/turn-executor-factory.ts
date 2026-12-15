@@ -51,10 +51,7 @@ import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
 
-import {
-  findSchedulerAdmissionForTurn,
-  type SchedulerWorkerStorageChoice,
-} from '../scheduler-records.js';
+import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   openControlStoreProductReadHandle,
@@ -4534,6 +4531,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async inspectMaterializationCapacity(
     environmentPackage: AgentEnvironmentPackagePreview
   ): Promise<'available' | 'capacity-saturated'> {
+    environmentPackage = structuredClone(environmentPackage);
     await this.workerControlGateway?.waitForRestore();
     // A held Worker Control restore can only refuse registration. Report the existing unavailable
     // result here, before any dispatch commit, Workspace intent or Sandbox effect exists to unwind.
@@ -4543,27 +4541,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.sessionDispatch?.readNativeStorage?.() ??
         (this.nanoHostOwner?.state === 'ready' ? this.nanoHostOwner.value : undefined)
     );
-    const incoming = findSchedulerAdmissionForTurn(this.coreDb, environmentPackage.scope);
-    const choice = incoming?.workerStorageChoice;
     const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
-    if (
-      incoming &&
-      choice?.kind !== 'fresh' &&
+    const { workspaceId, threadId, turnId, triggerActor } = environmentPackage.scope;
+    const incoming =
       environmentPackage.credentials.declarations.length === 0 &&
       this.nanoHostOwner?.state === 'ready' &&
       !this.sharedSandboxes.has(sandboxCompatibilityKey)
-    ) {
-      const selected = await this.observations.snapshot('nanohost.prebind-selection', [
-        sandboxCompatibilityKey,
-        choice?.kind === 'selected' ? choice.storageRef : null,
-      ]);
+        ? await this.observations.snapshot('nanohost.core-prebind-selection', [
+            { workspaceId, threadId, turnId },
+            sandboxCompatibilityKey,
+          ])
+        : null;
+    if (incoming) {
+      const { choice, selected } = incoming;
       if (
         this.workerControlGateway?.restoreHeld() ||
         this.sharedSandboxes.has(sandboxCompatibilityKey) ||
-        !isDeepStrictEqual(
-          incoming,
-          findSchedulerAdmissionForTurn(this.coreDb, environmentPackage.scope)
-        )
+        this.nanoHostOwner?.state !== 'ready'
       )
         return 'capacity-saturated';
       if (
@@ -4590,7 +4584,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             'revision_conflict',
             'Original adopted Volume changed.'
           );
-        const workspaceId = environmentPackage.scope.workspaceId;
+
         await yieldToMain();
         const currentAudience = binding.contributors.every.bind(
           binding.contributors,
@@ -4707,54 +4701,36 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 const admittedUnixMs = Date.now();
                 const deadlineMonotonicMs = performance.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS;
                 const assertCurrent = async () => {
-                  const current = await this.observations.snapshot('nanohost.prebind-census', [
-                    { sandboxBindingRef: bindingRef },
-                  ]);
-                  const check = () => {
-                    const queued = findSchedulerAdmissionForTurn(
-                      this.coreDb,
-                      environmentPackage.scope
-                    );
-                    const preparing = listSchedulerExecutionAttemptsForTurn(
-                      this.coreDb,
-                      environmentPackage.scope
-                    ).find(
-                      (attempt) =>
-                        attempt.queueEntryId === incoming.queueEntryId && attempt.phase === 'open'
-                    );
-                    if (
-                      !current ||
-                      !isDeepStrictEqual(current.sandbox, sandbox) ||
-                      !isDeepStrictEqual(current.binding, binding) ||
-                      current.target?.connectionGeneration !== target.connectionGeneration ||
-                      current.target?.physicalEpoch !== target.physicalEpoch ||
-                      !current.target?.ready ||
-                      !isDeepStrictEqual(
-                        current.rows.map(
-                          ({ operationState: _, nextSequence: _sequence, ...row }) => row
-                        ),
-                        rows.map(({ operationState: _, nextSequence: _sequence, ...row }) => row)
-                      ) ||
-                      Date.now() >= admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS ||
-                      performance.now() >= deadlineMonotonicMs ||
-                      queued?.queueEntryId !== incoming.queueEntryId ||
-                      !preparing ||
-                      preparing.disposition !== 'not_accepted' ||
-                      preparing.operationId !== null ||
-                      preparing.deadline !== null ||
-                      !currentScheduledTurnWorkspaceAuthority(
-                        this.coreDb,
-                        environmentPackage.scope,
-                        'runtime.launch',
-                        true
-                      )
-                    )
-                      throw new NanoHostCleanupFencePendingError();
-                    return current;
-                  };
-                  return this.readWithWorkspaceMembership
-                    ? await this.readWithWorkspaceMembership(workspaceId, check)
-                    : check();
+                  const current = await this.observations.snapshot(
+                    'nanohost.core-workspace-prebind',
+                    [
+                      workspaceId,
+                      { workspaceId, threadId, turnId, triggerActor },
+                      { queueEntryId: incoming.queueEntryId, choice },
+                      bindingRef,
+                    ]
+                  );
+                  if (
+                    !current ||
+                    !isDeepStrictEqual(current.sandbox, sandbox) ||
+                    !isDeepStrictEqual(current.binding, binding) ||
+                    current.target?.connectionGeneration !== target.connectionGeneration ||
+                    current.target?.physicalEpoch !== target.physicalEpoch ||
+                    !current.target?.ready ||
+                    !isDeepStrictEqual(
+                      current.rows.map(
+                        ({ operationState: _, nextSequence: _sequence, ...row }) => row
+                      ),
+                      rows.map(({ operationState: _, nextSequence: _sequence, ...row }) => row)
+                    ) ||
+                    Date.now() >= admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS ||
+                    performance.now() >= deadlineMonotonicMs ||
+                    this.workerControlGateway?.restoreHeld() ||
+                    this.sharedSandboxes.has(sandboxCompatibilityKey) ||
+                    this.nanoHostOwner?.state !== 'ready'
+                  )
+                    throw new NanoHostCleanupFencePendingError();
+                  return current;
                 };
                 const current = await assertCurrent();
                 const body = {

@@ -968,6 +968,7 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-slot': true,
     'nanohost.core-workspace-run': true,
     'nanohost.core-workspace-baseline': true,
+    'nanohost.core-workspace-prebind': true,
     'nanohost.core-workspace-collection': true,
     'nanohost.core-workspace-collection-effect': true,
     'nanohost.core-workspace-epoch': true,
