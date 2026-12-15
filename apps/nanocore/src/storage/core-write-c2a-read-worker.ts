@@ -514,6 +514,18 @@ function observeEpoch(sqlite: Database.Database, row: Record<string, unknown>): 
 }
 
 const localOwnerQueries = {
+  'nanohost.fencing-target': (sqlite: Database.Database, identityId: string) => {
+    const rows = drizzle(sqlite).all<{ targetId: string }>(sql`
+      SELECT target_id AS targetId FROM nanohost_runtime_targets
+      WHERE identity_id = ${identityId} LIMIT 2
+    `);
+    if (!rows.length) return null;
+    if (rows.length !== 1) throw new Error('Ambiguous NanoHost fencing target.');
+    const target = getNanoHostRuntimeTarget({ sqlite }, rows[0]!.targetId);
+    if (!target || target.identityId !== identityId)
+      throw new Error('NanoHost fencing identity changed.');
+    return { targetId: target.targetId, connectionGeneration: target.connectionGeneration };
+  },
   'nanohost.physical-epoch-fence': (
     sqlite: Database.Database,
     placement: Parameters<typeof readAppliedNanoHostPhysicalEpochFence>[0],

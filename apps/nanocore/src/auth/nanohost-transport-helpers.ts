@@ -26,29 +26,24 @@ export async function readFencingTarget(
 ): Promise<{ readonly connectionGeneration: number; readonly targetId: string } | undefined> {
   if ('owner' in storage && storage.v2) {
     const observed = await storage.v2.readNanoHostSnapshot(
-      'nanohost.runtime-target',
-      { targetId: identityId },
+      'nanohost.fencing-target',
+      [identityId],
       deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
     );
     if (observed.state === 'proved-absent') return undefined;
     if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
-    return observed.value && observed.value.identityId === identityId
-      ? {
-          targetId: observed.value.targetId,
-          connectionGeneration: observed.value.connectionGeneration,
-        }
-      : undefined;
+    return observed.value ?? undefined;
   }
   const result =
     'owner' in storage
-      ? await storage.owner.readSnapshot('nanohost.runtime-target', { targetId: identityId })
+      ? await storage.owner.readSnapshot('nanohost.fencing-target', [identityId])
       : await getControlStoreWorkerClient().readNanoHostSnapshot(
           storage.dataRoot,
-          'nanohost.runtime-target',
-          { targetId: identityId }
+          'nanohost.fencing-target',
+          [identityId]
         );
   if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-  return result.value?.identityId === identityId ? result.value : undefined;
+  return result.value ?? undefined;
 }
 
 export async function readFencingToken(
