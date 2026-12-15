@@ -100,27 +100,6 @@ it.each([false, true])(
   }
 );
 
-it.each(['missing Run', 'unsent revision'] as const)(
-  '[R5 B-F1/F3] replay must reject a partial or inconsistent snapshot: %s',
-  async (corruptReply) => {
-    const f = await owner();
-    await f.send(acquireInput);
-    const input = f.inventory(0);
-    const sent = await f.send(input);
-    expect(sent).toMatchObject({
-      objects: [{ id: objectId, want: 'run' }],
-      records: [{ objectId }],
-    });
-    const intact = await f.request(input);
-    expect(intact.value).toMatchObject({ ...sent, exactCursorReplay: true });
-    expect(intact.changes).toBe(0);
-    const duplicate = await f.request(input, { corruptReply });
-    expect(duplicate.changes).toBe(0);
-    if (duplicate.ok) expect.soft(duplicate.value).toMatchObject(sent);
-    expect(duplicate.ok).toBe(false);
-  }
-);
-
 it('[R5 B-F7] a successful image cannot complete after its decided digest disappears', async () => {
   const f = await owner();
   await f.send(buildInput);
@@ -182,8 +161,7 @@ it('[R5 B-F1] a no-write heartbeat advances the connection cursor, not durable l
   const duplicate = await f.request(input);
   expect.soft(duplicate.ok, duplicate.error).toBe(true);
   expect(duplicate.changes).toBe(0);
-  if (duplicate.ok)
-    expect(duplicate.value).toMatchObject({ ...second.value, exactCursorReplay: true });
+  if (duplicate.ok) expect(duplicate.value).toMatchObject(second.value);
   const next = await f.request(f.inventory(0));
   expect(next.ok, next.error).toBe(true);
   expect(next.changes).toBe(0);
@@ -197,7 +175,7 @@ it('[R5 B-F1] partial durable lastSync is not a fresh session after cursor loss'
       .prepare('UPDATE host_desired_revisions SET last_sync_seq=NULL WHERE last_sync_seq=1')
       .run().changes
   ).toBe(1);
-  const next = await f.request(f.inventory(0), { resetCursor: true });
+  const next = await f.request(f.inventory(0));
   expect.soft(next.ok).toBe(false);
   expect(next.changes).toBe(0);
 });

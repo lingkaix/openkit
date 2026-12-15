@@ -6,19 +6,39 @@ import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import { isArtifactVisible } from './auth/thread-visibility.js';
 import { boundedJsonText } from './bounded-read-text.js';
 import { resolveDefaultAgentId } from './config/runtime-config.js';
+import { prepareMemoryForgetEvidence } from './knowledge/memory-forget.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import { readGoalAttentionScope } from './runtime/goal-owner.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
+import type { PendingRequestRecord } from './runtime/pending-requests.js';
 import { readPendingRequest } from './runtime/pending-requests.js';
 import { readLatestThreadRuntimeObservation } from './runtime/runtime-evidence.js';
 import { findSchedulerAdmissionForTurn } from './scheduler-records.js';
+import type { MemoryUser } from './storage/user-memory-records.js';
 import { readPublishedTurnRun } from './storage/work-turn-admission-read.js';
 import { hasWorkspaceReviewArtifact } from './storage/workspace-review-records.js';
 import { projectTimelineItem } from './thread-timeline.js';
 import { projectProductTurn } from './turn-error-presentation.js';
 
 /** Current bounded dashboard joins each source only after its own admission. */
-export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDashboard>[0]) {
+export async function readBoundedThreadDashboard(input: Parameters<typeof readThreadDashboard>[0]) {
+  // Never hold a timeline transaction or borrowed Workspace read over a User snapshot.
+  const pending: PendingRequestRecord[] = [];
+  const view = projectThreadDashboard(input, null, pending);
+  if (!input.coreDb || !pending.length) return view;
+  const memoryUser = await prepareMemoryForgetEvidence(
+    pending[0]!,
+    input.coreDb.dataRoot,
+    input.actor
+  );
+  return projectThreadDashboard(input, memoryUser);
+}
+
+function projectThreadDashboard(
+  input: Parameters<typeof readThreadDashboard>[0],
+  memoryUser: MemoryUser | null,
+  pending?: PendingRequestRecord[]
+) {
   const { store, coreDb, workspaceId, threadId, actor, administratorEligible } = input;
   const thread = store.getThread(workspaceId, threadId);
   const allowed = (
@@ -227,10 +247,17 @@ export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDa
         .map((request) => {
           if (!workspaceDb || request.state === 'inspect-only') return request;
           const record = readPendingRequest(workspaceDb.sqlite, request.requestId);
+          if (
+            record?.governedIntent?.operation === 'memory.forget' &&
+            record.responsibleUserId === actor.userId &&
+            Array.isArray(record.governedIntent.sourceFingerprints) &&
+            record.governedIntent.sourceFingerprints.length
+          )
+            pending?.push(record);
           return record?.kind === 'approval'
             ? {
                 ...request,
-                approvalEffect: projectApprovalEffect({ record, store, coreDb, actor }),
+                approvalEffect: projectApprovalEffect({ record, store, coreDb, actor, memoryUser }),
               }
             : request;
         });

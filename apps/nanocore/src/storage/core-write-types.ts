@@ -205,6 +205,7 @@ export type CoreWriteOperationName =
   | 'runtime-target'
   | 'schema-application'
   | 'scoped-notebook-sql'
+  | 'user-notebook-stage'
   | 'security-trigger'
   | 'server-admin-token-default'
   | 'server-work-kernel'

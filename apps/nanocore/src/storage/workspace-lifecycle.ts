@@ -757,7 +757,10 @@ async function finishArchive(
     const runtime = await readWorkspaceRuntimeCensus(owner, false);
     if (runtime.incarnations.length || runtime.liveSandboxes.length || runtime.volumes.length)
       return fact;
-    if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
+    if (
+      !owner.store ||
+      (await readBlockers({ ...owner, store: owner.store, operation: 'capture' })).length
+    )
       return fact;
     await getControlStoreWorkerClient().checkpointWorkspaceForArchive(
       coreDb.dataRoot,

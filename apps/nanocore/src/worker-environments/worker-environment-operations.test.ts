@@ -26,10 +26,7 @@ import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
-import {
-  isWorkspaceWorkerStorageProvedAbsent,
-  prepareWorkerStorageContributor,
-} from '../runtime/worker-storage-binding-records.js';
+import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -318,6 +315,23 @@ async function readAdmittedStorageBinding(coreDb: CoreDb, storageRef: string) {
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner) throw new Error('NanoHost fixture read: missing');
   const result = await owner.readSnapshot('nanohost.storage-binding-by-ref', { storageRef });
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
+}
+
+/** Reads the verified Workspace storage absence proof. Unavailable stays unavailable. */
+async function readAdmittedWorkspaceStorageAbsent(coreDb: CoreDb, workspaceId: string) {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.workspace-storage-absent', [workspaceId]);
   switch (result.state) {
     case 'ready':
       return result.value;
@@ -2165,11 +2179,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
         }
       )
     ).rejects.toThrow('Worker storage is fenced.');
-    expect(
-      readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
-        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
-      )
-    ).toBe(false);
+    expect(await readAdmittedWorkspaceStorageAbsent(reopened.coreDb, crashed.workspaceId)).toBe(
+      false
+    );
   }, 90_000);
 
   for (const { label, cut, hostInspectState } of [
@@ -2288,11 +2300,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
         ]);
       }
       expect(await reopened.readBinding(settled.storageRef)).toEqual(settled);
-      expect(
-        readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
-          isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
-        )
-      ).toBe(erased);
+      expect(await readAdmittedWorkspaceStorageAbsent(reopened.coreDb, crashed.workspaceId)).toBe(
+        erased
+      );
     }, 90_000);
   }
 

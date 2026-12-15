@@ -1,10 +1,9 @@
 // W1-B clean room. Call the real Core store on its own thread. No Main journal
 // bridge or receipt cache: the subject is the B transaction, including load and apply.
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { Worker } from 'node:worker_threads';
-import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect } from 'vitest';
 import {
   identity,
@@ -34,7 +33,6 @@ beforeAll(async () => {
     const {writeExecutionJournalIntent,executionJournalProcessWitness}=await load('../runtime/execution-journal.ts');
     const {settleCoreIdleDeleteReceipt}=await load('../runtime/core-journal-records.ts');
     const {createCoreHostObligationHooks}=await load('host-desired-obligations.ts');
-    let cursor=null;
     parentPort.on('message', ({root,input,pin,current,options})=>{
       const core=openCoreDb(root);
       const db=core.sqlite;
@@ -42,7 +40,6 @@ beforeAll(async () => {
       // Connection-local SQLite changes include rows changed before a rollback.
       const total=db.prepare('SELECT total_changes()').pluck();
       const before=total.get();
-      if (options.reset) cursor=null;
       try {
         const hooks=createCoreHostObligationHooks(core,{
           readAuthoritativeReadyFacts:()=>current,
@@ -60,12 +57,12 @@ beforeAll(async () => {
           return result;
         };
         const value=db.transaction(()=>{
-          // Use the production image-intent writer. The test bridge supplies the
-          // current six arguments to the B owner, not the pending half-A port.
+          // Image intent uses the production journal writer. Apply takes the
+          // closed five arguments: sqlite, input, hooks, pinned Ready, observedAt.
           if(input.kind==='image-intent'){
             const bridge={buildObligationHooks:()=>hooks,
               applyDesiredObjectsMutation:(sqlite,mutation,owner,at)=>
-                store.applyNanoHostDesiredObjectsMutation(sqlite,mutation,owner,pin,at,cursor)};
+                store.applyNanoHostDesiredObjectsMutation(sqlite,mutation,owner,pin,at)};
             return JSON.parse(applyControlCoreJournal(core,input,bridge,{},undefined,
               {readTarget:()=>({state:'ready',value:current})}));
           }
@@ -74,19 +71,8 @@ beforeAll(async () => {
             return null;
           }
           if(input.kind==='pump')return store.reconcileNativeHandoffOutboxInTx(db,input,hooks);
-          if(options.corruptReply){
-            const reply=JSON.parse(cursor.replyJson);
-            if(options.corruptReply==='missing Run')reply.objects=[];
-            else reply.revision++;
-            return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),
-              {...cursor,replyJson:JSON.stringify(reply)});
-          }
-          const evidence=options.truncateReply
-            ? {...cursor,replyJson:JSON.stringify({kind:'apply-sync',revision:JSON.parse(cursor.replyJson).revision})}
-            : options.resetCursor?null:cursor;
-          return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),evidence);
+          return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString());
         }).immediate();
-        if(value?.kind==='apply-sync')cursor={...value.lastSync,replyJson:JSON.stringify(value)};
         parentPort.postMessage({ok:true,value,calls,changes:total.get()-before});
       } catch(error){
         parentPort.postMessage({ok:false,code:error.code,error:String(error.stack),calls,changes:total.get()-before});
@@ -126,17 +112,13 @@ export async function owner() {
   const { nativeStorage: _storage, ...pin } = f.readiness;
   const current = { ...f.target()!, connectionId: pin.connectionId };
   expect(current).toMatchObject({ ...pin, ready: true });
-  let seq = 0,
-    reset = true;
+  let seq = 0;
   async function request(
     input: object,
     options: {
       native?: boolean;
       stalePin?: boolean;
       noImageWriter?: boolean;
-      truncateReply?: boolean;
-      corruptReply?: 'missing Run' | 'unsent revision';
-      resetCursor?: boolean;
       missingConnectionId?: boolean;
     } = {}
   ): Promise<Result> {
@@ -153,9 +135,8 @@ export async function owner() {
         connectionGeneration: current.connectionGeneration,
         receiptStoreId: options.stalePin ? 'b'.repeat(64) : pin.receiptStoreId,
       },
-      options: { ...options, reset },
+      options,
     });
-    reset = false;
     const [result] = await reply;
     if (!result.ok && !result.code?.startsWith('nanohost_object_')) throw Error(result.error);
     return result;
@@ -237,68 +218,7 @@ export async function admitImageIntent(f: Awaited<ReturnType<typeof owner>>) {
   return meta!;
 }
 
-export const acquireInput = {
-  kind: 'upsert',
-  targetId,
-  object: {
-    id: objectId,
-    kind: 'image',
-    want: 'run',
-    spec: { operation: 'acquire', imageReference: imageDigest },
-  },
-};
-const body = Buffer.from('FROM scratch\n');
-const digest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
-export const buildInput = {
-  kind: 'upsert',
-  targetId,
-  object: {
-    id: objectId,
-    kind: 'image',
-    want: 'run',
-    spec: {
-      operation: 'build',
-      contextRef: 'source',
-      contextDigest: imageDigest,
-      dockerfileDigest: digest,
-      dockerfileByteLength: body.length,
-      arguments: {},
-      argumentsDigest: imageDigest,
-      egress: [],
-      layerLimit: 4,
-      outputLimitBytes: 1048576,
-      timeLimitSeconds: 60,
-    },
-  },
-  blob: { digest, byteLength: body.length, contentBase64: body.toString('base64') },
-  settlementMeta: { ...identity, operation: 'image.build' },
-};
-export const sandboxSpec = (deleteRequestId = 'a'.repeat(64)) => {
-  const incarnationId = allocateEntityId('sbxi');
-  const attemptId = allocateEntityId('attempt');
-  return {
-    incarnationId,
-    sandboxId: incarnationId,
-    attemptId,
-    leaseId: attemptId,
-    packageSnapshotId: 'pkg_ds',
-    backendSessionId: incarnationId,
-    originPhysicalEpoch: physicalEpoch,
-    createRequestId: createHash('sha256').update(incarnationId).digest('hex'),
-    deleteRequestId,
-    imageDigest,
-    sandboxBindingRef: `bind-${incarnationId}`,
-    sandboxIntegrationBindingRef: `int-${incarnationId}`,
-    policyIntent: { additionalNetworkEndpoints: [], additionalFilesystemGrants: [] },
-    storage: {
-      attachmentGeneration: 1,
-      layoutDigest: imageDigest,
-      scopeDigest: imageDigest,
-      storageRef: `wst_${incarnationId}`,
-      targets: [{ target: '/openkit/threads', volumeRef: `vol_${incarnationId}` }],
-    },
-  };
-};
+export { acquireInput, buildInput, sandboxSpec } from './w1-b-inputs.fixture.js';
 export const failed = {
   id: objectId,
   kind: 'image',

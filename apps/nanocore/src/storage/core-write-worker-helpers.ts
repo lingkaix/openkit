@@ -1586,36 +1586,12 @@ export function isCoreCommittedImageHandoffValid(
     ) {
       return false;
     }
-    const rawRef = proj.originalExecutionRef;
-    if (settlement.operation === 'image.build') {
-      // B-4 / B-5: Image build has no Core execution step definition; any originalExecutionRef fails closed.
-      return (
-        (rawRef === undefined || rawRef === null) && proj.acquisitionDecisionDigest === undefined
-      );
-    }
-    if (rawRef === undefined || rawRef === null) {
-      return proj.acquisitionDecisionDigest === undefined;
-    }
-    if (
-      settlement.operation !== 'image.acquire' ||
-      typeof rawRef !== 'object' ||
-      Array.isArray(rawRef)
-    )
-      return false;
-    const refRecord = rawRef as Record<string, unknown>;
-    const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
-    if (
-      refKeys.length !== 2 ||
-      typeof refRecord.executionId !== 'string' ||
-      refRecord.executionId.length === 0 ||
-      typeof refRecord.stepId !== 'string' ||
-      refRecord.stepId.length === 0
-    ) {
-      return false;
-    }
+    const ref = proj.originalExecutionRef;
+    if (ref === null) return proj.acquisitionDecisionDigest === null;
+    if (settlement.operation !== 'image.acquire' || !proj.acquisitionDecisionDigest) return false;
     return verifyCommittedCoreImageAcquireStep(coreSqlite, {
-      executionId: refRecord.executionId,
-      stepId: refRecord.stepId,
+      executionId: ref.executionId,
+      stepId: ref.stepId,
       requestId: settlement.requestId,
       targetId,
       expectedOutcome: settlement.outcome.kind,

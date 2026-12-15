@@ -317,7 +317,6 @@ import {
   type ControlStorePublicationGuard,
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
-  nativeUserDatabasePath,
 } from '../storage/control-store-worker-client.js';
 import {
   bindWorkspaceSqlite,
@@ -333,6 +332,7 @@ import {
   ensureLayoutDirectories,
   ensureWorkspaceLayout,
   resolveDataRootPath,
+  userDbPath,
   workspaceDbPath,
   workspaceGenerationPath,
   workspaceProductStatus,
@@ -370,6 +370,8 @@ import {
   serverWorkProductScope,
 } from '../storage/server-work-product-reads.js';
 import { storageRequestId } from '../storage/storage-owner.js';
+import type { UserScope } from '../storage/user-memory-records.js';
+import { UserNotebookStageSchema } from '../storage/user-notebook-stage.js';
 import {
   assertCanonicalDirectory,
   assertCanonicalRegularFile,
@@ -3322,11 +3324,16 @@ export class FsStore {
    * Newly moved standalone receipts retain their separate acknowledged expiry-maintenance stage.
    */
   public async commitScopedNotebookStage(
-    db: CoreDb | UserDb,
+    db: CoreDb | UserScope,
     stage:
       | {
           readonly kind: 'audit';
           readonly event: AuditEvent & { createdAt: string; occurredAt: string };
+        }
+      | {
+          readonly kind: 'complete';
+          readonly event: AuditEvent & { createdAt: string; occurredAt: string };
+          readonly receipt: CommandRequestRecord;
         }
       | { readonly kind: 'receipt'; readonly receipt: CommandRequestRecord },
     revalidatePublication?: () => void,
@@ -3335,14 +3342,14 @@ export class FsStore {
     if (
       !this.dataRoot ||
       resolve(db.dataRoot) !== resolve(this.dataRoot) ||
-      !db.sqlite.open ||
-      db.sqlite.inTransaction
+      (db.scope === 'core' &&
+        (!db.sqlite.open || db.sqlite.inTransaction || stage.kind === 'complete'))
     )
       throw new NotebookError('recovery_required');
     const client = getControlStoreWorkerClient();
     let database: string;
     if (db.scope === 'user') {
-      const path = nativeUserDatabasePath(db);
+      const path = userDbPath(this.dataRoot, db.userId);
       database = `user:${path}`;
       await client.open({ database, path, create: false, initialize: 'user' });
     } else {
@@ -3373,19 +3380,27 @@ export class FsStore {
       if (checked && typeof (checked as { then?: unknown }).then === 'function')
         throw new TypeError('Notebook publication admission must be synchronous.');
     }
-    if (stage.kind === 'audit' && db.scope === 'user') {
-      if (stage.event.workspaceId !== null) throw new NotebookError('recovery_required');
-      await client.capability(database, {
-        kind: 'user-audit',
-        userId: db.userId,
-        event: { ...stage.event, workspaceId: null },
-      });
+    if (db.scope === 'user') {
+      const kind =
+        stage.kind === 'receipt'
+          ? 'maintenance'
+          : stage.kind === 'complete'
+            ? 'complete'
+            : stage.event.action === 'knowledge.notebook.admit'
+              ? 'admit'
+              : stage.event.action === 'knowledge.notebook.initialize'
+                ? 'initialize'
+                : 'review';
+      await client.userNotebookStage(
+        this.dataRoot,
+        UserNotebookStageSchema.parse({ ...stage, kind, userId: db.userId })
+      );
     } else if (stage.kind === 'audit') {
       await client.scopedNotebookSql(
         database,
         ControlScopedNotebookSqlInputSchema.parse({ action: 'server-audit', event: stage.event })
       );
-    } else {
+    } else if (stage.kind === 'receipt') {
       await client.transition(
         database,
         ControlCommandReceiptAdmissionSchema.parse({
@@ -3394,15 +3409,18 @@ export class FsStore {
           receipt: stage.receipt,
         })
       );
-      if (isSeparateScopedNotebookReceipt(db.scope, stage.receipt.command)) {
-        // The original record ACK precedes this separately sampled FULL maintenance stage.
-        await client.transition(database, {
-          kind: 'command-receipt',
-          stage: 'maintenance',
-          scope: db.scope === 'user' ? { userId: db.userId } : { coreId: 'server' },
-          referenceTime: now(),
-        });
-      }
+    }
+    if (
+      stage.kind !== 'audit' &&
+      isSeparateScopedNotebookReceipt(db.scope, stage.receipt.command)
+    ) {
+      // The original record ACK precedes this separately sampled FULL maintenance stage.
+      await client.transition(database, {
+        kind: 'command-receipt',
+        stage: 'maintenance',
+        scope: db.scope === 'user' ? { userId: db.userId } : { coreId: 'server' },
+        referenceTime: now(),
+      });
     }
   }
 

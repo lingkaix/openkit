@@ -57,7 +57,6 @@ import {
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
-  nativeUserDatabasePath,
 } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import type {
@@ -1198,14 +1197,13 @@ export function createVaultOperationImplementations(
     const auditGrant = inputReferences.grantId ? { vaultGrantId: inputReferences.grantId } : {};
     const userDb = await dependencies.repositoryUserDb(userId);
     try {
-      // Finite Policy reads need the existing native User migrations before first use.
-      const userPath = nativeUserDatabasePath(userDb);
-      await getControlStoreWorkerClient().open({
-        database: `user:${userPath}`,
-        path: userPath,
-        create: false,
-        initialize: 'user',
-      });
+      if (
+        userDb.scope !== 'user' ||
+        userDb.dataRoot !== coreDb.dataRoot ||
+        userDb.userId !== userId
+      )
+        vaultWorkspaceAccessDenied();
+      await context.recheckAdmission!();
       const readPolicy =
         dependencies.readRuntimePolicy ??
         (() => dependencies.runtimeConfigManager!.current().openKitConfig.policy?.mediation);
@@ -1318,8 +1316,6 @@ export function createVaultOperationImplementations(
         409,
         { cause }
       );
-    } finally {
-      userDb.sqlite.close();
     }
   }
 

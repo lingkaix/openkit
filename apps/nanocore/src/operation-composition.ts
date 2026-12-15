@@ -119,7 +119,7 @@ export interface OperationInvocationDependencies {
         /** Same bounded role, with the current User database and private Memory owner. */
         readonly maintainMemory?: (
           input: import('./knowledge/user-memory-agent-maintenance.js').UserMemoryMaintenanceInput,
-          userDb: import('./storage/db.js').UserDb
+          userDb: import('./storage/user-memory-records.js').MemoryUser
         ) => Promise<import('@openkit/app-api-schemas').OperationOutput<'memory.maintain'>>;
         readonly maintain: (
           input: import('./knowledge/knowledge-agent-maintenance.js').KnowledgeMaintenanceInput
@@ -204,10 +204,12 @@ export interface OperationInvocationDependencies {
     ProviderSubscriptionAccountManager,
     'gatewayUnavailableReason'
   >;
-  /** Opens the caller's owned User reader after native first-use initialization. */
+  /** Authenticated User coordinates after native first-use initialization. */
   readonly repositoryUserDb?: (
     userId: string
-  ) => import('./storage/db.js').UserDb | Promise<import('./storage/db.js').UserDb>;
+  ) =>
+    | import('./storage/user-memory-records.js').UserScope
+    | Promise<import('./storage/user-memory-records.js').UserScope>;
   readonly store?: FsStore;
   readonly inflightCommands?: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
   /** Existing app-owned worker starter used only by Artifact Review refinement and redo. */
@@ -361,10 +363,15 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createPendingRequestOperationImplementations({
       ...dependencies.pendingRequestServices!,
       store: dependencies.store!,
-      checkCommandIntent: (sqlite, record, actor) => {
+      checkCommandIntent: (sqlite, record, actor, memoryUser) => {
         checkVaultGrantCommandIntent(dependencies, record, actor);
         checkResourcePolicyOperationIntent(dependencies, sqlite, record, actor);
-        dependencies.pendingRequestServices?.checkCommandIntent?.(sqlite, record, actor);
+        dependencies.pendingRequestServices?.checkCommandIntent?.(
+          sqlite,
+          record,
+          actor,
+          memoryUser
+        );
       },
     }),
     createNanoHostOperationImplementations({

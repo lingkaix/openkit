@@ -105,6 +105,10 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
     };
     readonly result: 'missing' | 'unproved' | 'consumed';
   };
+  readonly 'workspace.control-package': {
+    readonly params: { readonly workspaceId: string; readonly snapshotId: string };
+    readonly result: import('@openkit/config-schema').AgentEnvironmentPackage | null;
+  };
   readonly 'workspace.release-steps': {
     readonly params: {
       readonly attemptId: string;
@@ -441,6 +445,7 @@ export interface BoundedSnapshotReadRequest<
   readonly databaseKey: string;
   readonly expectedOpeningGeneration: OpeningGeneration;
   readonly queryName: QueryName;
+  readonly userScope?: { readonly dataRoot: string; readonly userId: string };
   readonly params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>;
   readonly deadline: AbsoluteMonotonicDeadline;
 }

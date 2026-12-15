@@ -34,6 +34,7 @@ import {
   type ControlNanoHostDesiredObjectsResult,
   HOST_OBJECT_BLOB_MAX_BYTES,
   NanoHostDesiredObjectsRefusal,
+  type ParsedOutboxProjection,
   type ParsedStoredOutboxRow,
   parseAuthoritativeReadyPin,
   parseCallerSandboxWithdrawPatch,
@@ -50,6 +51,7 @@ import {
   type StoredNanoHostDesiredObject,
   type StoredSettlementMeta,
   serializeStoredSettlementMeta,
+  serializeStoredSettlementMetaForDb,
 } from './nanohost-desired-objects-codecs.js';
 import {
   hostDesiredObjects,
@@ -737,7 +739,7 @@ function applyDesiredObjectDecisionInTx(
 
   for (const op of decision.objectOps) {
     const rec = op.record;
-    const serializedMeta = serializeStoredSettlementMeta(rec.meta);
+    const serializedMeta = serializeStoredSettlementMetaForDb(rec.meta);
     const settlementMetaJson = serializedMeta !== null ? canonicalJsonText(serializedMeta) : null;
     const lastStatusJson = rec.lastStatus !== null ? canonicalJsonText(rec.lastStatus) : null;
     if (op.kind === 'insert') {
@@ -1525,19 +1527,21 @@ export function readNanoHostObjectBlob(
 }
 
 /** Reads and strictly decodes one `host_native_handoff_outbox` row by canonical `(targetId, objectId, handoffKind)`. */
-export function readHostNativeHandoffOutboxRow(
+export function readHostNativeHandoffOutboxRow<
+  K extends 'image-prepared' | 'sandbox-runtime' | 'storage-binding',
+>(
   sqlite: Database.Database,
   targetId: string,
   objectId: string,
-  handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding'
+  handoffKind: K
 ): {
   readonly handoffId: string;
   readonly targetId: string;
   readonly objectId: string;
-  readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+  readonly handoffKind: K;
   readonly originalKey: string;
   readonly resultDigest: string;
-  readonly projection: Record<string, unknown>;
+  readonly projection: Extract<ParsedOutboxProjection, { readonly handoffKind: K }>;
   readonly state: 'pending' | 'completed';
   readonly createdAt: string;
   readonly completedAt: string | null;
@@ -1551,14 +1555,20 @@ export function readHostNativeHandoffOutboxRow(
     .get();
   if (row === undefined) return null;
   const parsed = parseStoredOutboxRow(row);
+  if (parsed.handoffKind !== handoffKind || parsed.projection.handoffKind !== handoffKind) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained handoff outbox row ${handoffId} handoffKind (${parsed.handoffKind}) disagrees with requested kind ${handoffKind}.`
+    );
+  }
   return {
     handoffId: parsed.handoffId,
     targetId: parsed.targetId,
     objectId: parsed.objectId,
-    handoffKind: parsed.handoffKind,
+    handoffKind,
     originalKey: parsed.originalKey,
     resultDigest: parsed.resultDigest,
-    projection: { ...parsed.rawProjection },
+    projection: parsed.projection as Extract<ParsedOutboxProjection, { readonly handoffKind: K }>,
     state: parsed.state,
     createdAt: parsed.createdAt,
     completedAt: parsed.completedAt,
@@ -2045,6 +2055,7 @@ function reconcileNativeHandoffOutboxInner(
       proj.authoredContentDigest !== existing.meta.authoredContentDigest ||
       proj.inputDigest !== existing.meta.inputDigest ||
       (existing.meta.originalExecutionRef !== null) !== (proj.originalExecutionRef !== null) ||
+      (existing.meta.originalExecutionRef !== null && proj.acquisitionDecisionDigest === null) ||
       (existing.meta.originalExecutionRef !== null &&
         proj.originalExecutionRef !== null &&
         (existing.meta.originalExecutionRef.executionId !== proj.originalExecutionRef.executionId ||
@@ -2153,7 +2164,7 @@ function reconcileNativeHandoffOutboxInner(
     },
     obligationHooks
   );
-  if (reply === null || reply.kind !== 'complete-handoff') {
+  if (reply === null || reply.kind !== 'handoff-reconciled') {
     return null;
   }
   return { revision: reply.revision, record: reply.record };

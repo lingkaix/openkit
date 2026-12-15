@@ -130,18 +130,18 @@ export function createCredentialHelperHandler(input: {
       const authorization = request.headers.get('authorization');
       // Refuse unknown or retired tokens before collecting any private request body.
       request.signal.throwIfAborted();
-      gateway.authenticatePackageToken(authorization, { tokenFamily: 'worker-control' });
+      await gateway.authenticatePackageToken(authorization, { tokenFamily: 'worker-control' });
+      request.signal.throwIfAborted();
       input.recheckAdmission?.();
       const command = await readHelperRequest(request);
       const currentPackage = async () => {
         request.signal.throwIfAborted();
-        const { environmentPackage: authenticated, attemptId } = gateway.authenticatePackageRequest(
-          {
+        const { environmentPackage: authenticated, attemptId } =
+          await gateway.authenticatePackageRequest({
             authorization,
             tokenFamily: 'worker-control',
             lineage: command.lineage,
-          }
-        );
+          });
         input.recheckAdmission?.();
         if (!authenticated.scope.workspaceId) return unavailable();
         operations.store!.getWorkspace(authenticated.scope.workspaceId);

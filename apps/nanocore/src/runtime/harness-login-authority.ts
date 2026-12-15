@@ -7,6 +7,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { bindWorkspaceSqlite, type CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
@@ -147,12 +148,14 @@ export async function authenticateHarnessLoginRequest(input: {
       403
     );
   };
-  const readCurrentPackage = () => {
+  const readCurrentPackage = async () => {
     if (input.request.signal.aborted) return unavailable();
     input.physical.assertCurrent();
-    const authenticated = input.gateway.authenticatePackageToken(authorization, {
+    const authenticated = await input.gateway.authenticatePackageToken(authorization, {
       tokenFamily: 'worker-control',
     });
+    input.request.signal.throwIfAborted();
+    input.physical.assertCurrent();
     const scope = nativeProductScope(input.coreDb.dataRoot, {
       kind: 'workspace',
       workspaceId: authenticated.scope.workspaceId,
@@ -189,7 +192,7 @@ export async function authenticateHarnessLoginRequest(input: {
       reader?.close();
     }
   };
-  const original = readCurrentPackage();
+  const original = await readCurrentPackage();
   const request = await readPrivateLoginRequest(input.request);
   const parsedContext = HarnessLoginContextSchema.safeParse({
     workspaceId: request.workspaceId,
@@ -206,8 +209,8 @@ export async function authenticateHarnessLoginRequest(input: {
   });
   if (!parsedContext.success) return unavailable();
   const context = Object.freeze(parsedContext.data);
-  const recheck = () => {
-    const current = readCurrentPackage();
+  const recheck = async () => {
+    const current = await readCurrentPackage();
     const pkg = current.environmentPackage;
     if (
       current.contentDigest !== original.contentDigest ||
@@ -218,9 +221,17 @@ export async function authenticateHarnessLoginRequest(input: {
       pkg.scope.launchId !== context.launchId
     )
       return unavailable();
-    requireHarnessLoginBinding(input.coreDb, context, input.now?.() ?? new Date().toISOString());
+    const binding = await getControlStoreWorkerClient().readNanoHostSnapshot(
+      input.coreDb.dataRoot,
+      'nanohost.core-login-binding',
+      [context, input.now?.() ?? new Date().toISOString()],
+      input.request.signal
+    );
+    if (binding.state !== 'ready' || !binding.value) return unavailable();
+    input.request.signal.throwIfAborted();
+    input.physical.assertCurrent();
   };
-  recheck();
+  await recheck();
   return { environmentPackage: original.environmentPackage, context, request, recheck };
 }
 
@@ -243,7 +254,7 @@ export function requireHarnessLoginBinding(
   return binding;
 }
 
-function readHarnessLoginBinding(
+export function readHarnessLoginBinding(
   coreDb: CoreDb,
   sqlite: Database.Database,
   input: HarnessLoginContext,

@@ -345,7 +345,7 @@ type DesiredWireRefusalCode =
 type DesiredDecideReply =
   | ControlNanoHostDesiredObjectsResult
   | {
-      readonly kind: 'complete-handoff';
+      readonly kind: 'handoff-reconciled';
       readonly revision: number;
       readonly record: StoredNanoHostDesiredObject;
     };
@@ -390,28 +390,28 @@ function attemptOfStatus(status: HostObjectStatus): number | null {
   return 'attempt' in status && typeof status.attempt === 'number' ? status.attempt : null;
 }
 
-function toStoredRecord(rec: DesiredObjectRecordState): StoredNanoHostDesiredObject {
+function toStoredRecord(existing: DesiredObjectRecordState): StoredNanoHostDesiredObject {
   return {
-    targetId: rec.targetId,
-    objectId: rec.objectId,
-    kind: rec.kind,
-    want: rec.want,
-    spec: { ...rec.spec },
-    specDigest: rec.specDigest,
-    desiredRevision: rec.desiredRevision,
-    everContacted: rec.contactLevel >= 1,
-    contactLevel: rec.contactLevel,
-    hostReported: rec.contactLevel === 2,
-    originEpochId: rec.originEpochId,
-    settlementMeta: serializeStoredSettlementMeta(rec.meta),
-    createdAt: rec.createdAt,
-    updatedAt: rec.updatedAt,
-    lastObservedEpoch: rec.lastObservedEpoch,
-    lastObservedSeq: rec.lastObservedSeq,
-    lastObservedAttempt: rec.lastObservedAttempt,
-    lastStatus: rec.lastStatus,
-    settledAt: rec.settledAt,
-    forgottenAt: rec.forgottenAt,
+    targetId: existing.targetId,
+    objectId: existing.objectId,
+    kind: existing.kind,
+    want: existing.want,
+    spec: { ...existing.spec },
+    specDigest: existing.specDigest,
+    desiredRevision: existing.desiredRevision,
+    everContacted: existing.contactLevel >= 1,
+    contactLevel: existing.contactLevel,
+    hostReported: existing.contactLevel === 2,
+    originEpochId: existing.originEpochId,
+    settlementMeta: serializeStoredSettlementMeta(existing.meta),
+    createdAt: existing.createdAt,
+    updatedAt: existing.updatedAt,
+    lastObservedEpoch: existing.lastObservedEpoch,
+    lastObservedSeq: existing.lastObservedSeq,
+    lastObservedAttempt: existing.lastObservedAttempt,
+    lastStatus: existing.lastStatus,
+    settledAt: existing.settledAt,
+    forgottenAt: existing.forgottenAt,
   };
 }
 
@@ -2215,22 +2215,41 @@ function decideApplySync(
         const isPrepared = existing.meta.metaKind === 'image-prepared';
         if (isPrepared && existing.meta.metaKind === 'image-prepared') {
           const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
-          const projection: Record<string, unknown> = {
-            operation: existing.meta.operation,
-            authoredArtifactId: existing.meta.authoredArtifactId,
-            authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-            authoredContentDigest: existing.meta.authoredContentDigest,
-            inputDigest: existing.meta.inputDigest,
-            requestId: existing.objectId,
-            resultDigest: digest,
-            ...(existing.meta.originalExecutionRef !== null
-              ? { originalExecutionRef: existing.meta.originalExecutionRef }
-              : {}),
-            ...(fact.acquisitionDecisionDigest !== null
-              ? { acquisitionDecisionDigest: fact.acquisitionDecisionDigest }
-              : {}),
-          };
           if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
+            const hasRef = existing.meta.originalExecutionRef !== null;
+            const hasDigest = fact.acquisitionDecisionDigest !== null;
+            if (hasRef !== hasDigest) {
+              return refusedOutput(
+                state,
+                'protocol_fault',
+                'nanohost_object_protocol_fault',
+                `Prepared image ${existing.objectId} handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
+              );
+            }
+            const projection: Record<string, unknown> =
+              existing.meta.originalExecutionRef !== null && fact.acquisitionDecisionDigest !== null
+                ? {
+                    operation: existing.meta.operation,
+                    authoredArtifactId: existing.meta.authoredArtifactId,
+                    authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                    authoredContentDigest: existing.meta.authoredContentDigest,
+                    inputDigest: existing.meta.inputDigest,
+                    requestId: existing.objectId,
+                    resultDigest: digest,
+                    originalExecutionRef: existing.meta.originalExecutionRef,
+                    acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
+                  }
+                : {
+                    operation: existing.meta.operation,
+                    authoredArtifactId: existing.meta.authoredArtifactId,
+                    authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                    authoredContentDigest: existing.meta.authoredContentDigest,
+                    inputDigest: existing.meta.inputDigest,
+                    requestId: existing.objectId,
+                    resultDigest: digest,
+                    originalExecutionRef: null,
+                    acquisitionDecisionDigest: null,
+                  };
             outboxOps.push({
               kind: 'insert',
               handoffId,
@@ -2515,22 +2534,41 @@ function decideApplySync(
       let nextHandoff = existing.handoff;
       if (existing.kind === 'image' && existing.meta.metaKind === 'image-prepared') {
         const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
-        const projection: Record<string, unknown> = {
-          operation: existing.meta.operation,
-          authoredArtifactId: existing.meta.authoredArtifactId,
-          authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-          authoredContentDigest: existing.meta.authoredContentDigest,
-          inputDigest: existing.meta.inputDigest,
-          requestId: existing.objectId,
-          resultDigest: 'failure:effect_failed',
-          ...(existing.meta.originalExecutionRef !== null
-            ? { originalExecutionRef: existing.meta.originalExecutionRef }
-            : {}),
-          ...(fact.acquisitionDecisionDigest !== null
-            ? { acquisitionDecisionDigest: fact.acquisitionDecisionDigest }
-            : {}),
-        };
         if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
+          const hasRef = existing.meta.originalExecutionRef !== null;
+          const hasDigest = fact.acquisitionDecisionDigest !== null;
+          if (hasRef !== hasDigest) {
+            return refusedOutput(
+              state,
+              'protocol_fault',
+              'nanohost_object_protocol_fault',
+              `Prepared image ${existing.objectId} failure handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
+            );
+          }
+          const projection: Record<string, unknown> =
+            existing.meta.originalExecutionRef !== null && fact.acquisitionDecisionDigest !== null
+              ? {
+                  operation: existing.meta.operation,
+                  authoredArtifactId: existing.meta.authoredArtifactId,
+                  authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                  authoredContentDigest: existing.meta.authoredContentDigest,
+                  inputDigest: existing.meta.inputDigest,
+                  requestId: existing.objectId,
+                  resultDigest: 'failure:effect_failed',
+                  originalExecutionRef: existing.meta.originalExecutionRef,
+                  acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
+                }
+              : {
+                  operation: existing.meta.operation,
+                  authoredArtifactId: existing.meta.authoredArtifactId,
+                  authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                  authoredContentDigest: existing.meta.authoredContentDigest,
+                  inputDigest: existing.meta.inputDigest,
+                  requestId: existing.objectId,
+                  resultDigest: 'failure:effect_failed',
+                  originalExecutionRef: null,
+                  acquisitionDecisionDigest: null,
+                };
           outboxOps.push({
             kind: 'insert',
             handoffId,
@@ -2925,14 +2963,42 @@ function decideCompleteHandoff(
   if (existing === null) {
     return noChangeOutput(state, null);
   }
+  if (existing.handoff.state === 'completed') {
+    if (
+      existing.handoff.handoffKind === event.handoffKind &&
+      existing.handoff.originalKey === event.originalKey &&
+      existing.handoff.resultDigest === event.resultDigest
+    ) {
+      return noChangeOutput(state, null);
+    }
+    return refusedOutput(
+      state,
+      'handoff_mismatch',
+      'nanohost_object_protocol_fault',
+      `Completed handoff for ${existing.objectId} conflicts with ${event.handoffId}.`
+    );
+  }
   const pendingOutbox = state.pendingOutbox.find((row) => row.handoffId === event.handoffId);
   if (pendingOutbox === undefined || pendingOutbox.state !== 'pending') {
+    if (existing.handoff.state === 'pending') {
+      return refusedOutput(
+        state,
+        'handoff_mismatch',
+        'nanohost_object_protocol_fault',
+        `Pending handoff for ${existing.objectId} does not match ${event.handoffId}.`
+      );
+    }
     return noChangeOutput(state, null);
   }
   if (
+    pendingOutbox.objectId !== existing.objectId ||
     pendingOutbox.handoffKind !== event.handoffKind ||
     pendingOutbox.originalKey !== event.originalKey ||
-    pendingOutbox.resultDigest !== event.resultDigest
+    pendingOutbox.resultDigest !== event.resultDigest ||
+    (existing.handoff.state === 'pending' &&
+      (existing.handoff.handoffKind !== event.handoffKind ||
+        existing.handoff.originalKey !== event.originalKey ||
+        existing.handoff.resultDigest !== event.resultDigest))
   ) {
     return refusedOutput(
       state,
@@ -2952,7 +3018,12 @@ function decideCompleteHandoff(
     return refusedOutput(state, 'handoff_mismatch', 'nanohost_object_protocol_fault', reason);
   }
   if (event.handoffKind === 'image-prepared' && !event.stepTerminalVerified) {
-    return noChangeOutput(state, null);
+    return refusedOutput(
+      state,
+      'handoff_mismatch',
+      'nanohost_object_protocol_fault',
+      `Image handoff ${event.handoffId} cannot complete because the bound Core execution step is not verified terminal.`
+    );
   }
 
   const remainingOtherPending = state.pendingOutbox.some(
@@ -3025,7 +3096,7 @@ function decideCompleteHandoff(
     journalStepOps: [],
     journalAllocationOps: [],
     reply: {
-      kind: 'complete-handoff',
+      kind: 'handoff-reconciled',
       revision: nextRevision,
       record: toStoredRecord(nextRecord),
     },

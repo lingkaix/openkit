@@ -907,6 +907,8 @@ export function createCoreWriteEntry<
     'nanohost.core-workspace-preparation-occurrence': true,
     'nanohost.core-workspace-never-submitted': true,
     'nanohost.core-workspace-image-release': true,
+    'nanohost.core-workspace-slot': true,
+    'nanohost.core-workspace-epoch': true,
   } satisfies Record<Extract<CoreWriteReadQueryName, `nanohost.core-workspace-${string}`>, true>;
 
   const workspaceReadOpening = async (
@@ -1533,6 +1535,7 @@ export function createCoreWriteEntry<
       return 'core';
     if (name.startsWith('core.')) return 'core';
     if (name.startsWith('workspace.')) return 'workspace';
+    if (name.startsWith('user.')) return 'user';
     if (name.startsWith('nanohost.')) return 'nanohost';
     if (name.startsWith('communication.')) return 'communication';
     if (name.startsWith('server-work.')) return 'server-work';

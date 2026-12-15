@@ -12,7 +12,10 @@ import {
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
+import {
+  projectWorkerBinding,
+  resolveAdmittedNanoHostWorkerBinding,
+} from '../storage/nanohost-worker-binding.js';
 import {
   findNamedAgentEnvironmentPackageSnapshot,
   findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync,
@@ -417,17 +420,7 @@ export function resolveNanoHostAttemptTokenBinding(
   if ((token === undefined) !== (tokenFamily === undefined))
     return { status: 'rejected', reason: 'binding-not-found' };
   return readAttemptEvidence(coreDb, (sqlite) =>
-    resolveAdmittedNanoHostWorkerBinding(
-      coreDb,
-      sqlite,
-      {
-        sandboxBindingRef: input.sandboxBindingRef,
-        lineage: input.lineage,
-        ...(token === undefined ? {} : { token }),
-        ...(tokenFamily === undefined ? {} : { tokenFamily }),
-      },
-      input.now?.()
-    )
+    resolveAdmittedNanoHostWorkerBinding(coreDb, sqlite, projectWorkerBinding(input), input.now?.())
   );
 }
 

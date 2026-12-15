@@ -683,6 +683,7 @@ export const CORE_WRITE_PERMISSION_TABLE: CoreWritePermissionTable =
     'runtime-target': originalRecordPermission(),
     'schema-application': noHostPermission(),
     'scoped-notebook-sql': noHostPermission(),
+    'user-notebook-stage': noHostPermission(),
     'security-trigger': noHostPermission(),
     'server-admin-token-default': noHostPermission(),
     'server-work-kernel': noHostPermission(),

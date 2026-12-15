@@ -864,7 +864,7 @@ export async function withVerifiedWorkspaceSnapshotSource<T>(
     readonly dataRoot: string;
     readonly source: SnapshotSource;
     /** Live callers exclude retention until the original pool bytes have independent copies. */
-    readonly acquireSource?: () => () => void;
+    readonly acquireSource?: () => Promise<() => void>;
   },
   consume: (bundle: VerifiedWorkspaceBackupBundle) => Promise<T>
 ): Promise<T> {
@@ -875,7 +875,7 @@ export async function withVerifiedWorkspaceSnapshotSource<T>(
     );
   const { workspaceId, backupId } = input.source;
   // Caller-owned freeze refusals keep their original identity, outside bundle validation.
-  let releaseSource = input.acquireSource?.();
+  let releaseSource = await input.acquireSource?.();
   let materialized: string | undefined;
   let reservation: FileStorageReservation | undefined;
   let consuming = false;

@@ -5,10 +5,8 @@ import type {
   DiscordChannelStorage,
 } from '../channels/discord-owner.js';
 import { OperationError } from '../operation-error-core.js';
-
 import { admitDiscordOwners, requireChannelStorage } from './communication-inbound.js';
 import type { ChannelOriginClaim } from './communication-inbound-native.js';
-
 import type { CommunicationStore } from './communication-port.js';
 import {
   type DiscordRetentionAck,
@@ -16,6 +14,7 @@ import {
   type DiscordRetentionSelection,
   DiscordRetentionSelectionSchema,
 } from './communication-retention-native.js';
+import { freezeEntry } from './core-write-command.js';
 import type { StorageResult, StorageStatus, StorageUnavailable } from './storage-owner.js';
 
 type Result<T> = StorageResult<'communication', T>;
@@ -112,6 +111,8 @@ export function createCommunicationDiscord(input: {
   }
 
   function revoke(selection: Parameters<CommunicationStore['unbind']>[0], actor: Actor) {
+    selection = freezeEntry(selection);
+    actor = freezeEntry(actor);
     return withBinding(selection.userId, async () => {
       const result = await withAuthority({ userId: selection.userId, actor }, (authority) =>
         writer.unbind(selection, authority)
@@ -127,19 +128,25 @@ export function createCommunicationDiscord(input: {
     readBinding: (userId) => readSnapshot('communication.binding', [userId]),
     resolveBinding: (externalAccountId) =>
       readSnapshot('communication.account', [externalAccountId]),
-    revokeChallenges: (actor) =>
-      withBinding(actor.userId, () =>
+    revokeChallenges: (rawActor) => {
+      const actor = freezeEntry(rawActor);
+      return withBinding(actor.userId, () =>
         withAuthority({ userId: actor.userId, actor }, (authority) =>
           writer.revokeChallenges(actor.userId, authority)
         )
-      ),
-    issueChallenge: (challenge, actor) =>
-      withBinding(challenge.userId, () =>
+      );
+    },
+    issueChallenge: (rawChallenge, rawActor) => {
+      const challenge = freezeEntry(rawChallenge);
+      const actor = freezeEntry(rawActor);
+      return withBinding(challenge.userId, () =>
         withAuthority({ userId: challenge.userId, actor }, (authority) =>
           writer.issueChallenge(challenge, authority)
         )
-      ),
+      );
+    },
     pair: async (pairing) => {
+      pairing = freezeEntry(pairing);
       const user = await readSnapshot('communication.challenge-user', [
         pairing.challengeDigest,
         now(),
@@ -162,14 +169,17 @@ export function createCommunicationDiscord(input: {
     },
     unbind: revoke,
     readDisclosure: (selection) => readSnapshot('communication.disclosure', [selection, now()]),
-    writeDisclosure: (disclosure) =>
-      withBinding(disclosure.userId, () =>
+    writeDisclosure: (raw) => {
+      const disclosure = freezeEntry(raw);
+      return withBinding(disclosure.userId, () =>
         withAuthority({ userId: disclosure.userId }, (authority) =>
           writer.writeDisclosure(disclosure, authority)
         )
-      ),
-    decideInbound: ({ origin, inputHash }, decide) =>
-      withBinding(origin.userId, async () => {
+      );
+    },
+    decideInbound: (raw, decide) => {
+      const { origin, inputHash } = freezeEntry(raw);
+      return withBinding(origin.userId, async () => {
         const binding = requireChannelStorage(await storage.readBinding(origin.userId));
         if (!binding || binding.revision !== origin.bindingRevision)
           return { state: 'ready', value: { state: 'refused' } };
@@ -189,7 +199,8 @@ export function createCommunicationDiscord(input: {
         if (claim.state !== 'ready') return claim;
         if (!claim.value) return { state: 'ready', value: { state: 'inspect-original' } };
         return { state: 'ready', value: { state: 'completed', reply: await decide() } };
-      }),
+      });
+    },
     readInboundProof: (envelope, origin) =>
       readSnapshot('communication.inbound-proof', [envelope, origin]),
     settleInbound: writer.settleInbound,
@@ -201,6 +212,8 @@ export function createCommunicationDiscord(input: {
     storage,
     withBinding,
     runRetention: async (actor, requestId, selection) => {
+      actor = freezeEntry(actor);
+      selection = freezeEntry(selection);
       if (!isDeploymentAdminActor(actor))
         throw new OperationError('forbidden', 'Current deployment administrator required.', 403);
       const retention = input.retention;
@@ -218,7 +231,8 @@ export function createCommunicationDiscord(input: {
         );
       });
     },
-    unbindCredential: async ({ actor, bindingRevision }) => {
+    unbindCredential: async (raw) => {
+      const { actor, bindingRevision } = freezeEntry(raw);
       const result = await revoke({ userId: actor.userId, bindingRevision }, actor);
       return result.state === 'ready' ? { state: 'ready', value: undefined } : result;
     },
