@@ -1655,6 +1655,17 @@ impl ReceiptStore {
             return Err(io::Error::other("injected receipt rename failure"));
         }
         fs::rename(temporary, destination)?;
+        #[cfg(test)]
+        if !destination.ends_with(IDENTITY)
+            && !bytes
+                .windows(b"\"outcome\":null".len())
+                .any(|w| w == b"\"outcome\":null")
+            && super::test_points::consume_fail_settlement_dir_sync_once()
+        {
+            return Err(io::Error::other(
+                "injected settlement directory sync failure",
+            ));
+        }
         self.directory.sync_all()
     }
 }

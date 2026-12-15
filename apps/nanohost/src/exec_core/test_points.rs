@@ -1136,6 +1136,8 @@ static FAIL_RECEIPT_RENAME_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInne
     OnceLock::new();
 static FAIL_ACK_DIR_SYNC_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
     OnceLock::new();
+static FAIL_SETTLEMENT_DIR_SYNC_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
+    OnceLock::new();
 static STOP_WRITER_AFTER_ADMIT_ONCE_SLOT: OnceLock<Mutex<Option<Arc<OneShotFaultInner>>>> =
     OnceLock::new();
 
@@ -1180,6 +1182,12 @@ pub(crate) fn arm_fail_ack_dir_sync_once() -> (ReceiptFaultGuard, ReceiptFaultHa
     arm_fault_slot(fault_slot(&FAIL_ACK_DIR_SYNC_ONCE_SLOT))
 }
 
+/// Arms a one-shot I/O error right after a settled receipt file `fs::rename` and before
+/// directory `sync_all` in `ReceiptStore::write_atomic` (R2-2 fix round 1).
+pub(crate) fn arm_fail_settlement_dir_sync_once() -> (ReceiptFaultGuard, ReceiptFaultHandle) {
+    arm_fault_slot(fault_slot(&FAIL_SETTLEMENT_DIR_SYNC_ONCE_SLOT))
+}
+
 /// Arms a one-shot exit of the receipt writer thread immediately after a successful
 /// `First` admission disk write and before snapshot publication.
 pub(crate) fn arm_stop_writer_after_admit_once() -> (ReceiptFaultGuard, ReceiptFaultHandle) {
@@ -1192,6 +1200,10 @@ pub(super) fn consume_fail_receipt_rename_once() -> bool {
 
 pub(super) fn consume_fail_ack_dir_sync_once() -> bool {
     consume_fault_slot(fault_slot(&FAIL_ACK_DIR_SYNC_ONCE_SLOT))
+}
+
+pub(super) fn consume_fail_settlement_dir_sync_once() -> bool {
+    consume_fault_slot(fault_slot(&FAIL_SETTLEMENT_DIR_SYNC_ONCE_SLOT))
 }
 
 pub(super) fn consume_stop_writer_after_admit_once() -> bool {
