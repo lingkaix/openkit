@@ -391,6 +391,24 @@ const table = kinds.flatMap((kind) => [
   })),
 ]);
 
+// B-1: neither a physical epoch nor caller-supplied origin identifies a Ready
+// connection. Keep omitted and explicit null separate at the decision boundary.
+it.each([
+  { label: 'epoch only', stored: { authoritativeEpoch: epoch }, origin: {} },
+  { label: 'origin only', stored: {}, origin: { originEpochId: epoch } },
+  { label: 'explicit null origin', stored: {}, origin: { originEpochId: null } },
+  { label: 'omitted origin', stored: {}, origin: {} },
+])('[B-1] missing both Ready facts refuses Run: $label', ({ stored, origin }) => {
+  const state = { ...initial('image'), authoritativeReady: null, ...stored };
+  const event = {
+    ...admit('image', null),
+    initialWant: 'run' as const,
+    initialSettlementMeta: null,
+    ...origin,
+  };
+  refused(state, event);
+});
+
 describe('desired object state × event', () => {
   it.each(table)('$name', ({ state }) => {
     const { kind, existing } = state;
