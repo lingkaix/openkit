@@ -518,10 +518,8 @@ import {
   createNanoHostCoreReads,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import {
-  NanoHostDesiredObjectsRefusal,
-  readNanoHostDesiredObject,
-} from './nanohost-desired-objects-native.js';
+import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-codecs.js';
+import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,

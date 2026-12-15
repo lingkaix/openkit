@@ -6,16 +6,16 @@ import type {
 } from './core-write-receipts.js';
 
 /** Closed set of Core desired Host object kinds (B-P1..B-P5). */
-export type DesiredObjectKind = 'image' | 'sandbox' | 'storage' | 'transfer';
+type DesiredObjectKind = 'image' | 'sandbox' | 'storage' | 'transfer';
 
 /** Monotonic desired-object want lattice (`run -> absent -> forget`; `run -> forget` iff `contactLevel === 0`). */
-export type DesiredObjectWant = 'run' | 'absent' | 'forget';
+type DesiredObjectWant = 'run' | 'absent' | 'forget';
 
 /** Monotonic exposure level (`0` = never emitted, `1` = emitted in committed Sync, `2` = Host reported). */
-export type DesiredContactLevel = 0 | 1 | 2;
+type DesiredContactLevel = 0 | 1 | 2;
 
 /** Cross-database handoff kinds started strictly from a committed Core decision (B-P5). */
-export type DesiredHandoffKind = 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+type DesiredHandoffKind = 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
 
 /**
  * Write-once absorbing step outcome lock, strictly SEPARATE from `want === 'forget'` (B-P2).
@@ -64,7 +64,7 @@ export type DesiredHandoffState =
     };
 
 /** Bound Core Sandbox allocation state conserved alongside desired-object want (B-P1, B-P3, I2.4). */
-export type DesiredAllocationState =
+type DesiredAllocationState =
   | 'none'
   | 'open'
   | 'settled-ready'
@@ -90,7 +90,7 @@ export interface DesiredBoundObligation {
 /**
  * Refused Host evidence record attached to the object's refusal log ONLY — NEVER written into `lastStatus` (B-P2).
  */
-export interface DesiredRefusalRecord {
+interface DesiredRefusalRecord {
   readonly objectId: string;
   readonly seq: number;
   readonly disposition: 'non-proof' | 'contradictory-final';
@@ -233,7 +233,7 @@ export interface DesiredAllocationTransition {
 }
 
 /** Deciding receipt row to persist in `idempotency_requests` in the same tx (B-P4, SUP-W1-RECEIPTS-1214). */
-export interface DesiredReceiptMutation {
+interface DesiredReceiptMutation {
   readonly originalKey: CoreWriteOriginalKey;
   readonly inputDigest: string;
   readonly disposition: CoreWriteReceiptDisposition;
@@ -241,7 +241,7 @@ export interface DesiredReceiptMutation {
 }
 
 /** Downstream cross-store handoff to start ONLY after the Core transaction commits (B-P5). */
-export interface DesiredHandoffStart {
+interface DesiredHandoffStart {
   readonly objectId: string;
   readonly handoffKind: DesiredHandoffKind;
   readonly originalKey: string;
@@ -249,7 +249,7 @@ export interface DesiredHandoffStart {
 }
 
 /** Post-commit waiter answer delivered strictly from committed results, never from `lastStatus` or Main SQLite (B-P5). */
-export interface DesiredWaiterAnswer {
+interface DesiredWaiterAnswer {
   readonly objectId: string;
   readonly obligationId: string | null;
   readonly outcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }>;
@@ -257,7 +257,7 @@ export interface DesiredWaiterAnswer {
 }
 
 /** Closed domain refusal codes returned when an event cannot legally be admitted or applied. */
-export type DesiredDecideRefusalCode =
+type DesiredDecideRefusalCode =
   | 'missing_authoritative_epoch'
   | 'epoch_mismatch'
   | 'connection_mismatch'

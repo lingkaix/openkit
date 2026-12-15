@@ -49,13 +49,15 @@ import type {
   DesiredStepTransition,
 } from './core-write-ports.js';
 import {
-  applyNanoHostDesiredObjectsMutation,
   doesRetainedExactStopCoverSandboxRequest,
+  NanoHostDesiredObjectsRefusal,
+  type StoredNanoHostDesiredObject,
+} from './nanohost-desired-objects-codecs.js';
+import {
+  applyNanoHostDesiredObjectsMutation,
   type HostDesiredSyncObligationHooks,
   type HostDesiredSyncObserver,
-  NanoHostDesiredObjectsRefusal,
   readNanoHostDesiredObject,
-  type StoredNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import { controlExecutions } from './schema/execution-journal.js';
 import type { CoreDb } from './vault-homes.js';

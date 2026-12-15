@@ -2,19 +2,15 @@ import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { StageCommitOutcome } from './core-write-decision-word.js';
-import type {
-  CoreWriteFinalAckKind,
-  ObservedIncarnationExitProof,
-} from './core-write-final-ack.js';
+import type { CoreWriteFinalAckKind } from './core-write-final-ack.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
-import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 
 /**
  * Internal verb scope stored in `idempotency_requests.command_name` for deciding write receipts
  * (SUP-W1-RECEIPTS-1214, A-P5, B-P4). No new receipt table is added; caller channels cannot write
  * or collide with this internal verb scope.
  */
-export const CORE_WRITE_RECEIPT_COMMAND_NAME = 'core-write.receipt' as const;
+const CORE_WRITE_RECEIPT_COMMAND_NAME = 'core-write.receipt' as const;
 
 /** Default replay retention window for settled deciding receipts (24 hours; unresolved writes are never pruned). */
 export const DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -33,7 +29,7 @@ export type CoreWriteReceiptDisposition = Exclude<
 >;
 
 /** Durable deciding receipt projected from an existing receipt owner row (`idempotency_requests` / Native). */
-export interface CoreWriteReceiptRecord {
+interface CoreWriteReceiptRecord {
   readonly ownerKind: CoreWriteReceiptOwnerKind;
   readonly requestKey: string;
   readonly commandName: typeof CORE_WRITE_RECEIPT_COMMAND_NAME;
@@ -50,14 +46,14 @@ export interface CoreWriteReceiptRecord {
 }
 
 /** Explicit batched ACK stamp delivered from Main to the worker after caller ACK delivery (R6, RA08, RA09). */
-export interface AcknowledgedReceiptStamp {
+interface AcknowledgedReceiptStamp {
   readonly requestKey: string;
   readonly acknowledgedAt: string;
   readonly expiresAt: string;
 }
 
 /** Persisted single-row prune horizon preventing false `proved-not-committed` after pruning (R6, RA09). */
-export interface ReceiptPruneHorizon {
+interface ReceiptPruneHorizon {
   readonly prunedThroughSeq: number;
   readonly prunedThroughMs: number;
   readonly pruneGeneration: number;
@@ -94,7 +90,7 @@ export class CoreWriteReceiptConflictError extends Error {
 }
 
 /** Input to record a deciding receipt in the SAME transaction as the write (A-P5, B-P4). */
-export interface RecordDecidingReceiptInput {
+interface RecordDecidingReceiptInput {
   readonly ownerKind: CoreWriteReceiptOwnerKind;
   readonly originalKey: CoreWriteOriginalKey;
   readonly inputDigest: string;
@@ -112,39 +108,11 @@ export interface RecordDecidingReceiptInput {
  * Receipts are kept until the original operation is settled and acknowledged and its replay window
  * ends; unresolved writes are NEVER pruned.
  */
-export interface PruneDecidingReceiptsInput {
+interface PruneDecidingReceiptsInput {
   readonly ownerKind: CoreWriteReceiptOwnerKind;
   readonly nowIso: string;
   readonly maxDeleteRows: number;
   readonly excludeOriginalKeys?: readonly string[] | undefined;
-}
-
-/** Input for off-Main receipt readback after a lost ACK or worker exit (A-P5, B-P4, D3, D6, D15). */
-export interface OffMainReceiptReadbackInput {
-  readonly databaseKey: string;
-  readonly originalKey: CoreWriteOriginalKey;
-  readonly inputDigest: string;
-  readonly deadline: AbsoluteMonotonicDeadline;
-  /**
-   * Proof that the original writer incarnation has genuinely exited (Static Rule 6).
-   * When `null`, an absent receipt MUST return `{ kind: 'still-unknown', reason: 'worker-alive' }`
-   * and can NEVER prove non-commit (`D3`, `D15`).
-   */
-  readonly writerExitProof: ObservedIncarnationExitProof | null;
-}
-
-/** Synchronous in-transaction receipt store contract implemented over existing receipt owners. */
-export interface CoreWriteReceiptStore {
-  lookupInTx(
-    sqlite: Database.Database,
-    ownerKind: CoreWriteReceiptOwnerKind,
-    originalKey: CoreWriteOriginalKey,
-    inputDigest: string
-  ): CoreWriteReceiptLookupResult;
-
-  recordInTx(sqlite: Database.Database, input: RecordDecidingReceiptInput): CoreWriteReceiptRecord;
-
-  pruneSettledInTx(sqlite: Database.Database, input: PruneDecidingReceiptsInput): number;
 }
 
 interface StoredReceiptMeta {
@@ -338,7 +306,7 @@ function originalKeysEqual(a: CoreWriteOriginalKey, b: CoreWriteOriginalKey): bo
 }
 
 /** Encodes a collision-free canonical `idempotency_requests.request_key` / Native `original_key` under the internal verb scope (WA1/DA18). */
-export function formatCoreWriteReceiptKey(originalKey: CoreWriteOriginalKey): string {
+function formatCoreWriteReceiptKey(originalKey: CoreWriteOriginalKey): string {
   return `${CORE_WRITE_RECEIPT_COMMAND_NAME}:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
 }
 
@@ -709,47 +677,4 @@ export function readDecidingReceiptAsEvidence(
     receiptRef: receipt.requestKey,
     stages: [...receipt.stages],
   };
-}
-
-/** Creates the concrete `CoreWriteReceiptStore` over existing database receipt owners. */
-export function createCoreWriteReceiptStore(): CoreWriteReceiptStore {
-  return Object.freeze({
-    lookupInTx: lookupDecidingReceiptInTx,
-    recordInTx: recordDecidingReceiptInTx,
-    pruneSettledInTx: pruneSettledDecidingReceiptsInTx,
-  });
-}
-
-/** Reads deciding receipt evidence off Main via a supplied readback executor, enforcing Static Rule 6 (`writerExitProof`). */
-export async function readbackReceiptOffMain(
-  input: OffMainReceiptReadbackInput,
-  executor?: (params: {
-    readonly databaseKey: string;
-    readonly originalKey: CoreWriteOriginalKey;
-    readonly inputDigest: string;
-    readonly writerRealEndObserved: boolean;
-  }) => Promise<CoreWriteReadbackEvidence>
-): Promise<CoreWriteReadbackEvidence> {
-  if (!executor) {
-    return {
-      kind: 'still-unknown',
-      originalKey: input.originalKey,
-      reason: input.writerExitProof === null ? 'worker-alive' : 'incomplete-history',
-    };
-  }
-  const writerRealEndObserved = input.writerExitProof !== null;
-  const evidence = await executor({
-    databaseKey: input.databaseKey,
-    originalKey: input.originalKey,
-    inputDigest: input.inputDigest,
-    writerRealEndObserved,
-  });
-  if (evidence.kind === 'proved-not-committed' && !writerRealEndObserved) {
-    return {
-      kind: 'still-unknown',
-      originalKey: input.originalKey,
-      reason: 'worker-alive',
-    };
-  }
-  return evidence;
 }
