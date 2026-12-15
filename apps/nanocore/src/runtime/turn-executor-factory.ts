@@ -4160,9 +4160,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.cleanupRecoveryResults.set(identity.packageSnapshotId, result);
       void result
         .then(
-          () => {
-            if (this.cleanupRecoveryResults.get(identity.packageSnapshotId) === result)
-              this.cleanupRecoveryResults.delete(identity.packageSnapshotId);
+          async () => {
+            if (this.cleanupRecoveryResults.get(identity.packageSnapshotId) !== result) return;
+            this.cleanupRecoveryResults.delete(identity.packageSnapshotId);
+            // A retained Host result is not a Core commit. Waking an unchanged Delete
+            // intent here would repeatedly select the same result-only waiter.
+            if (operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
+              const consumed = await this.observations.snapshot('nanohost.core-idle-delete', [
+                anchor,
+              ]);
+              if (consumed?.requestId !== intent.carriage.requestId) return;
+            }
             this.idleCleanup.onCommit();
           },
           async () => {
