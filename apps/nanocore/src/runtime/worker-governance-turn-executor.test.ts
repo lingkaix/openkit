@@ -2887,7 +2887,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
         prepareHarnessContinuity: inspect,
-        readThreadHandleLaunch: (scope: { threadId: string }) =>
+        readThreadHandleLaunch: async (scope: { threadId: string }) =>
           visible && scope.threadId === threadId
             ? { launchId: scenario === 'wrong launch' ? freshId : launchId }
             : null,
@@ -5336,7 +5336,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let refused = false;
       const effects: string[] = [];
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
-        readThreadHandleLaunch: () => (visible ? { launchId: launchId } : null),
+        readThreadHandleLaunch: async () => (visible ? { launchId: launchId } : null),
         prepareHarnessContinuity: async (input: { readonly reuseAllowed: boolean }) => {
           if (input.reuseAllowed)
             return refused
