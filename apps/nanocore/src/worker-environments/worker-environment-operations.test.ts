@@ -50,7 +50,6 @@ import { arm, observe, within } from '../storage/core-write-witness-journal.fixt
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
-  admittedTestNanoHostRead,
   bumpAdmittedTestStorageRevision,
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -314,6 +313,23 @@ async function createFixture(
   };
 }
 
+/** Reads one storage binding through the admitted owner's named snapshot. */
+async function readAdmittedStorageBinding(coreDb: CoreDb, storageRef: string) {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.storage-binding-by-ref', { storageRef });
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
+}
+
 /** Seeds completed generations in the admitted Native fixture, not an active or unfenced writer. */
 async function seedCompletedStorageHistory(
   fixture: Fixture,
@@ -363,9 +379,7 @@ async function seedCompletedStorageHistory(
         .run(count, expectedRevision, fixture.binding.storageRef);
     })();
   });
-  const binding = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-    getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-  );
+  const binding = await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef);
   if (!binding) throw new Error('Expected retained storage history.');
   return binding;
 }
@@ -1169,9 +1183,9 @@ describe('Worker environment operations', () => {
           prepareImage: vi.fn(),
           purgeStorage,
         },
-        readNanoHost: (query: Parameters<ReturnType<typeof admittedTestNanoHostRead>>[0]) => {
-          const observed = admittedTestNanoHostRead(fixture.coreDb)(query);
-          previewRead.resolve();
+        readNanoHost: async (queryName, params, signal) => {
+          const observed = await owner.readSnapshot(queryName, params, signal);
+          if (queryName === 'nanohost.storage-binding-by-ref') previewRead.resolve();
           return observed;
         },
         purgeDecisions: { ...decisions, markPending },
@@ -1199,11 +1213,7 @@ describe('Worker environment operations', () => {
         attachmentGeneration: baseline.attachmentGeneration + 1,
       });
       expect(successor.contributors).toHaveLength(1001);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, baseline)
-        )
-      ).toMatchObject({
+      expect(await readAdmittedStorageBinding(fixture.coreDb, baseline.storageRef)).toMatchObject({
         state: 'idle',
         revision: successor.revision,
         purgedAt: null,
@@ -1641,11 +1651,9 @@ describe('Worker environment operations', () => {
       outcome: 'retained',
       environment: { state: 'purge-pending', revision: pendingAvailable.revision },
     });
-    expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-      )
-    ).toEqual(pendingAvailable);
+    expect(await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef)).toEqual(
+      pendingAvailable
+    );
 
     // A fresh request inspects the same Deleting volume; proof of absence commits V7.
     const pendingMissing = pendingAvailable;
@@ -1658,9 +1666,7 @@ describe('Worker environment operations', () => {
     });
     expect(missingResult).toMatchObject({ outcome: 'purged', environment: null });
     expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-      )
+      await readAdmittedStorageBinding(fixture.coreDb, fixture.binding.storageRef)
     ).toMatchObject({
       state: 'purged',
       revision: pendingMissing.revision + 1,
@@ -1673,11 +1679,9 @@ describe('Worker environment operations', () => {
     );
     expect(inspectCalls).toBe(2);
     expect(purgeCalls).toBe(0);
-    expect(
-      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef: siblingBefore.storageRef })
-      )
-    ).toEqual(siblingBefore);
+    expect(await readAdmittedStorageBinding(fixture.coreDb, siblingBefore.storageRef)).toEqual(
+      siblingBefore
+    );
   });
 
   it('keeps an uncertain purge Deleting and does not redispatch the same request', async () => {
@@ -1988,9 +1992,7 @@ async function reopenPublicWorkerEnvironmentApp(
     publicPurge,
     effectCalls,
     readBinding(storageRef: string) {
-      return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef })
-      );
+      return readAdmittedStorageBinding(coreDb, storageRef);
     },
   };
 }
@@ -2059,7 +2061,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(crashed.stopped.dispatched).toEqual([]);
     const reopened = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor);
     expect(reopened.effectCalls).toEqual([]);
-    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'idle',
       revision: crashed.initialBinding.revision,
       purgedAt: null,
@@ -2077,9 +2079,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
 
     // Boot / reopen itself performs zero purge or inspect sends.
     const reopened = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
-      onEffect: (request) => {
+      onEffect: async (request) => {
         expect(request.kind).toBe('storage.inspect');
-        const current = reopened.readBinding(crashed.initialBinding.storageRef)!;
+        const current = (await reopened.readBinding(crashed.initialBinding.storageRef))!;
         return {
           storageRef: current.storageRef,
           state: 'available',
@@ -2096,7 +2098,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       },
     });
     expect(reopened.effectCalls).toEqual([]);
-    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
       purgedAt: null,
@@ -2140,7 +2142,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     ]);
     expect(readFileSync(crashed.retainedFile, 'utf8')).toBe('intact-retained-volume-bytes');
 
-    const settled = reopened.readBinding(crashed.initialBinding.storageRef)!;
+    const settled = await reopened.readBinding(crashed.initialBinding.storageRef)!;
     expect(settled).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
@@ -2239,7 +2241,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         }),
       ]);
 
-      const settled = reopened.readBinding(crashed.initialBinding.storageRef)!;
+      const settled = await reopened.readBinding(crashed.initialBinding.storageRef)!;
       expect(settled).toMatchObject({
         state: erased ? 'purged' : 'purge-pending',
         revision: erased ? pendingRevision + 1 : pendingRevision,
@@ -2289,7 +2291,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
           'storage.inspect',
         ]);
       }
-      expect(reopened.readBinding(settled.storageRef)).toEqual(settled);
+      expect(await reopened.readBinding(settled.storageRef)).toEqual(settled);
       expect(
         readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
           isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
@@ -2380,9 +2382,10 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
     await enteredFirstPurge.promise;
 
-    const visiblePending = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-      getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-    )!;
+    const visiblePending = (await readAdmittedStorageBinding(
+      fixture.coreDb,
+      fixture.binding.storageRef
+    ))!;
     expect(visiblePending.state).toBe('purge-pending');
 
     // A second key at the visible pending revision while the first producer is live gets candidate_conflict with zero I/O.
@@ -2429,7 +2432,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         expect(request.kind).toBe('storage.inspect');
         enteredInspect.resolve();
         await releaseInspect.promise;
-        const current = reopened.readBinding(crashed.initialBinding.storageRef)!;
+        const current = (await reopened.readBinding(crashed.initialBinding.storageRef))!;
         return {
           storageRef: current.storageRef,
           state: 'available',
@@ -2470,7 +2473,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     releaseInspect.resolve();
     const authLossResponse = await authLossFlight;
     expect([403, 404]).toContain(authLossResponse.status);
-    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
       purgedAt: null,
@@ -2516,7 +2519,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     const workBlockedResponse = await workAppearsFlight;
     expect(workBlockedResponse.status).toBe(409);
     expect(await workBlockedResponse.json()).toMatchObject({ code: 'purge_blocked' });
-    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
     });
@@ -2546,7 +2549,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
     expect(brokenResponse.status).toBe(503);
     expect(await brokenResponse.json()).toMatchObject({ code: 'unavailable' });
-    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
     });
@@ -2587,7 +2590,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
     expect(await sameKeyDone.json()).toEqual(firstBody);
     expect(reopened.effectCalls.length).toBe(inspectCountBefore + 1);
-    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
       purgedAt: null,
@@ -2731,7 +2734,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         storageRef: pending.storageRef,
         environment: { state: 'purge-pending', revision: pending.revision },
       });
-      expect(reopened.readBinding(pending.storageRef)).toMatchObject({
+      expect(await reopened.readBinding(pending.storageRef)).toMatchObject({
         state: 'purge-pending',
         revision: pending.revision,
         purgedAt: null,
@@ -2745,8 +2748,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
 
     // Cut A: inspection returned before CAS committed -> pending remains inspectable at pendingRevision.
     const firstBoot = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
-      onEffect: () => {
-        const current = firstBoot.readBinding(crashed.initialBinding.storageRef)!;
+      onEffect: async () => {
+        const current = (await firstBoot.readBinding(crashed.initialBinding.storageRef))!;
         return {
           storageRef: current.storageRef,
           state: 'available',
@@ -2770,7 +2773,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         },
       },
     });
-    const expired = firstBoot.readBinding(crashed.initialBinding.storageRef)!;
+    const expired = await firstBoot.readBinding(crashed.initialBinding.storageRef)!;
     expect(Date.parse(expired.deleteDeadlineAt!)).toBeLessThanOrEqual(Date.now());
     const abortedBeforeCas = await firstBoot.publicPurge(crashed.workspaceId, {
       storageRef: crashed.initialBinding.storageRef,
@@ -2779,7 +2782,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
     expect(abortedBeforeCas.status).toBeGreaterThanOrEqual(500);
     expect(firstBoot.effectCalls).toHaveLength(1);
-    expect(firstBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await firstBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'purge-pending',
       revision: pendingRevision,
     });
@@ -2789,8 +2792,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
 
     // Cut B: CAS committed before receipt -> new state is visible, missing-receipt stale input conflicts without repeating settlement.
     const secondBoot = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
-      onEffect: () => {
-        const current = secondBoot.readBinding(crashed.initialBinding.storageRef)!;
+      onEffect: async () => {
+        const current = (await secondBoot.readBinding(crashed.initialBinding.storageRef))!;
         return {
           storageRef: current.storageRef,
           state: 'available',
@@ -2821,7 +2824,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(casWithoutReceipt.status).toBeGreaterThanOrEqual(500);
     refuseReceipt.mockRestore();
     void publishReceipt;
-    expect(secondBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await secondBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'unknown',
       revision: pendingRevision + 1,
       deleteLossReason: 'unresolved_cleanup',
@@ -2847,7 +2850,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
     expect(retryLost.status).toBe(409);
     expect(await retryLost.json()).toMatchObject({ code: 'purge_blocked' });
-    expect(recovered.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+    expect(await recovered.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
       state: 'unknown',
       revision: pendingRevision + 1,
       deleteLossReason: 'unresolved_cleanup',
@@ -2874,7 +2877,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         })),
       }),
     });
-    const secondPending = secondBoot.readBinding(crashed.initialBinding.storageRef)!;
+    const secondPending = await secondBoot.readBinding(crashed.initialBinding.storageRef)!;
     expect(secondPending.state).toBe('purge-pending');
     expect(Date.parse(secondPending.deleteDeadlineAt!)).toBeLessThanOrEqual(Date.now());
     const completeReceiptKey = randomUUID();
@@ -2903,7 +2906,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     expect(replayedAfterBoot.status).toBe(200);
     expect(await replayedAfterBoot.json()).toEqual(settledBody);
     expect(thirdBoot.effectCalls).toEqual([]);
-    expect(thirdBoot.readBinding(secondPending.storageRef)).toMatchObject({
+    expect(await thirdBoot.readBinding(secondPending.storageRef)).toMatchObject({
       state: 'unknown',
       revision: secondPending.revision + 1,
       deleteLossReason: 'unresolved_cleanup',

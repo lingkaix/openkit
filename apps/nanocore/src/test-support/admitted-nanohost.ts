@@ -6,7 +6,6 @@ import type { WorkerGovernanceTurnExecutorOptions } from '../runtime/worker-gove
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { resumeDeletedWorkspaceReaping } from '../storage/workspace-lifecycle.js';
 
@@ -122,15 +121,6 @@ export function readAdmittedTestNanoHost<Value>(
     throw new Error('NanoHost fixture read: await assertAdmittedNanoHostReady.');
   }
   throw new Error('NanoHost fixture read requires a named snapshot.');
-}
-
-/** Storage-result form of the admitted owner read. Callback SQL is not an owner snapshot. */
-export function admittedTestNanoHostRead(coreDb: Pick<CoreDb, 'dataRoot'>) {
-  return <Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value> => {
-    throw new Error(
-      `NanoHost fixture read requires a named snapshot (${coreDb.dataRoot}, ${query.length}).`
-    );
-  };
 }
 
 /** Object-blob rows belong to Core. Count them when the test-only row-read seam is posted. */
