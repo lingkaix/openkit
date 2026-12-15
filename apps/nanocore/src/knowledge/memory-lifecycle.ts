@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Actor } from '../auth/identity.js';
 import type { CoreDb } from '../storage/db.js';
@@ -25,6 +26,17 @@ import {
   ScopedNotebookAccessError,
 } from './scoped-notebook-owner.js';
 import { publishScopedNotebook } from './scoped-notebook-publication.js';
+
+// A dangling symlink also rules out first use. Only a missing entry counts as absent.
+export async function memoryPathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
 
 /** The current operation gets an immutable Source evidence projection from the User owner. */
 export async function readMemoryUser(dataRoot: string, userId: string): Promise<MemoryUser> {
