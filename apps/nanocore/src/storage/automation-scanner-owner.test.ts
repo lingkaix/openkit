@@ -226,10 +226,12 @@ it.each(['refusal', 'unknown'] as const)(
     expect(settled).toBe(false);
     // These are the real public gate operations; no spy supplies admission or release.
     expect(
-      getControlStoreWorkerClient().tryFreezeWorkspace(
-        f.db.dataRoot,
-        definition.workspaceId,
-        () => []
+      (
+        await getControlStoreWorkerClient().tryFreezeWorkspace(
+          f.db.dataRoot,
+          definition.workspaceId,
+          () => []
+        )
       ).status
     ).toBe('busy');
     let closed = false;
@@ -270,7 +272,7 @@ it.each(['refusal', 'unknown'] as const)(
     await closing;
     expect(closed).toBe(true);
     getControlStoreWorkerClient().reopenWorkspaceMutations(f.db.dataRoot, definition.workspaceId);
-    const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+    const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.db.dataRoot,
       definition.workspaceId,
       () => []

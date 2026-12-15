@@ -169,13 +169,13 @@ describe('retained capture exclusion rejoin', () => {
     expect(getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)).toBeNull();
   }, 120_000);
 
-  it('refuses ambiguous active captures without inspecting blockers or weakening protection', () => {
+  it('refuses ambiguous active captures without inspecting blockers or weakening protection', async () => {
     const f = fixture(true);
     const inspect = vi.fn(() => []);
     for (const captureId of [f.captureId, f.competitor!.captureId]) {
-      expect(() =>
+      await expect(
         recovery.resumeWorkspaceCaptureOwner(f.core, f.workspaceId, captureId, inspect)
-      ).toThrow();
+      ).rejects.toThrow();
     }
     expect(inspect).not.toHaveBeenCalled();
     expect(inspectCapture(f.db, f.workspaceId, f.captureId)).toEqual(f.selected);

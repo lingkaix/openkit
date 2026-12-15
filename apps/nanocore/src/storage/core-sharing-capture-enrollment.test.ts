@@ -123,7 +123,7 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
     expect(preparation.length).toBeGreaterThan(0);
     expect(preparation.every((status) => status === 'busy')).toBe(true);
     for (const workspaceId of [target.id, original.id]) {
-      const cut = client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
+      const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
       expect(cut.status).toBe('busy');
     }
@@ -151,11 +151,11 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
       commit: 'not-committed',
     });
     expect(posts.mock.calls).toHaveLength(postedBeforeRetarget);
-    const originalCut = client.tryFreezeWorkspace(dataRoot, original.id, () => []);
+    const originalCut = await client.tryFreezeWorkspace(dataRoot, original.id, () => []);
     if (originalCut.status === 'frozen') cuts.push(originalCut.release);
     expect(originalCut.status).toBe('frozen');
     if (originalCut.status === 'frozen') originalCut.release();
-    const frozen = client.tryFreezeWorkspace(dataRoot, target.id, () => []);
+    const frozen = await client.tryFreezeWorkspace(dataRoot, target.id, () => []);
     if (frozen.status === 'frozen') cuts.push(frozen.release);
     expect(frozen.status).toBe('frozen');
     const observedBeforeRefusal = preparation.length;
@@ -309,7 +309,7 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
     expect(preparation.length).toBeGreaterThan(0);
     expect(preparation.every((status) => status === 'busy')).toBe(true);
     for (const workspaceId of [original.id, target.id]) {
-      const cut = client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
+      const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
       expect(cut.status).toBe('busy');
     }
@@ -372,7 +372,7 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
     });
     expect(posts.mock.calls).toHaveLength(beforeRetarget);
     for (const workspaceId of [original.id, target.id]) {
-      const cut = client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
+      const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
       expect(cut.status).toBe('frozen');
       if (workspaceId === original.id && cut.status === 'frozen') cut.release();

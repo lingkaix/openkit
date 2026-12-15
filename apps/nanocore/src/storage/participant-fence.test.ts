@@ -237,7 +237,7 @@ it('excludes the original gateway-owned MCP file publisher from the capture cut 
     const log = join(dataRoot, 'workspaces', DEMO_WORKSPACE_ID, relative);
     expect(readFileSync(log, 'utf8')).toBe('before-cut\n');
     expect(gateway.getServerHealth(target)).toBe('ready');
-    expect(readBlockers({ coreDb: core, store, workspaceId: DEMO_WORKSPACE_ID })).toEqual([]);
+    expect(await readBlockers({ coreDb: core, store, workspaceId: DEMO_WORKSPACE_ID })).toEqual([]);
     facts.before = before;
     facts.relative = relative;
 
