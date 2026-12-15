@@ -397,7 +397,7 @@ it('D11 B12 S7 a later export report cannot reverse a contradictory final while 
   const f = await open();
   const exportId = 'e'.repeat(64);
   const request = { objectId: exportId, operation: 'file.export' as const, spec: exportSpec };
-  const admitted = await f.exchange.admitTransferObject(request);
+  await f.exchange.admitTransferObject(request);
   const data = 'hello';
   const sha256 = `sha256:${createHash('sha256').update(data).digest('hex')}`;
   await f.exchange.receiveTransferExportBytes(
@@ -418,7 +418,8 @@ it('D11 B12 S7 a later export report cannot reverse a contradictory final while 
     })
   );
   expect(f.object(exportId)?.settlementMeta).toMatchObject({ stagedExport: { sha256 } });
-  await f.sync(1, admitted.revision, {
+  const sent = await f.sync(1, 0);
+  await f.sync(2, sent.revision, {
     id: exportId,
     kind: 'transfer',
     phase: 'succeeded',
@@ -428,7 +429,7 @@ it('D11 B12 S7 a later export report cannot reverse a contradictory final while 
   expect(f.object(exportId)?.want).toBe('absent');
   expect(f.object(exportId)?.lastStatus?.phase).toBe('failed');
   await observe(
-    f.sync(2, admitted.revision, {
+    f.sync(3, sent.revision, {
       id: exportId,
       kind: 'transfer',
       phase: 'succeeded',
@@ -689,7 +690,7 @@ it('D19 B20 S3 a dedicated withdrawal cannot publish Forget at the former Run re
 it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected report', async () => {
   const f = await openRejectedSyncSession();
   const a = await acquire(f);
-  const admitted = await a.send();
+  await a.send();
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
   const caller = new AbortController();
   const waiter = observe(
@@ -701,7 +702,8 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
     })
   );
   try {
-    await f.rejectSync(1, admitted.revision, success({}));
+    const sent = await f.sync(1, 0);
+    await f.rejectSync(2, sent.revision, success({}));
     expect(a.steps()).toMatchObject([{ state: 'intent' }]);
     expect(f.object(objectId)).toMatchObject({
       want: 'run',
@@ -710,7 +712,7 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
     });
     expect(await Promise.race([waiter, delay(1000, 'waiting')])).toBe('waiting');
     const before = f.renewals();
-    await f.sync(1, admitted.revision, success({ digest: imageDigest }));
+    await f.sync(3, sent.revision, success({ digest: imageDigest }));
     expect(f.renewals()).toBe(before + 1);
     expect(await within(waiter)).toMatchObject({ ok: true, value: { digest: imageDigest } });
   } finally {
@@ -737,10 +739,9 @@ it('D21 B09 W5 an allocation withdrawal cannot mutate a target other than its de
 
 async function waitForRestart() {
   // Cleanup must not ask an isolated worker to close the peer.
-  await vi.waitFor(
-    () => expect(getControlStoreWorkerClient().reconciler.isHostIsolated(0)).toBe(false),
-    { timeout: 5000 }
-  );
+  await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
+    timeout: 5000,
+  });
 }
 function opening(core: Fx['core']) {
   const path = core.sqlite.name;
@@ -757,7 +758,7 @@ function opening(core: Fx['core']) {
 it('D22 B07 W8 the posted handoff completion remains recoverable after the writer ends', async () => {
   const f = await open();
   const a = await acquire(f);
-  const admitted = await a.send();
+  await a.send();
   const databaseKey = opening(f.core).databaseKey;
   const key = { databaseKey, targetId, objectId, handoffKind: 'image-prepared' as const };
   const outbox = () =>
@@ -774,7 +775,8 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
     port.mockRestore();
     pump.mockRestore();
   });
-  const first = await f.sync(1, admitted.revision, success({ digest: imageDigest }));
+  const sent = await f.sync(1, 0);
+  const first = await f.sync(2, sent.revision, success({ digest: imageDigest }));
   expect(f.object(objectId)).toMatchObject({
     want: 'forget',
     settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },
@@ -795,7 +797,7 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
     databaseKey: opening(f.core).databaseKey,
     operation: 'core-journal',
   });
-  const pending = observe(f.sync(2, first.revision));
+  const pending = observe(f.sync(3, first.revision));
   try {
     await within(end.killed);
     await within(pending);
@@ -852,7 +854,7 @@ it('D23 B11 W8 a committed Sync receipt survives cursor loss; coordinates alone 
     await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
     await waitForRestart();
     const read = () =>
-      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+      getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey,
         originalKey,
         inputDigest: post!.inputDigest,
@@ -1011,13 +1013,14 @@ it('D26 B05 B16 S6 rejected exact Stop cannot become a successful Delete via the
 it('D27 B06 B16 S4 a late idle Delete cannot bypass the original occurrence requirement', async () => {
   const f = await open();
   const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
-  const rev = await f.exchange.upsertDesiredObject(targetId, {
+  await f.exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
     want: 'absent',
     id: sandbox,
     spec,
   });
-  await f.sync(1, rev, {
+  const sent = await f.sync(1, 0);
+  await f.sync(2, sent.revision, {
     id: sandbox,
     kind: 'sandbox',
     phase: 'absent',
@@ -1101,7 +1104,7 @@ it('D29 B18 S2 explicit image withdrawal at zero contact settles the bound acqui
 it('D30 B13 W6 accepted Sync never reads desired objects on Main when an image caller is waiting', async () => {
   const f = await open();
   const a = await acquire(f);
-  const admitted = await a.send();
+  await a.send();
   const caller = new AbortController();
   const waiter = observe(
     f.exchange.waitForImageObject({
@@ -1111,9 +1114,10 @@ it('D30 B13 W6 accepted Sync never reads desired objects on Main when an image c
       signal: caller.signal,
     })
   );
+  const sent = await f.sync(1, 0);
   const sql = vi.spyOn(f.core.sqlite, 'prepare');
   try {
-    await f.sync(1, admitted.revision, success({ digest: imageDigest }));
+    await f.sync(2, sent.revision, success({ digest: imageDigest }));
     expect(await within(waiter)).toMatchObject({ ok: true, value: { digest: imageDigest } });
     const reads = sql.mock.calls
       .map(([stmt]) => stmt)

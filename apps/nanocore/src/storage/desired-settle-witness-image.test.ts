@@ -477,17 +477,31 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
         },
         settlementMeta: { ...identity, operation: 'image.build' },
       });
+  const session = {
+    physicalEpoch: f.target.physicalEpoch,
+    connectionGeneration: 1,
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+  };
+  const published = await exchange.exchange(
+    f.physical,
+    Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        session,
+        seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      })
+    )
+  );
   const before = desiredTables(f.db.sqlite);
   const wire = Buffer.from(
     JSON.stringify({
       schemaVersion: 1,
-      session: {
-        physicalEpoch: f.target.physicalEpoch,
-        connectionGeneration: 1,
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      },
-      seq: 1,
-      appliedRevision: admitted.revision,
+      session,
+      seq: 2,
+      appliedRevision: published.revision,
       health: { status: 'healthy', ownerReviewLagMs: 0 },
       objects: [
         {
