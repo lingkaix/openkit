@@ -877,3 +877,51 @@ async fn check_stop_layout(include_layout: bool) {
         );
     }
 }
+
+#[tokio::test]
+async fn r2_05_stop_waits_for_carrier_and_view_in_held_vault() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("held-custody");
+    let (_host, mut s) = session(&dir.0);
+    seed_stop(&s.shared_receipts, ID);
+    let (_bridge, monitor, probe) = monitor_fixture();
+    seed_resident(&mut s, Some(monitor), false, Some(&dir.0));
+    assert_eq!(s.sandbox_deps.vault.standing_counts(), (1, 1, 1));
+    let guard = crate::epoch_runtime::hold_session_vault(Duration::from_secs(4));
+    timeout(LIMIT, async {
+        while !guard.held() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("vault hold");
+
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    let report = status(&mut s, ID);
+    assert!(!guard.released() && !probe.is_finished());
+    drop(guard);
+    timeout(LIMIT, async {
+        while !probe.is_finished() {
+            crate::drain_object_events(&mut s, None, None).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("standing monitor did not end");
+    let after = s.sandbox_deps.vault.standing_counts();
+    assert_eq!(
+        report["phase"], "releasing",
+        "vault held during Stop, carrier/view/monitor counts after monitor ended: {after:?}"
+    );
+    timeout(LIMIT, async {
+        while status(&mut s, ID)["phase"] != "absent" {
+            crate::drain_object_events(&mut s, None, None).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Stop did not release after vault cleanup");
+    assert_eq!(s.sandbox_deps.vault.standing_counts(), (0, 0, 0));
+}
