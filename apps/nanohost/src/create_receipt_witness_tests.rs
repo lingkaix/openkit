@@ -467,6 +467,7 @@ pub(crate) enum Reply {
 
     /// Keep this stream open without replying. Other streams can still progress.
     Pending,
+    Reset,
     /// Closes the physical connection without an answer: the response is lost.
     Close,
 }
@@ -517,6 +518,14 @@ impl CorePeer {
         previous_generation: usize,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
+        Self::listen(previous_generation, false, script).await
+    }
+
+    async fn listen(
+        previous_generation: usize,
+        single: bool,
+        script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -547,6 +556,10 @@ impl CorePeer {
                 });
                 if index == 0 {
                     first.set(task).unwrap();
+                }
+                // Do not let a successor ACK overwrite the generation under test.
+                if single {
+                    std::future::pending::<()>().await;
                 }
                 index += 1;
             }
@@ -634,6 +647,10 @@ async fn serve_connection(
                     changed.send_modify(|version| *version += 1);
                 let (status, payload) = match reply {
                     Reply::Pending => std::future::pending().await,
+                    Reply::Reset => {
+                        respond.send_reset(h2::Reason::CANCEL);
+                        return false;
+                    }
                     Reply::Close => return true,
                     Reply::Status(status) => (status, None),
                     Reply::Json(body) => (200, Some(body)),

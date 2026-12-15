@@ -6,6 +6,9 @@ use crate::exec_core::test_points::{self as points, SessionTransitionEvent::*};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
+#[path = "host_u3_session_matrix_tests.rs"]
+mod r2_04_cr2;
+
 async fn until(condition: impl Fn() -> bool) {
     timeout(LIMIT, async {
         while !condition() {
