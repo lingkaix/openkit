@@ -366,7 +366,7 @@ it('DB06 B-P4 W8 Sync coordinates plus an unrelated digest cannot prove commit w
 it('DB07 B-P5 S8 a pending Core build is insufficient proof of Native completion', async () => {
   const f = await open();
   const admitted = await build(f);
-  mutateAdmittedTestNanoHost(f.core, (db) =>
+  await mutateAdmittedTestNanoHost(f.core, (db) =>
     db.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'Native unavailable'); END"
     )
@@ -389,7 +389,7 @@ it('DB07 B-P5 S8 a pending Core build is insufficient proof of Native completion
     expect.soft(result.ok).toBe(false);
     expect(f.object(objectId)?.want).toBe('run');
   } finally {
-    mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
+    await mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
   }
   await f.sync(3, admitted.revision, success({ digest: imageDigest }));
   expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });

@@ -78,8 +78,8 @@ async function fixture() {
     expect(response.status, JSON.stringify(body)).toBe(200);
     return body;
   }
-  function projection() {
-    const response = readThreadTimeline(owner);
+  async function projection() {
+    const response = await readThreadTimeline(owner);
     const run = response.runs.find((row) => row.id === turn.id);
     if (!run?.planSegments) throw new Error('The admitted run has no plan-segment projection.');
     return { response, run, segments: run.planSegments };
@@ -167,7 +167,7 @@ describe('TBEXTFIX independent regressions', () => {
     expect(row, 'The real attention owner must admit the Review before it can count').toBeDefined();
     if (!row) throw new Error('The Review fixture was not admitted.');
     const anchor = { kind: 'attention' as const, rowId: row.id };
-    const response = readThreadTimeline(f.owner);
+    const response = await readThreadTimeline(f.owner);
     expect(response.catchUpAnchor).toBeNull();
     expect(
       response.digest.lines,
@@ -203,7 +203,7 @@ describe('TBEXTFIX independent regressions', () => {
       summary: null,
     });
     await f.store.updateItem(initiallyError.id, { summary: 'Not a third problem' });
-    const response = readThreadTimeline(f.owner);
+    const response = await readThreadTimeline(f.owner);
     expect(response.digest.coverage).toBe('complete');
     expect(
       response.digest.lines.find((line) => line.kind === 'problems')?.count,
@@ -319,7 +319,7 @@ describe('TBEXTFIX independent regressions', () => {
     const plan = await f.plan();
     for (let revision = 1; revision < 10; revision++)
       await f.store.updateItem(plan.id, { title: `Title-only revision ${revision}` });
-    const { response, segments } = f.projection();
+    const { response, segments } = await f.projection();
     expect(response.digest.coverage).toBe('complete');
     expect(segments.segments).toHaveLength(1);
     expect(segments.segments[0]).toMatchObject({ planItemId: plan.id, stepId: 'active', steps: 0 });
@@ -343,7 +343,7 @@ describe('TBEXTFIX independent regressions', () => {
         });
       await f.step();
     }
-    const { segments } = f.projection();
+    const { segments } = await f.projection();
     expect(segments.segments.length).toBeGreaterThan(0);
     expect(
       Buffer.byteLength(JSON.stringify(segments), 'utf8'),

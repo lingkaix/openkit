@@ -42,7 +42,7 @@ export async function startTestPollWorker(
     }
   );
   if (input.inventoryOnly)
-    mutateAdmittedTestNanoHost(db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(db, (sqlite) =>
       setTestNanoHostSandboxSlots(sqlite, target.targetId, 4)
     );
   const writer = (await openAdmittedTestNanoHost(db)).value.owner;

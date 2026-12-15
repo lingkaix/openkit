@@ -24,6 +24,7 @@ import type {
   inspectCoreNanoHostTerminalRelease,
   readContainmentEvidenceHandoff,
 } from './core-journal-native.js';
+import type { OwnerReadQueries } from './core-write-c2a-read-worker.js';
 import type {
   AbsoluteMonotonicDeadline,
   CoreWriteOriginalKey,
@@ -90,7 +91,32 @@ export interface SandboxRuntimeSnapshotRow {
  * Closed typed catalog of all off-Main NanoHost/Core bounded snapshot queries shared by C1, C2a, and C3 (A1, W6, `c3-plan.md:165`).
  * Zero `unknown` result types: every query name fixes both its params and concrete return shape.
  */
-export interface CoreWriteReadQueryMap {
+export interface CoreWriteReadQueryMap extends OwnerReadQueries {
+  readonly 'core.cleanup-view': {
+    readonly params: import('../runtime/administrator-cleanup-view.js').CleanupProjectionInput;
+    readonly result: ReturnType<
+      typeof import('../runtime/administrator-cleanup-view.js').projectRuntimeCleanupView
+    >;
+  };
+  readonly 'workspace.containment-delete': {
+    readonly params: {
+      readonly member: import('../runtime/worker-backend-session-records.js').WorkerBackendSessionRecord;
+      readonly placement: import('../runtime/nanohost-effect-identity.js').NanoHostCreatorSession;
+    };
+    readonly result: 'missing' | 'unproved' | 'consumed';
+  };
+  readonly 'workspace.release-steps': {
+    readonly params: {
+      readonly attemptId: string;
+      readonly turnId: string;
+      readonly workspaceId: string;
+      readonly workspaceIdentity: string;
+    };
+    readonly result: Pick<
+      import('./core-journal-codecs.js').ControlNanoHostTerminalReleaseInput,
+      'workspaceExecutionId' | 'workspaceSteps'
+    >;
+  };
   // 1. Runtime targets
   readonly 'nanohost.runtime-target': {
     readonly params: { readonly targetId?: string | undefined };
@@ -383,6 +409,29 @@ export interface CoreWriteReadQueryMap {
 }
 
 export type CoreWriteReadQueryName = keyof CoreWriteReadQueryMap;
+
+export type CommunicationSnapshotRead = <
+  Name extends Extract<keyof OwnerReadQueries, `communication.${string}`>,
+>(
+  name: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+) => Promise<
+  import('./storage-owner.js').StorageResult<'communication', CoreWriteReadQueryMap[Name]['result']>
+>;
+
+export type NanoHostSnapshotQuery = Exclude<
+  Extract<CoreWriteReadQueryName, `nanohost.${string}`>,
+  'nanohost.desired-object' | 'nanohost.desired-set' | 'nanohost.object-blob'
+>;
+
+/** An admitted Native reader accepts a name and plain parameters, never a database callback. */
+export type NanoHostSnapshotRead = <Name extends NanoHostSnapshotQuery>(
+  queryName: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+  signal?: AbortSignal
+) => Promise<
+  import('./storage-owner.js').StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>
+>;
 
 /** Bounded off-Main read descriptor targeting an admitted opening's query-only WAL snapshot pool (W6, A1). */
 export interface BoundedSnapshotReadRequest<

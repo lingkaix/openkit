@@ -79,7 +79,6 @@ import {
   type NanoHostTransportSessionAuthority,
 } from './auth/nanohost-transport-session.js';
 import {
-  listNanoHostTransportTokenRecords,
   prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
 } from './auth/nanohost-transport-token-store.js';
@@ -222,11 +221,7 @@ import type {
   InflightIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
-import {
-  hasQueuedNanoHostHarnessOperation,
-  inspectNanoHostIdleCloseConsumption,
-  isRc2SandboxIngressSealed,
-} from './runtime/nanohost-harness-records.js';
+
 import { buildTurnImageObjectInput } from './runtime/nanohost-image-journal.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -255,18 +250,14 @@ import {
   createConfiguredWorkerLifecycleRuntime,
 } from './runtime/turn-executor-factory.js';
 import type { TurnExecutor } from './runtime/types.js';
-import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
-import { readWorkerControlDuplicateReceipt } from './runtime/worker-control-final-status.js';
+
 import {
   type WorkerControlFinalStatusAcceptedHook,
   WorkerControlGateway,
   WorkerControlGatewayError,
 } from './runtime/worker-control-gateway.js';
 import { rebuildWorkerControlGatewaySessions } from './runtime/worker-control-rebuild.js';
-import {
-  getWorkerControlAcceptedFinalStatus,
-  prepareWorkerControlObservation,
-} from './runtime/worker-control-records.js';
+import { prepareWorkerControlObservation } from './runtime/worker-control-records.js';
 import { registerWorkerControlRoutes } from './runtime/worker-control-routes.js';
 import { matchesAcceptedWorkerControlSequence } from './runtime/worker-control-sequences.js';
 import { createWorkerEnvironmentRuntimeEffects } from './runtime/worker-environment-runtime-effects.js';
@@ -292,7 +283,6 @@ import { registerServiceRoutes } from './service-routes.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { createCommunicationDiscord } from './storage/communication-discord.js';
 import { requireChannelStorage } from './storage/communication-inbound.js';
-import { readPendingPairingAuditInDb } from './storage/communication-pairing-native.js';
 import { relayNextPairingAudit } from './storage/communication-pairing-relay.js';
 import {
   CommunicationWriterCommandSchema,
@@ -309,28 +299,18 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from './storage/control-store-worker-client.js';
-import {
-  captureSecurityCanaryAuditObservation,
-  nanoHostTerminalReleaseWorkspaceStep,
-} from './storage/core-journal-native.js';
+
 import { deadlineFromTimeoutMs, resolveCoreWriteClientPort } from './storage/core-write-ports.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
-  openServerOwnerReadConnection,
   readDataRootDeploymentId,
   type WorkspaceDb,
 } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { registerKnowledgePackageRoutes } from './storage/knowledge-package/routes.js';
-import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './storage/nanohost-epoch-invalidation-native.js';
+
 import { bindNanoHostSnapshotReader } from './storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -342,21 +322,11 @@ import {
   resolveAdmittedNanoHostWorkerBinding,
 } from './storage/nanohost-worker-binding.js';
 import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
-import { readServerCallUsageIds } from './storage/server-work-call.js';
 import {
   type ServerWorkCommandBinding,
   serverWorkUnavailable,
 } from './storage/server-work-command.js';
-import {
-  inspectServerWorkContainmentEvidence,
-  publishContainmentEvidenceHandoff,
-} from './storage/server-work-evidence.js';
-import {
-  isServerWorkPublished,
-  readServerWorkIntent,
-  readServerWorkLocalReceipt,
-  readStagedServerWork,
-} from './storage/server-work-intents.js';
+import { publishContainmentEvidenceHandoff } from './storage/server-work-evidence.js';
 import type { StorageResult, StorageUnavailable } from './storage/storage-owner.js';
 import {
   readAdmittedObservationCutoff,
@@ -746,7 +716,8 @@ export function createDefaultWorkerControlGateway(
       return binding.value;
     },
     publishHeartbeat: (input) => publishObservation(() => owner.workerControlHeartbeat(input)),
-    prepareObservation: (record) => prepareWorkerControlObservation(coreDb, record, owner.read),
+    prepareObservation: (record) =>
+      prepareWorkerControlObservation(coreDb, record, owner.readSnapshot),
     publishControlOperation: ({ payload, fingerprint, omitObservation, ...coordinates }) =>
       publishObservation(async () => {
         if (
@@ -778,22 +749,22 @@ export function createDefaultWorkerControlGateway(
           (payload.operation === 'artifact_notice' || payload.operation === 'supply_refresh_ack')
         ) {
           const { operation, recordKey } = payload;
-          const receipt = owner.read((sqlite) =>
-            readWorkerControlDuplicateReceipt({ sqlite }, coordinates.lineage, operation, recordKey)
-          );
+          const receipt = await owner.readSnapshot('nanohost.worker-duplicate', [
+            coordinates.lineage,
+            operation,
+            recordKey,
+          ]);
           if (receipt.state !== 'ready') return requireWorkerControlStorage();
           if (receipt.value) return { duplicate, nextExpectedSequence, record: receipt.value };
         }
         return { duplicate, nextExpectedSequence };
       }),
     publishFinalStatus: async (input) => {
+      const prior = await owner.readSnapshot('nanohost.worker-final', [input.lineage]);
+      if (prior.state !== 'ready') return requireWorkerControlStorage();
       const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, input.lineage.workspaceId);
       try {
         if (readAdmittedObservationCutoff(workspace, input.lineage)) {
-          const prior = owner.read((sqlite) =>
-            getWorkerControlAcceptedFinalStatus({ sqlite }, input.lineage)
-          );
-          if (prior.state !== 'ready') return requireWorkerControlStorage();
           if (
             !prior.value &&
             !['cancelled', 'interrupted'].includes(input.payload.terminalData.status)
@@ -881,26 +852,10 @@ export async function prepareNanoHostOwner(
   const owner = await writer.bindNanoHostOwner(
     coreDb.dataRoot,
     {
-      captureCanaryAuditObservation: captureSecurityCanaryAuditObservation,
       inspectWorkerFinalIntake: true,
       isEnrollmentAdministrator: true,
-      terminalRelease: {
-        projectStep: nanoHostTerminalReleaseWorkspaceStep,
-      },
-      getWorkerBackendSession,
-      hasQueuedNanoHostHarnessOperation,
-      isRc2SandboxIngressSealed,
-      inspectIdleHarnessClose: (native, input) =>
-        inspectNanoHostIdleCloseConsumption(coreDb, input, native) !== null,
-      inspectNanoHostRuntimeTargetTransition,
-      listNanoHostTransportTokenRecords,
-      prepareNanoHostRuntimeTargetTransition,
-      readClosedNanoHostEpochCoverage,
-      readNanoHostEpochInvalidation,
-      readPendingNanoHostEpochRetirement,
     },
-    gate,
-    openServerOwnerReadConnection
+    gate
   );
   if (owner.state !== 'ready') return owner;
   const dataRoot = resolve(coreDb.dataRoot);
@@ -924,8 +879,8 @@ export async function prepareNanoHostOwner(
     if (bound.state === 'ready') {
       const boundV2 = bound.value;
       v2 = boundV2;
-      bindNanoHostSnapshotReader(coreWritePort.reader, (requestedRoot) =>
-        resolve(requestedRoot) === dataRoot ? boundV2.nanoHostOpening : null
+      bindNanoHostSnapshotReader((requestedRoot) =>
+        resolve(requestedRoot) === dataRoot ? boundV2 : null
       );
     }
   }
@@ -946,12 +901,7 @@ export async function prepareNanoHostOwner(
 export async function settlePreparedNanoHostImage(
   coreDb: CoreDb | undefined,
   storage: NanoHostAppStorage,
-  {
-    settlement,
-    target,
-    acquisitionDecisionDigest,
-    originalExecution,
-  }: Parameters<SettleNanoHostPreparedImage>[0]
+  { settlement, target, acquisitionDecisionDigest }: Parameters<SettleNanoHostPreparedImage>[0]
 ): Promise<void> {
   if (!coreDb || storage.state !== 'ready' || storage.value.dataRoot !== resolve(coreDb.dataRoot))
     throw new WorkerImageSettlementDeferred();
@@ -966,7 +916,6 @@ export async function settlePreparedNanoHostImage(
       settlement,
       target,
       ...(acquisitionDecisionDigest === undefined ? {} : { acquisitionDecisionDigest }),
-      ...(originalExecution === undefined ? {} : { originalExecution }),
     });
   } catch (error) {
     if (error instanceof WorkerImageSettlementConflict) throw error;
@@ -1008,17 +957,8 @@ export async function prepareServerWorkOwner(
   const kernel = writer.serverWorkKernel(coreDb);
   const binding = await writer.bindServerWorkOwner(
     coreDb.dataRoot,
-    {
-      inspectServerWorkContainmentEvidence,
-      publishContainmentEvidenceHandoff,
-      readServerWorkIntent,
-      readServerWorkLocalReceipt,
-      readServerCallUsageIds,
-      readStagedServerWork,
-      isServerWorkPublished,
-    },
-    { inspectServerWork: kernel.inspectServerWork, containmentEvidenceHandoff: true },
-    openServerOwnerReadConnection
+    { publishContainmentEvidenceHandoff },
+    { inspectServerWork: kernel.inspectServerWork, containmentEvidenceHandoff: true }
   );
   if (binding.state === 'unavailable') return binding;
 
@@ -1065,42 +1005,38 @@ type PrepareCommunicationOwner = Omit<
 /** Supplies current App authority and destination codecs without making the shared worker client import its callers. */
 export function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
   const { coreDb, mode, kernel } = input;
-  return getControlStoreWorkerClient().bindCommunicationOwner(
-    {
-      coreDb,
-      ...(kernel ? { kernel } : {}),
-      dependencies: {
-        observeAuthority: ({ userId, actor }) => {
-          if (
-            !isCanonicalUserActive(coreDb, userId) ||
-            (mode === 'local' && getLocalUserId(coreDb) !== userId) ||
-            (actor &&
-              (actor.userId !== userId ||
-                !isUsablePresentedCredential(coreDb, actor) ||
-                evaluateOwnedUserOperation(coreDb, actor, userId, 'api.call', true).effect !==
-                  'allow'))
-          )
-            throw new OperationError(
-              'channel_authority_unavailable',
-              'Current authority unavailable.',
-              403
-            );
-          const administratorAtEvent =
-            actor && isDeploymentAdminActor(actor)
-              ? evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true)
-                  .effect === 'allow'
-              : isCurrentServerPolicyAuthor(coreDb, userId);
-          return { userId, administratorAtEvent };
-        },
-        createCommunicationDiscord,
-        readPendingPairingAuditInDb,
-        relayNextPairingAudit,
-        CommunicationWriterCommandSchema,
-        CommunicationWriterReplySchema,
+  return getControlStoreWorkerClient().bindCommunicationOwner({
+    coreDb,
+    ...(kernel ? { kernel } : {}),
+    dependencies: {
+      observeAuthority: ({ userId, actor }) => {
+        if (
+          !isCanonicalUserActive(coreDb, userId) ||
+          (mode === 'local' && getLocalUserId(coreDb) !== userId) ||
+          (actor &&
+            (actor.userId !== userId ||
+              !isUsablePresentedCredential(coreDb, actor) ||
+              evaluateOwnedUserOperation(coreDb, actor, userId, 'api.call', true).effect !==
+                'allow'))
+        )
+          throw new OperationError(
+            'channel_authority_unavailable',
+            'Current authority unavailable.',
+            403
+          );
+        const administratorAtEvent =
+          actor && isDeploymentAdminActor(actor)
+            ? evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true)
+                .effect === 'allow'
+            : isCurrentServerPolicyAuthor(coreDb, userId);
+        return { userId, administratorAtEvent };
       },
+      createCommunicationDiscord,
+      relayNextPairingAudit,
+      CommunicationWriterCommandSchema,
+      CommunicationWriterReplySchema,
     },
-    openServerOwnerReadConnection
-  );
+  });
 }
 
 /**
@@ -1134,8 +1070,10 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     reason: 'missing',
   } as const;
   const nanoHostStorage = options.nanoHostStorage ?? missingNanoHostStorage;
-  const readNanoHostEnvironment: AdmittedNanoHostTransportStorage['owner']['read'] =
-    nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner.read : () => nanoHostStorage;
+  const readNanoHostEnvironment: AdmittedNanoHostTransportStorage['owner']['readSnapshot'] =
+    nanoHostStorage.state === 'ready'
+      ? nanoHostStorage.value.owner.readSnapshot
+      : async () => nanoHostStorage;
   if (options.automationStore && options.automationStore.coreDb !== options.coreDb)
     throw new Error(
       'Recurring schedules require the application Core database and Workspace mutation fence.'
@@ -1550,14 +1488,10 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     return workerEnvironmentRuntimeEffects.settleDeletedWorkspaceVolume({
       workspaceId,
       storageRef,
-      readBinding: () => {
-        const result = owner.read((sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }));
+      readEvidence: async () => {
+        const result = await owner.readSnapshot('nanohost.deletion-volume', [storageRef]);
         if (result.state !== 'ready') throw new Error('W8 Volume owner is unavailable.');
         return result.value;
-      },
-      readTarget: (runtimeTargetId) => {
-        const result = owner.readRuntimeTarget(runtimeTargetId);
-        return result.state === 'ready' ? result.value : null;
       },
       settle: (binding, outcome) =>
         owner.workerStorageBinding({
@@ -1617,7 +1551,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             workId,
             authorize,
           }) {
-            if (!authorize()) throw new Error('Worker image authorization changed.');
+            if (!(await authorize())) throw new Error('Worker image authorization changed.');
             await imageExchange.admitImageObject({
               objectId,
               operation,
@@ -1725,37 +1659,35 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             const { actor, replaceNow, affectedStorage, residentMembers, requestId, target } =
               input;
             const coreDb = options.coreDb!;
-            const readResidentBinding = (storageRef: string) => {
+            if (affectedStorage.length !== 1)
+              throw new Error('Resident storage group is unavailable.');
+            const expected = affectedStorage[0]!;
+            const requireAuthority = async () => {
               const read =
                 nanoHostStorage.state === 'ready'
-                  ? nanoHostStorage.value.owner.read((sqlite) =>
-                      getWorkerStorageBinding({ sqlite }, { storageRef })
-                    )
+                  ? await nanoHostStorage.value.owner.readSnapshot('nanohost.resident-placement', [
+                      expected.storageRef,
+                    ])
                   : nanoHostStorage;
               if (read.state !== 'ready')
                 throw new WorkerEnvironmentOperationError(
                   'recovery_required',
                   'NanoHost resident storage requires recovery.'
                 );
-              return read.value;
-            };
-            const requireAuthority = () => {
               workerEnvironmentPreparation.readResolved({ actor }, input.resolvedCandidate);
-              for (const ref of affectedStorage) {
-                const binding = readResidentBinding(ref.storageRef);
-                if (
-                  !binding ||
-                  !binding.contributors.every(
-                    (contributor) =>
-                      contributor.workspaceId === replaceNow.workspaceId &&
-                      contributor.responsibleUserId === actor.userId &&
-                      workspaceIdForOwner(
-                        sharedStore.getThread(contributor.workspaceId, contributor.threadId).owner
-                      ) === replaceNow.workspaceId
-                  )
+              const { binding } = read.value;
+              if (
+                !binding ||
+                !binding.contributors.every(
+                  (contributor) =>
+                    contributor.workspaceId === replaceNow.workspaceId &&
+                    contributor.responsibleUserId === actor.userId &&
+                    workspaceIdForOwner(
+                      sharedStore.getThread(contributor.workspaceId, contributor.threadId).owner
+                    ) === replaceNow.workspaceId
                 )
-                  throw new Error('Worker source audience changed.');
-              }
+              )
+                throw new Error('Worker source audience changed.');
               requireAdministratorOperation(coreDb, actor, 'workspace.configure');
               if (
                 !isWorkspaceOperationAuthorized(coreDb, actor, replaceNow.workspaceId, {
@@ -1765,17 +1697,14 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 })
               )
                 throw new Error('Worker environment authority changed.');
+              return { binding, placement: read.value.placement };
             };
-            requireAuthority();
-            if (affectedStorage.length !== 1)
-              throw new Error('Resident storage group is unavailable.');
-            const expected = affectedStorage[0]!;
-            const before = readResidentBinding(expected.storageRef);
+            const { binding: before } = await requireAuthority();
             if (!before || before.revision !== expected.expectedRevision)
               throw new Error('Worker storage changed.');
             for (const member of residentMembers) {
               if (!member.turnId) continue;
-              requireAuthority();
+              await requireAuthority();
               const turn = sharedStore.getTurn(
                 replaceNow.workspaceId,
                 member.threadId,
@@ -1800,8 +1729,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 throw new Error('Worker still requires human intervention.');
               await markSchedulerAttemptForTerminalTurn(coreDb, terminal);
             }
-            requireAuthority();
-            const released = readResidentBinding(before.storageRef);
+            const { binding: released } = await requireAuthority();
             if (
               !released ||
               released.scopeDigest !== before.scopeDigest ||
@@ -1850,32 +1778,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                 },
               }).catch(reject);
             });
-            requireAuthority();
-            const after = readResidentBinding(before.storageRef);
+            const { binding: after, placement } = await requireAuthority();
             const image = workerEnvironmentPreparation.readResolved(
               { actor },
               input.resolvedCandidate
             ).resolved.image;
-            const sandboxBindingRef = after?.currentSandboxBindingRef;
-            const sandbox =
-              sandboxBindingRef && nanoHostStorage.state === 'ready'
-                ? nanoHostStorage.value.owner.read(
-                    (sqlite) =>
-                      sqlite
-                        .prepare(
-                          'SELECT image_digest AS imageDigest, health_state AS health, cleanup_state AS cleanup FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
-                        )
-                        .get(sandboxBindingRef) as
-                        | { imageDigest: string; health: string; cleanup: string }
-                        | undefined
-                  )
-                : undefined;
-            if (sandbox?.state === 'unavailable')
-              throw new WorkerEnvironmentOperationError(
-                'recovery_required',
-                'NanoHost replacement evidence requires recovery.'
-              );
-            const placement = sandbox?.value;
             const disposition =
               after?.state === 'attached' &&
               after.attachmentGeneration > before.attachmentGeneration &&
@@ -2809,10 +2716,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
 
   let channelServices: ChannelServices | undefined;
   const communicationStorage = options.communicationStorage;
-  const readNanoHostTarget =
-    nanoHostStorage.state === 'ready'
-      ? nanoHostStorage.value.owner.readRuntimeTarget
-      : () => nanoHostStorage;
+
   const readNanoHostTargetAsync =
     nanoHostStorage.state === 'ready' && nanoHostStorage.value.v2
       ? (targetId: string, signal?: AbortSignal) =>
@@ -2968,7 +2872,6 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
 
   registerNanoHostTransportAdmissionRoutes({
     app,
-    coreDb: options.coreDb,
     nativeStorage: nanoHostStorage,
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     sessionAuthority: nanohostTransportSessionAuthority,
@@ -3745,7 +3648,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
-    readNanoHostTarget,
+
     ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
@@ -3814,7 +3717,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
-    readNanoHostTarget,
+
     ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),

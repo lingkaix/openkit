@@ -63,17 +63,14 @@ async function issueTransportToken(
 }
 
 describe('NanoHost transport production admission', () => {
-  it('reports an unavailable admitted owner without verifying a token or allocating a generation', async () => {
-    const unavailable = {
-      state: 'unavailable',
-      owner: 'nanohost',
-      reason: 'recovery-required',
-    } as const;
+  it('submits no command and allocates no generation for malformed admission input', async () => {
     const owner = {
-      read: vi.fn(() => unavailable),
       transport: vi.fn(),
       harnessLifecycle: vi.fn(),
       transitionRuntimeTarget: vi.fn(),
+      allocateTransportConnection: vi.fn(),
+      readSnapshot: vi.fn(),
+      readIngressSealed: vi.fn(),
     };
     const kernel = {
       reserveHolderIntent: vi.fn(),
@@ -83,7 +80,89 @@ describe('NanoHost transport production admission', () => {
     const app = new Hono<{ Variables: AuthVariables }>();
     registerNanoHostTransportAdmissionRoutes({
       app,
-      coreDb: undefined,
+      nativeStorage: { state: 'ready', value: { owner, kernel } },
+      sessionAuthority: createNanoHostTransportSessionAuthority(),
+    });
+    const response = await app.request('/api/nanohost/transport/session/admit', {
+      method: 'POST',
+      headers: { authorization: 'Bearer malformed', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(response.status).toBe(401);
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'nanohost_transport_admission_unauthorized',
+    });
+    expect(owner.transport).not.toHaveBeenCalled();
+    expect(owner.transitionRuntimeTarget).not.toHaveBeenCalled();
+    expect(owner.allocateTransportConnection).not.toHaveBeenCalled();
+  });
+
+  it('reports an unavailable admitted owner without verifying a token or allocating a generation', async () => {
+    const owner = {
+      transport: vi.fn(),
+      harnessLifecycle: vi.fn(),
+      transitionRuntimeTarget: vi.fn(),
+      allocateTransportConnection: vi.fn(),
+      readSnapshot: vi.fn(),
+      readIngressSealed: vi.fn(),
+    };
+    const kernel = {
+      reserveHolderIntent: vi.fn(),
+      fenceNanoHostEpoch: vi.fn(),
+      inspectNanoHostEpochFence: vi.fn(),
+    };
+    const app = new Hono<{ Variables: AuthVariables }>();
+    const nativeStorage = new Proxy(
+      {
+        state: 'unavailable' as const,
+        owner: 'nanohost' as const,
+        reason: 'recovery-required' as const,
+      },
+      {
+        get(target, key, receiver) {
+          if (key === 'value') return { owner, kernel };
+          return Reflect.get(target, key, receiver);
+        },
+      }
+    );
+    registerNanoHostTransportAdmissionRoutes({
+      app,
+      nativeStorage,
+      sessionAuthority: createNanoHostTransportSessionAuthority(),
+    });
+    const response = await app.request('/api/nanohost/transport/session/admit', {
+      method: 'POST',
+      headers: { authorization: 'Bearer okt_fixture', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'nanohost_transport_storage_unavailable',
+    });
+    expect(owner.transport).not.toHaveBeenCalled();
+    expect(owner.transitionRuntimeTarget).not.toHaveBeenCalled();
+    expect(owner.allocateTransportConnection).not.toHaveBeenCalled();
+  });
+
+  it('does not allocate a generation when the first owner read fails', async () => {
+    const owner = {
+      transport: vi.fn(async () => {
+        throw new Error('owner read failed');
+      }),
+      harnessLifecycle: vi.fn(),
+      transitionRuntimeTarget: vi.fn(),
+      allocateTransportConnection: vi.fn(),
+      readSnapshot: vi.fn(),
+      readIngressSealed: vi.fn(),
+    };
+    const kernel = {
+      reserveHolderIntent: vi.fn(),
+      fenceNanoHostEpoch: vi.fn(),
+      inspectNanoHostEpochFence: vi.fn(),
+    };
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostTransportAdmissionRoutes({
+      app,
       nativeStorage: { state: 'ready', value: { owner, kernel } },
       sessionAuthority: createNanoHostTransportSessionAuthority(),
     });
@@ -96,9 +175,10 @@ describe('NanoHost transport production admission', () => {
     await expect(response.json()).resolves.toMatchObject({
       code: 'nanohost_transport_storage_unavailable',
     });
-    expect(owner.read).toHaveBeenCalledOnce();
-    expect(owner.transport).not.toHaveBeenCalled();
+    expect(owner.transport).toHaveBeenCalledOnce();
+    expect(owner.readSnapshot).not.toHaveBeenCalled();
     expect(owner.transitionRuntimeTarget).not.toHaveBeenCalled();
+    expect(owner.allocateTransportConnection).not.toHaveBeenCalled();
   });
 
   it('closes only the original allocated generation when its acknowledged Token recheck is refused', async () => {

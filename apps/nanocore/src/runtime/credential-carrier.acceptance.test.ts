@@ -103,7 +103,7 @@ import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
 import {
   type ResolvedAgentEnvironmentRuntimeFileCredential,
   resolveAgentEnvironmentPackage,
-  resolveAgentEnvironmentPackageMetadata,
+  resolveAgentEnvironmentPackageMetadataAsync,
 } from './agent-environment.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { requireExecutionCredentialReceipts } from './execution-backend.js';
@@ -1972,7 +1972,7 @@ describe('typed native helper admission owner boundaries', () => {
           typeof backend.validatePackage !== 'function'
         )
           throw new Error('Actual native package validation is unavailable.');
-        const preview = resolveAgentEnvironmentPackageMetadata({
+        const preview = await resolveAgentEnvironmentPackageMetadataAsync({
           coreDb: f.coreDb,
           agentSetup: f.agentSetup,
           launchId: f.launchId,

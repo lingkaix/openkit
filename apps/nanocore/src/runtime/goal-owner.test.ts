@@ -1055,7 +1055,7 @@ describe('Proposed Plan eligibility', () => {
         expect(retainedTaskEffects(f)).toEqual(once);
         // With no Task pending, boot need not re-admit a Native writer to read retained evidence.
         expect(
-          readStoppedTestNanoHost(member.coreDb, (sqlite) =>
+          await readStoppedTestNanoHost(member.coreDb, (sqlite) =>
             readDurableOriginalCommitByKey(sqlite, member.originalKey)
           )
         ).toEqual(original);

@@ -359,7 +359,7 @@ async function createWarmSwitchFixture(
     }
   }
   const base = loadRuntimeConfig(dataRoot);
-  const snapshot = (resources: Resources): RuntimeConfigSnapshot => {
+  const snapshot = async (resources: Resources): Promise<RuntimeConfigSnapshot> => {
     const route = { providerProfileId: 'agent-openrouter', providerModel: resources.model };
     const manifest = createTestAgentSetup({
       ...(options.narrowMountedFile === 'agent' && resources.mounted === 'b'
@@ -397,7 +397,7 @@ async function createWarmSwitchFixture(
           : []),
       ],
     }).manifest;
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       admitTestNativeEnvironment({ sqlite }, manifest)
     );
     return createInMemoryRuntimeConfigSnapshot({

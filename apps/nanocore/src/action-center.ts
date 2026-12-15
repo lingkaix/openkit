@@ -21,7 +21,7 @@ import {
   type PendingRequestRecord,
   validateCanonicalLoad,
 } from './runtime/pending-requests.js';
-import { listWorkerControlRejectedEvidenceForWorkspace } from './runtime/worker-control-rejected-evidence.js';
+import type { listWorkerControlRejectedEvidenceForWorkspace } from './runtime/worker-control-rejected-evidence.js';
 import { materializeInterruptedWorkerStates } from './runtime/worker-recovery.js';
 import { listWorkspaceReconciliationRecords } from './runtime/workspace-reconciliation-records.js';
 import { listWorkspaceSyncReviews } from './runtime/workspace-sync-records.js';
@@ -80,7 +80,7 @@ export class HumanAttentionReadError extends Error {
 }
 
 /** Reads unified attention through the existing projection owner after native Workspace admission. */
-export function readHumanAttention(
+export async function readHumanAttention(
   input: BuildHumanAttentionRowsInput & {
     repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
   }
@@ -88,9 +88,19 @@ export function readHumanAttention(
   let workspaceDb: WorkspaceDb | undefined;
   try {
     input.store.getWorkspace(input.workspaceId);
+    const evidence = input.coreDb
+      ? await getControlStoreWorkerClient().readNanoHostSnapshot(
+          input.coreDb.dataRoot,
+          'nanohost.rejected-evidence',
+          [input.workspaceId]
+        )
+      : undefined;
     workspaceDb = input.coreDb ? input.repositoryWorkspaceDb(input.workspaceId) : undefined;
     return ListHumanAttentionResponseSchema.parse({
-      items: buildHumanAttentionRows({ ...input, workspaceDb }),
+      items: buildHumanAttentionRows(
+        { ...input, workspaceDb },
+        evidence?.state === 'ready' ? evidence.value : []
+      ),
     });
   } catch (error) {
     throw new HumanAttentionReadError(publishedErrorMessage(error));
@@ -105,7 +115,11 @@ export function readHumanAttention(
  * @param input Projection dependencies and workspace scope.
  * @returns Human Attention rows in deterministic creation order.
  */
-function buildHumanAttentionRows(input: BuildHumanAttentionRowsInput): HumanAttentionRow[] {
+type RejectedEvidence = ReturnType<typeof listWorkerControlRejectedEvidenceForWorkspace>;
+function buildHumanAttentionRows(
+  input: BuildHumanAttentionRowsInput,
+  evidence: RejectedEvidence
+): HumanAttentionRow[] {
   const approvalDecisionAuthorized =
     input.coreDb === undefined ||
     (input.actor !== undefined &&
@@ -122,7 +136,7 @@ function buildHumanAttentionRows(input: BuildHumanAttentionRowsInput): HumanAtte
       }));
   const rows = [
     ...(approvalDecisionAuthorized ? pendingRequestRows(input).items : []),
-    ...runtimeRows(input),
+    ...runtimeRows(input, evidence),
     ...agentReadinessRows(input.store, input.workspaceId),
     ...(reviewDecisionAuthorized ? artifactReviewRows(input) : []),
     ...durableWorkspaceReviewRows(input, reviewDecisionAuthorized),
@@ -775,7 +789,10 @@ function pendingRequestRows(input: BuildHumanAttentionRowsInput) {
  * @param input Projection dependencies and workspace scope.
  * @returns Runtime-backed rows admitted by current Workspace and Thread authority.
  */
-function runtimeRows(input: BuildHumanAttentionRowsInput): HumanAttentionRow[] {
+function runtimeRows(
+  input: BuildHumanAttentionRowsInput,
+  evidence: RejectedEvidence
+): HumanAttentionRow[] {
   if (!input.coreDb) {
     return [];
   }
@@ -783,7 +800,7 @@ function runtimeRows(input: BuildHumanAttentionRowsInput): HumanAttentionRow[] {
   return [
     ...schedulerAdmissionRows(input.coreDb, input.store, input.workspaceId, input.actor?.userId),
     ...workerControlRejectedEvidenceRows(
-      input.coreDb,
+      evidence,
       input.store,
       input.workspaceId,
       input.actor?.userId
@@ -857,24 +874,19 @@ function schedulerAdmissionRows(
 /**
  * Projects rejected worker-control evidence into product-visible attention rows.
  *
- * @param coreDb Open server-scope Core database handle.
+ * @param evidence Verified Native rejection rows.
  * @param store Request-scoped workspace store.
  * @param workspaceId Workspace id to project.
  * @param userId Authenticated viewer.
  * @returns Worker-control rejection rows.
  */
 function workerControlRejectedEvidenceRows(
-  coreDb: CoreDb,
+  evidence: RejectedEvidence,
   store: FsStore,
   workspaceId: string,
   userId: string | undefined
 ): HumanAttentionRow[] {
-  const observation = getControlStoreWorkerClient().readAdmittedNanoHost(
-    coreDb.dataRoot,
-    (sqlite) => listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId)
-  );
-  if (observation.state !== 'ready') return [];
-  return observation.value
+  return evidence
     .filter((evidence) => isThreadIdVisible(store, evidence.workspaceId, evidence.threadId, userId))
     .map((evidence) => ({
       id: `worker-control-rejection:${evidence.rejectionId}`,

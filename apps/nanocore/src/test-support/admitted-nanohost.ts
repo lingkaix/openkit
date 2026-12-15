@@ -63,23 +63,69 @@ export function currentAdmittedTestNanoHostOwner(
   return latestAdmittedOwners.get(coreDb.dataRoot);
 }
 
-/** Reads fixture evidence from the same acknowledged NanoHost generation as production. */
-export function readAdmittedTestNanoHost<Value>(
-  coreDb: CoreDb,
-  query: (sqlite: Database.Database) => Value
-): Value {
-  const result = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, query);
-  if (result.state !== 'ready') throw new Error(`NanoHost fixture read: ${result.reason}`);
-  return result.value;
+/**
+ * Confirms the admitted owner can answer a snapshot.
+ * Unavailable stays unavailable: only a ready row passes.
+ */
+export async function assertAdmittedNanoHostReady(coreDb: Pick<CoreDb, 'dataRoot'>): Promise<void> {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const ready = await owner.readSnapshot('nanohost.available', []);
+  switch (ready.state) {
+    case 'ready':
+      return;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${ready.reason}`);
+    default: {
+      const unreachable: never = ready;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
 }
 
-/** Counts durable NanoHost object blobs through the admitted test-support seam. */
-export function countAdmittedTestNanoHostObjectBlobs(coreDb: CoreDb): number {
-  return readAdmittedTestNanoHost(
-    coreDb,
-    (sqlite) =>
-      (sqlite.prepare('SELECT COUNT(*) AS c FROM nanohost_object_blobs').get() as { c: number }).c
-  );
+/**
+ * Reads one backend session through the admitted owner.
+ * A missing owner or an unready snapshot throws. A ready null is a missing row.
+ */
+export async function readAdmittedBackendSession(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  attemptId: string
+) {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.backend-session', { attemptId });
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const unreachable: never = result;
+      throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+    }
+  }
+}
+
+/**
+ * The callback reader is not an admitted owner read.
+ * A zero-argument callback is the readiness fence; callers use `assertAdmittedNanoHostReady`.
+ * A callback that needs rows needs a named snapshot.
+ */
+export function readAdmittedTestNanoHost<Value>(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  query: (sqlite: Database.Database) => Value
+): Value {
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  if (query.length === 0) {
+    throw new Error('NanoHost fixture read: await assertAdmittedNanoHostReady.');
+  }
+  throw new Error('NanoHost fixture read requires a named snapshot.');
+}
+
+/** Object-blob rows belong to Core. Count them when the test-only row-read seam is posted. */
+export function countAdmittedTestNanoHostObjectBlobs(_coreDb: CoreDb): Promise<number> {
+  return Promise.reject(new Error('Core object-blob rows wait for the test-only row-read seam.'));
 }
 
 /**
@@ -91,19 +137,36 @@ export async function readAdmittedTestNanoHostSettled<Value>(
   query: (sqlite: Database.Database) => Value
 ): Promise<Value> {
   for (let attempt = 0; ; attempt += 1) {
-    const result = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, query);
-    if (result.state === 'ready') return result.value;
-    if (attempt >= 1000) throw new Error(`NanoHost fixture read: ${result.reason}`);
+    const owner = currentAdmittedTestNanoHostOwner(coreDb);
+    if (owner) {
+      const ready = await owner.readSnapshot('nanohost.available', []);
+      if (ready.state === 'ready') {
+        if (query.length === 0) {
+          const fence = query as (connection?: Database.Database) => Value;
+          return fence();
+        }
+        throw new Error('NanoHost fixture read requires a named snapshot.');
+      }
+      if (attempt >= 1000) {
+        if (ready.state === 'unavailable') {
+          throw new Error(`NanoHost fixture read: ${ready.reason}`);
+        }
+        const unreachable: never = ready;
+        throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
+      }
+    } else if (attempt >= 1000) {
+      throw new Error('NanoHost fixture read: missing');
+    }
     await delay(5);
   }
 }
 
 /** Changes fixture bytes while the test owns an admitted NanoHost opening and has paused its writers. */
-export function mutateAdmittedTestNanoHost<Value>(
+export async function mutateAdmittedTestNanoHost<Value>(
   coreDb: CoreDb,
   mutate: (sqlite: Database.Database) => Value
-): Value {
-  readAdmittedTestNanoHost(coreDb, () => undefined);
+): Promise<Value> {
+  await assertAdmittedNanoHostReady(coreDb);
   const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
     fileMustExist: true,
   });
@@ -115,11 +178,11 @@ export function mutateAdmittedTestNanoHost<Value>(
 }
 
 /** Changes only the original storage revision for the inspection use-site control. */
-export function bumpAdmittedTestStorageRevision(
+export async function bumpAdmittedTestStorageRevision(
   coreDb: CoreDb,
   { storageRef, revision }: { storageRef: string; revision: number }
-): number {
-  return mutateAdmittedTestNanoHost(
+): Promise<number> {
+  return await mutateAdmittedTestNanoHost(
     coreDb,
     (sqlite) =>
       sqlite
@@ -130,13 +193,13 @@ export function bumpAdmittedTestStorageRevision(
   );
 }
 
-function openStoppedTestNanoHost(coreDb: Pick<CoreDb, 'dataRoot'>) {
-  // A stopped root has no admitted generation; refuse to bypass a running owner.
-  const opening = getControlStoreWorkerClient().readAdmittedNanoHost(
-    coreDb.dataRoot,
-    () => undefined
-  );
-  if (opening.state === 'ready') throw new Error('NanoHost fixture root is not stopped.');
+async function openStoppedTestNanoHost(coreDb: Pick<CoreDb, 'dataRoot'>) {
+  // A ready snapshot is a live owner. Unavailable is not a ready opening, so the stopped file remains readable.
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (owner) {
+    const opening = await owner.readSnapshot('nanohost.available', []);
+    if (opening.state === 'ready') throw new Error('NanoHost fixture root is not stopped.');
+  }
   return new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), { fileMustExist: true });
 }
 
@@ -144,11 +207,11 @@ function openStoppedTestNanoHost(coreDb: Pick<CoreDb, 'dataRoot'>) {
  * Reads the NanoHost file of a stopped fixture root (after its owner stopped, before a restart reopens it).
  * After K8 this evidence lives only in the NanoHost file, which a stopped root has not opened.
  */
-export function readStoppedTestNanoHost<Value>(
+export async function readStoppedTestNanoHost<Value>(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   query: (sqlite: Database.Database) => Value
-): Value {
-  const sqlite = openStoppedTestNanoHost(coreDb);
+): Promise<Value> {
+  const sqlite = await openStoppedTestNanoHost(coreDb);
   try {
     return sqlite.transaction(query).deferred(sqlite);
   } finally {
@@ -157,11 +220,11 @@ export function readStoppedTestNanoHost<Value>(
 }
 
 /** Changes the NanoHost bytes of a stopped fixture root: the deliberate at-rest fault of a stopped owner. */
-export function mutateStoppedTestNanoHost<Value>(
+export async function mutateStoppedTestNanoHost<Value>(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   mutate: (sqlite: Database.Database) => Value
-): Value {
-  const sqlite = openStoppedTestNanoHost(coreDb);
+): Promise<Value> {
+  const sqlite = await openStoppedTestNanoHost(coreDb);
   try {
     return sqlite.transaction(mutate).immediate(sqlite);
   } finally {
@@ -175,7 +238,7 @@ export async function seedAdmittedTestNanoHost(
   seed: (sqlite: Database.Database) => void
 ) {
   const storage = await openAdmittedTestNanoHost(coreDb);
-  mutateAdmittedTestNanoHost(coreDb, seed);
+  await mutateAdmittedTestNanoHost(coreDb, seed);
   return storage;
 }
 
@@ -212,7 +275,7 @@ export function testWorkerExecutorNanoHostJoins(storage: {
 }) {
   const joins = testNanoHostRecoveryJoins(storage);
   return {
-    readNanoHostEnvironment: (read) => storage.value.owner.read(read),
+    readNanoHostEnvironment: storage.value.owner.readSnapshot,
     admitNanoHostSubmission: joins.admitSubmission,
     commitNanoHostCloseout: joins.commitCloseout,
     releaseTerminalScopes: joins.releaseTerminalScopes,

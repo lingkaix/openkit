@@ -14,6 +14,7 @@ import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-rec
 import {
   bindNanoHostWorkerRoutes,
   getWorkerBackendSession,
+  getWorkerBackendSessionByPackage,
   listWorkerBackendSessions,
   markWorkerBackendWorkspaceHandoffComplete,
   readNanoHostSubmissionPlacement,
@@ -25,7 +26,6 @@ import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
-import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 
 const migrationsFolder = fileURLToPath(
@@ -197,19 +197,10 @@ it('reopens exact NanoHost backend sessions and records cleanup and handoff inde
   sqlite.close();
   sqlite = new Database(path, { fileMustExist: true, readonly: true });
   expect(listWorkerBackendSessions({ sqlite })).toStrictEqual(settled);
-  const observations = createNanoHostCoreReads({
-    read: (query) => ({ state: 'ready', value: query(sqlite) }),
-  });
-  expect(observations.readBackendSession({ attemptId: original.attemptId })).toStrictEqual({
-    state: 'ready',
-    value: handedOff,
-  });
-  expect(
-    observations.readBackendSession({ packageSnapshotId: sibling.packageSnapshotId })
-  ).toStrictEqual({
-    state: 'ready',
-    value: siblingCleaned,
-  });
+  expect(getWorkerBackendSession({ sqlite }, original.attemptId)).toStrictEqual(handedOff);
+  expect(getWorkerBackendSessionByPackage({ sqlite }, sibling.packageSnapshotId)).toStrictEqual(
+    siblingCleaned
+  );
 });
 
 it('matches only the original materialized RuntimeTarget generation for a first Core submit grant and retains its exact routes', () => {

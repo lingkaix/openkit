@@ -74,6 +74,13 @@ beforeAll(async () => {
             return null;
           }
           if(input.kind==='pump')return store.reconcileNativeHandoffOutboxInTx(db,input,hooks);
+          if(options.corruptReply){
+            const reply=JSON.parse(cursor.replyJson);
+            if(options.corruptReply==='missing Run')reply.objects=[];
+            else reply.revision++;
+            return store.applyNanoHostDesiredObjectsMutation(db,input,hooks,pin,new Date().toISOString(),
+              {...cursor,replyJson:JSON.stringify(reply)});
+          }
           const evidence=options.truncateReply
             ? {...cursor,replyJson:JSON.stringify({kind:'apply-sync',revision:JSON.parse(cursor.replyJson).revision})}
             : options.resetCursor?null:cursor;
@@ -128,6 +135,7 @@ export async function owner() {
       stalePin?: boolean;
       noImageWriter?: boolean;
       truncateReply?: boolean;
+      corruptReply?: 'missing Run' | 'unsent revision';
       resetCursor?: boolean;
       missingConnectionId?: boolean;
     } = {}

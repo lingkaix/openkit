@@ -195,7 +195,7 @@ it.each([
             return prepare.call(backend, { ...input, launchId: second.launchId });
           if (scenario === 'attachment generation changed') {
             expect(
-              mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+              await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
                 sqlite
                   .prepare(
                     'UPDATE worker_storage_bindings SET attachment_generation = attachment_generation + 1 WHERE storage_ref = ?'

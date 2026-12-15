@@ -23,6 +23,7 @@ import {
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -334,6 +335,11 @@ async function populate(coreDb: CoreDb, sandboxId = testEntityId('sbxi', 'sandbo
   return { execution, storage };
 }
 
+/** The builder has not named a Worker seam that fails one cleanup source table. */
+function failAdmittedCleanupSource(table: (typeof TABLES)[number]): Promise<void> {
+  return getCoreWriteTestSeams().failCleanupSourceTable(table);
+}
+
 /** Calls the runtime seam with trusted context and fixed public ceilings. */
 async function read(
   input: Awaited<ReturnType<typeof fixture>>,
@@ -341,27 +347,13 @@ async function read(
   maxBytes = 262144,
   unavailableTable?: (typeof TABLES)[number]
 ) {
+  if (unavailableTable) await failAdmittedCleanupSource(unavailableTable);
+  const native = nativeFixture(input.coreDb).storage.value.owner;
   const result = await readRuntimeCleanupView({
     coreDb: input.coreDb,
     nanoHostCleanupOwner: {
       state: 'ready',
-      value: {
-        read: (query) =>
-          nativeFixture(input.coreDb).storage.value.owner.read((sqlite) => {
-            if (!unavailableTable) return query(sqlite);
-            const prepare = sqlite.prepare.bind(sqlite);
-            const fault = vi.spyOn(sqlite, 'prepare').mockImplementation((sql) => {
-              if (sql.includes(unavailableTable))
-                throw new Error(`unavailable_${unavailableTable}`);
-              return prepare(sql);
-            });
-            try {
-              return query(sqlite);
-            } finally {
-              fault.mockRestore();
-            }
-          }),
-      },
+      value: { readSnapshot: native.readSnapshot.bind(native) },
     },
     actor: input.actor,
     now: new Date(NOW),
@@ -808,18 +800,7 @@ describe('administrator runtime cleanup view', () => {
   it.each(TABLES)('keeps independent source observations when %s is unavailable', async (table) => {
     const input = await fixture();
     await populate(input.coreDb);
-    const prepare = input.coreDb.sqlite.prepare.bind(input.coreDb.sqlite);
-    vi.spyOn(input.coreDb.sqlite, 'prepare').mockImplementation((sql: string) => {
-      if (table === 'scheduler_execution_attempts' && sql.includes(table))
-        throw new Error(`unavailable_${table}`);
-      return prepare(sql);
-    });
-    const result = await read(
-      input,
-      100,
-      262144,
-      table === 'scheduler_execution_attempts' ? undefined : table
-    );
+    const result = await read(input, 100, 262144, table);
     const source = SOURCES[TABLES.indexOf(table)];
     expect(result.sources.find((entry) => entry.source === source)).toEqual({
       source,
@@ -1159,10 +1140,18 @@ describe('administrator runtime cleanup view', () => {
       .run();
     writeFileSync(join(input.dataRoot, 'orphan-cleanup-canary'), PRIVATE);
     const beforeRows = rows(input.coreDb);
-    // Allocate the Native reader's WAL read mark before measuring file bytes.
-    nativeFixture(input.coreDb).storage.value.owner.read((sqlite) =>
-      sqlite.transaction(() => sqlite.prepare('SELECT count(*) FROM sqlite_master').get())()
+    const marked = await nativeFixture(input.coreDb).storage.value.owner.readSnapshot(
+      'nanohost.core-cleanup-view',
+      [
+        {
+          actor: input.actor,
+          observedAt: NOW,
+          maxEntries: 100,
+          maxBytes: 262144,
+        },
+      ]
     );
+    if (marked.state !== 'ready') throw new Error('Cleanup snapshot is unavailable.');
     const beforeFiles = files(input.dataRoot);
     input.coreDb.sqlite.pragma('query_only = ON');
     const result = await read(input);

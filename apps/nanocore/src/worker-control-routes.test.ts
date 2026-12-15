@@ -443,8 +443,9 @@ function workerControlJournal(coreDb: CoreDb) {
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).get(...args)),
       all: (...args: unknown[]) =>
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).all(...args)),
-      run: (...args: unknown[]) =>
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).run(...args)),
+      run: async (...args: unknown[]) => {
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).run(...args));
+      },
     }),
   };
 }
@@ -1184,9 +1185,9 @@ describe('worker control routes', () => {
             },
             method: 'POST',
           });
-        const restart = () => {
+        const restart = async () => {
           // Restart classification arms reconnect on the Native recovery proof, bounded by the grant.
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
               .prepare(
                 `UPDATE worker_backend_sessions SET worker_recovery_json = json_set(worker_recovery_json,
@@ -2364,16 +2365,16 @@ describe('worker control routes', () => {
       await openAdmittedTestNanoHost(coreDb);
       const gateway = new WorkerControlGateway({
         acceptedRecordRecorder: {
-          record: (input) =>
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          record: async (input) =>
+            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
               writeWorkerControlAcceptedRecord({ sqlite }, input)
             ),
         },
         createToken: () => token,
         now: () => '2026-07-15T00:00:00.000Z',
         sequenceRecorder: {
-          accept: (input) =>
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          accept: async (input) =>
+            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
               createWorkerControlSequenceRecorder({ sqlite }).accept(input)
             ),
         },
@@ -2876,7 +2877,7 @@ describe('worker control routes', () => {
       });
     const ownerCall = vi.spyOn(storage.value.owner, 'workerControlHeartbeat');
     onTestFinished(() => ownerCall.mockRestore());
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec(`
         CREATE TRIGGER reject_second_heartbeat_acceptance
         BEFORE UPDATE OF worker_recovery_json ON worker_backend_sessions
@@ -2886,7 +2887,7 @@ describe('worker control routes', () => {
       `)
     );
     const failedHeartbeatResponse = await requestHeartbeat(2);
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec('DROP TRIGGER reject_second_heartbeat_acceptance')
     );
     const failedSequence = workerControlJournal(coreDb)
@@ -4072,7 +4073,7 @@ describe('worker control routes', () => {
           ...heartbeatEnvelope(lineage, 2, 'running', 'After the fault.'),
           ...(kind === 'reconnect' ? { reconnectKey } : {}),
         };
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.exec(`
           CREATE TRIGGER reject_native_heartbeat_acceptance
           BEFORE UPDATE OF worker_recovery_json ON worker_backend_sessions
@@ -4097,7 +4098,7 @@ describe('worker control routes', () => {
           memoryBefore
         );
         expect(heartbeatRows()).toEqual([]);
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.exec('DROP TRIGGER reject_native_heartbeat_acceptance')
         );
 

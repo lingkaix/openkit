@@ -36,6 +36,7 @@ import {
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -149,7 +150,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
   ): Promise<PreparedLaunchForTurn> {
     this.prepareCalls.push({ threadId: input.turn.threadId, turnId: input.turn.id });
     const current = this.resident?.threadId === input.turn.threadId ? this.resident : undefined;
-    const resolveKey = (launchId: string) =>
+    const resolveKey = async (launchId: string) =>
       resolveSessionCompatibilityKey({
         launchId,
         coreDb: this.fixtureCore,
@@ -171,7 +172,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
       });
 
     if (current) {
-      const sessionCompatibilityKey = resolveKey(current.id);
+      const sessionCompatibilityKey = await resolveKey(current.id);
       const currentResident = { id: current.id, agentId: current.agentId };
       if (
         current.agentId === input.agentSetup.manifest.id &&
@@ -188,7 +189,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
         launchId: input.freshLaunchId,
         currentResident,
         replacementRequired: true,
-        sessionCompatibilityKey: resolveKey(input.freshLaunchId),
+        sessionCompatibilityKey: await resolveKey(input.freshLaunchId),
       };
     }
 
@@ -3818,7 +3819,7 @@ describe('scheduler dispatch loop', () => {
       );
 
       const setup = createTestAgentSetup();
-      const sessionCompatibilityKey = resolveSessionCompatibilityKey({
+      const sessionCompatibilityKey = await resolveSessionCompatibilityKey({
         launchId: testEntityId('launch', 'as_live_continuity'),
         agentSetup: setup,
         backend: { kind: 'openshell' },
@@ -4214,7 +4215,7 @@ describe('scheduler dispatch loop', () => {
           toState: 'materialized',
           observedAt,
         });
-        seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
+        await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attempt.attemptId);
         retainPreparedTestNanoHostSubmission(coreDb, {
           admission: entry,
           attemptId: attempt.attemptId,
@@ -4222,7 +4223,7 @@ describe('scheduler dispatch loop', () => {
           generation: String(target.connectionGeneration),
           observedAt,
         });
-        seedTestNanoHostWorkerLaunch(coreDb, attempt.attemptId, registration, observedAt);
+        await seedTestNanoHostWorkerLaunch(coreDb, attempt.attemptId, registration, observedAt);
         await turnExecutor.submit();
       };
       await publishTestAdmission(
@@ -4338,7 +4339,7 @@ describe('scheduler dispatch loop', () => {
         toState: 'materialized',
         observedAt,
       });
-      seedTestNanoHostCompletedWorkspaceHandoff(coreDb, lease.attemptId);
+      await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, lease.attemptId);
       retainPreparedTestNanoHostSubmission(coreDb, {
         admission: requireSchedulerAdmissionEntry(coreDb, lease.queueEntryId),
         attemptId: lease.attemptId,
@@ -4346,7 +4347,7 @@ describe('scheduler dispatch loop', () => {
         generation: String(target.connectionGeneration),
         observedAt,
       });
-      seedTestNanoHostWorkerLaunch(
+      await seedTestNanoHostWorkerLaunch(
         coreDb,
         lease.attemptId,
         {
@@ -4414,13 +4415,8 @@ describe('scheduler dispatch loop', () => {
         )?.phase
       );
       expect(
-        (
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite
-              .prepare('SELECT state FROM worker_backend_sessions WHERE attempt_id = ?')
-              .get('attempt_00000000-0000-7b13-9b8b-0f01dab3ae69')
-          ) as { state: string }
-        ).state
+        (await readAdmittedBackendSession(coreDb, 'attempt_00000000-0000-7b13-9b8b-0f01dab3ae69'))
+          ?.state
       ).toBe('cleanup-pending');
     } finally {
       coreDb.sqlite.close();

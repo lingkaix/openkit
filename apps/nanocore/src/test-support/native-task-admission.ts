@@ -200,7 +200,9 @@ export async function createNativeTaskAdmissionFixture(
 ) {
   const wireCreate = options.stockCreateTransport;
   const existingStorage = wireCreate ? currentAdmittedTestNanoHostStorage(coreDb) : undefined;
-  const existingTarget = existingStorage?.owner.readRuntimeTarget('target_local');
+  const existingTarget = existingStorage?.owner.readRuntimeTarget
+    ? await existingStorage.owner.readRuntimeTarget('target_local')
+    : undefined;
   const existingReadyStorage =
     existingTarget?.state === 'ready' && existingTarget.value?.physicalEpoch
       ? existingStorage

@@ -91,7 +91,7 @@ describe('public native environment resolution', () => {
   });
   it('keeps corrupt admitted defaults distinct from missing preparation', async () => {
     const f = await fixture();
-    mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+    await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
       sqlite
         .prepare('UPDATE worker_image_settlements SET native_environment_json = ?')
         .run('{invalid-json')

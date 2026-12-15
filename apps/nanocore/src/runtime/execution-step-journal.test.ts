@@ -82,7 +82,6 @@ import { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js'
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import {
   prepareNanoHostCleanupOccurrence,
   readNanoHostPhysicalCleanupReceipt,
@@ -952,8 +951,9 @@ describe('persisted execution journal contracts', () => {
             readonly: true,
             fileMustExist: true,
           }),
-          setup: (write: (sqlite: Database.Database) => void) =>
-            mutateAdmittedTestNanoHost(f.db, write),
+          setup: async (write: (sqlite: Database.Database) => void) => {
+            await mutateAdmittedTestNanoHost(f.db, write);
+          },
         }
       : openNanoHostTestOwner();
     if (admitted) onTestFinished(() => native.sqlite.close());
@@ -1649,7 +1649,7 @@ describe('persisted execution journal contracts', () => {
       const { grant } = lease;
       // The original lease precedes this connection in the original physical Epoch.
       // Native verifies the exact Stop independently of the Core release fixture.
-      mutateAdmittedTestNanoHost(f.db, (sqlite) => {
+      await mutateAdmittedTestNanoHost(f.db, (sqlite) => {
         sqlite
           .prepare(`UPDATE nanohost_runtime_targets
           SET connection_generation=connection_generation+1
@@ -2799,9 +2799,9 @@ describe('persisted execution journal contracts', () => {
       stagingDirectoryRef: `fixture-staging-${attemptId}`,
       transientProviderInstanceId: null,
     };
-    const nativeSetup = (fn: (sqlite: Database.Database) => void) =>
-      mutateAdmittedTestNanoHost(f.db, fn);
-    nativeSetup((sqlite) => {
+    const nativeSetup = async (fn: (sqlite: Database.Database) => void) =>
+      await mutateAdmittedTestNanoHost(f.db, fn);
+    await nativeSetup((sqlite) => {
       sqlite
         .prepare(
           'UPDATE worker_backend_sessions SET backend_session_id = ?, original_placement_json = ? WHERE attempt_id = ?'
@@ -3181,7 +3181,7 @@ describe('persisted execution journal contracts', () => {
     >(async () => {});
     const reconciler = new ExecutionReconciler({
       coreDb: f.db,
-      nanoHost: createNanoHostCoreReads(native.storage.owner),
+      nanoHost: native.storage.owner.readSnapshot,
       advanceIdleCleanup: advance,
     });
     await reconciler.runOnce();
@@ -3380,7 +3380,14 @@ describe('persisted execution journal contracts', () => {
     const read = (command = input) =>
       f.db.sqlite.transaction(() =>
         requireCoreNanoHostMaterializationPreparation(f.db, command, {
-          nanoHost: createNanoHostCoreReads(native.storage.owner),
+          nanoHost: {
+            readTarget(targetId: string) {
+              return {
+                state: 'ready' as const,
+                value: getNanoHostRuntimeTarget({ sqlite: native.sqlite }, targetId),
+              };
+            },
+          },
           readSelectedInput,
         })
       )();

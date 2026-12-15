@@ -231,7 +231,7 @@ export async function setTestBackendSessionTurn(
   turnId: string
 ): Promise<void> {
   const { mutateAdmittedTestNanoHost } = await import('./admitted-nanohost.js');
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const changed = sqlite
       .prepare('UPDATE worker_backend_sessions SET turn_id=? WHERE attempt_id=?')
       .run(turnId, attemptId);

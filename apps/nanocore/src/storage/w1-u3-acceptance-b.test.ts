@@ -827,7 +827,7 @@ it('RB04 WB3 no Native build success when the Core decision is missing entirely'
 
 async function pending(f: Fx) {
   const admitted = await build(f);
-  mutateAdmittedTestNanoHost(f.core, (db) =>
+  await mutateAdmittedTestNanoHost(f.core, (db) =>
     db.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'Native unavailable'); END"
     )
@@ -835,7 +835,7 @@ async function pending(f: Fx) {
   try {
     await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
   } finally {
-    mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
+    await mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
   }
   expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toMatchObject({
     resultDigest: imageDigest,

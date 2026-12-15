@@ -893,7 +893,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       launchId,
       inputRef: `aepsnap_${turn.id}_${launchId}`,
       bindingRef: `lease-binding:${turn.id}`,
-      sessionCompatibilityKey: resolveSessionCompatibilityKey(resolverInput),
+      sessionCompatibilityKey: await resolveSessionCompatibilityKey(resolverInput),
       now: () => timestamp,
     });
     // The actual reference-only producer owns these ids/version; preparation publishes no receipt.
@@ -1194,7 +1194,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       launchId: secondSessionId,
       inputRef: `aepsnap_${secondTurn.id}_${secondSessionId}`,
       bindingRef: `lease-binding:${secondTurn.id}`,
-      sessionCompatibilityKey: resolveSessionCompatibilityKey(secondResolverInput),
+      sessionCompatibilityKey: await resolveSessionCompatibilityKey(secondResolverInput),
       now: () => secondTimestamp,
     });
     const secondProviders: ResolvedAgentEnvironmentProviderCredential[] = [];

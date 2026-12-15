@@ -1,5 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { MessagePort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
@@ -77,7 +78,10 @@ import {
   matchesNativeSandboxStopReceipt,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import { readHostNativeHandoffOutboxRow } from './nanohost-desired-objects-native.js';
+import {
+  readHostNativeHandoffOutboxRow,
+  readNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';
 
 export const ALWAYS_TRUE = (): true => true;
@@ -888,15 +892,10 @@ export function enforceHostTenureInTxHelper(
     identity: string,
     read: (peerSqlite: Database.Database) => Value
   ) => Value,
-  activeConnectionState?: {
-    readonly activeByTarget: ReadonlyMap<string, HostTenureBinding>;
-    readonly revokedIds: ReadonlySet<string>;
-    /** A-3 slot authority table: `HostTenureBinding & { state: 'active' | 'closed' }`; missing, closed, or revoked = refuse. */
-    readonly slots?: ReadonlyMap<
-      string,
-      HostTenureBinding & { readonly state: 'active' | 'closed' }
-    >;
-  }
+  slots: ReadonlyMap<
+    string,
+    { readonly state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
+  >
 ): void {
   if (!request.v101) return;
   if (
@@ -983,75 +982,28 @@ export function enforceHostTenureInTxHelper(
       }
     }
     if (discipline === 'current-ready-and-connection' && expected !== null) {
-      if (activeConnectionState?.slots !== undefined) {
-        if (activeConnectionState.revokedIds.has(expected.connectionId)) {
-          throw new HostTenureCheckRefusalError(
-            'connection_revoked',
-            `Host connection ${expected.connectionId} has been revoked.`
-          );
-        }
-        const slot = activeConnectionState.slots.get(expected.connectionId);
-        if (!slot) {
-          throw new HostTenureCheckRefusalError(
-            'connection_revoked',
-            `Host connection slot ${expected.connectionId} is missing.`
-          );
-        }
-        if (slot.state === 'closed') {
-          throw new HostTenureCheckRefusalError(
-            'connection_revoked',
-            `Host connection slot ${expected.connectionId} is closed.`
-          );
-        }
-        if (
-          slot.targetId !== expected.targetId ||
-          slot.deploymentId !== expected.deploymentId ||
-          slot.identityId !== expected.identityId ||
-          slot.physicalEpoch !== expected.physicalEpoch ||
-          slot.connectionGeneration !== expected.connectionGeneration ||
-          slot.receiptStoreId !== expected.receiptStoreId ||
-          slot.connectionId !== expected.connectionId
-        ) {
-          throw new HostTenureCheckRefusalError(
-            'tenure_mismatch',
-            `Host connection ${expected.connectionId} binding disagrees with issued slot binding.`
-          );
-        }
-        if (
-          current &&
-          slot.targetId === current.targetId &&
-          slot.connectionGeneration === current.connectionGeneration &&
-          slot.physicalEpoch === current.physicalEpoch
-        ) {
-          current = { ...current, activeConnectionId: slot.connectionId };
-        }
-      } else {
-        if (activeConnectionState?.revokedIds.has(expected.connectionId)) {
-          throw new HostTenureCheckRefusalError(
-            'connection_revoked',
-            `Host connection ${expected.connectionId} has been revoked.`
-          );
-        }
-        if (current && activeConnectionState) {
-          const active = activeConnectionState.activeByTarget.get(current.targetId);
-          if (
-            active &&
-            active.connectionGeneration === current.connectionGeneration &&
-            active.physicalEpoch === current.physicalEpoch
-          ) {
-            current = { ...current, activeConnectionId: active.connectionId };
-          }
-        }
+      const slot = slots.get(expected.connectionId);
+      if (!slot || slot.state !== 'active') {
+        throw new HostTenureCheckRefusalError(
+          'connection_revoked',
+          'Host connection slot is missing or closed.'
+        );
       }
-    } else if (current && activeConnectionState) {
-      const active = activeConnectionState.activeByTarget.get(current.targetId);
+      const issued = slot.issuedBinding;
       if (
-        active &&
-        active.connectionGeneration === current.connectionGeneration &&
-        active.physicalEpoch === current.physicalEpoch
-      ) {
-        current = { ...current, activeConnectionId: active.connectionId };
-      }
+        issued.connectionId !== expected.connectionId ||
+        issued.targetId !== expected.targetId ||
+        issued.deploymentId !== expected.deploymentId ||
+        issued.identityId !== expected.identityId ||
+        issued.physicalEpoch !== expected.physicalEpoch ||
+        issued.connectionGeneration !== expected.connectionGeneration ||
+        issued.receiptStoreId !== expected.receiptStoreId
+      )
+        throw new HostTenureCheckRefusalError(
+          'tenure_mismatch',
+          'Host connection binding disagrees with the issued slot.'
+        );
+      if (current) current = { ...current, activeConnectionId: issued.connectionId };
     }
   }
   const tableVerdict = CORE_WRITE_PERMISSION_TABLE[mutationKey].evaluate({
@@ -1515,7 +1467,11 @@ function verifyCommittedCoreImageAcquireStep(
     LIMIT 1
   `);
   if (!rootRow) return false;
-  if (rootRow.definitionVersion !== CORE_IMAGE_ACQUIRE_DEFINITION || rootRow.phase !== 'closed') {
+  if (
+    rootRow.definitionVersion !== CORE_IMAGE_ACQUIRE_DEFINITION ||
+    (rootRow.phase !== 'closed' &&
+      !(input.expectedOutcome === 'failure' && rootRow.phase === 'closing'))
+  ) {
     return false;
   }
   try {
@@ -1599,7 +1555,22 @@ export function isCoreCommittedImageHandoffValid(
       settlement.requestId,
       'image-prepared'
     );
-    if (outbox === null) return false;
+    if (!outbox || outbox.state !== 'pending') return false;
+    const desired = readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId);
+    if (desired?.kind !== 'image' || !desired.settlementMeta) return false;
+    const meta = desired.settlementMeta;
+    if (
+      meta.operation !== settlement.operation ||
+      meta.authoredArtifactId !== settlement.authoredArtifactId ||
+      meta.authoredArtifactVersion !== settlement.authoredArtifactVersion ||
+      meta.authoredContentDigest !== settlement.authoredContentDigest ||
+      meta.inputDigest !== settlement.inputDigest ||
+      !isDeepStrictEqual(
+        meta.originalExecutionRef ?? null,
+        outbox.projection.originalExecutionRef ?? null
+      )
+    )
+      return false;
     if (outbox.originalKey !== settlement.requestId || outbox.resultDigest !== expectedDigest) {
       return false;
     }
@@ -1625,7 +1596,12 @@ export function isCoreCommittedImageHandoffValid(
     if (rawRef === undefined || rawRef === null) {
       return proj.acquisitionDecisionDigest === undefined;
     }
-    if (typeof rawRef !== 'object' || Array.isArray(rawRef)) return false;
+    if (
+      settlement.operation !== 'image.acquire' ||
+      typeof rawRef !== 'object' ||
+      Array.isArray(rawRef)
+    )
+      return false;
     const refRecord = rawRef as Record<string, unknown>;
     const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
     if (

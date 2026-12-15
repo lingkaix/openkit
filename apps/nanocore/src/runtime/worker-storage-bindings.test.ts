@@ -228,7 +228,7 @@ async function admitAttachmentFixture(
   input: { workspaceId: string; threadId: string; responsibleUserId: string }
 ) {
   const { value } = await openAdmittedTestNanoHost(coreDb);
-  const target = value.owner.readRuntimeTarget('target_1');
+  const target = await value.owner.readRuntimeTarget('target_1');
   if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
   const ownerUserId = ensureLocalUser(coreDb);
   const contributors = [
@@ -269,7 +269,7 @@ async function admitAttachmentFixture(
   const owner: AdmittedWorkerStorageAttachment = {
     attemptId: attempt.attemptId,
     target: target.value,
-    read: value.owner.read,
+    readSnapshot: value.owner.readSnapshot,
     write: value.owner.writeStorageAttachment,
     authorizeContributor: allowContributor,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
@@ -695,14 +695,14 @@ describe('Worker storage bindings', () => {
       await shutdownControlStoreWorkerClient();
       throw new ControlStoreWorkerError('unavailable', 'unknown');
     });
-    const read = vi.fn<typeof owner.read>(() => {
+    const readSnapshot = vi.fn<typeof owner.readSnapshot>(async () => {
       throw new Error('The original owner is offline.');
     });
     const [outcome] = await Promise.allSettled([
-      createAndReserveWorkerStorageAttachment(coreDb, input, { ...owner, read, write }),
+      createAndReserveWorkerStorageAttachment(coreDb, input, { ...owner, readSnapshot, write }),
     ]);
     expect(write).toHaveBeenCalledTimes(1);
-    expect(read).not.toHaveBeenCalled();
+    expect(readSnapshot).not.toHaveBeenCalled();
     expect(
       independent.prepare('SELECT create_request_id FROM sandbox_runtime_records').pluck().all()
     ).toEqual([allocation.createRequestId]);
@@ -1321,7 +1321,7 @@ describe('Worker storage bindings', () => {
       });
       expect(transferred.currentWorkSlotRef).toBe(first.currentWorkSlotRef);
       expect(
-        workerStorageWorkSlotRef(
+        await workerStorageWorkSlotRef(
           {
             kind: 'selected',
             storageRef: transferred.storageRef,

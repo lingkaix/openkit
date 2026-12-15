@@ -2,7 +2,7 @@ import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { isEntityId, type NanoHostClaimedCleanupResult } from '@openkit/protocol';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
-import type { NanoHostCoreReads } from '../storage/core-write-ports.js';
+import type { NanoHostSnapshotRead } from '../storage/core-write-reads.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   hasCoreIdleCleanupConsumption,
@@ -43,11 +43,11 @@ export interface IdleCleanupSelection {
 }
 
 /** Reads the creator that keys the incarnation's idle Delete; a missing creator never falls back. */
-function readIdleCreator(
-  nanoHost: NanoHostCoreReads,
+async function readIdleCreator(
+  nanoHost: NanoHostSnapshotRead,
   session: WorkerBackendSessionRecord
-): NanoHostCreatorSession {
-  const creator = nanoHost.readCreator(session);
+): Promise<NanoHostCreatorSession> {
+  const creator = await nanoHost('nanohost.idle-creator', [session]);
   if (creator.state !== 'ready') throw new NanoHostCleanupFencePendingError();
   if (!creator.value) throw new Error('NanoHost Delete has no original Sandbox creator.');
   return creator.value;
@@ -145,7 +145,7 @@ export class ExecutionReconciler {
   constructor(
     private readonly input: {
       readonly coreDb: CoreDb;
-      readonly nanoHost?: NanoHostCoreReads;
+      readonly nanoHost?: NanoHostSnapshotRead;
       readonly advanceIdleCleanup: (selection: IdleCleanupSelection) => Promise<void>;
       /** Restart-held attempts keep their resources; no cleanup or refusal retirement starts. */
       readonly isRestartHeld?: (attemptId: string) => boolean;
@@ -170,7 +170,11 @@ export class ExecutionReconciler {
         this.invalidated = false;
         let cursor: string | null = null;
         do {
-          const page = listExecutionCandidates(this.input.coreDb, cursor, nanoHost);
+          const page = listExecutionCandidates(
+            this.input.coreDb,
+            cursor,
+            await nanoHost('nanohost.draining-residents', [cursor])
+          );
           for (const candidate of page.candidates) {
             if (this.stopped) break;
             try {
@@ -221,7 +225,7 @@ export class ExecutionReconciler {
     const nanoHost = this.input.nanoHost;
     if (this.stopped || !nanoHost) return null;
     const db = this.input.coreDb;
-    const originalSession = nanoHost.readBackendSession({
+    const originalSession = await nanoHost('nanohost.backend-session', {
       packageSnapshotId: identity.packageSnapshotId,
     });
     const session = originalSession.state === 'ready' ? originalSession.value : null;
@@ -241,7 +245,7 @@ export class ExecutionReconciler {
       throw new Error('Idle cleanup join has no exact retained backend owner.');
     let deleted: NonNullable<ReturnType<typeof readConsumedIdleDelete>> | undefined;
     let residentBinding: string | undefined;
-    const creator = readIdleCreator(nanoHost, session);
+    const creator = await readIdleCreator(nanoHost, session);
     for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
       const request =
         operation === 'bridge.close'
@@ -280,7 +284,7 @@ export class ExecutionReconciler {
         deleted = readConsumedIdleDelete(db, session, creator) ?? undefined;
     }
     if (residentBinding !== undefined && deleted) {
-      const stop = nanoHost.readOriginalStop(deleted.requestId);
+      const stop = await nanoHost('nanohost.idle-stop', [deleted.requestId]);
       if (
         stop.state === 'ready' &&
         stop.value?.ownerModule === 'Execution' &&
@@ -298,7 +302,7 @@ export class ExecutionReconciler {
         )
           return deleted;
       }
-      const resident = nanoHost.readResident(residentBinding);
+      const resident = await nanoHost('nanohost.idle-resident', [residentBinding]);
       if (resident.state === 'ready' && resident.value === null) return deleted;
     }
     return null;
@@ -313,7 +317,7 @@ export class ExecutionReconciler {
   /** Reinterprets exact current rows; a candidate projection is never dispatch authority. */
   private async selectIdleCleanup(
     candidate: ExecutionCandidate,
-    nanoHost: NanoHostCoreReads
+    nanoHost: NanoHostSnapshotRead
   ): Promise<IdleCleanupSelection | undefined> {
     const db = this.input.coreDb;
     const reader = createExecutionStepJournalReader(db, { kind: 'server' });
@@ -323,7 +327,7 @@ export class ExecutionReconciler {
     const startsRefusal = operation === 'sandbox.release-refusal';
     if (operation !== 'bridge.close' && operation !== 'sandbox.delete' && !startsRefusal) return;
     const originalSession = original.control.attemptId
-      ? nanoHost.readBackendSession({ attemptId: original.control.attemptId })
+      ? await nanoHost('nanohost.backend-session', { attemptId: original.control.attemptId })
       : null;
     const session = originalSession?.state === 'ready' ? originalSession.value : null;
     if (!session) throw new Error('Idle cleanup has no original backend anchor.');
@@ -362,7 +366,7 @@ export class ExecutionReconciler {
     )
       throw new Error('Idle cleanup selection conflicts with original authority.');
     if (!original.carriage.bindingRef) throw new NanoHostCleanupFencePendingError();
-    const observed = nanoHost.readResident(original.carriage.bindingRef);
+    const observed = await nanoHost('nanohost.idle-resident', [original.carriage.bindingRef]);
     if (observed.state !== 'ready') throw new NanoHostCleanupFencePendingError();
     const resident = observed.value;
     if (!resident) return;
@@ -391,7 +395,9 @@ export class ExecutionReconciler {
       originPhysicalEpoch: session.originPhysicalEpoch,
       sandboxBindingRef: resident.binding,
     };
-    const currentTarget = nanoHost.readTarget(session.runtimeTargetId);
+    const currentTarget = await nanoHost('nanohost.runtime-target', {
+      targetId: session.runtimeTargetId,
+    });
     if (currentTarget.state !== 'ready' || !currentTarget.value)
       throw new NanoHostCleanupFencePendingError();
     const target = currentTarget.value;
@@ -407,7 +413,7 @@ export class ExecutionReconciler {
     if (target.physicalEpoch !== session.originPhysicalEpoch)
       throw new NanoHostCleanupFencePendingError();
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
-    const creator = readIdleCreator(nanoHost, session);
+    const creator = await readIdleCreator(nanoHost, session);
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
       if (operation === 'sandbox.delete') {

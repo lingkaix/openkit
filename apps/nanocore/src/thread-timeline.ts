@@ -32,6 +32,7 @@ import type {
   ControlThreadTurnSnapshot,
   ThreadItemPosition,
 } from './storage/control-store-product-records.js';
+import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import type { ThreadTimelineSnapshot } from './storage/workspace-file-records.js';
 import { readThreadReceiptMembership, receiptMessageItemIds } from './thread-read-state.js';
@@ -83,6 +84,9 @@ export interface ThreadTimelineReadInput {
   /** Request-local witnesses for the final current-source admission join; never reused by another read. */
   readonly onSourceAdmissionCheck?: (recheck: () => boolean) => void;
   readonly input: ThreadTimelineInput;
+  readonly steerEvidence?:
+    | import('./storage/core-write-reads.js').CoreWriteReadQueryMap['nanohost.steer-evidence']['result']
+    | undefined;
 }
 
 function missing(): never {
@@ -167,6 +171,7 @@ export function projectTimelineItem(
         : null,
     steer: readTaskSteerState(owner.store, owner.input.workspaceId, owner.input.threadId, item, {
       coreDb: owner.coreDb,
+      evidence: owner.steerEvidence,
       inputHash:
         item.type === 'user-message' &&
         item.actor.kind === 'user' &&
@@ -332,20 +337,22 @@ function requestAnchor(
 }
 
 /** The explicit row resolves through the existing attention owner, including response and source permissions. */
-function attentionAnchor(
+async function attentionAnchor(
   owner: ThreadTimelineReadInput
-): { turnId: string; itemId?: string } | undefined {
+): Promise<{ turnId: string; itemId?: string } | undefined> {
   const anchor = owner.input.anchor;
   if (anchor?.kind !== 'attention') return undefined;
   if (!owner.repositoryWorkspaceDb) return missing();
-  const row = readHumanAttention({
-    store: owner.store,
-    coreDb: owner.coreDb,
-    workspaceId: owner.input.workspaceId,
-    actor: owner.actor,
-    administratorEligible: owner.administratorEligible,
-    repositoryWorkspaceDb: owner.repositoryWorkspaceDb,
-  }).items.find((row) => row.id === anchor.rowId && row.threadId === owner.input.threadId);
+  const row = (
+    await readHumanAttention({
+      store: owner.store,
+      coreDb: owner.coreDb,
+      workspaceId: owner.input.workspaceId,
+      actor: owner.actor,
+      administratorEligible: owner.administratorEligible,
+      repositoryWorkspaceDb: owner.repositoryWorkspaceDb,
+    })
+  ).items.find((row) => row.id === anchor.rowId && row.threadId === owner.input.threadId);
   if (!row?.turnId) return missing();
   return { turnId: row.turnId, ...(row.itemId ? { itemId: row.itemId } : {}) };
 }
@@ -709,9 +716,19 @@ function runEntry(
   return base;
 }
 
-/** The same projection steps serve synchronous internal reads and cooperative public reads. */
-function threadTimelineReadSteps(owner: ThreadTimelineReadInput) {
+/** Resolve admitted Native observations before entering the synchronous product read cut. */
+async function threadTimelineReadSteps(owner: ThreadTimelineReadInput, signal?: AbortSignal) {
   const { input } = owner;
+  const attention = await attentionAnchor(owner);
+  if (owner.coreDb && owner.inflightCommands?.get(owner.store)?.size) {
+    const snapshot = await getControlStoreWorkerClient().readNanoHostSnapshot(
+      owner.coreDb.dataRoot,
+      'nanohost.steer-evidence',
+      [input.workspaceId, input.threadId],
+      signal
+    );
+    owner = { ...owner, steerEvidence: snapshot.state === 'ready' ? snapshot.value : undefined };
+  }
   owner.store.getThread(input.workspaceId, input.threadId);
   const retained = owner.coreDb
     ? readThreadReceiptMembership({
@@ -721,7 +738,7 @@ function threadTimelineReadSteps(owner: ThreadTimelineReadInput) {
         threadId: input.threadId,
       })
     : [];
-  const addressedAttention = requestAnchor(owner) ?? attentionAnchor(owner);
+  const addressedAttention = requestAnchor(owner) ?? attention;
   return function* (
     snapshot: ThreadTimelineSnapshot
   ): Generator<void, ThreadTimelineResponse, void> {
@@ -863,9 +880,11 @@ function threadTimelineReadSteps(owner: ThreadTimelineReadInput) {
   };
 }
 
-/** Retains the existing synchronous read cut for internal callers. */
-export function readThreadTimeline(owner: ThreadTimelineReadInput): ThreadTimelineResponse {
-  const read = threadTimelineReadSteps(owner);
+/** Keep all product projection steps on one synchronous snapshot. */
+export async function readThreadTimeline(
+  owner: ThreadTimelineReadInput
+): Promise<ThreadTimelineResponse> {
+  const read = await threadTimelineReadSteps(owner);
   return owner.store.readThreadTimelineSnapshot(
     owner.input.workspaceId,
     owner.input.threadId,
@@ -880,14 +899,14 @@ export function readThreadTimeline(owner: ThreadTimelineReadInput): ThreadTimeli
 }
 
 /** Public native reads release Main between bounded projection steps on one private read cut. */
-export function readThreadTimelineCooperative(
+export async function readThreadTimelineCooperative(
   owner: ThreadTimelineReadInput,
   signal?: AbortSignal
 ): Promise<ThreadTimelineResponse> {
   return owner.store.readThreadTimelineSnapshotCooperative(
     owner.input.workspaceId,
     owner.input.threadId,
-    threadTimelineReadSteps(owner),
+    await threadTimelineReadSteps(owner, signal),
     signal
   );
 }

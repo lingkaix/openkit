@@ -43,14 +43,23 @@ export function createWorkerOperationImplementations(
   listResidentWorkers: (
     core: NonNullable<OperationInvocationDependencies['coreDb']>,
     workspaceId: string
-  ) => Resident[]
+  ) => Promise<Resident[]>
 ) {
   return {
-    'worker.list': ({ workspaceId }, context) => {
+    'worker.list': async ({ workspaceId }, context) => {
       const owner = store!;
       const actor = publicOperationActor(context);
       let workspaceDb: WorkspaceDb | undefined;
       try {
+        const residents = coreDb ? await listResidentWorkers(coreDb, workspaceId) : [];
+        if (
+          coreDb &&
+          !isWorkspaceOperationAuthorized(coreDb, actor, workspaceId, {
+            mutating: false,
+            policyOperation: 'workspace.read',
+          })
+        )
+          throw new OperationError('forbidden', 'Workspace access is no longer authorized.', 403);
         owner.getWorkspace(workspaceId);
         workspaceDb = repositoryWorkspaceDb!(workspaceId);
         const openedWorkspaceDb = workspaceDb;
@@ -65,7 +74,7 @@ export function createWorkerOperationImplementations(
         const catalogById = new Map(
           owner.getWorkspaceResources(workspaceId).agents.map((agent) => [agent.id, agent])
         );
-        const items = (coreDb ? listResidentWorkers(coreDb, workspaceId) : [])
+        const items = residents
           .flatMap((session) => {
             const threadId = session.threadId;
             if (!threadId) return [];

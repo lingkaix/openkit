@@ -1013,8 +1013,11 @@ describe('worker recovery materialization', () => {
         const reloaded = await createDemoStore({ dataRoot: f.workspaceDb.dataRoot });
         const recover = () =>
           recoverWorkerCheckpointStopReason(f.coreDb, reloaded, f.workspaceDb, f.checkpoint);
-        if (expected === 'completed' || expected === 'error') expect(recover()).toBe(expected);
-        else expect(recover).toThrow(expected);
+        if (expected === 'completed' || expected === 'error') {
+          await expect(recover()).resolves.toBe(expected);
+        } else {
+          await expect(recover()).rejects.toThrow(expected);
+        }
         expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
           launchId: f.launchId,
           packageSnapshotId: f.environmentPackage.snapshotId,
@@ -1048,9 +1051,9 @@ describe('worker recovery materialization', () => {
         expect(current.workspaceDataSourceCatalogs[0]?.catalog.sources[0]?.status).not.toBe(
           'active'
         );
-        expect(
+        await expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-        ).toBe('error');
+        ).resolves.toBe('error');
       } finally {
         await f.close();
       }
@@ -1069,9 +1072,9 @@ describe('worker recovery materialization', () => {
           readResidentWorker(sqlite, f.checkpoint)
         )
       ).toBeNull();
-      expect(
+      await expect(
         recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-      ).toBe('error');
+      ).resolves.toBe('error');
     } finally {
       await f.close();
     }
@@ -1090,9 +1093,9 @@ describe('worker recovery materialization', () => {
         packageSnapshotId: f.environmentPackage.snapshotId,
       });
       expect(f.checkpoint).toMatchObject({ stage: 'running_worker', stopReason: null });
-      expect(
+      await expect(
         recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-      ).toBe('completed');
+      ).resolves.toBe('completed');
     } finally {
       await f.close();
     }
@@ -1118,13 +1121,13 @@ describe('worker recovery materialization', () => {
             .closeoutEvents()
             .map((event) => `${event.sequence - f.publicationStart + 1}:${event.event}`)
         ).toEqual(['1:turn.completed']);
-        expect(
+        await expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-        ).toBe(stopReason);
+        ).resolves.toBe(stopReason);
         const reloaded = await createDemoStore({ dataRoot: f.workspaceDb.dataRoot });
-        expect(
+        await expect(
           recoverWorkerCheckpointStopReason(f.coreDb, reloaded, f.workspaceDb, f.checkpoint)
-        ).toBe(stopReason);
+        ).resolves.toBe(stopReason);
         expect(reloaded.getTurnEvents(f.checkpoint.turnId)).toEqual(retainedEvents);
         expect(descriptors.all(f.checkpoint.turnId)).toEqual(retainedDescriptors);
         expect(f.retainedTerminal!.readBytes().equals(f.retainedTerminal!.bytes)).toBe(true);
@@ -1143,9 +1146,9 @@ describe('worker recovery materialization', () => {
         const events = structuredClone(f.store.getTurnEvents(f.checkpoint.turnId));
         for (const event of events) event.requestId = '00000000-0000-4000-8000-000000000502';
         vi.spyOn(f.store, 'getTurnEvents').mockReturnValue(events);
-        expect(() =>
+        await expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-        ).toThrow('Worker product terminal event contradicts its command owner.');
+        ).rejects.toThrow('Worker product terminal event contradicts its command owner.');
         await verifyCloseoutConversationReceipt(f);
         await expect(
           classifyDirectTaskCheckpointAfterSchedulerRecovery({
@@ -1181,9 +1184,9 @@ describe('worker recovery materialization', () => {
         expect(f.store.getTurnEvents(f.checkpoint.turnId)[0]?.requestId).not.toBe(
           f.checkpoint.requestId
         );
-        expect(
+        await expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-        ).toBe(outcome === 'failed' ? 'error' : 'completed');
+        ).resolves.toBe(outcome === 'failed' ? 'error' : 'completed');
       } finally {
         await f.close();
       }
@@ -1210,9 +1213,9 @@ describe('worker recovery materialization', () => {
           launchId: f.launchId,
           packageSnapshotId: f.environmentPackage.snapshotId,
         });
-        expect(
+        await expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-        ).toBe(stopReason);
+        ).resolves.toBe(stopReason);
       } finally {
         await f.close();
       }
@@ -1392,9 +1395,9 @@ describe('worker recovery materialization', () => {
           break;
       }
       vi.spyOn(f.store, 'getTurnEvents').mockReturnValue(events);
-      expect(() =>
+      await expect(
         recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, checkpoint)
-      ).toThrow(expectedError);
+      ).rejects.toThrow(expectedError);
       expect(
         getWorkerCheckpoint(
           f.workspaceDb,

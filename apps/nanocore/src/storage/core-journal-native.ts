@@ -29,7 +29,7 @@ import type { Actor } from '../auth/identity.js';
 import { validatePolicyDocument } from '../policy/statements.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
-  abandonCoreImageJournal,
+  coreIdleDeleteOutcome,
   hasCoreIdleCleanupConsumption,
   isIdleDeleteReceiptFor,
   isSandboxReleaseRefusalFenced,
@@ -217,7 +217,7 @@ import {
   SECURITY_CONTAINMENT_LIMITS,
   type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
-import type { CoreWritePerCallContext, DesiredStepTransition } from './core-write-ports.js';
+import type { CoreWritePerCallContext } from './core-write-ports.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -226,7 +226,6 @@ import {
 } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js';
-import { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
 import {
   NanoHostWorkerRetirementCoveredSchema,
   nanoHostPhysicalCleanupFenceRef,
@@ -3982,6 +3981,7 @@ export function reserveCoreIdleCleanupInDb(
   db: CoreDb,
   input: IdleCleanupIntent,
   native: CoreDb['sqlite'] | undefined,
+  nativeRead: Pick<NanoHostCoreReads, 'readResident'>,
   desiredBridge: CoreJournalDesiredBridge,
   hooks: CoreJournalWorkerHooks
 ): string {
@@ -4065,9 +4065,6 @@ export function reserveCoreIdleCleanupInDb(
       input.originPhysicalEpoch,
       nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)
     ) as { id: string; drain: string } | undefined;
-  const nativeRead = createNanoHostCoreReads({
-    read: (query) => ({ state: 'ready', value: query(native) }),
-  });
   const originalDrain = refusal ? nativeRead.readResident(input.sandboxBindingRef) : undefined;
   const idleCohort =
     cleanup && resident?.drain === 'draining'
@@ -4258,23 +4255,14 @@ export function reserveCoreIdleCleanupInDb(
       if (coveredReceipt && coversAttachedStorage) {
         const written = writeExecutionJournalIntent(db, intent, input.processWitness);
         if (expectedKind === 'release') {
-          const { requestId: _ignoredReqId, ...outcome } = coveredReceipt.result;
-          const settledAt = new Date().toISOString();
-          const stepTransition: DesiredStepTransition = {
-            obligationId: intent.carriage.requestId,
-            obligationKind: 'idle-delete',
-            outcome:
-              'failureCode' in outcome
-                ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
-                : { state: 'succeeded', settledAt },
-          };
-          desiredBridge.settleIdleDelete(
+          const { state, fingerprint } = coreIdleDeleteOutcome(coveredReceipt);
+          settleCoreIdleDeleteReceipt(
             db,
-            intent,
-            outcome,
-            coveredReceipt,
-            stepTransition,
-            settleCoreIdleDeleteReceipt
+            { ...intent, control: { ...intent.control, outputRefs: [] } },
+            state,
+            fingerprint,
+            executionJournalProcessWitness(),
+            coveredReceipt
           );
         }
         return encodeExecutionJournalValue(written);
@@ -4934,13 +4922,12 @@ export function readCoreIdleDeleteScope(db: CoreDb, requestId: string): string |
 export function applyCoreIdleDeleteResult(
   db: CoreDb,
   input: ControlCoreIdleDeleteResult,
-  native: CoreDb['sqlite'],
-  desiredBridge: CoreJournalDesiredBridge
+  native: CoreDb['sqlite']
 ): 'consumed' {
   assertControlProductWriter(db.sqlite);
   if (!native.readonly || !native.inTransaction) throw new ControlProductPreconditionError();
   const { receipt } = input;
-  const { requestId, ...outcome } = receipt.result;
+  const { requestId } = receipt.result;
   const { observer } = receipt;
   const occurrence = readCoreIdleDeleteOccurrence(db, requestId);
   if (
@@ -4969,22 +4956,14 @@ export function applyCoreIdleDeleteResult(
   if (input.resultOnly)
     throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
   const intent = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
-  const settledAt = new Date().toISOString();
-  const stepTransition: DesiredStepTransition = {
-    obligationId: intent.carriage.requestId,
-    obligationKind: 'idle-delete',
-    outcome:
-      'failureCode' in outcome
-        ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
-        : { state: 'succeeded', settledAt },
-  };
-  desiredBridge.settleIdleDelete(
+  const { state, fingerprint } = coreIdleDeleteOutcome(receipt);
+  settleCoreIdleDeleteReceipt(
     db,
-    intent,
-    outcome,
-    receipt,
-    stepTransition,
-    settleCoreIdleDeleteReceipt
+    { ...intent, control: { ...intent.control, outputRefs: [] } },
+    state,
+    fingerprint,
+    executionJournalProcessWitness(),
+    receipt
   );
   return 'consumed';
 }
@@ -5085,7 +5064,7 @@ export function applyControlCoreJournal(
           hooks,
           nanoHost
         ),
-        context?.observedAt
+        context?.observedAt ?? new Date().toISOString()
       )
     );
   }
@@ -5095,17 +5074,7 @@ export function applyControlCoreJournal(
     // RB31 / WB1: When an image acquisition is already observable to Host (contactLevel >= 1),
     // local withdrawal (`accepted: false`) MUST leave the execution step `'intent'` and `settledAt: null`,
     // only advancing desired-object `want -> 'absent'`.
-    if (!alreadyObservable) {
-      const settledAt = new Date().toISOString();
-      const abandonDecision: DesiredStepTransition = {
-        obligationId: input.ref.stepId,
-        obligationKind: 'image-acquire',
-        outcome: input.accepted
-          ? { state: 'unknown', reason: 'Image acquisition outcome is unknown.', settledAt }
-          : { state: 'cancelled', reason: 'Image acquisition was not delivered.', settledAt },
-      };
-      desiredBridge.abandonCoreImage(db, input.ref, input.accepted, abandonDecision);
-    }
+    if (!alreadyObservable) desiredBridge.abandonCoreImage(db, input.ref, input.accepted);
     if (!input.accepted) {
       desiredBridge.withdrawCancelledImageDesiredObject(
         db,
@@ -5330,8 +5299,10 @@ export function applyControlCoreJournal(
     );
     return null;
   }
-  if (input.kind === 'idle-intent')
-    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, desiredBridge, hooks);
+  if (input.kind === 'idle-intent') {
+    if (!nanoHost) throw new CoreJournalRefusal('Idle cleanup requires the pinned Native reader.');
+    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, nanoHost, desiredBridge, hooks);
+  }
   throw new CoreJournalRefusal('Unknown Core journal operation.');
 }
 

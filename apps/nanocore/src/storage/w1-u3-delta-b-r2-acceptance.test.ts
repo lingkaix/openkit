@@ -432,7 +432,7 @@ async function checkForeignStop(explicitStop: boolean) {
   );
   refusal.pending();
   refusal.release();
-  mutateAdmittedTestNanoHost(f.core, (db) => setTestNanoHostSandboxSlots(db, targetId, 5));
+  await mutateAdmittedTestNanoHost(f.core, (db) => setTestNanoHostSandboxSlots(db, targetId, 5));
   await publishCoreJournal(f.core, {
     kind: 'idle-settle',
     intentJson: encodeExecutionJournalValue(intent),

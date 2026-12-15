@@ -24,7 +24,10 @@ import {
   createSchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -77,6 +80,32 @@ function fixture(label: string, backendId = 'nanohost') {
   });
   db.sqlite.pragma('query_only = ON');
   return { db, entry, root };
+}
+
+async function readAdmittedLease(
+  db: CoreDb,
+  attemptId: string,
+  lineage: {
+    workspaceId: string;
+    threadId: string;
+    turnId: string;
+    launchId: string;
+    packageSnapshotId: string;
+  }
+) {
+  const owner = currentAdmittedTestNanoHostOwner(db);
+  if (!owner) throw new Error('NanoHost fixture read: missing');
+  const result = await owner.readSnapshot('nanohost.core-completion', [attemptId, lineage]);
+  switch (result.state) {
+    case 'ready':
+      return result.value.native;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const state: never = result.state;
+      throw new Error(`NanoHost fixture read: ${String(state)}`);
+    }
+  }
 }
 
 const releaseProof = {
@@ -254,6 +283,7 @@ it('owns the accepted execution attempt lifecycle while the Main Core handle is 
 
 it('closes a proved no-effect attempt and requeues its original admission exactly once', async () => {
   const { db, entry } = fixture('2');
+  await openAdmittedTestNanoHost(db);
   const attempt = await createSchedulerExecutionAttempt(db, {
     entry,
     attemptId: 'attempt_00000000-0000-7000-8000-000000000002',
@@ -293,6 +323,7 @@ it('closes a proved no-effect attempt and requeues its original admission exactl
 
 it('closes a proved no-effect attempt when the wall clock moves backward', async () => {
   const { db, entry } = fixture('13');
+  await openAdmittedTestNanoHost(db);
   const claimedAt = '2026-11-01T00:01:00.000Z';
   const closedAt = '2026-11-01T00:00:59.000Z';
   const attempt = await createSchedulerExecutionAttempt(db, {
@@ -584,7 +615,14 @@ it('projects an admitted NanoHost lease and its separate closing acknowledgement
   } finally {
     originalCore.sqlite.close();
   }
-  const open = requireNanoHostExecutionAttempt(db, attemptId);
+  const lineage = {
+    workspaceId: entry.workspaceId,
+    threadId: entry.threadId,
+    turnId: entry.turnId,
+    launchId: registration.launchId,
+    packageSnapshotId: registration.packageSnapshotId,
+  };
+  const open = await readAdmittedLease(db, attemptId, lineage);
   expect(open).toMatchObject({
     phase: 'open',
     sessionCompatibilityKey: 'shared-mcp-fixture',
@@ -594,6 +632,6 @@ it('projects an admitted NanoHost lease and its separate closing acknowledgement
     recoveryState: null,
   });
   await markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'restart-native-recovery' });
-  const closing = requireNanoHostExecutionAttempt(db, attemptId);
+  const closing = await readAdmittedLease(db, attemptId, lineage);
   expect(closing).toMatchObject({ phase: 'closing', recoveryState: null });
 });

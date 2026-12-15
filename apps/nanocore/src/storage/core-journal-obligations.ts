@@ -1,24 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type Database from 'better-sqlite3';
+
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { abandonCoreImageJournal } from '../runtime/core-journal-records.js';
 import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
   decodeExecutionJournalSpan,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   settleExecutionJournalStep,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
-import type {
-  CoreIdleDeleteReceipt,
-  ExecutionJournalIntent,
-  ExecutionStepRef,
-} from '../runtime/execution-step-journal.js';
+import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import type { NanoHostParticipantOwner } from '../runtime/nanohost-harness-records.js';
 import { commandInputHash } from './control-store-input.js';
@@ -30,6 +25,7 @@ import {
 } from './core-journal-codecs.js';
 import type {
   DesiredStepTransition,
+  HostTenureBinding,
   NanoHostCoreReads,
   StorageResult,
 } from './core-write-ports.js';
@@ -43,7 +39,6 @@ import {
 } from './host-desired-obligations.js';
 import {
   applyNanoHostDesiredObjectsMutation,
-  type HostDesiredSyncObligationHooks,
   readNanoHostDesiredObject,
   reconcileNativeHandoffOutboxInTx,
 } from './nanohost-desired-objects-native.js';
@@ -314,8 +309,12 @@ export function buildCoreHostObligationHooksForJournal(
     settleInspectionResult: callbacks.settleInspectionResult,
     writeAllocationStep: writeExecutionJournalIntent,
     readWorkspaceLifecycle,
-    readAuthoritativeTargetEpoch: (targetId: string) =>
-      hooks.readAuthoritativeTargetEpoch(db.dataRoot, targetId),
+    verifyPhysicalEpochReplacementFence: (input) =>
+      hooks.verifyPhysicalEpochReplacementFence(db.dataRoot, input),
+    // There is no durable operator attestation owner; an asserted reference proves nothing.
+    verifyOperatorFenceAttestation: () => false,
+    readAuthoritativeReadyFacts: (targetId: string) =>
+      hooks.readAuthoritativeReadyFacts(db.dataRoot, targetId),
     verifyNativeHandoffReceipt: (input) => hooks.verifyNativeHandoffReceipt(db.dataRoot, input),
   });
 }
@@ -381,64 +380,21 @@ export function verifyFreshNativeIdleResident(params: {
   }
 }
 
-export function settleIdleDeleteWithDecision(
-  db: CoreDb,
-  intent: ExecutionJournalIntent,
-  outcome: Record<string, unknown>,
-  receipt: CoreIdleDeleteReceipt,
-  _decision: DesiredStepTransition,
-  settleIdleDelete: Parameters<typeof createCoreHostObligationHooks>[1]['settleIdleDelete']
-): void {
-  settleIdleDelete(
-    db,
-    { ...intent, control: { ...intent.control, outputRefs: [] } },
-    'failureCode' in outcome ? 'failed' : 'completed',
-    commandInputHash(outcome),
-    executionJournalProcessWitness(),
-    receipt
-  );
-}
-
-export function abandonCoreImageWithDecision(
-  db: CoreDb,
-  ref: ExecutionStepRef,
-  accepted: boolean,
-  decision: DesiredStepTransition
-): void {
-  abandonCoreImageJournal(db, ref, accepted, decision);
-}
-
 /** Builds the frozen worker-only desired-object and obligation bridge for Core journal handlers. */
 export function createCoreJournalDesiredBridge(
-  workerSyncCursorByTarget?: ReadonlyMap<
-    string,
-    {
-      readonly epoch: string;
-      readonly generation: number;
-      readonly seq: number;
-      readonly digest: string;
-      readonly replyJson: string;
-    }
-  >
+  pinnedReady: HostTenureBinding | null
 ): CoreJournalDesiredBridge {
   return Object.freeze<CoreJournalDesiredBridge>({
     applyDesiredObjectsMutation: (sqlite, rawInput, obligationHooks, observedAt) =>
       applyNanoHostDesiredObjectsMutation(
         sqlite,
         rawInput,
-        obligationHooks as HostDesiredSyncObligationHooks | undefined,
-        observedAt,
-        rawInput.kind === 'apply-sync' && workerSyncCursorByTarget !== undefined
-          ? (workerSyncCursorByTarget.get(rawInput.targetId) ?? null)
-          : undefined
+        obligationHooks,
+        pinnedReady,
+        observedAt
       ),
     readDesiredObject: readNanoHostDesiredObject,
-    reconcileOutbox: (sqlite, input, obligationHooks) =>
-      reconcileNativeHandoffOutboxInTx(
-        sqlite,
-        input,
-        obligationHooks as HostDesiredSyncObligationHooks | undefined
-      ),
+    reconcileOutbox: reconcileNativeHandoffOutboxInTx,
     buildObligationHooks: (db, writers, nanoHost, hooks) =>
       buildCoreHostObligationHooksForJournal(
         db,
@@ -454,25 +410,11 @@ export function createCoreJournalDesiredBridge(
         expectedTarget as Parameters<typeof applyCoreImageResultInDb>[3],
         decision
       ),
-    abandonCoreImage: abandonCoreImageWithDecision,
-    settleIdleDelete: (db, intent, outcome, receipt, decision, settleIdleDelete) =>
-      settleIdleDeleteWithDecision(
-        db,
-        intent,
-        outcome,
-        receipt,
-        decision,
-        settleIdleDelete as Parameters<typeof settleIdleDeleteWithDecision>[5]
-      ),
+    abandonCoreImage: abandonCoreImageJournal,
     verifyFreshNativeIdleResident,
     evaluateRetainedExactStopForIdleDelete,
     isImageDesiredObjectAlreadyObservable,
-    withdrawCancelledImageDesiredObject: (db, ref, obligationHooks) =>
-      withdrawCancelledImageDesiredObject(
-        db,
-        ref,
-        obligationHooks as HostDesiredSyncObligationHooks
-      ),
+    withdrawCancelledImageDesiredObject,
     commitRetirementInspectionSettlement: (core, original, receipt, writers) =>
       commitRetirementInspectionSettlementInDb(
         core,

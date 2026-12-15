@@ -143,8 +143,10 @@ import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
-import { listResidentWorkers, observeResidentWorker } from './runtime/nanohost-attempt-records.js';
-import { hasNanoHostAttemptPreEffectProof } from './runtime/nanohost-attempt-recovery.js';
+import {
+  listResidentWorkers,
+  type readResidentWorker,
+} from './runtime/nanohost-attempt-records.js';
 import { TurnStartValidationError } from './runtime/orchestrator.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import {
@@ -216,8 +218,8 @@ import {
 } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import { requireNanoHostSnapshot } from './storage/nanohost-observation.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
-import { readTaskNativeExecution } from './storage/task-execution-census.js';
 
 import {
   ObservationCollectionStoppedError,
@@ -1160,7 +1162,7 @@ async function replayTaskModeCommand(
  * @throws TurnStartValidationError when retained owners contradict the recovery proof.
  */
 async function publishCheckpointNeverSubmittedFailure(input: TaskCheckpointOwners): Promise<void> {
-  if (!hasTaskCheckpointNeverSubmittedProof(input)) return;
+  if (!(await hasTaskCheckpointNeverSubmittedProof(input))) return;
   const turn = readTaskCheckpointProof(() => input.store.getTurnById(input.checkpoint.turnId));
   await terminalizeGovernedWorkerTurn({
     store: input.store,
@@ -1225,18 +1227,22 @@ function readTaskCheckpointProof<Value>(read: () => Value): Value {
 }
 
 /** Checks the exact accepted failed-start alternative without granting any write authority. */
-function hasTaskCheckpointNeverSubmittedProof(input: TaskCheckpointOwners): boolean {
+function hasTaskCheckpointNeverSubmittedProof(input: TaskCheckpointOwners): Promise<boolean> {
   const { coreDb, store, workspaceDb, checkpoint } = input;
-  return readTaskCheckpointProof(() =>
-    hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint)
+  return hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint).catch(
+    (error) => {
+      throw taskCheckpointRecoveryRefusal(error);
+    }
   );
 }
 
 /** Reads the exact retained terminal outcome under the typed checkpoint boundary. */
-function readTaskCheckpointStopReason(input: TaskCheckpointOwners): StopReason {
+function readTaskCheckpointStopReason(input: TaskCheckpointOwners): Promise<StopReason> {
   const { coreDb, store, workspaceDb, checkpoint } = input;
-  return readTaskCheckpointProof(() =>
-    recoverWorkerCheckpointStopReason(coreDb, store, workspaceDb, checkpoint)
+  return recoverWorkerCheckpointStopReason(coreDb, store, workspaceDb, checkpoint).catch(
+    (error) => {
+      throw taskCheckpointRecoveryRefusal(error);
+    }
   );
 }
 
@@ -1253,7 +1259,7 @@ async function recoverReplayWorkerCheckpoint(
   if (!checkpoint) return;
   const input = { ...owners, checkpoint };
   if (
-    hasTaskCheckpointNeverSubmittedProof(input) ||
+    (await hasTaskCheckpointNeverSubmittedProof(input)) ||
     readTaskCheckpointProof(() =>
       listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint).some(
         (attempt) => attempt.terminalCause === 'restart-before-effects'
@@ -1417,7 +1423,7 @@ async function projectDirectTaskModeCheckpoint(
   const recoveringAcceptedFinalStatus =
     stage === 'running_worker' && checkpoint.stopReason === null;
 
-  const stopReason = readTaskCheckpointStopReason(input);
+  const stopReason = await readTaskCheckpointStopReason(input);
   if (recoveringAcceptedFinalStatus) {
     const contextAssembly = parseWorkerCheckpointContextAssembly(checkpoint.diagnosticsSummary);
     evidence = {
@@ -1842,7 +1848,7 @@ async function classifyConversationWorkerCheckpoint(
     return 'live';
   }
   const conversationTurn = input.store.getTurnById(checkpoint.turnId);
-  const neverSubmitted = hasTaskCheckpointNeverSubmittedProof(input);
+  const neverSubmitted = await hasTaskCheckpointNeverSubmittedProof(input);
   if (neverSubmitted) {
     const resultItem = conversationTurn.items.find(
       (item) => item.id === deriveEntityId('it', ['worker-result', conversationTurn.id])
@@ -1857,7 +1863,7 @@ async function classifyConversationWorkerCheckpoint(
       throw directTaskModeRecoveryError('The conversation Worker result is contradictory.');
     await publishCheckpointNeverSubmittedFailure(input);
   }
-  const stopReason = readTaskCheckpointStopReason(input);
+  const stopReason = await readTaskCheckpointStopReason(input);
   if (neverSubmitted)
     await persistConversationWorkerResultItem(
       input.store,
@@ -1943,6 +1949,11 @@ async function recoverSessionlessTaskAdmission(input: {
   readonly requestInputHash: string;
 }): Promise<StartTaskModeResponse> {
   const { checkpoint } = input;
+  const nativeExecution = await getControlStoreWorkerClient().readNanoHostSnapshot(
+    input.coreDb.dataRoot,
+    'nanohost.core-task-execution',
+    [{ workspaceId: input.workspaceId, threadId: input.threadId, turnId: input.turnId }]
+  );
   const entries = input.coreDb.sqlite
     .prepare('SELECT queue_entry_id AS id FROM scheduler_admission_entries WHERE turn_id = ?')
     .all(input.turnId) as { id: string }[];
@@ -2074,22 +2085,14 @@ async function recoverSessionlessTaskAdmission(input: {
     .prepare(`SELECT 1 FROM scheduler_execution_attempts
       WHERE turn_id = ? AND (workspace_id <> ? OR thread_id <> ?) LIMIT 1`)
     .get(input.turnId, input.workspaceId, input.threadId);
-  const nativeExecution = getControlStoreWorkerClient().readAdmittedNanoHost(
-    input.coreDb.dataRoot,
-    (sqlite) =>
-      readTaskNativeExecution(
-        sqlite,
-        input.turnId,
-        () =>
-          attempt === undefined ||
-          hasNanoHostAttemptPreEffectProof(input.coreDb, attempt.attemptId, { sqlite })
-      )
-  );
-  if (nativeExecution.state !== 'ready')
+  if (
+    nativeExecution.state !== 'ready' ||
+    !isDeepStrictEqual(nativeExecution.value.attempt, attempt)
+  )
     throw directTaskModeRecoveryError('The sessionless Task NanoHost evidence is unavailable.');
   if (
     foreignExecution ||
-    nativeExecution.value ||
+    nativeExecution.value.effects ||
     listExportableAgentEnvironmentPackageSnapshots(input.workspaceDb, input.workspaceId).some(
       (record) => record.turnId === input.turnId
     )
@@ -3113,6 +3116,7 @@ export function createConversationService({
     workspaceId: string,
     requestedThreadId: string | null,
     userId: string,
+    resident: ReturnType<typeof readResidentWorker>,
     readSteer?: (
       target: import('./runtime/types.js').TaskSteerRunTarget
     ) => import('./runtime/types.js').TaskSteerAvailability
@@ -3228,10 +3232,7 @@ export function createConversationService({
           (cut) => cut.activeTurn()?.record
         )
       : undefined;
-    const resident =
-      requestedThreadId && coreDb
-        ? observeResidentWorker(coreDb, { workspaceId, threadId: requestedThreadId })
-        : null;
+
     for (const session of resident ? [resident] : []) {
       const manifest = snapshot.agentManifests.find((entry) => entry.id === session.agentId);
       if (!manifest) continue;
@@ -3348,7 +3349,7 @@ export function createConversationService({
   }
 
   /** Reads the context-sensitive catalog after native Workspace and optional Thread admission. */
-  function targets(
+  async function targets(
     store: FsStore,
     input: { workspaceId: string; threadId?: string | undefined },
     actor: Actor,
@@ -3356,12 +3357,21 @@ export function createConversationService({
       target: import('./runtime/types.js').TaskSteerRunTarget
     ) => import('./runtime/types.js').TaskSteerAvailability
   ) {
+    const resident =
+      input.threadId && coreDb
+        ? await getControlStoreWorkerClient().readNanoHostSnapshot(
+            coreDb.dataRoot,
+            'nanohost.resident-worker',
+            [{ workspaceId: input.workspaceId, threadId: input.threadId }]
+          )
+        : null;
     store.getWorkspace(input.workspaceId);
     return conversationTargetCatalog(
       store,
       input.workspaceId,
       input.threadId ?? null,
       actor.userId,
+      resident?.state === 'ready' ? resident.value : null,
       readSteer
     );
   }
@@ -3422,6 +3432,12 @@ export function createConversationService({
     ): Promise<ConversationCommandResult> {
       // The request keeps its original command identity while continuation selects the linked storage segment.
       const requestedThreadId = threadId;
+      const resident =
+        coreDb && chatInput.targetRef.startsWith('running-worker:')
+          ? await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [
+              { workspaceId, threadId },
+            ])
+          : null;
       // A missing receipt cannot make an existing provider attempt fresh through changed routing.
       const providerTurnId = providerChatTurnId(
         triggerActor,
@@ -3474,7 +3490,8 @@ export function createConversationService({
         store,
         workspaceId,
         threadId,
-        actorId
+        actorId,
+        resident
       ).targets.find((candidate) => candidate.targetRef === chatInput.targetRef);
       if (!acceptedTarget) {
         throw new TurnStartValidationError(
@@ -3580,11 +3597,25 @@ export function createConversationService({
           }
         : {};
       if (filePayloadPaths) {
+        if (resident) {
+          const current = await requireNanoHostSnapshot(coreDb!, 'nanohost.resident-worker', [
+            { workspaceId, threadId },
+          ]);
+          if (!isDeepStrictEqual(current, resident))
+            throw new TurnStartValidationError(
+              'target_unavailable',
+              'The selected Worker changed during file transfer.',
+              409
+            );
+          files!.assertCurrent();
+          store.assertThreadIdle(workspaceId, threadId);
+        }
         const currentTarget = conversationTargetCatalog(
           store,
           workspaceId,
           threadId,
-          actorId
+          actorId,
+          resident
         ).targets.find((candidate) => candidate.targetRef === acceptedTarget.targetRef);
         if (!currentTarget || currentTarget.availability !== 'available')
           throw new TurnStartValidationError(
@@ -4000,6 +4031,10 @@ export function createConversationService({
 
       /** Validates the objective before creating receiving work through the existing product Turn owner. */
       const startSelectedWorker = async (): Promise<ConversationCommandResult> => {
+        const residents =
+          acceptedTarget.kind === 'running-worker'
+            ? await listResidentWorkers(coreDb!, workspaceId)
+            : [];
         // The confirmed file handoff admits this exact brief and verified originals.
         // The receiving Thread below has no access to the private source history.
         const confirmedFileHandoff =
@@ -4044,10 +4079,11 @@ export function createConversationService({
             acceptedTarget.targetRef.slice('warm-worker:'.length).split(':', 1)[0] ?? ''
           );
         } else if (acceptedTarget.kind === 'running-worker') {
-          const session = listResidentWorkers(coreDb!, workspaceId)
+          const session = residents
             .filter((row) => !row.occupied && row.state === 'claimed')
             .find(
               (candidate) =>
+                candidate.id === resident?.id &&
                 candidate.threadId &&
                 `running-worker:${encodeURIComponent(candidate.threadId)}:${encodeURIComponent(candidate.agentId)}` ===
                   acceptedTarget.targetRef
@@ -6497,12 +6533,12 @@ export function createTaskStartOperation({
                     if (
                       checkpoint?.stage !== 'running_worker' ||
                       checkpoint.stopReason !== null ||
-                      !hasTaskCheckpointNeverSubmittedProof({
+                      !(await hasTaskCheckpointNeverSubmittedProof({
                         coreDb,
                         store,
                         workspaceDb,
                         checkpoint,
-                      })
+                      }))
                     )
                       throw directTaskModeRecoveryError(
                         'The original Task worker closeout failed.'

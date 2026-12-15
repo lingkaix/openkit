@@ -3,32 +3,49 @@ import {
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
 import type { AgentManifest } from '../agents/manifest.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { commandInputHash } from './idempotent-command.js';
 import { TurnStartValidationError } from './orchestrator.js';
-import { readAdmittedWorkerImageEnvironment } from './worker-image-settlements-records.js';
+import type { readAdmittedWorkerImageEnvironment } from './worker-image-settlements-records.js';
 
-/** Query-only access to the acknowledged NanoHost generation. */
-export type NanoHostEnvironmentRead = AdmittedNanoHostTransportStorage['owner']['read'];
+export type NanoHostEnvironmentRead = AdmittedNanoHostTransportStorage['owner']['readSnapshot'];
 
-function readImageDefaults(sqlite: CoreDb['sqlite'], manifest: AgentManifest) {
+export async function readImageEnvironment(
+  coreDb: CoreDb | undefined,
+  manifest: AgentManifest,
+  mode: 'defaults' | 'audience',
+  read?: NanoHostEnvironmentRead
+) {
   const image = materializeRuntimeImage(manifest.runtime.image);
-  let imageDigest: string | null =
+  const imageDigest =
     image.kind === 'reference' && /^sha256:[0-9a-f]{64}$/.test(image.ref) ? image.ref : null;
-  if (!imageDigest) {
-    const rows = sqlite
-      .prepare(
-        `SELECT image_digest AS imageDigest FROM worker_image_settlements WHERE input_digest = ? AND outcome = 'success' AND native_environment_json IS NOT NULL`
-      )
-      .all(commandInputHash(image)) as { imageDigest: string }[];
-    if (rows.length && rows.every((row) => row.imageDigest === rows[0]!.imageDigest))
-      imageDigest = rows[0]!.imageDigest;
-  }
-  return imageDigest ? readAdmittedWorkerImageEnvironment({ sqlite }, imageDigest) : null;
+  const params = [{ imageDigest, inputDigest: commandInputHash(image), mode }] as const;
+  const result = read
+    ? await read('nanohost.image-environment', params)
+    : coreDb
+      ? await getControlStoreWorkerClient().readNanoHostSnapshot(
+          coreDb.dataRoot,
+          'nanohost.image-environment',
+          params
+        )
+      : undefined;
+  if (result?.state !== 'ready')
+    throw new TurnStartValidationError(
+      'operation_storage_unavailable',
+      'NanoHost environment storage is unavailable.',
+      503
+    );
+  if (!result.value.defaults)
+    throw new TurnStartValidationError(
+      'worker_environment_preparation_required',
+      `Agent "${manifest.id}" requires Worker environment preparation and activation before starting work; verified image defaults are unavailable.`,
+      409
+    );
+  return { defaults: result.value.defaults, rows: result.value.rows };
 }
 
 /**
@@ -38,30 +55,9 @@ function readImageDefaults(sqlite: CoreDb['sqlite'], manifest: AgentManifest) {
  * @throws DeterministicAgentPreparationError when authored settings conflict with protected or credential names, or the resolved map exceeds its bounds.
  */
 export function resolvePublicNativeEnvironment(
-  coreDb: CoreDb | undefined,
   manifest: AgentManifest,
-  readNanoHostEnvironment?: NanoHostEnvironmentRead
+  defaults: NonNullable<ReturnType<typeof readAdmittedWorkerImageEnvironment>>
 ) {
-  const read = (sqlite: CoreDb['sqlite']) => readImageDefaults(sqlite, manifest);
-  const admitted =
-    readNanoHostEnvironment?.(read) ??
-    (coreDb ? readNanoHostObservation(coreDb.dataRoot, read) : undefined);
-  if (!admitted)
-    throw new Error('Native environment resolution failed: Core storage is unavailable.');
-  if (admitted.state === 'unavailable') {
-    throw new TurnStartValidationError(
-      'operation_storage_unavailable',
-      'NanoHost environment storage is unavailable.',
-      503
-    );
-  }
-  const defaults = admitted.value;
-  if (!defaults)
-    throw new TurnStartValidationError(
-      'worker_environment_preparation_required',
-      `Agent "${manifest.id}" requires Worker environment preparation and activation before starting work; verified image defaults are unavailable.`,
-      409
-    );
   const protectedName = (name: string) =>
     isProtectedNativeEnvironmentName(name, manifest.runtime.adapter);
   const values = new Map(Object.entries(defaults.values).filter(([name]) => !protectedName(name)));

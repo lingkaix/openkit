@@ -16,8 +16,7 @@ import {
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+
 import type { z } from 'zod';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
 import { assertArtifactReviewPublication } from '../artifact-reviews.js';
@@ -55,7 +54,7 @@ import {
 import { readArtifactVersionCommit } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 
 import {
   OPENKIT_WORK_TOOL_DEFINITIONS,
@@ -70,8 +69,8 @@ import { PendingRequestCommandError } from './pending-request-error.js';
 import { pendingToolResult, raiseRecordedPendingRequest } from './pending-request-flow.js';
 import { preflightPendingRequest, type RaisePendingRequestInput } from './pending-requests.js';
 import { assertWorkerArtifactDigestProof } from './worker-artifact-credential-scan.js';
-import { type WorkerControlGateway, WorkerControlGatewayError } from './worker-control-gateway.js';
-import { getWorkerControlAcceptedFinalStatus } from './worker-control-records.js';
+import { WorkerControlGatewayError } from './worker-control-gateway.js';
+
 import {
   createWorkerArtifactLiteralCheck,
   requireWorkerCredentialCheckValues,
@@ -283,39 +282,28 @@ export async function dispatchOpenkitWorkTool(
     }
   }
   if (toolId === 'work.peer.list' || toolId === 'work.peer.read') {
-    const readPeers = () =>
-      requireNanoHostObservation(
-        input.coreDb,
-        (sqlite) =>
-          drizzle(sqlite).all(sql`
-      SELECT peer.harness_handle_id AS bindingId,
-             m.agent_id AS agentId,peer.launch_id AS launchId, peer.workspace_id AS workspaceId,
-             peer.thread_id AS threadId, peer_harness.adapter_id AS runtime
-      FROM harness_residency caller
-      JOIN harness_instance_records caller_harness ON caller_harness.harness_instance_id = caller.harness_instance_id
-      JOIN sandbox_runtime_records physical ON physical.sandbox_runtime_id = caller_harness.sandbox_runtime_id
-      JOIN nanohost_runtime_targets target ON target.target_id = physical.runtime_target_id
-      JOIN harness_instance_records peer_harness ON peer_harness.sandbox_runtime_id = caller_harness.sandbox_runtime_id
-      JOIN harness_handles peer ON peer.harness_instance_id = peer_harness.harness_instance_id
-      JOIN participant_launches m ON m.harness_handle_id=peer.harness_handle_id AND m.launch_id=peer.launch_id
-       AND m.workspace_id=peer.workspace_id AND m.thread_id=peer.thread_id AND m.state='claimed' AND m.sandbox_incarnation=physical.sandbox_runtime_id
-      WHERE caller.workspace_id = ${scope.workspaceId} AND caller.thread_id = ${scope.threadId} AND caller.launch_id = ${scope.launchId}
-        AND caller.occupied_turn_id = ${scope.turnId} AND caller.occupied_turn_id IS NOT NULL AND caller.occupied_attempt_id IS NOT NULL
-        AND target.ready=1 AND target.fresh_empty=1 AND target.predecessor_fenced=1
-        AND target.physical_epoch=physical.origin_physical_epoch
-        AND peer.launch_id <> caller.launch_id
-      ORDER BY peer.harness_handle_id
-    `) as Array<{
-            bindingId: string;
-            agentId: string;
-            launchId: string;
-            workspaceId: string;
-            threadId: string;
-            runtime: string;
-          }>
-      );
     input.signal?.throwIfAborted();
-    const peers = readPeers();
+    input.requireAdmission?.();
+    const peers = await requireNanoHostSnapshot(input.coreDb, 'nanohost.worker-peers', [
+      {
+        workspaceId: scope.workspaceId,
+        threadId: scope.threadId,
+        turnId: scope.turnId,
+        launchId: scope.launchId,
+        packageSnapshotId: input.environmentPackage.snapshotId,
+        requestId: scope.requestId ?? null,
+      },
+    ]);
+    input.signal?.throwIfAborted();
+    input.requireAdmission?.();
+    const current = input.store.getTurnMetadata(scope.workspaceId, scope.threadId, scope.turnId);
+    if (
+      !peers ||
+      current.status !== 'running' ||
+      current.agentId !== turn.agentId ||
+      input.store.getTurnLineage(current)?.launchId !== scope.launchId
+    )
+      throw new WorkerControlGatewayError('turn_not_active', 'The Turn is not running.', 409);
     const handleFor = (bindingId: string) =>
       createHmac('sha256', peerHandleKey)
         .update(JSON.stringify([scope.turnId, scope.launchId, bindingId]))
@@ -327,7 +315,9 @@ export async function dispatchOpenkitWorkTool(
       turnId: scope.turnId,
       launchId: scope.launchId,
       packageSnapshotId: input.environmentPackage.snapshotId,
-    })!;
+    });
+    if (!admission)
+      throw new WorkerControlGatewayError('turn_not_active', 'The Turn is not running.', 409);
     const canRead = (peer: (typeof peers)[number]) =>
       Boolean(
         currentSchedulerAdmissionWorkspaceAuthority(
@@ -780,7 +770,19 @@ async function submitArtifact(
   };
   const replayResult = await replay();
   if (replayResult) return replayResult;
-  const requireLive = () => {
+  const requireLive = async () => {
+    input.signal?.throwIfAborted();
+    input.requireAdmission?.();
+    const final = await requireNanoHostSnapshot(coreDb, 'nanohost.worker-final', [
+      {
+        launchId: scope.launchId,
+        packageSnapshotId: environmentPackage.snapshotId,
+        requestId: scope.requestId ?? null,
+        threadId: scope.threadId,
+        turnId: scope.turnId,
+        workspaceId: scope.workspaceId,
+      },
+    ]);
     input.signal?.throwIfAborted();
     input.requireAdmission?.();
     const turn = store.getTurnMetadata(scope.workspaceId, scope.threadId, scope.turnId);
@@ -788,19 +790,7 @@ async function submitArtifact(
       turn.status !== 'running' ||
       store.getTurnLineage(turn)?.launchId !== scope.launchId ||
       turn.agentId !== environmentPackage.agent.agentId ||
-      requireNanoHostObservation(coreDb, (sqlite) =>
-        getWorkerControlAcceptedFinalStatus(
-          { sqlite },
-          {
-            launchId: scope.launchId,
-            packageSnapshotId: environmentPackage.snapshotId,
-            requestId: scope.requestId ?? null,
-            threadId: scope.threadId,
-            turnId: scope.turnId,
-            workspaceId: scope.workspaceId,
-          }
-        )
-      )
+      final
     )
       throw new WorkerControlGatewayError(
         'turn_not_active',
@@ -809,7 +799,7 @@ async function submitArtifact(
       );
   };
   input.signal?.throwIfAborted();
-  requireLive();
+  await requireLive();
   const fileAdmission = input.fileAdmission;
   if (!input.captureArtifact || !fileAdmission)
     throw new OperationError('recovery_required', 'Artifact capture is unavailable.', 503);
@@ -837,7 +827,7 @@ async function submitArtifact(
       ...(input.signal ? { signal: input.signal } : {}),
     });
     input.signal?.throwIfAborted();
-    requireLive();
+    await requireLive();
     if (captured.byteLength > MAX_ARTIFACT_FILE_BYTES)
       throw new FileAdmissionError('file_too_large');
     reservation.reduceTo(BigInt(captured.byteLength) + 65_536n);
@@ -890,7 +880,7 @@ async function submitArtifact(
       const payload = staged;
       // Private bytes precede the native Item, Review and receipt commit. Files publication precedes notification.
       input.signal?.throwIfAborted();
-      requireLive();
+      await requireLive();
       reservation.assertAvailable();
       await store.createArtifact(prepared.artifact, payload, {
         review: prepared.reviewInput,

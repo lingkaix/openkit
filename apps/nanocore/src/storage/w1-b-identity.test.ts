@@ -169,6 +169,17 @@ async function seedAllocation() {
   return { f, spec, executionId, stepId };
 }
 
+it('[R5 B-F10] omitting the allocation ref cannot bypass the same scheduler attempt check', async () => {
+  const { f, spec } = await seedAllocation();
+  const result = await f.request({
+    kind: 'upsert',
+    targetId,
+    object: { id: spec.incarnationId, kind: 'sandbox', want: 'run', spec },
+  });
+  expect.soft(result.ok).toBe(false);
+  expect(f.object(spec.incarnationId)).toBeNull();
+});
+
 it('[R4 B-F10] a matching create key cannot replace the missing scheduler attempt', async () => {
   const { f, spec, executionId, stepId } = await seedAllocation();
   const result = await f.request({

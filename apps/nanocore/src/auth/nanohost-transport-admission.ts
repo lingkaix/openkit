@@ -1,20 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import type { Http2Session } from 'node:http2';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-import type Database from 'better-sqlite3';
+
 import type { Context, Hono } from 'hono';
 import { asApiError, asInvalidRequestError } from '../api-errors.js';
-import {
-  type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  type NanoHostRuntimeTargetRecord,
-  type RecordNanoHostRuntimeTargetConnectionCloseInput,
-  recordNanoHostRuntimeTargetConnectionClose,
+import type {
+  AllocateNanoHostRuntimeTargetConnectionGenerationInput,
+  NanoHostRuntimeTargetRecord,
+  RecordNanoHostRuntimeTargetConnectionCloseInput,
 } from '../runtime/nanohost-runtime-target.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { ExactCloseIdentity, StorageResult } from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs, projectOutcomeForRoute } from '../storage/core-write-ports.js';
-import type { CoreDb } from '../storage/db.js';
+import {
+  deadlineFromTimeoutMs,
+  formatAllocationOccurrenceKey,
+  formatCloseOccurrenceKey,
+  projectOutcomeForRoute,
+} from '../storage/core-write-ports.js';
+
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
@@ -35,11 +38,9 @@ import {
 } from './nanohost-transport-session.js';
 import { evaluateNanoHostTransportTokenUsability } from './nanohost-transport-token.js';
 import {
-  getNanoHostTransportTokenRecord,
-  isNanoHostTransportIdentityActive,
   type NanoHostTransportTokenRecord,
   prepareNanoHostTransportVerification,
-  verifyNanoHostTransportTokenRecord,
+  type verifyNanoHostTransportTokenRecord,
 } from './nanohost-transport-token-store.js';
 
 /** Input for admitting one native NanoHost physical connection. */
@@ -112,7 +113,8 @@ type TransportAdmissionStorage = {
     connection: Http2Session
   ): Promise<{
     readonly target: NanoHostRuntimeTargetRecord;
-    readonly occurrenceKey?: string;
+    /** The allocation occurrence id that its close keys embed (A-4). */
+    readonly allocationId?: string;
     closeDisconnected?(
       authoritativeGeneration: number | null,
       closeIdentity?: ExactCloseIdentity
@@ -123,7 +125,6 @@ type TransportAdmissionStorage = {
     input: RecordNanoHostRuntimeTargetConnectionCloseInput,
     closeIdentity?: ExactCloseIdentity
   ): Promise<unknown>;
-  stillOpen?(): boolean;
 };
 
 const ADMISSION_READ_TIMEOUT_MS = 10_000;
@@ -136,19 +137,6 @@ function requireNativeResult<Value>(
 ): Value {
   if (result.state !== 'ready') throw new NanoHostTransportStorageUnavailable();
   return result.value;
-}
-
-function readCurrentTransportToken(
-  owner: { readonly sqlite: Database.Database },
-  tokenId: string,
-  now?: Date
-): NanoHostTransportTokenRecord | null {
-  const token = getNanoHostTransportTokenRecord(owner, tokenId);
-  return token &&
-    isNanoHostTransportIdentityActive(owner, token.ownerNanoHostIdentityId, token.deploymentId) &&
-    evaluateNanoHostTransportTokenUsability(token, now).usable
-    ? token
-    : null;
 }
 
 /** Admits transport only through the admitted native owner and the exact original epoch decision. */
@@ -181,48 +169,23 @@ export async function admitNativeNanoHostTransportConnection(
             ADMISSION_READ_TIMEOUT_MS,
             () => new NanoHostTransportStorageUnavailable()
           );
-          const request = requireNativeResult(
-            owner.read((sqlite) =>
-              prepareNanoHostTransportVerification({ sqlite }, secret, options)
-            )
-          );
+          const request = prepareNanoHostTransportVerification(secret, options);
           if (!request) return null;
           const result = await owner.transport(request);
           if (result.kind !== 'record') throw new NanoHostTransportStorageUnavailable();
           return result.record;
         },
         async readCurrent(tokenId, now) {
-          if (v2) {
-            const deadline = deadlineFromTimeoutMs(ADMISSION_READ_TIMEOUT_MS);
-            const observed = await v2.readNanoHostSnapshot(
-              'nanohost.transport-token',
-              { mode: 'by-id', tokenId },
-              deadline,
-              input.signal
-            );
-            if (observed.state === 'proved-absent') return null;
-            if (observed.state !== 'value') throw new NanoHostTransportStorageUnavailable();
-            const token = observed.value;
-            if (!token) return null;
-            const active = await v2.readNanoHostSnapshot(
-              'nanohost.transport-token',
-              { mode: 'identity-active', identityId: token.ownerNanoHostIdentityId },
-              deadline,
-              input.signal
-            );
-            if (active.state === 'proved-absent') return null;
-            if (active.state !== 'value') throw new NanoHostTransportStorageUnavailable();
-            return active.value && evaluateNanoHostTransportTokenUsability(token, now).usable
-              ? token
-              : null;
-          }
           await tracker.waitBeforeNativeRead(
             ADMISSION_READ_TIMEOUT_MS,
             () => new NanoHostTransportStorageUnavailable()
           );
-          return requireNativeResult(
-            owner.read((sqlite) => readCurrentTransportToken({ sqlite }, tokenId, now))
+          const observed = requireNativeResult(
+            await owner.readSnapshot('nanohost.transport-delivery', [tokenId], input.signal)
           );
+          return observed && evaluateNanoHostTransportTokenUsability(observed.token, now).usable
+            ? observed.token
+            : null;
         },
         async allocate(target, connection) {
           if (!owner.allocateTransportConnection) throw new NanoHostTransportStorageUnavailable();
@@ -234,7 +197,8 @@ export async function admitNativeNanoHostTransportConnection(
             );
             if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
           }
-          const occurrenceKey = `allocate:${target.targetId}:${randomUUID()}`;
+          const allocationId = randomUUID();
+          const occurrenceKey = formatAllocationOccurrenceKey(target.targetId, allocationId);
           const allocToken = barrier?.beginPublication(
             target.targetId,
             occurrenceKey,
@@ -256,18 +220,24 @@ export async function admitNativeNanoHostTransportConnection(
             const allocated = await owner.allocateTransportConnection(
               storage.kernel,
               { ...target, kind: 'allocate' },
-              connection
+              connection,
+              allocationId
             );
             return {
               target: allocated.target,
-              occurrenceKey,
+              allocationId,
               finishAllocationPublication: () => {
                 tracker.releaseOwnAllocToken(allocated.target.connectionGeneration);
               },
               closeDisconnected: async (authoritativeGeneration, closeIdentity) => {
                 tracker.releaseOwnAllocToken(allocated.target.connectionGeneration);
                 const identity: ExactCloseIdentity = closeIdentity ?? {
-                  originalOccurrenceKey: `close-disconnected:${occurrenceKey}`,
+                  originalOccurrenceKey: formatCloseOccurrenceKey({
+                    form: 'close-disconnected',
+                    targetId: target.targetId,
+                    generation: null,
+                    id: allocationId,
+                  }),
                   closedGeneration: allocated.target.connectionGeneration,
                   observedAuthorityGeneration: authoritativeGeneration,
                   entry: 'close-disconnected',
@@ -322,7 +292,12 @@ export async function admitNativeNanoHostTransportConnection(
         async close(target, closeIdentity) {
           tracker.releaseOwnAllocToken(target.closedGeneration);
           const identity: ExactCloseIdentity = closeIdentity ?? {
-            originalOccurrenceKey: `session-close:${target.targetId}:${target.closedGeneration}:${randomUUID()}`,
+            originalOccurrenceKey: formatCloseOccurrenceKey({
+              form: 'session-close',
+              targetId: target.targetId,
+              generation: target.closedGeneration,
+              id: randomUUID(),
+            }),
             closedGeneration: target.closedGeneration,
             observedAuthorityGeneration: target.authoritativeGeneration,
             entry: 'session-close',
@@ -359,40 +334,6 @@ export async function admitNativeNanoHostTransportConnection(
   } finally {
     tracker.releaseOwnAllocToken(0);
   }
-}
-
-/**
- * Admits one NanoHost transport connection after hash-only Token verification.
- *
- * Production admission path for NanoHost→NanoCore session establishment: verifies
- * the presented `nanohost-transport` secret and exact compiled revision before durable allocation, allocates
- * generation one or high-water plus one, then binds it to the exact native
- * physical connection. Successors remain non-authoritative until server-observed
- * predecessor close fencing promotes them.
- *
- * @param coreDb Open Core database handles.
- * @param authority Process-local NanoHost transport session authority.
- * @param input Presented secret, native connection context, and RuntimeTarget id.
- * @returns Verified bound admission or a fail-closed result.
- */
-export async function admitNanoHostTransportConnection(
-  coreDb: CoreDb,
-  authority: NanoHostTransportSessionAuthority,
-  input: AdmitNanoHostTransportConnectionInput
-): Promise<AdmitNanoHostTransportConnectionResult> {
-  return await admitTransportConnection(
-    {
-      verify: (secret, options) => verifyNanoHostTransportTokenRecord(coreDb, secret, options),
-      readCurrent: (tokenId, now) => readCurrentTransportToken(coreDb, tokenId, now),
-      allocate: async (input) => ({
-        target: await allocateNanoHostRuntimeTargetConnectionGeneration(coreDb, input),
-      }),
-      close: (target) => recordNanoHostRuntimeTargetConnectionClose(coreDb, target),
-      stillOpen: () => coreDb.sqlite.open,
-    },
-    authority,
-    input
-  );
 }
 
 async function admitTransportConnection(
@@ -442,7 +383,7 @@ async function admitTransportConnection(
   return getControlStoreWorkerClient().runOperation(async () => {
     const targetId = request.targetId?.trim() || verified.ownerNanoHostIdentityId;
     const observedAt = (request.now ?? new Date()).toISOString();
-    const { target, occurrenceKey, closeDisconnected, finishAllocationPublication } =
+    const { target, allocationId, closeDisconnected, finishAllocationPublication } =
       await storage.allocate(
         {
           deploymentId: verified.deploymentId,
@@ -452,14 +393,16 @@ async function admitTransportConnection(
         },
         connection
       );
-    const allocationOccurrenceKey =
-      occurrenceKey ?? `allocate:${targetId}:${target.connectionGeneration}:${randomUUID()}`;
+    const allocation =
+      allocationId !== undefined
+        ? { targetId, generation: null, id: allocationId }
+        : { targetId, generation: target.connectionGeneration, id: randomUUID() };
     const authoritativeGeneration = () =>
       authority.authoritativeGeneration(verified.ownerNanoHostIdentityId);
     const closeAllocated = () => {
       const observedAuthorityGeneration = authoritativeGeneration();
       const closeIdentity: ExactCloseIdentity = {
-        originalOccurrenceKey: `close-allocated:${allocationOccurrenceKey}`,
+        originalOccurrenceKey: formatCloseOccurrenceKey({ form: 'close-allocated', ...allocation }),
         closedGeneration: target.connectionGeneration,
         observedAuthorityGeneration,
         entry: 'session-close',
@@ -478,7 +421,10 @@ async function admitTransportConnection(
     const closePhysicalAllocation = () => {
       const observedAuthorityGeneration = authoritativeGeneration();
       const closeIdentity: ExactCloseIdentity = {
-        originalOccurrenceKey: `close-disconnected:${allocationOccurrenceKey}`,
+        originalOccurrenceKey: formatCloseOccurrenceKey({
+          form: 'close-disconnected',
+          ...allocation,
+        }),
         closedGeneration: target.connectionGeneration,
         observedAuthorityGeneration,
         entry: 'close-disconnected',
@@ -529,13 +475,18 @@ async function admitTransportConnection(
       targetId,
       physicalConnection: physicalConnection,
       onClose: async (closed) => {
-        if (storage.stillOpen?.() === false || closed.closedGeneration === null) {
+        if (closed.closedGeneration === null) {
           return;
         }
         const closeIdentity: ExactCloseIdentity = {
           originalOccurrenceKey:
             closed.originalOccurrenceKey ??
-            `session-close:${targetId}:${closed.closedGeneration}:${randomUUID()}`,
+            formatCloseOccurrenceKey({
+              form: 'session-close',
+              targetId,
+              generation: closed.closedGeneration,
+              id: randomUUID(),
+            }),
           closedGeneration: closed.closedGeneration,
           observedAuthorityGeneration: closed.authoritativeGeneration,
           entry: 'session-close',
@@ -582,19 +533,17 @@ async function admitTransportConnection(
  */
 export function registerNanoHostTransportAdmissionRoutes({
   app,
-  coreDb,
   nativeStorage,
   nanoHostConfig,
   sessionAuthority,
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
-  readonly coreDb: CoreDb | undefined;
   readonly nativeStorage?: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
 }): void {
   app.post('/api/nanohost/transport/session/admit', async (c) => {
-    if (nativeStorage ? nativeStorage.state !== 'ready' : !coreDb) return unavailableAdmission();
+    if (nativeStorage?.state !== 'ready') return unavailableAdmission();
 
     const secret = readBearerSecret(c);
     if (!secret) {
@@ -635,10 +584,11 @@ export function registerNanoHostTransportAdmissionRoutes({
       signal: c.req.raw.signal,
       ...(nanoHostConfig?.identityId ? { targetId: nanoHostConfig.identityId } : {}),
     };
-    const admitted =
-      nativeStorage?.state === 'ready'
-        ? await admitNativeNanoHostTransportConnection(nativeStorage.value, sessionAuthority, input)
-        : await admitNanoHostTransportConnection(coreDb!, sessionAuthority, input);
+    const admitted = await admitNativeNanoHostTransportConnection(
+      nativeStorage.value,
+      sessionAuthority,
+      input
+    );
 
     if (!admitted.ok) {
       if (admitted.reason === 'storage_unavailable') return unavailableAdmission();

@@ -101,7 +101,7 @@ it('S12 clears both Harness counts with the last binding and replays the same St
       timestamp,
       workspaceId: DEMO_WORKSPACE_ID,
     });
-    mutateAdmittedTestNanoHost(core, (sqlite) => {
+    await mutateAdmittedTestNanoHost(core, (sqlite) => {
       const native = drizzle(sqlite);
       native.update(harnessInstanceRecords).set({ activeTurnCount: 1 }).run();
     });

@@ -16,7 +16,6 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { type CommandFinalAck, createCommandDecisionCell } from './core-write-decision-word.js';
-import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { readbackNanoHostNativeByOriginalKey } from './core-write-readback-worker.js';
 import {
   armFrozenPayloadRetention,
@@ -282,18 +281,16 @@ it('A10 statement entry refuses accessors without executing caller code', async 
 });
 
 it('A11 close drains an admitted snapshot or ends it before retiring that opening', async () => {
-  const { client, f, owner } = await setup();
+  const { client, f, h } = await setup();
   expect((await f.submit('drain')).ok).toBe(true);
   let settled = false;
-  const pending = client.reader
-    .readSnapshot({
-      commandClass: 'read',
-      databaseKey: f.database,
-      expectedOpeningGeneration: owner.openingGeneration as OpeningGeneration,
-      queryName: 'nanohost.desired-object',
-      params: { targetId, objectKey: 'drain' },
-      deadline: deadlineFromTimeoutMs(5000),
-    })
+  const pending = client
+    .readCoreSnapshotAtRoot(
+      h.core.dataRoot,
+      'nanohost.desired-object',
+      { targetId, objectKey: 'drain' },
+      5000
+    )
     .finally(() => {
       settled = true;
     });
@@ -389,15 +386,12 @@ it('A15 empty capture read is independent of an in-flight Core writer', async ()
     publicationBarrier: createTargetPublicationBarrier(),
   });
   if (bound.state !== 'ready') throw new Error('owner unavailable');
-  const owner = bound.value.nanoHostOpening;
   const read = () =>
-    client.reader.readCaptureGate({
-      commandClass: 'read',
-      databaseKey: owner.databaseKey,
-      expectedOpeningGeneration: owner.openingGeneration as OpeningGeneration,
-      input: { sandboxBindingRef: 'no-resident-or-hint' },
-      deadline: deadlineFromTimeoutMs(1800),
-    });
+    bound.value.readNanoHostSnapshot(
+      'nanohost.capture-gate',
+      { sandboxBindingRef: 'no-resident-or-hint' },
+      deadlineFromTimeoutMs(1800)
+    );
   expect(await read()).toMatchObject({ state: 'value', value: [] });
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('hold')));
   const pending = f.submit('hold');

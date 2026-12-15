@@ -69,19 +69,21 @@ async function fixture() {
     actor: viewer,
     administratorEligible: authorization.isCurrentDeploymentAdministrator(coreDb, viewer),
   };
-  const full = () =>
-    readHumanAttention({
-      ...input,
-      repositoryWorkspaceDb: () => openWorkspaceDb(root, DEMO_WORKSPACE_ID),
-    }).items;
+  const full = async () =>
+    (
+      await readHumanAttention({
+        ...input,
+        repositoryWorkspaceDb: () => openWorkspaceDb(root, DEMO_WORKSPACE_ID),
+      })
+    ).items;
   const scoped = () => readScopedHumanAttention({ ...input, threadIds: [thread.id] }).items;
-  const both = (rowId: string) => {
+  const both = async (rowId: string) => {
     // Control only the read clock, after all producer acknowledgements, so whole-row equality is stable.
     const now = Date.now();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(now);
     try {
-      const complete = full().find((row) => row.id === rowId);
+      const complete = (await full()).find((row) => row.id === rowId);
       const selected = scoped().find((row) => row.id === rowId);
       expect(complete, `Missing full attention row ${rowId}`).toBeDefined();
       expect(selected, `Missing scoped attention row ${rowId}`).toBeDefined();
@@ -195,7 +197,7 @@ describe('Shared attention run origin and exact question summary', () => {
   it('uses the exact raising run actor/time, not request creation or the later current run, across full and scoped reads', async () => {
     const f = await fixture();
     const q = await f.question({ source: 'user-input' });
-    const row = f.both(q.rowId);
+    const row = await f.both(q.rowId);
     expect(row.createdAt).toBe(requestedAt);
     expect(row.origin).toEqual({
       startedBy: f.human,
@@ -213,7 +215,7 @@ describe('Shared attention run origin and exact question summary', () => {
       startedAt: '2026-11-11T10:15:00.000Z',
       triggerSource: { kind: 'handoff', summary: 'Unrelated later cause' },
     });
-    const later = f.both(q.rowId);
+    const later = await f.both(q.rowId);
     expect(later.origin).toEqual(row.origin);
     expect(later.questionSummary).toEqual(row.questionSummary);
     expect(later.blocking).toBe(false);
@@ -223,7 +225,7 @@ describe('Shared attention run origin and exact question summary', () => {
     const f = await fixture();
     const texts = ['  First question?  ', 'Second question?\nWith its own line.'];
     const q = await f.question({ texts });
-    const row = f.both(q.rowId);
+    const row = await f.both(q.rowId);
     expect(row.questionSummary).toEqual({
       text: '  First question?  \n\nSecond question?\nWith its own line.',
       truncated: false,
@@ -237,7 +239,7 @@ describe('Shared attention run origin and exact question summary', () => {
       const f = await fixture();
       const actor = { kind, id: 'agent_demo', responsibleUserId: f.userId } as const;
       const q = await f.question({ actor, source: 'handoff' });
-      expect(f.both(q.rowId).origin).toEqual({
+      expect((await f.both(q.rowId)).origin).toEqual({
         startedBy: actor,
         startedAt,
         viewerStartedRun: null,
@@ -259,7 +261,7 @@ describe('Shared attention run origin and exact question summary', () => {
     });
     const actor = { kind: 'user', id: otherId } as const;
     const q = await f.question({ actor, source: 'handoff' });
-    expect(f.both(q.rowId).origin).toEqual({
+    expect((await f.both(q.rowId)).origin).toEqual({
       startedBy: actor,
       startedAt,
       viewerStartedRun: false,
@@ -271,10 +273,12 @@ describe('Shared attention run origin and exact question summary', () => {
       actor: otherViewer,
       administratorEligible: authorization.isCurrentDeploymentAdministrator(f.coreDb, otherViewer),
     };
-    const memberFull = readHumanAttention({
-      ...member,
-      repositoryWorkspaceDb: () => openWorkspaceDb(f.root, DEMO_WORKSPACE_ID),
-    }).items;
+    const memberFull = (
+      await readHumanAttention({
+        ...member,
+        repositoryWorkspaceDb: () => openWorkspaceDb(f.root, DEMO_WORKSPACE_ID),
+      })
+    ).items;
     const memberScoped = readScopedHumanAttention({ ...member, threadIds: [f.thread.id] }).items;
     for (const rows of [memberFull, memberScoped]) {
       const own = rows.find((row) => row.id === q.rowId);
@@ -291,7 +295,7 @@ describe('Shared attention run origin and exact question summary', () => {
   it('does not use request-response permission as independent thread.read permission', async () => {
     const f = await fixture();
     const q = await f.question({ source: 'user-input' });
-    const baseline = f.both(q.rowId);
+    const baseline = await f.both(q.rowId);
     expect(
       authorization.isWorkspaceOperationAuthorized(f.coreDb, f.viewer, DEMO_WORKSPACE_ID, {
         mutating: false,
@@ -318,7 +322,7 @@ describe('Shared attention run origin and exact question summary', () => {
         policyOperation: 'approval.respond',
       })
     ).toBe(true);
-    const denied = f.both(q.rowId);
+    const denied = await f.both(q.rowId);
     expect(denied.origin).toBeNull();
     expect(denied.questionSummary).toBeNull();
     expect(denied.actions).toEqual(baseline.actions);
@@ -333,7 +337,7 @@ describe('Shared attention run origin and exact question summary', () => {
     }
     expect(denied.blocking).toBe(baseline.blocking);
     permission.mockRestore();
-    const restored = f.both(q.rowId);
+    const restored = await f.both(q.rowId);
     expect(restored.origin).toEqual(baseline.origin);
     expect(restored.questionSummary).toEqual(baseline.questionSummary);
   }, 30_000);
@@ -358,7 +362,7 @@ describe('Shared attention run origin and exact question summary', () => {
   it('does not publish secret question text or change its disabled decision semantics', async () => {
     const f = await fixture();
     const q = await f.question({ secret: true });
-    const row = f.both(q.rowId);
+    const row = await f.both(q.rowId);
     expect(row.questionSummary).toBeNull();
     expect(row.origin).toMatchObject({ startedBy: f.human, viewerStartedRun: true });
     expect(row.actions.find((action) => action.kind === 'answer_question')).toMatchObject({
@@ -372,7 +376,7 @@ describe('Shared attention run origin and exact question summary', () => {
       const f = await fixture();
       const text = 'a'.repeat(length);
       const q = await f.question({ texts: [text] });
-      const preview = f.both(q.rowId).questionSummary;
+      const preview = (await f.both(q.rowId)).questionSummary;
       expect(preview).not.toBeNull();
       expect(Buffer.byteLength(JSON.stringify(preview!.text))).toBeLessThanOrEqual(1024);
       expect(preview!.truncated).toBe(length === 1023);
@@ -389,7 +393,7 @@ describe('Shared attention run origin and exact question summary', () => {
     const f = await fixture();
     const text = '🧭"\n\\'.repeat(150);
     const q = await f.question({ texts: [text] });
-    const preview = f.both(q.rowId).questionSummary;
+    const preview = (await f.both(q.rowId)).questionSummary;
     expect(preview).not.toBeNull();
     expect(preview!.truncated).toBe(true);
     expect(preview!.text.length).toBeGreaterThan(0);
@@ -424,7 +428,7 @@ describe('Shared attention run origin and exact question summary', () => {
         },
       ],
     });
-    const row = f.both(q.rowId);
+    const row = await f.both(q.rowId);
     expect(row.questionSummary).toBeNull();
     expect(row.actions.map((action) => action.kind)).toEqual(['open_thread']);
   }, 30_000);
@@ -448,9 +452,9 @@ describe('Shared attention run origin and exact question summary', () => {
       triggerActor: f.human,
       requestedAgentId: 'agent_demo',
     });
-    const row = f
-      .full()
-      .find((candidate) => candidate.id === `scheduler-admission:${entry.queueEntryId}`);
+    const row = (await f.full()).find(
+      (candidate) => candidate.id === `scheduler-admission:${entry.queueEntryId}`
+    );
     expect(row).toBeDefined();
     expect(row!.source.type).toBe('scheduler_admission');
     expect(row!.origin).toBeNull();
@@ -506,7 +510,7 @@ describe('Shared attention run origin and exact question summary', () => {
       (candidate): candidate is QuestionItem => candidate.type === 'user-input-request'
     );
     expect(item).toBeDefined();
-    const row = f.both(`question:${item!.userInputRequestId}`);
+    const row = await f.both(`question:${item!.userInputRequestId}`);
     expect(row.origin).toEqual({
       startedBy: turn.triggerActor,
       startedAt: turn.startedAt,

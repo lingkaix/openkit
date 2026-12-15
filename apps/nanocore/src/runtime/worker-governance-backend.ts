@@ -1225,7 +1225,7 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
    */
   planSession(
     environmentPackage: AgentEnvironmentPackagePreview
-  ): WorkerGovernanceBackendSessionIdentity;
+  ): WorkerGovernanceBackendSessionIdentity | Promise<WorkerGovernanceBackendSessionIdentity>;
 
   /** Reads whether the one configured physical runtime can admit this secret-free package. */
   inspectMaterializationCapacity?(
@@ -1240,7 +1240,7 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
   readThreadHandleLaunch?(input: {
     readonly threadId: string;
     readonly workspaceId: string;
-  }): { readonly launchId: string } | null;
+  }): Promise<{ readonly launchId: string } | null>;
 
   /**
    * Proves exact retained continuity against the current desired package or closes the predecessor after scheduler admission.

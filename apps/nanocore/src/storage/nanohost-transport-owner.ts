@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type {
   ControlNanoHostTransportInput,
@@ -26,6 +25,7 @@ import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
   type ExactCloseIdentity,
+  freezeEntry,
   freezePlainEntryValue,
   getDefaultRevokeConnectionCommands,
   nowMonotonicMs,
@@ -75,6 +75,8 @@ export interface TargetPublicationRecoveryObligation {
 export interface TargetPublicationBarrierController extends TargetPublicationBarrier {
   /** Records the currently authenticated `HostTenureBinding` for `binding.targetId`. */
   registerActiveConnection(binding: HostTenureBinding): void;
+  /** Losing the worker or a Sync ACK ends live authority without inventing a transport close. */
+  invalidateReady(connectionId?: string): void;
   /** Binds C1's `CoreWriteClientPort.revokeConnectionCommands` so synchronous session revocation races W4 decision words (A1, D1-W5). */
   bindConnectionCommandRevoker(revoker: (connectionId: string) => number): void;
   /** Observes active Ready connection registrations so the Core write entry and host-0 worker verify connectionId (K5 / A06). */
@@ -131,11 +133,16 @@ export function createTargetPublicationBarrier(
 ): TargetPublicationBarrierController {
   const ownerName = options.owner ?? 'nanohost-transport-owner';
   const maxDiagnostics = options.maxDiagnostics ?? 256;
-  let connectionRevoker = options.revokeConnectionCommands;
+  let connectionRevoker = options.revokeConnectionCommands ?? getDefaultRevokeConnectionCommands();
 
   const activeByTarget = new Map<string, ActivePublicationEntry>();
   const lastPublishedGenerationByTarget = new Map<string, number>();
-  const activeConnectionByTarget = new Map<string, HostTenureBinding>();
+  /** A-3: a slot is never deleted; a missing or closed slot refuses every live check. */
+  const activeConnectionByTarget = new Map<string, string>();
+  const connectionSlots = new Map<
+    string,
+    { state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
+  >();
   const activeConnectionObservers = new Set<(binding: HostTenureBinding) => void>();
   const revokedConnections = new Set<string>();
   const pendingCloseByOccurrence = new Map<string, ExactCloseIdentity>();
@@ -368,16 +375,8 @@ export function createTargetPublicationBarrier(
 
     revokeSessionSynchronously(binding, closeIdentity): void {
       revokedConnections.add(binding.connectionId);
-      const current = activeConnectionByTarget.get(binding.targetId);
-      if (current && current.connectionId === binding.connectionId) {
-        activeConnectionByTarget.delete(binding.targetId);
-      } else {
-        for (const [targetId, active] of activeConnectionByTarget.entries()) {
-          if (active.connectionId === binding.connectionId) {
-            activeConnectionByTarget.delete(targetId);
-          }
-        }
-      }
+      const slot = connectionSlots.get(binding.connectionId);
+      if (slot) slot.state = 'closed';
       pendingCloseByOccurrence.set(closeIdentity.originalOccurrenceKey, closeIdentity);
       connectionRevoker?.(binding.connectionId);
       recordDiagnostic({
@@ -392,8 +391,13 @@ export function createTargetPublicationBarrier(
 
     isOriginalConnectionCurrent(expected): boolean {
       if (revokedConnections.has(expected.connectionId)) return false;
-      const current = activeConnectionByTarget.get(expected.targetId);
-      if (!current) return true;
+      const slot = connectionSlots.get(expected.connectionId);
+      if (
+        slot?.state !== 'active' ||
+        activeConnectionByTarget.get(expected.targetId) !== expected.connectionId
+      )
+        return false;
+      const current = slot.issuedBinding;
       return (
         current.connectionId === expected.connectionId &&
         current.connectionGeneration === expected.connectionGeneration &&
@@ -404,9 +408,32 @@ export function createTargetPublicationBarrier(
       );
     },
 
-    registerActiveConnection(binding): void {
-      revokedConnections.delete(binding.connectionId);
-      activeConnectionByTarget.set(binding.targetId, binding);
+    invalidateReady(connectionId): void {
+      for (const slot of connectionSlots.values()) {
+        if (
+          slot.state !== 'active' ||
+          (connectionId !== undefined && slot.issuedBinding.connectionId !== connectionId)
+        )
+          continue;
+        slot.state = 'closed';
+        revokedConnections.add(slot.issuedBinding.connectionId);
+        connectionRevoker?.(slot.issuedBinding.connectionId);
+      }
+    },
+
+    registerActiveConnection(rawBinding): void {
+      const binding = freezePlainEntryValue(rawBinding);
+      if (revokedConnections.has(binding.connectionId)) return;
+      if (connectionSlots.has(binding.connectionId)) return;
+      const previousId = activeConnectionByTarget.get(binding.targetId);
+      const previous = previousId ? connectionSlots.get(previousId) : undefined;
+      if (previous?.state === 'active') {
+        previous.state = 'closed';
+        revokedConnections.add(previous.issuedBinding.connectionId);
+        connectionRevoker?.(previous.issuedBinding.connectionId);
+      }
+      connectionSlots.set(binding.connectionId, { state: 'active', issuedBinding: binding });
+      activeConnectionByTarget.set(binding.targetId, binding.connectionId);
       for (const observer of activeConnectionObservers) {
         observer(binding);
       }
@@ -418,13 +445,9 @@ export function createTargetPublicationBarrier(
 
     bindActiveConnectionObserver(observer): void {
       activeConnectionObservers.add(observer);
-      for (const existing of activeConnectionByTarget.values()) {
-        observer(existing);
+      for (const slot of connectionSlots.values()) {
+        if (slot.state === 'active') observer(slot.issuedBinding);
       }
-    },
-
-    listActiveConnections(): readonly HostTenureBinding[] {
-      return [...activeConnectionByTarget.values()];
     },
 
     activeStage(targetId): TargetPublicationStage | null {
@@ -490,7 +513,7 @@ const defaultBarriersByOwner = new WeakMap<object, TargetPublicationBarrierContr
 
 /** Registers the single shared `TargetPublicationBarrierController` for an admitted owner at creation time (B-P6 / B14 / D14). */
 export function registerOwnerPublicationBarrier(
-  owner: Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>,
+  owner: object,
   barrier: TargetPublicationBarrierController
 ): void {
   defaultBarriersByOwner.set(owner, barrier);
@@ -503,7 +526,7 @@ export function registerOwnerPublicationBarrier(
 export function resolveTargetPublicationBarrier(
   storageOrOwner:
     | AdmittedNanoHostTransportStorage
-    | Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>
     | undefined
 ): TargetPublicationBarrierController | undefined {
   if (!storageOrOwner) return undefined;
@@ -516,16 +539,7 @@ export function resolveTargetPublicationBarrier(
       defaultBarriersByOwner.set(storageOrOwner.owner, explicit);
       return explicit;
     }
-    let existing = defaultBarriersByOwner.get(storageOrOwner.owner);
-    if (!existing) {
-      const revoke = getDefaultRevokeConnectionCommands();
-      existing = createTargetPublicationBarrier({
-        owner: 'nanohost-transport-owner',
-        ...(revoke ? { revokeConnectionCommands: revoke } : {}),
-      });
-      defaultBarriersByOwner.set(storageOrOwner.owner, existing);
-    }
-    return existing;
+    return defaultBarriersByOwner.get(storageOrOwner.owner);
   }
   return defaultBarriersByOwner.get(storageOrOwner);
 }
@@ -576,18 +590,19 @@ export interface AdmittedNanoHostTransportStorage {
     allocateTransportConnection?(
       kernel: NanoHostRuntimeTargetEpochKernel,
       input: Extract<ControlRuntimeTargetInput, { kind: 'allocate' }>,
-      connection: import('node:http2').Http2Session
+      connection: import('node:http2').Http2Session,
+      allocationId: string
     ): Promise<{
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
-    read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
+    readonly readSnapshot: import('./core-write-reads.js').NanoHostSnapshotRead;
     /** Reads the original incarnation's durable ingress decision through the admitted owner. */
-    readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
+    readIngressSealed(incarnationId: string): Promise<StorageResult<'nanohost', boolean>>;
     /** Reads only the admitted RuntimeTarget when a separate Native write is awaiting its ACK. */
     readRuntimeTarget?(
       targetId: string
-    ): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
+    ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>>;
     readonly releaseRefusal?: NanoHostReleaseRefusal;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(
@@ -642,17 +657,14 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     readonly signal?: AbortSignal;
   }
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
-  const { owner, kernel } = storage;
-  // B-P3: Freeze plain transition input and close identity synchronously at entry before any await.
   const input = freezePlainEntryValue(rawInput);
-  const frozenCloseIdentity =
-    options?.closeIdentity !== undefined ? freezePlainEntryValue(options.closeIdentity) : undefined;
+  options = freezeEntry(options);
+  const { owner, kernel } = storage;
+  const frozenCloseIdentity = options?.closeIdentity;
   const signal = options?.signal;
   const publicationBarrier = resolveTargetPublicationBarrier(storage);
   const occurrenceId =
-    options?.occurrenceId !== undefined
-      ? freezePlainEntryValue(options.occurrenceId)
-      : randomUUID();
+    frozenCloseIdentity?.originalOccurrenceKey ?? options?.occurrenceId ?? randomUUID();
   const stage = publicationStageForTransition(input);
   const targetId = 'targetId' in input ? input.targetId : undefined;
   // W7: Wait for any prior in-flight publication on this target before starting a successor transition.

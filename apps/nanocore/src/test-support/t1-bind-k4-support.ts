@@ -293,7 +293,7 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
 }
 
 /** Reads stopped Core, Native and Workspace facts for the C4 pre-T1 BIND crash cut. */
-export function readC4StoppedFacts(root: string, saved: SavedT1BindCrashCut) {
+export async function readC4StoppedFacts(root: string, saved: SavedT1BindCrashCut) {
   const attempt = readT1CrashAttempt(root, saved.attemptId);
   let launchRejected = false;
   try {
@@ -302,7 +302,7 @@ export function readC4StoppedFacts(root: string, saved: SavedT1BindCrashCut) {
     launchRejected = true;
   }
   const history = readT1CrashHistory(root, saved);
-  const native = readStoppedTestNanoHost({ dataRoot: root }, (sqlite) => ({
+  const native = await readStoppedTestNanoHost({ dataRoot: root }, (sqlite) => ({
     participant: sqlite
       .prepare(
         `SELECT p.participant_id AS participantId, p.state AS state,

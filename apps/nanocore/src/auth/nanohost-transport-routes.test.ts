@@ -34,11 +34,11 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { vaultEpochFenceOccurrence } from '../storage/nanohost-epoch-invalidation.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
@@ -2413,12 +2413,9 @@ describe('definition-derived deployment administration cutover', () => {
             }
             signal?.throwIfAborted();
             if (held) readWhileHeld();
-            return options.readNanoHostTargetAsync!(id, signal);
-          },
-          readNanoHostTarget: (id) => {
-            if (!held) return options.readNanoHostTarget!(id);
-            readWhileHeld();
-            return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+            const read = options.readNanoHostTargetAsync;
+            if (!read) throw new Error('Admitted runtime target read is missing.');
+            return read(id, signal);
           },
         })
       );
@@ -2519,7 +2516,16 @@ describe('definition-derived deployment administration cutover', () => {
           coreDb: f.coreDb,
           mode: 'server',
           nanoHostConfig: f.config,
-          readNanoHostTarget: createNanoHostCoreReads(f.nanoHostStorage.value.owner).readTarget,
+          readNanoHostTargetAsync: (targetId, signal) => {
+            const v2 = f.nanoHostStorage.value.v2;
+            if (!v2) throw new Error('Admitted NanoHost snapshot reader is missing.');
+            return v2.readNanoHostSnapshot(
+              'nanohost.runtime-target',
+              { targetId },
+              deadlineFromTimeoutMs(10_000),
+              signal
+            );
+          },
         });
         // @ts-expect-error The bundled CLI catalog is JavaScript.
         const { operationCatalog } = await import('../../../../skills/openkit-operations.mjs');
@@ -2536,7 +2542,7 @@ describe('definition-derived deployment administration cutover', () => {
             .get(f.coreDb)!
             .sqlite.prepare('SELECT * FROM nanohost_transport_tokens')
             .all();
-          expect(native['nanohost.runtime-target']()).toEqual(expected);
+          expect(await native['nanohost.runtime-target']()).toEqual(expected);
           expect(await f.client.operations['nanohost.runtime-target']({})).toEqual(expected);
           expect(
             await f.mcp('openkit_read', { operation: 'nanohost.runtime-target', input: {} })

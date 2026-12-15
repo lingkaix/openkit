@@ -195,7 +195,7 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     },
   });
   expect(closed).toMatchObject({ phase: 'closed', fenceRef });
-  mutateAdmittedTestNanoHost(core, (sqlite) =>
+  await mutateAdmittedTestNanoHost(core, (sqlite) =>
     drainNanoHostSandboxAdmission(
       { sqlite },
       { sandboxBindingRef, originPhysicalEpoch: physicalEpoch }

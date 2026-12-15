@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
   readAdmittedTestNanoHost,
@@ -383,7 +382,7 @@ it('X5 W6 an independent admitted Native snapshot completes while Ready ACK is w
     () => f.ready(2),
     async () => {
       expect(f.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
-      const read = f.storage.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId));
+      const read = f.storage.owner.readRuntimeTarget(targetId);
       expect(await Promise.race([read, delay(1500, 'blocked behind Ready ACK')])).toMatchObject({
         state: 'ready',
         value: { ready: true, connectionGeneration: 2 },

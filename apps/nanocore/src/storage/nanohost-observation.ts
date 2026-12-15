@@ -7,6 +7,8 @@ import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
+  NanoHostSnapshotQuery,
+  NanoHostSnapshotRead,
 } from './core-write-reads.js';
 import type { CoreDb } from './db.js';
 import {
@@ -93,6 +95,25 @@ export async function requireNanoHostObservationAsync<QueryName extends CoreWrit
         ...(options?.signal ? { signal: options.signal } : {}),
       });
   return unwrapAsyncReadResult(result);
+}
+
+/** Require verified named evidence; an unavailable owner is never an absence. */
+export async function requireNanoHostSnapshot<Name extends NanoHostSnapshotQuery>(
+  core: Pick<CoreDb, 'dataRoot'>,
+  name: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
+  read?: NanoHostSnapshotRead
+): Promise<CoreWriteReadQueryMap[Name]['result']> {
+  const result = read
+    ? await read(name, params)
+    : await getControlStoreWorkerClient().readNanoHostSnapshot(core.dataRoot, name, params);
+  if (result.state !== 'ready')
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'NanoHost runtime storage is unavailable.',
+      503
+    );
+  return result.value;
 }
 
 /** Keeps one snapshot on the acknowledged owner and stops at the existing storage hold. */
