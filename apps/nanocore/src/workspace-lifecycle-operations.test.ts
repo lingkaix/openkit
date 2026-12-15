@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { allocateEntityId, type Item } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { expect, it, vi } from 'vitest';
@@ -32,11 +34,13 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { isCoreWriteWireCommandEnvelope } from './storage/core-write-ports.js';
 import { observeCoreWriteEntry } from './storage/core-write-test-points.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
+import { stoppedChatAgentScopes } from './storage/workspace-agent-native.js';
 import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
   type WorkspaceBackupManifest,
@@ -44,6 +48,7 @@ import {
 } from './storage/workspace-backup-bundle.js';
 import {
   commitWorkspaceLifecycle,
+  readWorkspaceDrainCensus,
   runWorkspaceLifecycleExclusive,
 } from './storage/workspace-lifecycle.js';
 import {
@@ -873,6 +878,181 @@ it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', a
   }
 });
 
+const archiveActor = { kind: 'local', userId: 'usr_00000000-0000-7000-8000-000000000001' } as const;
+
+async function archiveWithOpening(f: Awaited<ReturnType<typeof fixture>>) {
+  const owner = { coreDb: f.coreDb, workspaceId: f.workspaceId };
+  await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+    const active = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)!;
+    expect(active.state).toBe('active');
+    const archiving = await commitWorkspaceLifecycle(owner, freeze, 'W4', active, {
+      actor: archiveActor,
+      deleteAfter: false,
+    });
+    await commitWorkspaceLifecycle(owner, freeze, 'W5', archiving);
+  });
+  expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)?.state).toBe('archived');
+}
+
+it('W5 refuses an invalid delta without adding a refusal audit to the archived Workspace', async () => {
+  const f = await fixture();
+  const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
+  const client = getControlStoreWorkerClient();
+  const posts: string[] = [];
+  const detach = observeCoreWriteEntry((event) => {
+    if (event.kind === 'post' && event.operation === 'event') posts.push(event.databaseKey);
+  });
+  try {
+    const workspaceId = f.workspaceId;
+    const thread = await f.store.createThread(workspaceId, 'Queued delta');
+    const turn = await f.store.createTurn(workspaceId, thread.id, 'Input', {
+      kind: 'user',
+      id: archiveActor.userId,
+    });
+    const item: Item = {
+      id: allocateEntityId('it'),
+      owner: turn.owner,
+      threadId: thread.id,
+      turnId: turn.id,
+      type: 'assistant-message',
+      status: 'in_progress',
+      text: '',
+      createdAt: turn.startedAt!,
+      completedAt: null,
+    };
+    await f.store.createItem(item);
+    const audit = () =>
+      db.sqlite
+        .prepare(
+          "SELECT audit_event_id FROM audit_events WHERE action='core.protocol.invalid_delta' AND turn_id=?"
+        )
+        .all(turn.id);
+    const publish = (partId: string) =>
+      f.store.persistTurnEvent(turn.id, {
+        workspaceId,
+        threadId: thread.id,
+        turnId: turn.id,
+        event: 'item.delta',
+        data: {
+          type: 'item-delta',
+          itemId: item.id,
+          itemType: 'assistant-message',
+          deltaKind: 'indexed-text-delta',
+          partId,
+          delta: 'text',
+        },
+      });
+    const events = vi.spyOn(client, 'appendEvent');
+    let original: Parameters<typeof client.appendEvent>;
+    try {
+      await expect(publish('missing-active')).rejects.toMatchObject({
+        code: 'core.protocol.invalid_delta',
+      });
+      expect(events).toHaveBeenCalledTimes(1);
+      original = events.mock.calls[0]!;
+    } finally {
+      events.mockRestore();
+    }
+    const before = audit();
+    expect(before).toHaveLength(1);
+    await archiveWithOpening(f);
+    posts.length = 0;
+    const [database, command] = original;
+    if (
+      command.event.data.type !== 'item-delta' ||
+      command.event.data.deltaKind !== 'indexed-text-delta'
+    )
+      throw new Error('Missing the original indexed delta.');
+    const outcome = await client
+      .appendEvent(database, {
+        ...command,
+        event: { ...command.event, data: { ...command.event.data, partId: 'missing-archived' } },
+      })
+      .then(
+        () => 'accepted',
+        (error: unknown) => error
+      );
+    expect(posts).toEqual([`workspace:${db.sqlite.name}`]);
+    expect({ outcome, audit: audit() }).toMatchObject({
+      outcome: { code: 'precondition', commit: 'not-committed' },
+      audit: before,
+    });
+    expect(f.store.getTurnEventsForExport(turn.id)).toEqual([]);
+  } finally {
+    detach();
+    if (db.sqlite.open) db.sqlite.close();
+    await f.close();
+  }
+});
+
+it('W5 rejects a truncate checkpoint before it can drain an archived Workspace Agent', async () => {
+  const f = await fixture();
+  const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
+  const client = getControlStoreWorkerClient();
+  try {
+    const thread = await f.store.createThread(f.workspaceId, 'Still resident');
+    const key = sandboxFixture(db.sqlite.name)('idleChatAgent', {
+      workspaceId: f.workspaceId,
+      threadId: thread.id,
+    });
+    const database = `workspace:${db.sqlite.name}`;
+    const state = () => ({
+      agents: readWorkspaceDrainCensus(db),
+      stops: stoppedChatAgentScopes(db.sqlite, f.workspaceId),
+      commits: db.sqlite
+        .prepare('SELECT original_key FROM lifecycle_original_commits ORDER BY original_key')
+        .all(),
+    });
+    await archiveWithOpening(f);
+    const before = state();
+    expect(before.agents).toContain(`agent:${key}`);
+    const post = Worker.prototype.postMessage;
+    let hits = 0;
+    // Deliver a truncate on the ordinary checkpoint channel. The archive-only
+    // marker must not be necessary to protect the Workspace from a drain.
+    const probe = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: Worker,
+      frame: unknown,
+      transfer
+    ) {
+      if (
+        isCoreWriteWireCommandEnvelope(frame) &&
+        frame.command.operation === 'checkpoint' &&
+        frame.command.database === database
+      ) {
+        hits++;
+        return post.call(
+          this,
+          { ...frame, command: { ...frame.command, truncate: true } },
+          transfer
+        );
+      }
+      return post.call(this, frame, transfer);
+    });
+    const outcome = await client
+      .checkpoint(database)
+      .then(
+        () => 'accepted',
+        (error: unknown) => error
+      )
+      .finally(() => probe.mockRestore());
+    expect(hits).toBe(1);
+    const ordinary = await client.checkpoint(database).then(
+      () => 'accepted',
+      (error: unknown) => error
+    );
+    const refused = { code: 'precondition', commit: 'not-committed' };
+    expect({ ordinary, outcome, ...state() }).toMatchObject({
+      ordinary: refused,
+      outcome: refused,
+      ...before,
+    });
+  } finally {
+    if (db.sqlite.open) db.sqlite.close();
+    await f.close();
+  }
+});
+
 it('W4/W5 refuses an ordinary Goal submitted on the still-open Workspace after Core archive', async () => {
   const f = await fixture();
   const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
@@ -893,17 +1073,7 @@ it('W4/W5 refuses an ordinary Goal submitted on the still-open Workspace after C
     // The public owner has opened this Workspace. Commit the two real registry edges
     // before submitting its original command, without retiring that opening.
     posts.length = 0;
-    const owner = { coreDb: f.coreDb, workspaceId: f.workspaceId };
-    await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
-      const active = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)!;
-      expect(active.state).toBe('active');
-      const archiving = await commitWorkspaceLifecycle(owner, freeze, 'W4', active, {
-        actor,
-        deleteAfter: false,
-      });
-      await commitWorkspaceLifecycle(owner, freeze, 'W5', archiving);
-    });
-    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)?.state).toBe('archived');
+    await archiveWithOpening(f);
     return submit(database, command);
   });
   const create = () => executeGoalOperation('goal.create', input, { actor }, f.store, db);

@@ -3,7 +3,11 @@ import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { CONTROL_RECEIPT_WRITERS } from '../storage/receipt-table-writes.js';
 import { workspaceThreadAgentScopes } from '../storage/schema/work-product.js';
-import { claimWorkspaceAgentTurn } from '../storage/workspace-agent-native.js';
+import {
+  claimWorkspaceAgentTurn,
+  initialWorkspaceAgentScope,
+  writeAgentScopes,
+} from '../storage/workspace-agent-native.js';
 import { stopWorkspaceAgent } from '../storage/workspace-agent-transitions.js';
 import {
   admitWorkspaceTask,
@@ -13,6 +17,19 @@ import {
 } from '../storage/workspace-task-native.js';
 
 export const workspaceWrites = {
+  idleChatAgent(
+    sqlite: Database.Database,
+    { workspaceId, threadId }: { workspaceId: string; threadId: string }
+  ) {
+    const { key, fact } = initialWorkspaceAgentScope(
+      sqlite,
+      workspaceId,
+      { threadId, scopeKind: 'chat', scopeRef: threadId },
+      'Active'
+    );
+    writeAgentScopes(sqlite, threadId, workspaceId, { [key]: fact });
+    return key;
+  },
   stopQueuedTask(
     sqlite: Database.Database,
     {
