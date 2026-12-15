@@ -86,6 +86,39 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+/** The v101 command frame carries workspace-capture inside `command`, not as a bare request. */
+function workspaceCaptureCommand(value: unknown): value is {
+  kind: 'core-write-command';
+  operation: string;
+  database?: string;
+  command: { operation?: string; database?: string; input?: { action?: string } };
+} {
+  if (value === null || typeof value !== 'object') return false;
+  const frame = value as { kind?: unknown; command?: unknown };
+  return (
+    frame.kind === 'core-write-command' &&
+    frame.command !== null &&
+    typeof frame.command === 'object'
+  );
+}
+
+function isWorkspaceCapturePost(value: unknown, database?: string): boolean {
+  if (!workspaceCaptureCommand(value)) return false;
+  return (
+    value.operation === 'workspace-capture' &&
+    value.command.operation === 'workspace-capture' &&
+    (database === undefined || value.database === database)
+  );
+}
+
+function isWorkspaceCaptureAccept(value: unknown): boolean {
+  return (
+    workspaceCaptureCommand(value) &&
+    isWorkspaceCapturePost(value) &&
+    value.command.input?.action === 'accept'
+  );
+}
+
 /** Builds original attachment, package, Turn and backend provenance through their actual owners. */
 async function fixture(bytes = Buffer.from('original captured work\n')) {
   const root = mkdtempSync(join(tmpdir(), 'capture-recovery-owner-'));
@@ -528,12 +561,9 @@ it('retains the exact large source through native admission BUSY and discovers r
     );
     await expect(refused).rejects.toMatchObject({ code: 'busy', commit: 'not-committed' });
     await expect(refused).rejects.not.toBeInstanceOf(PreservedWorkspaceCaptureRefusal);
-    expect(
-      posted.mock.calls.filter(
-        ([request]) =>
-          request.operation === 'workspace-capture' && request.input.action === 'accept'
-      )
-    ).toHaveLength(1);
+    expect(posted.mock.calls.filter(([request]) => isWorkspaceCaptureAccept(request))).toHaveLength(
+      1
+    );
     expect(f.db.sqlite.pragma('query_only', { simple: true })).toBe(1);
     deepStrictEqual(rows(f.db), before);
     deepStrictEqual(await readRawWorkspaceCapture(f.root, f.identity), f.source);
@@ -634,9 +664,7 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     // Existing worker-client test method: each real postMessage call records its actual host.
     // Opening finished before the spy; this scope has only this capture's in-flight operation.
     const capturePosts = posted.mock.calls.flatMap(([request], index) =>
-      request.database === database && request.operation !== 'physical-forecast'
-        ? [posted.mock.contexts[index]]
-        : []
+      isWorkspaceCapturePost(request, database) ? [posted.mock.contexts[index]] : []
     );
     expect(capturePosts.length).toBeGreaterThan(0);
     expect(new Set(capturePosts).size).toBe(1);
@@ -646,9 +674,7 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     expect(failure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
     expect(failure).not.toBeInstanceOf(PreservedWorkspaceCaptureRefusal);
     expect(
-      posted.mock.calls.filter(
-        ([request]) => request.database === database && request.operation !== 'physical-forecast'
-      )
+      posted.mock.calls.filter(([request]) => isWorkspaceCapturePost(request, database))
     ).toHaveLength(capturePosts.length);
     expect(rows(f.db)).toEqual(committed);
     expect(await readRawWorkspaceCapture(f.root, f.identity)).toEqual(f.source);
