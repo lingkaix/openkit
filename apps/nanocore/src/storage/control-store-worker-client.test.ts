@@ -95,7 +95,6 @@ import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { initializeTestCore } from '../test-support/store.js';
-import { withUserEvidence } from '../test-support/user-read-evidence.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
 import {
@@ -157,7 +156,7 @@ import {
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
-import { initializeUserStorage } from './server-owner-bindings.js';
+import { openInitializedUserReadDb } from './server-owner-bindings.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import {
   inspectServerWorkContainmentEvidence,
@@ -5482,16 +5481,7 @@ describe('typed global capture cut across native physical owners', () => {
         productOwner: coreScope.owner,
         contentMount: coreScope.contentMount,
       });
-      await initializeUserStorage(f.client, f.root, f.userId);
-      const userCoordinates = { dataRoot: f.root, userId: f.userId };
-      const readLiveReceipt = () =>
-        withUserEvidence(f.root, f.userId, (sqlite) =>
-          readThreadReadReceipt(
-            { scope: 'user', sqlite, dataRoot: f.root, userId: f.userId },
-            workspace.id,
-            userTurn.threadId
-          )
-        );
+      const userDb = await openInitializedUserReadDb(f.client, f.root, f.userId);
       const coreCommands = await Promise.all(
         turns.slice(0, 2).map(async (turn, index) => {
           const scope = { workspaceId: workspace.id, threadId: turn.threadId, turnId: turn.id };
@@ -5601,13 +5591,12 @@ describe('typed global capture cut across native physical owners', () => {
         void promise.catch(() => {}); // Observe early failures without replacing the original result.
         return promise;
       };
+      let userClosed = false;
       let backupRoot: string | undefined;
       try {
         const initialCore = track(admitCoreScheduler(f.coreDb, coreCommands[0]!));
         const initialUser = track(
-          advanceThreadReadReceipt(userCoordinates, workspace.id, userTurn.threadId, [
-            eligible[0]!.id,
-          ])
+          advanceThreadReadReceipt(userDb, workspace.id, userTurn.threadId, [eligible[0]!.id])
         );
         const initialWorkspace = track(f.store.createItem(workspaceItems[0]!));
         void Promise.all([initialCore, initialUser, initialWorkspace]).catch(initialPosted.reject);
@@ -5632,7 +5621,8 @@ describe('typed global capture cut across native physical owners', () => {
           expect(() =>
             requireSchedulerAdmissionEntry(f.coreDb, coreCommands[0]!.entry.queueEntryId)
           ).toThrow();
-        if (heldScope === 'User') expect(readLiveReceipt()).toEqual([]);
+        if (heldScope === 'User')
+          expect(readThreadReadReceipt(userDb, workspace.id, userTurn.threadId)).toEqual([]);
         if (heldScope === 'Workspace')
           expect(f.store.listThreadItems(workspace.id, itemTurn.threadId)).toEqual([]);
         const operations = createDataRootAdminOperationImplementations(
@@ -5668,7 +5658,9 @@ describe('typed global capture cut across native physical owners', () => {
         expect(
           requireSchedulerAdmissionEntry(f.coreDb, coreCommands[0]!.entry.queueEntryId)
         ).toEqual(queue.entry);
-        expect(readLiveReceipt()).toEqual([eligible[0]!.id]);
+        expect(readThreadReadReceipt(userDb, workspace.id, userTurn.threadId)).toEqual([
+          eligible[0]!.id,
+        ]);
         expect(f.store.listThreadItems(workspace.id, itemTurn.threadId)).toEqual([
           workspaceItems[0],
         ]);
@@ -5709,12 +5701,12 @@ describe('typed global capture cut across native physical owners', () => {
           })
         );
         const laterUser = track(
-          advanceThreadReadReceipt(userCoordinates, workspace.id, userTurn.threadId, [
-            eligible[1]!.id,
-          ]).then((value) => {
-            laterAcknowledged++;
-            return value;
-          })
+          advanceThreadReadReceipt(userDb, workspace.id, userTurn.threadId, [eligible[1]!.id]).then(
+            (value) => {
+              laterAcknowledged++;
+              return value;
+            }
+          )
         );
         const laterWorkspace = track(
           f.store.createItem(workspaceItems[1]!).then((value) => {
@@ -5726,7 +5718,9 @@ describe('typed global capture cut across native physical owners', () => {
         await allLateEntered.promise; // Original request functions ran; a pending Promise alone is not the oracle.
         expect(laterAcknowledged).toBe(0);
         expect(frames).toEqual(firstFrames);
-        expect(readLiveReceipt()).toEqual([eligible[0]!.id]);
+        expect(readThreadReadReceipt(userDb, workspace.id, userTurn.threadId)).toEqual([
+          eligible[0]!.id,
+        ]);
         expect(f.store.listThreadItems(workspace.id, itemTurn.threadId)).toEqual([
           workspaceItems[0],
         ]);
@@ -5774,6 +5768,8 @@ describe('typed global capture cut across native physical owners', () => {
         expect(laterAcknowledged).toBe(3);
         expect(frames).toHaveLength(6);
         expect(new Set(frames.map((frame) => frame.id)).size).toBe(6);
+        userDb.sqlite.close();
+        userClosed = true;
         await shutdownControlStoreWorkerClient();
         closeWorkspaceProductReadHandles(f.root);
         const cold = new FsStore({ dataRoot: f.root });
@@ -5805,6 +5801,7 @@ describe('typed global capture cut across native physical owners', () => {
         release(gate);
         releaseCapture.resolve();
         await Promise.allSettled(tracked);
+        if (!userClosed) userDb.sqlite.close();
         closeWorkspaceProductReadHandles(f.root);
         if (backupRoot) closeWorkspaceProductReadHandles(backupRoot);
       }
@@ -5843,6 +5840,7 @@ describe('typed global capture cut across native physical owners', () => {
       await releaseCapture.promise;
       return resume;
     });
+    const posted = vi.spyOn(Worker.prototype, 'postMessage');
     const nativeOpen = f.client.open.bind(f.client);
     vi.spyOn(f.client, 'open').mockImplementation((...args) => {
       const result = nativeOpen(...args);
@@ -5866,14 +5864,13 @@ describe('typed global capture cut across native physical owners', () => {
           throw new Error('Backup bypassed its actual copy boundary.');
         }),
       ]);
-      firstUser = initializeUserStorage(f.client, f.root, f.userId).then(async () => {
+      firstUser = openInitializedUserReadDb(f.client, f.root, f.userId).then(async (reader) => {
         acknowledged = true;
-        return advanceThreadReadReceipt(
-          { dataRoot: f.root, userId: f.userId },
-          workspace.id,
-          thread.id,
-          [item.id]
-        );
+        try {
+          return await advanceThreadReadReceipt(reader, workspace.id, thread.id, [item.id]);
+        } finally {
+          reader.sqlite.close();
+        }
       });
       void firstUser.catch(() => {});
       await Promise.race([
@@ -5884,6 +5881,12 @@ describe('typed global capture cut across native physical owners', () => {
       ]);
       expect(acknowledged).toBe(false);
       expect(existsSync(path)).toBe(false);
+      expect(
+        posted.mock.calls.filter(([frame]) => {
+          const request = postedCommand(frame);
+          return request?.operation === 'open' && request.path === path;
+        })
+      ).toEqual([]);
       releaseCapture.resolve();
       const captured = await backup;
       backupRoot = join(`${f.root}.backups`, captured.backupId);
@@ -5898,6 +5901,12 @@ describe('typed global capture cut across native physical owners', () => {
       ).toBe(false);
       expect(await firstUser).toBeUndefined();
       expect(acknowledged).toBe(true);
+      expect(
+        posted.mock.calls.filter(([frame]) => {
+          const request = postedCommand(frame);
+          return request?.operation === 'open' && request.path === path;
+        })
+      ).toHaveLength(1);
       await shutdownControlStoreWorkerClient();
       closeWorkspaceProductReadHandles(f.root);
       const coldUser = openUserReadDb(f.root, f.userId);
