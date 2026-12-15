@@ -85,7 +85,7 @@ vi.mock('node:worker_threads', async (load) => {
         ) {
           if (fault.replyId && isRecord(reply.result.delivery)) {
             args[0] = {
-              ...args[0],
+              ...(args[0] as object),
               reply: {
                 ...reply,
                 result: {

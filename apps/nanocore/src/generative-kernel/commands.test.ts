@@ -15,7 +15,10 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import type { ControlWorkerCommand } from '../storage/control-store-worker-protocol.js';
+import {
+  type ControlWorkerCommand,
+  isCoreWriteOriginalSlotWireMessage,
+} from '../storage/control-store-worker-protocol.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { observeTestAppRecordCount } from '../test-support/store.js';
 import type { KernelCommandContext } from './commands.js';
@@ -89,39 +92,26 @@ vi.mock('node:worker_threads', async (load) => {
         // Native SQL, immutable publication and acknowledgements stay genuine.
         this.on('message', (value: unknown) => {
           if (
-            value !== null &&
-            typeof value === 'object' &&
-            'status' in value &&
-            value.status === 'physical-forecast' &&
-            'files' in value &&
-            Array.isArray(value.files) &&
+            isCoreWriteOriginalSlotWireMessage(value) &&
+            value.message.slotKind === 'forecast' &&
             commitBoundary.forecastPath !== undefined
           ) {
             commitBoundary.forecastCount += 1;
-            value.files[0].path = commitBoundary.forecastPath;
+            value.message.files[0]!.path = commitBoundary.forecastPath;
           }
         });
         const postMessage = this.postMessage.bind(this);
         this.postMessage = ((...args: Parameters<native.Worker['postMessage']>) => {
           const value = args[0];
           if (
-            value !== null &&
-            typeof value === 'object' &&
-            'operation' in value &&
-            value.operation === 'physical-forecast' &&
-            'decision' in value &&
-            typeof value.decision === 'string'
-          )
-            commitBoundary.forecastDecisions.push(value.decision);
-          if (
-            commitBoundary.failForecastDecision &&
-            value !== null &&
-            typeof value === 'object' &&
-            'operation' in value &&
-            value.operation === 'physical-forecast'
+            isCoreWriteOriginalSlotWireMessage(value) &&
+            value.message.slotKind === 'forecast-decision'
           ) {
-            commitBoundary.forecastDecisionFailed = true;
-            throw new Error('Injected physical forecast channel failure.');
+            commitBoundary.forecastDecisions.push(value.message.decision);
+            if (commitBoundary.failForecastDecision) {
+              commitBoundary.forecastDecisionFailed = true;
+              throw new Error('Injected physical forecast channel failure.');
+            }
           }
           return postMessage(...args);
         }) as native.Worker['postMessage'];

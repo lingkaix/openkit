@@ -25,6 +25,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { registerWorkerInferenceRoutes } from './gateway-routes.js';
@@ -108,7 +109,8 @@ vi.mock('node:worker_threads', async (load) => {
           released = true;
           super.emit(event, ...args);
         };
-        if (event === 'message' && streamWriter.holdReply?.(args[0], release)) return true;
+        const reply = controlWorkerReply(args[0]);
+        if (event === 'message' && reply && streamWriter.holdReply?.(reply, release)) return true;
         return super.emit(event, ...args);
       }
     },
@@ -318,43 +320,35 @@ async function fixture(
   };
 }
 
-/**
- * Steps faked gateway backoff one second at a time.
- * Synchronous advances avoid waiting on the next delay. setImmediate still delivers native replies.
- * The lone 120s deadline timer is left in place so the pre-commit budget does not expire.
- */
-async function settleFakedBackoff<T>(pending: Promise<T>): Promise<T> {
-  const outcome = pending.then(
-    (value) => ({ ok: true as const, value }),
-    (error: unknown) => ({ ok: false as const, error })
-  );
-  let settled = false;
-  void outcome.finally(() => {
-    settled = true;
-  });
-  let advanced = 0;
-  let maxTimers = 0;
-  const wallDeadline = performance.now() + 8_000;
-  while (!settled && performance.now() < wallDeadline && advanced < 20) {
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    if (settled) break;
-    maxTimers = Math.max(maxTimers, vi.getTimerCount());
-    if (vi.getTimerCount() < 2) continue;
-    vi.advanceTimersByTime(1_000);
-    advanced += 1;
+/** Advance only a newly armed retry delay, not the request deadline or Worker supervision. */
+async function settleFakedBackoff<T>(start: () => T | Promise<T>): Promise<T> {
+  const timers = vi.spyOn(globalThis, 'setTimeout');
+  try {
+    let settled = false;
+    const outcome = Promise.resolve(start())
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
+      )
+      .finally(() => {
+        settled = true;
+      });
+    let seen = 0;
+    const deadline = performance.now() + 8_000;
+    while (!settled && performance.now() < deadline) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      while (!settled && seen < timers.mock.calls.length) {
+        const delay = timers.mock.calls[seen++]?.[1];
+        if (delay === 1_000 || delay === 2_000 || delay === 4_000) vi.advanceTimersByTime(delay);
+      }
+    }
+    if (!settled) throw new Error('Gateway backoff did not settle under fake timers.');
+    const result = await outcome;
+    if (!result.ok) throw result.error;
+    return result.value;
+  } finally {
+    timers.mockRestore();
   }
-  await new Promise<void>((resolve) => {
-    setImmediate(resolve);
-  });
-  if (!settled)
-    throw new Error(
-      `Gateway backoff did not settle under fake timers. timers=${vi.getTimerCount()} max=${maxTimers} advanced=${advanced}`
-    );
-  const result = await outcome;
-  if (!result.ok) throw result.error;
-  return result.value;
 }
 
 /** Supplies real SSE output before an injected reader failure, without a Provider effect. */
@@ -1511,7 +1505,7 @@ it('clears observed rejection before a retry with no HTTP evidence', async () =>
     });
   // Native handoffs stay on the real event loop. Only the gateway backoff timers are faked.
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-  const response = await settleFakedBackoff(f.post(false));
+  const response = await settleFakedBackoff(() => f.post(false));
   expect(response.status).toBe(400);
   expect(f.dispatch).toHaveBeenCalledTimes(2);
   expect(warn).toHaveBeenCalledTimes(1);
@@ -1554,7 +1548,7 @@ it('logs only the final exhausted attempt with its observed upstream status', as
   );
   // Native handoffs stay on the real event loop. Only the gateway backoff timers are faked.
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-  const response = await settleFakedBackoff(f.post(false));
+  const response = await settleFakedBackoff(() => f.post(false));
   expect(response.status).toBe(503);
   expect(await response.json()).toMatchObject({
     error: { code: 'gateway_logical_model_unavailable', cause: 'provider_unavailable' },

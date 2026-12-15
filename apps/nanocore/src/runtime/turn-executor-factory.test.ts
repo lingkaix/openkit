@@ -279,6 +279,8 @@ import {
 import {
   heldCoreIdleCommit,
   releaseCommit,
+  controlWorkerRequest,
+  controlWorkerReply,
 } from '../test-support/control-native-transport.js';
 import {
   createDemoStore,
@@ -289,11 +291,12 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
-import { pinBusySurvivingSandboxesAtBootInTransaction } from '../storage/sandbox-allocation-native.js';
+
 import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
 import { retainedTurnAgent } from '../storage/workspace-agent-native.js';
 import {
   createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
   testVolumeAllocation,
 } from '../test-support/sandbox-volume-fixture.js';
 import {
@@ -3671,29 +3674,38 @@ describe('createConfiguredTurnExecutor', () => {
           .get(launchId, incarnation, attemptId);
         return { incarnation, member, binding, image: sqlite.serialize() };
       });
-    const boot = (cut: Awaited<ReturnType<typeof readBack>>) => {
+    const boot = async (cut: Awaited<ReturnType<typeof readBack>>) => {
       // Reopen an exact stopped Native image on disk so SQLite can open its WAL-mode header.
       const root = mkdtempSync(join(tmpdir(), 'boot-pin-image-'));
       const path = join(root, 'nanohost.sqlite');
       writeFileSync(path, cut.image);
-      const sqlite = new Database(path, { fileMustExist: true });
+      // The pin operation now writes through a native product writer. Run it on a real
+      // Worker against the stopped image, without changing the Main-thread guard.
+      const worker = new NativeWorker(`
+        const { workerData: cut, parentPort: reply } = require('node:worker_threads');
+        const Sqlite = require(cut.databaseModule);
+        import(cut.owner).then(({ pinBusySurvivingSandboxesAtBootInTransaction: pin }) => {
+          const db = new Sqlite(cut.path, { fileMustExist: true });
+          try {
+            const pinned = db.transaction(() => pin(db, { timestamp: new Date().toISOString() })).immediate();
+            const sandbox = db.prepare('SELECT lifecycle_state AS state, whole_retirement_pinned AS pinned FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?').get(cut.incarnation);
+            reply.postMessage({ pinned, sandbox });
+          } finally {
+            db.close();
+          }
+        });
+      `, {
+        eval: true,
+        workerData: {
+          path, incarnation: cut.incarnation,
+          owner: join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'sandbox-allocation-native.js'),
+        },
+      });
       try {
-        const pinned = sqlite
-          .transaction(() =>
-            pinBusySurvivingSandboxesAtBootInTransaction(sqlite, {
-              timestamp: new Date().toISOString(),
-            })
-          )
-          .immediate();
-        return {
-          pinned,
-          sandbox: sqlite
-            .prepare(`SELECT lifecycle_state AS state, whole_retirement_pinned AS pinned
-            FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
-            .get(cut.incarnation),
-        };
+        const [result] = await once(worker, 'message');
+        return result;
       } finally {
-        sqlite.close();
+        await worker.terminate();
         rmSync(root, { recursive: true, force: true });
       }
     };
@@ -3701,7 +3713,7 @@ describe('createConfiguredTurnExecutor', () => {
     const busy = await readBack();
     expect(busy.member).toMatchObject({ id: expect.any(String), state: 'claimed' });
     expect(busy.binding).toEqual({ turn: turnId, attempt: attemptId });
-    expect(boot(busy)).toEqual({
+    expect(await boot(busy)).toEqual({
       pinned: [busy.incarnation],
       sandbox: { state: 'closing', pinned: 1 },
     });
@@ -3710,7 +3722,7 @@ describe('createConfiguredTurnExecutor', () => {
     expect(idle.incarnation).toBe(busy.incarnation);
     expect(idle.member).toEqual(busy.member);
     expect(idle.binding).toEqual({ turn: null, attempt: null });
-    expect(boot(idle)).toEqual({ pinned: [], sandbox: { state: 'open', pinned: 0 } });
+    expect(await boot(idle)).toEqual({ pinned: [], sandbox: { state: 'open', pinned: 0 } });
   });
 
   it('exposes NanoHost as the sole production runtime selector', () => {
@@ -22514,7 +22526,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         this: NativeWorker,
         ...args: Parameters<NativeWorker['postMessage']>
       ) {
-        const message = args[0];
+        const message = controlWorkerRequest(args[0]);
         if (message?.operation === 'core-journal' && message.input.kind.startsWith('idle-')) {
           journalRequests.set(message.id, message.input.kind);
           if (message.input.kind === 'idle-intent') {
@@ -22531,7 +22543,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         this: MessagePort,
         ...args: Parameters<MessagePort['postMessage']>
       ) {
-        const message = args[0];
+        const message = controlWorkerRequest(args[0]);
         if (
           message &&
           typeof message === 'object' &&
@@ -22556,8 +22568,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       event,
       ...args
     ) {
-      if (event === 'message' && args[0]?.operation === 'core-journal') {
-        const kind = journalRequests.get(args[0].id);
+      const reply = controlWorkerReply(args[0]);
+      if (event === 'message' && reply?.status === 'ok' && reply.operation === 'core-journal') {
+        const kind = journalRequests.get(reply.id);
         if (kind) observeJournalScope(kind, 'ack');
       }
       return emitJournal.call(this, event, ...args);

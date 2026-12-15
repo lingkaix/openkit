@@ -1066,43 +1066,35 @@ describe('conversation.submit pre-contact policy refusal', () => {
   }
 });
 
-/**
- * Steps faked gateway backoff one second at a time.
- * Synchronous advances avoid waiting on the next delay. setImmediate still delivers native replies.
- * The lone 120s deadline timer is left in place so the pre-commit budget does not expire.
- */
-async function settleFakedBackoff<T>(pending: Promise<T>): Promise<T> {
-  const outcome = pending.then(
-    (value) => ({ ok: true as const, value }),
-    (error: unknown) => ({ ok: false as const, error })
-  );
-  let settled = false;
-  void outcome.finally(() => {
-    settled = true;
-  });
-  let advanced = 0;
-  let maxTimers = 0;
-  const wallDeadline = performance.now() + 8_000;
-  while (!settled && performance.now() < wallDeadline && advanced < 20) {
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    if (settled) break;
-    maxTimers = Math.max(maxTimers, vi.getTimerCount());
-    if (vi.getTimerCount() < 2) continue;
-    vi.advanceTimersByTime(1_000);
-    advanced += 1;
+/** Advance only a newly armed retry delay, not the request deadline or Worker supervision. */
+async function settleFakedBackoff<T>(start: () => T | Promise<T>): Promise<T> {
+  const timers = vi.spyOn(globalThis, 'setTimeout');
+  try {
+    let settled = false;
+    const outcome = Promise.resolve(start())
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
+      )
+      .finally(() => {
+        settled = true;
+      });
+    let seen = 0;
+    const deadline = performance.now() + 8_000;
+    while (!settled && performance.now() < deadline) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      while (!settled && seen < timers.mock.calls.length) {
+        const delay = timers.mock.calls[seen++]?.[1];
+        if (delay === 1_000 || delay === 2_000 || delay === 4_000) vi.advanceTimersByTime(delay);
+      }
+    }
+    if (!settled) throw new Error('Gateway backoff did not settle under fake timers.');
+    const result = await outcome;
+    if (!result.ok) throw result.error;
+    return result.value;
+  } finally {
+    timers.mockRestore();
   }
-  await new Promise<void>((resolve) => {
-    setImmediate(resolve);
-  });
-  if (!settled)
-    throw new Error(
-      `Gateway backoff did not settle under fake timers. timers=${vi.getTimerCount()} max=${maxTimers} advanced=${advanced}`
-    );
-  const result = await outcome;
-  if (!result.ok) throw result.error;
-  return result.value;
 }
 
 describe('public durable logical Gateway lineage', () => {
@@ -1369,7 +1361,7 @@ describe('public durable logical Gateway lineage', () => {
     ]);
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
-      const response = await settleFakedBackoff(f.post('responses'));
+      const response = await settleFakedBackoff(() => f.post('responses'));
       expect(response.status).toBe(200);
       const { calls } = f.read();
       expect(calls).toHaveLength(1);
@@ -1435,7 +1427,7 @@ describe('public durable logical Gateway lineage', () => {
       });
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
-      const response = await settleFakedBackoff(f.post('responses'));
+      const response = await settleFakedBackoff(() => f.post('responses'));
       expect(response.status).toBe(200);
       const { calls, usage } = f.read();
       expect(calls).toHaveLength(1);

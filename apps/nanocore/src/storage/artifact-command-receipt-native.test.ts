@@ -14,6 +14,10 @@ import { commandRequestKey, FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createApp, createAppWithLocalIdentity } from '../test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
@@ -173,14 +177,14 @@ vi.mock('node:worker_threads', async (load) => {
         faults.workers.push(this);
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message = args[0] as {
+        const message = controlWorkerRequest(args[0]) as {
           operation?: string;
           id?: number;
           content?: ArrayBuffer;
         };
         if (
           faults.holdFailure &&
-          message.operation === 'transition' &&
+          message?.operation === 'transition' &&
           typeof message.id === 'number' &&
           message.content instanceof ArrayBuffer
         ) {
@@ -195,7 +199,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const message = args[0] as
+        const message = controlWorkerReply(args[0]) as
           | {
               id?: number;
               status?: string;
@@ -225,6 +229,29 @@ vi.mock('node:worker_threads', async (load) => {
     },
   };
 });
+
+/** R6 permits only reopening the same file for readback, never another mutation. */
+function expectNoRepost(since: number) {
+  const opened = new Map<string, unknown>();
+  for (const frame of faults.posts.slice(0, since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') opened.set(request.database, request);
+  }
+  for (const frame of faults.posts.slice(since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') {
+      const prior = opened.get(request.database);
+      expect(prior).toBeDefined();
+      expect(request).toEqual({ ...(prior as object), id: request.id, create: false });
+    } else {
+      expect(frame).toMatchObject({
+        kind: expect.stringMatching(
+          /^(read-product-readback|read-register-opening|read-snapshot)$/
+        ),
+      });
+    }
+  }
+}
 
 type Kind = 'import' | 'version-commit' | 'version-file-commit' | 'introduce';
 const kinds = ['import', 'version-commit', 'version-file-commit', 'introduce'] as const;
@@ -743,10 +770,10 @@ it.each(kinds.flatMap((kind) => ([1, 2] as const).map((stage) => ({ kind, stage 
     release();
     expect((await pending).status).toBeGreaterThanOrEqual(400);
     expect(f.retained()).toEqual(retained);
-    expect(faults.posts).toHaveLength(count);
+    expectNoRepost(count);
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);
-    expect(faults.posts).toHaveLength(count);
+    expectNoRepost(count);
     await f.cold();
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);

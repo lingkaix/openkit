@@ -51,7 +51,11 @@ import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.j
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
-import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import {
+  controlWorkerRequest,
+  heldCommit,
+  releaseCommit,
+} from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -740,9 +744,10 @@ describe('retired registry consumers and retained Core migration', () => {
     });
     assertUnpublished();
     expect(publication).not.toHaveBeenCalled();
-    const post = posted.mock.calls.findLastIndex(
-      ([message]) => (message as { database?: string }).database === database
-    );
+    const post = posted.mock.calls.findLastIndex(([message]) => {
+      const request = controlWorkerRequest(message);
+      return request && 'database' in request && request.database === database;
+    });
     expect(post).toBeGreaterThanOrEqual(0);
     await posted.mock.contexts[post]!.terminate();
     await expect(original.result).rejects.toMatchObject({ code: 'unavailable', commit: 'unknown' });

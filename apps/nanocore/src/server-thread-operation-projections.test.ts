@@ -67,6 +67,7 @@ vi.mock('node:worker_threads', async (load) => {
             ...options,
             eval: true,
             workerData: {
+              ...options?.workerData,
               databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
               gate: new Int32Array(commitBoundary.gate),
               point: commitBoundary.point,
