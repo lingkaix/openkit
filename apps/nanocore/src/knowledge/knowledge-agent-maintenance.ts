@@ -38,6 +38,7 @@ import {
 } from '../storage/control-store-admission-codecs.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 import { serverWorkUnavailable } from '../storage/server-work-command.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { DEFAULT_NOTEBOOK_INDEX, NotebookError } from './notebook.js';
@@ -737,7 +738,8 @@ export async function prepareKnowledgeMaintenance(
             // A narrow editor selection may omit unchanged base objects needed by the full candidate proof.
             await notebook.preloadRevisionAsync(baseRevision);
             assertCurrent();
-            const release = getControlStoreWorkerClient().enterWorkspaceMutation(
+            const release = enterWorkspaceMutationGate(
+              getControlStoreWorkerClient(),
               dependencies.coreDb.dataRoot,
               input.workspaceId
             );

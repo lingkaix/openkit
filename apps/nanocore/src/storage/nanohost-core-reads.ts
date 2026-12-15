@@ -10,6 +10,7 @@ import {
   getNanoHostTransportTokenRecord,
   listNanoHostTransportTokenRecords,
 } from '../auth/nanohost-transport-token-store.js';
+import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,
@@ -35,8 +36,15 @@ import {
   type VerifiedWorkspaceCapture,
   verifyWorkspaceCaptureAtGateInDb,
 } from '../runtime/workspace-reconciliation-read.js';
+import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { controlStoreDriverFailure } from './control-store-config.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import {
+  admitNanoHostWorkerFinalInDb,
+  inspectCoreNanoHostRecoveryRelease,
+  inspectCoreNanoHostTerminalRelease,
+  readContainmentEvidenceHandoff,
+} from './core-journal-native.js';
 import type {
   CurrentHostReadyFacts,
   NanoHostCaptureGateInput,
@@ -67,6 +75,8 @@ import {
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
 import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
+import { readNanoHostTerminalPhysicalCleanup } from './nanohost-recovery-native.js';
+import { WorkerFinalStatusRefusal } from './worker-control-final-status-codecs.js';
 
 /** Verified physical opening descriptor bound to a bounded off-Main snapshot reader (W6). */
 export interface VerifiedReadOpening {
@@ -1088,6 +1098,196 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           const core = bindCoreSqlite(sqlite, opening.dataRoot);
           return valueResult(
             isSandboxReleaseRefusalFenced(core, params.executionId)
+          ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
+
+        case 'core.is-deployment-administrator': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.is-deployment-administrator']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for deployment administrator check.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          const authorized = isCurrentDeploymentAdministrator(
+            core,
+            params.actor,
+            params.nowIso ? new Date(params.nowIso) : undefined
+          );
+          return valueResult(authorized) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'core.nanohost-terminal-release-context': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.nanohost-terminal-release-context']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for terminal release context lookup.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          const attempt = requireSchedulerExecutionAttempt(core, params.attemptId);
+          const recoveryRoot =
+            params.mode === 'recovery'
+              ? readExecutionJournalRoot(core, {
+                  owner: { kind: 'server' },
+                  executionId: params.attemptId,
+                })
+              : undefined;
+          const nativeSqlite = new Database(params.nativePath, {
+            readonly: true,
+            fileMustExist: true,
+          });
+          try {
+            nativeSqlite.pragma('query_only = ON');
+            nativeSqlite.pragma('busy_timeout = 1000');
+            const session = getWorkerBackendSession({ sqlite: nativeSqlite }, params.attemptId);
+            const current = session
+              ? getNanoHostRuntimeTarget({ sqlite: nativeSqlite }, session.runtimeTargetId)
+              : null;
+            let target = current;
+            if (current && params.mode) {
+              const cleanup = readNanoHostTerminalPhysicalCleanup(core, nativeSqlite, attempt);
+              target = cleanup
+                ? {
+                    ...current,
+                    physicalEpoch: cleanup.physicalEpoch,
+                    connectionGeneration: cleanup.connectionGeneration,
+                  }
+                : null;
+            }
+            const selection =
+              params.mode === 'unused-preparation' || params.mode === 'ready-binding'
+                ? undefined
+                : requireSchedulerExecutionAttemptAdmissionContext(core, params.attemptId)
+                    .workerStorageChoice;
+            return valueResult({
+              attempt,
+              ...(recoveryRoot !== undefined ? { recoveryRoot } : {}),
+              target,
+              ...(selection !== undefined ? { selection } : {}),
+            }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+          } finally {
+            nativeSqlite.close();
+          }
+        }
+
+        case 'core.nanohost-terminal-release-inspect': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.nanohost-terminal-release-inspect']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for terminal release inspection.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          if (params.mode === 'attempt') {
+            const released = requireSchedulerExecutionAttempt(core, params.attemptId);
+            return valueResult({
+              phase: released.phase,
+              fenceRef: released.fenceRef,
+            }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+          }
+          if (params.mode === 'terminal') {
+            return valueResult({
+              settled: inspectCoreNanoHostTerminalRelease(core, params.input).state === 'settled',
+            }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+          }
+          const nativeSqlite = new Database(params.nativePath, {
+            readonly: true,
+            fileMustExist: true,
+          });
+          const wsPath = workspaceDbPath(opening.dataRoot, params.workspaceId);
+          const wsStat = lstatSync(wsPath);
+          const wsHandle = openControlStoreProductReadHandle(wsPath, {
+            kind: 'workspace',
+            workspaceId: params.workspaceId,
+          });
+          try {
+            nativeSqlite.pragma('query_only = ON');
+            nativeSqlite.pragma('busy_timeout = 1000');
+            if (`${wsStat.dev}:${wsStat.ino}` !== params.workspaceIdentity) {
+              return valueResult({ settled: false }) as AsyncReadResult<
+                CoreWriteReadQueryMap[QueryName]['result']
+              >;
+            }
+            const workspace = bindWorkspaceSqlite(
+              wsHandle.sqlite,
+              opening.dataRoot,
+              params.workspaceId
+            );
+            return valueResult({
+              settled:
+                inspectCoreNanoHostRecoveryRelease(core, params.input, {
+                  native: nativeSqlite,
+                  workspace,
+                }).state === 'settled',
+            }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+          } finally {
+            wsHandle.sqlite.close();
+            nativeSqlite.close();
+          }
+        }
+
+        case 'core.worker-control-final-inspect': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.worker-control-final-inspect']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for worker control final status inspection.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          const nativeSqlite = new Database(params.nativePath, {
+            readonly: true,
+            fileMustExist: true,
+          });
+          try {
+            nativeSqlite.pragma('query_only = ON');
+            nativeSqlite.pragma('busy_timeout = 1000');
+            const value = admitNanoHostWorkerFinalInDb(core, params.input, nativeSqlite, 'inspect');
+            return valueResult({ kind: 'inspected' as const, value }) as AsyncReadResult<
+              CoreWriteReadQueryMap[QueryName]['result']
+            >;
+          } catch (error) {
+            if (error instanceof WorkerFinalStatusRefusal) {
+              return valueResult({
+                kind: 'refusal' as const,
+                code: error.code,
+                message: error.message,
+                status: error.status,
+              }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+            }
+            throw error;
+          } finally {
+            nativeSqlite.close();
+          }
+        }
+
+        case 'core.containment-evidence-handoff': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.containment-evidence-handoff']['params'];
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for containment evidence handoff lookup.',
+            };
+          }
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          return valueResult(
+            readContainmentEvidenceHandoff(core, params.evidenceId)
           ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
       }

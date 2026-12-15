@@ -90,7 +90,6 @@ import {
   DeploymentAdminRequiredError,
   evaluateOwnedUserOperation,
   evaluateProductAuthorization,
-  isCurrentDeploymentAdministrator,
   isCurrentServerPolicyAuthor,
   isUsablePresentedCredential,
   isWorkspaceOperationAuthorized,
@@ -311,17 +310,14 @@ import {
   type NanoHostOwnerBinding,
 } from './storage/control-store-worker-client.js';
 import {
-  admitNanoHostWorkerFinalInDb,
   captureSecurityCanaryAuditObservation,
-  inspectCoreNanoHostRecoveryRelease,
-  inspectCoreNanoHostTerminalRelease,
   nanoHostTerminalReleaseWorkspaceStep,
-  readContainmentEvidenceHandoff,
 } from './storage/core-journal-native.js';
 import { deadlineFromTimeoutMs, resolveCoreWriteClientPort } from './storage/core-write-ports.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
+  openServerOwnerReadConnection,
   readDataRootDeploymentId,
   type WorkspaceDb,
 } from './storage/db.js';
@@ -336,7 +332,6 @@ import {
   readPendingNanoHostEpochRetirement,
 } from './storage/nanohost-epoch-invalidation-native.js';
 import { bindNanoHostSnapshotReader } from './storage/nanohost-observation-reader.js';
-import { readNanoHostTerminalPhysicalCleanup } from './storage/nanohost-recovery-native.js';
 import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
@@ -346,6 +341,7 @@ import {
   resolveAdmittedNanoHostFinalBinding,
   resolveAdmittedNanoHostWorkerBinding,
 } from './storage/nanohost-worker-binding.js';
+import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
 import { readServerCallUsageIds } from './storage/server-work-call.js';
 import {
   type ServerWorkCommandBinding,
@@ -886,13 +882,10 @@ export async function prepareNanoHostOwner(
     coreDb.dataRoot,
     {
       captureCanaryAuditObservation: captureSecurityCanaryAuditObservation,
-      inspectWorkerFinalIntake: admitNanoHostWorkerFinalInDb,
-      isEnrollmentAdministrator: isCurrentDeploymentAdministrator,
+      inspectWorkerFinalIntake: true,
+      isEnrollmentAdministrator: true,
       terminalRelease: {
-        inspect: inspectCoreNanoHostTerminalRelease,
-        inspectRecovery: inspectCoreNanoHostRecoveryRelease,
         projectStep: nanoHostTerminalReleaseWorkspaceStep,
-        readPhysicalCleanup: readNanoHostTerminalPhysicalCleanup,
       },
       getWorkerBackendSession,
       hasQueuedNanoHostHarnessOperation,
@@ -906,7 +899,8 @@ export async function prepareNanoHostOwner(
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
     },
-    gate
+    gate,
+    openServerOwnerReadConnection
   );
   if (owner.state !== 'ready') return owner;
   const dataRoot = resolve(coreDb.dataRoot);
@@ -1017,7 +1011,8 @@ export async function prepareServerWorkOwner(
       readStagedServerWork,
       isServerWorkPublished,
     },
-    { inspectServerWork: kernel.inspectServerWork, readContainmentEvidenceHandoff }
+    { inspectServerWork: kernel.inspectServerWork, containmentEvidenceHandoff: true },
+    openServerOwnerReadConnection
   );
   if (binding.state === 'unavailable') return binding;
 
@@ -1064,39 +1059,42 @@ type PrepareCommunicationOwner = Omit<
 /** Supplies current App authority and destination codecs without making the shared worker client import its callers. */
 export function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
   const { coreDb, mode, kernel } = input;
-  return getControlStoreWorkerClient().bindCommunicationOwner({
-    coreDb,
-    ...(kernel ? { kernel } : {}),
-    dependencies: {
-      observeAuthority: ({ userId, actor }) => {
-        if (
-          !isCanonicalUserActive(coreDb, userId) ||
-          (mode === 'local' && getLocalUserId(coreDb) !== userId) ||
-          (actor &&
-            (actor.userId !== userId ||
-              !isUsablePresentedCredential(coreDb, actor) ||
-              evaluateOwnedUserOperation(coreDb, actor, userId, 'api.call', true).effect !==
-                'allow'))
-        )
-          throw new OperationError(
-            'channel_authority_unavailable',
-            'Current authority unavailable.',
-            403
-          );
-        const administratorAtEvent =
-          actor && isDeploymentAdminActor(actor)
-            ? evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true)
-                .effect === 'allow'
-            : isCurrentServerPolicyAuthor(coreDb, userId);
-        return { userId, administratorAtEvent };
+  return getControlStoreWorkerClient().bindCommunicationOwner(
+    {
+      coreDb,
+      ...(kernel ? { kernel } : {}),
+      dependencies: {
+        observeAuthority: ({ userId, actor }) => {
+          if (
+            !isCanonicalUserActive(coreDb, userId) ||
+            (mode === 'local' && getLocalUserId(coreDb) !== userId) ||
+            (actor &&
+              (actor.userId !== userId ||
+                !isUsablePresentedCredential(coreDb, actor) ||
+                evaluateOwnedUserOperation(coreDb, actor, userId, 'api.call', true).effect !==
+                  'allow'))
+          )
+            throw new OperationError(
+              'channel_authority_unavailable',
+              'Current authority unavailable.',
+              403
+            );
+          const administratorAtEvent =
+            actor && isDeploymentAdminActor(actor)
+              ? evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true)
+                  .effect === 'allow'
+              : isCurrentServerPolicyAuthor(coreDb, userId);
+          return { userId, administratorAtEvent };
+        },
+        createCommunicationDiscord,
+        readPendingPairingAuditInDb,
+        relayNextPairingAudit,
+        CommunicationWriterCommandSchema,
+        CommunicationWriterReplySchema,
       },
-      createCommunicationDiscord,
-      readPendingPairingAuditInDb,
-      relayNextPairingAudit,
-      CommunicationWriterCommandSchema,
-      CommunicationWriterReplySchema,
     },
-  });
+    openServerOwnerReadConnection
+  );
 }
 
 /**
@@ -1990,7 +1988,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
 
   /** Opens the actual caller's User evidence home; native commands own writes. */
   function repositoryUserDb(userId: string) {
-    return getControlStoreWorkerClient().openInitializedUserReadDb(
+    return openInitializedUserReadDb(
+      getControlStoreWorkerClient(),
       repositoryCoreDb().dataRoot,
       userId
     );

@@ -19,6 +19,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb } from '../storage/db.js';
 import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
 import type { RecurringOccurrence } from '../storage/recurring-records.js';
+import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 
 export { AutomationMutationError, AutomationRecordNotFoundError };
@@ -56,7 +57,7 @@ export class AutomationStore {
   ): Promise<Extract<ControlAutomationScannerResult, { kind: K }>> {
     const { dataRoot } = this.coreDb;
     const client = getControlStoreWorkerClient();
-    const release = client.enterWorkspaceMutation(dataRoot, workspaceId);
+    const release = enterWorkspaceMutationGate(client, dataRoot, workspaceId);
     if (!release) throw new AutomationMutationError('Workspace mutations are fenced.');
     try {
       const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });

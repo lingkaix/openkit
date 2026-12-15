@@ -33,6 +33,7 @@ import {
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, UserDb } from './storage/db.js';
+import { openInitializedUserReadDb } from './storage/server-owner-bindings.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
 import { runWorkspaceInitialization } from './storage/workspace-owner-records.js';
 import {
@@ -121,7 +122,7 @@ async function createWorkspace(
     const opening =
       dataRoot === null
         ? undefined
-        : getControlStoreWorkerClient().openInitializedUserReadDb(dataRoot, actor.userId, {
+        : openInitializedUserReadDb(getControlStoreWorkerClient(), dataRoot, actor.userId, {
             existingOnly: true,
           });
     // Missing first-use scopes retain the original effect order without yielding.

@@ -71,6 +71,7 @@ import {
   getControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   ControlCoreSharingSchema,
@@ -609,7 +610,8 @@ export function createWorkspaceSharingOperationImplementations(
             });
             const recheck = () => {
               if (
-                !getControlStoreWorkerClient().isWorkspaceMutationClosed(
+                !isWorkspaceMutationGateClosed(
+                  getControlStoreWorkerClient(),
                   coreDb.dataRoot,
                   request.workspaceId
                 )

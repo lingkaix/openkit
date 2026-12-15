@@ -152,6 +152,10 @@ import {
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
 import { readRecurringOccurrence } from './recurring-records.js';
+import {
+  enterWorkspaceMutationGate,
+  isWorkspaceMutationGateClosed,
+} from './server-owner-bindings.js';
 import { assertWorkspaceArchiveFilePath, workspaceArchiveHeader } from './workspace-archive.js';
 import type {
   SnapshotSource,
@@ -1894,8 +1898,11 @@ async function runWorkspaceCapture(
       // A new lifecycle fence neither admits a foreign owner nor proves an older sealed cut current.
       releaseReplayRead = live.freezeOwner
         ? undefined
-        : (getControlStoreWorkerClient().enterWorkspaceMutation(live.dataRoot, input.workspaceId) ??
-          undefined);
+        : (enterWorkspaceMutationGate(
+            getControlStoreWorkerClient(),
+            live.dataRoot,
+            input.workspaceId
+          ) ?? undefined);
       if (!releaseReplayRead)
         throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409, {
           details: { workspaceId: input.workspaceId, retryable: true },
@@ -2000,7 +2007,8 @@ async function runWorkspaceCapture(
                 // joins admitted preparation and native ACKs before the Worker can cut.
                 drained = (async () => {
                   let hold: Promise<() => void> | null = null;
-                  const wasClosed = getControlStoreWorkerClient().isWorkspaceMutationClosed(
+                  const wasClosed = isWorkspaceMutationGateClosed(
+                    getControlStoreWorkerClient(),
                     live.dataRoot,
                     targetWorkspaceId
                   );
@@ -3314,7 +3322,8 @@ function workspaceSnapshotLocalSource(
     dataRoot: owned.dataRoot,
     source: { kind: 'local-snapshot' as const, ...input },
     acquireSource: () => {
-      let release = getControlStoreWorkerClient().enterWorkspaceMutation(
+      let release = enterWorkspaceMutationGate(
+        getControlStoreWorkerClient(),
         owned.dataRoot,
         input.workspaceId
       );
