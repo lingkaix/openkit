@@ -8,6 +8,7 @@ import { frameControlScalarText, readControlScalarText } from './control-store-i
 import {
   CONTROL_WORKER_VERSION,
   type ControlWorkerReply,
+  type CoreWriteOperationOkReply,
 } from './control-store-worker-protocol.js';
 import { ControlCoreJournalInputSchema } from './core-journal-codecs.js';
 import {
@@ -23,13 +24,12 @@ import {
   tryMainRevoke,
   tryWorkerDecide,
 } from './core-write-decision-word.js';
-import type { WorkerBarrierEntry, WorkerBarrierReply } from './core-write-lifecycle.js';
+import type { WorkerBarrierEntry } from './core-write-lifecycle.js';
 import { projectOutcomeForRoute } from './core-write-outcomes.js';
 import {
   type AdmittedNanoHostOwnerV2,
   type BindAdmittedNanoHostOwnerV2Input,
   buildCoreWriteFailureResult,
-  type CoreWriteOperationOkReply,
   type CoreWriteSubmitResult,
   isCoreWriteWireCommandEnvelope,
 } from './core-write-ports.js';
@@ -174,26 +174,14 @@ it('A2 rejects missing order and mismatched operations while admitting a correla
     )
     .toBe(false);
   // An ordinary barrier must be orderable relative to private result messages.
-  type Cut = Extract<WorkerBarrierEntry, { barrierKind: 'capture-cut' }>;
-  expectTypeOf<Cut>().toExtend<
-    { crossPortOrder: { barrierEpoch: number } } | { barrierEpoch: number }
-  >();
+  expectTypeOf<WorkerBarrierEntry['crossPortOrder']['barrierEpoch']>().toEqualTypeOf<number>();
   expectTypes('A2');
 }, 60_000);
 
-it('A5 policy publication returns the actual owner observation on every successful barrier reply', () => {
-  type Success = Extract<WorkerBarrierReply, { ok: true }> & { barrierKind: 'policy-publication' };
-  // Permit either a nested result or a flattened observation, never an optional receipt.
-  type PolicyFields = {
-    [K in keyof Success]-?: Success[K] extends RuntimePolicyPublicationResult ? K : never;
-  };
-  type Observed = Success extends RuntimePolicyPublicationResult
-    ? true
-    : [PolicyFields[keyof Success]] extends [never]
-      ? false
-      : true;
-  expectTypeOf<Success>().not.toBeNever();
-  expectTypeOf<Observed>().toEqualTypeOf<true>();
+it('A5 policy publication returns the actual owner observation on every successful reply', () => {
+  type Success = CoreWriteOperationOkReply<'runtime-policy-publication'>;
+  // The observation is the required reply result, never an optional receipt.
+  expectTypeOf<Success['result']>().toEqualTypeOf<RuntimePolicyPublicationResult>();
   expectTypes('A5');
 }, 60_000);
 

@@ -40,9 +40,10 @@ import type {
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host } from './core-write-witness-host.fixture.js';
-import { journal } from './core-write-witness-journal.fixture.js';
+import { journal, observe } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openUserDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
@@ -587,10 +588,16 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
     const corePath = coreDb.sqlite.name;
     const coreStat = statSync(corePath);
 
-    // Seed a desired object in Core directly via SQL (test fixture setup).
-    const spec = { imageRef: 'alpine:3.20', pullPolicy: 'if_not_present' };
+    // Seed one legal uncontacted image. A stored '{}' spec or NULL settlement meta is FORMAT-02 corruption.
+    const spec = { operation: 'acquire' as const, imageReference: `sha256:${'b'.repeat(64)}` };
     const specJson = JSON.stringify(spec);
     const specDigest = sha256CanonicalJson(spec);
+    const settlementMetaJson = JSON.stringify({
+      runSentRevision: null,
+      absentSentRevision: null,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+    });
     const now = new Date().toISOString();
     coreDb.sqlite
       .prepare(
@@ -601,10 +608,11 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
     coreDb.sqlite
       .prepare(
         `INSERT INTO host_desired_objects
-         (target_id, object_id, kind, want, spec_json, spec_digest, desired_revision, ever_contacted, created_at, updated_at, schema_version)
-         VALUES (?, ?, 'image', 'run', ?, ?, 1, 0, ?, ?, 1)`
+         (target_id, object_id, kind, want, spec_json, spec_digest, desired_revision, ever_contacted,
+          settlement_meta_json, created_at, updated_at, schema_version)
+         VALUES (?, ?, 'image', 'run', ?, ?, 1, 0, ?, ?, ?, 1)`
       )
-      .run('target_1', 'obj_1', specJson, specDigest, now, now);
+      .run('target_1', 'obj_1', specJson, specDigest, settlementMetaJson, now, now);
 
     // Provision a NanoHost Native extension DB.
     const nativeDir = join(dataRoot, 'server', 'extensions', 'nanohost');
@@ -647,6 +655,7 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
           params: { targetId: 'target_1', objectKey: 'obj_1' },
           deadline: deadlineFromTimeoutMs(2_000),
         },
+        peers: [],
       });
       expect(desiredReply.kind).toBe('read-snapshot-reply');
       if (desiredReply.kind === 'read-snapshot-reply') {
@@ -685,6 +694,7 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
           params: { targetId: 'target_1' },
           deadline: deadlineFromTimeoutMs(2_000),
         },
+        peers: [],
       });
       if (mismatchReply.kind === 'read-snapshot-reply') {
         expect(mismatchReply.result).toMatchObject({
@@ -705,6 +715,7 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
           params: { targetId: 'target_1' },
           deadline: deadlineFromTimeoutMs(0),
         },
+        peers: [],
       });
       if (expiredReply.kind === 'read-snapshot-reply') {
         expect(expiredReply.result).toMatchObject({
@@ -725,16 +736,37 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
 
     // W8 uses the actual posted command digest, not the projection's spec digest.
     const owner = await host();
-    const f = journal(owner);
+    const f = journal(owner, owner.readiness.connectionId);
     const wire = f.observePosts();
     const id = 'c2a-readback';
-    expect(await f.submit(id)).toMatchObject({ ok: true });
+    const prepared = f.admission(id);
+    const mutation = prepared.input.mutation;
+    if (mutation.kind !== 'upsert' || mutation.object.kind !== 'image') {
+      throw new Error('Readback admission must be an image upsert.');
+    }
+    expect(
+      await observe(
+        getControlStoreWorkerClient().coreJournal(
+          f.database,
+          {
+            ...prepared.input,
+            mutation: {
+              ...mutation,
+              object: {
+                ...mutation.object,
+                spec: { operation: 'acquire', imageReference: `sha256:${'a'.repeat(64)}` },
+              },
+            },
+          },
+          prepared.options
+        )
+      )
+    ).toMatchObject({ ok: true });
     const [post] = wire.posted(id);
     expect(post).toBeDefined();
-    const client = getControlStoreWorkerClient();
     const originalKey = f.target(id).originalKey;
     const read = (inputDigest = post!.inputDigest) =>
-      client.reconciler.readbackByOriginalKey({
+      getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: f.database,
         originalKey,
         inputDigest,
@@ -756,6 +788,7 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
         .pluck()
         .get(id, post!.inputDigest);
     expect(rows()).toBe(1);
+    const client = getControlStoreWorkerClient();
     await client.transition(f.database, {
       kind: 'command-receipt',
       stage: 'maintenance',
@@ -1004,7 +1037,11 @@ describe('Lane C2a — Real control-store-worker thread (v101 envelopes, barrier
       expect(await client.checkpoint(database)).toBeDefined();
       expect(await client.reclaim(database)).toBe(true);
       await client.close(database);
-      expect(client.getOpeningRef(database)).toBeNull();
+      // Close drops the live opening. A later checkpoint is refused because that opening is gone.
+      await expect(client.checkpoint(database)).rejects.toMatchObject({
+        code: 'not-open',
+        commit: 'not-committed',
+      });
       expect(posts.slice(-3)).toEqual(['checkpoint', 'reclaim', 'close']);
     } finally {
       stop();
