@@ -38,7 +38,7 @@ import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance
 export interface IdleCleanupSelection {
   readonly candidate: ExecutionCandidate;
   readonly identity: WorkerGovernanceBackendSessionIdentity;
-  readonly action: 'retire-refusal' | 'result-only' | 'delete' | 'release';
+  readonly action: 'retire-refusal' | 'result-only' | 'delete' | 'release' | 'pump';
   readonly originPhysicalEpoch: string;
   readonly sandboxBindingRef: string;
 }
@@ -54,8 +54,8 @@ function readIdleCreator(
   return creator.value;
 }
 
-/** Reads the positive delete from the exact idle journal and its original linked consumption. */
-export function readConsumedIdleDelete(
+/** The creator keys Delete even when a later member owns the journal step. */
+export function readIdleDeleteOccurrence(
   db: CoreDb,
   session: WorkerBackendSessionRecord,
   creator: NanoHostCreatorSession
@@ -84,8 +84,6 @@ export function readConsumedIdleDelete(
     !requestId ||
     root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
     root.workId !== requestId ||
-    root.phase !== 'closed' ||
-    original.state !== 'completed' ||
     original.control.kind !== 'release' ||
     original.control.attemptId !== session.attemptId ||
     original.carriage.operation !== NANOHOST_SANDBOX_DELETE_OPERATION ||
@@ -99,6 +97,23 @@ export function readConsumedIdleDelete(
     !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch)
   )
     return null;
+  return { root, original, requestId, ref };
+}
+
+/** Only the linked Core consumption completes idle cleanup. */
+export function readConsumedIdleDelete(
+  db: CoreDb,
+  session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession
+) {
+  const occurrence = readIdleDeleteOccurrence(db, session, creator);
+  if (
+    !occurrence ||
+    occurrence.root.phase !== 'closed' ||
+    occurrence.original.state !== 'completed'
+  )
+    return null;
+  const { original, requestId, ref } = occurrence;
   const receipt = readCoreIdleDeleteReceipt(db, original);
   if (
     !receipt ||
@@ -333,7 +348,8 @@ export function inspectIdleDisposition(
 export function selectIdleCleanup(
   db: CoreDb,
   nanoHost: NanoHostCoreReads,
-  candidate: ExecutionCandidate
+  candidate: ExecutionCandidate,
+  releaseState: (session: WorkerBackendSessionRecord) => 'release' | 'pump' | null
 ): (IdleCleanupSelection & { readonly attemptId: string }) | undefined {
   const root = readExecutionJournalRoot(db, candidate.ref.execution);
   const original = readExecutionJournalInvocation(db, candidate.ref);
@@ -385,20 +401,6 @@ export function selectIdleCleanup(
   )
     throw new Error('Idle cleanup selection conflicts with original authority.');
   if (!original.carriage.bindingRef) throw new NanoHostCleanupFencePendingError();
-  const observed = nanoHost.readResident(original.carriage.bindingRef);
-  if (observed.state !== 'ready') throw new NanoHostCleanupFencePendingError();
-  const resident = observed.value;
-  if (!resident) return;
-  if (
-    resident.origin !== session.originPhysicalEpoch ||
-    resident.target !== session.runtimeTargetId
-  )
-    throw new Error('Idle cleanup selected a different resident incarnation.');
-  if (
-    resident.drain !== 'draining' ||
-    (refusal && !resident.refusalDrained && session.state !== 'cleaned')
-  )
-    return;
   const selected = {
     attemptId: session.attemptId,
     candidate: { ...candidate, revision: root.revision },
@@ -413,8 +415,25 @@ export function selectIdleCleanup(
       transientProviderInstanceId: session.transientProviderInstanceId,
     },
     originPhysicalEpoch: session.originPhysicalEpoch,
-    sandboxBindingRef: resident.binding,
+    sandboxBindingRef: original.carriage.bindingRef,
   } as const;
+  const release = operation === NANOHOST_SANDBOX_DELETE_OPERATION ? releaseState(session) : null;
+  // A crash after Native commit leaves no live resident. Only Core reconciliation remains.
+  if (release === 'pump') return { ...selected, action: release };
+  const observed = nanoHost.readResident(original.carriage.bindingRef);
+  if (observed.state !== 'ready') throw new NanoHostCleanupFencePendingError();
+  const resident = observed.value;
+  if (!resident) return;
+  if (
+    resident.origin !== session.originPhysicalEpoch ||
+    resident.target !== session.runtimeTargetId
+  )
+    throw new Error('Idle cleanup selected a different resident incarnation.');
+  if (
+    resident.drain !== 'draining' ||
+    (refusal && !resident.refusalDrained && session.state !== 'cleaned')
+  )
+    return;
   const currentTarget = nanoHost.readTarget(session.runtimeTargetId);
   if (currentTarget.state !== 'ready' || !currentTarget.value)
     throw new NanoHostCleanupFencePendingError();
@@ -431,14 +450,12 @@ export function selectIdleCleanup(
   if (target.physicalEpoch !== session.originPhysicalEpoch)
     throw new NanoHostCleanupFencePendingError();
   if (startsRefusal) return { ...selected, action: 'retire-refusal' };
-  const creator = readIdleCreator(nanoHost, session);
+  if (release) return { ...selected, action: release };
   const consumed = hasCoreIdleCleanupConsumption(db, original);
   if (original.state === 'completed' && consumed) {
-    if (operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
-      if (!readConsumedIdleDelete(db, session, creator))
-        throw new NanoHostCleanupFencePendingError();
-      return { ...selected, action: 'release' };
-    }
+    if (operation === NANOHOST_SANDBOX_DELETE_OPERATION)
+      throw new NanoHostCleanupFencePendingError();
+    const creator = readIdleCreator(nanoHost, session);
     const next = createNanoHostEffectRequest(
       creator,
       creator.attemptId,

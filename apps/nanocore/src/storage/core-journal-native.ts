@@ -246,6 +246,7 @@ import {
   indexRetirementSessions,
   matchesDetachedRetirementTargets,
   readHeldRetirementStop,
+  readIdleReleaseAuthorization,
 } from './nanohost-retirement-native.js';
 import {
   type NanoHostWorkerFinalDecision,
@@ -6618,7 +6619,7 @@ function readRetirementInspectionStop(
         continue;
       const attempt = requireSchedulerExecutionAttempt(core, candidate.attemptId);
       if (attempt.phase !== 'closed' || attempt.bindingRef !== creator.sandboxBindingRef) continue;
-      const retained = readConsumedIdleDelete(core, candidate, creator);
+      const retained = readIdleReleaseAuthorization(core, candidate, creator);
       if (retained) return { stop: retained.result, observer: retained.observer };
     }
     return null;
@@ -7653,7 +7654,6 @@ export function applyOriginalNanoHostRetirement(
         {
           requireAttempt: requireSchedulerExecutionAttempt,
           readRetirementProof: readOriginalNanoHostRetirementProof,
-          readConsumedDelete: readConsumedIdleDelete,
           hashPlacement: commandInputHash,
         }
       );

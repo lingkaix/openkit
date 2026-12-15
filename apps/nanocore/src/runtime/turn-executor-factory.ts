@@ -71,6 +71,7 @@ import {
   openAdmittedWorkspaceReadDb,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { coreDbPath } from '../storage/fs-layout.js';
 import {
   ControlStoreWorkerError,
   isControlWorkerCommitUnknown,
@@ -3907,6 +3908,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Executes exactly one selected leaf, with no normal cleanup classifier or recursive join. */
   public async advanceIdleCleanup(selection: IdleCleanupSelection): Promise<void> {
     const { identity, candidate, originPhysicalEpoch, sandboxBindingRef } = selection;
+    const pump = async (targetId: string, objectId: string) => {
+      await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
+        databaseKey: `core:${coreDbPath(this.coreDb.dataRoot)}`,
+        targetId,
+        objectId,
+        handoffKind: 'sandbox-runtime',
+      });
+    };
+    if (selection.action === 'pump') {
+      const retained = await this.observations.snapshot('nanohost.core-idle-owner', [
+        identity.packageSnapshotId,
+        candidate,
+      ]);
+      if (
+        !retained.release?.stopped ||
+        !retained.release.pending ||
+        retained.anchor.sandboxBindingRef !== sandboxBindingRef ||
+        !isDeepStrictEqual(this.durableBackendSessionIdentity(retained.anchor), identity)
+      )
+        throw new NanoHostCleanupFencePendingError();
+      return pump(retained.release.observer.targetId, retained.release.result.incarnationId);
+    }
     // This includes the original first delivery and registered result-only waiters.
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     const { anchor, refusal, closed } = await this.observations.snapshot(
@@ -3981,11 +4004,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (
       (selection.action === 'delete' && consumedOperation !== 'bridge.close') ||
-      (selection.action === 'release' &&
-        sameEpoch &&
-        consumedOperation !== NANOHOST_SANDBOX_DELETE_OPERATION)
+      (selection.action === 'release' && (!current.release || current.release.stopped))
     )
-      throw new Error('Selected idle cleanup has no exact consumed physical proof.');
+      throw new Error('Selected idle cleanup has no exact physical authority.');
     if (selection.action === 'delete') {
       await this.idleCleanupEffect(
         identity,
@@ -4085,7 +4106,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               const consumed = await this.observations.snapshot('nanohost.core-idle-delete', [
                 anchor,
               ]);
-              if (consumed?.requestId !== intent.carriage.requestId) return;
+              if (consumed?.requestId !== intent.carriage.requestId) {
+                const owner = await this.observations.snapshot('nanohost.core-idle-owner', [
+                  identity.packageSnapshotId,
+                  candidate,
+                ]);
+                if (owner.release?.result.requestId !== intent.carriage.requestId) return;
+              }
             }
             this.idleCleanup.onCommit();
           },
@@ -4146,7 +4173,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
         return;
       }
-      const stop = await this.observations.snapshot('nanohost.core-idle-delete', [anchor]);
+      const stop = current.release;
       if (!stop) throw new NanoHostCleanupFencePendingError();
       let storageInspectionRequestId: string | undefined;
       if (storage) {
@@ -4212,6 +4239,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       });
       throw error;
     }
+    // A lost Core acknowledgement leaves the pending handoff recoverable. Native is already stopped.
+    if (current.release?.pending)
+      await pump(current.release.observer.targetId, current.release.result.incarnationId);
   }
 
   /** Widens live cleanup through the bridge and Sandbox without returning capacity early. */

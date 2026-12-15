@@ -3641,6 +3641,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         rawInput
       ) => {
         const input = freezeEntry(rawInput);
+        const expectedTenure = this.#entry.pinInspectionConnection(root, input.targetId);
         return onHost0CoreAndNative(async (core, openingRequestId, nanoHostOwnerIdentity) => {
           if (!journalReceiver)
             throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
@@ -3660,12 +3661,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               this.#entry.hasRootBackupHold()
             )
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            const reply = await this.#entry.execute({
-              operation: 'core-journal',
-              database: coreDatabase,
-              input: { ...input, kind: 'retirement-inspection-intent', openingRequestId },
-              context: { nanoHostOwnerIdentity },
-            });
+            const reply = await this.#entry.execute(
+              {
+                operation: 'core-journal',
+                database: coreDatabase,
+                input: { ...input, kind: 'retirement-inspection-intent', openingRequestId },
+                context: { nanoHostOwnerIdentity },
+              },
+              { callOptions: { expectedTenure } }
+            );
             if (reply.operation !== 'core-journal')
               throw new ControlStoreWorkerError('integrity', 'unknown');
             if (reply.result === null) return null;

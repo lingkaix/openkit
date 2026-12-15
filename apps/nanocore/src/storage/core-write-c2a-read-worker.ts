@@ -68,6 +68,7 @@ import {
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
 import {
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   hasIdleCleanupExecution,
   listExecutionCandidates,
   readExecutionJournalEndedStep,
@@ -246,6 +247,7 @@ import {
   createNanoHostCoreReads,
   executeBoundedSnapshotRead,
   executeCaptureGateRead,
+  matchesNativeSandboxStopReceipt,
   runInVerifiedShortSnapshot,
   type VerifiedReadOpening,
 } from './nanohost-core-reads.js';
@@ -265,6 +267,7 @@ import {
   readUnenqueuedNanoHostCleanup,
   verifyNanoHostPreparationCleanupPlacement,
 } from './nanohost-recovery-native.js';
+import { readIdleReleaseAuthorization } from './nanohost-retirement-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import {
   inspectNanoHostWorkerBinding,
@@ -325,6 +328,21 @@ function requireIdleEvidence<Value>(
 ): Value {
   if (result.state !== 'ready') throw new Error('Idle cleanup evidence unavailable.');
   return result.value;
+}
+
+function idleRelease(pair: NativeCorePair, anchor: WorkerBackendSessionRecord) {
+  const creator = readNanoHostCreatorForSession(pair, anchor);
+  const release = creator && readIdleReleaseAuthorization(pair.core, anchor, creator);
+  if (!release) return null;
+  const stopped = matchesNativeSandboxStopReceipt(pair.sqlite, {
+    objectId: release.result.incarnationId,
+    originalKey: release.result.requestId,
+    meta: {
+      sandboxBindingRef: anchor.sandboxBindingRef,
+      deleteRequestId: release.result.requestId,
+    },
+  });
+  return { ...release, stopped };
 }
 
 const userQueries = {
@@ -1715,12 +1733,33 @@ const pairedQueries = {
       target: getNanoHostRuntimeTarget({ sqlite }, targetId),
     };
   },
-  'nanohost.core-idle-candidates': ({ core, sqlite }: NativeCorePair, cursor: string | null) =>
-    listExecutionCandidates(
-      core,
-      cursor,
-      createNanoHostCoreReads(sqlite).listDrainingResidents(cursor, 128)
-    ),
+  'nanohost.core-idle-candidates': ({ core, sqlite }: NativeCorePair, cursor: string | null) => {
+    const limit = 128;
+    const draining = requireIdleEvidence(
+      createNanoHostCoreReads(sqlite).listDrainingResidents(cursor, limit)
+    );
+    // Stopped residents leave the draining index before Core can consume their outbox row.
+    // Merge the pending keys into the same binding page so a crash needs no new Host sequence.
+    const pending = drizzle(core.sqlite).all<{ binding: string }>(sql`
+      SELECT DISTINCT json_extract(s.invocation_json, '$.carriage.bindingRef') AS binding
+      FROM control_executions r JOIN control_execution_steps s
+        ON s.execution_id=r.id AND s.step_id='effect:' || r.work_id
+      WHERE r.id GLOB 'idle-cleanup:*' AND r.definition_version=${CORE_IDLE_CLEANUP_EXECUTION_DEFINITION}
+        AND r.phase <> 'closed' AND s.state='intent'
+        AND json_extract(s.invocation_json, '$.carriage.operation')='sandbox.delete'
+        AND json_extract(s.invocation_json, '$.carriage.bindingRef') > ${cursor ?? ''}
+      ORDER BY binding LIMIT ${limit + 1}`);
+    const bindings = [
+      ...new Set([...draining.bindings, ...pending.map((row) => row.binding)]),
+    ].sort();
+    return listExecutionCandidates(core, cursor, {
+      state: 'ready',
+      value: {
+        bindings: bindings.slice(0, limit),
+        next: bindings.length > limit || draining.next !== null ? bindings[limit - 1]! : null,
+      },
+    });
+  },
   'nanohost.core-cleanup-anchor': (
     { core, sqlite }: NativeCorePair,
     snapshotId: string,
@@ -1831,7 +1870,7 @@ const pairedQueries = {
       closed: attempt.phase === 'closed' && !!attempt.fenceRef,
     };
     if (!candidate || candidate === 'journal')
-      return { ...owner, root: null, consumedOperation: null, sameEpoch: false };
+      return { ...owner, root: null, consumedOperation: null, sameEpoch: false, release: null };
     const { ref } = candidate;
     if (ref.execution.owner.kind !== 'server')
       throw new Error('Idle cleanup requires its Core journal.');
@@ -1856,12 +1895,21 @@ const pairedQueries = {
       !!target?.ready &&
       target.predecessorFenced &&
       target.physicalEpoch === anchor.originPhysicalEpoch;
-    return { ...owner, root, consumedOperation, sameEpoch };
+    const release =
+      original.carriage.operation === 'sandbox.delete'
+        ? idleRelease({ core, sqlite }, anchor)
+        : null;
+    return { ...owner, root, consumedOperation, sameEpoch, release };
   },
   'nanohost.core-idle-selection': (
     { core, sqlite }: NativeCorePair,
     candidate: Parameters<typeof selectIdleCleanup>[2]
-  ) => selectIdleCleanup(core, createNanoHostCoreReads(sqlite), candidate) ?? null,
+  ) =>
+    selectIdleCleanup(core, createNanoHostCoreReads(sqlite), candidate, (session) => {
+      const release = idleRelease({ core, sqlite }, session);
+      if (!release) return null;
+      return release.stopped ? (release.pending ? 'pump' : null) : 'release';
+    }) ?? null,
   'nanohost.core-idle-disposition': (
     { core, sqlite }: NativeCorePair,
     identity: Parameters<typeof inspectIdleDisposition>[2]
