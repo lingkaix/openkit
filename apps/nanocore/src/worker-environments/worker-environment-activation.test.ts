@@ -31,7 +31,6 @@ import {
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
-  admittedTestNanoHostRead,
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -130,7 +129,7 @@ function admittedActivationStorage(coreDb: CoreDb) {
     return current;
   };
   return {
-    readNanoHost: admittedTestNanoHostRead(coreDb),
+    readNanoHost: (queryName, params, signal) => owner().readSnapshot(queryName, params, signal),
     admitImageEnvironment: (candidate, measurement) =>
       owner().workerImage({
         kind: 'environment',
@@ -616,7 +615,7 @@ describe('Worker environment activation', () => {
       const activation = createWorkerEnvironmentActivation({
         runtimeEffects: {
           inspectImage: async (input) => {
-            input.authorize();
+            await input.authorize();
             if (variant === 'administrator') revoked = true;
             else {
               const source = config.readFile(CONFIGURATION.fileId);
@@ -816,7 +815,7 @@ describe('Worker environment activation', () => {
       target: TARGET,
     };
 
-    expect(deriveAffectedStorage(input)).toEqual([
+    expect(await deriveAffectedStorage(input)).toEqual([
       { expectedRevision: fixture.bindingRevision, storageRef: fixture.storageRef },
     ]);
     await mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
@@ -828,7 +827,7 @@ describe('Worker environment activation', () => {
         )
         .run(fixture.storageRef)
     );
-    expect(() => deriveAffectedStorage(input)).toThrow(
+    await expect(deriveAffectedStorage(input)).rejects.toThrow(
       'resident Worker environment source audience is unavailable'
     );
   });
