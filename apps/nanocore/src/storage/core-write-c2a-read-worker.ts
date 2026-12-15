@@ -141,6 +141,7 @@ import {
   hasLiveSandboxTurnReservation,
   hasParticipantLaunchOriginalCommit,
   readParticipantRunReservation,
+  releasedPreT1Bind,
 } from './sandbox-turn-admission-reads.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
@@ -326,6 +327,55 @@ const ownerQueries = {
     backendSession: getWorkerBackendSession({ sqlite }, attemptId),
     accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   }),
+  'nanohost.proof-anchor': (
+    sqlite: Database.Database,
+    inspection: { harnessHandleId: string; harnessInstanceId: string; launchId: string },
+    retirement: { sandboxBindingRef: string; originPhysicalEpoch: string } | null
+  ) => {
+    const anchors = drizzle(sqlite).all<
+      Pick<
+        WorkerBackendSessionRecord,
+        | 'attemptId'
+        | 'workspaceId'
+        | 'threadId'
+        | 'turnId'
+        | 'packageSnapshotId'
+        | 'sandboxBindingRef'
+        | 'runtimeTargetId'
+        | 'originPhysicalEpoch'
+      > & { schemaVersion: unknown }
+    >(sql`SELECT a.schema_version AS schemaVersion, a.attempt_id AS attemptId,
+          a.workspace_id AS workspaceId, a.thread_id AS threadId,
+          a.turn_id AS turnId, a.package_snapshot_id AS packageSnapshotId,
+          a.sandbox_binding_ref AS sandboxBindingRef, a.runtime_target_id AS runtimeTargetId,
+          a.origin_physical_epoch AS originPhysicalEpoch FROM participant_launches p
+          JOIN worker_backend_sessions a ON a.attempt_id=p.run_occurrence_id AND a.attempt_id=p.attempt_id AND a.workspace_id=p.workspace_id AND a.thread_id=p.thread_id AND a.turn_id=p.turn_id AND a.launch_id=p.launch_id
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation AND s.sandbox_binding_ref=a.sandbox_binding_ref
+          AND s.runtime_target_id=a.runtime_target_id AND s.origin_physical_epoch=a.origin_physical_epoch
+          WHERE p.harness_handle_id=${inspection.harnessHandleId} AND p.harness_instance_id=${inspection.harnessInstanceId}
+          AND p.launch_id=${inspection.launchId} AND p.state IN ('claimed','closing')
+          LIMIT 2`);
+    const anchor = anchors[0];
+    if (
+      !anchor ||
+      anchors.length !== 1 ||
+      (retirement &&
+        (anchor.sandboxBindingRef !== retirement.sandboxBindingRef ||
+          anchor.originPhysicalEpoch !== retirement.originPhysicalEpoch))
+    )
+      return null;
+    readRetainedV1(anchor, () => anchor);
+    return {
+      anchor,
+      storage: getWorkerStorageBindingForSandbox(
+        { sqlite },
+        { sandboxBindingRef: anchor.sandboxBindingRef }
+      ),
+      unused: !!drizzle(sqlite).get(releasedPreT1Bind(anchor.attemptId)),
+    };
+  },
+  'nanohost.sandbox-storage': (sqlite: Database.Database, sandboxBindingRef: string) =>
+    getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef }),
   'nanohost.worker-peers': (sqlite: Database.Database, scope: WorkerControlLineage) => {
     if (getWorkerControlAcceptedFinalStatus({ sqlite }, scope)) return null;
     return drizzle(sqlite).all(sql`
