@@ -440,11 +440,27 @@ impl WorkerBootstrapMonitor {
         Arc::new(move || !resp.is_finished())
     }
 
-    /// Shares completion proofs and diagnostic join ownership with the existing monitor.
-    /// Stops the process-local response task after exact Sandbox absence fenced its worker.
-    pub fn discard_after_sandbox_deletion(self) {
+    /// Stops the process-local response and route tasks and awaits their termination (R2-5).
+    pub async fn stop_and_join(self, deadline: std::time::Instant) -> Result<(), String> {
         record_task_abort(MemberFailureSubject::HarnessResponse);
-        self.response.abort();
+        let mut first_err: Option<String> = None;
+        if let Err(err) = self
+            .response
+            .abort_and_join(Some(MemberFailureSubject::HarnessResponse), deadline)
+            .await
+        {
+            first_err = Some(err.to_owned());
+        }
+        if let Some(route) = self.bridge_route
+            && let Err(err) = route.abort_and_join(None, deadline).await
+            && first_err.is_none()
+        {
+            first_err = Some(err.to_owned());
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -3402,7 +3418,12 @@ mod tests {
         let monitor = WorkerBootstrapMonitor::from_test_task(response, route.clone());
         let tasks = monitor.task_handles().unwrap();
         if kind == "cancelled" {
-            monitor.discard_after_sandbox_deletion();
+            let deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                + Duration::from_secs(2);
+            monitor
+                .stop_and_join(deadline)
+                .await
+                .expect("cancelled monitor must stop and join");
         }
         tokio::time::timeout(Duration::from_secs(2), async {
             while !tasks.0.is_finished() {
@@ -3459,12 +3480,15 @@ mod tests {
             unreachable!()
         });
         let abort = response.abort_handle();
+        let deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+            + Duration::from_secs(2);
         WorkerBootstrapMonitor {
             response: super::WatchedTask::new(response),
             bridge_route: None,
         }
-        .discard_after_sandbox_deletion();
-        tokio::task::yield_now().await;
+        .stop_and_join(deadline)
+        .await
+        .expect("bootstrap monitor must stop and join");
         assert!(abort.is_finished());
     }
 

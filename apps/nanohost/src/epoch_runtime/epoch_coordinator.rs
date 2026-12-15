@@ -2557,7 +2557,9 @@ impl EpochCoordinator {
         containers.kill_join(deadline)?;
         if let Some(resources) = resources {
             if let Some(monitor) = resources.bootstrap.take() {
-                monitor.discard_after_sandbox_deletion();
+                let _ = tokio::task::block_in_place(|| {
+                    self.runtime.block_on(monitor.stop_and_join(deadline))
+                });
             }
             if let Some(carrier) = &mut resources.credentials {
                 carrier.remove_after_absence()?;
@@ -2884,7 +2886,11 @@ impl EpochCoordinator {
             return self.settle(Err(EpochFault::IdentityMismatch));
         }
         if let Some(exec_monitor) = self.worker_bootstrap_monitor.take() {
-            exec_monitor.discard_after_sandbox_deletion();
+            let deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                + Duration::from_secs(2);
+            let _ = crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
+                self.runtime.block_on(exec_monitor.stop_and_join(deadline))
+            });
         }
         self.complete_sandbox_cleanup(name)?;
         self.current_sandbox = None;
@@ -7025,8 +7031,8 @@ mod tests {
             .expect("end of exact stop owner")
             .0;
         let exact_monitor = exact_stop
-            .find("monitor.discard_after_sandbox_deletion()")
-            .expect("exact stop must discard its Harness monitor");
+            .find("monitor.stop_and_join(")
+            .expect("exact stop must stop and join its Harness monitor");
         let select = exact_stop[..exact_monitor]
             .rfind("self.live_sandboxes.get_mut(&original.id)")
             .expect("stop must select resources from the original incarnation");
@@ -7086,15 +7092,15 @@ mod tests {
             settlement
                 .contains("if let Some(exec_monitor) = self.worker_bootstrap_monitor.take() {")
         );
-        assert!(settlement.contains("exec_monitor.discard_after_sandbox_deletion()"));
+        assert!(settlement.contains("exec_monitor.stop_and_join("));
         for rejected_monitor_proof in ["exec_monitor.complete()", "monitor_exit", "clean_response"]
         {
             assert!(!settlement.contains(rejected_monitor_proof));
         }
         assert!(!deletion_settlement.contains("unwrap"));
         let monitor_discard = deletion_settlement
-            .find("exec_monitor.discard_after_sandbox_deletion()")
-            .expect("shared deletion settlement must discard the process-local monitor");
+            .find("exec_monitor.stop_and_join(")
+            .expect("shared deletion settlement must stop and join the process-local monitor");
         let sandbox_clear = deletion_settlement
             .find("self.current_sandbox = None")
             .expect("shared deletion settlement must clear Sandbox state");
@@ -7644,7 +7650,7 @@ mod tests {
                 PublicationProposal::NewProviderMaterial {
                     sandbox_id: id.to_owned(),
                     binding,
-                    material: secret,
+                    material: crate::exec_core::DeferredSecret::from_secret_for_test(secret),
                 },
                 clock.now(),
             ),

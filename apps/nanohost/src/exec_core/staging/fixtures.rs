@@ -1,9 +1,27 @@
 //! Test-only fixtures for `exec_core::staging`.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{SecretBuf, SecretBufError, SecretWipeObserver, VerifiedBacking, VerifiedFile};
+use super::{
+    DeferredSecret, SecretBuf, SecretBufError, SecretWipeObserver, VerifiedBacking, VerifiedFile,
+};
+
+impl DeferredSecret {
+    pub(crate) fn from_secret_for_test(buf: SecretBuf) -> Self {
+        buf.disarmed.store(true, Ordering::SeqCst);
+        Self {
+            slot: buf.slot.clone(),
+        }
+    }
+
+    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+        SecretWipeObserver {
+            slot: Arc::clone(self.slot.arc()),
+        }
+    }
+}
 
 impl SecretBuf {
     pub(crate) fn equals_utf8(&self, expected: &str) -> Result<bool, SecretBufError> {

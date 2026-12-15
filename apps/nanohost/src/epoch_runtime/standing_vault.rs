@@ -200,7 +200,13 @@ impl StandingResourceVault {
                 exec_monitor,
             } => {
                 if !bridge.harness_ready() || !exec_monitor.is_live() {
-                    exec_monitor.discard_after_sandbox_deletion();
+                    let deadline = crate::exec_core::Clock::now(
+                        &crate::exec_core::SystemClock::new(),
+                    ) + std::time::Duration::from_millis(
+                        crate::contract::Contract::CANCEL_JOIN_GRACE_MS,
+                    );
+                    let _ = exec_monitor.stop_and_join(deadline).await;
+                    let _ = bridge.abort_and_join(deadline).await;
                     return Err("bridge result unavailable");
                 }
                 let bridge_handle = self.store_bridge(bridge);
@@ -232,39 +238,73 @@ impl StandingResourceVault {
             .await;
     }
 
-    /// Discards retired heavy standing objects (calling `discard_after_sandbox_deletion` on
-    /// monitors). Should be invoked off the control loop or on a dedicated cleanup task.
-    pub fn retire_custody_ids(&self, ids: &[StandingCustodyId]) {
-        let (carriers, bridges, monitors, views) = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut carriers = Vec::new();
-            let mut bridges = Vec::new();
-            let mut monitors = Vec::new();
-            let mut views = Vec::new();
-            for id in ids {
-                if let Some(c) = guard.carriers.remove(id) {
-                    carriers.push(c);
-                }
-                if let Some((b, alive)) = guard.bridges.remove(id) {
-                    alive.store(false, Ordering::Release);
-                    bridges.push(b);
-                }
-                if let Some((m, alive)) = guard.bootstraps.remove(id) {
-                    alive.store(false, Ordering::Release);
-                    monitors.push(m);
-                }
-                if let Some(v) = guard.credential_views.remove(id) {
-                    views.push(v);
-                }
-            }
-            (carriers, bridges, monitors, views)
-        };
-        for monitor in monitors {
-            monitor.discard_after_sandbox_deletion();
+    /// Retires heavy standing objects off-loop and awaits monitor/bridge termination bounded by
+    /// `deadline` (R2-5). Never returns `Ok(())` before every retired monitor and bridge has joined.
+    pub async fn retire_and_join_custody_ids(
+        &self,
+        ids: &[StandingCustodyId],
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
         }
-        drop(bridges);
-        drop(carriers);
-        drop(views);
+        let vault_inner = Arc::clone(&self.inner);
+        let ids_owned = ids.to_vec();
+        let (bridges, monitors) = crate::exec_core::ExecDeadline::from_std_deadline(deadline)
+            .run_cancellable(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                "retire.standing.custody.extract",
+                move || {
+                    let (carriers, bridges, monitors, views) = {
+                        let mut guard = vault_inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut carriers = Vec::new();
+                        let mut bridges = Vec::new();
+                        let mut monitors = Vec::new();
+                        let mut views = Vec::new();
+                        for id in &ids_owned {
+                            if let Some(c) = guard.carriers.remove(id) {
+                                carriers.push(c);
+                            }
+                            if let Some((b, alive)) = guard.bridges.remove(id) {
+                                alive.store(false, Ordering::Release);
+                                bridges.push(b);
+                            }
+                            if let Some((m, alive)) = guard.bootstraps.remove(id) {
+                                alive.store(false, Ordering::Release);
+                                monitors.push(m);
+                            }
+                            if let Some(v) = guard.credential_views.remove(id) {
+                                views.push(v);
+                            }
+                        }
+                        (carriers, bridges, monitors, views)
+                    };
+                    drop(carriers);
+                    drop(views);
+                    (bridges, monitors)
+                },
+            ))
+            .await
+            .map_err(|_| "standing_custody_retire_timed_out".to_owned())?
+            .map_err(|err| format!("standing_custody_extract_failed: {err}"))?;
+        let mut first_err: Option<String> = None;
+        for monitor in monitors {
+            if let Err(err) = monitor.stop_and_join(deadline).await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        for bridge in bridges {
+            if let Err(err) = bridge.abort_and_join(deadline).await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 

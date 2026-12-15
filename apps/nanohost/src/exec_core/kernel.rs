@@ -23,9 +23,10 @@ pub(super) trait SettledStopLookup {
         incarnation_id: &str,
     ) -> Option<(String, String, u64)>;
 
-    /// Returns true if `id` still holds standing provider material or standing custody that must
-    /// finish off-loop physical cleanup before `Absent` or T26 omission can be confirmed (U7 / R2-5).
-    fn has_release_cleanup(&self, _id: &str) -> bool {
+    /// Returns true when release/omission for started Sandboxes MUST hand off through the single
+    /// consuming hold extractor (`TargetTable::take_release_holds`) before `Absent` or T26 removal.
+    /// Only pure `HostKernel::decide` unit tests with no `HostControl` use the default `false`.
+    fn requires_release_handoff(&self) -> bool {
         false
     }
 }
@@ -302,12 +303,11 @@ pub(super) enum KernelEvent {
         inspection: String,
         detail: Option<Value>,
     },
-    /// R2-5 / R2-7: commits a verified settled-Stop `ExactStopProof` after off-loop physical
-    /// cleanup (if any) has completed and joined.
+    /// R2-5 / R2-7: commits a verified settled-Stop `ExactStopProof` ONLY after
+    /// `TargetTable::take_release_holds` proved zero remaining holds (or its off-loop cleanup joined).
     SettledStopConfirmed {
         id: String,
         proof: ExactStopProof,
-        already_cleaned: bool,
     },
     /// R2-5: completes a prior-Epoch T26 omission after off-loop physical cleanup has joined.
     PriorEpochOmissionConfirmed {
@@ -356,14 +356,12 @@ pub(super) enum KernelAction {
         retire_create: bool,
         retire_stop: bool,
     },
-    SettledStopRetired {
-        id: String,
-    },
-    /// R2-5: live Stop verified `proof` while `id` still has standing provider material
-    /// requiring off-loop physical wipe before `Absent` may be committed.
+    /// R2-5: live Stop verified `proof`; hand off to `TargetTable::take_release_holds` before
+    /// `Absent` may be committed.
     PrepareStopReleaseCleanup {
         id: String,
         proof: ExactStopProof,
+        release_deadline_ms: u64,
     },
     /// R2-7: settled-Stop replay found matching durable evidence; route through the single keyed
     /// owner (`epoch_runtime::StopContainers::mint_exact_stop_proof`) before releasing or entering
@@ -376,10 +374,11 @@ pub(super) enum KernelAction {
         scope_digest: String,
         attachment_generation: u64,
     },
-    /// R2-5: prior-Epoch T26 omission found standing material/custody requiring off-loop cleanup
-    /// before removing the object and returning standing pools.
+    /// R2-5: prior-Epoch T26 omission hands off to `TargetTable::take_release_holds` before
+    /// removing the object and returning standing pools.
     PreparePriorEpochOmissionCleanup {
         id: String,
+        release_deadline_ms: u64,
     },
     /// A prior-Epoch Sandbox (`originPhysicalEpoch != currentPhysicalEpoch`) omitted from Core's
     /// full desired snapshot after reconciliation against the successor readiness witness;
@@ -444,6 +443,8 @@ enum ReleasingState {
     /// running before `Absent` or T26 omission may be confirmed (reports wire `releasing`).
     ReleaseCleanupPending {
         release_deadline_ms: u64,
+        grace_deadline_ms: Option<u64>,
+        unjoined: bool,
     },
 }
 
@@ -467,10 +468,15 @@ impl ReleasingState {
             | Self::StopQueuedExpired {
                 grace_deadline_ms: release_deadline_ms,
                 ..
-            }
-            | Self::ReleaseCleanupPending {
-                release_deadline_ms,
             } => release_deadline_ms,
+            Self::ReleaseCleanupPending {
+                release_deadline_ms,
+                grace_deadline_ms,
+                ..
+            } => match grace_deadline_ms {
+                Some(grace_ms) => grace_ms,
+                None => release_deadline_ms,
+            },
         }
     }
 }
@@ -790,10 +796,10 @@ impl HostKernel {
                 | ReleasingState::StopQueuedExpired {
                     grace_deadline_ms: release_deadline_ms,
                     ..
-                }
-                | ReleasingState::ReleaseCleanupPending {
-                    release_deadline_ms,
                 } => (false, Some(*release_deadline_ms)),
+                ReleasingState::ReleaseCleanupPending {
+                    grace_deadline_ms, ..
+                } => (grace_deadline_ms.is_some(), Some(state.active_deadline_ms())),
             },
             _ => (false, None),
         };
@@ -830,7 +836,8 @@ impl HostKernel {
                     ..
                 } => Some(cancelling_grace_ms.unwrap_or(*deadline_ms)),
                 ObjectPhaseState::Releasing { state, .. } => match state {
-                    ReleasingState::StopQueuedExpired { unjoined: true, .. } => None,
+                    ReleasingState::StopQueuedExpired { unjoined: true, .. }
+                    | ReleasingState::ReleaseCleanupPending { unjoined: true, .. } => None,
                     other => Some(other.active_deadline_ms()),
                 },
                 _ => None,
@@ -1123,20 +1130,21 @@ impl HostKernel {
                     actions.push(KernelAction::SendExchange);
                 }
             }
-            KernelEvent::SettledStopConfirmed {
-                id,
-                proof,
-                already_cleaned,
-            } => {
-                let valid = self
-                    .objects
-                    .get(&id)
-                    .is_some_and(|obj| self.matches_stop_target(obj, &proof));
+            KernelEvent::SettledStopConfirmed { id, proof } => {
+                let valid = self.objects.get(&id).is_some_and(|obj| {
+                    matches!(
+                        obj.phase,
+                        ObjectPhaseState::Releasing {
+                            state: ReleasingState::ReleaseCleanupPending { .. },
+                            ..
+                        }
+                    ) && self.matches_stop_target(obj, &proof)
+                });
                 if valid {
                     let wire_proof = proof.into_wire_proof();
                     self.release_standing_pools(&id, &wire_proof);
                     let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.clone());
-                    let (transitioned, want_forget) = if let Some(obj) = self.objects.get_mut(&id) {
+                    let want_forget = if let Some(obj) = self.objects.get_mut(&id) {
                         let ok = Self::transition_to_absent(
                             obj,
                             wire_proof,
@@ -1147,18 +1155,23 @@ impl HostKernel {
                             obj.stop_receipt_owned = true;
                             self.dirty = true;
                         }
-                        (ok, obj.want == HostObjectWant::Forget && Self::can_forget(obj))
+                        obj.want == HostObjectWant::Forget && Self::can_forget(obj)
                     } else {
-                        (false, false)
+                        false
                     };
-                    if transitioned && !already_cleaned {
-                        actions.push(KernelAction::SettledStopRetired { id: id.clone() });
-                    }
                     if want_forget {
                         self.forget_object(&id, &mut actions);
                     }
                     self.schedule(now_ms, receipt_index, &mut actions);
-                } else if let Some(obj) = self.objects.get_mut(&id) {
+                } else if let Some(obj) = self.objects.get_mut(&id)
+                    && matches!(
+                        obj.phase,
+                        ObjectPhaseState::Releasing {
+                            state: ReleasingState::ReleaseCleanupPending { .. },
+                            ..
+                        }
+                    )
+                {
                     let wire_attempt = obj.phase.wire_attempt();
                     obj.phase = ObjectPhaseState::UnknownReleaseFailed {
                         attempt: wire_attempt,
@@ -1173,7 +1186,16 @@ impl HostKernel {
                 }
             }
             KernelEvent::PriorEpochOmissionConfirmed { id } => {
-                if let Some(mut removed) = self.objects.remove(&id) {
+                if self.objects.get(&id).is_some_and(|obj| {
+                    matches!(
+                        obj.phase,
+                        ObjectPhaseState::Releasing {
+                            state: ReleasingState::ReleaseCleanupPending { .. },
+                            ..
+                        }
+                    )
+                }) && let Some(mut removed) = self.objects.remove(&id)
+                {
                     self.request_id_owners
                         .retain(|_, owner| owner.object_id != id);
                     let standing = std::mem::take(&mut removed.standing_pools);
@@ -1596,13 +1618,15 @@ impl HostKernel {
                     self.dirty = true;
                 }
                 let is_quiescent_prior_epoch_sandbox = existing.kind == HostObjectKind::Sandbox
-                    && matches!(
-                        existing.phase,
+                    && match &existing.phase {
                         ObjectPhaseState::Queued { .. }
-                            | ObjectPhaseState::Failed { .. }
-                            | ObjectPhaseState::UnknownPreRelease { .. }
-                            | ObjectPhaseState::UnknownReleaseFailed { .. }
-                    )
+                        | ObjectPhaseState::Failed { .. }
+                        | ObjectPhaseState::UnknownPreRelease { .. } => true,
+                        ObjectPhaseState::UnknownReleaseFailed { inspection, .. } => {
+                            inspection != "release_cleanup_failed"
+                        }
+                        _ => false,
+                    }
                     && current_epoch.as_deref().is_some_and(|epoch| {
                         crate::contract::Contract::parse_sandbox_spec(&existing.spec)
                             .ok()
@@ -1614,7 +1638,7 @@ impl HostKernel {
             }
         }
         for id in reconciled_prior_epoch_ids {
-            if receipt_index.has_release_cleanup(&id) {
+            if receipt_index.requires_release_handoff() {
                 if let Some(obj) = self.objects.get_mut(&id) {
                     let wire_attempt = obj.phase.wire_attempt();
                     let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
@@ -1626,10 +1650,15 @@ impl HostKernel {
                         started_at_ms: now_ms,
                         state: ReleasingState::ReleaseCleanupPending {
                             release_deadline_ms,
+                            grace_deadline_ms: None,
+                            unjoined: false,
                         },
                     };
                     self.dirty = true;
-                    actions.push(KernelAction::PreparePriorEpochOmissionCleanup { id });
+                    actions.push(KernelAction::PreparePriorEpochOmissionCleanup {
+                        id,
+                        release_deadline_ms,
+                    });
                 }
             } else if let Some(mut removed) = self.objects.remove(&id) {
                 self.request_id_owners
@@ -2370,8 +2399,8 @@ impl HostKernel {
                             }
                             return;
                         }
-                        if receipt_index.has_release_cleanup(id) {
-                            if let Some(obj) = self.objects.get_mut(id) {
+                        if receipt_index.requires_release_handoff() {
+                            let release_deadline_ms = if let Some(obj) = self.objects.get_mut(id) {
                                 let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
                                     now_ms.saturating_add(
                                         crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
@@ -2383,13 +2412,21 @@ impl HostKernel {
                                     started_at_ms: now_ms,
                                     state: ReleasingState::ReleaseCleanupPending {
                                         release_deadline_ms,
+                                        grace_deadline_ms: None,
+                                        unjoined: false,
                                     },
                                 };
                                 self.dirty = true;
-                            }
+                                release_deadline_ms
+                            } else {
+                                now_ms.saturating_add(
+                                    crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                )
+                            };
                             actions.push(KernelAction::PrepareStopReleaseCleanup {
                                 id: id.to_owned(),
                                 proof,
+                                release_deadline_ms,
                             });
                             return;
                         }
@@ -2468,6 +2505,7 @@ impl HostKernel {
         let mut attempt_deadlines = Vec::new();
         let mut running_stop_deadlines = Vec::new();
         let mut queued_stop_deadlines = Vec::new();
+        let mut cleanup_deadlines = Vec::new();
         let mut attempt_grace_exceeded = Vec::new();
         let mut release_grace_exceeded = Vec::new();
 
@@ -2514,6 +2552,18 @@ impl HostKernel {
                 }
                 ObjectPhaseState::Releasing {
                     state:
+                        ReleasingState::ReleaseCleanupPending {
+                            release_deadline_ms,
+                            grace_deadline_ms: None,
+                            unjoined: false,
+                        },
+                    ..
+                } if now_ms >= *release_deadline_ms => {
+                    // T22 (R2-5): off-loop release cleanup passed release_deadline_ms -> arm grace.
+                    cleanup_deadlines.push(id.clone());
+                }
+                ObjectPhaseState::Releasing {
+                    state:
                         ReleasingState::CancellingAttempt {
                             grace_deadline_ms,
                             unjoined: false,
@@ -2527,10 +2577,15 @@ impl HostKernel {
                         | ReleasingState::StopQueuedExpired {
                             grace_deadline_ms,
                             unjoined: false,
+                        }
+                        | ReleasingState::ReleaseCleanupPending {
+                            grace_deadline_ms: Some(grace_deadline_ms),
+                            unjoined: false,
+                            ..
                         },
                     ..
                 } if now_ms >= *grace_deadline_ms => {
-                    // T23: releasing cancel did not join within grace -> stay releasing with cancel_unjoined diagnostic.
+                    // T23: releasing cancel/cleanup did not join within grace -> stay releasing with cancel_unjoined diagnostic.
                     release_grace_exceeded.push(id.clone());
                 }
                 _ => {}
@@ -2587,6 +2642,26 @@ impl HostKernel {
             }
         }
 
+        // T22 (R2-5 release cleanup): arm cancelJoinGraceMs while keeping all claims pinned.
+        for id in cleanup_deadlines {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing {
+                    step,
+                    state:
+                        ReleasingState::ReleaseCleanupPending {
+                            grace_deadline_ms, ..
+                        },
+                    ..
+                } = &mut obj.phase
+                && grace_deadline_ms.is_none()
+            {
+                *grace_deadline_ms =
+                    Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                *step = "release_deadline_exceeded".to_string();
+                self.dirty = true;
+            }
+        }
+
         // T14: unjoined cancelled attempt surfaces wire `unknown` (`cancel_unjoined`) while keeping all claims pinned until join.
         for (id, attempt, exec_id) in attempt_grace_exceeded {
             if let Some(obj) = self.objects.get_mut(&id) {
@@ -2601,7 +2676,7 @@ impl HostKernel {
             }
         }
 
-        // T23: unjoined releasing cancel stays `releasing` with `step = "cancel_unjoined"` while keeping all claims pinned until join.
+        // T23: unjoined releasing cancel/cleanup stays `releasing` with `step = "cancel_unjoined"` while keeping all claims pinned until join.
         for id in release_grace_exceeded {
             if let Some(obj) = self.objects.get_mut(&id)
                 && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
@@ -2610,7 +2685,8 @@ impl HostKernel {
                 match state {
                     ReleasingState::CancellingAttempt { unjoined, .. }
                     | ReleasingState::CancellingStopRunning { unjoined, .. }
-                    | ReleasingState::StopQueuedExpired { unjoined, .. } => {
+                    | ReleasingState::StopQueuedExpired { unjoined, .. }
+                    | ReleasingState::ReleaseCleanupPending { unjoined, .. } => {
                         *unjoined = true;
                     }
                     _ => {}
@@ -2694,6 +2770,8 @@ impl HostKernel {
                     started_at_ms: now_ms,
                     state: ReleasingState::ReleaseCleanupPending {
                         release_deadline_ms,
+                        grace_deadline_ms: None,
+                        unjoined: false,
                     },
                 };
                 self.dirty = true;

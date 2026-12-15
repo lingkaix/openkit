@@ -415,9 +415,9 @@ impl SecretSlot {
         })
     }
 
-    /// Hands off the SAME revocable `SecretSlot` into a standing-commit `SecretBuf` without
-    /// detaching it from its lock-free `MaterialRevocationScope` (U7).
-    fn take_for_standing_commit(slot: &Arc<Self>) -> Result<SecretBuf, SecretBufError> {
+    /// Hands off the SAME revocable `SecretSlot` into a loop-safe standing-commit `DeferredSecret`
+    /// without detaching it from its lock-free `MaterialRevocationScope` (U7 / R2-5).
+    fn take_for_standing_commit(slot: &Arc<Self>) -> Result<DeferredSecret, SecretBufError> {
         if slot.is_revoked() {
             if let Ok(mut guard) = slot.bytes.try_lock() {
                 scrub_vec(&mut guard);
@@ -446,9 +446,8 @@ impl SecretSlot {
                 slot: Arc::clone(slot),
             },
         );
-        Ok(SecretBuf {
+        Ok(DeferredSecret {
             slot: WorkerSlotRef::new(Arc::clone(slot)),
-            disarmed: AtomicBool::new(false),
         })
     }
 }
@@ -545,16 +544,6 @@ impl SecretBuf {
     /// Synchronously zeroes the underlying bytes without waiting for any worker pool.
     pub fn zero_now(&self) {
         self.slot.zero_now();
-    }
-
-    /// Disarms inline `Drop` zeroing and transfers custody of this secret slot into a loop-safe
-    /// `DeferredSecret` token whose revocation is lock-free and whose physical byte wipe runs off
-    /// the control loop via `DeferredSecret::scrub_now` (U7 / U8 / H12 / R2-5).
-    pub(super) fn into_deferred(self) -> DeferredSecret {
-        self.disarmed.store(true, Ordering::SeqCst);
-        DeferredSecret {
-            slot: self.slot.clone(),
-        }
     }
 
     /// Returns whether the buffer has been zeroed.
@@ -668,6 +657,11 @@ pub struct DeferredSecret {
 }
 
 impl DeferredSecret {
+    /// Returns true if the buffer is revoked (flag set or zeroed); lock-free.
+    pub fn is_revoked(&self) -> bool {
+        self.slot.is_revoked()
+    }
+
     /// Marks this slot revoked lock-free so reads fail immediately without locking (U7 / U8).
     pub(super) fn mark_revoked(&self) {
         self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
@@ -875,11 +869,17 @@ impl RevocableView {
         self.slot.seal_for_delivery()
     }
 
-    /// Hands off this attempt's revocable secret slot into a standing-commit `SecretBuf` for
-    /// `HostControl` publication after activation proof (H-P5 / R9 / B6). The returned `SecretBuf`
-    /// remains attached to the attempt's revocation unit until `HostControl::publish` accepts it.
-    pub fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
+    /// Hands off this attempt's revocable secret slot into a loop-safe standing-commit
+    /// `DeferredSecret` for `HostControl` publication after activation proof (H-P5 / R9 / B6 / R2-5).
+    /// The returned token remains attached to the attempt's revocation unit until `HostControl::publish`
+    /// accepts it, and carries no locking `Drop`.
+    pub fn take_for_standing_commit(&self) -> Result<DeferredSecret, SecretBufError> {
         SecretSlot::take_for_standing_commit(self.slot.arc())
+    }
+
+    /// Transfers custody of this view into a `DeferredSecret` for off-loop scrubbing (R2-5).
+    pub(super) fn into_deferred_scrub(self) -> DeferredSecret {
+        DeferredSecret { slot: self.slot }
     }
 
     /// Synchronously zeroes the underlying secret buffer if still in transient attempt custody.

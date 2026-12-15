@@ -676,6 +676,7 @@ struct SessionControlLoop {
     shared_receipts: SharedReceiptStore,
     driver_index_rx: mpsc::UnboundedReceiver<Arc<ReceiptIndexSnapshot>>,
     review_tick: tokio::time::Interval,
+    cleanup_tasks: tokio::task::JoinSet<()>,
     #[cfg(test)]
     test_transfer_client: Option<Arc<dyn workers::SandboxTransferClient>>,
 }
@@ -720,6 +721,7 @@ impl SessionControlLoop {
             shared_receipts,
             driver_index_rx,
             review_tick,
+            cleanup_tasks: tokio::task::JoinSet::new(),
             #[cfg(test)]
             test_transfer_client: None,
         }
@@ -1016,59 +1018,10 @@ impl SessionControlLoop {
                             .enqueue_ack_verified(stop_key, origin_physical_epoch);
                     }
                 }
-                ControlAction::RetireStandingCustody { custody_ids } => {
-                    let vault = self.sandbox_deps.vault.clone();
-                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                        "retire.standing.custody",
-                        move || vault.retire_custody_ids(&custody_ids),
-                    ));
-                }
-                ControlAction::ScrubProviderMaterial { buffers } => {
-                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                        "scrub.provider.material",
-                        async move {
-                            let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                                "scrub.provider.material.wipe",
-                                move || {
-                                    for buf in buffers {
-                                        buf.scrub_now();
-                                    }
-                                },
-                            )
-                            .await;
-                        },
-                    ));
-                }
-                ControlAction::CompleteReleaseCleanup {
-                    object_id,
-                    token,
-                    custody_ids,
-                    buffers,
-                } => {
-                    let vault = self.sandbox_deps.vault.clone();
-                    let owner = self.sandbox_deps.owner.clone();
-                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                        "release.cleanup",
-                        async move {
-                            let outcome = match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                                "release.cleanup.wipe",
-                                move || {
-                                    if !custody_ids.is_empty() {
-                                        vault.retire_custody_ids(&custody_ids);
-                                    }
-                                    for buf in buffers {
-                                        buf.scrub_now();
-                                    }
-                                },
-                            )
-                            .await
-                            {
-                                Ok(()) => Ok(()),
-                                Err(err) => Err(format!("release cleanup task failed: {err}")),
-                            };
-                            owner.notify_release_cleanup_completed(object_id, token, outcome);
-                        },
-                    ));
+                action @ (ControlAction::RetireStandingCustody { .. }
+                | ControlAction::ScrubProviderMaterial { .. }
+                | ControlAction::CompleteReleaseCleanup { .. }) => {
+                    self.spawn_cleanup_action(action);
                 }
                 ControlAction::VerifySettledStop {
                     object_id,
@@ -1113,9 +1066,85 @@ impl SessionControlLoop {
         Ok(should_exchange)
     }
 
+    /// Reaps any already-completed off-loop cleanup tasks non-blockingly (R2-5 P4).
+    fn reap_finished_cleanup_tasks(&mut self) {
+        while self.cleanup_tasks.try_join_next().is_some() {}
+    }
+
+    /// Spawns one off-loop cleanup action inside `self.cleanup_tasks` so zero cleanup tasks are
+    /// detached (R2-5 P3/P4).
+    fn spawn_cleanup_action(&mut self, action: ControlAction) {
+        self.reap_finished_cleanup_tasks();
+        match action {
+            ControlAction::RetireStandingCustody { custody_ids } => {
+                let vault = self.sandbox_deps.vault.clone();
+                let deadline =
+                    self.clock.now() + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                self.cleanup_tasks.spawn(async move {
+                    let _ = vault
+                        .retire_and_join_custody_ids(&custody_ids, deadline)
+                        .await;
+                });
+            }
+            ControlAction::ScrubProviderMaterial { buffers } => {
+                self.cleanup_tasks.spawn(async move {
+                    let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                        "scrub.provider.material.wipe",
+                        move || {
+                            for buf in buffers {
+                                buf.scrub_now();
+                            }
+                        },
+                    )
+                    .await;
+                });
+            }
+            ControlAction::CompleteReleaseCleanup {
+                object_id,
+                token,
+                custody_ids,
+                buffers,
+                deadline_at,
+            } => {
+                let vault = self.sandbox_deps.vault.clone();
+                let owner = self.sandbox_deps.owner.clone();
+                self.cleanup_tasks.spawn(async move {
+                    let mut outcome: Result<(), String> = Ok(());
+                    if !custody_ids.is_empty()
+                        && let Err(err) = vault
+                            .retire_and_join_custody_ids(&custody_ids, deadline_at)
+                            .await
+                    {
+                        outcome = Err(err);
+                    }
+                    if !buffers.is_empty() {
+                        match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                            "release.cleanup.wipe",
+                            move || {
+                                for buf in buffers {
+                                    buf.scrub_now();
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(err) if outcome.is_ok() => {
+                                outcome = Err(format!("release cleanup scrub failed: {err}"));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    owner.notify_release_cleanup_completed(object_id, token, outcome);
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// Dispatches all off-loop custody retirements, provider-material scrubs, and receipt acks
     /// from `actions` so no secret-bearing action is ever dropped on the control loop (U7 / U8 / R2-5).
-    fn dispatch_cleanup_actions(&self, actions: Vec<ControlAction>) {
+    fn dispatch_cleanup_actions(&mut self, actions: Vec<ControlAction>) {
         for action in actions {
             match action {
                 ControlAction::RetireSandboxReceipts {
@@ -1133,59 +1162,10 @@ impl SessionControlLoop {
                             .enqueue_ack_verified(stop_key, origin_physical_epoch);
                     }
                 }
-                ControlAction::RetireStandingCustody { custody_ids } => {
-                    let vault = self.sandbox_deps.vault.clone();
-                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                        "retire.standing.custody",
-                        move || vault.retire_custody_ids(&custody_ids),
-                    ));
-                }
-                ControlAction::ScrubProviderMaterial { buffers } => {
-                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                        "scrub.provider.material",
-                        async move {
-                            let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                                "scrub.provider.material.wipe",
-                                move || {
-                                    for buf in buffers {
-                                        buf.scrub_now();
-                                    }
-                                },
-                            )
-                            .await;
-                        },
-                    ));
-                }
-                ControlAction::CompleteReleaseCleanup {
-                    object_id,
-                    token,
-                    custody_ids,
-                    buffers,
-                } => {
-                    let vault = self.sandbox_deps.vault.clone();
-                    let owner = self.sandbox_deps.owner.clone();
-                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                        "release.cleanup",
-                        async move {
-                            let outcome = match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                                "release.cleanup.wipe",
-                                move || {
-                                    if !custody_ids.is_empty() {
-                                        vault.retire_custody_ids(&custody_ids);
-                                    }
-                                    for buf in buffers {
-                                        buf.scrub_now();
-                                    }
-                                },
-                            )
-                            .await
-                            {
-                                Ok(()) => Ok(()),
-                                Err(err) => Err(format!("release cleanup task failed: {err}")),
-                            };
-                            owner.notify_release_cleanup_completed(object_id, token, outcome);
-                        },
-                    ));
+                action @ (ControlAction::RetireStandingCustody { .. }
+                | ControlAction::ScrubProviderMaterial { .. }
+                | ControlAction::CompleteReleaseCleanup { .. }) => {
+                    self.spawn_cleanup_action(action);
                 }
                 ControlAction::SendExchange
                 | ControlAction::SpawnAttempt { .. }
@@ -1199,6 +1179,29 @@ impl SessionControlLoop {
     fn close_epoch_off_loop(&mut self, reason: &str) {
         let actions = self.control.close_epoch(reason);
         self.dispatch_cleanup_actions(actions);
+        // R2-5 P4: drain queued owner messages without locking so every queued secret buffer is
+        // refused and dispatched into tracked off-loop cleanup before session exit.
+        let now = self.clock.now();
+        while let Ok(msg) = self.owner_rx.try_recv() {
+            let msg_actions =
+                workers::OwnerControlBridge::handle_message(&mut self.control, msg, now);
+            self.dispatch_cleanup_actions(msg_actions);
+        }
+    }
+
+    /// Single terminal session exit barrier (R2-5 P4): closes the Epoch off-loop, drains queued
+    /// owner publications without locks, and awaits every tracked cleanup task bounded by cancel
+    /// join grace.
+    async fn shutdown_and_drain(&mut self, reason: &str) {
+        self.close_epoch_off_loop(reason);
+        let deadline = exec_core::ExecDeadline::from_std_deadline(
+            self.clock.now() + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+        );
+        let _ = deadline
+            .run_cancellable(async {
+                while self.cleanup_tasks.join_next().await.is_some() {}
+            })
+            .await;
     }
 
     fn step_and_dispatch_cleanup(&mut self, event: ControlEvent) {
@@ -1236,6 +1239,7 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
+        self.reap_finished_cleanup_tasks();
         self.drain_receipt_index_updates();
         let mut should_exchange = false;
         let standing_losses = self.control.poll_standing_health_losses();
@@ -1563,6 +1567,7 @@ async fn run_sessions(
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
+    let run_result: Result<(), NanoHostRunFailure> = async {
     loop {
         let terminal_connect = |reason| {
             OuterSessionFailure::terminal(
@@ -2281,6 +2286,14 @@ async fn run_sessions(
             },
         }
     }
+    }
+    .await;
+    if run_result.is_err() {
+        session_loop
+            .shutdown_and_drain("nanohost session ended")
+            .await;
+    }
+    run_result
 }
 
 /// Maps one closed local image administration failure to bounded stderr text.

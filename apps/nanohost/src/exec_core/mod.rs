@@ -91,7 +91,7 @@ pub(crate) use staging::{
     SealedSecret, SecretBuf, StagedTempDir, VerifiedFile,
 };
 #[cfg(test)]
-pub(crate) use staging::{SecretBufError, SecretWipeObserver};
+pub(crate) use staging::{DeferredSecret, SecretBufError, SecretWipeObserver};
 
 #[cfg(test)]
 pub(crate) use fixtures::{ReconnectGateHook, write_credential_slot};
