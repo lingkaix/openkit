@@ -51,13 +51,17 @@ import {
   ModelRequestAdmissionError,
 } from '../context/model-request-admission.js';
 import { prepareTurnFileSourceInputs } from '../context/turn-source-files.js';
-import { createWorkerContextPackageAuthorityReader } from '../context/worker-context-authorities.js';
+import {
+  createWorkerContextPackageAuthorityReader,
+  createWorkerContextPackageAuthorityStepReader,
+  readCurrentWorkerContextTrace,
+  withWorkerContextHandoffs,
+} from '../context/worker-context-authorities.js';
 import {
   createWorkerContextPackageFiles,
   createWorkerContextPackageTrace,
   isChatSubordinateTaskTurn,
   projectWorkerContextRequest,
-  readWorkerContextPackageTrace,
   type WorkerContextPackageFiles,
   type WorkerContextPackageKnowledgeExclusion,
   type WorkerContextPackageKnowledgeSelectionInput,
@@ -67,7 +71,7 @@ import {
   type WorkerContextPackageSourceFileInput,
   type WorkerContextPackageTrace,
   writeWorkerContextPackageFiles,
-  writeWorkerContextPackageTrace,
+  writeWorkerContextPackageTraceSteps,
 } from '../context/worker-context-package.js';
 import { workerInputWithKnowledgeOverview } from '../context/worker-overview-input.js';
 import { readAssistantTaskHandoffSource } from '../internal-agents/assistant-handoff-source.js';
@@ -1010,11 +1014,7 @@ export async function acceptPreparedWorkerTurnContextPackage(input: {
   readonly workspaceDb: WorkspaceDb;
 }): Promise<WorkerContextPackageTrace> {
   const { environmentPackage, preparedContext, workspaceDb } = input;
-  const authorities = createWorkerContextPackageAuthorityReader({
-    coreDb: input.coreDb,
-    store: input.store,
-    workspaceDb,
-  });
+  const owners = { coreDb: input.coreDb, store: input.store, workspaceDb };
   const trace = createWorkerContextPackageTrace({
     launchId: environmentPackage.scope.launchId,
     excludedItems: [],
@@ -1027,13 +1027,19 @@ export async function acceptPreparedWorkerTurnContextPackage(input: {
     requestId: preparedContext.requestId,
     taskId: preparedContext.checkpoint?.taskId ?? null,
   });
-  writeWorkerContextPackageTrace({
-    authorities,
-    trace,
-    workspaceRoot: preparedContext.workspaceRoot,
-  });
-  const acceptedTrace = readWorkerContextPackageTrace({
-    authorities,
+  await withWorkerContextHandoffs(input.coreDb.dataRoot, (readNativeBackendHandoff) =>
+    writeWorkerContextPackageTraceSteps({
+      authorities: createWorkerContextPackageAuthorityStepReader({
+        ...owners,
+        readNativeBackendHandoff,
+      }),
+      readSourceFile: createWorkerContextPackageAuthorityReader(owners).readSourceFile!,
+      trace,
+      workspaceRoot: preparedContext.workspaceRoot,
+    })
+  );
+  const acceptedTrace = await readCurrentWorkerContextTrace({
+    ...owners,
     threadId: environmentPackage.scope.threadId,
     turnId: environmentPackage.scope.turnId,
     workspaceId: environmentPackage.scope.workspaceId,

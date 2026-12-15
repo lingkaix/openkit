@@ -262,13 +262,13 @@ export function createMaterialOperationImplementations({
             material && coreDb
               ? {
                   ...material,
-                  ...projectThreadMaterialContext({
+                  ...(await projectThreadMaterialContext({
                     coreDb,
                     store,
                     workspaceDb,
                     threadId,
                     materialId: material.resource.materialId,
-                  }),
+                  })),
                 }
               : material,
         };

@@ -32,7 +32,7 @@ export async function prepareTurnFileSourceInputs(input: {
   readonly turn: Turn;
   /** Current retrieval can select one exact ordinal without acquiring unrelated inputs. */
   readonly onlyOrdinal?: number;
-  readonly assertCurrent: () => void;
+  readonly assertCurrent: () => void | Promise<void>;
   readonly signal?: AbortSignal;
 }): Promise<WorkerContextPackageSourceFileInput[]> {
   const signal = input.signal ?? new AbortController().signal;
@@ -52,7 +52,7 @@ export async function prepareTurnFileSourceInputs(input: {
   for (const [ordinal, original] of originals.entries()) {
     if (input.onlyOrdinal !== undefined && ordinal !== input.onlyOrdinal) continue;
     signal.throwIfAborted();
-    assertCurrent();
+    await assertCurrent();
     const reference = TurnInputReferenceSchema.parse({
       scopeId: `input/turn/${workspaceId}/${threadId}/${turnId}`,
       objectId: String(ordinal),
@@ -80,7 +80,7 @@ export async function prepareTurnFileSourceInputs(input: {
         },
         assertUnchanged: async (currentSignal) => {
           currentSignal.throwIfAborted();
-          assertCurrent();
+          await assertCurrent();
           if (!unchanged(first.identity, await first.handle.stat({ bigint: true })))
             throw new BoundedSourceError('stale');
         },
@@ -138,7 +138,7 @@ export async function prepareTurnFileSourceInputs(input: {
           availability: 'unavailable',
         };
       }
-      assertCurrent();
+      await assertCurrent();
       if (!unchanged(first.identity, await first.handle.stat({ bigint: true })))
         throw new Error('Turn original input changed during projection.');
     } finally {
@@ -177,7 +177,7 @@ export async function prepareTurnFileSourceInputs(input: {
             offset += read.bytesRead;
             yield bytes.subarray(0, read.bytesRead);
           }
-          assertCurrent();
+          await assertCurrent();
           if (!unchanged(first.identity, await handle.stat({ bigint: true })))
             throw new Error('Turn original input changed during verification.');
         } finally {
@@ -193,11 +193,11 @@ export async function prepareTurnFileSourceInputs(input: {
 async function acquire(
   path: string,
   byteLength: number,
-  assertCurrent: () => void,
+  assertCurrent: () => void | Promise<void>,
   signal: AbortSignal
 ) {
   signal.throwIfAborted();
-  assertCurrent();
+  await assertCurrent();
   let parent = dirname(path);
   for (let level = 0; level < 7; level += 1) {
     assertCanonicalDirectory(parent);

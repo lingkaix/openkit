@@ -37,7 +37,7 @@ export async function prepareArtifactSourceInputs(input: {
   readonly workspaceRoot: string;
   readonly artifacts: readonly Artifact[];
   /** Must compare the captured version and metadata with the current owner and recheck source visibility and receiving audience. */
-  readonly assertCurrent: (artifact: Readonly<Artifact>) => void;
+  readonly assertCurrent: (artifact: Readonly<Artifact>) => void | Promise<void>;
   readonly signal?: AbortSignal;
   /** Existing App-owned reserve used by isolated PDF staging as well as snapshot publication. */
   readonly admission?: FileStorageAdmission;
@@ -58,14 +58,14 @@ export async function prepareArtifactSourceInputs(input: {
   }
   const result: WorkerContextPackageSourceFileInput[] = [];
   for (const artifact of artifacts) {
-    const check = (currentSignal = signal) => {
+    const check = async (currentSignal = signal) => {
       signal.throwIfAborted();
       currentSignal.throwIfAborted();
-      assertCurrent(artifact);
+      await assertCurrent(artifact);
       signal.throwIfAborted();
       currentSignal.throwIfAborted();
     };
-    check();
+    await check();
     assertCanonicalDirectory(workspaceRoot);
     const reference = ArtifactReferenceSchema.parse({
       scopeId: `artifact/workspace/${artifact.workspaceId}`,
@@ -89,16 +89,16 @@ export async function prepareArtifactSourceInputs(input: {
     let pinned: BigIntStats | undefined;
     /** Acquires one no-follow original and closes it if any post-await admission check fails. */
     const acquire = async (currentSignal: AbortSignal): Promise<FileHandle> => {
-      check(currentSignal);
+      await check(currentSignal);
       assertParents(path);
       const handle = await open(
         path,
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
       );
       try {
-        check(currentSignal);
+        await check(currentSignal);
         const actual = await handle.stat({ bigint: true });
-        check(currentSignal);
+        await check(currentSignal);
         if (
           !actual.isFile() ||
           actual.nlink !== 1n ||
@@ -116,12 +116,12 @@ export async function prepareArtifactSourceInputs(input: {
     };
     /** Checks both the held original and its still-canonical owner path around every awaited probe. */
     const assertPinned = async (handle: FileHandle, currentSignal: AbortSignal): Promise<void> => {
-      check(currentSignal);
+      await check(currentSignal);
       assertParents(path);
       const held = await handle.stat({ bigint: true });
-      check(currentSignal);
+      await check(currentSignal);
       const named = await lstat(path, { bigint: true });
-      check(currentSignal);
+      await check(currentSignal);
       assertParents(path);
       if (!pinned || !unchanged(pinned, held) || !unchanged(pinned, named))
         throw new Error('Artifact original changed after selection.');
@@ -134,20 +134,20 @@ export async function prepareArtifactSourceInputs(input: {
       currentSignal: AbortSignal
     ): Promise<Uint8Array> => {
       await assertPinned(handle, currentSignal);
-      check(currentSignal);
+      await check(currentSignal);
       const bytes = Buffer.alloc(Math.min(maximum, CHUNK_BYTES));
       const count = await handle.read(bytes, 0, bytes.length, offset);
-      check(currentSignal);
+      await check(currentSignal);
       await assertPinned(handle, currentSignal);
       return bytes.subarray(0, count.bytesRead);
     };
     const inline = artifact.content.format === 'file' ? undefined : artifact.content.body;
     const openOriginal = async function* (currentSignal: AbortSignal) {
-      check(currentSignal);
+      await check(currentSignal);
       if (inline !== undefined) {
         let offset = 0;
         while (offset < inline.length) {
-          check(currentSignal);
+          await check(currentSignal);
           let end = Math.min(offset + 16_384, inline.length);
           if (
             end < inline.length &&
@@ -161,7 +161,7 @@ export async function prepareArtifactSourceInputs(input: {
           offset = end;
           yield bytes;
         }
-        check(currentSignal);
+        await check(currentSignal);
         return;
       }
       const current = await acquire(currentSignal);
@@ -177,11 +177,11 @@ export async function prepareArtifactSourceInputs(input: {
           if (!bytes.byteLength)
             throw new Error('Artifact original ended before its admitted size.');
           offset += bytes.byteLength;
-          check(currentSignal);
+          await check(currentSignal);
           yield bytes;
         }
         await assertPinned(current, currentSignal);
-        check(currentSignal);
+        await check(currentSignal);
       } finally {
         await current.close();
       }
@@ -199,7 +199,7 @@ export async function prepareArtifactSourceInputs(input: {
     let representationBytes: Buffer | undefined;
     let pdfEvidence: Pick<PdfTextLayerDerivative, 'processor' | 'pages' | 'coverage'> | undefined;
     try {
-      check();
+      await check();
       const identity = {
         sourceKey: `${reference.scopeId}/${reference.objectId}`,
         revision: String(artifact.version),
@@ -238,7 +238,7 @@ export async function prepareArtifactSourceInputs(input: {
       } else if (weavon && weavon.status !== 'unavailable') {
         representationBytes = Buffer.from(weavon.derivative.text, 'utf8');
       }
-      check();
+      await check();
       const representationDigest =
         pdf && pdf.status !== 'unavailable'
           ? pdf.derivative.representationDigest
@@ -256,19 +256,19 @@ export async function prepareArtifactSourceInputs(input: {
         identity: { ...identity, representationDigest, representationId },
         byteLength: representationByteLength,
         read: async (offset, maximum, currentSignal) => {
-          check(currentSignal);
+          await check(currentSignal);
           const bytes = representationBytes
             ? representationBytes.subarray(offset, offset + Math.min(maximum, CHUNK_BYTES))
             : handle
               ? await read(handle, offset, maximum, currentSignal)
               : inlineBytes!.subarray(offset, offset + Math.min(maximum, CHUNK_BYTES));
-          check(currentSignal);
+          await check(currentSignal);
           return bytes;
         },
         assertUnchanged: async (currentSignal) => {
-          check(currentSignal);
+          await check(currentSignal);
           if (handle) await assertPinned(handle, currentSignal);
-          check(currentSignal);
+          await check(currentSignal);
         },
       };
       const view =
@@ -295,9 +295,9 @@ export async function prepareArtifactSourceInputs(input: {
                     },
                     signal
                   );
-      check();
+      await check();
       const page = view.status === 'ready' ? await view.preview(signal) : view;
-      check();
+      await check();
       if (page.status === 'ready') {
         deliveredBytes = Buffer.from(page.text, 'utf8');
         projection = {
@@ -350,13 +350,13 @@ export async function prepareArtifactSourceInputs(input: {
         };
       }
       if (handle) await assertPinned(handle, signal);
-      check();
+      await check();
     } finally {
       // Suppliers retain the immutable string, not one processor Buffer per selected inline source.
       inlineBytes = undefined;
       await handle?.close();
     }
-    check();
+    await check();
     result.push({
       source: { kind: 'artifact', reference, artifactVersion: artifact.version },
       originalDigest: artifact.contentDigest,
@@ -374,15 +374,15 @@ export async function prepareArtifactSourceInputs(input: {
                 offset < representationBytes!.byteLength;
                 offset += CHUNK_BYTES
               ) {
-                check(currentSignal);
+                await check(currentSignal);
                 yield Buffer.from(representationBytes!.subarray(offset, offset + CHUNK_BYTES));
               }
-              check(currentSignal);
+              await check(currentSignal);
             },
           }
         : {}),
       assertUnchanged: async (currentSignal = signal) => {
-        check(currentSignal);
+        await check(currentSignal);
         if (artifact.content.format === 'file') {
           const current = await acquire(currentSignal);
           try {
@@ -391,7 +391,7 @@ export async function prepareArtifactSourceInputs(input: {
             await current.close();
           }
         }
-        check(currentSignal);
+        await check(currentSignal);
       },
       open: openOriginal,
     });
@@ -403,9 +403,9 @@ export async function prepareArtifactSourceInputs(input: {
 async function ensureStagingRoot(
   workspaceRoot: string,
   admission: FileStorageAdmission,
-  assertCurrent: () => void
+  assertCurrent: () => void | Promise<void>
 ): Promise<string | undefined> {
-  assertCurrent();
+  await assertCurrent();
   const temporaryRoot = join(dirname(workspaceRoot), '.staging');
   try {
     const directoryReservation = admission.reserve({
@@ -420,10 +420,10 @@ async function ensureStagingRoot(
       directoryReservation.release();
     }
   } catch {
-    assertCurrent();
+    await assertCurrent();
     return undefined;
   }
-  assertCurrent();
+  await assertCurrent();
   return temporaryRoot;
 }
 
@@ -459,7 +459,7 @@ async function preparePdfView(input: {
     open(signal: AbortSignal): AsyncIterable<Uint8Array>;
   };
   signal: AbortSignal;
-  assertCurrent: () => void;
+  assertCurrent: () => void | Promise<void>;
 }) {
   if (!input.admission)
     return { status: 'unavailable' as const, reason: 'dependency-unavailable' as const };
@@ -491,7 +491,7 @@ async function prepareWeavonView(input: {
     open(signal: AbortSignal): AsyncIterable<Uint8Array>;
   };
   signal: AbortSignal;
-  assertCurrent: () => void;
+  assertCurrent: () => void | Promise<void>;
 }) {
   if (!input.admission)
     return { status: 'unavailable' as const, reason: 'dependency-unavailable' as const };
