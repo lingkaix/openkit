@@ -1530,8 +1530,19 @@ impl SessionLiveness {
         let prev = self.inner.state.swap(LIVENESS_ENDED, Ordering::SeqCst);
         if prev != LIVENESS_ENDED {
             #[cfg(test)]
-            cr2::cr2_end(cr2::cr2_id(&self.inner.closed));
+            let reason = failure.reason();
+            #[cfg(test)]
+            {
+                cr2::record_first_session_end(
+                    reason,
+                    failure.disposition() == OuterSessionDisposition::Terminal,
+                );
+                cr2::cr2_end(cr2::cr2_id(&self.inner.closed));
+                cr2::hit_session_end_publish(false, reason);
+            }
             self.inner.failure_tx.send_replace(Some(failure));
+            #[cfg(test)]
+            cr2::hit_session_end_publish(true, reason);
         }
     }
 

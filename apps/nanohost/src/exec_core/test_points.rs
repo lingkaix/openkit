@@ -1983,3 +1983,43 @@ pub(crate) fn cr2_writer_at(id: usize) -> std::time::Instant {
 pub(crate) fn cr2_ended(id: usize) -> Option<std::time::Instant> {
     cr2_target(id)?.ended.get().copied()
 }
+
+static FIRST_SESSION_END: OnceLock<(&'static str, bool)> = OnceLock::new();
+static SESSION_END_PUBLISH_BEFORE_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static SESSION_END_PUBLISH_AFTER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+
+pub(crate) fn record_first_session_end(reason: &'static str, is_terminal: bool) {
+    let _ = FIRST_SESSION_END.set((reason, is_terminal));
+}
+
+pub(crate) fn first_session_end() -> Option<(&'static str, bool)> {
+    FIRST_SESSION_END.get().copied()
+}
+
+pub(crate) fn arm_session_end_publish(after: bool) -> (PauseGuard, PauseController) {
+    if after {
+        arm_slot(slot(&SESSION_END_PUBLISH_AFTER_SLOT))
+    } else {
+        arm_slot(slot(&SESSION_END_PUBLISH_BEFORE_SLOT))
+    }
+}
+
+pub(crate) fn hit_session_end_publish(after: bool, reason: &'static str) {
+    if reason != "object exchange rejected" {
+        return;
+    }
+    let gate = if after {
+        current_slot(slot(&SESSION_END_PUBLISH_AFTER_SLOT))
+    } else {
+        current_slot(slot(&SESSION_END_PUBLISH_BEFORE_SLOT))
+    };
+    if let Some(gate) = gate {
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| gate.arrive_and_wait_blocking());
+        } else {
+            gate.arrive_and_wait_blocking();
+        }
+    }
+}
