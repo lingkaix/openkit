@@ -219,8 +219,7 @@ export function testWorkerExecutorNanoHostJoins(storage: {
 }) {
   const joins = testNanoHostRecoveryJoins(storage);
   return {
-    readNanoHostEnvironment: (read: (sqlite: Database.Database) => unknown) =>
-      storage.value.owner.read(read),
+    readNanoHostEnvironment: storage.value.owner.readSnapshot,
     admitNanoHostSubmission: joins.admitSubmission,
     commitNanoHostCloseout: joins.commitCloseout,
     releaseTerminalScopes: joins.releaseTerminalScopes,

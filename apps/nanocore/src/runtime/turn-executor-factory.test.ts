@@ -406,7 +406,7 @@ import {
 } from './aep-snapshot-ledger.js';
 import {
   type ResolveAgentEnvironmentPackageInput,
-  resolveAgentEnvironmentPackageMetadata as resolveMetadata,
+  resolveAgentEnvironmentPackageMetadataAsync as resolveMetadata,
   resolveAgentEnvironmentPackage as resolvePackage,
 } from './agent-environment.js';
 import * as attempts from './execution-attempt-records.js';
@@ -602,7 +602,7 @@ function preparedInput<T extends Parameters<typeof resolveMetadata>[0]>(
 }
 const resolveAgentEnvironmentPackage: typeof resolvePackage = (input) =>
   resolvePackage(preparedInput(input));
-const resolveAgentEnvironmentPackageMetadata: typeof resolveMetadata = (input) =>
+const resolveAgentEnvironmentPackageMetadata = (input: Parameters<typeof resolveMetadata>[0]) =>
   resolveMetadata(preparedInput(input));
 
 const fixtureDatabases: ReturnType<typeof openCoreDb>[] = [];
@@ -6262,7 +6262,7 @@ describe('createConfiguredTurnExecutor', () => {
             runtimeFileCredentialSink: (value) => pending!.push(value),
             credentialReceiptSink: (value) => pendingReceipts.push(value),
           };
-          const preview = resolveAgentEnvironmentPackageMetadata(resolution);
+          const preview = await resolveAgentEnvironmentPackageMetadata(resolution);
           pkg.snapshotId = preview.snapshotId;
           pkg.scope = preview.scope;
           pkg.credentials = preview.credentials;
@@ -13415,7 +13415,7 @@ describe('createConfiguredTurnExecutor', () => {
         runtimeEnvCredentialSink: (credential) => runtimeEnvCredentials.push(credential),
         credentialReceiptSink: (receipt) => receipts.push(receipt),
       };
-      const preview = resolveAgentEnvironmentPackageMetadata(resolution);
+      const preview = await resolveAgentEnvironmentPackageMetadata(resolution);
       // Preserve the scenario's adapter/repository inputs under the producer's actual snapshot.
       environmentPackage = {
         ...environmentPackage,

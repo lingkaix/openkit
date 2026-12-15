@@ -2228,12 +2228,12 @@ describe('mode command failure diagnostics', () => {
         './runtime/agent-environment.js'
       );
       vi.spyOn(executor, 'prepareLaunchForTurn').mockImplementation(async (_store, input) => {
-        actual.resolveSessionCompatibilityKey({
+        await actual.resolveSessionCompatibilityKey({
           ...input,
           launchId: input.freshLaunchId,
           triggerActor: input.turn.triggerActor,
           coreDb,
-          readNanoHostEnvironment: nanoHostStorage.value.owner.read,
+          readNanoHostEnvironment: nanoHostStorage.value.owner.readSnapshot,
           backend: { kind: 'openshell' },
         });
         throw new Error('Missing image admission unexpectedly succeeded.');

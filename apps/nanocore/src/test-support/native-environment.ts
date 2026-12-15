@@ -11,6 +11,7 @@ import type { AgentManifest } from '../agents/manifest.js';
 import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
 import type { ResolveAgentEnvironmentPackageInput } from '../runtime/agent-environment.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
 import {
   admitWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
@@ -19,6 +20,7 @@ import {
   type WorkerImageSettlement,
   type WorkerImageSettlementIdentity,
 } from '../runtime/worker-image-settlements-records.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import { type CoreDb, openCoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import { applyMigrations, applyServerOwnerJournal } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
@@ -99,7 +101,6 @@ export function withTestPreparedNativeEnvironment<
   T extends Pick<
     typeof import('../runtime/agent-environment.js'),
     | 'resolveSessionCompatibilityKey'
-    | 'resolveAgentEnvironmentPackageMetadata'
     | 'resolveAgentEnvironmentPackageMetadataAsync'
     | 'resolveAgentEnvironmentPackage'
   >,
@@ -108,12 +109,34 @@ export function withTestPreparedNativeEnvironment<
   const nanoHostDb = new Database(':memory:');
   afterAll(() => nanoHostDb.close());
   applyServerOwnerJournal(nanoHostDb, 'nanohost', () => new Database(':memory:'));
-  const readFixtureEnvironment: NonNullable<
-    ResolveAgentEnvironmentPackageInput['readNanoHostEnvironment']
-  > = (query: (sqlite: Database.Database) => unknown) => {
+  const readFixtureEnvironment: NanoHostEnvironmentRead = async (name, params) => {
+    if (name !== 'nanohost.image-environment') {
+      return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+    }
+    const [input] = params as CoreWriteReadQueryMap['nanohost.image-environment']['params'];
     nanoHostDb.pragma('query_only = ON');
     try {
-      return { state: 'ready', value: query(nanoHostDb) };
+      let digest = input.imageDigest;
+      if (!digest) {
+        const matches = nanoHostDb
+          .prepare(
+            `SELECT DISTINCT image_digest AS imageDigest FROM worker_image_settlements WHERE input_digest=? AND outcome='success' AND native_environment_json IS NOT NULL LIMIT 2`
+          )
+          .all(input.inputDigest)
+          .flatMap((row) =>
+            row !== null &&
+            typeof row === 'object' &&
+            'imageDigest' in row &&
+            typeof row.imageDigest === 'string'
+              ? [row.imageDigest]
+              : []
+          );
+        if (matches.length === 1) digest = matches[0]!;
+      }
+      const defaults = digest
+        ? readAdmittedWorkerImageEnvironment({ sqlite: nanoHostDb }, digest)
+        : null;
+      return { state: 'ready', owner: 'nanohost', value: { defaults, rows: [] } };
     } finally {
       nanoHostDb.pragma('query_only = OFF');
     }
@@ -161,9 +184,6 @@ export function withTestPreparedNativeEnvironment<
     ...actual,
     resolveSessionCompatibilityKey: (input: Parameters<T['resolveSessionCompatibilityKey']>[0]) =>
       actual.resolveSessionCompatibilityKey(prepared(input)),
-    resolveAgentEnvironmentPackageMetadata: (
-      input: Parameters<T['resolveAgentEnvironmentPackageMetadata']>[0]
-    ) => actual.resolveAgentEnvironmentPackageMetadata(prepared(input)),
     resolveAgentEnvironmentPackageMetadataAsync: (
       input: Parameters<T['resolveAgentEnvironmentPackageMetadataAsync']>[0]
     ) => actual.resolveAgentEnvironmentPackageMetadataAsync(prepared(input)),
