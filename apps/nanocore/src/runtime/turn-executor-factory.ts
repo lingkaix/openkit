@@ -39,7 +39,7 @@ import {
   workerObservationSourceRelativePath,
   workerSessionInputPaths,
 } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
+
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
@@ -55,10 +55,7 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
-import {
-  hasStoppedParticipantRun,
-  readNanoHostReadyBindingCleanup,
-} from '../runtime/nanohost-harness-records.js';
+import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
 import {
   findSchedulerAdmissionForTurn,
   requireSchedulerExecutionAttemptAdmissionContext,
@@ -3397,11 +3394,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     identity: WorkerGovernanceBackendSessionIdentity,
     carriage: NanoHostCleanupCarriage
   ): Promise<NanoHostClaimedCleanupResult> {
-    const anchor = this.findDurableBackendSession(identity);
-    if (!anchor) throw new Error('NanoHost recovery cleanup has no exact Native anchor.');
+    const attemptId = this.requireAttemptId(identity.packageSnapshotId);
+    const { anchor, creator } = await this.snapshot('nanohost.cleanup-anchor', [attemptId, false]);
+    carriage.assertCurrent();
+    if (
+      !anchor ||
+      !this.matchesDurableBackendSessionIdentity(anchor, identity) ||
+      this.requireAttemptId(identity.packageSnapshotId) !== attemptId
+    )
+      throw new Error('NanoHost recovery cleanup has no exact Native anchor.');
     if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch) {
       // A qualified successor proves the older-origin incarnation absent; no Delete is sent.
-      const creator = this.readNanoHost((native) => readNanoHostCreatorForSession(native, anchor));
+
       const qualification =
         creator &&
         readPriorEpochQualification(
@@ -3468,14 +3472,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const recovery = options?.recovery;
     recovery?.carriage.assertCurrent();
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
+    const { anchor, creator, stopped } = await this.snapshot('nanohost.cleanup-anchor', [
+      attemptId,
+      !!options?.wholeSandbox,
+    ]);
+    recovery?.carriage.assertCurrent();
+    if (
+      this.requireAttemptId(identity.packageSnapshotId) !== attemptId ||
+      (anchor && !this.matchesDurableBackendSessionIdentity(anchor, identity))
+    )
+      throw new NanoHostCleanupFencePendingError();
     const session = this.sessions.get(identity.packageSnapshotId);
-    const { anchor, stopped } = this.readNanoHost((native) => {
-      const anchor = getWorkerBackendSession(native, attemptId);
-      return {
-        anchor,
-        stopped: options?.wholeSandbox && anchor && hasStoppedParticipantRun(native, anchor),
-      };
-    });
     const closed =
       anchor && requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed';
     if (closed && options?.wholeSandbox && !recovery && !this.findDurableSandboxBinding(identity)) {
@@ -3487,11 +3494,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       anchor &&
       closed &&
       !recovery?.carriage.cleanupOnly &&
-      hasIdleCleanupExecution(
-        this.coreDb,
-        anchor,
-        this.readNanoHost((native) => readNanoHostCreatorForSession(native, anchor))
-      )
+      hasIdleCleanupExecution(this.coreDb, anchor, creator)
     ) {
       const retained = recovery && (await this.idleCleanup.inspect(identity));
       if (!retained) await this.idleCleanup.join(identity);
@@ -3522,8 +3525,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (stop?.kind !== 'idle-deleted') throw new NanoHostCleanupFencePendingError();
       return;
     }
-    const durableBackend =
-      session || durableSandbox ? null : this.findDurableBackendSession(identity);
+    const durableBackend = session || durableSandbox ? null : anchor;
     // A journaled Create preparation has its own receipt and cleanup claim owner.
     // Generic result-only recovery cannot register a Delete that has never been claimed.
     if (durableBackend && !recovery) {
@@ -3952,9 +3954,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<Set<string>> {
     const disposed = new Set<string>();
     if (!sandboxBindingRef) return disposed;
-    for (const anchor of this.readNanoHost((native) =>
-      readNanoHostWorkspaceCaptureAnchors(native, sandboxBindingRef)
-    )) {
+    const anchors = await this.snapshot('nanohost.capture-anchors', [sandboxBindingRef]);
+    for (const anchor of anchors) {
       if (
         mode === 'require-source-absent' &&
         (await hasOriginalWorkspaceCaptureSource(this.coreDb.dataRoot, anchor))
@@ -3986,16 +3987,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         if (boundary && hasAbandonedWorkspaceCapture(db, anchor, boundary))
           disposed.add(anchor.attemptId);
-        if (releaseReceipts) {
-          const original = readRetainedNanoHostSubmission(this.coreDb, anchor.attemptId);
-          const receipt =
-            original &&
-            this.readNanoHost(
-              ({ sqlite }) =>
-                readNanoHostRecoveryLease(sqlite, original.lease).proof.workspaceCleanup
-            );
-          if (receipt) releaseReceipts.push({ attemptId: anchor.attemptId, receipt });
-        }
       } catch (error) {
         throw new WorkspaceCaptureRecoveryRequired(
           'Original Workspace capture proof is unavailable; recovery is required.',
@@ -4003,6 +3994,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       } finally {
         db.sqlite.close();
+      }
+    }
+    if (releaseReceipts) {
+      try {
+        const current = await this.snapshot('nanohost.core-capture-release', [sandboxBindingRef]);
+        if (!isDeepStrictEqual(current.anchors, anchors))
+          throw new Error('Workspace capture anchors changed.');
+        releaseReceipts.push(...current.receipts);
+      } catch (error) {
+        throw new WorkspaceCaptureRecoveryRequired(
+          'Original Workspace capture proof is unavailable; recovery is required.',
+          { cause: error }
+        );
       }
     }
     return disposed;
@@ -4461,13 +4465,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !cleanupCarriage?.cleanupOnly &&
       requireSchedulerExecutionAttempt(this.coreDb, cleanupInput.attemptId).phase === 'closed'
     ) {
+      const current = await this.snapshot('nanohost.cleanup-anchor', [
+        cleanupInput.attemptId,
+        false,
+      ]);
+      recheckSoleParticipant?.();
       if (
-        !hasIdleCleanupExecution(
-          this.coreDb,
-          anchor,
-          this.readNanoHost((native) => readNanoHostCreatorForSession(native, anchor))
-        )
+        !isDeepStrictEqual(current.anchor, anchor) ||
+        requireSchedulerExecutionAttempt(this.coreDb, cleanupInput.attemptId).phase !== 'closed'
       )
+        throw new NanoHostCleanupFencePendingError();
+      if (!hasIdleCleanupExecution(this.coreDb, anchor, current.creator))
         await this.idleCleanupEffect(
           identity,
           cleanupInput.attemptId,

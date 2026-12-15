@@ -44,12 +44,14 @@ import {
   hasNanoHostAttemptPreEffectProof,
   hasNanoHostUnusedFailedStartAnchorProof,
 } from '../runtime/nanohost-attempt-recovery.js';
+import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { readJournalCreateSubject } from '../runtime/nanohost-create-settlement.js';
 import {
   deriveNanoHostSandboxDeleteRequestId,
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
+import { hasStoppedParticipantRun } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
@@ -327,6 +329,21 @@ const ownerQueries = {
     backendSession: getWorkerBackendSession({ sqlite }, attemptId),
     accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   }),
+  'nanohost.cleanup-anchor': (
+    sqlite: Database.Database,
+    attemptId: string,
+    wholeSandbox: boolean
+  ) => {
+    const native = { sqlite };
+    const anchor = getWorkerBackendSession(native, attemptId);
+    return {
+      anchor,
+      creator: anchor && readNanoHostCreatorForSession(native, anchor),
+      stopped: wholeSandbox && !!anchor && hasStoppedParticipantRun(native, anchor),
+    };
+  },
+  'nanohost.capture-anchors': (sqlite: Database.Database, binding: string) =>
+    readNanoHostWorkspaceCaptureAnchors({ sqlite }, binding),
   'nanohost.proof-anchor': (
     sqlite: Database.Database,
     inspection: { harnessHandleId: string; harnessInstanceId: string; launchId: string },
@@ -817,6 +834,16 @@ const pairedQueries = {
           )
         : null;
     return { nativeAccepted, launching: anchor?.state === 'launching', final: !!final };
+  },
+  'nanohost.core-capture-release': ({ core, sqlite }: NativeCorePair, binding: string) => {
+    const anchors = readNanoHostWorkspaceCaptureAnchors({ sqlite }, binding);
+    const receipts = anchors.flatMap(({ attemptId }) => {
+      const original = readRetainedNanoHostSubmission(core, attemptId);
+      const receipt =
+        original && readNanoHostRecoveryLease(sqlite, original.lease).proof.workspaceCleanup;
+      return receipt ? [{ attemptId, receipt }] : [];
+    });
+    return { anchors, receipts };
   },
   'nanohost.core-closeout': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
     const original = readRetainedNanoHostSubmission(core, attemptId);
