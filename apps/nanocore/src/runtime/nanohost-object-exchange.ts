@@ -817,6 +817,10 @@ export function createNanoHostObjectExchange(
         }
         break;
       case 'apply-sync':
+        for (const update of result.observedUpdates) {
+          notifyWaiters(update.record.targetId, structuredClone(update.record));
+        }
+        break;
       case 'withdraw-core-sandbox-allocation':
         break;
     }
@@ -2005,6 +2009,11 @@ export function createNanoHostObjectExchange(
       }
     }
 
+    // K7 (A12, R9): Wake all waiters for committed facts BEFORE and independent of status consumers.
+    for (const record of notifiedRecordsById.values()) {
+      notifyWaiters(readiness.targetId, structuredClone(record));
+    }
+
     // RB13 / Ruling 8: Pass an independent deep clone to every status consumer so no consumer can
     // mutate or replace the committed answer delivered to durable waiters.
     for (const update of syncResult.observedUpdates) {
@@ -2036,10 +2045,6 @@ export function createNanoHostObjectExchange(
       deps.onHealthySync(readiness, observedAt);
     }
     notifyAcceptedSyncReady(readiness);
-
-    for (const record of notifiedRecordsById.values()) {
-      notifyWaiters(readiness.targetId, structuredClone(record));
-    }
 
     // S1: Build desired set strictly from the committed `apply-sync` / `complete-handoff` result.
     const desired: HostDesiredSet = HostDesiredSetSchema.parse({
