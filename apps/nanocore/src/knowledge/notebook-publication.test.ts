@@ -585,7 +585,7 @@ describe('Notebook publication through existing Audit and command receipts', () 
         .prepare(
           `SELECT command_name AS command, response_kind AS kind
            FROM idempotency_requests
-           WHERE command_name IN ('knowledge.notebook.create', 'knowledge.notebook.update')
+           WHERE command_name <> 'core-write.receipt'
            ORDER BY command_name`
         )
         .all()
