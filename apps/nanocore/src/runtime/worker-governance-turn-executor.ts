@@ -7351,59 +7351,28 @@ export function prepareWorkerTurnJournalIntents(
 }
 
 /** Reads original descriptors through their owning journal; this read grants no effect or new allowance. */
-async function readWorkerTurnJournal(workspaceDb: WorkspaceDb, turnId: string) {
+async function readWorkerTurnJournal(
+  workspaceDb: WorkspaceDb,
+  turnId: string,
+  selection: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']['selection'],
+  generation?: number
+) {
   const opening = currentScopeLifetime(workspaceDb, true);
   if (!opening) throw new Error('Worker Turn Workspace is unavailable.');
   const { dataRoot, workspaceId } = workspaceDb;
-  let generation: number | undefined;
-  const read = async (
-    selection: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']['selection']
-  ) => {
-    if (currentScopeLifetime(workspaceDb, true) !== opening)
-      throw new Error('Worker Turn Workspace changed.');
-    const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
-      dataRoot,
-      workspaceId,
-      'workspace.worker-turn-journal',
-      { workspaceId, turnId, path: opening.path, selection }
-    );
-    if (
-      result.state !== 'value' ||
-      currentScopeLifetime(workspaceDb, true) !== opening ||
-      (generation !== undefined && result.openingGeneration !== generation)
-    )
-      throw new Error('Worker Turn journal is unavailable.');
-    generation = result.openingGeneration;
-    return result.value;
-  };
-  const original = await read({ kind: 'root' });
-  if (original.kind !== 'root') throw new Error('Worker Turn journal root is unavailable.');
-  const { root } = original;
-  const reader = {
-    async readInvocation(ref: ExecutionStepRef) {
-      const result = await read({ kind: 'invocation', ref });
-      if (result.kind !== 'invocation') throw new Error('Worker Turn invocation is unavailable.');
-      return result.invocation;
-    },
-    async readEndedSteps(execution: ExecutionStepRef['execution']) {
-      if (!isDeepStrictEqual(execution, root.ref))
-        throw new Error('Worker Turn execution changed.');
-      const result = await read({ kind: 'ended', executionId: execution.executionId });
-      if (result.kind !== 'ended') throw new Error('Worker Turn steps are unavailable.');
-      return result.steps;
-    },
-    async readLinkedInspections(ref: ExecutionStepRef) {
-      const result = await read({ kind: 'linked', ref });
-      if (result.kind !== 'linked') throw new Error('Worker Turn inspections are unavailable.');
-      return result.links;
-    },
-  };
+  const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    workspaceId,
+    'workspace.worker-turn-journal',
+    { workspaceId, turnId, path: opening.path, selection }
+  );
   if (
-    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-    root.workId !== turnId
+    result.state !== 'value' ||
+    currentScopeLifetime(workspaceDb, true) !== opening ||
+    (generation !== undefined && result.openingGeneration !== generation)
   )
-    throw new Error('Worker Turn journal definition or owner conflicts.');
-  return { root, reader, generation };
+    throw new Error('Worker Turn journal is unavailable.');
+  return { ...result.value, generation: result.openingGeneration };
 }
 
 /** Reads this attempt's acknowledged output prefix; terminality or physical absence supplies no substitute. */
@@ -7414,7 +7383,9 @@ export async function hasCompletedWorkerTurnCollection(
     'turnId' | 'attemptId' | 'sandboxBindingRef' | 'packageSnapshotId'
   >
 ): Promise<boolean> {
-  const { root, reader, generation } = await readWorkerTurnJournal(workspaceDb, session.turnId);
+  const journal = await readWorkerTurnJournal(workspaceDb, session.turnId, { kind: 'root' });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
+  const { root, generation } = journal;
   const client = getControlStoreWorkerClient();
   const stepRead = await client.readWorkspaceSnapshotAtRoot(
     workspaceDb.dataRoot,
@@ -7433,7 +7404,14 @@ export async function hasCompletedWorkerTurnCollection(
   ];
   let prefix = 0;
   for (const { stepId } of rows) {
-    const invocation = await reader.readInvocation({ execution: root.ref, stepId });
+    const read = await readWorkerTurnJournal(
+      workspaceDb,
+      session.turnId,
+      { kind: 'invocation', ref: { execution: root.ref, stepId } },
+      generation
+    );
+    if (read.kind !== 'invocation') throw new Error('Worker Turn collection step is unavailable.');
+    const { invocation } = read;
     if (
       invocation.state === 'completed' &&
       invocation.control.attemptId === session.attemptId &&
@@ -7454,7 +7432,8 @@ async function readWorkerTurnJournalObligation(
   kind: 'materialize' | 'terminal-publication' | 'release',
   selector?: { attemptId?: string; bindingRef?: string }
 ) {
-  const journal = await readWorkerTurnJournal(workspaceDb, turnId);
+  const journal = await readWorkerTurnJournal(workspaceDb, turnId, { kind: 'root' });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
   const client = getControlStoreWorkerClient();
   const stepRead = await client.readWorkspaceSnapshotAtRoot(
     workspaceDb.dataRoot,
@@ -7481,10 +7460,14 @@ async function readWorkerTurnJournalObligation(
         )
       : candidates;
   if (rows.length !== 1) throw new Error('Worker journal requires its original unique obligation.');
-  const invocation = await journal.reader.readInvocation({
-    execution: journal.root.ref,
-    stepId: rows[0]!.step_id,
-  });
+  const selected = await readWorkerTurnJournal(
+    workspaceDb,
+    turnId,
+    { kind: 'invocation', ref: { execution: journal.root.ref, stepId: rows[0]!.step_id } },
+    journal.generation
+  );
+  if (selected.kind !== 'invocation') throw new Error('Worker Turn obligation is unavailable.');
+  const { invocation } = selected;
   return {
     ...journal,
     invocation,
@@ -7538,14 +7521,30 @@ export async function beginWorkerTurnJournalStep(
   const { root, invocation } = original;
   if (root.phase === 'closed') throw new Error('Worker journal execution is already closed.');
   const parent = correlation?.parent;
-  const inspected = correlation?.inspectedStep
-    ? await original.reader.readInvocation(correlation.inspectedStep)
-    : undefined;
-  const inspectedSpan = inspected
-    ? (await original.reader.readEndedSteps(inspected.ref.execution)).find(
-        (step) => step.ref.stepId === inspected.ref.stepId
-      )?.span
-    : undefined;
+  let inspectedSpan: ReturnType<typeof decodeExecutionJournalSpan> | undefined;
+  if (correlation?.inspectedStep) {
+    const inspected = await readWorkerTurnJournal(
+      workspaceDb,
+      turnId,
+      { kind: 'invocation', ref: correlation.inspectedStep },
+      original.generation
+    );
+    if (
+      inspected.kind !== 'invocation' ||
+      !isDeepStrictEqual(inspected.invocation.ref.execution, root.ref)
+    )
+      throw new Error('Worker Turn inspection owner changed.');
+    const ended = await readWorkerTurnJournal(
+      workspaceDb,
+      turnId,
+      { kind: 'ended', executionId: root.ref.executionId },
+      original.generation
+    );
+    if (ended.kind !== 'ended') throw new Error('Worker Turn inspection steps unavailable.');
+    inspectedSpan = ended.steps.find(
+      (step) => step.ref.stepId === inspected.invocation.ref.stepId
+    )?.span;
+  }
   const selectedCarriage = carriage ?? { ...invocation.carriage, operation: `worker.${kind}` };
   let deadlineUnixNano = correlation
     ? correlation.deadline === null
@@ -7654,19 +7653,27 @@ export async function endWorkerTurnJournalStep(
     workspaceScope.dataRoot,
     workspaceScope.workspaceId
   );
-  const { root, reader } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
+  const journal = await readWorkerTurnJournal(workspaceDb, intent.execution.workId, {
+    kind: 'root',
+  });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
+  const { root } = journal;
   const { control, parent, carriage, inspectedStep } = intent;
   const ref = { execution: root.ref, stepId: intent.stepId };
   // A reservation request advancing after this read makes the settlement revision stale.
-  if (
-    control.kind === 'materialize' &&
-    carriage.operation === 'sandbox.create' &&
-    !isDeepStrictEqual(
-      control.authorityRefs,
-      (await reader.readInvocation(ref)).control.authorityRefs
+  if (control.kind === 'materialize' && carriage.operation === 'sandbox.create') {
+    const selected = await readWorkerTurnJournal(
+      workspaceDb,
+      intent.execution.workId,
+      { kind: 'invocation', ref },
+      journal.generation
+    );
+    if (
+      selected.kind !== 'invocation' ||
+      !isDeepStrictEqual(control.authorityRefs, selected.invocation.control.authorityRefs)
     )
-  )
-    throw new Error('NanoHost Create reservation changed before settlement.');
+      throw new Error('NanoHost Create reservation changed before settlement.');
+  }
   const acknowledgedHarnessWait =
     control.operationId === null &&
     parent === null &&
@@ -7762,7 +7769,14 @@ export async function endWorkerTurnJournalRelease(
     if (release.root.phase === 'closed' || selection?.keepOpen) return;
   } else if (release.invocation.state !== 'intent')
     throw new Error('Worker release obligation conflicts with its result.');
-  const ended = await release.reader.readEndedSteps(release.root.ref);
+  const steps = await readWorkerTurnJournal(
+    workspaceDb,
+    turnId,
+    { kind: 'ended', executionId: release.root.ref.executionId },
+    release.generation
+  );
+  if (steps.kind !== 'ended') throw new Error('Worker release steps unavailable.');
+  const ended = steps.steps;
   // This entry is reached only after releaseTerminalAttempt verifies output, collection,
   // drain, route revocation and the exact backend fence. Link that later proof separately.
   for (const unknown of ended.filter(
@@ -7770,7 +7784,14 @@ export async function endWorkerTurnJournalRelease(
       step.state === 'unknown' &&
       (selection === undefined || step.control.attemptId === selection.attemptId)
   )) {
-    const linked = await release.reader.readLinkedInspections(unknown.ref);
+    const inspections = await readWorkerTurnJournal(
+      workspaceDb,
+      turnId,
+      { kind: 'linked', ref: unknown.ref },
+      release.generation
+    );
+    if (inspections.kind !== 'linked') throw new Error('Worker release inspections unavailable.');
+    const linked = inspections.links;
     if (
       linked.some(
         ({ inspection }) =>

@@ -4182,7 +4182,11 @@ function workerTurnJournal(
     executionId: executions[0]!.id,
   };
   const root = readExecutionJournalRoot(db, ref);
-  if (root.workId !== turnId) throw new Error('Worker Turn journal owner conflicts.');
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.workId !== turnId
+  )
+    throw new Error('Worker Turn journal definition or owner conflicts.');
   if (selection.kind === 'root') return { kind: 'root', root };
   if (selection.kind === 'ended') {
     if (selection.executionId !== ref.executionId)
