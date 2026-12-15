@@ -1400,6 +1400,16 @@ function decideStageTransfer(
   };
 }
 
+function earliestSentRevision(meta: StoredSettlementMeta): number | null {
+  let min: number | null = null;
+  for (const rev of [meta.runSentRevision, meta.absentSentRevision, meta.forgetSentRevision]) {
+    if (rev !== null && (min === null || rev < min)) {
+      min = rev;
+    }
+  }
+  return min;
+}
+
 function decideApplySync(
   state: DesiredObjectDecisionState,
   event: Extract<DesiredObjectDecideEvent, { readonly kind: 'apply-sync' }>
@@ -1548,6 +1558,16 @@ function decideApplySync(
       row.meta.forgetSentRevision <= inventory.appliedRevision;
     if (forgetWasSent) {
       closableOmittedIds.add(row.objectId);
+      continue;
+    }
+    const firstSent = earliestSentRevision(row.meta);
+    if (firstSent !== null && firstSent <= inventory.appliedRevision) {
+      return refusedOutput(
+        state,
+        'protocol_fault',
+        'nanohost_object_protocol_fault',
+        `Host inventory claimed appliedRevision ${inventory.appliedRevision} but omitted desired object ${row.objectId}.`
+      );
     }
   }
 
