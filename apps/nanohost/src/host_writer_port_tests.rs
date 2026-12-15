@@ -682,3 +682,81 @@ async fn r2_01_changed_stop_outcome_is_quarantined_at_retirement() {
     assert_eq!(std::fs::read(path).unwrap(), changed);
     assert_eq!(answers, ("unknown", "unknown"));
 }
+
+#[tokio::test]
+async fn r2_02_identity_read_error_cannot_prove_absence() {
+    let dir = root("identity-error");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let key = create();
+    let ReceiptKey::Create { request_id, .. } = &key else {
+        unreachable!()
+    };
+    let before = store.snapshot();
+    assert_eq!(before.lookup(request_id).0, "absent");
+    let files = dir.0.join("receipts");
+    let identity = files.join(".store-identity.json");
+    std::fs::rename(&identity, files.join("saved-identity")).unwrap();
+    std::fs::create_dir(&identity).unwrap();
+    let result = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+        &ctx,
+        &store,
+        key.clone(),
+        |_| async { ValidateDecision::Proceed(()) },
+        |_, _| async { panic!("operation ran with unreadable identity") },
+    )
+    .await;
+    assert!(store.check_identity().is_err());
+    assert!(!matches!(result.kind(), DispositionKind::ProvedOutcome { .. }));
+    assert!(!files.join(format!("{request_id}.json")).exists());
+    for reader in [before, store.snapshot()] {
+        let state = reader.lookup(request_id).0;
+        let unknown = reader.readback(&key).is_err();
+        assert_eq!((state, unknown), ("unknown", true), "identity error");
+    }
+}
+
+#[tokio::test]
+async fn r2_02_quarantined_settlement_cannot_replay_on_retry() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("retry-after-sync");
+    let store = writer(&dir);
+    let (ctx, _cancel, _clock) = context();
+    let key = create();
+    let ReceiptKey::Create { request_id, .. } = &key else {
+        unreachable!()
+    };
+    let (_guard, fault) = points::arm_fail_settlement_dir_sync_once();
+    let first = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+        &ctx,
+        &store,
+        key.clone(),
+        |_| async { ValidateDecision::Proceed(()) },
+        |_, _| async {
+            IssueResult::proved_create_settled((), format!("sha256:{}", "e".repeat(64)))
+        },
+    )
+    .await;
+    assert_eq!(fault.hits(), 1);
+    let path = dir.0.join("receipts").join(format!("{request_id}.json"));
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(!disk["outcome"].is_null());
+    assert!(!matches!(first.kind(), DispositionKind::ProvedOutcome { .. }));
+    assert_eq!(receipt_answers(&store, &key), ("unknown", "unknown"));
+
+    let retry = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
+        &ctx,
+        &store,
+        key.clone(),
+        |_| async { ValidateDecision::Proceed(()) },
+        |_, _| async { panic!("retry issued the operation twice") },
+    )
+    .await;
+    assert_eq!(receipt_answers(&store, &key), ("unknown", "unknown"));
+    assert!(
+        !matches!(retry.kind(), DispositionKind::ProvedOutcome { .. }),
+        "retry returned proof for an unsynced settlement"
+    );
+}
