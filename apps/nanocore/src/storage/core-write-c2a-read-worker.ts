@@ -96,6 +96,7 @@ import {
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
+import { getCommandRequestRecordFromDb } from './command-request-records.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
 import {
@@ -202,6 +203,8 @@ function requireIdleEvidence<Value>(
 }
 
 const userQueries = {
+  'user.command-receipt': (db: import('./db.js').UserDb, key: string) =>
+    getCommandRequestRecordFromDb(db, key, new Date().toISOString()),
   ...userProductQueries,
   'user.readiness': (db: import('./db.js').UserDb) => !hasPendingUserMigrations(db.sqlite),
   'user.thread-membership': readThreadReadReceipt,
