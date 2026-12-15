@@ -3199,3 +3199,121 @@ fn r2_01_second_run_conflicts_at_request_admission() {
         })
     });
 }
+
+async fn drive_first_session(
+    tag: &str,
+    observe: impl FnOnce(CorePeer) -> tokio::task::JoinHandle<()>,
+) {
+    use crate::boundary_tests::host_u3_cases_a_tests::root;
+    use crate::exec_core::test_points as points;
+
+    points::reset_outer_session_close_sent_count();
+    points::reset_outer_session_reconnect_decision_count();
+    points::clear_session_connected_generations();
+    let dir = root(tag);
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let observer = observe(peer);
+    tokio::select! {
+        _ = host.future.as_mut().unwrap().as_mut() => panic!("Host ended before restart"),
+        result = observer => result.unwrap(),
+    }
+}
+
+async fn wait_for_driver_event(count: fn() -> usize, label: &str) {
+    use crate::boundary_tests::host_u3_cases_a_tests::LIMIT;
+    tokio::time::timeout(LIMIT, async {
+        while count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect(label);
+}
+
+#[tokio::test]
+async fn r2_04_restart_observes_peer_end_during_readiness_commit() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, run_in_child};
+    use crate::exec_core::test_points as points;
+
+    if run_in_child() {
+        return;
+    }
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    crate::tests::install_readiness_commit_hook(move || {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(3 * LIMIT);
+    });
+    drive_first_session("commit-end", |peer| {
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, ready).await.unwrap().unwrap();
+            assert!(points::observed_session_connected_generations().is_empty());
+            drop(peer);
+            wait_for_driver_event(
+                points::outer_session_close_sent_count,
+                "H2 end during commit",
+            )
+            .await;
+            let initial = points::completed_ticks();
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            let ticks = points::completed_ticks() - initial;
+            let restarted = points::outer_session_reconnect_decision_count() > 0;
+            release.send(()).unwrap();
+            wait_for_driver_event(
+                points::outer_session_reconnect_decision_count,
+                "restart after commit",
+            )
+            .await;
+            assert!(
+                restarted && points::observed_session_connected_generations().is_empty(),
+                "peer ended during commit: ticks={ticks}, restart while held={restarted}, connected={:?}",
+                points::observed_session_connected_generations()
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_peer_end_during_event_drain_precludes_connected() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, run_in_child};
+    use crate::exec_core::test_points as points;
+
+    if run_in_child() {
+        return;
+    }
+    let (guard, pause) = points::arm_pre_connect_drain();
+    drive_first_session("drain-end", |peer| {
+        // The driver is paused on the test thread. End the real H2 session
+        // on a runtime worker and resume only once the end is observable.
+        tokio::spawn(async move {
+            let _guard = guard;
+            tokio::time::timeout(LIMIT, pause.wait_arrived())
+                .await
+                .expect("pre-connect event drain");
+            assert!(points::observed_session_connected_generations().is_empty());
+            drop(peer);
+            wait_for_driver_event(
+                points::outer_session_close_sent_count,
+                "H2 end during event drain",
+            )
+            .await;
+            // The H2 counter is recorded immediately before the close send.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pause.release();
+            wait_for_driver_event(
+                points::outer_session_reconnect_decision_count,
+                "restart after event drain",
+            )
+            .await;
+            assert!(
+                points::observed_session_connected_generations().is_empty(),
+                "SessionConnected issued after H2 ended"
+            );
+        })
+    })
+    .await;
+}
