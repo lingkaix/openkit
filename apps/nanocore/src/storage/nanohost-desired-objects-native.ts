@@ -187,8 +187,20 @@ export interface HostDesiredSyncObligationHooks {
   ): boolean;
 }
 
-// B-1/B-3 delete-first: buildAuthoritativeReadyContext, fabricated loadDesiredObjectDecisionState,
-// runDesiredObjectDecision wrapper, assertSingleRowApplyMutation, persistDesiredObjectRowInsert/Update deleted.
+/** B-3: Single exact-row write executor for desired-object store tables; zero bare `.run()` outside this function. */
+function runExactChanges(
+  expectedCount: number,
+  label: string,
+  query: { run(): { readonly changes: number } }
+): void {
+  const result = query.run();
+  if (result.changes !== expectedCount) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Desired-object apply mutation (${label}) affected ${result.changes} rows instead of ${expectedCount}.`
+    );
+  }
+}
 
 function applyDesiredAllocationTransition(
   obligationHooks: HostDesiredSyncObligationHooks | undefined,
@@ -588,23 +600,40 @@ function upsertNativeHandoffOutboxInTx(
   }
 ): void {
   const handoffId = makeNativeHandoffId(input.targetId, input.objectId, input.handoffKind);
-  assertSingleRowApplyMutation(
-    orm
-      .insert(hostNativeHandoffOutbox)
-      .values({
-        handoffId,
-        targetId: input.targetId,
-        objectId: input.objectId,
-        handoffKind: input.handoffKind,
-        originalKey: input.originalKey,
-        resultDigest: input.resultDigest,
-        projectionJson: canonicalJsonText(input.projection),
-        state: 'pending',
-        createdAt: input.observedAt,
-        completedAt: null,
-      })
-      .run(),
-    `insert host_native_handoff_outbox ${handoffId}`
+  const projectionJson = canonicalJsonText(input.projection);
+  const existing = orm
+    .select()
+    .from(hostNativeHandoffOutbox)
+    .where(eq(hostNativeHandoffOutbox.handoffId, handoffId))
+    .get();
+  if (existing) {
+    if (
+      existing.originalKey !== input.originalKey ||
+      existing.resultDigest !== input.resultDigest ||
+      existing.projectionJson !== projectionJson
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_spec_conflict',
+        `Conflicting Native handoff outbox projection already exists for ${handoffId}.`
+      );
+    }
+    return;
+  }
+  runExactChanges(
+    1,
+    `insert host_native_handoff_outbox ${handoffId}`,
+    orm.insert(hostNativeHandoffOutbox).values({
+      handoffId,
+      targetId: input.targetId,
+      objectId: input.objectId,
+      handoffKind: input.handoffKind,
+      originalKey: input.originalKey,
+      resultDigest: input.resultDigest,
+      projectionJson,
+      state: 'pending',
+      createdAt: input.observedAt,
+      completedAt: null,
+    })
   );
 }
 
@@ -904,18 +933,16 @@ function storeVerifiedObjectBlob(
     .where(eq(hostObjectBlobs.digest, blob.digest))
     .get();
   if (existing) return;
-  assertSingleRowApplyMutation(
-    orm
-      .insert(hostObjectBlobs)
-      .values({
-        digest: blob.digest,
-        byteLength: blob.byteLength,
-        contentBase64: blob.contentBase64,
-        createdAt: observedAt,
-        schemaVersion: 1,
-      })
-      .run(),
-    `insert host_object_blobs ${blob.digest}`
+  runExactChanges(
+    1,
+    `insert host_object_blobs ${blob.digest}`,
+    orm.insert(hostObjectBlobs).values({
+      digest: blob.digest,
+      byteLength: blob.byteLength,
+      contentBase64: blob.contentBase64,
+      createdAt: observedAt,
+      schemaVersion: 1,
+    })
   );
 }
 
@@ -950,9 +977,10 @@ function pruneUnreferencedObjectBlobs(
         .where(eq(hostObjectBlobs.digest, digest))
         .get();
       if (existingBlob) {
-        assertSingleRowApplyMutation(
-          orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest)).run(),
-          `delete host_object_blobs ${digest}`
+        runExactChanges(
+          1,
+          `delete host_object_blobs ${digest}`,
+          orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest))
         );
       }
     }
@@ -970,21 +998,19 @@ function ensureRevisionRow(
     .where(eq(hostDesiredRevisions.targetId, targetId))
     .get();
   if (existing) return existing;
-  assertSingleRowApplyMutation(
-    orm
-      .insert(hostDesiredRevisions)
-      .values({
-        targetId,
-        revision: 0,
-        lastSyncEpoch: null,
-        lastSyncGeneration: null,
-        lastSyncSeq: null,
-        lastSyncDigest: null,
-        updatedAt: observedAt,
-        schemaVersion: 1,
-      })
-      .run(),
-    `insert host_desired_revisions ${targetId}`
+  runExactChanges(
+    1,
+    `insert host_desired_revisions ${targetId}`,
+    orm.insert(hostDesiredRevisions).values({
+      targetId,
+      revision: 0,
+      lastSyncEpoch: null,
+      lastSyncGeneration: null,
+      lastSyncSeq: null,
+      lastSyncDigest: null,
+      updatedAt: observedAt,
+      schemaVersion: 1,
+    })
   );
   return {
     targetId,
@@ -1531,24 +1557,24 @@ export function applyNanoHostDesiredObjectsMutation(
     sessionCoordsChanged || anyCoreWrite || nextRevision !== existingRevRow.revision;
   if (revCoordsChanged) {
     if (!existingRevRow) {
-      assertSingleRowApplyMutation(
-        orm
-          .insert(hostDesiredRevisions)
-          .values({
-            targetId: input.targetId,
-            revision: nextRevision,
-            lastSyncEpoch: inventory.session.physicalEpoch,
-            lastSyncGeneration: inventory.session.connectionGeneration,
-            lastSyncSeq: inventory.seq,
-            lastSyncDigest: syncDigest,
-            updatedAt: observedAt,
-            schemaVersion: 1,
-          })
-          .run(),
-        `insert host_desired_revisions ${input.targetId}`
+      runExactChanges(
+        1,
+        `insert host_desired_revisions ${input.targetId}`,
+        orm.insert(hostDesiredRevisions).values({
+          targetId: input.targetId,
+          revision: nextRevision,
+          lastSyncEpoch: inventory.session.physicalEpoch,
+          lastSyncGeneration: inventory.session.connectionGeneration,
+          lastSyncSeq: inventory.seq,
+          lastSyncDigest: syncDigest,
+          updatedAt: observedAt,
+          schemaVersion: 1,
+        })
       );
     } else {
-      assertSingleRowApplyMutation(
+      runExactChanges(
+        1,
+        `update host_desired_revisions ${input.targetId}`,
         orm
           .update(hostDesiredRevisions)
           .set({
@@ -1560,8 +1586,6 @@ export function applyNanoHostDesiredObjectsMutation(
             updatedAt: observedAt,
           })
           .where(eq(hostDesiredRevisions.targetId, input.targetId))
-          .run(),
-        `update host_desired_revisions ${input.targetId}`
       );
     }
     anyCoreWrite = true;
