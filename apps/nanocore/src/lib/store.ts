@@ -56,7 +56,11 @@ import {
 } from '../storage/workspace-agent-bootstrap-codec.js';
 import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
 import { hintTaskRetirement } from '../storage/workspace-task-native.js';
-import { assertItemDeltaSequence, ItemDeltaProtocolError } from './item-delta-validation.js';
+import {
+  assertItemDeltaSequence,
+  dealiasPlainTurnInput,
+  ItemDeltaProtocolError,
+} from './item-delta-validation.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
 
 export { StoreRecordNotFoundError } from './store-errors.js';
@@ -3205,10 +3209,10 @@ export class FsStore {
         contentMount: scope.contentMount,
       },
       turns,
-      input,
+      dealiasPlainTurnInput(input),
       prepareAndAudit,
       closeoutCallId,
-      progressItem
+      progressItem ? dealiasPlainTurnInput(progressItem) : undefined
     );
   }
 
@@ -3711,7 +3715,10 @@ export class FsStore {
     ...args: Parameters<FsStore['applyPendingRequestCommandPublication']>
   ): Promise<ControlPendingCommandResult> {
     const turns = [...new Set((args[2]?.items ?? []).map((item) => item.turnId))];
-    if (!turns.length) return this.applyPendingRequestCommandPublication(...args);
+    if (!turns.length) {
+      const owned = dealiasPlainTurnInput(args);
+      return this.applyPendingRequestCommandPublication(...owned);
+    }
     if (args[2] === undefined) args[2] = {};
     return this.publishTurn({ kind: 'workspace', workspaceId: args[0] }, turns, args, (owned) =>
       this.applyPendingRequestCommandPublication(...owned)
