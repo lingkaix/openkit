@@ -415,3 +415,68 @@ async fn round1_readiness_503_first_end() {
     println!("U3 case=readiness-503 first_end={first:?}");
     assert_eq!(first, Some(("outer-session readiness rejected", true)));
 }
+
+// Round 2: the end is already visible to the session driver. Probe a new
+// nested H2 request without polling the driver through cleanup or a redial.
+async fn route_at_business_end(step: Option<u8>) {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("cr2-route-end");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let projection = coordinator.outer_route_projection();
+    let peer = CorePeer::start(|request, log| match request.path.as_str() {
+        ROUTE => Reply::Status(204),
+        EXCHANGE if request.connection == 0 && log.iter().any(|r| r.path == ROUTE) => {
+            Reply::Status(503)
+        }
+        EXCHANGE if request.connection == 0 => exchange(request, 1, &[]),
+        _ => exchange(request, 2, &[]),
+    }).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    driving(&mut host, until(|| !points::observed_session_connected_generations().is_empty())).await;
+    let gate = step.map(points::arm_session_end_step);
+    driving(&mut host, async {
+        timeout(LIMIT, async {
+            while nested_route(projection.clone()).await != Some(204) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("live route on the first connection");
+        if let Some((_, pause)) = &gate {
+            timeout(LIMIT, pause.wait_arrived()).await.expect("business end step");
+        } else {
+            until(|| points::first_session_end().is_some()).await;
+        }
+    }).await;
+    let late = timeout(LIMIT, nested_route(projection)).await.expect("late route");
+    let routes: Vec<_> = peer.seen().iter()
+        .filter(|r| r.path == ROUTE)
+        .map(|r| r.connection)
+        .collect();
+    if let Some((_, pause)) = &gate {
+        pause.release();
+    }
+    until(|| points::first_session_end().is_some()).await;
+    assert_eq!(
+        points::first_session_end(),
+        Some(("object exchange temporarily unavailable", false))
+    );
+    println!("U3 case=route-503 step={step:?} late={late:?} routes={routes:?}");
+    assert_eq!((late, routes), (None, vec![0]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_cr2_round2_route_after_end() {
+    route_at_business_end(Some(0)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_cr2_round2_route_after_closed() {
+    route_at_business_end(Some(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_04_cr2_round2_route_unpaused() {
+    route_at_business_end(None).await;
+}

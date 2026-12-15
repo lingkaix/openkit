@@ -166,6 +166,79 @@ fn native_session(
     }
 }
 
+// Round 2: read the same binding both directly and through the real local
+// inspection server while the physical end detector is still parked.
+async fn inspect_at_physical_end(step: Option<u8>) {
+    use crate::exec_core::test_points as points;
+    use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
+
+    if run_in_child() {
+        return;
+    }
+    let limit = Duration::from_secs(2);
+    let host = LocalHost::new();
+    let state = InspectionState::new(EPOCH.to_owned(), host.gateway.id()).unwrap();
+    let _entry = InspectionServer::start_fixture(state.clone(), host.fixture()).unwrap();
+    let mut first = native_session(state.clone(), 41, None);
+    tokio::time::timeout(limit, &mut first.readiness_seen).await.unwrap().unwrap();
+    unavailable(
+        &inspect_at(NONCE, &host.endpoint, uid()).await.unwrap(),
+        "connection-unavailable",
+    );
+    first.finish_ack.take().unwrap().send(()).unwrap();
+    let (generation, sender) = tokio::time::timeout(limit, &mut first.dispatch_seen)
+        .await.unwrap().unwrap();
+    assert_eq!(generation, 41);
+    let live = inspect_at(NONCE, &host.endpoint, uid()).await.unwrap();
+    assert_eq!(live["outcome"], "observed");
+    assert_eq!(live["connectionGeneration"], 41);
+    assert_eq!(state.observed_generation(), Some(41));
+    assert!(!first.client.is_finished());
+
+    let gate = step.map(points::arm_session_end_step);
+    first.server.abort();
+    let _ = (&mut first.server).await;
+    if let Some((_, pause)) = &gate {
+        tokio::time::timeout(limit, pause.wait_arrived()).await.expect("physical end step");
+    } else {
+        tokio::time::timeout(limit, async {
+            while points::first_session_end().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("first physical end");
+    }
+    let snapshot = state.observed_generation();
+    let reply = tokio::time::timeout(limit, inspect_at(NONCE, &host.endpoint, uid()))
+        .await.unwrap().unwrap();
+    if let Some((_, pause)) = &gate {
+        pause.release();
+    }
+    println!(
+        "U3 case=inspection-end step={step:?} snapshot={snapshot:?} outcome={} generation={}",
+        reply["outcome"], reply["connectionGeneration"]
+    );
+    tokio::time::timeout(limit, &mut first.client).await.unwrap().unwrap()
+        .expect_err("physical close cannot keep the session current");
+    drop(sender);
+    assert_eq!(snapshot, None);
+    unavailable(&reply, "connection-unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_cr2_round2_inspection_after_closed() {
+    inspect_at_physical_end(Some(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_cr2_round2_inspection_after_inactive() {
+    inspect_at_physical_end(Some(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_cr2_round2_inspection_unpaused() {
+    inspect_at_physical_end(None).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_inspection_follows_native_ack_physical_close_reconnect_and_future_abort() {
     let host = LocalHost::new();
