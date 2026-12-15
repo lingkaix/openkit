@@ -30,3 +30,30 @@ export function substituteFact(
   write(replacement);
   return () => write(original as string);
 }
+
+// B-5: perturb only the committed projection, between apply-sync and Native delivery.
+// The live Core step, the delivery input and the pending object remain unchanged.
+export function changeExecutionBinding(
+  db: Database.Database,
+  id: string,
+  change: (original: { executionId: string; stepId: string } | undefined) => object | undefined
+) {
+  const raw = db
+    .prepare(
+      "SELECT projection_json FROM host_native_handoff_outbox WHERE object_id=? AND state='pending'"
+    )
+    .pluck()
+    .get(id);
+  expect(typeof raw).toBe('string');
+  const projection = JSON.parse(raw as string);
+  const ref = change(projection.originalExecutionRef);
+  expect(ref).not.toEqual(projection.originalExecutionRef);
+  const replacement = JSON.stringify({ ...projection, originalExecutionRef: ref });
+  expect(
+    db
+      .prepare(
+        "UPDATE host_native_handoff_outbox SET projection_json=? WHERE object_id=? AND state='pending'"
+      )
+      .run(replacement, id).changes
+  ).toBe(1);
+}
