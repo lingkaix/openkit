@@ -46,9 +46,11 @@ vi.mock('node:worker_threads', async (load) => {
               Atomics.wait(workerData.gate, 1, 0);
           }
           Database.prototype.exec = function(sql) {
-            if (/^COMMIT$/i.test(sql)) hold('commit');
+            // W6 query-only snapshots also COMMIT. Only a writable handle can publish recovery.
+            const writing = !this.readonly && /^COMMIT$/i.test(sql);
+            if (writing) hold('commit');
             const result = originalExec.call(this, sql);
-            if (/^COMMIT$/i.test(sql)) {
+            if (writing) {
               Atomics.add(workerData.gate, 2, 1);
               hold('after-commit');
             }

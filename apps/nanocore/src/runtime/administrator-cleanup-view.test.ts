@@ -1240,14 +1240,17 @@ describe('administrator runtime cleanup view', () => {
       const during = await read(input);
       expect(changed).toBe(true);
       expect(committedBeforeReaderResumed).toBe(true);
-      // The Main thread cannot acknowledge the owner write while this synchronous reader runs, so the
-      // admitted reader holds the Native snapshot: the source is withheld, never a torn tuple.
-      expect(during.items.some((item) => item.source === 'backend-session')).toBe(false);
+      // W6: the owner committed before this Native snapshot began. A pending
+      // Main ACK cannot hide the committed row or mix its state and timestamp.
+      expect(during.items.find((item) => item.source === 'backend-session')).toMatchObject({
+        sourceUpdatedAt: NOW,
+        state: { state: 'cleanup-pending', workspaceHandoffState: 'pending' },
+      });
       expect(during.sources.find((entry) => entry.source === 'backend-session')).toEqual({
         source: 'backend-session',
-        availability: 'unavailable',
-        incomplete: true,
-        reasons: ['source_unavailable'],
+        availability: 'available',
+        incomplete: false,
+        reasons: [],
       });
       probe.mockRestore();
       await transition;

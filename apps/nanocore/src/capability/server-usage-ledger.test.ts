@@ -487,9 +487,10 @@ it('never diagnoses a failure or retries a second Server measurement after an un
     ).rejects.toThrow();
     expect(dropped).toBe(true);
     expect(
-      posted.mock.calls.filter(
-        ([value]) => value.operation === 'server-work-owner' && value.mutation.kind === 'settle'
-      )
+      posted.mock.calls.filter(([frame]) => {
+        const request = controlWorkerRequest(frame);
+        return request?.operation === 'server-work-owner' && request.mutation.kind === 'settle';
+      })
     ).toHaveLength(1);
     expect(f.readUsage()).toEqual([expect.objectContaining({ quantity: 4 })]);
     expect(f.readCalls()).toEqual([

@@ -862,6 +862,7 @@ for (const pressure of [
           gate.reached.then(() => ({ status: 'held' as const })),
           final,
         ]);
+        if (entered.status === 'error') throw entered.error;
         if (entered.status === 'held') expect(await beforeRelease(final)).toBe('pending');
         else
           expect(entered).toMatchObject({
@@ -874,6 +875,13 @@ for (const pressure of [
           offers[0]!,
         ]);
         const held = first.status === 'held';
+        if (
+          first.status === 'error' &&
+          (!nestedProgress ||
+            !(first.error instanceof ControlStoreWorkerError) ||
+            first.error.code !== 'busy')
+        )
+          throw first.error;
         if (nestedProgress) {
           expect(first).toMatchObject({
             status: 'error',
@@ -1057,7 +1065,7 @@ it('does not wait for progress queued behind its own durable predecessor under c
     const observe = promise => promise.then(value => ({ status: 'ok', value }),
       error => ({ status: 'error', code: error.code, commit: error.commit }));
     const first = observe(store.createItem(p0, RETAINED_PROGRESS_PUBLICATION));
-    await held;
+    await Promise.race([held, first.then(result => { throw new Error('Progress settled before ACK hold: ' + result.status + ':' + result.code); })]);
     // No await between these three authentic caller admissions: later large input is owned before D1 prepares.
     const middle = observe(store.createItem(d1));
     const laterProgress = observe(store.createItem(p1, RETAINED_PROGRESS_PUBLICATION));
@@ -1191,18 +1199,21 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     expect(exitSnapshots).toHaveLength(1);
     expect(exitSnapshots[0]!.settled).toBe(false);
     expect(exitSnapshots[0]!.inputBytes).toBeGreaterThan(0); // Actual request backing survived until real exit processing.
-    expect(state.entry.inputBytesFor(database)).toBe(0);
+    // R6 immediately reserves the replacement OPEN; its own input must drain too.
+    await vi.waitFor(() => expect(state.entry.inputBytesFor(database)).toBe(0));
     expect([...state.progressCopyBytes!.values()].every((bytes) => bytes === 0)).toBe(true);
-    const dependent = message(f.turn, 'No automatic writer replacement');
-    expect(await observe(f.store.createItem(dependent))).toMatchObject({
-      status: 'error',
-      error: { code: 'unavailable', commit: 'not-committed' },
-    });
+    // W8 permits a fresh submission after replacement, never replay of the lost command.
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
-    expect(transport.postedItemIds).not.toContain(dependent.id);
+    const dependent = message(f.turn, 'New submission after writer replacement');
+    expect(await f.store.createItem(dependent)).toEqual(dependent);
+    expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
+    expect(transport.postedItemIds.filter((id) => id === dependent.id)).toHaveLength(1);
     await shutdownControlStoreWorkerClient();
     closeWorkspaceProductReadHandles(f.root);
-    expect(new FsStore({ dataRoot: f.root }).getTurnById(f.turn.id).items).toEqual([item]);
+    expect(new FsStore({ dataRoot: f.root }).getTurnById(f.turn.id).items).toEqual([
+      item,
+      dependent,
+    ]);
   } finally {
     gate.release(false);
     transport.beforeExit = undefined;
