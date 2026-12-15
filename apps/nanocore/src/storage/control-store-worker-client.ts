@@ -6765,13 +6765,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     callOptions?: CoreWriteCallOptions,
     receiptAction?: ControlWriteReceiptAction
   ): Promise<CoreWriteSqlOutcome> {
-    statements = freezeEntry(statements);
+    // Class 5 / A10 / K1: Copy and validate the entire statement array once as plain data through the sole entry constructor,
+    // refusing accessors/proxies/functions before executing any caller code.
+    const frozenStatements = this.entry.copyPublicInput(database, statements);
     recovery = recovery !== undefined ? freezePlainEntryValue(recovery) : undefined;
     callOptions = freezeCallOptions(callOptions);
     receiptAction = freezeEntry(receiptAction);
-    // Class 5 / A10: Copy and validate the entire statement array as plain data through the sole entry constructor,
-    // refusing accessors/proxies/functions before executing any caller code.
-    const frozenStatements = this.entry.copyPublicInput(database, statements);
     // Existing producers keep their original context/credits; exact recovery keeps its frozen owner.
     if (recovery || this.operationContext.getStore()?.active)
       return this.writeFrozen(database, frozenStatements, recovery, callOptions, receiptAction);

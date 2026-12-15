@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import type { OperationError } from '../operation-error.js';
@@ -1000,12 +1000,11 @@ export function createCoreWriteEntry<
     },
   });
 
-  const pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'] = async ({
-    databaseKey,
-    targetId,
-    objectId,
-    handoffKind,
-  }) => {
+  const pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'] = async (
+    rawInput
+  ) => {
+    const frozen = copyPublicInput('control-store', rawInput);
+    const { databaseKey, targetId, objectId, handoffKind } = frozen;
     const opening = deps.openings.get(databaseKey);
     let nanoHostOwnerIdentity: string | undefined;
     if (opening?.command.dataRoot) {
@@ -1057,11 +1056,43 @@ export function createCoreWriteEntry<
   >();
   let nextHostCensusQueryId = 1;
 
-  const readHostCensus: CoreWriteClientPort['readHostCensus'] = async ({
-    databaseKey,
-    targetId,
-    signal,
-  }) => {
+  const readHostCensus: CoreWriteClientPort['readHostCensus'] = async (rawInput) => {
+    if (
+      rawInput === null ||
+      typeof rawInput !== 'object' ||
+      types.isProxy(rawInput) ||
+      (Object.getPrototypeOf(rawInput) !== Object.prototype &&
+        Object.getPrototypeOf(rawInput) !== null)
+    ) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    const ownKeys = Reflect.ownKeys(rawInput);
+    const allowedCensusKeys = new Set<PropertyKey>(['databaseKey', 'targetId', 'signal']);
+    const extracted: { databaseKey?: unknown; targetId?: unknown; signal?: unknown } = {};
+    for (const key of ownKeys) {
+      const desc = Object.getOwnPropertyDescriptor(rawInput, key);
+      if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      if (!allowedCensusKeys.has(key)) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      extracted[key as 'databaseKey' | 'targetId' | 'signal'] = desc.value;
+    }
+    if (
+      typeof extracted.databaseKey !== 'string' ||
+      extracted.databaseKey.length === 0 ||
+      typeof extracted.targetId !== 'string' ||
+      extracted.targetId.length === 0 ||
+      (extracted.signal !== undefined && !(extracted.signal instanceof AbortSignal))
+    ) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    const { databaseKey, targetId, signal } = extracted as {
+      databaseKey: string;
+      targetId: string;
+      signal?: AbortSignal | undefined;
+    };
     if (signal?.aborted) {
       throw signal.reason ?? new Error('Host census read aborted.');
     }
@@ -3299,12 +3330,47 @@ export function createCoreWriteEntry<
   };
 
   const executeClassified = async <Op extends ControlWorkerCommand['operation']>(
-    command: CoreWriteOperationCommand<Op>,
-    callOptions?: CoreWriteCallOptions
+    rawCommand: CoreWriteOperationCommand<Op>,
+    rawCallOptions?: CoreWriteCallOptions
   ): Promise<{
     readonly result: CoreWriteSubmitResult<CoreWriteOperationOkReply<Op>>;
     readonly inputDigest: string;
   }> => {
+    const fallbackKey: CoreWriteOriginalKey = {
+      kind: 'receipt',
+      scope: 'control-store',
+      key: `classified:${clientIncarnationId}:invalid`,
+    };
+    let callOptions: CoreWriteCallOptions | undefined;
+    let command: CoreWriteOperationCommand<Op>;
+    try {
+      callOptions = freezeCallOptions(rawCallOptions);
+      command = copyPublicInput('control-store', rawCommand);
+    } catch (error) {
+      const workerErr =
+        error instanceof ControlStoreWorkerError
+          ? error
+          : new ControlStoreWorkerError(
+              'invalid-request',
+              'not-committed',
+              undefined,
+              undefined,
+              undefined,
+              { cause: error }
+            );
+      return {
+        inputDigest: '',
+        result: buildCoreWriteFailureResult({
+          originalKey: fallbackKey,
+          ack: null,
+          candidate: classifyControlStoreWorkerFailure({
+            originalKey: fallbackKey,
+            ack: null,
+            error: workerErr,
+          }),
+        }),
+      };
+    }
     const originalKey: CoreWriteOriginalKey = callOptions?.originalKey ?? {
       kind: 'receipt',
       scope: 'database' in command ? String(command.database) : 'control-store',

@@ -1128,19 +1128,62 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
     if (types.isUint8Array(value)) {
-      if (types.isSharedArrayBuffer(value.buffer)) {
+      if (proto !== Uint8Array.prototype && proto !== Buffer.prototype) {
+        throw new CoreWriteEntryError(
+          'accessor_or_proxy',
+          'Subclassed Uint8Array views are refused at command entry.'
+        );
+      }
+      if (Object.getOwnPropertySymbols(value).length > 0) {
+        throw new CoreWriteEntryError(
+          'accessor_or_proxy',
+          'Custom symbol properties on Uint8Array are refused at command entry.'
+        );
+      }
+      for (const prop of FORBIDDEN_TYPED_ARRAY_OWN_PROPS) {
+        if (Object.hasOwn(value, prop)) {
+          throw new CoreWriteEntryError(
+            'accessor_or_proxy',
+            `Overridden property "${prop}" on Uint8Array is refused at command entry.`
+          );
+        }
+      }
+      const backingBuffer = typedArrayBufferGetter.call(value) as ArrayBufferLike;
+      if (types.isSharedArrayBuffer(backingBuffer)) {
         throw new CoreWriteEntryError(
           'forbidden_value',
           'SharedArrayBuffer-backed byte views are forbidden in entry payloads.'
         );
       }
-      const copied = Buffer.isBuffer(value)
-        ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-        : new Uint8Array(value);
-      return Buffer.isBuffer(value) ? Buffer.from(copied) : copied;
+      if (
+        !types.isArrayBuffer(backingBuffer) ||
+        Object.getPrototypeOf(backingBuffer) !== ArrayBuffer.prototype ||
+        Reflect.ownKeys(backingBuffer).length > 0
+      ) {
+        throw new CoreWriteEntryError(
+          'accessor_or_proxy',
+          'Tampered backing ArrayBuffer is refused at command entry.'
+        );
+      }
+      const byteOffset = typedArrayByteOffsetGetter.call(value) as number;
+      const byteLength = typedArrayByteLengthGetter.call(value) as number;
+      const copy = new Uint8Array(byteLength);
+      copy.set(new Uint8Array(backingBuffer, byteOffset, byteLength));
+      return Buffer.isBuffer(value)
+        ? Buffer.from(copy.buffer, copy.byteOffset, copy.byteLength)
+        : copy;
     }
     if (types.isArrayBuffer(value)) {
-      return value.slice(0);
+      if (proto !== ArrayBuffer.prototype || Reflect.ownKeys(value).length > 0) {
+        throw new CoreWriteEntryError(
+          'accessor_or_proxy',
+          'Tampered ArrayBuffer is refused at command entry.'
+        );
+      }
+      const byteLength = arrayBufferByteLengthGetter.call(value) as number;
+      const copy = new Uint8Array(byteLength);
+      copy.set(new Uint8Array(value, 0, byteLength));
+      return copy.buffer;
     }
     if (
       value instanceof AbortSignal ||
