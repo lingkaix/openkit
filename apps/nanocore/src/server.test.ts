@@ -1413,7 +1413,7 @@ class FakeTurnExecutor implements TurnExecutor {
     } finally {
       submissionDb.sqlite.close();
     }
-    context.onSubmissionSettled?.();
+    await context.onSubmissionSettled?.();
   }
 
   /** Publishes the modeled result through the same journal, cleanup and terminal owners as the Simulator. */

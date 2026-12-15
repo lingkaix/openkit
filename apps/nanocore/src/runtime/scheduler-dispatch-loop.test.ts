@@ -28,7 +28,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate';
-import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
   nativeProductScope,
   readPublishedTurnFileRecords,
@@ -37,7 +37,6 @@ import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
-  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -197,7 +196,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
       launchId: input.freshLaunchId,
       currentResident: null,
       replacementRequired: false,
-      sessionCompatibilityKey: resolveKey(input.freshLaunchId),
+      sessionCompatibilityKey: await resolveKey(input.freshLaunchId),
     };
   }
 
@@ -246,8 +245,8 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
       ...attemptRecords.schedulerExecutionCorrelation(submitted),
       deadline: submitted.deadline!,
     });
-    attemptRecords.acceptSchedulerExecutionObservation(this.fixtureCore, observation);
-    context.onSubmissionSettled?.();
+    await attemptCommands.acceptSchedulerExecutionObservation(this.fixtureCore, observation);
+    await context.onSubmissionSettled?.();
   }
 
   /**
@@ -1423,6 +1422,10 @@ describe('scheduler dispatch loop', () => {
         gate.resolve();
         const [backgroundResult, callerResult] = await Promise.all([background, caller]);
         expect(preparations).toBe(1);
+        // A leased result returns at its submission acknowledgement. Its claim lasts until the
+        // actual closeout of the same dispatch, so join that closeout before checking the claim.
+        if (outcome === 'leased')
+          await Promise.allSettled([...getSchedulerPreparationClaims(coreDb).values()]);
         expect(getSchedulerPreparationClaims(coreDb).size).toBe(0);
         if (outcome === 'leased') {
           expect(backgroundResult?.startedTurns).toHaveLength(1);
@@ -3587,6 +3590,157 @@ describe('scheduler dispatch loop', () => {
     }
   });
 
+  /**
+   * Queues one admission on each of two Threads and holds or fails only the Worker read that the
+   * first submission settle performs. The fault sits at the settle crossing, after the original
+   * submission was accepted, so every earlier read of the same attempt stays real.
+   */
+  async function settleCrossingFixture(fault: 'hold' | 'fail') {
+    const coreDb = createMigratedCoreDb(false);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    const turnExecutor = await RecordingTurnExecutor.create(coreDb);
+    const secondThread = await store.createThread(
+      'ws_00000000-0000-7000-8000-000000000001',
+      'Second settle Thread'
+    );
+    const firstTurnId = testEntityId('tu', `settle_${fault}_first`);
+    const secondTurnId = testEntityId('tu', `settle_${fault}_second`);
+    await seedLocalSchedulerTarget(coreDb);
+    for (const [index, threadId, turnId] of [
+      [0, 'th_00000000-0000-7000-8000-000000000001', firstTurnId],
+      [1, secondThread.id, secondTurnId],
+    ] as const) {
+      await publishTestAdmission(
+        store,
+        await createTestQueueEntry(coreDb, {
+          backendId: 'nanohost',
+          triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+          queueEntryId: `queue_settle_${fault}_${index}`,
+          requestId: fixtureRequestId(`settle_${fault}_${index}`),
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          threadId,
+          turnId,
+          text: `Settle ${fault} ${index}`,
+          requestedAgentId: 'agent_codex_host',
+          profileRef: null,
+          now: () => `2026-07-05T00:00:0${index}.000Z`,
+        })
+      );
+    }
+    const armed = new Set<string>();
+    const reached = Promise.withResolvers<string>();
+    const release = Promise.withResolvers<void>();
+    const startTurn = turnExecutor.startTurn.bind(turnExecutor);
+    turnExecutor.startTurn = async (ownerStore, turnId, input, context) => {
+      if (turnId !== firstTurnId || !context?.attemptId || !context.onSubmissionSettled)
+        return startTurn(ownerStore, turnId, input, context);
+      const attemptId = context.attemptId;
+      const settle = context.onSubmissionSettled;
+      // Arm the fault only for the settle call of the first attempt, after its acceptance.
+      return startTurn(ownerStore, turnId, input, {
+        ...context,
+        onSubmissionSettled: async () => {
+          armed.add(attemptId);
+          await settle();
+        },
+      });
+    };
+    const read = attemptCommands.requireSchedulerExecutionAttemptAsync;
+    const settleRead = vi
+      .spyOn(attemptCommands, 'requireSchedulerExecutionAttemptAsync')
+      .mockImplementation(async (db, attemptId) => {
+        if (armed.delete(attemptId)) {
+          reached.resolve(attemptId);
+          if (fault === 'fail') throw new Error('Selected settle Worker read failure.');
+          await release.promise;
+        }
+        return read(db, attemptId);
+      });
+    onTestFinished(() => {
+      release.resolve();
+      settleRead.mockRestore();
+    });
+    const dispatch = runSchedulerDispatchLoop({
+      gatewayConfig: createTestGatewayConfig(),
+      agentManifests: [agentManifest()],
+      coreDb,
+      maxDispatches: 2,
+      providerRegistry: localProviderRegistry(),
+      store,
+      turnExecutor,
+      executionBackend: turnExecutor.executionBackend,
+    }).then(
+      (result) => ({ result }),
+      (error: unknown) => ({ error })
+    );
+    return { coreDb, store, turnExecutor, firstTurnId, secondTurnId, reached, release, dispatch };
+  }
+
+  it('dispatches a second submission while the first submission settle awaits its Worker read', async () => {
+    // Expected failure if dispatch waited on the held settle: the second Turn never reaches
+    // the executor, and the wait below ends with calls for the first Turn only.
+    const fixture = await settleCrossingFixture('hold');
+    try {
+      await fixture.reached.promise;
+      await vi.waitFor(
+        () =>
+          expect(fixture.turnExecutor.calls.map((call) => call.turnId)).toEqual([
+            fixture.firstTurnId,
+            fixture.secondTurnId,
+          ]),
+        { timeout: 10_000 }
+      );
+      // The first settle is still held, so the pass cannot have returned its started Turns.
+      let returned = false;
+      void fixture.dispatch.then(() => {
+        returned = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(returned).toBe(false);
+      fixture.release.resolve();
+      const outcome = await fixture.dispatch;
+      expect(outcome).not.toHaveProperty('error');
+      if (!('result' in outcome)) throw new Error('Dispatch pass failed.');
+      // FIFO order of the started Turns stays the selection order.
+      expect(outcome.result.startedTurns.map((started) => started.handle.turn.id)).toEqual([
+        fixture.firstTurnId,
+        fixture.secondTurnId,
+      ]);
+      expect(outcome.result.terminalResult).toEqual({ status: 'queued', reason: 'max-dispatches' });
+    } finally {
+      fixture.release.resolve();
+      await fixture.dispatch;
+      await Promise.allSettled([...getSchedulerPreparationClaims(fixture.coreDb).values()]);
+      fixture.coreDb.sqlite.close();
+    }
+  });
+
+  it('surfaces a failed submission settle as a typed outcome instead of swallowing it', async () => {
+    // Expected failure if the settle failure were swallowed: the pass resolves with both Turns
+    // started and no error, or the error is untyped.
+    const fixture = await settleCrossingFixture('fail');
+    try {
+      await fixture.reached.promise;
+      const outcome = await fixture.dispatch;
+      expect(outcome).toHaveProperty('error');
+      if (!('error' in outcome)) throw new Error('Settle failure was swallowed.');
+      expect(outcome.error).toBeInstanceOf(TurnStartValidationError);
+      expect(outcome.error).toMatchObject({
+        code: 'recovery_required',
+        message: 'Scheduler submission cannot be verified.',
+      });
+    } finally {
+      await fixture.dispatch;
+      await Promise.allSettled([...getSchedulerPreparationClaims(fixture.coreDb).values()]);
+      fixture.coreDb.sqlite.close();
+    }
+  });
+
   it('prepares and starts a later dispatchable queued entry when the first queued Thread is busy', async () => {
     const coreDb = createMigratedCoreDb(false);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -4268,24 +4422,19 @@ describe('scheduler dispatch loop', () => {
       expect(closedAttempt.bindingRef).not.toBeNull();
       expect(closedAttempt.inputRef).not.toBeNull();
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          resolveAdmittedNanoHostWorkerBinding(
-            coreDb,
-            sqlite,
-            {
-              sandboxBindingRef: closedAttempt.bindingRef!,
-              lineage: {
-                launchId: testEntityId('launch', 'as_loop_failed'),
-                packageSnapshotId: closedAttempt.inputRef!,
-                threadId: 'th_00000000-0000-7000-8000-000000000001',
-                turnId: testEntityId('tu', 'turn_loop_failed'),
-                workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-                requestId: fixtureRequestId('queue_loop_failed'),
-              },
+        await requireNanoHostSnapshot(coreDb, 'nanohost.core-control-token', [
+          {
+            sandboxBindingRef: closedAttempt.bindingRef!,
+            lineage: {
+              launchId: testEntityId('launch', 'as_loop_failed'),
+              packageSnapshotId: closedAttempt.inputRef!,
+              threadId: 'th_00000000-0000-7000-8000-000000000001',
+              turnId: testEntityId('tu', 'turn_loop_failed'),
+              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+              requestId: fixtureRequestId('queue_loop_failed'),
             },
-            '2026-07-05T00:00:04.000Z'
-          )
-        )
+          },
+        ])
       ).toEqual({ status: 'rejected', reason: 'attempt-not-live' });
     } finally {
       coreDb.sqlite.close();
@@ -4515,8 +4664,8 @@ class NativeCompletingTurnExecutor extends RecordingTurnExecutor {
     simulator.submit = async (request) => {
       const observation = await submit(request);
       // The exact model result is already known; only continuation into collection is held.
-      attemptRecords.acceptSchedulerExecutionObservation(this.fixtureCore, observation);
-      context.onSubmissionSettled?.();
+      await attemptCommands.acceptSchedulerExecutionObservation(this.fixtureCore, observation);
+      await context.onSubmissionSettled?.();
       entered.resolve();
       await finish.promise;
       return observation;

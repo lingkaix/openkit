@@ -440,7 +440,7 @@ describe('resolved setup through the native Workspace owner', () => {
       const recordId = `ras_${turnId}`;
       const setup = createTestAgentSetup();
       const onTurnCreated = vi.fn();
-      const onSubmissionSettled = vi.fn();
+      const onSubmissionSettled = vi.fn(async (): Promise<void> => undefined);
       const launch = vi.fn<TurnExecutor['startTurn']>(async () => undefined);
       const losesAck = failure === 'lost-ack' || failure === 'lost-ack-cleanup-fails';
       const stagingClose = Promise.withResolvers<void>();
@@ -468,7 +468,7 @@ describe('resolved setup through the native Workspace owner', () => {
           await writeFile.apply(this, args);
         });
         launch.mockImplementation(async (...args) => {
-          args[3]?.onSubmissionSettled?.();
+          await args[3]?.onSubmissionSettled?.();
         });
       }
       const cleanupFailure = new Error('Selected resolved setup private-tree cleanup failure.');
