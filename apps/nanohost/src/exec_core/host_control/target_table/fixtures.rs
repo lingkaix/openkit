@@ -41,12 +41,16 @@ impl TargetTable {
         let mut static_provider_names = Vec::new();
         if let Some((b, secret)) = binding {
             let secret = DeferredSecret::from_secret_for_test(secret);
-            let _ = secret.promote_to_standing();
-            static_provider_names.push(b.provider_name.clone());
-            self.provider_material
-                .entry(sandbox_id.to_owned())
-                .or_default()
-                .push(ProviderMaterialEntry { binding: b, secret });
+            if let Ok(standing) = secret.promote_to_standing_slot() {
+                static_provider_names.push(b.provider_name.clone());
+                self.provider_material
+                    .entry(sandbox_id.to_owned())
+                    .or_default()
+                    .push(ProviderMaterialEntry {
+                        binding: b,
+                        secret: standing,
+                    });
+            }
         }
         let (carrier_handle, view_custody) = match carrier {
             Some((h, v)) => (Some(h), v),

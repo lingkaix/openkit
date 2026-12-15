@@ -1161,10 +1161,14 @@ impl SessionControlLoop {
     }
 
     fn close_epoch_off_loop(&mut self, reason: &str) {
+        // R2-5 P4: close owner_rx FIRST so no late publication or cleanup completion can enter the
+        // queue after shutdown begins (a refused send returns DeferredSecret to its sender, which
+        // immediately zeroes it lock-free on drop).
+        self.owner_rx.close();
         let actions = self.control.close_epoch(reason);
         self.dispatch_cleanup_actions(actions);
-        // R2-5 P4: drain queued owner messages without locking so every queued secret buffer is
-        // refused and dispatched into tracked off-loop cleanup before session exit.
+        // Drain every message already buffered before close() without locking so every queued
+        // secret buffer is refused and wiped before session exit.
         let now = self.clock.now();
         while let Ok(msg) = self.owner_rx.try_recv() {
             let msg_actions =
@@ -1173,9 +1177,9 @@ impl SessionControlLoop {
         }
     }
 
-    /// Single terminal session exit barrier (R2-5 P4): closes the Epoch off-loop, drains queued
-    /// owner publications without locks, and awaits every tracked cleanup task bounded by cancel
-    /// join grace.
+    /// Single terminal session exit barrier (R2-5 P4): closes `owner_rx` first, drains every
+    /// pre-close buffered message (refusing/wiping each), closes the Epoch off-loop, and awaits
+    /// every tracked cleanup task bounded by cancel join grace.
     async fn shutdown_and_drain(&mut self, reason: &str) {
         self.close_epoch_off_loop(reason);
         let deadline = exec_core::ExecDeadline::from_std_deadline(

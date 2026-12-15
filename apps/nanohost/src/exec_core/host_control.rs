@@ -30,7 +30,7 @@ use super::kernel::{
     T24_DEADLINE_BEFORE_START_CAUSE,
 };
 use super::receipt_store::ReceiptIndexSnapshot;
-use super::staging::{DeferredSecret, MaterialRevocationScope};
+use super::staging::{DeferredSecret, MaterialRevocationScope, PendingSecretScrub, StandingSecret};
 #[cfg(test)]
 use super::staging::{RevocableView, SecretBuf};
 use crate::contract::{FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding, StorageTargetBinding};
@@ -84,7 +84,7 @@ mod target_table {
     /// Private provider material entry kept exclusively inside `target_table` (D1, D7, R1, SC5).
     pub(super) struct ProviderMaterialEntry {
         pub(super) binding: StaticProviderBinding,
-        pub(super) secret: DeferredSecret,
+        pub(super) secret: StandingSecret,
     }
 
     /// Immutable T04 binding from one active `AttemptId` to its admitted target identity (R1).
@@ -110,7 +110,7 @@ mod target_table {
         Empty,
         Pending {
             custody_ids: Vec<StandingCustodyId>,
-            buffers: Vec<DeferredSecret>,
+            buffers: Vec<PendingSecretScrub>,
         },
     }
 
@@ -119,7 +119,7 @@ mod target_table {
         provider_material: BTreeMap<String, Vec<ProviderMaterialEntry>>,
         attempt_targets: BTreeMap<AttemptId, AttemptTargetBinding>,
         pending_retired_custody: Vec<StandingCustodyId>,
-        pending_scrub_buffers: Vec<DeferredSecret>,
+        pending_scrub_buffers: Vec<PendingSecretScrub>,
     }
 
     impl TargetTable {
@@ -140,10 +140,17 @@ mod target_table {
         /// Marks `material` revoked lock-free and queues it for off-loop physical scrub (U7 / H12).
         pub(super) fn defer_scrub_material(&mut self, material: DeferredSecret) {
             material.mark_revoked();
-            self.pending_scrub_buffers.push(material);
+            self.pending_scrub_buffers
+                .push(PendingSecretScrub::from_deferred(material));
         }
 
-        pub(super) fn take_pending_scrub_buffers(&mut self) -> Vec<DeferredSecret> {
+        pub(super) fn defer_scrub_standing(&mut self, standing: StandingSecret) {
+            standing.mark_revoked();
+            self.pending_scrub_buffers
+                .push(PendingSecretScrub::from_standing(standing));
+        }
+
+        pub(super) fn take_pending_scrub_buffers(&mut self) -> Vec<PendingSecretScrub> {
             std::mem::take(&mut self.pending_scrub_buffers)
         }
 
@@ -514,11 +521,18 @@ mod target_table {
                     && owned.facts.incarnation_id == binding.expected_incarnation_id
                     && binding.expected_attachment_generation
                         == Some(owned.facts.storage.attachment_generation);
-                if !ok || !material.promote_to_standing() {
+                if !ok {
                     self.defer_scrub_material(material);
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }
                 binding.target_sandbox_id.clone()
+            };
+            let standing = match material.promote_to_standing_slot() {
+                Ok(standing) => standing,
+                Err(material) => {
+                    self.defer_scrub_material(material);
+                    return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
+                }
             };
             let provider_name = binding_val.provider_name.clone();
             self.provider_material
@@ -526,7 +540,7 @@ mod target_table {
                 .or_default()
                 .push(ProviderMaterialEntry {
                     binding: binding_val,
-                    secret: material,
+                    secret: standing,
                 });
             if let Some((_, owned)) = self.resolve_attempt_target_mut(key) {
                 owned.facts.static_provider_names.push(provider_name);
@@ -636,7 +650,7 @@ mod target_table {
             } = loans;
             for view in provider_secret_views {
                 if view.is_revoked() {
-                    self.defer_scrub_material(view.into_deferred_scrub());
+                    self.pending_scrub_buffers.push(view.into_pending_scrub());
                 }
             }
             let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
@@ -811,7 +825,7 @@ mod target_table {
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
                     entry.secret.mark_revoked();
-                    buffers.push(entry.secret);
+                    buffers.push(PendingSecretScrub::from_standing(entry.secret));
                 }
             }
             if custody_ids.is_empty() && buffers.is_empty() {
@@ -842,7 +856,7 @@ mod target_table {
             }
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
-                    self.defer_scrub_material(entry.secret);
+                    self.defer_scrub_standing(entry.secret);
                 }
             }
         }
@@ -857,7 +871,7 @@ mod target_table {
             let drained_material = std::mem::take(&mut self.provider_material);
             for entries in drained_material.into_values() {
                 for entry in entries {
-                    self.defer_scrub_material(entry.secret);
+                    self.defer_scrub_standing(entry.secret);
                 }
             }
         }
@@ -1130,7 +1144,7 @@ pub enum ControlAction {
     /// Revoked provider secret buffers to scrub physically off-loop without locking/wiping on the
     /// control thread (U7 / U8 / H12 / R2-5).
     ScrubProviderMaterial {
-        buffers: Vec<DeferredSecret>,
+        buffers: Vec<PendingSecretScrub>,
     },
     /// R2-5: tracked off-loop release cleanup that must complete and notify
     /// `ControlEvent::ReleaseCleanupCompleted { object_id, token, outcome }` before `HostKernel`
@@ -1139,7 +1153,7 @@ pub enum ControlAction {
         object_id: String,
         token: u64,
         custody_ids: Vec<StandingCustodyId>,
-        buffers: Vec<DeferredSecret>,
+        buffers: Vec<PendingSecretScrub>,
         deadline_at: Instant,
     },
     /// R2-7: route settled-Stop replay evidence through the sole keyed owner

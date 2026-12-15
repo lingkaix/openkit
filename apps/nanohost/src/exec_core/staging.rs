@@ -113,7 +113,7 @@ const SLOT_ZEROED: u8 = 2;
 struct SecretSlot {
     bytes: Mutex<Vec<u8>>,
     /// Atomic lifecycle state: `ACTIVE -> PROMOTED_STANDING -> ZEROED` or `ACTIVE -> ZEROED` (U7).
-    state: AtomicU8,
+    state: Arc<AtomicU8>,
     /// Lock-free scope flags (Epoch, attempt, object) checked on every read with zero shared lock.
     scope: Option<MaterialRevocationScope>,
     /// True ONLY after physical bytes in the live allocation (`bytes` or `SealedSecret`) have been
@@ -206,7 +206,7 @@ impl SecretSlot {
         };
         Self {
             bytes: Mutex::new(bytes),
-            state: AtomicU8::new(initial_state),
+            state: Arc::new(AtomicU8::new(initial_state)),
             scope,
             scrubbed: Arc::new(AtomicBool::new(initially_scrubbed)),
             sealed: AtomicBool::new(false),
@@ -215,6 +215,30 @@ impl SecretSlot {
             verified_complete: AtomicBool::new(false),
             #[cfg(test)]
             complete_length: AtomicU64::new(0),
+            #[cfg(test)]
+            live_worker_refs: AtomicUsize::new(0),
+        }
+    }
+
+    fn new_standing(
+        bytes: Vec<u8>,
+        state: Arc<AtomicU8>,
+        scope: Option<MaterialRevocationScope>,
+        scrubbed: Arc<AtomicBool>,
+        #[cfg(test)] verified_complete: bool,
+        #[cfg(test)] complete_length: u64,
+    ) -> Self {
+        Self {
+            bytes: Mutex::new(bytes),
+            state,
+            scope,
+            scrubbed,
+            sealed: AtomicBool::new(false),
+            handed_off: AtomicBool::new(true),
+            #[cfg(test)]
+            verified_complete: AtomicBool::new(verified_complete),
+            #[cfg(test)]
+            complete_length: AtomicU64::new(complete_length),
             #[cfg(test)]
             live_worker_refs: AtomicUsize::new(0),
         }
@@ -289,35 +313,6 @@ impl SecretSlot {
             scrub_vec(&mut guard);
             self.mark_slot_scrubbed_if_unsealed();
         }
-    }
-
-    /// Atomically promotes this slot from attempt-scoped custody into standing custody.
-    /// Returns `false` if withdrawal, attempt cancel, or Epoch close already revoked it (U7 / H12).
-    /// Lock-free: never takes the backing mutex or scrubs bytes inline on the control loop.
-    fn promote_to_standing(&self) -> bool {
-        if self.is_revoked() {
-            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
-            return false;
-        }
-        let promoted = self
-            .state
-            .compare_exchange(
-                SLOT_ACTIVE,
-                SLOT_PROMOTED_STANDING,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok();
-        if promoted
-            && self
-                .scope
-                .as_ref()
-                .is_some_and(MaterialRevocationScope::is_revoked_standing)
-        {
-            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
-            return false;
-        }
-        promoted
     }
 
     fn is_zeroed(&self) -> bool {
@@ -415,8 +410,9 @@ impl SecretSlot {
         })
     }
 
-    /// Hands off the SAME revocable `SecretSlot` into a loop-safe standing-commit `DeferredSecret`
-    /// without detaching it from its lock-free `MaterialRevocationScope` (U7 / R2-5).
+    /// Moves the secret byte buffer OUT of this worker `SecretSlot` into an exclusively-owned
+    /// `DeferredSecret` (ZERO shared `Arc<SecretSlot>` / `Mutex` reachable from the control loop;
+    /// U7 / R2-5 P1).
     fn take_for_standing_commit(slot: &Arc<Self>) -> Result<DeferredSecret, SecretBufError> {
         if slot.is_revoked() {
             if let Ok(mut guard) = slot.bytes.try_lock() {
@@ -437,24 +433,35 @@ impl SecretSlot {
         if slot.sealed.load(Ordering::SeqCst) || slot.handed_off.swap(true, Ordering::SeqCst) {
             return Err(SecretBufError::AlreadySealed);
         }
+        let bytes = std::mem::take(&mut *guard);
+        slot.sealed.store(true, Ordering::SeqCst);
+        slot.scrubbed.store(false, Ordering::SeqCst);
         drop(guard);
-        #[cfg(test)]
-        super::test_points::register_live_material_unit(
-            "queued-publication".to_owned(),
-            super::test_points::MaterialUnitKind::QueuedPublication,
-            SecretWipeObserver {
-                slot: Arc::clone(slot),
-            },
-        );
         Ok(DeferredSecret {
-            slot: WorkerSlotRef::new(Arc::clone(slot)),
+            bytes,
+            state: Arc::new(AtomicU8::new(SLOT_ACTIVE)),
+            scope: slot.scope.clone(),
+            scrubbed: Arc::clone(&slot.scrubbed),
+            transferred: false,
+            #[cfg(test)]
+            live_owners: Arc::new(AtomicUsize::new(1)),
+            #[cfg(test)]
+            verified_complete: Arc::new(AtomicBool::new(
+                slot.verified_complete.load(Ordering::SeqCst),
+            )),
+            #[cfg(test)]
+            complete_length: Arc::new(AtomicU64::new(
+                slot.complete_length.load(Ordering::SeqCst),
+            )),
         })
     }
 }
 
 impl Drop for SecretSlot {
     fn drop(&mut self) {
-        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        if !self.sealed.load(Ordering::SeqCst) {
+            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        }
         let bytes = self
             .bytes
             .get_mut()
@@ -511,9 +518,7 @@ impl SecretBuf {
         super::test_points::register_live_material_unit(
             "scoped-secret".to_owned(),
             super::test_points::MaterialUnitKind::ConversionOutput,
-            SecretWipeObserver {
-                slot: Arc::clone(&slot),
-            },
+            SecretWipeObserver::from_slot(Arc::clone(&slot)),
         );
         Self {
             slot: WorkerSlotRef::new(slot),
@@ -623,9 +628,7 @@ impl SecretBuf {
 
     /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
     pub fn wipe_observer(&self) -> SecretWipeObserver {
-        SecretWipeObserver {
-            slot: Arc::clone(self.slot.arc()),
-        }
+        SecretWipeObserver::from_slot(Arc::clone(self.slot.arc()))
     }
 }
 
@@ -647,59 +650,188 @@ impl fmt::Debug for SecretBuf {
     }
 }
 
-/// Loop-owned standing or revoked provider-material token with zero locking or inline-scrubbing
-/// `Drop` (U7 / U8 / H12 / R2-5).
+/// Exclusively-owned queued provider-material payload with lock-free bounded zeroing on `Drop`
+/// (U7 / U8 / H12 / R2-5 P1).
 ///
-/// Revocation flips `SLOT_ZEROED` lock-free on the control thread; physical RAM scrubbing runs
-/// exclusively off the control loop via `scrub_now`.
+/// Owns its `Vec<u8>` exclusively with ZERO `Arc<SecretSlot>` and ZERO `Mutex`: exactly one live
+/// handle moves along the worker -> control-loop queue; dropping it (including on a refused send,
+/// queue drain, or session shutdown) immediately zeroes its owned bytes without taking any lock.
 pub struct DeferredSecret {
-    slot: WorkerSlotRef,
+    bytes: Vec<u8>,
+    state: Arc<AtomicU8>,
+    scope: Option<MaterialRevocationScope>,
+    scrubbed: Arc<AtomicBool>,
+    transferred: bool,
+    #[cfg(test)]
+    live_owners: Arc<AtomicUsize>,
+    #[cfg(test)]
+    verified_complete: Arc<AtomicBool>,
+    #[cfg(test)]
+    complete_length: Arc<AtomicU64>,
+}
+
+fn is_state_revoked(state: &AtomicU8, scope: Option<&MaterialRevocationScope>) -> bool {
+    let st = state.load(Ordering::SeqCst);
+    if st == SLOT_ZEROED {
+        return true;
+    }
+    let Some(scope) = scope else {
+        return false;
+    };
+    if st == SLOT_PROMOTED_STANDING {
+        scope.is_revoked_standing()
+    } else {
+        scope.is_revoked_transient()
+    }
 }
 
 impl DeferredSecret {
     /// Returns true if the buffer is revoked (flag set or zeroed); lock-free.
     pub fn is_revoked(&self) -> bool {
-        self.slot.is_revoked()
+        is_state_revoked(&self.state, self.scope.as_ref())
     }
 
-    /// Marks this slot revoked lock-free so reads fail immediately without locking (U7 / U8).
+    /// Marks this secret revoked lock-free without wiping inline (U7 / U8).
     pub(super) fn mark_revoked(&self) {
-        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
     }
 
-    /// Promotes this slot from attempt-scoped custody to accepted standing custody lock-free.
-    pub(super) fn promote_to_standing(&self) -> bool {
-        self.slot.promote_to_standing()
-    }
-
-    /// Returns a worker-facing `RevocableView` sharing the same zeroable slot.
-    pub(super) fn revocable_view(&self) -> RevocableView {
-        RevocableView {
-            slot: self.slot.clone(),
+    /// Promotes this exclusively-owned queued secret into standing custody on acceptance, moving
+    /// its bytes into a fresh `StandingSecret` (never shared with worker-side staging handles).
+    /// Returns `Err(self)` if already revoked so the caller can route it to off-loop scrub.
+    pub(super) fn promote_to_standing_slot(mut self) -> Result<StandingSecret, Self> {
+        if self.is_revoked() {
+            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+            return Err(self);
         }
+        let promoted = self
+            .state
+            .compare_exchange(
+                SLOT_ACTIVE,
+                SLOT_PROMOTED_STANDING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        if !promoted
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(MaterialRevocationScope::is_revoked_standing)
+        {
+            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+            return Err(self);
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        self.transferred = true;
+        let slot = SecretSlot::new_standing(
+            bytes,
+            Arc::clone(&self.state),
+            self.scope.clone(),
+            Arc::clone(&self.scrubbed),
+            #[cfg(test)]
+            self.verified_complete.load(Ordering::SeqCst),
+            #[cfg(test)]
+            self.complete_length.load(Ordering::SeqCst),
+        );
+        Ok(StandingSecret {
+            slot: WorkerSlotRef::new(Arc::new(slot)),
+        })
     }
 
-    /// Physically scrubs bytes on the owning off-loop cleanup worker.
+    /// Physically scrubs bytes (lock-free, consumes exclusive ownership).
     pub fn scrub_now(self) {
-        self.slot.scrub_blocking();
+        drop(self);
     }
 }
 
 impl Drop for DeferredSecret {
-    /// Lock-free zeroing backstop: immediately denies reads via `SLOT_ZEROED` so no unrouted
-    /// drop can leave readable secret bytes; last-owner `SecretSlot::drop` scrubs lock-free
-    /// through `get_mut()` without taking any lock (U7 / U8 / R2-5).
+    /// Lock-free exclusive zeroing on drop: zeroes owned bytes in bounded time without taking any
+    /// lock and marks physical scrub complete (R2-5 P1).
     fn drop(&mut self) {
-        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        #[cfg(test)]
+        self.live_owners.fetch_sub(1, Ordering::SeqCst);
+        if self.transferred {
+            return;
+        }
+        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        scrub_vec(&mut self.bytes);
+        self.scrubbed.store(true, Ordering::SeqCst);
     }
 }
 
 impl fmt::Debug for DeferredSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeferredSecret")
-            .field("zeroed", &self.slot.is_zeroed())
-            .field("sealed", &self.slot.is_sealed())
+            .field("zeroed", &self.is_revoked())
+            .field("scrubbed", &self.scrubbed.load(Ordering::SeqCst))
             .finish()
+    }
+}
+
+/// Standing provider secret accepted into `HostControl::TargetTable`, lending `RevocableView`s to
+/// worker tasks while keeping a lock-free `Drop` on the control loop (U7 / U8 / R2-5).
+pub(super) struct StandingSecret {
+    slot: WorkerSlotRef,
+}
+
+impl StandingSecret {
+    pub(super) fn mark_revoked(&self) {
+        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+    }
+
+    pub(super) fn revocable_view(&self) -> RevocableView {
+        RevocableView {
+            slot: self.slot.clone(),
+        }
+    }
+
+    pub(super) fn scrub_now(self) {
+        self.slot.scrub_blocking();
+    }
+}
+
+impl Drop for StandingSecret {
+    fn drop(&mut self) {
+        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+    }
+}
+
+/// Off-loop physical scrub unit dispatched by `HostControl` cleanup actions (R2-5 P1/P2).
+pub struct PendingSecretScrub(PendingSecretScrubInner);
+
+enum PendingSecretScrubInner {
+    Deferred(DeferredSecret),
+    Standing(StandingSecret),
+}
+
+impl PendingSecretScrub {
+    pub(super) fn from_deferred(secret: DeferredSecret) -> Self {
+        Self(PendingSecretScrubInner::Deferred(secret))
+    }
+
+    pub(super) fn from_standing(standing: StandingSecret) -> Self {
+        Self(PendingSecretScrubInner::Standing(standing))
+    }
+
+    /// Physically scrubs bytes on the owning off-loop cleanup worker.
+    pub fn scrub_now(self) {
+        match self.0 {
+            PendingSecretScrubInner::Deferred(secret) => secret.scrub_now(),
+            PendingSecretScrubInner::Standing(standing) => standing.scrub_now(),
+        }
+    }
+}
+
+impl fmt::Debug for PendingSecretScrub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            PendingSecretScrubInner::Deferred(secret) => f.debug_tuple("Deferred").field(secret).finish(),
+            PendingSecretScrubInner::Standing(standing) => f
+                .debug_struct("Standing")
+                .field("zeroed", &standing.slot.is_zeroed())
+                .finish(),
+        }
     }
 }
 
@@ -877,9 +1009,9 @@ impl RevocableView {
         SecretSlot::take_for_standing_commit(self.slot.arc())
     }
 
-    /// Transfers custody of this view into a `DeferredSecret` for off-loop scrubbing (R2-5).
-    pub(super) fn into_deferred_scrub(self) -> DeferredSecret {
-        DeferredSecret { slot: self.slot }
+    /// Transfers custody of this view into a `PendingSecretScrub` for off-loop scrubbing (R2-5).
+    pub(super) fn into_pending_scrub(self) -> PendingSecretScrub {
+        PendingSecretScrub::from_standing(StandingSecret { slot: self.slot })
     }
 
     /// Synchronously zeroes the underlying secret buffer if still in transient attempt custody.
@@ -924,9 +1056,7 @@ impl RevocableView {
 
     /// Returns an independent wipe observer for witness verification.
     pub fn wipe_observer(&self) -> SecretWipeObserver {
-        SecretWipeObserver {
-            slot: Arc::clone(self.slot.arc()),
-        }
+        SecretWipeObserver::from_slot(Arc::clone(self.slot.arc()))
     }
 }
 
@@ -974,27 +1104,59 @@ impl fmt::Debug for RevocableView {
     }
 }
 
+#[cfg(test)]
+struct DeferredObserverState {
+    state: Arc<AtomicU8>,
+    scope: Option<MaterialRevocationScope>,
+    scrubbed: Arc<AtomicBool>,
+    live_owners: Arc<AtomicUsize>,
+    verified_complete: Arc<AtomicBool>,
+    complete_length: Arc<AtomicU64>,
+}
+
 /// Independent observer for checking whether a `SecretBuf` is fully wiped (zeroed and no non-zero bytes).
 #[derive(Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct SecretWipeObserver {
     slot: Arc<SecretSlot>,
+    #[cfg(test)]
+    deferred: Option<Arc<DeferredObserverState>>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl SecretWipeObserver {
+    fn from_slot(slot: Arc<SecretSlot>) -> Self {
+        Self {
+            slot,
+            #[cfg(test)]
+            deferred: None,
+        }
+    }
+
     /// Returns true iff the buffer has been physically scrubbed (never true for flag-only revoke, U7).
     pub fn is_wiped(&self) -> bool {
+        #[cfg(test)]
+        if let Some(obs) = &self.deferred {
+            return obs.scrubbed.load(Ordering::SeqCst);
+        }
         self.slot.is_scrubbed() && !self.slot.has_any_nonzero_byte()
     }
 
     /// Returns true if the buffer's lock-free revocation flag is set (reads already fail).
     pub fn is_revoked(&self) -> bool {
+        #[cfg(test)]
+        if let Some(obs) = &self.deferred {
+            return is_state_revoked(&obs.state, obs.scope.as_ref());
+        }
         self.slot.is_revoked()
     }
 
     /// Returns true if a real controlled read on this slot would currently be denied (12:39Z SUP-ANSWER).
     pub fn is_read_denied(&self) -> bool {
+        #[cfg(test)]
+        if self.deferred.is_some() {
+            return self.is_revoked() || self.is_wiped();
+        }
         self.slot.is_revoked() || self.slot.is_sealed()
     }
 }
@@ -1043,9 +1205,7 @@ impl MaterialUnit {
             super::test_points::register_live_material_unit(
                 label,
                 kind,
-                SecretWipeObserver {
-                    slot: Arc::clone(&slot),
-                },
+                SecretWipeObserver::from_slot(Arc::clone(&slot)),
             );
         }
         Self {
@@ -1101,9 +1261,7 @@ impl MaterialUnit {
 
     /// Returns an independent observer for wipe/revocation status.
     pub fn wipe_observer(&self) -> SecretWipeObserver {
-        SecretWipeObserver {
-            slot: Arc::clone(self.slot.arc()),
-        }
+        SecretWipeObserver::from_slot(Arc::clone(self.slot.arc()))
     }
 
     /// Physically scrubs this unit's RAM bytes on the owning worker task.
