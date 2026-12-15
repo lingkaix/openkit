@@ -1,8 +1,4 @@
-import {
-  canonicalJsonText,
-  compareCodeUnits,
-  SandboxStoppedWriterObservationSchema,
-} from '@openkit/protocol';
+import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
 import {
   type HostDesiredObject,
   HostDesiredObjectSchema,
@@ -15,6 +11,7 @@ import {
 import type { z } from 'zod';
 import {
   type ControlNanoHostDesiredObjectsResult,
+  checkDesiredObjectStatus,
   type ParsedHostDesiredRevisionRow,
   type ParsedSandboxWithdrawPatch,
   type ParsedStoredOutboxRow,
@@ -375,7 +372,6 @@ export interface DesiredObjectDecideOutput {
 }
 
 const VALID_SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
-const VALID_HEX_REQUEST_ID = /^[0-9a-f]{64}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -704,19 +700,10 @@ function judgeAbsenceProof(
   }
 ): AbsenceProofVerdict {
   const id = existing.objectId;
-  if (existing.want === 'run') {
-    return { valid: false, reason: `Host reported absent for ${id} while its want is run.` };
-  }
   const receiptOpen = hasOpenReceiptObligation(existing.obligations);
   if (proof.kind === 'never_started') {
     if (existing.contactLevel >= 2) {
       return { valid: false, reason: `never_started refused after Host already reported ${id}.` };
-    }
-    if (existing.originEpochId === null || existing.originEpochId !== report.sessionEpoch) {
-      return {
-        valid: false,
-        reason: `never_started from Epoch ${report.sessionEpoch} cannot prove ${id} never started in its origin Epoch ${String(existing.originEpochId)}.`,
-      };
     }
     const absentSent = existing.meta.absentSentRevision;
     if (absentSent === null || absentSent < existing.desiredRevision) {
@@ -745,12 +732,6 @@ function judgeAbsenceProof(
     };
   }
   if (proof.kind === 'exact_stop') {
-    if (existing.kind !== 'sandbox' || existing.meta.metaKind !== 'sandbox') {
-      return {
-        valid: false,
-        reason: `exact stop proof cannot discharge ${existing.kind} object ${id}.`,
-      };
-    }
     return {
       valid: true,
       cause: 'exact_stop',
@@ -760,12 +741,7 @@ function judgeAbsenceProof(
   }
   const verified =
     proof.kind === 'epoch_replacement'
-      ? report.fact !== null &&
-        report.fact.epochReplacementFenceVerified &&
-        existing.originEpochId !== null &&
-        proof.originPhysicalEpoch === existing.originEpochId &&
-        proof.observingPhysicalEpoch === report.sessionEpoch &&
-        proof.observingPhysicalEpoch !== proof.originPhysicalEpoch
+      ? report.fact !== null && report.fact.epochReplacementFenceVerified
       : report.fact !== null && report.fact.operatorFenceAttestationVerified;
   if (!verified) {
     return { valid: false, reason: `Host ${proof.kind} proof for ${id} is unverified.` };
@@ -838,52 +814,6 @@ function canDischargeToForget(
     return true;
   }
   return record.want !== 'run' && (releaseProvedNow || retainedReleaseEvidence(record));
-}
-
-/**
- * Class 2 (SUP-W1-B-SIBLING-ISOLATION-1215): a Sandbox stop proof that names another
- * incarnation, another Sandbox, another Epoch, an invalid writer observation, or a Sandbox without
- * a valid delete request contradicts Core's durable facts. Returns the reason, or `null`.
- */
-function exactStopConflict(
-  existing: DesiredObjectRecordState,
-  proof: Extract<DesiredAbsenceProof, { readonly kind: 'exact_stop' }>,
-  sessionEpoch: string
-): string | null {
-  const spec = existing.spec;
-  if (
-    proof.incarnationId !== existing.objectId ||
-    proof.incarnationId !== spec.incarnationId ||
-    proof.sandboxId !== spec.sandboxId ||
-    proof.observingPhysicalEpoch !== sessionEpoch ||
-    proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-    (existing.originEpochId !== null && proof.originPhysicalEpoch !== existing.originEpochId) ||
-    proof.originPhysicalEpoch !== sessionEpoch
-  ) {
-    return `Host Sandbox exact_stop proof (${proof.incarnationId}) conflicts with original incarnation or authenticated readiness for ${existing.objectId}.`;
-  }
-  if (Object.keys(proof.writerObservation).length > 0) {
-    const parsedObs = SandboxStoppedWriterObservationSchema.safeParse(proof.writerObservation);
-    if (!parsedObs.success) {
-      return `Host Sandbox ${existing.objectId} exact_stop proof carries an invalid writerObservation.`;
-    }
-    if (
-      isPlainObject(spec.storage) &&
-      parsedObs.data.state === 'detached' &&
-      (parsedObs.data.storageRef !== spec.storage.storageRef ||
-        parsedObs.data.scopeDigest !== spec.storage.scopeDigest ||
-        parsedObs.data.attachmentGeneration !== spec.storage.attachmentGeneration)
-    ) {
-      return `Host Sandbox ${existing.objectId} exact_stop detached writerObservation disagrees with spec.storage.`;
-    }
-  }
-  if (
-    typeof spec.deleteRequestId !== 'string' ||
-    !VALID_HEX_REQUEST_ID.test(spec.deleteRequestId)
-  ) {
-    return `Host Sandbox ${existing.objectId} exact_stop requires a valid 64-hex deleteRequestId.`;
-  }
-  return null;
 }
 
 /**
@@ -1931,14 +1861,6 @@ function decideApplySync(
   for (const row of state.activeObjects) {
     const reported = reportedById.get(row.objectId);
     if (reported !== undefined) {
-      if (reported.kind !== row.kind) {
-        return refusedOutput(
-          state,
-          'protocol_fault',
-          'nanohost_object_protocol_fault',
-          `Host inventory kind ${reported.kind} disagrees with Core desired object ${row.objectId} (${row.kind}).`
-        );
-      }
       continue;
     }
     const forgetWasSent =
@@ -2012,22 +1934,12 @@ function decideApplySync(
       }
       continue;
     }
-    // A Forget row has left the desired set; a late report about it changes nothing.
-    if (existing.want === 'forget') {
-      continue;
+    const issue = checkDesiredObjectStatus(existing, status, inventory.session.physicalEpoch);
+    if (issue?.kind === 'conflict') {
+      return refusedOutput(state, 'protocol_fault', 'nanohost_object_protocol_fault', issue.reason);
     }
-    // Class 2 (SUP-W1-B-SIBLING-ISOLATION-1215): a stop proof naming another object's durable
-    // identity contradicts Core facts whatever the exposure level; the whole exchange refuses.
-    if (
-      existing.kind === 'sandbox' &&
-      status.phase === 'absent' &&
-      status.proof.kind === 'exact_stop'
-    ) {
-      const conflict = exactStopConflict(existing, status.proof, inventory.session.physicalEpoch);
-      if (conflict !== null) {
-        return refusedOutput(state, 'protocol_fault', 'nanohost_object_protocol_fault', conflict);
-      }
-    }
+    // Late reports cannot change a Forget row.
+    if (existing.want === 'forget') continue;
     const fact: DesiredSyncReportFact | null = Object.hasOwn(
       event.reportFactsByObjectId,
       existing.objectId
@@ -2054,6 +1966,10 @@ function decideApplySync(
       });
     };
 
+    if (issue !== null) {
+      recordNonProof(issue.reason);
+      continue;
+    }
     // Reject attempt regression on the same Epoch as non-proof.
     if (
       existing.lastObservedEpoch === inventory.session.physicalEpoch &&
@@ -2373,16 +2289,6 @@ function decideApplySync(
     }
 
     if (status.phase === 'succeeded') {
-      if (existing.meta.runSentRevision === null) {
-        recordNonProof(
-          `Host reported succeeded for ${existing.objectId} whose Run was never emitted.`
-        );
-        continue;
-      }
-      if (existing.kind === 'sandbox') {
-        recordNonProof(`Standing Sandbox ${existing.objectId} cannot report phase succeeded.`);
-        continue;
-      }
       const inapplicable = successInapplicable(existing, status);
       if (inapplicable !== null) {
         recordNonProof(inapplicable);
@@ -2572,16 +2478,6 @@ function decideApplySync(
     }
 
     if (status.phase === 'running') {
-      if (existing.meta.runSentRevision === null) {
-        recordNonProof(
-          `Host reported running for ${existing.objectId} whose Run was never emitted.`
-        );
-        continue;
-      }
-      if (existing.kind !== 'sandbox') {
-        recordNonProof(`Non-sandbox object ${existing.objectId} cannot report phase running.`);
-        continue;
-      }
       const opensReady = existing.allocationState === 'open' && createRequestId !== null;
       if (existing.contactLevel === 2 && stableEqual(existing.lastStatus, status) && !opensReady) {
         continue;

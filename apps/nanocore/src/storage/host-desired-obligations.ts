@@ -52,6 +52,7 @@ import type {
 import {
   doesRetainedExactStopCoverSandboxRequest,
   NanoHostDesiredObjectsRefusal,
+  type ParsedOutboxImagePreparedProjection,
   type StoredNanoHostDesiredObject,
   type StoredSettlementMeta,
 } from './nanohost-desired-objects-codecs.js';
@@ -62,6 +63,7 @@ import {
   readNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import { controlExecutionSteps, controlExecutions } from './schema/execution-journal.js';
+import { schedulerExecutionAttempts } from './schema/scheduler-execution-attempts.js';
 import type { CoreDb } from './vault-homes.js';
 
 function maxBigInt(a: bigint, b: bigint): bigint {
@@ -407,6 +409,7 @@ export type DesiredAllocationJournal = Readonly<
 /** The one fact-resolver query (B-R5): admission, withdrawal and reload all ask it. */
 export interface DesiredFactQuery {
   readonly mode: 'admit' | 'reload';
+  readonly imageHandoff: ParsedOutboxImagePreparedProjection | null;
   readonly targetId: string;
   readonly object: HostDesiredObject;
   readonly meta: StoredSettlementMeta;
@@ -650,6 +653,28 @@ function resolveImageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObjectFa
       `Core image.acquire step (${found.executionId}/${found.stepId}) disagrees with desired image ${object.id} (definition, operation, request, target, imageReference or inputRefs).`
     );
   }
+  const handoff = query.imageHandoff;
+  if (handoff !== null && handoff.originalExecutionRef !== null) {
+    const failure = handoff.resultDigest === 'failure:effect_failed';
+    const settlement = imageAcquisitionSettlement(
+      object.id,
+      identity,
+      failure
+        ? { kind: 'failure', failureCode: 'effect_failed' }
+        : { kind: 'success', imageDigest: handoff.resultDigest }
+    );
+    const digest = commandInputHash(settlement);
+    if (
+      (root.phase !== 'closed' && !(failure && root.phase === 'closing')) ||
+      step.state !== (failure ? 'failed' : 'completed') ||
+      handoff.acquisitionDecisionDigest !== digest ||
+      !isDeepStrictEqual(step.control.outputRefs, [digest])
+    ) {
+      throw factRefusal(
+        `Image handoff for ${object.id} disagrees with its terminal Core acquisition decision.`
+      );
+    }
+  }
   const open = root.phase !== 'closed' && step.state === 'intent';
   if (open) {
     const ready = query.authoritativeReady;
@@ -714,6 +739,60 @@ function resolveImageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObjectFa
   };
 }
 
+/** A withdrawal locates the original before reload checks its full binding against the Sandbox. */
+function resolveSandboxAllocation(
+  db: CoreDb,
+  createRequestId: string,
+  expected: {
+    readonly inputRefs: readonly string[];
+    readonly fingerprint: string;
+  } | null
+) {
+  const executionId = `sandbox-allocation:${createRequestId}`;
+  const rows = drizzle(db.sqlite)
+    .select({ stepId: controlExecutionSteps.stepId })
+    .from(controlExecutionSteps)
+    .where(eq(controlExecutionSteps.executionId, executionId))
+    .all();
+  if (!hasControlExecution(db, executionId)) {
+    if (rows.length === 0) return null;
+    throw factRefusal(`Core Sandbox allocation step for ${executionId} has no execution root.`);
+  }
+  if (rows.length !== 1) {
+    throw factRefusal(
+      `Open Core Sandbox allocation root ${executionId} is missing its execution step.`
+    );
+  }
+  const execution = { owner: { kind: 'server' as const }, executionId };
+  const ref: ExecutionStepRef = { execution, stepId: rows[0]!.stepId };
+  const root = readJournalOrRefuse(() => readExecutionJournalRoot(db, execution));
+  const step = readJournalOrRefuse(() => readExecutionJournalInvocation(db, ref));
+  const [attemptId, incarnationId, bindingRef, epoch, , , targetId] = step.control.inputRefs;
+  if (
+    !incarnationId ||
+    !targetId ||
+    step.control.inputRefs.length !== 7 ||
+    ref.stepId !== `admit:${incarnationId}` ||
+    root.definitionVersion !== CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION ||
+    root.workId !== createRequestId ||
+    root.fingerprint !== step.control.fingerprint ||
+    step.control.workId !== createRequestId ||
+    step.carriage.operation !== NANOHOST_SANDBOX_OBJECT_OPERATIONS[0] ||
+    step.carriage.requestId !== createRequestId ||
+    step.carriage.bindingRef !== bindingRef ||
+    !isDeepStrictEqual(step.control.authorityRefs, [attemptId, bindingRef, epoch]) ||
+    (expected !== null &&
+      (step.control.fingerprint !== expected.fingerprint ||
+        !isDeepStrictEqual(step.control.inputRefs, expected.inputRefs)))
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_spec_conflict',
+      `Sandbox allocation decision ${executionId} conflicts with its original intent.`
+    );
+  }
+  return { root, step, ref, incarnationId, targetId };
+}
+
 function resolveSandboxFacts(
   db: CoreDb,
   query: DesiredFactQuery,
@@ -726,15 +805,16 @@ function resolveSandboxFacts(
   const spec = object.spec;
   const executionId = `sandbox-allocation:${spec.createRequestId}`;
   const stepId = `admit:${spec.incarnationId}`;
-  const stepRows = drizzle(db.sqlite)
-    .select({ stepId: controlExecutionSteps.stepId })
-    .from(controlExecutionSteps)
-    .where(eq(controlExecutionSteps.executionId, executionId))
-    .all();
-  const rootExists = hasControlExecution(db, executionId);
-  if (!rootExists && stepRows.length > 0) {
-    throw factRefusal(`Core Sandbox allocation step for ${executionId} has no execution root.`);
-  }
+  const inputRefs = [
+    spec.attemptId,
+    spec.incarnationId,
+    spec.sandboxBindingRef,
+    spec.originPhysicalEpoch,
+    spec.storage.storageRef,
+    String(spec.storage.attachmentGeneration),
+    targetId,
+  ];
+  const authorityRefs = [spec.attemptId, spec.sandboxBindingRef, spec.originPhysicalEpoch];
   const obligations: DesiredBoundObligation[] = [];
   const obligationJournal = new Map<string, DesiredObligationJournal>();
   let allocationOpen = false;
@@ -745,11 +825,21 @@ function resolveSandboxFacts(
     targetId,
     spec,
   });
+  const allocation = resolveSandboxAllocation(db, spec.createRequestId, {
+    inputRefs,
+    fingerprint,
+  });
+  const attemptRow = drizzle(db.sqlite)
+    .select({ attemptId: schedulerExecutionAttempts.attemptId })
+    .from(schedulerExecutionAttempts)
+    .where(eq(schedulerExecutionAttempts.attemptId, spec.attemptId))
+    .get();
+  const attempt =
+    attemptRow === undefined
+      ? null
+      : readJournalOrRefuse(() => requireSchedulerExecutionAttempt(db, spec.attemptId));
   const requireOpenAttempt = (detail: string) => {
-    let attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
-    try {
-      attempt = requireSchedulerExecutionAttempt(db, spec.attemptId);
-    } catch {
+    if (attempt === null) {
       throw factRefusal(
         `Core Sandbox allocation ${spec.createRequestId} requires an existing scheduler execution attempt (${spec.attemptId}).`
       );
@@ -765,38 +855,12 @@ function resolveSandboxFacts(
         `Sandbox allocation authority for attempt ${spec.attemptId} is no longer open (${detail}).`
       );
     }
-    return attempt;
   };
-  if (rootExists) {
-    if (stepRows.length !== 1 || stepRows[0]!.stepId !== stepId) {
-      throw factRefusal(
-        `Open Core Sandbox allocation root ${executionId} is missing its execution step (${stepId}).`
-      );
-    }
+  if (allocation !== null) {
+    const { root, step, ref } = allocation;
     if (!query.desiredRowExists && query.mode === 'admit') {
       throw factRefusal(
         `Core Sandbox allocation root ${executionId} exists without its desired Sandbox ${object.id}.`
-      );
-    }
-    const execution = { owner: { kind: 'server' as const }, executionId };
-    const ref: ExecutionStepRef = { execution, stepId };
-    const root = readJournalOrRefuse(() => readExecutionJournalRoot(db, execution));
-    const step = readJournalOrRefuse(() => readExecutionJournalInvocation(db, ref));
-    if (
-      root.definitionVersion !== CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION ||
-      root.workId !== spec.createRequestId ||
-      step.control.fingerprint !== fingerprint ||
-      step.carriage.operation !== NANOHOST_SANDBOX_OBJECT_OPERATIONS[0] ||
-      step.carriage.requestId !== spec.createRequestId ||
-      step.carriage.bindingRef !== spec.sandboxBindingRef ||
-      step.control.inputRefs[0] !== spec.attemptId ||
-      step.control.inputRefs[1] !== object.id ||
-      step.control.inputRefs[6] !== targetId ||
-      step.control.authorityRefs[0] !== spec.attemptId
-    ) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_spec_conflict',
-        `Sandbox allocation decision ${executionId} conflicts with its original intent.`
       );
     }
     if (
@@ -808,9 +872,14 @@ function resolveSandboxFacts(
         `Sandbox ${object.id} originalExecutionRef disagrees with its Core allocation ${executionId}/${stepId}.`
       );
     }
-    if (meta.originalExecutionRef === null && query.mode === 'reload') {
+    if (
+      query.mode === 'reload' &&
+      (meta.originalExecutionRef === null ||
+        meta.attemptId === null ||
+        meta.createRequestId === null)
+    ) {
       throw factRefusal(
-        `Sandbox ${object.id} has a Core allocation ${executionId} but no stored originalExecutionRef.`
+        `Sandbox ${object.id} has a Core allocation ${executionId} but incomplete stored allocation metadata.`
       );
     }
     allocationOpen = root.phase !== 'closed' && step.state === 'intent';
@@ -851,14 +920,10 @@ function resolveSandboxFacts(
       throw factRefusal(
         `Sandbox allocation decision ${executionId} is already settled (${root.phase}/${step.state}) and cannot be re-admitted.`
       );
-    } else {
-      try {
-        requireSchedulerExecutionAttempt(db, spec.attemptId);
-      } catch {
-        throw factRefusal(
-          `Core Sandbox allocation ${executionId} references missing scheduler execution attempt ${spec.attemptId}.`
-        );
-      }
+    } else if (attempt === null) {
+      throw factRefusal(
+        `Core Sandbox allocation ${executionId} references missing scheduler execution attempt ${spec.attemptId}.`
+      );
     }
     if (query.mode === 'admit') {
       admission = { executionId, stepId, intentWrite: null };
@@ -872,13 +937,7 @@ function resolveSandboxFacts(
     if (query.mode === 'admit' && object.want === 'run' && !query.desiredRowExists) {
       // A Run admission opens a Core allocation exactly when its scheduler attempt exists;
       // an existing attempt must still be open (the fact decides, not a caller flag).
-      let attemptExists = true;
-      try {
-        requireSchedulerExecutionAttempt(db, spec.attemptId);
-      } catch {
-        attemptExists = false;
-      }
-      const attempt = attemptExists ? requireOpenAttempt('admission') : null;
+      if (attempt !== null) requireOpenAttempt('admission');
       const workspace =
         attempt !== null ? writers.readWorkspaceLifecycle(db.sqlite, attempt.workspaceId) : null;
       if (attempt !== null && (workspace?.state !== 'active' || attempt.deadline !== null)) {
@@ -902,16 +961,8 @@ function resolveSandboxFacts(
                   fingerprint,
                   kind: 'materialize',
                   actorId: 'system:nanohost-sandbox-allocation',
-                  inputRefs: [
-                    spec.attemptId,
-                    spec.incarnationId,
-                    spec.sandboxBindingRef,
-                    spec.originPhysicalEpoch,
-                    spec.storage.storageRef,
-                    String(spec.storage.attachmentGeneration),
-                    targetId,
-                  ],
-                  authorityRefs: [spec.attemptId, spec.sandboxBindingRef, spec.originPhysicalEpoch],
+                  inputRefs,
+                  authorityRefs,
                   carriage: {
                     operation: NANOHOST_SANDBOX_OBJECT_OPERATIONS[0],
                     requestId: spec.createRequestId,
@@ -995,14 +1046,16 @@ function resolveStorageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObject
   );
   if (
     original !== null &&
-    retirementInspectionMatchesScope(original, {
-      targetId,
-      storageRef: object.spec.storageRef,
-      attachmentGeneration: object.spec.attachmentGeneration,
-    }) &&
-    original.root.phase !== 'closed' &&
-    original.step.state === 'intent'
+    (object.spec.operation !== 'inspect' ||
+      !retirementInspectionMatchesScope(original, {
+        targetId,
+        storageRef: object.spec.storageRef,
+        attachmentGeneration: object.spec.attachmentGeneration,
+      }))
   ) {
+    throw factRefusal(`Storage ${object.id} conflicts with its original retirement inspection.`);
+  }
+  if (original !== null && original.root.phase !== 'closed' && original.step.state === 'intent') {
     obligations.push({
       kind: 'retirement-inspection',
       obligationId: object.id,
@@ -1074,6 +1127,22 @@ export function resolveDesiredObjectFactsInDb(
   };
 }
 
+function imageAcquisitionSettlement(
+  requestId: string,
+  identity: ReturnType<typeof preparedIdentityOf>,
+  outcome: ControlCoreImageResult['settlement']['outcome']
+): ControlCoreImageResult['settlement'] {
+  return {
+    authoredArtifactId: identity.authoredArtifactId,
+    authoredArtifactVersion: 1,
+    authoredContentDigest: identity.authoredContentDigest,
+    inputDigest: identity.inputDigest,
+    requestId,
+    operation: 'image.acquire',
+    outcome,
+  };
+}
+
 function prepareImageResult(
   objectId: string,
   meta: StoredSettlementMeta,
@@ -1093,15 +1162,7 @@ function prepareImageResult(
       execution: { owner: { kind: 'server' }, executionId: acquireStep.executionId },
       stepId: acquireStep.stepId,
     },
-    settlement: {
-      authoredArtifactId: identity.authoredArtifactId,
-      authoredArtifactVersion: 1,
-      authoredContentDigest: identity.authoredContentDigest,
-      inputDigest: identity.inputDigest,
-      requestId: objectId,
-      operation: 'image.acquire',
-      outcome,
-    },
+    settlement: imageAcquisitionSettlement(objectId, identity, outcome),
     target: {
       targetId: observer.targetId,
       identityId: observer.identityId,
@@ -1200,36 +1261,9 @@ export function createCoreHostObligationHooks(
       return resolveDesiredObjectFactsInDb(db, writers, query);
     },
     locateSandboxAllocation(createRequestId) {
-      const executionId = `sandbox-allocation:${createRequestId}`;
-      if (!hasControlExecution(db, executionId)) return null;
-      const stepRow = drizzle(db.sqlite)
-        .select({ stepId: controlExecutionSteps.stepId })
-        .from(controlExecutionSteps)
-        .where(eq(controlExecutionSteps.executionId, executionId))
-        .all();
-      if (stepRow.length !== 1) {
-        throw factRefusal(
-          `Open Core Sandbox allocation root ${executionId} is missing its execution step.`
-        );
-      }
-      const step = readJournalOrRefuse(() =>
-        readExecutionJournalInvocation(db, {
-          execution: { owner: { kind: 'server' }, executionId },
-          stepId: stepRow[0]!.stepId,
-        })
-      );
-      const incarnationId = step.control.inputRefs[1];
-      const targetId = step.control.inputRefs[6];
-      if (
-        typeof incarnationId !== 'string' ||
-        incarnationId.length === 0 ||
-        typeof targetId !== 'string' ||
-        targetId.length === 0
-      ) {
-        throw factRefusal(
-          `Core Sandbox allocation step ${executionId} has incomplete or corrupt inputRefs.`
-        );
-      }
+      const allocation = resolveSandboxAllocation(db, createRequestId, null);
+      if (allocation === null) return null;
+      const { targetId, incarnationId } = allocation;
       return { targetId, incarnationId };
     },
     prepareReportJournal({ objectId, meta, facts, status, observer, storageRequestBound }) {
@@ -1325,9 +1359,6 @@ export function createCoreHostObligationHooks(
         },
       };
     },
-    isBoundCoreExecutionStepTerminal(input) {
-      return isBoundImageStepTerminal(db, input);
-    },
     writeJournal(write) {
       switch (write.kind) {
         case 'settle-step':
@@ -1362,46 +1393,6 @@ export function createCoreHostObligationHooks(
       }
     },
   };
-}
-
-/** Whether the Core step bound to an image handoff is terminal with the handed-off decision digest. */
-function isBoundImageStepTerminal(
-  db: CoreDb,
-  input: Parameters<HostDesiredSyncObligationHooks['isBoundCoreExecutionStepTerminal']>[0]
-): boolean {
-  const steps = findImageAcquireSteps(db, input.objectId);
-  const ref = input.originalExecutionRef;
-  if (ref === null) {
-    // An unbound image (build, or acquire without a Core step) may not have an acquire step.
-    return input.acquisitionDecisionDigest === null && steps.length === 0;
-  }
-  if (
-    input.acquisitionDecisionDigest === null ||
-    steps.length !== 1 ||
-    steps[0]!.executionId !== ref.executionId ||
-    steps[0]!.stepId !== ref.stepId
-  ) {
-    return false;
-  }
-  const execution = { owner: { kind: 'server' as const }, executionId: ref.executionId };
-  const root = readJournalOrRefuse(() => readExecutionJournalRoot(db, execution));
-  const step = readJournalOrRefuse(() =>
-    readExecutionJournalInvocation(db, { execution, stepId: ref.stepId })
-  );
-  const phaseOk =
-    input.expectedOutcome === 'failure'
-      ? root.phase === 'closed' || root.phase === 'closing'
-      : root.phase === 'closed';
-  return (
-    root.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
-    step.carriage.operation === 'image.acquire' &&
-    step.carriage.requestId === input.objectId &&
-    step.control.target?.targetId === input.targetId &&
-    phaseOk &&
-    step.state === (input.expectedOutcome === 'success' ? 'completed' : 'failed') &&
-    step.control.outputRefs.length === 1 &&
-    step.control.outputRefs[0] === input.acquisitionDecisionDigest
-  );
 }
 
 const RetainedIdleDeleteExactStopResultSchema = SandboxPhysicalStopResultSchema.options[1].extend({
