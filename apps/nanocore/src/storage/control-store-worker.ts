@@ -457,6 +457,7 @@ import {
   createWorkerSeamRuntime,
   dispatchWorkerOpenBarrier,
   enforceHostTenureInTxHelper,
+  enforceWorkspaceLifecycleInTxHelper,
   finalizeCellPreDecidingNotCommitted,
   HostTenureCheckRefusalError,
   isCoreCommittedImageHandoffValid,
@@ -4412,15 +4413,6 @@ const transactionHandlers: {
   },
   pending(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-    if (request.requireWorkspaceArchiving) {
-      const core = openCurrentPeerRead(coreDbPath(owner.scopeDb.dataRoot));
-      try {
-        if (readWorkspaceLifecycle(core.sqlite, owner.scopeDb.workspaceId)?.state !== 'archiving')
-          throw new ControlProductPreconditionError();
-      } finally {
-        core.close();
-      }
-    }
     const result =
       'plan' in request.input
         ? applyControlPendingPlan(
@@ -4608,15 +4600,6 @@ const transactionHandlers: {
   goal(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGoal)
       throw new ControlProductPreconditionError();
-    if (request.requireWorkspaceArchiving) {
-      const core = openCurrentPeerRead(coreDbPath(owner.scopeDb.dataRoot));
-      try {
-        if (readWorkspaceLifecycle(core.sqlite, owner.scopeDb.workspaceId)?.state !== 'archiving')
-          throw new ControlProductPreconditionError();
-      } finally {
-        core.close();
-      }
-    }
     const result = applyControlGoalCommand(
       owner.scopeDb,
       request.input,
@@ -6440,6 +6423,23 @@ function flush(owner: OwnedDatabase): void {
           return refusal!;
         }
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
+        enforceWorkspaceLifecycleInTxHelper(
+          owner,
+          request,
+          (dataRoot, workspaceId) => {
+            const corePath = coreDbPath(dataRoot);
+            if (!existsSync(corePath)) return undefined;
+            const core = openCurrentPeerRead(corePath);
+            try {
+              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+            } finally {
+              core.close();
+            }
+          },
+          () => {
+            throw new ControlProductPreconditionError();
+          }
+        );
         const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
           isRefusalAudit || isPumpOutbox
             ? null
@@ -7200,16 +7200,23 @@ function maintainDatabase(
           return;
         }
         if (request.requireWorkspaceArchiving) {
-          if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
-          const core = openCurrentPeerRead(coreDbPath(owner.scopeDb.dataRoot));
-          try {
-            if (
-              readWorkspaceLifecycle(core.sqlite, owner.scopeDb.workspaceId)?.state !== 'archiving'
-            )
+          enforceWorkspaceLifecycleInTxHelper(
+            owner,
+            request,
+            (dataRoot, workspaceId) => {
+              const corePath = coreDbPath(dataRoot);
+              if (!existsSync(corePath)) return undefined;
+              const core = openCurrentPeerRead(corePath);
+              try {
+                return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+              } finally {
+                core.close();
+              }
+            },
+            () => {
               throw new PreconditionError();
-          } finally {
-            core.close();
-          }
+            }
+          );
         }
         if (request.truncate) {
           if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();

@@ -751,6 +751,68 @@ function extractActualTargetIdFromRequest(request: ControlWorkerRequest): string
   return undefined;
 }
 
+/**
+ * Declares the required Core `workspace_registry.lifecycle_state` for every Workspace write transaction (01:30Z SUP-ANSWER).
+ * Ordinary Workspace writes default to `'active'`; archive finalizers require `'archiving'`.
+ */
+function requiredWorkspaceLifecyclePolicy(request: {
+  readonly operation: string;
+  readonly requireWorkspaceArchiving?: true | undefined;
+}): {
+  readonly states: readonly ('active' | 'archiving' | 'archived' | 'restoring' | 'deleted')[];
+  readonly requireRegistered: boolean;
+} {
+  if (request.requireWorkspaceArchiving) {
+    return { states: ['archiving'], requireRegistered: true };
+  }
+  switch (request.operation) {
+    case 'recovery-history':
+    case 'recovery-safety':
+    case 'recovery-move-out':
+    case 'recovery-cleanup':
+    case 'recovery-source-reactivation':
+      return { states: ['active', 'restoring'], requireRegistered: false };
+    default:
+      return { states: ['active'], requireRegistered: false };
+  }
+}
+
+/**
+ * Single authoritative Workspace lifecycle gate at the worker's Workspace write-transaction entry (01:30Z SUP-ANSWER).
+ * Reads `workspace_registry.lifecycle_state` from `core.sqlite` inside the same worker turn before any write or receipt.
+ */
+export function enforceWorkspaceLifecycleInTxHelper(
+  owner: {
+    readonly scopeDb?:
+      | {
+          readonly scope: string;
+          readonly dataRoot: string;
+          readonly workspaceId?: string | undefined;
+        }
+      | undefined;
+  },
+  request: {
+    readonly operation: string;
+    readonly requireWorkspaceArchiving?: true | undefined;
+  },
+  readLifecycleState: (dataRoot: string, workspaceId: string) => string | undefined,
+  onPreconditionFailed: () => never
+): void {
+  if (owner.scopeDb?.scope !== 'workspace' || !owner.scopeDb.workspaceId) {
+    if (request.requireWorkspaceArchiving) onPreconditionFailed();
+    return;
+  }
+  const policy = requiredWorkspaceLifecyclePolicy(request);
+  const state = readLifecycleState(owner.scopeDb.dataRoot, owner.scopeDb.workspaceId);
+  if (state === undefined) {
+    if (policy.requireRegistered) onPreconditionFailed();
+    return;
+  }
+  if (!policy.states.includes(state as (typeof policy.states)[number])) {
+    onPreconditionFailed();
+  }
+}
+
 export function enforceHostTenureInTxHelper(
   owner: WorkerOwnerLike,
   sqlite: Database.Database,
