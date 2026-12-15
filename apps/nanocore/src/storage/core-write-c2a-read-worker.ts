@@ -26,6 +26,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
   workerBackendImageIdentity,
@@ -33,6 +34,7 @@ import {
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
 import { readWorkerControlDuplicateReceipt } from '../runtime/worker-control-final-status.js';
 import type { WorkerControlLineage } from '../runtime/worker-control-gateway.js';
+import { listWorkerControlAcceptedEvents } from '../runtime/worker-control-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
@@ -54,7 +56,11 @@ import {
   readSandboxResidentByBindingRefs,
 } from './control-store-read-metadata.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { nanoHostTerminalReleaseWorkspaceStep } from './core-journal-native.js';
+import {
+  inspectAcceptedNanoHostFinalInDb,
+  nanoHostTerminalReleaseWorkspaceStep,
+  verifyNanoHostCleanupSubmitPlacement,
+} from './core-journal-native.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import { executeProductReadback } from './core-write-readback-worker.js';
@@ -80,10 +86,16 @@ import {
 } from './nanohost-epoch-invalidation-native.js';
 import {
   readAdmittedNanoHostAttempt,
+  readNanoHostCleanupOnly,
+  readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
 } from './nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
-import { readParticipantRunReservation } from './sandbox-turn-admission-reads.js';
+import {
+  hasLiveSandboxTurnReservation,
+  hasParticipantLaunchOriginalCommit,
+  readParticipantRunReservation,
+} from './sandbox-turn-admission-reads.js';
 import { readServerCallUsageIds } from './server-work-call.js';
 import { inspectServerWorkContainmentEvidence } from './server-work-evidence.js';
 import {
@@ -98,6 +110,7 @@ import {
   readTaskRetirementAddressesForJ2,
   readTaskRetirementAddressesForSandboxStop,
 } from './task-execution-census.js';
+import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
 function requireIdleEvidence<Value>(
@@ -148,6 +161,19 @@ const ownerQueries = {
     page: Parameters<typeof pageAttentionForRecipientInDb>[2]
   ) => pageAttentionForRecipientInDb(sqlite, userId, page, () => true),
   'nanohost.available': (_db: Database.Database) => true,
+  'nanohost.launch-committed': hasParticipantLaunchOriginalCommit,
+  'nanohost.live-reservation': hasLiveSandboxTurnReservation,
+  'nanohost.cleanup-only': readNanoHostCleanupOnly,
+  'nanohost.worker-events': (sqlite: Database.Database, lineage: WorkerControlLineage) =>
+    listWorkerControlAcceptedEvents({ sqlite }, lineage),
+  'nanohost.refusal-anchor': (
+    sqlite: Database.Database,
+    attemptId: string,
+    storageRef: string | null
+  ) => ({
+    anchor: getWorkerBackendSession({ sqlite }, attemptId),
+    hold: storageRef === null ? null : getWorkerStorageBinding({ sqlite }, { storageRef }),
+  }),
   'nanohost.image-environment': (
     sqlite: Database.Database,
     input: {
@@ -336,6 +362,43 @@ const ownerQueries = {
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-final-readback': (
+    { core, sqlite }: NativeCorePair,
+    attemptId: string,
+    lineage: WorkerControlLineage | null
+  ) => ({
+    accepted: lineage ? getWorkerControlAcceptedFinalStatus({ sqlite }, lineage) : null,
+    readback: readWorkerFinalEvidenceOrNull(
+      inspectAcceptedNanoHostFinalInDb,
+      core,
+      sqlite,
+      attemptId
+    ),
+  }),
+  'nanohost.core-closeout': ({ core, sqlite }: NativeCorePair, attemptId: string) => {
+    const original = readRetainedNanoHostSubmission(core, attemptId);
+    if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
+      return null;
+    const { lease } = original;
+    const current = readNanoHostRecoveryLease(sqlite, lease);
+    const target = getNanoHostRuntimeTarget({ sqlite }, current.session.runtimeTargetId);
+    if (
+      !target?.ready ||
+      (target.physicalEpoch !== current.session.originPhysicalEpoch && !target.freshEmpty) ||
+      !target.predecessorFenced ||
+      target.deploymentId !== current.session.deploymentId
+    )
+      return null;
+    if (
+      ['physical-cleaned', 'cleaned'].includes(current.session.state)
+        ? !readNanoHostPhysicalCleanupReceipt(sqlite, lease, target, (original) =>
+            verifyNanoHostCleanupSubmitPlacement(core, sqlite, lease, original)
+          )
+        : target.physicalEpoch !== current.session.originPhysicalEpoch
+    )
+      return null;
+    return { ...current, lease, target };
+  },
   'nanohost.core-completion': (
     { core, sqlite }: NativeCorePair,
     attemptId: string,

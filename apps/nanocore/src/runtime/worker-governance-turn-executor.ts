@@ -90,9 +90,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   hasCoreWorkerFinalIntake,
-  inspectAcceptedNanoHostFinalInDb,
   type NanoHostAcceptedFinalCommitment,
-  verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import {
   bindWorkspaceSqlite,
@@ -106,7 +104,10 @@ import {
   prepareKnowledgeRetrievalTraceRead,
   resolveWorkspaceKnowledgeRetrievalPages,
 } from '../storage/index-rebuild.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import {
+  requireNanoHostObservation,
+  requireNanoHostSnapshot,
+} from '../storage/nanohost-observation.js';
 import {
   type NanoHostUnenqueuedTurnStart,
   type NanoHostWorkerRecoveryState,
@@ -116,15 +117,9 @@ import {
 import {
   matchesNanoHostCleanupInspection,
   type NanoHostRecoveryMutation,
-  readNanoHostCleanupOnly,
-  readNanoHostPhysicalCleanupReceipt,
-  readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import {
-  hasLiveSandboxTurnReservation,
-  hasParticipantLaunchOriginalCommit,
-} from '../storage/sandbox-turn-admission-reads.js';
+
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   readWorkObservationTurnBinding,
@@ -134,7 +129,7 @@ import {
   captureSandboxTurnRunningRead,
   readPublishedTurnRun,
 } from '../storage/work-turn-admission-read.js';
-import { readWorkerFinalEvidenceOrNull } from '../storage/worker-control-final-status-codecs.js';
+
 import { LaunchRetainedStorageSchema } from '../storage/workspace-file-records.js';
 import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 import { withLifecycleStageTelemetry } from '../telemetry.js';
@@ -235,7 +230,7 @@ import {
   drainNanoHostSandboxAdmission,
   retireUnusedNanoHostSandboxTurn,
 } from './nanohost-harness.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import {
   bindLiveResidentToSessionPlan,
@@ -301,8 +296,6 @@ import type { WorkerControlGateway } from './worker-control-gateway.js';
 import {
   type AcceptedWorkerFinalStatus,
   canonicalStopReasonForAcceptedWorkerFinalStatus,
-  getWorkerControlAcceptedFinalStatus,
-  listWorkerControlAcceptedEvents,
   recoverWorkerObservationSource,
   turnStatusForCanonicalWorkerStopReason,
 } from './worker-control-records.js';
@@ -322,7 +315,6 @@ import {
 import { WorkerReleaseIncompatibleError } from './worker-release-identity.js';
 import { importWorkerRuntimeProvenance } from './worker-runtime-provenance.js';
 import {
-  getWorkerStorageBinding,
   resolveWorkerStorageWorkSlotRef,
   WorkerStorageBindingError,
   workerStorageDefaultWorkSlotRef,
@@ -1371,15 +1363,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    const checkUnusedLaunch = (candidateLaunchId: string) => {
+    const checkUnusedLaunch = async (candidateLaunchId: string) => {
       if (
         this.coreDb &&
         this.readNanoHostEnvironment &&
-        requireNanoHostObservation(
+        (await requireNanoHostSnapshot(
           this.coreDb,
-          (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, candidateLaunchId),
+          'nanohost.launch-committed',
+          [candidateLaunchId],
           this.readNanoHostEnvironment
-        )
+        ))
       ) {
         throw new Error(
           'Participant run reservation conflicts with an existing or closed launch identity.'
@@ -1399,14 +1392,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       return prepared as PreparedLaunchForTurn;
     };
     const selected = sessionSelectionTargetFromSetup(input.agentSetup);
-    const recycle = this.readReleasedSandboxRefusal(
+    const recycle = await this.readReleasedSandboxRefusal(
       input.turn,
       input.attemptId,
       input.freshLaunchId
     );
     if (recycle) {
       const { launchId, workerStorageChoice } = recycle;
-      checkUnusedLaunch(launchId);
+      await checkUnusedLaunch(launchId);
       input = { ...input, workerStorageChoice };
       const { sessionPlan } = await this.selectContinuationStorage(input, workerStorageChoice);
       const recyclePreview = await this.previewAgentEnvironmentPackage(launchId, input);
@@ -1576,7 +1569,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
     }
     if (!current) {
-      checkUnusedLaunch(input.freshLaunchId);
+      await checkUnusedLaunch(input.freshLaunchId);
       if (!this.backend.prepareHarnessContinuity) {
         throw new TurnStartValidationError(
           'recovery_required',
@@ -1745,7 +1738,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    checkUnusedLaunch(input.freshLaunchId);
+    await checkUnusedLaunch(input.freshLaunchId);
     checkLogin(input.freshLaunchId);
     await yieldToMain();
     const freshPreviewPackage = await this.previewAgentEnvironmentPackage(
@@ -1790,7 +1783,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       },
       prepared.launchId
     );
-    const recycle = this.readReleasedSandboxRefusal(
+    const recycle = await this.readReleasedSandboxRefusal(
       input.preparation.turn,
       input.attemptId,
       prepared.launchId
@@ -1805,11 +1798,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (
       recycle &&
       this.readNanoHostEnvironment &&
-      requireNanoHostObservation(
+      (await requireNanoHostSnapshot(
         coreDb,
-        (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, prepared.launchId),
+        'nanohost.launch-committed',
+        [prepared.launchId],
         this.readNanoHostEnvironment
-      )
+      ))
     ) {
       throw new Error(
         'Participant run reservation conflicts with an existing or closed launch identity.'
@@ -1884,15 +1878,18 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
     };
-    const readStorageRevision = (storageRef: string) =>
-      requireNanoHostObservation(
-        coreDb,
-        (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }),
-        this.readNanoHostEnvironment
+    const readStorageRevision = async (storageRef: string) =>
+      (
+        await requireNanoHostSnapshot(
+          coreDb,
+          'nanohost.storage-binding-by-ref',
+          { storageRef },
+          this.readNanoHostEnvironment
+        )
       )?.revision ?? null;
     // Keep the captured revision; a revalidation must never rebase a caller or prepared choice.
     const workerStorageChoice = prepared.sessionPlan
-      ? selectContinuationStorageFromSessionPlan(
+      ? await selectContinuationStorageFromSessionPlan(
           readStorageRevision,
           prepared.sessionPlan,
           prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
@@ -2313,7 +2310,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** A released pre-submit attempt can continue only with a new launch ID linked to its original Turn and Volume selection. */
-  private readReleasedSandboxRefusal(
+  private async readReleasedSandboxRefusal(
     turn: PrepareLaunchForTurnInput['turn'],
     attemptId: string | undefined,
     successorLaunchId: string | undefined
@@ -2341,14 +2338,24 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     const storage = run.launch.retainedStorage;
-    const { anchor, hold } = requireNanoHostObservation(
+    const { anchor, hold } = await requireNanoHostSnapshot(
       core,
-      (sqlite) => ({
-        anchor: getWorkerBackendSession({ sqlite }, predecessor.attemptId),
-        hold: storage && getWorkerStorageBinding({ sqlite }, storage),
-      }),
+      'nanohost.refusal-anchor',
+      [predecessor.attemptId, storage?.storageRef ?? null],
       this.readNanoHostEnvironment
     );
+    if (
+      !isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(core, attemptId)) ||
+      !isDeepStrictEqual(
+        predecessor,
+        readReleasedSandboxRefusalPredecessor(core, attempt, attemptId)
+      ) ||
+      !isDeepStrictEqual(
+        run,
+        readPublishedTurnRun(workspaceDbPath(core.dataRoot, scope.workspaceId), scope)
+      )
+    )
+      throw new Error('Release-refusal admission changed.');
     if (
       !anchor ||
       anchor.state !== 'cleaned' ||
@@ -2432,17 +2439,20 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           )
         )
       : undefined;
-    const readStorageRevision = (storageRef: string) =>
+    const readStorageRevision = async (storageRef: string) =>
       this.coreDb
-        ? (requireNanoHostObservation(
-            this.coreDb,
-            (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }),
-            this.readNanoHostEnvironment
+        ? ((
+            await requireNanoHostSnapshot(
+              this.coreDb,
+              'nanohost.storage-binding-by-ref',
+              { storageRef },
+              this.readNanoHostEnvironment
+            )
           )?.revision ?? null)
         : null;
     return {
       sessionPlan,
-      workerStorageChoice: selectContinuationStorageFromSessionPlan(
+      workerStorageChoice: await selectContinuationStorageFromSessionPlan(
         readStorageRevision,
         sessionPlan,
         choice
@@ -2624,7 +2634,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           : {}),
         ...(input.workspaceSourceRefs ? { workspaceSourceRefs: input.workspaceSourceRefs } : {}),
       });
-    const plannedWorkSlotRef = workerStorageWorkSlotRef(
+    const plannedWorkSlotRef = await workerStorageWorkSlotRef(
       input.workerStorageChoice,
       workspaceIdForOwner(input.turn.owner),
       input.turn.threadId,
@@ -3595,7 +3605,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       for (const { gate } of attempts) gate.removed.resolve(true);
       await Promise.all(attempts.map(({ execution }) => execution?.catch(() => undefined)));
       for (const attempt of originalCloseouts.values())
-        this.assertCredentialRemovalCloseout(store, attempt);
+        await this.assertCredentialRemovalCloseout(store, attempt);
     }
   }
 
@@ -3670,23 +3680,18 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Confirms the original accepted final and the matching committed Turn closeout. */
-  private assertCredentialRemovalCloseout(
+  private async assertCredentialRemovalCloseout(
     store: FsStore,
     original: ReturnType<typeof requireSchedulerExecutionAttempt>
-  ): void {
+  ): Promise<void> {
     const coreDb = this.coreDb!;
-    const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
-    const final = requireNanoHostObservation(
+    const { readback: final } = await requireNanoHostSnapshot(
       coreDb,
-      (sqlite) =>
-        readWorkerFinalEvidenceOrNull(
-          inspectAcceptedNanoHostFinalInDb,
-          coreDb,
-          sqlite,
-          attempt.attemptId
-        ),
+      'nanohost.core-final-readback',
+      [original.attemptId, null],
       this.readNanoHostEnvironment
     );
+    const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
     if (final?.state !== 'settled') throw nanoHostCloseoutHeld();
     const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(
       {
@@ -3740,7 +3745,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       throw new Error('Governed execution has no prepared attempt binding.');
     context = { ...context, sandboxBindingRef: executionAttempt.bindingRef };
     const turn = store.getTurnById(turnId);
-    const recycle = this.readReleasedSandboxRefusal(
+    const recycle = await this.readReleasedSandboxRefusal(
       turn,
       executionAttempt.attemptId,
       context.launchId
@@ -3903,11 +3908,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         !existingResident &&
         this.coreDb &&
         this.readNanoHostEnvironment &&
-        requireNanoHostObservation(
+        (await requireNanoHostSnapshot(
           this.coreDb,
-          (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, resolvedLaunchId),
+          'nanohost.launch-committed',
+          [resolvedLaunchId],
           this.readNanoHostEnvironment
-        )
+        ))
       ) {
         throw new Error(
           'Participant run reservation conflicts with an existing or closed launch identity.'
@@ -5083,27 +5089,20 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       await this.backend.planSession(environmentPackage)
     );
     const turn = store.getTurnById(environmentPackage.scope.turnId);
-    const { accepted, readback } = requireNanoHostObservation(
+    const { accepted, readback } = await requireNanoHostSnapshot(
       coreDb,
-      (sqlite) => ({
-        accepted: getWorkerControlAcceptedFinalStatus(
-          { sqlite },
-          {
-            launchId: environmentPackage.scope.launchId,
-            packageSnapshotId: environmentPackage.snapshotId,
-            requestId: environmentPackage.scope.requestId,
-            threadId: environmentPackage.scope.threadId,
-            turnId: environmentPackage.scope.turnId,
-            workspaceId: environmentPackage.scope.workspaceId,
-          }
-        ),
-        readback: readWorkerFinalEvidenceOrNull(
-          inspectAcceptedNanoHostFinalInDb,
-          coreDb,
-          sqlite,
-          session.attemptId
-        ),
-      }),
+      'nanohost.core-final-readback',
+      [
+        session.attemptId,
+        {
+          launchId: environmentPackage.scope.launchId,
+          packageSnapshotId: environmentPackage.snapshotId,
+          requestId: environmentPackage.scope.requestId,
+          threadId: environmentPackage.scope.threadId,
+          turnId: environmentPackage.scope.turnId,
+          workspaceId: environmentPackage.scope.workspaceId,
+        },
+      ],
       this.readNanoHostEnvironment
     );
     if (!accepted) {
@@ -5301,11 +5300,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
     let attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     if (attempt.deadline === null && attempt.operationId !== null && this.readNanoHostEnvironment) {
-      const observed = requireNanoHostObservation(
+      const observed = await requireNanoHostSnapshot(
         this.coreDb,
-        (native) => readNanoHostCleanupOnly(native, attempt),
+        'nanohost.cleanup-only',
+        [attempt],
         this.readNanoHostEnvironment
       );
+      if (!isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(this.coreDb, attemptId)))
+        throw nanoHostCloseoutHeld();
       const proof = observed?.proof;
       if (
         observed?.session.state === 'cleaned' &&
@@ -5859,20 +5861,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           }
         }
         const acceptedLiveEvents = this.coreDb
-          ? requireNanoHostObservation(
+          ? await requireNanoHostSnapshot(
               this.coreDb,
-              (sqlite) =>
-                listWorkerControlAcceptedEvents(
-                  { sqlite },
-                  {
-                    launchId: environmentPackage.scope.launchId,
-                    packageSnapshotId: environmentPackage.snapshotId,
-                    requestId: environmentPackage.scope.requestId,
-                    threadId: environmentPackage.scope.threadId,
-                    turnId: environmentPackage.scope.turnId,
-                    workspaceId: environmentPackage.scope.workspaceId,
-                  }
-                ),
+              'nanohost.worker-events',
+              [
+                {
+                  launchId: environmentPackage.scope.launchId,
+                  packageSnapshotId: environmentPackage.snapshotId,
+                  requestId: environmentPackage.scope.requestId,
+                  threadId: environmentPackage.scope.threadId,
+                  turnId: environmentPackage.scope.turnId,
+                  workspaceId: environmentPackage.scope.workspaceId,
+                },
+              ],
               this.readNanoHostEnvironment
             )
           : [];
@@ -6140,7 +6141,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Joins ordinary cleanup to the already decided grant and pins its original physical target. */
-  private prepareNanoHostCloseout(lifecycle: WorkerTurnBackendLifecycle) {
+  private async prepareNanoHostCloseout(lifecycle: WorkerTurnBackendLifecycle) {
     const coreDb = this.coreDb;
     const read = this.readNanoHostEnvironment;
     const commit = this.commitNanoHostCloseout;
@@ -6150,36 +6151,24 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
       throw nanoHostCloseoutHeld();
     const { lease } = original;
-    const readCurrent = () =>
-      requireNanoHostObservation(
+    const readCurrent = async () => {
+      const current = await requireNanoHostSnapshot(
         coreDb,
-        (sqlite) => {
-          const current = readNanoHostRecoveryLease(sqlite, lease);
-          const target = getNanoHostRuntimeTarget({ sqlite }, current.session.runtimeTargetId);
-          if (
-            !target?.ready ||
-            (target.physicalEpoch !== current.session.originPhysicalEpoch && !target.freshEmpty) ||
-            !target.predecessorFenced ||
-            target.deploymentId !== current.session.deploymentId ||
-            !isDeepStrictEqual(current.session, lifecycle.session)
-          )
-            throw nanoHostCloseoutHeld();
-          const hasProvedCleanup = ['physical-cleaned', 'cleaned'].includes(current.session.state);
-          if (
-            hasProvedCleanup
-              ? !readNanoHostPhysicalCleanupReceipt(sqlite, lease, target, (original) =>
-                  verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, original)
-                )
-              : target.physicalEpoch !== current.session.originPhysicalEpoch
-          )
-            throw nanoHostCloseoutHeld();
-          return { ...current, target };
-        },
+        'nanohost.core-closeout',
+        [session.attemptId],
         read
       );
-    const { target } = readCurrent();
-    const observe = () => {
-      const current = readCurrent();
+      if (
+        !current ||
+        !isDeepStrictEqual(current.lease, lease) ||
+        !isDeepStrictEqual(current.session, lifecycle.session)
+      )
+        throw nanoHostCloseoutHeld();
+      return current;
+    };
+    const { target } = await readCurrent();
+    const observe = async () => {
+      const current = await readCurrent();
       if (!isDeepStrictEqual(current.target, target)) throw nanoHostCloseoutHeld();
       return current;
     };
@@ -6194,7 +6183,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         expectedProof?: NanoHostWorkerRecoveryState,
         cleanupResult?: NanoHostWorkspaceCleanupProof
       ) => {
-        const { session, proof } = observe();
+        const { session, proof } = await observe();
         if (expectedProof && !isDeepStrictEqual(proof, expectedProof)) throw nanoHostCloseoutHeld();
         const expected = { lease, expectedSession: session, expectedRecovery: proof, observedAt };
         const result = await commit(
@@ -6249,9 +6238,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   ): Promise<void> {
     if (lifecycle.session && this.readNanoHostEnvironment) {
       const expected = lifecycle.session;
-      const current = this.readNanoHostEnvironment((sqlite) =>
-        getWorkerBackendSession({ sqlite }, expected.attemptId)
-      );
+      const current = await this.readNanoHostEnvironment('nanohost.backend-session', {
+        attemptId: expected.attemptId,
+      });
       if (
         current.state !== 'ready' ||
         !current.value ||
@@ -6282,17 +6271,24 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             attempt.operationId === null &&
             attempt.terminalCause === 'turn-start-failed'));
       if (retirable) {
-        const hasLiveReservation = this.readNanoHostEnvironment((sqlite) =>
-          hasLiveSandboxTurnReservation(sqlite, attempt.attemptId)
-        );
+        const hasLiveReservation = await this.readNanoHostEnvironment('nanohost.live-reservation', [
+          attempt.attemptId,
+        ]);
+        if (
+          !isDeepStrictEqual(
+            attempt,
+            requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId)
+          )
+        )
+          throw nanoHostCloseoutHeld();
         if (hasLiveReservation.state === 'ready' && hasLiveReservation.value) {
           await retireUnusedNanoHostSandboxTurn(this.nanoHostHarnessWriter(), {
             attemptId: attempt.attemptId,
             timestamp: this.currentTime(),
           });
-          const refreshed = this.readNanoHostEnvironment((sqlite) =>
-            getWorkerBackendSession({ sqlite }, lifecycle.session!.attemptId)
-          );
+          const refreshed = await this.readNanoHostEnvironment('nanohost.backend-session', {
+            attemptId: lifecycle.session.attemptId,
+          });
           if (refreshed.state === 'ready' && refreshed.value) {
             lifecycle.session = refreshed.value;
             lifecycle.physicalCleanedAt = refreshed.value.physicalCleanedAt;
@@ -6303,19 +6299,26 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
     }
     const originalState = lifecycle.session?.state;
-    const preparation =
+    let unusedAttempt = null;
+    if (
       failedCloseout &&
       this.coreDb &&
       lifecycle.session &&
       this.cleanupPreparation &&
-      this.readNanoHostEnvironment?.((sqlite) => {
-        const attempt = requireSchedulerExecutionAttempt(
-          this.coreDb!,
-          lifecycle.session!.attemptId
-        );
-        return readNanoHostCleanupOnly(sqlite, attempt) ? attempt : null;
-      });
-    const unusedAttempt = preparation && preparation.state === 'ready' ? preparation.value : null;
+      this.readNanoHostEnvironment
+    ) {
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId);
+      const observed = await this.readNanoHostEnvironment('nanohost.cleanup-only', [attempt]);
+      if (
+        observed.state !== 'ready' ||
+        !isDeepStrictEqual(
+          attempt,
+          requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId)
+        )
+      )
+        throw nanoHostCloseoutHeld();
+      if (observed.value) unusedAttempt = attempt;
+    }
     const adoptPreparation =
       unusedAttempt && this.cleanupPreparation
         ? (finish = false) => {
@@ -6340,7 +6343,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     const closeout =
       !adoptPreparation && lifecycle.session && this.readNanoHostEnvironment
-        ? this.prepareNanoHostCloseout(lifecycle)
+        ? await this.prepareNanoHostCloseout(lifecycle)
         : null;
     if (
       closeout &&
@@ -6401,7 +6404,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         : undefined;
       if (workspaceProof)
         requireNanoHostCleanupInspection(workspaceDb, workspaceProof, lifecycle.session!, 'intent');
-      const pendingProof = closeout?.observe().proof;
+      const pendingProof = (await closeout?.observe())?.proof;
       try {
         await withLifecycleStageTelemetry(
           {
@@ -7282,19 +7285,20 @@ export function workerVisibleWorkspaceCwd(
 }
 
 /** Selects the exact storage work slot before the immutable package is planned. */
-export function workerStorageWorkSlotRef(
+export async function workerStorageWorkSlotRef(
   choice: TurnStartRuntimeContext['workerStorageChoice'],
   workspaceId: string,
   threadId: string,
   coreDb: CoreDb | null,
   responsibleUserId: string | null,
   readNanoHost?: NanoHostEnvironmentRead
-): string {
+): Promise<string> {
   if (choice?.kind !== 'selected') return workerStorageDefaultWorkSlotRef(workspaceId, threadId);
   const binding = coreDb
-    ? requireNanoHostObservation(
+    ? await requireNanoHostSnapshot(
         coreDb,
-        (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: choice.storageRef }),
+        'nanohost.storage-binding-by-ref',
+        { storageRef: choice.storageRef },
         readNanoHost
       )
     : null;
