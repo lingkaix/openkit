@@ -53,10 +53,17 @@ it('[B-F7] the next mutation cannot erase completed outbox identity', async () =
   await f.send(buildInput);
   const sent = await f.sync(0);
   await f.sync(sent.revision, success({ digest: imageDigest }));
-  expect((await f.pump(true)).value).not.toBeNull();
+  const pumped = await f.pump(true);
+  expect(pumped.ok, pumped.error).toBe(true);
+  expect(pumped.value).not.toBeNull();
   const retained = outbox(f);
-  expect(retained).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
-  await f.request(f.inventory(sent.revision));
+  expect(retained).toMatchObject({
+    state: 'completed',
+    completed_at: expect.any(String),
+    result_digest: imageDigest,
+  });
+  const next = await f.request(f.inventory(0));
+  expect(next.ok, next.error).toBe(true);
   expect(outbox(f)).toStrictEqual(retained);
   expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('completedNativeHandoff');
 });
@@ -83,7 +90,15 @@ it.each(['decidedStepOutcome', 'releaseProved'] as const)(
       ).toBe(1);
       expect(f.object(objectId)?.lastStatus).toBeNull();
     }
-    await f.request(f.inventory(sent.revision));
+    const retained = outbox(f);
+    expect(retained).toMatchObject({
+      state: 'completed',
+      completed_at: expect.any(String),
+      result_digest: imageDigest,
+    });
+    const next = await f.request(f.inventory(0));
+    expect(next.ok, next.error).toBe(true);
+    expect(outbox(f)).toStrictEqual(retained);
     const row = f.object(objectId);
     expect(row?.settlementMeta).not.toHaveProperty(key);
     expect(row?.want).toBe('forget');
@@ -100,9 +115,11 @@ it('[B-F7] an uncommitted acquire step stops desired and outbox persistence', as
   const result = await f.request(f.inventory(sent.revision, success({ digest: imageDigest })), {
     noImageWriter: true,
   });
-  expect(result.calls.unsettled).toBe(1);
+  expect(result.ok).toBe(false);
+  expect(result.code).toBe('nanohost_object_protocol_fault');
+  expect(result.calls.unsettled).toBe(0);
   expect(step(f)).toMatchObject({ phase: 'open', state: 'intent' });
-  expect.soft(outbox(f)).toBeUndefined();
+  expect(outbox(f)).toBeUndefined();
   expect(f.object(objectId)).toStrictEqual(before);
 });
 
