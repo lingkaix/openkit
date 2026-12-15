@@ -1882,7 +1882,8 @@ export function createNanoHostObjectExchange(
     })().catch((error) => {
       if (
         (error instanceof NanoHostClassifiedWriteError &&
-          error.outcome.outcomeClass === 'unknown') ||
+          error.outcome.outcomeClass === 'unknown' &&
+          error.outcome.productWritten !== false) ||
         (typeof error === 'object' &&
           error !== null &&
           'commit' in error &&
