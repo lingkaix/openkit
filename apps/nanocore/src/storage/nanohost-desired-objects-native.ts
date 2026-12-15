@@ -2045,6 +2045,7 @@ function reconcileNativeHandoffOutboxInner(
       proj.authoredContentDigest !== existing.meta.authoredContentDigest ||
       proj.inputDigest !== existing.meta.inputDigest ||
       (existing.meta.originalExecutionRef !== null) !== (proj.originalExecutionRef !== null) ||
+      (existing.meta.originalExecutionRef !== null && proj.acquisitionDecisionDigest === null) ||
       (existing.meta.originalExecutionRef !== null &&
         proj.originalExecutionRef !== null &&
         (existing.meta.originalExecutionRef.executionId !== proj.originalExecutionRef.executionId ||
