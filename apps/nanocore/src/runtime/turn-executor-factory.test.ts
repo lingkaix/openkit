@@ -307,6 +307,7 @@ import {
   mutateAdmittedTestNanoHost,
   mutateStoppedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedNanoHostAggregate,
   readAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
   readStoppedTestNanoHost,
@@ -7090,11 +7091,10 @@ describe('createConfiguredTurnExecutor', () => {
         return { entry, attemptId, launchId, candidateLaunchId: launchId };
       };
       const occupancy = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            'SELECT COUNT(*) AS count, SUM(active_turn_count) AS active FROM harness_instance_records'
-          )
-          .get());
+        readAdmittedNanoHostAggregate<{ count: number; active: number }>(
+          coreDb,
+          'SELECT COUNT(*) AS count, SUM(active_turn_count) AS active FROM harness_instance_records'
+        );
       const physicalEffects = () =>
         native.effects.filter((e) => e.kind === 'bridge.close' || e.kind === 'sandbox.delete');
       try {
@@ -7118,11 +7118,10 @@ describe('createConfiguredTurnExecutor', () => {
         const first = cohort[0]!;
         expect(occupancy()).toEqual({ count: 1, active: 1 });
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare(
-              'SELECT COUNT(*) AS count, MAX(max_active_turns) AS capacity FROM sandbox_runtime_records'
-            )
-            .get())
+          readAdmittedNanoHostAggregate<{ count: number; capacity: number }>(
+            coreDb,
+            'SELECT COUNT(*) AS count, MAX(max_active_turns) AS capacity FROM sandbox_runtime_records'
+          )
         ).toEqual({ count: 1, capacity: bound });
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -19762,9 +19761,7 @@ describe('createConfiguredTurnExecutor', () => {
           });
           await held({ ...input, coveredScopeRefs: input.coveredScopeRefs.slice(0, -1) });
 
-          const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, original)
-          )!;
+          const storage = (await readFactoryStorageBinding(coreDb, original.storageRef))!;
           const contributor = storage.contributors.find(
             (entry) =>
               entry.threadId === h &&
@@ -19781,11 +19778,11 @@ describe('createConfiguredTurnExecutor', () => {
               await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
                 expect(sqlite.prepare(sql).run(value, key).changes).toBe(1)
               );
-            set(wrong);
+            await set(wrong);
             try {
               await held();
             } finally {
-              set(old);
+              await set(old);
             }
           };
           await change(
@@ -19814,11 +19811,7 @@ describe('createConfiguredTurnExecutor', () => {
           );
           expect(await decide(input)).toMatchObject({ state: 'settled' });
           expect(root().exclusionRefs).toEqual([]);
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getWorkerStorageBinding({ sqlite }, original)
-            )
-          ).toEqual(storage);
+          expect(await readFactoryStorageBinding(coreDb, original.storageRef)).toEqual(storage);
           lostReleaseAcknowledgement = true;
           throw new ControlStoreWorkerError('commit-unknown', 'unknown');
         }
@@ -19832,7 +19825,7 @@ describe('createConfiguredTurnExecutor', () => {
         workSlotRef: peerSlot,
         attachmentGeneration: replaced.attachmentGeneration + 1,
       });
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))).toMatchObject({
+      expect(await readFactoryStorageBinding(coreDb, original.storageRef)).toMatchObject({
         state: 'attached',
         targets: replaced.targets,
         currentWorkSlotRef: peerSlot,
@@ -19855,7 +19848,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(freshSession.retainedStorage!.workSlotRef).toBe(
         workerStorageDefaultWorkSlotRef(workspaceId, c)
       );
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))?.state).toBe('idle');
+      expect((await readFactoryStorageBinding(coreDb, original.storageRef))?.state).toBe('idle');
       for (const [command] of commands.mock.calls.filter(([c]) => c.operation === 'session.open')) {
         expect(command.body).toMatchObject({ resume: null });
         expect(command.body).not.toHaveProperty('storageRef');
