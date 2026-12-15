@@ -24,8 +24,10 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import type { CommandFinalAck } from './core-write-decision-word.js';
+import { deriveDesiredObjectOriginalKey } from './core-write-operation-table.js';
 import { readbackNanoHostNativeByOriginalKey } from './core-write-readback-worker.js';
 import { armFrozenPayloadRetention, isFrozenPayloadRetained } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -43,10 +45,12 @@ async function setup() {
   const h = await host();
   const client = getControlStoreWorkerClient();
   const f = journal(h, randomUUID());
+  // The journal session is a distinct connection. The writer admits it only after the slot is registered.
+  h.storage.publicationBarrier?.registerActiveConnection(
+    f.admission('session').options.expectedTenure
+  );
   await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
-  const owner = client.getOpeningRef(f.database);
-  if (!owner) throw new Error('Core opening unavailable');
-  return { h, client, f, owner };
+  return { h, client, f };
 }
 
 async function submit(
@@ -126,7 +130,7 @@ it('D2 a waiting backup does not reinstall a released predecessor after both res
 }, 12000);
 
 it('D3 readback cannot prove absence while the original writer can still commit', async () => {
-  const { client, f } = await setup();
+  const { f } = await setup();
   const c = f.admission('in-flight');
   const posts = f.observePosts();
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('in-flight')));
@@ -135,7 +139,7 @@ it('D3 readback cannot prove absence while the original writer can still commit'
     await within(pause.reached);
     expect(posts.posted('in-flight')).toHaveLength(1);
     const evidence = await within(
-      client.reconciler.readbackByOriginalKey({
+      getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: f.database,
         originalKey: c.options.originalKey,
         inputDigest: posts.posted('in-flight')[0]!.inputDigest,
@@ -153,7 +157,7 @@ it('D3 readback cannot prove absence while the original writer can still commit'
 }, 12000);
 
 it('D4 overlapping conflicting submissions keep the committed command digest', async () => {
-  const { f, client } = await setup();
+  const { f } = await setup();
   const primary = f.admission('same-key');
   const second = f.admission('same-key', undefined, 5000, 'b');
   const resume = await f.pause();
@@ -163,7 +167,7 @@ it('D4 overlapping conflicting submissions keep the committed command digest', a
   const first = await within(earlier);
   expect(first.result.ok).toBe(true);
   expect((await within(later)).result.ok).toBe(false);
-  const result = await client.reconciler.readbackByOriginalKey({
+  const result = await getCoreWriteTestSeams().readbackByOriginalKey({
     databaseKey: f.database,
     originalKey: primary.options.originalKey,
     inputDigest: first.inputDigest,
@@ -182,7 +186,7 @@ it('D5 direct journal releases confirmed commands while the database stays open'
       return options.originalKey;
     }
     const keys = [];
-    for (let i = 0; i < 8; i++) keys.push(await one('retention-' + i));
+    for (let i = 0; i < 8; i++) keys.push(await one(`retention-${i}`));
     const witness = new WeakRef({});
     await delay(0);
     const session = new Session();
@@ -201,7 +205,7 @@ it('D5 direct journal releases confirmed commands while the database stays open'
 }, 15000);
 
 it('D6 after restart recover Native close with the original posted command digest', async () => {
-  const { client, f, owner, originalKey, closeIdentity, inspect } = await closeSetup();
+  const { f, owner, originalKey, closeIdentity, inspect } = await closeSetup();
   const databaseKey = owner.nanoHostOpening.databaseKey;
   // Pass-through observation of Worker.postMessage captures the actual submitted digest.
   const wire = f.observePosts();
@@ -220,14 +224,14 @@ it('D6 after restart recover Native close with the original posted command diges
       ok: false,
       outcome: { outcomeClass: 'unknown' },
     });
-    await within(client.reconciler.awaitWorkerExit(ended.hostIncarnation));
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await within(getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation));
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     expect(inspect().kind).toBe('committed');
     const [sent] = wire.posted(originalKey.key);
     if (!sent || sent.id !== ended.commandId) throw new Error('missing posted close');
-    const result = await client.reconciler.readbackByOriginalKey({
+    const result = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey,
       originalKey,
       inputDigest: sent.inputDigest,
@@ -473,30 +477,34 @@ it('D15 a stored run is not evidence for an undecided advance to absent', async 
   const id = 'advance';
   expect((await submit(f, f.admission(id))).result.ok).toBe(true);
   const advanceRequestId = `advance-want:${id}`;
+  const mutation = {
+    kind: 'advance-want' as const,
+    targetId,
+    objectId: id,
+    advanceRequestId,
+    want: 'absent' as const,
+  };
+  const originalKey = deriveDesiredObjectOriginalKey(mutation);
   const { options } = f.admission(advanceRequestId, undefined, 12000);
   const posts = f.observePosts();
-  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(advanceRequestId)));
+  const pause = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', { ...f.target(advanceRequestId), originalKey })
+  );
   const controller = new AbortController();
   const pending = client.coreJournalClassified(
     f.database,
     {
       kind: 'host-desired-objects',
-      mutation: {
-        kind: 'advance-want',
-        targetId,
-        objectId: id,
-        advanceRequestId,
-        want: 'absent',
-      },
+      mutation,
     },
-    { ...options, signal: controller.signal }
+    { ...options, originalKey, signal: controller.signal }
   );
   try {
     await within(pause.reached);
-    const [change] = posts.posted(advanceRequestId);
+    const [change] = posts.posted(originalKey.key);
     if (!change) throw new Error('Advance was not posted');
     const evidence = await within(
-      client.reconciler.readbackByOriginalKey({
+      getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: f.database,
         originalKey: change.originalKey,
         inputDigest: change.inputDigest,

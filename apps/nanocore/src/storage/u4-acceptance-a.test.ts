@@ -16,12 +16,14 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { type CommandFinalAck, createCommandDecisionCell } from './core-write-decision-word.js';
+import { deriveDesiredObjectOriginalKey } from './core-write-operation-table.js';
 import { readbackNanoHostNativeByOriginalKey } from './core-write-readback-worker.js';
 import {
   armFrozenPayloadRetention,
   isFrozenPayloadRetained,
   observeCoreWriteDecisionTransitions,
 } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -41,11 +43,13 @@ async function setup() {
   const h = await host();
   const client = getControlStoreWorkerClient();
   const f = journal(h, randomUUID());
+  // The journal session is a distinct connection. The writer admits it only after the slot is registered.
+  h.storage.publicationBarrier?.registerActiveConnection(
+    f.admission('session').options.expectedTenure
+  );
   const inspect = () => client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   const state = await inspect();
-  const owner = client.getOpeningRef(f.database);
-  if (!owner) throw new Error('Core opening unavailable');
-  return { h, client, f, inspect, state, owner };
+  return { h, client, f, inspect, state };
 }
 
 // A1 stale frozen command and A4 policy close via a raw barrier are negative
@@ -80,7 +84,9 @@ it('A2 returns the final ACK for the command that the worker actually settled', 
 });
 
 it('A3 a stale opening cannot consume the live backup pause token', async () => {
-  const { f, client, owner, inspect } = await setup();
+  const { f, client, inspect } = await setup();
+  const owner = client.getOpeningRef(f.database);
+  if (!owner) throw new Error('Core opening unavailable');
   const stale = await f.pause();
   stale();
   await client.close(f.database);
@@ -151,7 +157,7 @@ it('A5 readback does not certify a different input for the same object', async (
   const second = await client.coreJournalClassified(f.database, input, options);
   expect(second.result.ok).toBe(false);
   expect(first.inputDigest).not.toEqual(second.inputDigest);
-  const evidence = await client.reconciler.readbackByOriginalKey({
+  const evidence = await getCoreWriteTestSeams().readbackByOriginalKey({
     databaseKey: f.database,
     originalKey: options.originalKey,
     inputDigest: second.inputDigest,
@@ -174,7 +180,7 @@ it('A6 readback returns control to Main before waiting for SQLite', async () => 
     lock.exec('BEGIN EXCLUSIVE');
     // Measure only the synchronous prefix. Release SQLite before awaiting the evidence.
     const start = performance.now();
-    const result = client.reconciler.readbackByOriginalKey({
+    const result = getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: `core:${path}`,
       originalKey: options.originalKey,
       inputDigest: original.inputDigest,
@@ -209,7 +215,7 @@ it('A7 a normal SQL write with a missing reply ends its wait at the default budg
   } finally {
     loss.deliverLateReply();
     await within(pending);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     loss.disarm();
@@ -241,8 +247,6 @@ it('A9 capture cannot confirm an authorized open of a missing file with create f
     productOwner: scope.owner,
     contentMount: scope.contentMount,
   });
-  const opening = client.getOpeningRef(databaseKey);
-  if (!opening) throw new Error('workspace not open');
   const pause = client.tryPauseForWorkspaceCapture(databaseKey);
   if (!pause) throw new Error('Expected capture');
   const release = await pause;
@@ -367,8 +371,13 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
       },
     },
   };
-  const make = (id: number) =>
-    client.coreJournalClassified(f.database, payload.input, f.admission(`sync-${id}`).options);
+  const make = (id: number) => {
+    const options = f.admission(`sync-${id}`).options;
+    return client.coreJournalClassified(f.database, payload.input, {
+      ...options,
+      originalKey: deriveDesiredObjectOriginalKey(payload.input.mutation),
+    });
+  };
   expect((await make(81)).result.ok).toBe(true);
   const { result } = await make(82);
   expect(result.ack?.decisionState).toBe('NOT_COMMITTED');
@@ -380,24 +389,15 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
 });
 
 it('A15 empty capture read is independent of an in-flight Core writer', async () => {
-  const { client, f, h } = await setup();
-  const bound = await client.bindAdmittedNanoHostOwnerV2({
-    dataRoot: h.core.dataRoot,
-    publicationBarrier: createTargetPublicationBarrier(),
-  });
-  if (bound.state !== 'ready') throw new Error('owner unavailable');
+  const { f, h } = await setup();
   const read = () =>
-    bound.value.readNanoHostSnapshot(
-      'nanohost.capture-gate',
-      { sandboxBindingRef: 'no-resident-or-hint' },
-      deadlineFromTimeoutMs(1800)
-    );
-  expect(await read()).toMatchObject({ state: 'value', value: [] });
+    h.storage.owner.verifyCaptureAtGate({ sandboxBindingRef: 'no-resident-or-hint' });
+  expect(await read()).toEqual([]);
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('hold')));
   const pending = f.submit('hold');
   try {
     await within(pause.reached);
-    expect(await within(read())).toMatchObject({ state: 'value', value: [] });
+    expect(await within(read())).toEqual([]);
   } finally {
     pause.release();
     pause.disarm();
@@ -712,7 +712,7 @@ async function closeCase() {
 }
 
 it('A21 recover the original Native close after writer end and successful restart', async () => {
-  const { client, databaseKey, submit, inspect, originalKey } = await closeCase();
+  const { databaseKey, submit, inspect, originalKey } = await closeCase();
   const stop = arm((s) =>
     s.armKillAfterCommitBeforeReply({ databaseKey, operation: 'nanohost-owner', originalKey })
   );
@@ -723,14 +723,14 @@ it('A21 recover the original Native close after writer end and successful restar
       ok: false,
       outcome: { outcomeClass: 'unknown' },
     });
-    await within(client.reconciler.awaitWorkerExit(ended.hostIncarnation));
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await within(getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation));
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     const stored = inspect();
     if (stored.kind !== 'committed' || !stored.inputDigest)
       throw new Error('missing durable Native close');
-    const result = await client.reconciler.readbackByOriginalKey({
+    const result = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey,
       originalKey,
       inputDigest: stored.inputDigest,

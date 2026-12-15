@@ -4,17 +4,14 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+  readTestEvidence,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { host, inventory, targetId } from './core-write-witness-host.fixture.js';
 import { observe } from './core-write-witness-journal.fixture.js';
 import { channel, transport } from './core-write-witness-transport.fixture.js';
 import { readNanoHostObjectBlob } from './nanohost-desired-objects-native.js';
-import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-} from './nanohost-epoch-invalidation-native.js';
 
 // Intercept delivery on Main, not execution on the writer. A worker-side pause after COMMIT
 // would also prevent the co-located Core handler from checking tenure (D1-W5).
@@ -85,6 +82,7 @@ async function duringNativeAck<T>(
 
 function build(body: Buffer) {
   const dockerfileDigest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
+  // Same prepared-image fields the product writes: operation, artifact id, version 1, content digest, input digest.
   return {
     targetId,
     objectId: '7'.repeat(64),
@@ -103,24 +101,33 @@ function build(body: Buffer) {
       outputLimitBytes: 1024 * 1024,
       timeLimitSeconds: 120,
     },
+    settlementMeta: {
+      operation: 'image.build' as const,
+      authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
+      authoredArtifactVersion: 1 as const,
+      authoredContentDigest: `sha256:${'c'.repeat(64)}`,
+      inputDigest: `sha256:${'d'.repeat(64)}`,
+    },
   };
 }
 
 it('X1 W1 allocate retains the caller occurrence across a held desired-object ACK', async () => {
   const f = await host();
-  const request = readAdmittedTestNanoHost(f.core, (sqlite) =>
-    prepareNanoHostRuntimeTargetTransition(
-      sqlite,
-      {
+  const prepared = await readAdmittedNanoHostNamed(
+    f.core,
+    'nanohost.prepare-runtime-target-transition',
+    {
+      input: {
         kind: 'allocate',
         targetId,
         identityId: targetId,
         deploymentId: f.deploymentId,
         observedAt: new Date().toISOString(),
       },
-      randomUUID()
-    )
+      occurrenceKey: randomUUID(),
+    }
   );
+  const request = structuredClone(prepared);
   const original = structuredClone(request);
   let allocation: ReturnType<typeof f.storage.owner.transitionRuntimeTarget> | undefined;
   const ack = await duringNativeAck(
@@ -136,16 +143,18 @@ it('X1 W1 allocate retains the caller occurrence across a held desired-object AC
     .soft(await allocation)
     .toMatchObject({ state: 'ready', value: { connectionGeneration: 2 } });
   expect(
-    readAdmittedTestNanoHost(f.core, (sqlite) =>
-      inspectNanoHostRuntimeTargetTransition(sqlite, original)
-    )
+    await readAdmittedNanoHostNamed(f.core, 'nanohost.inspect-runtime-target-transition', {
+      original,
+    })
   ).toMatchObject({
     state: 'ready',
     value: { state: 'committed', result: { connectionGeneration: 2 } },
   });
   expect(
-    readAdmittedTestNanoHost(f.core, (sqlite) =>
-      inspectNanoHostRuntimeTargetTransition(sqlite, request)
+    (
+      await readAdmittedNanoHostNamed(f.core, 'nanohost.inspect-runtime-target-transition', {
+        original: request,
+      })
     ).state
   ).not.toBe('ready');
 });
@@ -237,10 +246,18 @@ it('X4 D1-W5 the admitted H2 exchange cannot write a stale first Sync during Rea
     () => f.ready(2),
     async () => {
       expect(f.target()).toMatchObject({ connectionGeneration: 2, ready: true });
-      const version = f.core.sqlite.pragma('data_version', { simple: true });
+      const protectedChanges = () => ({
+        revisions: f.core.sqlite.prepare('SELECT * FROM host_desired_revisions').all(),
+        objects: f.core.sqlite.prepare('SELECT * FROM host_desired_objects').all(),
+        handoffs: f.core.sqlite.prepare('SELECT * FROM host_native_handoff_outbox').all(),
+        receipts: readTestEvidence(f.core, (sqlite) =>
+          sqlite.prepare('SELECT * FROM worker_image_settlements').all()
+        ),
+      });
+      const protectedBefore = protectedChanges();
       sync = f.peer.sync(inventory());
       expect.soft(await Promise.race([sync, delay(1000, 'waiting')])).toBe(409);
-      expect.soft(f.core.sqlite.pragma('data_version', { simple: true })).toBe(version);
+      expect.soft(protectedChanges()).toEqual(protectedBefore);
     }
   );
   expect(result).toMatchObject({ ok: true, value: { state: 'ready' } });
