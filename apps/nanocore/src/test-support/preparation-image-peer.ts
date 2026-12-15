@@ -121,6 +121,11 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
 
 let sequence = 0;
 
+/** The simulated Host retains its observation when only the App is recomposed. */
+export function preparationHostInventory() {
+  return { revision: 0, objects: [] as HostObjectStatus[] };
+}
+
 /** The injected peer observes committed wants and reports full snapshots. As in
  * openTestNativeImagePeer, only the external effect and Core journal are fixture
  * seams. The object writer, status consumption and settlement rows are real. */
@@ -130,8 +135,9 @@ export function preparationImagePeer(
   resumed?: (input: {
     candidate: { artifactId: string };
     operation: string;
-  }) => Promise<{ digest: string }>
-): NanoHostSessionDispatch {
+  }) => Promise<{ digest: string }>,
+  inventory = preparationHostInventory()
+): NanoHostSessionDispatch & { syncInventory(): Promise<void> } {
   const targetId = 'target_local';
   const peer = { connectionId: randomUUID() };
   const storage = () => {
@@ -154,7 +160,7 @@ export function preparationImagePeer(
       receiptStoreId: 'b'.repeat(64),
     };
   }
-  async function report(revision: number, status: HostObjectStatus) {
+  async function syncInventory() {
     const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
     await objectExchange.exchange(
       peer,
@@ -163,12 +169,17 @@ export function preparationImagePeer(
           schemaVersion: 1,
           session: { connectionGeneration, physicalEpoch, receiptStoreId },
           seq: ++sequence,
-          appliedRevision: revision,
+          appliedRevision: inventory.revision,
           health: { status: 'healthy', ownerReviewLagMs: 0 },
-          objects: [status],
+          objects: inventory.objects,
         })
       )
     );
+  }
+  async function report(revision: number, status: HostObjectStatus) {
+    inventory.revision = revision;
+    inventory.objects = [status];
+    await syncInventory();
   }
   const objectExchange = createNanoHostObjectExchange({
     requireExchangeReadiness: ready,
@@ -260,6 +271,7 @@ export function preparationImagePeer(
   };
   return {
     objectExchange: bound,
+    syncInventory,
     async route() {
       throw new Error('Unexpected semantic route.');
     },
