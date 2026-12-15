@@ -43,9 +43,8 @@ import {
   RetirementInspectionIntentSchema,
   RetirementInspectionReceiptSchema,
 } from './core-journal-codecs.js';
-import type { DesiredStepTransition } from './core-write-ports.js';
+import type { DesiredAllocationTransition, DesiredStepTransition } from './core-write-ports.js';
 import type {
-  DesiredAllocationTransition,
   DesiredAuthoritativeReadyContext,
   DesiredBoundObligation,
 } from './desired-object-decide.js';

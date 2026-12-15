@@ -5,10 +5,11 @@ import {
   WORKER_CREDENTIAL_FILE_REQUIREMENT,
   WorkerCredentialReceiptSchema,
 } from '@openkit/config-schema';
-import { readRetainedV1, responsibleUserIdForActor, ThreadSchema } from '@openkit/protocol';
+import { readRetainedV1, ThreadSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { readNanoHostIssuanceGeneration } from '../auth/nanohost-transport-native.js';
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import {
   getNanoHostTransportTokenRecord,
@@ -20,9 +21,7 @@ import {
   currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
   DeploymentAdminRequiredError,
-  readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
-import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
 import {
   type CleanupProjection,
   type CleanupProjectionInput,
@@ -83,7 +82,6 @@ import {
 } from '../runtime/harness-login-selection.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
-import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   hasNanoHostAttemptPreEffectProof,
@@ -158,10 +156,7 @@ import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-
 import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
 import type { WorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements-records.js';
-import type {
-  WorkerStorageBinding,
-  WorkerStorageContributor,
-} from '../runtime/worker-storage-binding-records.js';
+import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
@@ -186,11 +181,6 @@ import {
   findSchedulerAdmissionForTurn,
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
-import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import {
-  getVaultInjectionReceipt,
-  listVaultInjectionReceipts,
-} from '../vault-injection-receipts.js';
 import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
 import { readProduct, readThreadItemPosition } from './control-store-product-records.js';
 import { readSandboxResidentByBindingRefs } from './control-store-read-metadata.js';
@@ -213,13 +203,22 @@ import type {
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-ports.js';
-import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from './db.js';
+import {
+  type CoreDb,
+  readWorkspaceLifecycle,
+  readWorkspaceRegistryStatus,
+  type WorkspaceDb,
+} from './db.js';
 import {
   readActiveParticipantLaunchesWithJoinCommit,
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
-import { createNanoHostCoreReads, matchesNativeSandboxStopReceipt } from './nanohost-core-reads.js';
+import {
+  createNanoHostCoreReads,
+  matchesNativeSandboxStopReceipt,
+  readWorkerStorageAudience,
+} from './nanohost-core-reads.js';
 import type { StoredNanoHostDesiredObject } from './nanohost-desired-objects-codecs.js';
 import type { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
@@ -268,6 +267,11 @@ import {
   readTaskRetirementAddressesForJ2,
   readTaskRetirementAddressesForSandboxStop,
 } from './task-execution-census.js';
+import {
+  getVaultInjectionPlan,
+  getVaultInjectionReceipt,
+  listVaultInjectionReceipts,
+} from './vault-native-codecs.js';
 import { readControlWorkObservations } from './work-observations.js';
 import {
   readPublishedTurnRun,
@@ -280,7 +284,6 @@ import {
   nativeProductScope,
   readNativeProduct,
   readNativeThreadItem,
-  WorkspaceSystemRecordSchema,
 } from './workspace-file-records.js';
 import { readAdmittedTaskForTurn } from './workspace-task-native.js';
 
@@ -786,7 +789,10 @@ export type CommunicationSnapshotRead = <
   name: Name,
   params: Readonly<CoreWriteReadQueryMap[Name]['params']>
 ) => Promise<
-  import('./storage-owner.js').StorageResult<'communication', CoreWriteReadQueryMap[Name]['result']>
+  import('./core-write-ports.js').StorageResult<
+    'communication',
+    CoreWriteReadQueryMap[Name]['result']
+  >
 >;
 
 export type NanoHostSnapshotQuery = Exclude<
@@ -800,7 +806,7 @@ export type NanoHostSnapshotRead = <Name extends NanoHostSnapshotQuery>(
   params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
   signal?: AbortSignal
 ) => Promise<
-  import('./storage-owner.js').StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>
+  import('./core-write-ports.js').StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>
 >;
 
 /** Bounded off-Main read descriptor targeting an admitted opening's query-only WAL snapshot pool (W6, A1). */
@@ -1063,12 +1069,20 @@ function projectAttempt(attempt: SchedulerExecutionAttemptRecord) {
   };
 }
 
-/** The registry status, not the lifecycle projection, selects the retirement reader. */
-export function cleanupWorkspaceStatus(core: CoreDb, workspaceId: string): string | undefined {
-  return core.sqlite
-    .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-    .pluck()
-    .get(workspaceId) as string | undefined;
+/** Only a unique terminal occurrence can prove the predecessor fence in this snapshot. */
+export function readWorkerTerminalInvocation(
+  db: WorkspaceDb,
+  root: ReturnType<typeof readExecutionJournalRoot>
+) {
+  const steps = db.sqlite
+    .prepare(
+      `SELECT step_id AS stepId FROM control_execution_steps
+       WHERE execution_id=? AND json_extract(control_json,'$.kind')='terminal-publication' LIMIT 2`
+    )
+    .all(root.ref.executionId) as { stepId: string }[];
+  return steps.length === 1
+    ? readExecutionJournalInvocation(db, { execution: root.ref, stepId: steps[0]!.stepId })
+    : null;
 }
 
 /** Admits a fixed source target before the public schema selects its known fields. */
@@ -1083,7 +1097,7 @@ function projectRecord(
   if (source !== 'sandbox-runtime') {
     const status =
       typeof row.workspace_id === 'string'
-        ? cleanupWorkspaceStatus(coreDb, row.workspace_id)
+        ? readWorkspaceRegistryStatus(coreDb, row.workspace_id)
         : undefined;
     if (!status || !['active', 'deleting', 'deleted', 'retired'].includes(status)) {
       throw new Error('Cleanup source scope is unavailable.');
@@ -1714,12 +1728,7 @@ export const nanoHostQueries = {
       )
     )
       return null;
-    const row = sqlite
-      .prepare(
-        'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
-      )
-      .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
-    return { token, issuanceGeneration: row.count };
+    return { token, issuanceGeneration: readNanoHostIssuanceGeneration(sqlite, token) };
   },
   'nanohost.sandbox-resident': readSandboxResidentByBindingRefs,
   'nanohost.epoch-coverage': readClosedNanoHostEpochCoverage,
@@ -2302,7 +2311,7 @@ export const pairedQueries = {
     readRetainedV1(anchor, () => anchor);
     return {
       anchor,
-      workspaceStatus: cleanupWorkspaceStatus(core, anchor.workspaceId),
+      workspaceStatus: readWorkspaceRegistryStatus(core, anchor.workspaceId),
       storage: getWorkerStorageBindingForSandbox(
         { sqlite },
         { sandboxBindingRef: anchor.sandboxBindingRef }
@@ -2340,7 +2349,7 @@ export const pairedQueries = {
     const owner = {
       anchor,
       refusal,
-      workspaceStatus: cleanupWorkspaceStatus(core, anchor.workspaceId),
+      workspaceStatus: readWorkspaceRegistryStatus(core, anchor.workspaceId),
       triggerActor:
         candidate === 'journal'
           ? requireSchedulerExecutionAttemptAdmissionContext(core, attemptId).triggerActor
@@ -3591,100 +3600,7 @@ export const pairedQueries = {
 type WorkspaceEvidence = NativeCorePair & { workspaceDb: WorkspaceDb };
 
 export const membershipQueries = {
-  'nanohost.core-workspace-storage-audience': (
-    { core, workspaceDb }: WorkspaceEvidence,
-    workspaceId: string,
-    lineage: Parameters<typeof currentScheduledTurnWorkspaceAuthority>[1] & {
-      readonly launchId: string;
-      readonly packageSnapshotId: string;
-      readonly agentId: string;
-    },
-    policy: unknown,
-    contributors: readonly Pick<
-      WorkerStorageContributor,
-      'contributorRef' | 'threadId' | 'workspaceId'
-    >[]
-  ) => {
-    const requester = responsibleUserIdForActor(lineage.triggerActor);
-    const authorized: string[] = [];
-    if (
-      !requester ||
-      workspaceId !== lineage.workspaceId ||
-      !contributors.length ||
-      !currentScheduledTurnWorkspaceAuthority(core, lineage, 'runtime.launch', true)
-    )
-      return authorized;
-    const attempts = listSchedulerExecutionAttemptsForTurn(core, lineage).filter(
-      (a) => a.phase !== 'closed'
-    );
-    const attempt = attempts.length === 1 ? attempts[0] : null;
-    if (
-      !attempt ||
-      attempt.phase !== 'open' ||
-      attempt.disposition === 'unknown' ||
-      (attempt.launchId !== null && attempt.launchId !== lineage.launchId) ||
-      (attempt.inputRef !== null && attempt.inputRef !== lineage.packageSnapshotId) ||
-      attempt.deadline !== null ||
-      (attempt.launchId !== null && nanoHostStartupDeadline(attempt) <= new Date().toISOString())
-    )
-      return authorized;
-    const owner = { kind: 'workspace' as const, workspaceId };
-    const workspace = WorkspaceSystemRecordSchema.parse(
-      readProduct(workspaceDb.sqlite, owner, 'workspace', workspaceId)?.record
-    );
-    const readThread = (threadId: string) => {
-      const result = ThreadSchema.safeParse(
-        readProduct(workspaceDb.sqlite, owner, 'thread', threadId)?.record
-      );
-      return result.success &&
-        result.data.id === threadId &&
-        result.data.owner.kind === 'workspace' &&
-        result.data.owner.workspaceId === workspaceId
-        ? result.data
-        : null;
-    };
-    let currentPolicy: ReturnType<typeof readCurrentWorkspacePolicy> | undefined;
-    const audienceOwner = {
-      getDataRoot: () => core.dataRoot,
-      personalWorkspaceCore: core,
-      getWorkspace: () => workspace,
-      getThread: (id: string, threadId: string) => {
-        const thread = id === workspaceId && readThread(threadId);
-        if (!thread) throw new Error('Worker storage Thread is unavailable.');
-        return thread;
-      },
-      getWorkspaceResourceAccess: (id: string) => {
-        if (id !== workspaceId || !policy)
-          throw new Error('Current Workspace Policy is unavailable.');
-        currentPolicy ??= readCurrentWorkspacePolicy({
-          coreDb: core,
-          workspaceId,
-          policy,
-        });
-        return currentPolicy;
-      },
-    };
-    const destination = readThread(lineage.threadId);
-    // Selection and attachment both stop at the first denial in the stored contributor order.
-    for (const contributor of contributors) {
-      if (contributor.workspaceId !== workspaceId) break;
-      const thread =
-        contributor.threadId === lineage.threadId ? destination : readThread(contributor.threadId);
-      if (
-        !thread ||
-        !isThreadVisible(audienceOwner, thread, requester, false, 'thread.read', {
-          kind: 'agent',
-          userId: requester,
-          agentId: lineage.agentId,
-          processId: lineage.launchId,
-        }) ||
-        !canDiscloseThreadToAudience(audienceOwner, thread, destination)
-      )
-        break;
-      authorized.push(contributor.contributorRef);
-    }
-    return authorized;
-  },
+  'nanohost.core-workspace-storage-audience': readWorkerStorageAudience,
   'nanohost.core-workspace-prebind': (
     { core, sqlite }: WorkspaceEvidence,
     workspaceId: string,
