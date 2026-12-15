@@ -1161,20 +1161,10 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
       copy.set(new Uint8Array(value, 0, byteLength));
       return copy.buffer;
     }
-    if (
-      value instanceof AbortSignal ||
-      types.isSharedArrayBuffer(value) ||
-      value instanceof Error ||
-      value instanceof RegExp ||
-      value instanceof URL ||
-      types.isDate(value) ||
-      value instanceof Map ||
-      value instanceof Set ||
-      value instanceof Promise ||
-      (typeof MessagePort !== 'undefined' && value instanceof MessagePort)
-    ) {
-      return types.isDate(value) ? new Date(Date.prototype.getTime.call(value)) : value;
-    }
+    if (types.isDate(value)) return new Date(Date.prototype.getTime.call(value));
+    // Cancellation and atomic control words are live by contract. Command data
+    // uses freezePlainEntryValue, which rejects shared memory altogether.
+    if (proto === AbortSignal.prototype || types.isSharedArrayBuffer(value)) return value;
     // Reject arbitrary non-plain class instances (and any prototype accessors) without reading getters (R2 / RA01).
     throw new CoreWriteEntryError(
       'accessor_or_proxy',
@@ -1210,7 +1200,7 @@ function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unkno
 /**
  * Synchronously copies and deeply freezes caller-supplied plain data structures at public entry
  * before any `await`, refusing Proxies and accessors without executing getters while preserving
- * non-plain instances and live runtime handles (A-P1, Static Rule A1).
+ * issued scope identities and live controls (A-P1, Static Rule A1).
  */
 export function freezeEntry<T>(value: T): T {
   return freezeEntryInner(value, new WeakMap<object, unknown>()) as T;
