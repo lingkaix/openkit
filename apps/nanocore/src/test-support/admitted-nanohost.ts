@@ -72,9 +72,15 @@ export async function assertAdmittedNanoHostReady(coreDb: Pick<CoreDb, 'dataRoot
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner) throw new Error('NanoHost fixture read: missing');
   const ready = await owner.readSnapshot('nanohost.available', []);
-  if (ready.state !== 'ready') {
-    const reason = ready.state === 'unavailable' ? ready.reason : ready.state;
-    throw new Error(`NanoHost fixture read: ${reason}`);
+  switch (ready.state) {
+    case 'ready':
+      return;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${ready.reason}`);
+    default: {
+      const state: never = ready.state;
+      throw new Error(`NanoHost fixture read: ${String(state)}`);
+    }
   }
 }
 
@@ -89,11 +95,16 @@ export async function readAdmittedBackendSession(
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner) throw new Error('NanoHost fixture read: missing');
   const result = await owner.readSnapshot('nanohost.backend-session', { attemptId });
-  if (result.state !== 'ready') {
-    const reason = result.state === 'unavailable' ? result.reason : result.state;
-    throw new Error(`NanoHost fixture read: ${reason}`);
+  switch (result.state) {
+    case 'ready':
+      return result.value;
+    case 'unavailable':
+      throw new Error(`NanoHost fixture read: ${result.reason}`);
+    default: {
+      const state: never = result.state;
+      throw new Error(`NanoHost fixture read: ${String(state)}`);
+    }
   }
-  return result.value;
 }
 
 /**
@@ -122,16 +133,9 @@ export function admittedTestNanoHostRead(coreDb: Pick<CoreDb, 'dataRoot'>) {
   };
 }
 
-/** Counts durable NanoHost object blobs through the named snapshot. The query is not admitted yet. */
-export async function countAdmittedTestNanoHostObjectBlobs(coreDb: CoreDb): Promise<number> {
-  const owner = currentAdmittedTestNanoHostOwner(coreDb);
-  if (!owner) throw new Error('NanoHost fixture read: missing');
-  const result = await owner.readSnapshot('nanohost.object-blob-count', {});
-  if (result.state !== 'ready') {
-    const reason = result.state === 'unavailable' ? result.reason : result.state;
-    throw new Error(`NanoHost fixture read: ${reason}`);
-  }
-  return result.value;
+/** Object-blob rows belong to Core. Count them when the test-only row-read seam is posted. */
+export function countAdmittedTestNanoHostObjectBlobs(_coreDb: CoreDb): Promise<number> {
+  return Promise.reject(new Error('Core object-blob rows wait for the test-only row-read seam.'));
 }
 
 /**
@@ -154,8 +158,11 @@ export async function readAdmittedTestNanoHostSettled<Value>(
         throw new Error('NanoHost fixture read requires a named snapshot.');
       }
       if (attempt >= 1000) {
-        const reason = ready.state === 'unavailable' ? ready.reason : ready.state;
-        throw new Error(`NanoHost fixture read: ${reason}`);
+        if (ready.state === 'unavailable') {
+          throw new Error(`NanoHost fixture read: ${ready.reason}`);
+        }
+        const state: never = ready.state;
+        throw new Error(`NanoHost fixture read: ${String(state)}`);
       }
     } else if (attempt >= 1000) {
       throw new Error('NanoHost fixture read: missing');
