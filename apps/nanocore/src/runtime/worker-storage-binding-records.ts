@@ -377,7 +377,15 @@ export function authorizeAttachedWorkerStorageReplacement(
     readonly sandboxBindingRef: string;
   }
 ): WorkerStorageBinding {
-  const binding = requireWorkerStorageBinding(owner, input.storageRef);
+  return authorizeReplacementSnapshot(requireWorkerStorageBinding(owner, input.storageRef), input);
+}
+
+/** Use only a verified selection snapshot. Contributor authorization stays in the calling process. */
+export function authorizeReplacementSnapshot(
+  binding: WorkerStorageBinding,
+  input: Parameters<typeof authorizeAttachedWorkerStorageReplacement>[1]
+): WorkerStorageBinding {
+  if (binding.storageRef !== input.storageRef) throw revisionConflict();
   assertAdmission(binding, { ...input, layout: binding.layout });
   if (binding.revision !== input.expectedRevision) throw revisionConflict();
   if (
@@ -1128,7 +1136,11 @@ function requireWorkerStorageBinding(
 }
 
 /** Applies all current deterministic reuse gates to one explicit choice. */
-function assertSelectable(binding: WorkerStorageBinding, input: WorkerStorageSelectionInput): void {
+export function assertSelectable(
+  binding: WorkerStorageBinding,
+  input: WorkerStorageSelectionInput
+): void {
+  if (binding.storageRef !== input.storageRef) throw revisionConflict();
   assertAdmission(binding, input);
   if (binding.revision !== input.expectedRevision) throw revisionConflict();
   if (

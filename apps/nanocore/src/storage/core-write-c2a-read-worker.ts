@@ -60,8 +60,11 @@ import {
   inspectNanoHostHarnessContinuity,
   readConsumedNanoHostHarnessResult,
   readIdleSandboxHarnesses,
+  readNanoHostHarnessCloseReceiver,
   readNanoHostPreBindCensus,
   readNanoHostThreadHandleLaunch,
+  readUnboundNanoHostRetiredResident,
+  readWarmClosingParticipant,
 } from '../runtime/nanohost-harness-records.js';
 import { readPriorEpochQualification } from '../runtime/nanohost-prior-epoch.js';
 import {
@@ -72,6 +75,8 @@ import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
+  matchesNanoHostSandboxBindingIncarnation,
+  readNanoHostCreatorForMember,
   readNanoHostCreatorForSession,
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
@@ -228,6 +233,70 @@ const userQueries = {
   },
 } as const;
 const localOwnerQueries = {
+  'nanohost.harness-close-drain': (
+    sqlite: Database.Database,
+    incarnation: string,
+    binding: string,
+    targetId: string,
+    epoch: string,
+    claimedAt: string,
+    instanceId: string,
+    harnessRef: string
+  ) => ({
+    target: getNanoHostRuntimeTarget({ sqlite }, targetId),
+    matches: !!sqlite
+      .prepare(`SELECT 1 FROM sandbox_runtime_records s
+          JOIN harness_instance_records h ON h.sandbox_runtime_id=s.sandbox_runtime_id
+          WHERE s.sandbox_runtime_id=? AND s.sandbox_binding_ref=? AND s.runtime_target_id=?
+          AND s.origin_physical_epoch=? AND s.updated_at=? AND s.drain_state='draining'
+          AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
+          AND h.harness_instance_id=? AND h.harness_binding_ref=? AND h.lifecycle_state='open'
+          AND h.drain_state='draining' AND h.active_turn_count=0`)
+      .get(incarnation, binding, targetId, epoch, claimedAt, instanceId, harnessRef),
+  }),
+  'nanohost.member-creator': (
+    sqlite: Database.Database,
+    backendSessionId: string,
+    attemptId: string
+  ) => readNanoHostCreatorForMember({ sqlite }, backendSessionId, attemptId),
+  'nanohost.backend-epoch': (sqlite: Database.Database, targetId: string, attemptId: string) => ({
+    session: getWorkerBackendSession({ sqlite }, attemptId),
+    target: getNanoHostRuntimeTarget({ sqlite }, targetId),
+  }),
+  'nanohost.original-placement': (
+    sqlite: Database.Database,
+    input: Parameters<typeof readNanoHostOriginalPlacementForSandbox>[1]
+  ) => readNanoHostOriginalPlacementForSandbox({ sqlite }, input),
+  'nanohost.matches-incarnation': (
+    sqlite: Database.Database,
+    bindingRef: string,
+    backendSessionId: string
+  ) => matchesNanoHostSandboxBindingIncarnation({ sqlite }, bindingRef, backendSessionId),
+  'nanohost.retired-resident': (
+    sqlite: Database.Database,
+    bindingRef: string,
+    workspaceId: string
+  ) => readUnboundNanoHostRetiredResident({ sqlite }, bindingRef, workspaceId),
+  'nanohost.prebind-census': (
+    sqlite: Database.Database,
+    input: Parameters<typeof readNanoHostPreBindCensus>[1]
+  ) => readNanoHostPreBindCensus({ sqlite }, input),
+  'nanohost.retained-harness': (
+    sqlite: Database.Database,
+    sandboxKey: string,
+    harnessKey: string
+  ) =>
+    !!sqlite
+      .prepare(`SELECT 1 FROM sandbox_runtime_records s
+           JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
+           WHERE s.sandbox_compatibility_key = ? AND h.harness_compatibility_key = ?
+             AND s.lifecycle_state <> 'stopped'`)
+      .get(sandboxKey, harnessKey),
+  'nanohost.warm-closing': (
+    sqlite: Database.Database,
+    instanceId: string,
+    body: Parameters<typeof readWarmClosingParticipant>[2]
+  ) => readWarmClosingParticipant({ sqlite }, instanceId, body),
   'nanohost.control-omission': (
     sqlite: Database.Database,
     input: Parameters<typeof matchesAcceptedWorkerControlSequence>[1]
@@ -727,6 +796,10 @@ const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries =
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-close-receiver': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readNanoHostHarnessCloseReceiver>[1]
+  ) => readNanoHostHarnessCloseReceiver(core, input, { sqlite }),
   'nanohost.core-freeze-obstructions': (
     { core, sqlite }: NativeCorePair,
     workspaceId: string,
