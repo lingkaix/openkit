@@ -70,6 +70,7 @@ import {
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
 import { readWorkerControlDuplicateReceipt } from '../runtime/worker-control-final-status.js';
 import type { WorkerControlLineage } from '../runtime/worker-control-gateway.js';
+import { planWorkerControlRestore } from '../runtime/worker-control-rebuild.js';
 import { listWorkerControlAcceptedEvents } from '../runtime/worker-control-records.js';
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { matchesAcceptedWorkerControlSequence } from '../runtime/worker-control-sequences.js';
@@ -178,6 +179,7 @@ import {
   readThreadReadReceiptByteSize,
 } from './thread-read-membership-native.js';
 import { readWorkerFinalEvidenceOrNull } from './worker-control-final-status-codecs.js';
+import { AgentEnvironmentSnapshotReadError } from './workspace-file-records.js';
 
 /** Only this worker can associate an owner query with an executable reader. */
 function requireIdleEvidence<Value>(
@@ -698,6 +700,8 @@ const ownerQueries: typeof localOwnerQueries & typeof serverWorkProductQueries =
 
 type NativeCorePair = { core: CoreDb; sqlite: Database.Database };
 const pairedQueries = {
+  'nanohost.core-control-restore': ({ core, sqlite }: NativeCorePair) =>
+    planWorkerControlRestore(core, { sqlite }),
   'nanohost.core-residents': ({ core, sqlite }: NativeCorePair, workspaceId: string) => {
     const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation;
     if (!generation) throw new Error('Worker generation is unavailable.');
@@ -1417,6 +1421,42 @@ function executeSnapshot(
         readerGeneration,
         value: containmentDelete(bindWorkspaceSqlite(sqlite, root, workspaceId), params),
       })
+    );
+  }
+  if (request.queryName === 'workspace.control-package') {
+    const params = request.params as CoreWriteReadQueryMap['workspace.control-package']['params'];
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        if (
+          !opening.dataRoot ||
+          opening.path !== workspaceDbPath(opening.dataRoot, params.workspaceId)
+        )
+          return {
+            state: 'failed-verification' as const,
+            reason: 'Invalid Worker restore Workspace.',
+          };
+        const db = bindWorkspaceSqlite(sqlite, opening.dataRoot, params.workspaceId);
+        let value: CoreWriteReadQueryMap['workspace.control-package']['result'];
+        try {
+          value = requireAgentEnvironmentPackageSnapshot(
+            db,
+            params.workspaceId,
+            params.snapshotId
+          ).snapshot;
+        } catch (error) {
+          if (!(error instanceof AgentEnvironmentSnapshotReadError)) throw error;
+          value = null;
+        }
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value,
+        };
+      }
     );
   }
   if (request.queryName === 'workspace.release-steps') {

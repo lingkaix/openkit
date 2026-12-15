@@ -699,6 +699,9 @@ export function createDefaultWorkerControlGateway(
     }
   };
   const gateway = new WorkerControlGateway({
+    hydrate: async (target) =>
+      (await rebuildWorkerControlGatewaySessions(coreDb, target, owner.readSnapshot)).state ===
+      'ready',
     ...(onFinalStatusCommitted ? { onFinalStatusCommitted } : {}),
     ...(onObservationStop ? { onObservationStop } : {}),
     readObservationOmission(input) {
@@ -805,8 +808,7 @@ export function createDefaultWorkerControlGateway(
       return binding.value;
     },
   });
-  const hydration = rebuildWorkerControlGatewaySessions(coreDb, gateway, owner.read);
-  return hydration.state === 'ready' ? gateway : new HeldWorkerControlGateway();
+  return gateway;
 }
 
 // Route-token registration is local. Publishing a Worker observation still needs its deciding writer.

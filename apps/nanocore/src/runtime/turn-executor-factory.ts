@@ -2955,6 +2955,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async prepareHarnessContinuity(
     input: WorkerGovernanceHarnessContinuityInput
   ): Promise<WorkerGovernanceHarnessContinuityDisposition> {
+    await this.workerControlGateway?.waitForRestore();
     const requireAdmission = () => {
       // Same boot hold as the capacity inspection: refuse before any launch effect exists.
       if (this.workerControlGateway?.restoreHeld())
@@ -4770,6 +4771,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async inspectMaterializationCapacity(
     environmentPackage: AgentEnvironmentPackagePreview
   ): Promise<'available' | 'capacity-saturated'> {
+    await this.workerControlGateway?.waitForRestore();
     // A held Worker Control restore can only refuse registration. Report the existing unavailable
     // result here, before any dispatch commit, Workspace intent or Sandbox effect exists to unwind.
     if (this.workerControlGateway?.restoreHeld()) return 'capacity-saturated';

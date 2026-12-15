@@ -280,6 +280,7 @@ export interface WorkerControlSessionRestoreInput {
  * Options for constructing a worker control gateway.
  */
 export interface WorkerControlGatewayOptions {
+  readonly hydrate?: (gateway: WorkerControlGateway) => Promise<boolean>;
   /** Optional deterministic token generator for tests. */
   createToken?: () => string;
   /** Optional deterministic inference-token generator for tests. */
@@ -595,6 +596,8 @@ export class WorkerControlGateway {
    *
    * @param options Optional deterministic hooks for tests.
    */
+  private readonly hydration: Promise<void> | undefined;
+  private held = false;
   public constructor(options: WorkerControlGatewayOptions = {}) {
     this.authorizeReconnectHeartbeat = options.authorizeReconnectHeartbeat;
     this.createToken = options.createToken ?? createRandomToken;
@@ -619,6 +622,17 @@ export class WorkerControlGateway {
     this.runFinalStatusTransaction = options.runFinalStatusTransaction ?? null;
     this.runHeartbeatTransaction = options.runHeartbeatTransaction ?? null;
     this.sequenceRecorder = options.sequenceRecorder ?? null;
+    if (options.hydrate) {
+      this.held = true;
+      this.hydration = options.hydrate(this).then(
+        (ready) => {
+          this.held = !ready;
+        },
+        () => {
+          this.held = true;
+        }
+      );
+    }
   }
 
   /**
@@ -631,6 +645,12 @@ export class WorkerControlGateway {
     environmentPackage: AgentEnvironmentPackage,
     options: WorkerControlRegistrationOptions = {}
   ): WorkerControlRegistration {
+    if (this.restoreHeld())
+      throw new WorkerControlGatewayError(
+        'worker_observation_storage_unavailable',
+        'Worker Control restore is held.',
+        503
+      );
     const suppliedTokenCount = [
       options.workerControlToken,
       options.workerInferenceToken,
@@ -733,7 +753,12 @@ export class WorkerControlGateway {
 
   /** True only while boot holds Worker Control restore: new Worker admission must refuse early. */
   public restoreHeld(): boolean {
-    return false;
+    return this.held;
+  }
+
+  /** Wait for the entire original plan, never a partially visible session set. */
+  public async waitForRestore(): Promise<void> {
+    await this.hydration;
   }
 
   /** Checks every planned restore before changing the live session registry. */
