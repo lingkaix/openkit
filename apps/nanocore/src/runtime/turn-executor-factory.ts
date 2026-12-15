@@ -1364,18 +1364,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const owner = this.nanoHostOwner;
     const write = this.writeStorageAttachment;
     if (owner.state !== 'ready' || !write) return this.unavailableNanoHostRuntime();
-    const observed = await owner.value.readSnapshot('nanohost.runtime-target', {
-      targetId: requireNanoHostRuntimeTargetId(identity),
-    });
+    const observed = await owner.value.readSnapshot('nanohost.core-placement-target', [
+      attemptId,
+      requireNanoHostRuntimeTargetId(identity),
+    ]);
     if (observed.state !== 'ready') return this.unavailableNanoHostRuntime();
-    const target = observed.value;
+    const { target, attempt: original } = observed.value;
     if (
       !target?.ready ||
       target.deploymentId !== identity.deploymentId ||
       target.physicalEpoch !== physicalEpoch
     )
       return this.unavailableNanoHostRuntime();
-    const original = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+
     const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
     return {
       attemptId,
@@ -4912,22 +4913,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** An unresolved image-only preparation retains its own scope and holds no Sandbox slot. */
   private async holdsSandboxSlot(attemptId: string): Promise<boolean> {
     if (this.isRestartHeld?.(attemptId)) return true;
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-    if (
-      attempt.phase !== 'closing' ||
-      attempt.disposition !== 'unknown' ||
-      attempt.deadline !== null
-    )
-      return true;
+    const attempt = await this.observations.snapshot('nanohost.core-slot-candidate', [attemptId]);
+    if (!attempt || this.isRestartHeld?.(attemptId)) return true;
     const held = await this.observations.snapshot('nanohost.core-workspace-slot', [
       attempt.workspaceId,
       attempt,
     ]);
-    return (
-      held ||
-      !!this.isRestartHeld?.(attemptId) ||
-      !isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(this.coreDb, attemptId))
-    );
+    return held || !!this.isRestartHeld?.(attemptId);
   }
 
   /** A closed handle can leave a Closing participant awaiting whole Stop. */
@@ -6327,16 +6319,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             .map(({ target, volumeRef }) => ({ target, volumeRef })),
         },
       };
-      const target = await this.observations.snapshot('nanohost.runtime-target', {
-        targetId: identity.runtimeTargetId,
-      });
+      const { target, attempt: createAttempt } = await this.observations.snapshot(
+        'nanohost.core-placement-target',
+        [attemptId, identity.runtimeTargetId]
+      );
       if (
         !target?.ready ||
         target.deploymentId !== identity.deploymentId ||
         target.physicalEpoch !== originPhysicalEpoch
       )
         throw new Error('NanoHost Create lacks original readiness.');
-      const createAttempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+
       const createRequest = createNanoHostEffectRequest(
         identity,
         attemptId,
@@ -7253,16 +7246,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async requireHarnessLoginSession(
     context: HarnessLoginContext
   ): Promise<NanoHostBackendTurnSession> {
+    const session = this.requireSession(context.packageSnapshotId);
+    const original: HarnessLoginContext = {
+      workspaceId: context.workspaceId,
+      threadId: context.threadId,
+      launchId: context.launchId,
+      harnessHandleId: context.harnessHandleId,
+      packageSnapshotId: context.packageSnapshotId,
+      turnId: context.turnId,
+      leaseId: context.leaseId,
+      turnSequence: context.turnSequence,
+      runtimeTargetId: context.runtimeTargetId,
+      physicalEpoch: context.physicalEpoch,
+      connectionGeneration: context.connectionGeneration,
+    };
+    const deadline = await this.observations.snapshot('nanohost.core-login-session', [original]);
     if (
-      !(await this.observations.snapshot('nanohost.core-login-binding', [
-        context,
-        new Date().toISOString(),
-      ]))
+      !deadline ||
+      !isDeepStrictEqual(original, context) ||
+      this.sessions.get(original.packageSnapshotId) !== session
     )
       throw new Error('Native Login consumer binding is unavailable.');
-    const session = this.requireSession(context.packageSnapshotId);
     const scope = session.environmentPackage.scope;
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
     if (
       !this.supportsHarnessLogin() ||
       session.environmentPackage.schemaVersion !== 1 ||
@@ -7276,16 +7281,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       session.harnessHandleId !== context.harnessHandleId ||
       session.identity.runtimeTargetId !== context.runtimeTargetId ||
       session.attemptId !== context.leaseId ||
-      attempt.phase !== 'open' ||
-      attempt.inputRef !== context.packageSnapshotId ||
-      attempt.deadline === null ||
-      Date.parse(attempt.deadline) <= Date.now() ||
+      !(Date.parse(deadline) > Date.now()) ||
       session.turnStopSettlement
     )
       throw new Error('Native Login consumer is unavailable.');
-    await this.requireCurrentBackendPhysicalEpoch(session.identity, context.physicalEpoch);
-    if (this.sessions.get(context.packageSnapshotId) !== session || session.turnStopSettlement)
-      throw new Error('Native Login consumer is unavailable.');
+
     return session;
   }
 
@@ -8421,10 +8421,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !lease.deadline ||
         lease.deadline <= now ||
         lease.heartbeatDeadline <= now ||
-        !isDeepStrictEqual(
-          lease.attempt,
-          requireSchedulerExecutionAttempt(this.coreDb, session.attemptId)
-        )
+        lease.attemptId !== session.attemptId
       )
         throw new OperationError(
           'turn_not_active',
@@ -9932,7 +9929,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const currentPhysicalEpoch = value.receiptPhysicalEpoch;
         if (!outcome.success || typeof currentPhysicalEpoch !== 'string')
           throw new Error('NanoHost Create receipt is invalid.');
-        const current = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+        const { attempt: current } = await this.observations.snapshot(
+          'nanohost.core-placement-target',
+          [attemptId, identity.runtimeTargetId]
+        );
         const proof = await this.observations.snapshot('nanohost.core-workspace-create-proof', [
           current.workspaceId,
           current,
@@ -9940,8 +9940,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           currentPhysicalEpoch,
           'observe',
         ]);
-        if (!isDeepStrictEqual(current, requireSchedulerExecutionAttempt(this.coreDb, attemptId)))
-          throw new Error('NanoHost Create receipt execution authority changed.');
+
         const subject = proof?.subject;
         if (
           !subject ||

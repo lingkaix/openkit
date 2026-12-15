@@ -1626,6 +1626,22 @@ const pairedQueries = {
     const id = packageAttemptId(core, snapshotId);
     return id ? fixedEffectAttempt(core, id) : null;
   },
+  'nanohost.core-placement-target': (
+    { core, sqlite }: NativeCorePair,
+    attemptId: string,
+    targetId: string
+  ) => ({
+    attempt: requireSchedulerExecutionAttempt(core, attemptId),
+    target: getNanoHostRuntimeTarget({ sqlite }, targetId),
+  }),
+  'nanohost.core-slot-candidate': ({ core }: NativeCorePair, attemptId: string) => {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    return attempt.phase === 'closing' &&
+      attempt.disposition === 'unknown' &&
+      attempt.deadline === null
+      ? attempt
+      : null;
+  },
   'nanohost.core-backend-epoch': (
     { core, sqlite }: NativeCorePair,
     targetId: string,
@@ -2477,6 +2493,28 @@ const pairedQueries = {
       }),
     };
   },
+  'nanohost.core-login-session': (
+    { core, sqlite }: NativeCorePair,
+    input: Parameters<typeof readHarnessLoginBinding>[2]
+  ) => {
+    if (
+      !readHarnessLoginBinding(core, sqlite, input, new Date().toISOString()) ||
+      packageAttemptId(core, input.packageSnapshotId) !== input.leaseId
+    )
+      return null;
+    const anchor = getWorkerBackendSession({ sqlite }, input.leaseId);
+    if (
+      !anchor ||
+      anchor.packageSnapshotId !== input.packageSnapshotId ||
+      anchor.runtimeTargetId !== input.runtimeTargetId ||
+      anchor.originPhysicalEpoch !== input.physicalEpoch
+    )
+      return null;
+    const attempt = fixedEffectAttempt(core, input.leaseId);
+    return attempt.phase === 'open' && attempt.inputRef === input.packageSnapshotId
+      ? attempt.deadline
+      : null;
+  },
   'nanohost.core-login-binding': (
     { core, sqlite }: NativeCorePair,
     input: Parameters<typeof readHarnessLoginBinding>[2],
@@ -2664,7 +2702,7 @@ const pairedQueries = {
     )
       return null;
     return {
-      attempt,
+      attemptId: attempt.attemptId,
       heartbeatDeadline: native.proof.heartbeatDeadline,
       deadline: native.attempt.deadline,
     };
