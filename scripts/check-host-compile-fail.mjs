@@ -51,9 +51,15 @@ function check(caller, test, source, errors) {
   }
 }
 
-function probe(file, test, caller) {
+function probe(file, test, caller, after) {
   let source = readFileSync(join(app, 'compile-fail', file), 'utf8');
-  if (caller === sandbox || caller === image) {
+  if (after) {
+    // Use the receiver in scope in the shipping caller, not a synthetic type.
+    const original = readFileSync(join(cwd, caller), 'utf8');
+    const parts = original.split(after);
+    if (parts.length !== 2) throw new Error(`expected one insertion site for ${file}`);
+    source = `${parts[0]}${after}\n${source}\n${parts[1]}`;
+  } else if (caller === sandbox || caller === image) {
     // Check the receiver and handle selected by dispatch even if their types change.
     const original = readFileSync(join(app, caller), 'utf8');
     const entry = caller === sandbox ? 'run_stop_attempt' : 'run_image_acquire_attempt';
@@ -104,6 +110,7 @@ try {
     symlinkSync(resolve(app, path), resolve(cwd, path));
   const main = join(cwd, 'src/main.rs');
   writeFileSync(main, '\n#[allow(dead_code)]\nmod host_caller;\n', { flag: 'a' });
+  writeFileSync(join(cwd, sibling), '');
   if (!base) {
     writeFileSync(join(cwd, 'src/workers/mod.rs'), '\n#[allow(dead_code)]\nmod host_caller;\n', {
       flag: 'a',
@@ -122,17 +129,25 @@ try {
       ['stop.rs', false, sandbox],
       ['unwind-callback.rs', false, image],
       ['unwind-callback.rs', false, sandbox],
-      ['stop-unwind.rs', false, sandbox]
+      ['stop-unwind.rs', false, sandbox],
+      [
+        'pre-admission.rs',
+        false,
+        'src/main.rs',
+        'let authority = session_inputs.rendezvous_url.as_str();',
+      ],
+      ['image-sender.rs', false, image, 'let sender = self.sender.clone();']
     );
   }
-  for (const [file, test, caller] of cases) {
+  for (const [file, test, caller, after] of cases) {
+    const path = join(cwd, caller);
+    const original = readFileSync(path);
     try {
-      probe(file, test, caller);
+      probe(file, test, caller, after);
     } catch (error) {
       failures.push(new Error(`${file} (${caller})`, { cause: error }));
     } finally {
-      const original = caller === sandbox || caller === image ? readFileSync(join(app, caller)) : '';
-      writeFileSync(join(cwd, caller), original);
+      writeFileSync(path, original);
     }
   }
   if (failures.length) throw new AggregateError(failures, 'Host caller checks failed');

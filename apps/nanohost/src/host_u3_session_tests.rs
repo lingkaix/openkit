@@ -407,3 +407,154 @@ async fn r2_04_business_end_seals_routes_and_worker_bytes_but_drains_admitted() 
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_review_end_before_readiness_wait() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("end-before-wait");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (_writer_guard, writer) = points::arm_readiness_write_before_record();
+    let (_wait_guard, wait) = points::arm_readiness_write_before_wait();
+    driving(&mut host, async {
+        timeout(LIMIT, wait.wait_arrived()).await.expect("before first wait");
+        timeout(LIMIT, writer.wait_arrived()).await.expect("ACK writer");
+        assert_eq!(points::outer_session_reconnect_decision_count(), 0);
+        peer.first_connection.get().unwrap().abort();
+        until(|| points::h2_driver_exit_count() == 1).await;
+        // No subscriber was present at end. Keep the local write pending while
+        // the driver resumes, then distinguish restart from successor dial.
+        let start = points::completed_ticks();
+        wait.release();
+        sleep(Duration::from_millis(1050)).await;
+        let ticks = points::completed_ticks() - start;
+        let restarts = points::outer_session_reconnect_decision_count();
+        let dials = peer.dials.lock().unwrap().len();
+        writer.release();
+        until(|| points::outer_session_reconnect_decision_count() > 0).await;
+        until(|| peer.seen().iter().any(|e| e.connection == 1 && e.path == EXCHANGE)).await;
+        let published = points::observed_session_connected_generations();
+        assert_eq!(
+            (restarts, dials, published),
+            (1, 1, vec![2]),
+            "H2 ended before first wait; ACK writer held 1050 ms, ticks={ticks}; restarted after release"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r2_04_review_end_between_waits() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("end-between-waits");
+    let coordinator = witness_coordinator(&receipt_root(&dir.0), &dir.0);
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let inputs = crate::tests::loopback_session_inputs(&dir.0, &peer.url);
+    let socket = tokio::net::TcpStream::connect(peer.url.strip_prefix("http://").unwrap())
+        .await
+        .unwrap();
+    let session = crate::session::EstablishedOuterSession::establish(
+        socket,
+        &peer.url,
+        &inputs.selection_context,
+        &crate::session::CredentialPresentationOutcome::Presented {
+            slot: crate::exec_core::CredentialSlot::A,
+            token_id: "admission-fixture".into(),
+            secret: "okt_FAKE_4930".into(),
+        },
+        None,
+        (
+            coordinator.physical_epoch(),
+            &"a".repeat(64),
+            tokio::time::Instant::now() + LIMIT,
+            None,
+            || Ok(None),
+        ),
+    )
+    .await
+    .unwrap();
+    // Drop a pending wait as the production select does when a tick wins.
+    assert!(timeout(Duration::from_millis(5), session.wait_closed()).await.is_err());
+    peer.first_connection.get().unwrap().abort();
+    until(|| points::h2_driver_exit_count() == 1).await;
+    assert!(session.is_closed());
+    timeout(Duration::from_millis(150), session.wait_closed())
+        .await
+        .expect("next wait missed completed H2 end");
+}
+
+fn monitored_child(coordinator: &mut EpochCoordinator, root: &Path) -> std::process::ChildStdin {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    coordinator.fixture_invalidation_reports_with_members(root, root.join("fence-started"), vec![child]);
+    input
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_review_member_end_during_drain() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("member-during-drain");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let child = monitored_child(&mut coordinator, &dir.0);
+    let signal = coordinator.member_failure_signal();
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (guard, drain) = points::arm_pre_connect_drain();
+    let observer = tokio::spawn(async move {
+        let _guard = guard;
+        timeout(LIMIT, drain.wait_arrived()).await.unwrap();
+        assert!(points::observed_session_connected_generations().is_empty());
+        drop(child);
+        timeout(LIMIT, signal.cancelled()).await.expect("monitor saw child exit");
+        drain.release();
+    });
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut()).await.unwrap();
+    observer.await.unwrap();
+    assert!(result.is_err());
+    let published = points::observed_session_connected_generations();
+    assert!(published.is_empty(), "published after member end: {published:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_review_member_end_before_cleanup() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("member-before-cleanup");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let child = monitored_child(&mut coordinator, &dir.0);
+    let peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let (_guard, cleanup) = points::arm_member_monitor_after_fail();
+    let (ended, flag) = driving(&mut host, async {
+        until(|| peer.seen().iter().any(|e| e.path == EXCHANGE)).await;
+        assert_eq!(points::observed_session_connected_generations(), [1]);
+        let flag = points::first_session_liveness_closed_flag().unwrap();
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        drop(child);
+        timeout(LIMIT, cleanup.wait_arrived()).await.expect("member end");
+        until(|| points::member_failure_coordinator_wait_entries() > 0).await;
+        sleep(Duration::from_millis(180)).await;
+        let ended = flag.load(std::sync::atomic::Ordering::SeqCst);
+        cleanup.release();
+        (ended, flag)
+    })
+    .await;
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut()).await.unwrap();
+    assert!(result.is_err());
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(ended, "still live at 180 ms, ended only after member cleanup");
+}
