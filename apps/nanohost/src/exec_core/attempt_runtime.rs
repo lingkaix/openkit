@@ -735,6 +735,11 @@ impl AttemptHandle {
         let label_worker = label.clone();
         let job = move || {
             #[cfg(test)]
+            let _return_guard =
+                super::test_points::BlockingLabelReturnGuard::new(label_worker.clone());
+            #[cfg(test)]
+            super::test_points::hit_blocking_label_before_claim_blocking(&label_worker);
+            #[cfg(test)]
             if is_metadata {
                 super::test_points::hit_worker_metadata_dispatch_blocking();
             }
@@ -776,7 +781,13 @@ impl AttemptHandle {
             if is_metadata {
                 super::test_points::record_worker_metadata_started();
             }
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            #[cfg(test)]
+            let label_entry = label_worker.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                #[cfg(test)]
+                super::test_points::hit_blocking_label_callback_entry_blocking(&label_entry);
+                f()
+            }));
             let ticket = ticket_slot_worker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -810,6 +821,8 @@ impl AttemptHandle {
                 super::test_points::record_blocking_job_queued();
             }
         }
+        #[cfg(test)]
+        super::test_points::record_blocking_label_queued(&label);
 
         let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, BlockingError>>,
                             label: String| async move {
@@ -1362,17 +1375,21 @@ impl AttemptRuntime {
                 let rx_worker = Arc::clone(&rx);
                 let _ = std::thread::Builder::new()
                     .name(format!("nanohost-release-worker-{idx}"))
-                    .spawn(move || loop {
-                        let job = {
-                            let guard = rx_worker
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.recv()
-                        };
-                        let Ok(job) = job else {
-                            break;
-                        };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    .spawn(move || {
+                        #[cfg(test)]
+                        super::test_points::hit_release_worker_startup_blocking();
+                        loop {
+                            let job = {
+                                let guard = rx_worker
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.recv()
+                            };
+                            let Ok(job) = job else {
+                                break;
+                            };
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
                     });
             }
             tx

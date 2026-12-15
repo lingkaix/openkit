@@ -112,6 +112,44 @@ impl PauseController {
         self.inner.arrived.load(Ordering::SeqCst)
     }
 
+    /// Waits synchronously until at least `count` callers have arrived, or `timeout` elapses.
+    pub(crate) fn wait_arrived_count_blocking(&self, count: usize, timeout: Duration) -> bool {
+        let mut arrived = self
+            .inner
+            .sync_arrived_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + timeout;
+        while *arrived < count {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .inner
+                .sync_arrived_cv
+                .wait_timeout(arrived, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            arrived = next;
+            if res.timed_out() && *arrived < count {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Waits asynchronously until at least `count` callers arrive at this pause point.
+    pub(crate) async fn wait_arrived_count(&self, count: usize) {
+        loop {
+            let notified = self.inner.async_arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.arrived.load(Ordering::SeqCst) >= count {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Waits asynchronously until at least one caller arrives at this pause point.
     pub(crate) async fn wait_arrived(&self) {
         loop {
@@ -794,4 +832,240 @@ pub(crate) fn secret_zero_now_try_lock_count() -> usize {
 
 pub(crate) fn reset_secret_zero_now_try_lock_count() {
     SECRET_ZERO_NOW_TRY_LOCKS.with(|c| c.set(0));
+}
+
+// === 16. R2-3 claim-vs-withdrawal points (release worker startup + per-label blocking lifecycle) ===
+
+static RELEASE_WORKER_STARTUP_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static BLOCKING_LABEL_BEFORE_CLAIM_SLOTS: OnceLock<
+    Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>,
+> = OnceLock::new();
+static BLOCKING_LABEL_CALLBACK_ENTRY_SLOTS: OnceLock<
+    Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>,
+> = OnceLock::new();
+
+#[derive(Default)]
+struct BlockingLabelCounters {
+    queued: std::collections::BTreeMap<String, usize>,
+    returned: std::collections::BTreeMap<String, usize>,
+    callback_entered: std::collections::BTreeMap<String, usize>,
+}
+
+static BLOCKING_LABEL_COUNTERS: OnceLock<(Mutex<BlockingLabelCounters>, Condvar)> = OnceLock::new();
+
+fn blocking_label_counters() -> &'static (Mutex<BlockingLabelCounters>, Condvar) {
+    BLOCKING_LABEL_COUNTERS.get_or_init(|| (Mutex::new(BlockingLabelCounters::default()), Condvar::new()))
+}
+
+pub(crate) struct LabelPauseGuard {
+    map: &'static OnceLock<Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>>,
+    label: String,
+    inner: Arc<PauseInner>,
+}
+
+impl Drop for LabelPauseGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = self.map.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.label)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+            {
+                guard.remove(&self.label);
+            }
+        }
+        self.inner.release();
+    }
+}
+
+fn arm_label_slot(
+    map: &'static OnceLock<Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>>,
+    label: String,
+) -> (LabelPauseGuard, PauseController) {
+    let inner = Arc::new(PauseInner::new());
+    let lock = map.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.insert(label.clone(), Arc::clone(&inner)) {
+        prev.release();
+    }
+    (
+        LabelPauseGuard {
+            map,
+            label,
+            inner: Arc::clone(&inner),
+        },
+        PauseController { inner },
+    )
+}
+
+fn current_label_slot(
+    map: &'static OnceLock<Mutex<std::collections::BTreeMap<String, Arc<PauseInner>>>>,
+    label: &str,
+) -> Option<Arc<PauseInner>> {
+    map.get()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(label)
+        .cloned()
+}
+
+/// Number of release worker threads spawned by `AttemptRuntime::dispatch_release_blocking` for
+/// `configured_slots` (`configured_slots.max(2)`).
+pub(crate) const fn release_worker_count_for_slots(configured_slots: usize) -> usize {
+    if configured_slots > 2 {
+        configured_slots
+    } else {
+        2
+    }
+}
+
+/// Arms a startup barrier hit by every release worker thread before its first `recv()`.
+pub(crate) fn arm_release_worker_startup() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&RELEASE_WORKER_STARTUP_SLOT))
+}
+
+pub(super) fn hit_release_worker_startup_blocking() {
+    if let Some(p) = current_slot(slot(&RELEASE_WORKER_STARTUP_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Arms a per-label pause inside `run_blocking_cancellable`'s worker closure before permission/claim.
+pub(crate) fn arm_blocking_label_before_claim(
+    label: impl Into<String>,
+) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(&BLOCKING_LABEL_BEFORE_CLAIM_SLOTS, label.into())
+}
+
+pub(super) fn hit_blocking_label_before_claim_blocking(label: &str) {
+    if let Some(p) = current_label_slot(&BLOCKING_LABEL_BEFORE_CLAIM_SLOTS, label) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Arms a per-label pause at the first line inside `catch_unwind` before calling `f()`.
+pub(crate) fn arm_blocking_label_callback_entry(
+    label: impl Into<String>,
+) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(&BLOCKING_LABEL_CALLBACK_ENTRY_SLOTS, label.into())
+}
+
+pub(super) fn hit_blocking_label_callback_entry_blocking(label: &str) {
+    let (lock, cv) = blocking_label_counters();
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.callback_entered.entry(label.to_owned()).or_insert(0) += 1;
+        cv.notify_all();
+    }
+    if let Some(p) = current_label_slot(&BLOCKING_LABEL_CALLBACK_ENTRY_SLOTS, label) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(super) fn record_blocking_label_queued(label: &str) {
+    let (lock, cv) = blocking_label_counters();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard.queued.entry(label.to_owned()).or_insert(0) += 1;
+    cv.notify_all();
+}
+
+pub(super) struct BlockingLabelReturnGuard {
+    label: String,
+}
+
+impl BlockingLabelReturnGuard {
+    pub(super) fn new(label: String) -> Self {
+        Self { label }
+    }
+}
+
+impl Drop for BlockingLabelReturnGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = blocking_label_counters();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.returned.entry(self.label.clone()).or_insert(0) += 1;
+        cv.notify_all();
+    }
+}
+
+pub(crate) fn reset_blocking_label_observations() {
+    let (lock, cv) = blocking_label_counters();
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = BlockingLabelCounters::default();
+    cv.notify_all();
+}
+
+pub(crate) fn blocking_label_queued_count(label: &str) -> usize {
+    let (lock, _) = blocking_label_counters();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queued
+        .get(label)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn blocking_label_returned_count(label: &str) -> usize {
+    let (lock, _) = blocking_label_counters();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .returned
+        .get(label)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn blocking_label_callback_entered_count(label: &str) -> usize {
+    let (lock, _) = blocking_label_counters();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .callback_entered
+        .get(label)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn wait_blocking_label_queued_blocking(
+    label: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    let (lock, cv) = blocking_label_counters();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + timeout;
+    while guard.queued.get(label).copied().unwrap_or(0) < min_count {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        let (next, res) = cv
+            .wait_timeout(guard, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if res.timed_out() && guard.queued.get(label).copied().unwrap_or(0) < min_count {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn wait_blocking_label_returned_blocking(
+    label: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    let (lock, cv) = blocking_label_counters();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + timeout;
+    while guard.returned.get(label).copied().unwrap_or(0) < min_count {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        let (next, res) = cv
+            .wait_timeout(guard, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if res.timed_out() && guard.returned.get(label).copied().unwrap_or(0) < min_count {
+            return false;
+        }
+    }
+    true
 }
