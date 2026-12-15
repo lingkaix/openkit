@@ -409,7 +409,7 @@ it('joins an accepted first User open ACK before physical close and serves the c
   try {
     expect(
       await client.readUserSnapshot(root, FIXTURE_LOCAL_USER_ID, 'user.readiness', [])
-    ).toMatchObject({ state: 'unavailable', reason: 'busy' });
+    ).toEqual({ state: 'unavailable', owner: 'user', reason: 'busy' });
     await nextTurn();
     await Promise.race([worker.observe(path), outcome]);
     expect(Atomics.load(gate, 2), 'physical close while the named User read is outstanding').toBe(
