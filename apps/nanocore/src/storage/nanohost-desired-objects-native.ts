@@ -1285,7 +1285,17 @@ function pruneUnreferencedObjectBlobs(
       LIMIT 1
     `);
     if (!stillReferenced) {
-      orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest)).run();
+      const existingBlob = orm
+        .select({ digest: hostObjectBlobs.digest })
+        .from(hostObjectBlobs)
+        .where(eq(hostObjectBlobs.digest, digest))
+        .get();
+      if (existingBlob) {
+        assertSingleRowApplyMutation(
+          orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest)).run(),
+          `delete host_object_blobs ${digest}`
+        );
+      }
     }
   }
 }
