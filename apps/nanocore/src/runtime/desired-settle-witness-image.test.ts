@@ -248,7 +248,7 @@ function imageSteps(sqlite: { prepare: (q: string) => { pluck: () => { all: () =
     .all();
 }
 
-async function authorizeImage(mode: 'sent' | 'keep' | 'revoke') {
+async function authorizeImage(mode: 'sent' | 'unsent' | 'keep' | 'revoke') {
   const controller = new AbortController();
   const f = await preparationFixture();
   const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
@@ -273,24 +273,26 @@ async function authorizeImage(mode: 'sent' | 'keep' | 'revoke') {
   const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
     const ack = await post(...args);
     const input = args[1] as { kind?: string };
-    if (input.kind === 'image-intent' && mode === 'sent') {
-      published = await exchange.exchange(
-        f.physical,
-        Buffer.from(
-          JSON.stringify({
-            schemaVersion: 1,
-            session: {
-              physicalEpoch: f.target.physicalEpoch,
-              connectionGeneration: 1,
-              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-            },
-            seq: 1,
-            appliedRevision: 0,
-            health: { status: 'healthy', ownerReviewLagMs: 0 },
-            objects: [],
-          })
-        )
-      );
+    if (input.kind === 'image-intent' && (mode === 'sent' || mode === 'unsent')) {
+      if (mode === 'sent') {
+        published = await exchange.exchange(
+          f.physical,
+          Buffer.from(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: f.target.physicalEpoch,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+              },
+              seq: 1,
+              appliedRevision: 0,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [],
+            })
+          )
+        );
+      }
       exposure = f.db.sqlite
         .prepare('SELECT ever_contacted FROM host_desired_objects WHERE object_id = ?')
         .pluck()
@@ -379,6 +381,21 @@ it('S2 a Run listed in a served Sync is never settled cancelled after authorizat
       .prepare('SELECT want,settled_at FROM host_desired_objects WHERE object_id=?')
       .get(objectId)
   ).toEqual({ want: 'absent', settled_at: null });
+  expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
+});
+
+it('S2 abort after intent commit but before emission cancels the bound step without serving Run', async () => {
+  const { res, snapshot, objectId, f, exposure } = await authorizeImage('unsent');
+  expect(exposure).toBe(0);
+  expect(res).toBeInstanceOf(Error);
+  expect.soft(imageSteps(f.db.sqlite)).toEqual(['cancelled']);
+  expect
+    .soft(
+      f.db.sqlite
+        .prepare('SELECT want,settled_at FROM host_desired_objects WHERE object_id=?')
+        .get(objectId)
+    )
+    .toEqual({ want: 'forget', settled_at: expect.any(String) });
   expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
 });
 
