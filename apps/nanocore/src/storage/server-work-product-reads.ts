@@ -10,6 +10,8 @@ import type { NativeProductScope } from './workspace-file-records.js';
 
 type ProductQueryName =
   | keyof typeof serverWorkProductQueries
+  | 'server-work.calls'
+  | 'server-work.usage'
   | 'server-work.staged'
   | 'server-work.observation-binding'
   | 'server-work.observation-cutoff';

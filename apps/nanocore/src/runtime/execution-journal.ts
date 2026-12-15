@@ -1298,6 +1298,22 @@ function endedStep(
 /** Reads the exact completed or failed Workspace/Core occurrence on its current snapshot. */
 export { endedStep as readExecutionJournalEndedStep };
 
+/** Projects ended steps in their stored order on the same snapshot as the supplied root. */
+export function readExecutionJournalEndedSteps(
+  db: CoreDb | WorkspaceDb,
+  root: ExecutionJournalExecution
+) {
+  const { ref } = root;
+  const rows = db.sqlite
+    .prepare(
+      "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
+    )
+    .all(ref.executionId) as { step_id: string }[];
+  return rows.map((row) =>
+    endedStep(db, { execution: ref, stepId: text.parse(row.step_id) }, root)
+  );
+}
+
 /** Reads the original linked inspection projection on the deciding connection without an async boundary. */
 export function readExecutionJournalLinkedInspections(
   db: CoreDb | WorkspaceDb,
@@ -1410,14 +1426,7 @@ export function createExecutionStepJournalReader(
     async readEndedSteps(ref) {
       check(ref);
       const root = readRoot(db, ref);
-      const rows = db.sqlite
-        .prepare(
-          "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
-        )
-        .all(ref.executionId) as { step_id: string }[];
-      return rows.map((row) =>
-        endedStep(db, { execution: ref, stepId: text.parse(row.step_id) }, root)
-      );
+      return readExecutionJournalEndedSteps(db, root);
     },
     async readLinkedInspections(ref) {
       check(ref.execution);

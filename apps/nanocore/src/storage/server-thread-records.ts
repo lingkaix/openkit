@@ -169,10 +169,6 @@ export const serverWorkProductQueries = {
     return history && { history, events: readServerTurnEvents(scope, history.turn) };
   },
   'server-work.turn-admission': readServerTurnAdmission,
-  'server-work.calls': (sqlite: ServerSqlite) =>
-    sqlite.prepare('SELECT * FROM capability_calls ORDER BY started_at, call_id').all(),
-  'server-work.usage': (sqlite: ServerSqlite) =>
-    sqlite.prepare('SELECT * FROM usage_records ORDER BY recorded_at, usage_id').all(),
 } as const;
 
 /** Refuses changes to immutable Item identity and attribution across Server revisions. */

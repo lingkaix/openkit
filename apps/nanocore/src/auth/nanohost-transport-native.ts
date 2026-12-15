@@ -29,6 +29,19 @@ import type {
 
 export { isNanoHostTransportAuditInput } from './nanohost-physical-connections.js';
 
+/** Counts all issuances for the selected identity and deployment in the delivery snapshot. */
+export function readNanoHostIssuanceGeneration(
+  sqlite: Database.Database,
+  token: NanoHostTransportTokenRecord
+): number {
+  const row = sqlite
+    .prepare(
+      'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+    )
+    .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
+  return row.count;
+}
+
 /** Applies one original credential tuple or separate Audit stage in the existing native savepoint. */
 export function applyControlNanoHostTransport(
   coreDb: CoreDb,
