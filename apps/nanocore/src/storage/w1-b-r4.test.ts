@@ -68,17 +68,24 @@ it('[R4 B-F7] a lost execution ref must not erase the still-open acquire obligat
       )
       .run(objectId).changes
   ).toBe(1);
-  await f.request({
+  const wantBefore = f.core.sqlite
+    .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
+    .get(objectId);
+  const result = await f.request({
     kind: 'advance-want',
     targetId: acquireInput.targetId,
     objectId,
     want: 'absent',
     advanceRequestId: 'withdraw-r4',
   });
-  expect({ want: f.object(objectId)?.want, step: step() }).not.toEqual({
-    want: 'forget',
-    step: { state: 'intent' },
-  });
+  expect(result.ok).toBe(false);
+  expect(result.code).toBe('nanohost_object_protocol_fault');
+  expect(step()).toEqual({ state: 'intent' });
+  expect(
+    f.core.sqlite
+      .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
+      .get(objectId)
+  ).toEqual(wantBefore);
 });
 
 it('[R4 B-F8] two incomplete Ready observations cannot authorize a fresh Run', async () => {

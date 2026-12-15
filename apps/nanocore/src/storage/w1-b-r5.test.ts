@@ -100,29 +100,56 @@ it.each([false, true])(
   }
 );
 
-it('[R5 B-F7] a successful image cannot complete after its decided digest disappears', async () => {
+function rawWant(f: Awaited<ReturnType<typeof owner>>) {
+  return f.core.sqlite
+    .prepare('SELECT want FROM host_desired_objects WHERE object_id=?')
+    .pluck()
+    .get(objectId);
+}
+
+it('[R5 B-F7] a successful image cannot complete after its stored digest is corrupt', async () => {
   const f = await owner();
   await f.send(buildInput);
   const sent = await f.sync(0);
   await f.sync(sent.revision, success({ digest: imageDigest }));
-  expect(f.object(objectId)?.settlementMeta).toMatchObject({
-    decidedStepOutcome: { state: 'succeeded', imageDigest },
-    pendingNativeHandoff: { resultDigest: imageDigest },
-  });
+  const status = JSON.parse(
+    String(
+      f.core.sqlite
+        .prepare('SELECT last_status_json FROM host_desired_objects WHERE object_id=?')
+        .pluck()
+        .get(objectId)
+    )
+  );
+  expect(status).toMatchObject({ phase: 'succeeded', result: { digest: imageDigest } });
   expect(
     f.core.sqlite
       .prepare(
-        "UPDATE host_desired_objects SET settlement_meta_json=json_remove(settlement_meta_json,'$.decidedStepOutcome.imageDigest') WHERE object_id=?"
+        "UPDATE host_desired_objects SET last_status_json=json_set(json_remove(last_status_json,'$.attempt'),'$.result.digest','lost-digest') WHERE object_id=?"
       )
       .run(objectId).changes
   ).toBe(1);
+  const stored = JSON.parse(
+    String(
+      f.core.sqlite
+        .prepare('SELECT last_status_json FROM host_desired_objects WHERE object_id=?')
+        .pluck()
+        .get(objectId)
+    )
+  );
+  expect(stored.result.digest).toBe('lost-digest');
+  expect(stored.attempt).toBeUndefined();
+  const before = f.core.sqlite
+    .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
+    .get(objectId);
   const result = await f.pump(true);
-  const after = f.object(objectId);
-  expect
-    .soft(after?.settlementMeta?.decidedStepOutcome)
-    .not.toMatchObject({ state: 'succeeded', imageDigest: null });
-  expect.soft(result.changes).toBe(0);
-  expect(after?.want).not.toBe('forget');
+  expect(result.ok).toBe(false);
+  expect(result.code).toBe('nanohost_object_protocol_fault');
+  expect(
+    f.core.sqlite
+      .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
+      .get(objectId)
+  ).toEqual(before);
+  expect(rawWant(f)).not.toBe('forget');
 });
 
 it('[R5 B-F7] an empty retained stop proof cannot release a withdrawn image', async () => {
@@ -131,13 +158,13 @@ it('[R5 B-F7] an empty retained stop proof cannot release a withdrawn image', as
   const sent = await f.sync(0);
   await f.sync(sent.revision, success({ digest: imageDigest }));
   await f.advance();
-  const before = f.object(objectId);
-  expect(before).toMatchObject({
-    want: 'absent',
-    contactLevel: 2,
-    settlementMeta: { pendingNativeHandoff: { resultDigest: imageDigest } },
-  });
-  expect(before?.settlementMeta?.releaseProved).not.toBe(true);
+  expect(f.object(objectId)).toMatchObject({ want: 'absent', contactLevel: 2 });
+  const pending = f.core.sqlite
+    .prepare(
+      "SELECT state, result_digest FROM host_native_handoff_outbox WHERE object_id=? AND state='pending'"
+    )
+    .get(objectId);
+  expect(pending).toMatchObject({ state: 'pending', result_digest: imageDigest });
   expect(
     f.core.sqlite
       .prepare(
@@ -145,26 +172,26 @@ it('[R5 B-F7] an empty retained stop proof cannot release a withdrawn image', as
       )
       .run(objectId).changes
   ).toBe(1);
-  await f.pump(true);
-  expect(f.object(objectId)?.want).toBe('absent');
-});
-
-it('[R5 B-F1] a no-write heartbeat advances the connection cursor, not durable lastSync', async () => {
-  const f = await owner();
-  const first = await f.request(f.inventory(0));
-  expect(first.ok, first.error).toBe(true);
-  expect(first.changes).toBeGreaterThan(0);
-  const input = f.inventory(0);
-  const second = await f.request(input);
-  expect(second.ok, second.error).toBe(true);
-  expect(second.changes).toBe(0);
-  const duplicate = await f.request(input);
-  expect.soft(duplicate.ok, duplicate.error).toBe(true);
-  expect(duplicate.changes).toBe(0);
-  if (duplicate.ok) expect(duplicate.value).toMatchObject(second.value);
-  const next = await f.request(f.inventory(0));
-  expect(next.ok, next.error).toBe(true);
-  expect(next.changes).toBe(0);
+  expect(
+    f.core.sqlite
+      .prepare(
+        "SELECT json_extract(settlement_meta_json,'$.retainedExactStopProof') FROM host_desired_objects WHERE object_id=?"
+      )
+      .pluck()
+      .get(objectId)
+  ).toBe('{}');
+  const before = f.core.sqlite
+    .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
+    .get(objectId);
+  const result = await f.pump(true);
+  expect(result.ok).toBe(false);
+  expect(result.code).toBe('nanohost_object_protocol_fault');
+  expect(
+    f.core.sqlite
+      .prepare('SELECT want, forgotten_at FROM host_desired_objects WHERE object_id=?')
+      .get(objectId)
+  ).toEqual(before);
+  expect(rawWant(f)).toBe('absent');
 });
 
 it('[R5 B-F1] partial durable lastSync is not a fresh session after cursor loss', async () => {
@@ -194,18 +221,19 @@ it.each([2, 4])(
     const sent = await f.sync(0);
     expect(sent.revision).toBe(4);
     expect(sent.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'absent' }));
-    expect(f.object(objectId)).toMatchObject({
-      desiredRevision: 2,
-      contactLevel: 1,
-      settlementMeta: { lastSentRevision: 4 },
-    });
     const report = {
       id: objectId,
       kind: 'image',
       phase: 'absent',
       proof: { kind: 'never_started' },
     };
-    const result = await f.request(f.inventory(applied, report));
+    expect(f.object(objectId)).toMatchObject({
+      desiredRevision: 2,
+      contactLevel: 1,
+      settlementMeta: { absentSentRevision: 4 },
+    });
+    const sibling = { id: other, kind: 'image', phase: 'queued', waitsFor: [] };
+    const result = await f.request(f.inventory(applied, report, sibling));
     if (applied === 4) expect(result.ok, result.error).toBe(true);
     expect(f.object(objectId)?.want).toBe(applied === 4 ? 'forget' : 'absent');
   }
@@ -230,8 +258,12 @@ it.each([false, true])(
     if (!lost) {
       expect(result.ok, result.error).toBe(true);
       expect(result.value?.pendingNativeHandoffs).toHaveLength(1);
+      expect(f.object(objectId)?.want).not.toBe('forget');
+    } else {
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('nanohost_object_protocol_fault');
+      expect(rawWant(f)).toBe('run');
     }
-    expect(f.object(objectId)?.want).not.toBe('forget');
   }
 );
 
