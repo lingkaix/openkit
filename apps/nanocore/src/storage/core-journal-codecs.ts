@@ -720,6 +720,10 @@ export interface CoreJournalWorkerHooks {
     path: string,
     read: (freshNative: Database.Database) => Value
   ) => Value;
+  readonly verifyPhysicalEpochReplacementFence: (
+    dataRoot: string,
+    input: Parameters<HostDesiredSyncObligationHooks['verifyPhysicalEpochReplacementFence']>[0]
+  ) => boolean;
   readonly readAuthoritativeReadyFacts: (
     dataRoot: string,
     targetId: string

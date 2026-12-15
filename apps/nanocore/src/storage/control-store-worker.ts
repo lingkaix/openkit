@@ -546,6 +546,7 @@ import {
   readNanoHostDesiredObject,
   readNanoHostLastSync,
 } from './nanohost-desired-objects-native.js';
+import { readNanoHostPhysicalEpochHistory } from './nanohost-epoch-invalidation.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
@@ -4899,6 +4900,34 @@ const transactionHandlers: {
     const journalPeers = (native?: Database.Database) => ({
       verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
         .verifyNativeHandoffReceipt,
+      verifyPhysicalEpochReplacementFence(
+        dataRoot: string,
+        input: Parameters<
+          import('./core-journal-codecs.js').CoreJournalWorkerHooks['verifyPhysicalEpochReplacementFence']
+        >[1]
+      ) {
+        const verify = (sqlite: Database.Database) => {
+          const history = readNanoHostPhysicalEpochHistory(sqlite, {
+            deploymentId: input.deploymentId,
+            runtimeTargetId: input.targetId,
+            physicalEpoch: input.originPhysicalEpoch,
+          });
+          return (
+            history?.fencedByEpoch === input.observingPhysicalEpoch &&
+            history.fenceProofRef === input.fenceRef
+          );
+        };
+        if (native) return verify(native);
+        const path = serverStoragePath(dataRoot, 'nanohost');
+        const peer = databases.get('server-owner:' + path);
+        return (
+          !!peer?.identity &&
+          peer.serverOwner === 'nanohost' &&
+          !peer.closing &&
+          !peer.poisoned &&
+          withCurrentPeerRead(path, peer.identity, verify)
+        );
+      },
       readAuthoritativeReadyFacts(dataRoot: string, targetId: string): HostTenureBinding | null {
         const connectionId = owner.activeConnectionByTarget.get(targetId);
         const slot = connectionId ? owner.connectionSlots.get(connectionId) : undefined;

@@ -309,6 +309,10 @@ export function buildCoreHostObligationHooksForJournal(
     settleInspectionResult: callbacks.settleInspectionResult,
     writeAllocationStep: writeExecutionJournalIntent,
     readWorkspaceLifecycle,
+    verifyPhysicalEpochReplacementFence: (input) =>
+      hooks.verifyPhysicalEpochReplacementFence(db.dataRoot, input),
+    // There is no durable operator attestation owner; an asserted reference proves nothing.
+    verifyOperatorFenceAttestation: () => false,
     readAuthoritativeReadyFacts: (targetId: string) =>
       hooks.readAuthoritativeReadyFacts(db.dataRoot, targetId),
     verifyNativeHandoffReceipt: (input) => hooks.verifyNativeHandoffReceipt(db.dataRoot, input),

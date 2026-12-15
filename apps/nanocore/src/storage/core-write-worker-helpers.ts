@@ -1,5 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { MessagePort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
@@ -77,7 +78,10 @@ import {
   matchesNativeSandboxStopReceipt,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import { readHostNativeHandoffOutboxRow } from './nanohost-desired-objects-native.js';
+import {
+  readHostNativeHandoffOutboxRow,
+  readNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';
 
 export const ALWAYS_TRUE = (): true => true;
@@ -1463,7 +1467,11 @@ function verifyCommittedCoreImageAcquireStep(
     LIMIT 1
   `);
   if (!rootRow) return false;
-  if (rootRow.definitionVersion !== CORE_IMAGE_ACQUIRE_DEFINITION || rootRow.phase !== 'closed') {
+  if (
+    rootRow.definitionVersion !== CORE_IMAGE_ACQUIRE_DEFINITION ||
+    (rootRow.phase !== 'closed' &&
+      !(input.expectedOutcome === 'failure' && rootRow.phase === 'closing'))
+  ) {
     return false;
   }
   try {
@@ -1547,7 +1555,24 @@ export function isCoreCommittedImageHandoffValid(
       settlement.requestId,
       'image-prepared'
     );
-    if (outbox === null) return false;
+    if (!outbox || outbox.state !== 'pending') return false;
+    const desired = readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId);
+    if (desired?.kind !== 'image' || !desired.settlementMeta) return false;
+    const meta = desired.settlementMeta;
+    const pending = meta.pendingNativeHandoff;
+    if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return false;
+    const handoff = pending as Record<string, unknown>;
+    if (
+      handoff.handoffKind !== 'image-prepared' ||
+      handoff.originalKey !== outbox.originalKey ||
+      handoff.resultDigest !== outbox.resultDigest ||
+      handoff.acquisitionDecisionDigest !== outbox.projection.acquisitionDecisionDigest ||
+      !isDeepStrictEqual(
+        meta.originalExecutionRef ?? null,
+        outbox.projection.originalExecutionRef ?? null
+      )
+    )
+      return false;
     if (outbox.originalKey !== settlement.requestId || outbox.resultDigest !== expectedDigest) {
       return false;
     }
@@ -1573,7 +1598,12 @@ export function isCoreCommittedImageHandoffValid(
     if (rawRef === undefined || rawRef === null) {
       return proj.acquisitionDecisionDigest === undefined;
     }
-    if (typeof rawRef !== 'object' || Array.isArray(rawRef)) return false;
+    if (
+      settlement.operation !== 'image.acquire' ||
+      typeof rawRef !== 'object' ||
+      Array.isArray(rawRef)
+    )
+      return false;
     const refRecord = rawRef as Record<string, unknown>;
     const refKeys = Object.keys(refRecord).filter((k) => refRecord[k] !== undefined);
     if (
