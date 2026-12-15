@@ -397,14 +397,14 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       const executor = runtime.turnExecutor as unknown as {
         readonly backend: WorkerGovernanceBackend;
       };
-      return () => executor.backend.readThreadHandleLaunch?.(selector);
+      return async () => executor.backend.readThreadHandleLaunch?.(selector);
     };
     const closed = readThreadBinding({
       state: 'unavailable',
       owner: 'nanohost',
       reason: 'disabled',
     });
-    expect(closed).toThrow(expect.objectContaining({ code: 'operation_storage_unavailable' }));
+    await expect(closed()).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
     const readOriginal = readThreadBinding({ state: 'ready', value: owner });
     const harnessInstanceId = 'joined-harness';
     const imageDigest = `sha256:${'a'.repeat(64)}`;
@@ -423,7 +423,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       sandboxRuntimeId: 'joined-sandbox',
       timestamp: target.observedAt,
     });
-    expect(readOriginal()).toBeNull();
+    expect(await readOriginal()).toBeNull();
     const binding = {
       ...selector,
       bindingCompatibilityKey: 'd'.repeat(64),
@@ -434,24 +434,22 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       timestamp: target.observedAt,
     };
     await openNanoHostHarnessHandle(owner, binding);
-    expect(readOriginal()).toEqual({ launchId: binding.launchId });
+    expect(await readOriginal()).toEqual({ launchId: binding.launchId });
     await worker.closeServerOwner(root, 'nanohost');
-    expect(readOriginal).toThrow(
-      expect.objectContaining({
-        code: 'operation_storage_unavailable',
-        status: 503,
-      })
-    );
+    await expect(readOriginal()).rejects.toMatchObject({
+      code: 'operation_storage_unavailable',
+      status: 503,
+    });
     await expect(openNanoHostHarnessHandle(owner, binding)).rejects.toMatchObject({
       commit: 'not-committed',
     });
     const reopened = await bind();
-    expect(readThreadBinding({ state: 'ready', value: reopened })()).toEqual({
+    expect(await readThreadBinding({ state: 'ready', value: reopened })()).toEqual({
       launchId: binding.launchId,
     });
-    expect(readOriginal).toThrow(
-      expect.objectContaining({ code: 'operation_storage_unavailable' })
-    );
+    await expect(readOriginal()).rejects.toMatchObject({
+      code: 'operation_storage_unavailable',
+    });
   } finally {
     coreDb?.sqlite.close();
     await shutdownControlStoreWorkerClient();

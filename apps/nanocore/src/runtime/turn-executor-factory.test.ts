@@ -7072,7 +7072,7 @@ describe('createConfiguredTurnExecutor', () => {
             packageSnapshotId: admitted.pkg.snapshotId,
           });
           expect(
-            backend.readThreadHandleLaunch?.({ workspaceId, threadId: input.entry.threadId })
+            await backend.readThreadHandleLaunch?.({ workspaceId, threadId: input.entry.threadId })
           ).toMatchObject({ launchId: input.launchId });
         }
         const first = cohort[0]!;
@@ -19635,7 +19635,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, qBinding))?.state).toBe('idle');
       const sameChoice = selected(original.storageRef, workSlotRef);
       const backend = native.executor.executionBackend as WorkerGovernanceBackend;
-      expect(backend.readThreadHandleLaunch!({ workspaceId, threadId: p })).toBeNull();
+      expect(await backend.readThreadHandleLaunch!({ workspaceId, threadId: p })).toBeNull();
       const absentP = threadProof(coreDb,first)!;
       const pTurns = store.listThreadTurns(workspaceId, p);
       const pSnapshot = requireAgentEnvironmentPackageSnapshot(
@@ -19644,7 +19644,7 @@ describe('createConfiguredTurnExecutor', () => {
         absentP.packageSnapshotId
       );
       const residentR = observeResidentWorker(coreDb,{workspaceId,threadId:r});
-      const bindingR = backend.readThreadHandleLaunch!({ workspaceId, threadId: r });
+      const bindingR = await backend.readThreadHandleLaunch!({ workspaceId, threadId: r });
       expect(bindingR).toEqual({ launchId: otherSession.launchId });
       await refuse(
         'own_stale',
@@ -19654,9 +19654,9 @@ describe('createConfiguredTurnExecutor', () => {
       );
       expect(threadProof(coreDb,first)!).toEqual(absentP);
       expect(originalLaunch(coreDb,first)).toEqual(predecessor);
-      expect(backend.readThreadHandleLaunch!({ workspaceId, threadId: p })).toBeNull();
+      expect(await backend.readThreadHandleLaunch!({ workspaceId, threadId: p })).toBeNull();
       expect(observeResidentWorker(coreDb,{workspaceId,threadId:r})).toEqual(residentR);
-      expect(backend.readThreadHandleLaunch!({ workspaceId, threadId: r })).toEqual(
+      expect(await backend.readThreadHandleLaunch!({ workspaceId, threadId: r })).toEqual(
         bindingR
       );
       for (const turn of pTurns) expect(store.getTurnById(turn.id)).toEqual(turn);
