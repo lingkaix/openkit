@@ -1191,46 +1191,6 @@ function isWorkerAcknowledgementUnavailable(error: unknown): boolean {
   );
 }
 
-/** Preserves the original grant's cutoff and checks its exact material at first file carriage. */
-export function prepareRuntimeFileCarriage(
-  coreDb: CoreDb,
-  environmentPackage: AgentEnvironmentPackage,
-  binding: WorkerCredentialFileBinding,
-  recheckAuthority: () => Promise<void>
-) {
-  const declaration = environmentPackage.credentials.declarations.find(
-    (item) => item.id === binding.declarationId
-  );
-  if (declaration?.visibility !== 'runtime-file' || declaration.targetPath !== binding.target.path)
-    throw new Error('Credential carriage contradicts its admitted declaration.');
-  const { referenceId, version } = binding.material;
-  const readGrant = () => {
-    const { grant, reference } = assertCurrentWorkerCredentialAuthority(
-      coreDb,
-      environmentPackage,
-      () => new Date(Date.now()).toISOString(),
-      declaration
-    );
-    if (
-      grant.grantId !== declaration.vaultGrantId ||
-      reference.referenceId !== referenceId ||
-      reference.currentVersion !== version
-    )
-      throw new Error('Credential carriage material generation changed.');
-    return grant;
-  };
-  const expiry = readGrant().expiresAt;
-  return {
-    deadlineUnixMs: expiry === null ? undefined : Date.parse(expiry),
-    async beforeDelivery() {
-      await recheckAuthority();
-      return () => {
-        readGrant();
-      };
-    },
-  };
-}
-
 /** NanoHost-backed effect boundary used by the sole production turn executor. */
 class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Configured identity is shared by admission, effects and observations; deployment placement adds no target. */
@@ -7505,7 +7465,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return proof;
   }
 
-  /** Wipes the closed member's installed material on the original inode before the successor materializes. */
   /** The existing supply owner realizes the exact admitted file under its Vault operation. */
   public async deliverCredentialBinding(
     packageSnapshotId: string,
@@ -7516,7 +7475,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     recheckAuthority: () => Promise<void>
   ): Promise<WorkerCredentialReceipt> {
     const session = this.requireSession(packageSnapshotId);
-    assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
+
     if (
       session.credentialReceipts.some(
         (proof) => proof.planId === planId && proof.receiptId === receiptId
@@ -7545,6 +7504,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       declarationId: declaration.id,
       targetPath: prepared.targetPath,
     });
+    await this.observations.prepareRuntimeFileCarriage(
+      session,
+      () => this.sessions.get(session.environmentPackage.snapshotId) === session,
+      binding,
+      true
+    );
+    if (
+      !session.runtimeCheckVersions?.includes(prepared) ||
+      session.credentialReceipts.some(
+        (proof) => proof.planId === planId && proof.receiptId === receiptId
+      )
+    )
+      throw new Error('Credential delivery changed while checking its authority.');
     const body = Buffer.from(credentialValue, 'utf8');
     if (body.length === 0 || body.length > NANO_HOST_FILE_EXPORT_MAX_BYTES)
       throw new Error('Credential binding content bound is invalid.');
@@ -7554,7 +7526,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     session.runtimeCredentialValues[prepared.targetPath] = credentialValue;
     const resident = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
     if (resident) resident.runtimeCredentialValues = session.runtimeCredentialValues;
-    assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
+
     const mount = session.sharedHarness.sandbox.credentialMounts?.get(prepared.targetPath);
     const priorHash = mount?.currentReceiptHash;
     const address =
@@ -7573,7 +7545,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       },
       recheckAuthority
     );
-    if (!proof) throw new Error('Placement credential protection is unproved.');
+    if (!proof || this.sessions.get(packageSnapshotId) !== session)
+      throw new Error('Placement credential protection is unproved.');
     if (mount) {
       mount.currentReceiptHash = priorHash ? sha256Hex(receiptId) : mount.initialReceiptHash;
       mount.holder = session.environmentPackage.scope.launchId;
@@ -7591,17 +7564,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<WorkerCredentialReceipt | undefined> {
     if (file.credentialBinding && !recheckAuthority)
       throw new Error('Credential effect admission readback is unavailable.');
-    const carriage =
-      file.credentialBinding && recheckAuthority
-        ? prepareRuntimeFileCarriage(
-            this.coreDb,
-            session.environmentPackage,
-            file.credentialBinding,
-            async () => {
-              await recheckAuthority();
-            }
-          )
-        : undefined;
+    const carriage = file.credentialBinding
+      ? await this.observations.prepareRuntimeFileCarriage(
+          session,
+          () => this.sessions.get(session.environmentPackage.snapshotId) === session,
+          file.credentialBinding
+        )
+      : undefined;
     const imported = await this.effect(
       session.identity,
       session.attemptId,
@@ -7626,8 +7595,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       undefined,
       undefined,
       undefined,
-      carriage?.beforeDelivery ?? recheckAuthority,
-      carriage?.deadlineUnixMs
+      recheckAuthority,
+      carriage
     );
     session.evidence.push(
       nanoHostEffectEvidence(session.environmentPackage.createdAt, imported, 'reference-import')
@@ -7648,19 +7617,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     input: Parameters<NonNullable<WorkerGovernanceBackend['replaceCredentialBinding']>>[0],
     recheckAuthority: () => Promise<void>
   ): Promise<WorkerCredentialReceipt> {
+    const [bindingRequest] = WorkerCredentialBindingsSchema.parse([input.binding]);
+    input = { ...input, binding: bindingRequest! };
     const session = this.requireSession(input.inputRef!);
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
-    if (
-      attempt.phase !== 'open' ||
-      attempt.backendId !== this.id ||
-      attempt.inputRef !== input.inputRef ||
-      attempt.bindingRef !== input.bindingRef ||
-      session.attemptId !== input.attemptId ||
-      !session.turnStarted ||
-      (attempt.deadline !== null && attempt.deadline <= new Date().toISOString())
-    )
-      throw new Error('Credential replacement has no exact live execution authority.');
-    WorkerCredentialBindingsSchema.parse([input.binding]);
+    const verifyReplacement = async () => {
+      const { attempt } = await this.observations.prepareRuntimeFileCarriage(
+        session,
+        () => this.sessions.get(session.environmentPackage.snapshotId) === session,
+        input.binding
+      );
+      if (
+        attempt.phase !== 'open' ||
+        attempt.backendId !== this.id ||
+        attempt.inputRef !== input.inputRef ||
+        attempt.bindingRef !== input.bindingRef ||
+        session.attemptId !== input.attemptId ||
+        !session.turnStarted ||
+        (attempt.deadline !== null && !(Date.parse(attempt.deadline) > Date.now()))
+      )
+        throw new Error('Credential replacement has no exact live execution authority.');
+    };
+    await verifyReplacement();
     const declaration = session.environmentPackage.credentials.declarations.find(
       (value) => value.id === input.binding.declarationId
     );
@@ -7669,17 +7646,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       declaration.targetPath !== input.binding.target.path
     )
       throw new Error('Credential replacement contradicts its admitted declaration.');
-    const { reference } = assertCurrentWorkerCredentialAuthority(
-      this.coreDb,
-      session.environmentPackage,
-      () => new Date().toISOString(),
-      declaration
-    );
-    if (
-      reference.referenceId !== input.binding.material.referenceId ||
-      reference.currentVersion !== input.binding.material.version
-    )
-      throw new Error('Credential replacement material generation changed.');
+
     const body = Buffer.from(input.credentialValue, 'utf8');
     if (body.length === 0 || body.length > 256 * 1024 * 1024)
       throw new Error('Credential binding content bound is invalid.');
@@ -7700,8 +7667,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           version.targetPath === input.binding.target.path &&
           version.planId === input.binding.planId
       );
-      if (!original || original.vaultReferenceId !== reference.referenceId)
+      if (!original || original.vaultReferenceId !== input.binding.material.referenceId)
         throw new Error('Original credential binding lineage is unavailable.');
+      await verifyReplacement();
       const mount = session.sharedHarness.sandbox.credentialMounts?.get(input.binding.target.path);
       if (
         mount &&
@@ -7714,22 +7682,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         credentialBindingAddress(input.binding.declarationId, original.planId, original.receiptId);
       const invocation = sha256Hex(input.binding.receiptId);
       const predecessor = mount?.currentReceiptHash ?? sha256Hex(input.expectedReceiptId);
-      const current = assertCurrentWorkerCredentialAuthority(
-        this.coreDb,
-        session.environmentPackage,
-        () => new Date().toISOString(),
-        declaration
-      );
-      if (
-        current.reference.referenceId !== input.binding.material.referenceId ||
-        current.reference.currentVersion !== input.binding.material.version
-      )
-        throw new Error('Credential material generation changed before replacement.');
+
       // Persist comparison lineage and retain its value BEFORE a possibly partial/unknown rewrite.
       // This is not a completed receipt: a restart without that receipt must refuse collection.
       const version = {
         targetPath: input.binding.target.path,
-        vaultReferenceId: reference.referenceId,
+        vaultReferenceId: input.binding.material.referenceId,
         materialVersion: input.binding.material.version,
         grantId: declaration.vaultGrantId,
         planId: input.binding.planId,
@@ -7742,6 +7700,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         expectedVersionsJson: row.versions,
         version,
       });
+      if (this.sessions.get(session.environmentPackage.snapshotId) !== session)
+        throw new Error('Credential replacement lost its original session.');
       versions.push(version);
       values[credentialComparisonKey(input.binding.target.path, input.binding.receiptId)] =
         input.credentialValue;
@@ -7763,7 +7723,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         },
         recheckAuthority
       );
-      if (!proof) throw new Error('Credential replacement protection is unproved.');
+      if (!proof || this.sessions.get(session.environmentPackage.snapshotId) !== session)
+        throw new Error('Credential replacement protection is unproved.');
       if (mount) {
         mount.currentReceiptHash = invocation;
         mount.receiptId = input.binding.receiptId;
@@ -9689,7 +9650,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               launches: readonly string[] | null
             ) => void)
         >,
-    grantDeadlineUnixMs?: number,
+    fileCarriage?: Awaited<ReturnType<TurnNanoHostReads['prepareRuntimeFileCarriage']>>,
     cleanupCarriage?: NanoHostCleanupCarriage,
     requireMatchingDeletion?: true,
     incomingRetirementClaim?: IncomingRetirementClaim
@@ -9798,6 +9759,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         )
           throw new Error('Provider session changed before delivery.');
         assertProviderDelivery([binding], [checked.expiresAt], this.readProviderAccessShape);
+        if (checked.facts.claimed) throw new NanoHostCleanupFencePendingError();
+        return checked.facts;
+      }
+      if (fileCarriage) {
+        const { consumer, file, assertCurrent } = fileCarriage;
+        const checked = await this.observations.snapshot('nanohost.core-workspace-file-effect', [
+          consumer.scope.workspaceId,
+          subject,
+          consumer,
+          file,
+        ]);
+        assertCurrent(checked.expiresAt);
         if (checked.facts.claimed) throw new NanoHostCleanupFencePendingError();
         return checked.facts;
       }
@@ -10282,7 +10255,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     consumeResult,
                     deliveryDeadlineUnixMs: Math.min(
                       deadlineUnixMs,
-                      grantDeadlineUnixMs ?? Infinity
+                      fileCarriage?.deadlineUnixMs ?? Infinity
                     ),
                     signal: effectSignal,
                   })

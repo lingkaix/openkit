@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 
+import type { WorkerCredentialFileBinding } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
@@ -90,6 +91,47 @@ export class TurnNanoHostReads {
       owner?.value.readSnapshot
     );
   }
+  /** Pin the original file grant cutoff, not the secret or a reusable authorization result. */
+  async prepareRuntimeFileCarriage(
+    session: TurnHarnessSubject,
+    isCurrent: () => boolean,
+    binding: WorkerCredentialFileBinding,
+    checkAll = false
+  ) {
+    const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
+    const file = {
+      declarationId: binding.declarationId,
+      targetPath: binding.target.path,
+      referenceId: binding.material.referenceId,
+      version: binding.material.version,
+    };
+    const { attempt, expiresAt, expiries } = await this.snapshot(
+      'nanohost.core-workspace-file-authority',
+      [consumer.scope.workspaceId, session.attemptId, consumer, file, checkAll]
+    );
+    const assertCurrent = (expiry: string | null) => {
+      if (
+        !isCurrent() ||
+        session.attemptId !== attempt.attemptId ||
+        !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
+        binding.declarationId !== file.declarationId ||
+        binding.target.path !== file.targetPath ||
+        binding.material.referenceId !== file.referenceId ||
+        binding.material.version !== file.version ||
+        [expiry, ...expiries].some((value) => value !== null && !(Date.parse(value) > Date.now()))
+      )
+        throw new Error('Credential carriage lost its current session or material authority.');
+    };
+    assertCurrent(expiresAt);
+    return {
+      attempt,
+      consumer,
+      file,
+      assertCurrent,
+      deadlineUnixMs: expiresAt === null ? undefined : Date.parse(expiresAt),
+    };
+  }
+
   async requirePackageAttempt(packageSnapshotId: string) {
     const attempt = await this.snapshot('nanohost.core-package-attempt', [packageSnapshotId]);
     if (!attempt) throw new Error('NanoHost effect lineage has no durable execution attempt.');

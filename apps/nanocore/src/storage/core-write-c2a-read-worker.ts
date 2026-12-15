@@ -1479,6 +1479,35 @@ function releaseProof(
 }
 type CredentialConsumer = Parameters<typeof assertCurrentWorkerCredentialAuthority>[1];
 
+interface FileDeclarationRef {
+  readonly declarationId: string;
+  readonly targetPath: string;
+  readonly referenceId: string;
+  readonly version: number;
+}
+
+/** The file body is not part of the read protocol. Only the declared material generation is. */
+function runtimeFileExpiry(core: CoreDb, consumer: CredentialConsumer, file: FileDeclarationRef) {
+  const declaration = consumer.credentials.declarations.find(
+    (item) => item.id === file.declarationId
+  );
+  if (declaration?.visibility !== 'runtime-file' || declaration.targetPath !== file.targetPath)
+    throw new Error('Credential carriage contradicts its admitted declaration.');
+  const { grant, reference } = assertCurrentWorkerCredentialAuthority(
+    core,
+    consumer,
+    () => new Date().toISOString(),
+    declaration
+  );
+  if (
+    grant.grantId !== declaration.vaultGrantId ||
+    reference.referenceId !== file.referenceId ||
+    reference.currentVersion !== file.version
+  )
+    throw new Error('Credential carriage material generation changed.');
+  return grant.expiresAt;
+}
+
 /** Verify persisted Provider authority in the same snapshot as the calling launch or delivery. */
 function providerExpiry(
   core: CoreDb,
@@ -2886,6 +2915,50 @@ const membershipQueries = {
       text,
       binding: { ...binding, resultAvailable: !!result, consumed },
     };
+  },
+  'nanohost.core-workspace-file-authority': (
+    { core }: WorkspaceEvidence,
+    workspaceId: string,
+    attemptId: string,
+    consumer: CredentialConsumer,
+    file: FileDeclarationRef,
+    checkAll: boolean
+  ) => {
+    const attempt = fixedEffectAttempt(core, attemptId);
+    if (
+      consumer.scope.workspaceId !== workspaceId ||
+      attempt.workspaceId !== workspaceId ||
+      attempt.inputRef !== consumer.snapshotId ||
+      attempt.launchId !== consumer.scope.launchId ||
+      attempt.threadId !== consumer.scope.threadId ||
+      attempt.turnId !== consumer.scope.turnId
+    )
+      throw new Error('Credential carriage lost its original execution.');
+    const expiresAt = runtimeFileExpiry(core, consumer, file);
+    const expiries = checkAll
+      ? carriageCredentials(core, consumer).map((value) => value.expiresAt)
+      : [expiresAt];
+    return { attempt, expiresAt, expiries };
+  },
+  'nanohost.core-workspace-file-effect': (
+    pair: WorkspaceEvidence,
+    workspaceId: string,
+    subject: Parameters<(typeof pairedQueries)['nanohost.core-fixed-effect']>[1],
+    consumer: CredentialConsumer,
+    file: FileDeclarationRef
+  ) => {
+    const facts = pairedQueries['nanohost.core-fixed-effect'](pair, subject);
+    if (
+      !facts ||
+      consumer.snapshotId !== subject.packageSnapshotId ||
+      consumer.scope.workspaceId !== workspaceId ||
+      facts.attempt.workspaceId !== workspaceId ||
+      facts.attempt.launchId !== consumer.scope.launchId ||
+      facts.attempt.turnId !== consumer.scope.turnId ||
+      facts.attempt.threadId !== consumer.scope.threadId
+    )
+      throw new Error('Credential delivery no longer has its original attempt.');
+    return { facts, expiresAt: runtimeFileExpiry(pair.core, consumer, file) };
   },
   'nanohost.core-workspace-provider-authority': (
     { core }: WorkspaceEvidence,
