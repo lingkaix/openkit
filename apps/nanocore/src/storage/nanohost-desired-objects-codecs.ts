@@ -477,6 +477,7 @@ const AuthoritativeReadyPinSchema = z
 
 const ReconcileOutboxInputSchema = z
   .object({
+    kind: z.enum(['__internal-pump-native-handoff-outbox', 'pump']).optional(),
     targetId: z.string().min(1),
     objectId: z.string().min(1),
     handoffKind: z.enum(['image-prepared', 'sandbox-runtime', 'storage-binding']),
