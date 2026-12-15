@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -14,12 +15,14 @@ import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import { mutateAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
+  build,
   identity,
   imageDigest,
   objectId,
   openImageSession,
   success,
 } from '../test-support/core-write-witness-image.fixture.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { controlStoreFor } from './control-store.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
@@ -920,6 +923,92 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     expect(
       f.core.sqlite.prepare('SELECT last_sync_seq FROM host_desired_revisions').pluck().get()
     ).toBe(2);
+  }, 30000);
+
+  it('a generation-2 Sync waits for a held generation-1 image drive and does not move the Core cursor backward', async () => {
+    let releaseDrive!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseDrive = resolve;
+    });
+    let calls = 0;
+    let secondEntered = false;
+    const held = Promise.withResolvers<void>();
+    const f = await openImageSession(async () => {
+      calls += 1;
+      if (calls === 1) {
+        held.resolve();
+        await released;
+        return;
+      }
+      secondEntered = true;
+    });
+    await build(f);
+    const emitted = await f.sync(1, 0);
+    const first = f.sync(2, emitted.revision, success({ digest: imageDigest }));
+    await Promise.race([
+      held.promise,
+      delay(5_000).then(() => {
+        throw new Error('Generation 1 did not reach the image callback.');
+      }),
+    ]);
+    await f.peer.close();
+    const next = await f.connectPeer();
+    expect(await next.admit()).toMatchObject({ ok: true, connectionGeneration: 2 });
+    await f.dispatch.readiness!(
+      next.physical,
+      Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 2, receiptStoreId))),
+      {
+        coreDb: f.core,
+        nativeStorage: f.storage,
+        deploymentId: f.deploymentId,
+        identityId: targetId,
+        targetId,
+      }
+    );
+    let secondSettled = false;
+    const second = f.exchange.exchange(next.physical, inventory(1, 2)).then(
+      (reply) => {
+        secondSettled = true;
+        return { ok: true as const, reply };
+      },
+      (error: unknown) => {
+        secondSettled = true;
+        return { ok: false as const, error };
+      }
+    );
+    void first.catch(() => undefined);
+    const cursor = () => {
+      const sqlite = new Database(f.core.sqlite.name, { readonly: true, fileMustExist: true });
+      try {
+        return sqlite
+          .prepare(
+            `SELECT last_sync_generation AS generation, last_sync_seq AS seq
+             FROM host_desired_revisions WHERE target_id = ?`
+          )
+          .get(targetId) as { generation: number; seq: number };
+      } finally {
+        sqlite.close();
+      }
+    };
+    const whileHeld: { generation: number; seq: number }[] = [];
+    const until = Date.now() + 900;
+    while (Date.now() < until) {
+      whileHeld.push(cursor());
+      if (secondEntered || secondSettled) break;
+      await delay(50);
+    }
+    let secondResult: Awaited<typeof second> | undefined;
+    try {
+      expect(secondEntered).toBe(false);
+      expect(secondSettled).toBe(false);
+      expect(whileHeld.length).toBeGreaterThan(0);
+      expect(whileHeld).toEqual(whileHeld.map(() => ({ generation: 1, seq: 2 })));
+    } finally {
+      releaseDrive();
+      secondResult = await second;
+    }
+    expect(secondResult.ok).toBe(true);
+    expect(cursor()).not.toEqual({ generation: 1, seq: 1 });
   }, 30000);
 });
 
