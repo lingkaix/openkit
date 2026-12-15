@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { computeBootReadinessSnapshot } from '../bootstrap/readiness.js';
+import type { OpeningGeneration, ReaderGeneration } from '../storage/core-write-lifecycle.js';
 import { createApp } from '../test-support/app.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { observeOperationalReadiness } from './readiness.js';
@@ -22,8 +23,10 @@ describe('operational readiness dimensions', () => {
           coreDb: undefined,
           mode: 'server',
           nanoHostConfig,
-          readNanoHostTarget: (targetId) => ({
-            state: 'ready',
+          readNanoHostTargetAsync: async (targetId) => ({
+            state: 'value',
+            openingGeneration: 1 as OpeningGeneration,
+            readerGeneration: 1 as ReaderGeneration,
             value: {
               ...nanoHostConfig,
               targetId,
@@ -33,6 +36,7 @@ describe('operational readiness dimensions', () => {
               ready: true,
               freshEmpty: true,
               physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+              receiptStoreId: null,
               slotCount: 1,
             },
           }),
