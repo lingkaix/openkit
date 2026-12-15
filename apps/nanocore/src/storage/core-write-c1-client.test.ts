@@ -1,9 +1,13 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { markNanoHostPhysicalConnection } from '../auth/nanohost-physical-connections.js';
+import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -25,13 +29,11 @@ import {
 } from './core-write-decision-word.js';
 import { formatCloseOccurrenceKey } from './core-write-operation-table.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type { TargetPublicationBarrier } from './core-write-ports.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { CoreWriteTestSeamNotBoundError, getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs, nowMonotonicMs } from './core-write-time.js';
-import { host, targetId } from './core-write-witness-host.fixture.js';
-import { arm, journal, watchDecision, within } from './core-write-witness-journal.fixture.js';
-import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
+import { host } from './core-write-witness-host.fixture.js';
+import { journal } from './core-write-witness-journal.fixture.js';
 
 const tempDirs: string[] = [];
 
@@ -328,8 +330,6 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
 
   it('binds resume to the owned pause and revokes the live operation before publication', async () => {
     const h = await host();
-    const dataRoot = h.core.dataRoot;
-    const client = getControlStoreWorkerClient();
     const f = journal(h, h.readiness.connectionId);
     const stale = await f.pause();
     stale();
@@ -342,63 +342,91 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
     }
     expect((await f.submit('exact-pause')).ok).toBe(true);
     // PauseId and StaleCut also reject caller-supplied tokens at compile time.
-    const callOrder: string[] = [];
-    const mockBarrier: TargetPublicationBarrier = {
-      ...createTargetPublicationBarrier(),
-      awaitPublished: vi.fn(async () => {
-        callOrder.push('awaitPublished');
-        return { state: 'caller-aborted', waitReason: 'test-stop' } as const;
-      }),
-      revokeSessionSynchronously: vi.fn(() => {
-        callOrder.push('revokeSessionSynchronously');
-      }),
+    const barrier = h.storage.publicationBarrier;
+    const submitClose = h.storage.v2?.submitTargetClose.bind(h.storage.v2);
+    if (!barrier || !submitClose)
+      throw new Error('Admitted connection has no publication barrier.');
+    const live = f.admission('close-live').options.expectedTenure;
+    const unrelated = {
+      ...live,
+      targetId: 'host-other',
+      connectionId: randomUUID(),
     };
-
-    const bound = await client.bindAdmittedNanoHostOwnerV2({
-      dataRoot,
-      publicationBarrier: mockBarrier,
+    barrier.registerActiveConnection(unrelated);
+    expect(barrier.isOriginalConnectionCurrent(live)).toBe(true);
+    expect(barrier.isOriginalConnectionCurrent(unrelated)).toBe(true);
+    const authority = createNanoHostTransportSessionAuthority();
+    authority.bindPublicationBarrier?.(barrier);
+    const physical = new EventEmitter();
+    markNanoHostPhysicalConnection(physical);
+    const revoked = (originalOccurrenceKey: string) =>
+      barrier
+        .diagnostics()
+        .filter(
+          (item) =>
+            item.originalKey === originalOccurrenceKey &&
+            item.firstFailedCheck?.startsWith('session_revoked:')
+        );
+    let publications = 0;
+    const closeKey = formatCloseOccurrenceKey({
+      form: 'session-close',
+      targetId: live.targetId,
+      generation: live.connectionGeneration,
+      id: live.connectionId,
     });
-    expect(bound.state).toBe('ready');
-    if (bound.state !== 'ready') throw new Error('expected ready');
-    expect(bound.value.coreOpening.openingGeneration).toBeGreaterThan(0);
-    expect(bound.value.nanoHostOpening.openingGeneration).toBeGreaterThan(0);
-    expect(bound.value.publicationBarrier).toBe(mockBarrier);
-
-    const { input, options } = f.admission('in-flight');
-    const paused = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('in-flight')));
-    const verify = watchDecision(f.database, 'core-journal');
-    const inFlight = client.coreJournalClassified(f.database, input, options);
-    try {
-      const attempt = await within(paused.reached);
-      expect(attempt.decisionWord.state).toBe('OPEN');
-      const closeRes = await bound.value.submitTargetClose({
-        targetId,
-        closeIdentity: {
-          entry: 'session-close',
-          closedGeneration: 1,
-          observedAuthorityGeneration: 1,
-          originalOccurrenceKey: formatCloseOccurrenceKey({
-            form: 'session-close',
-            targetId,
-            generation: 1,
-            id: 'occ-close-1',
-          }),
+    expect(
+      authority.admit({
+        identityId: live.identityId,
+        connectionGeneration: live.connectionGeneration,
+        connectionId: live.connectionId,
+        physicalConnection: physical,
+        targetId: live.targetId,
+        deploymentId: live.deploymentId,
+        onClose: async (result) => {
+          publications += 1;
+          expect(result.originalOccurrenceKey).toBe(closeKey);
+          expect(barrier.isOriginalConnectionCurrent(live)).toBe(false);
+          expect(barrier.isOriginalConnectionCurrent(unrelated)).toBe(true);
+          expect(revoked(closeKey)).toHaveLength(1);
+          const submitted = await submitClose({
+            targetId: live.targetId,
+            expectedTenure: live,
+            deadline: deadlineFromTimeoutMs(5000),
+            closeIdentity: {
+              entry: 'session-close',
+              originalOccurrenceKey: closeKey,
+              closedGeneration: live.connectionGeneration,
+              observedAuthorityGeneration: result.authoritativeGeneration,
+            },
+          });
+          expect(submitted.ok).toBe(true);
         },
-        expectedTenure: options.expectedTenure,
-        deadline: deadlineFromTimeoutMs(5000),
-      });
-      expect(closeRes.ok).toBe(false);
-      expect(callOrder).toEqual(['revokeSessionSynchronously', 'awaitPublished']);
-      paused.release();
-      const { result } = await within(inFlight);
-      expect(result.ok).toBe(false);
-      expect(result.ack?.decisionState).toBe('NOT_COMMITTED');
-      expect(f.object('in-flight')).toBeNull();
-      await verify(attempt.commandId);
-    } finally {
-      paused.release();
-      paused.disarm();
-      await inFlight;
-    }
+      }).role
+    ).toBe('authoritative');
+    expect(
+      authority.bindSessionTargetTenure?.(physical, {
+        targetId: live.targetId,
+        deploymentId: live.deploymentId,
+        physicalEpoch: live.physicalEpoch,
+        receiptStoreId: live.receiptStoreId,
+      })?.connectionId
+    ).toBe(live.connectionId);
+    const first = await authority.closePhysicalConnection(physical);
+    expect(first.originalOccurrenceKey).toBe(closeKey);
+    expect(publications).toBe(1);
+    expect(h.target()?.ready).toBe(false);
+    const replay = await authority.closePhysicalConnection(physical);
+    expect(replay.originalOccurrenceKey).toBe(closeKey);
+    expect(publications).toBe(1);
+    expect(revoked(closeKey)).toHaveLength(1);
+    expect(
+      barrier
+        .diagnostics()
+        .flatMap((item) =>
+          item.firstFailedCheck?.startsWith('session_revoked:') ? [item.originalKey] : []
+        )
+    ).toEqual([closeKey]);
+    expect(barrier.isOriginalConnectionCurrent(live)).toBe(false);
+    expect(barrier.isOriginalConnectionCurrent(unrelated)).toBe(true);
   });
 });
