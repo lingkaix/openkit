@@ -740,7 +740,7 @@ export function parseStoredHostDesiredRevisionRow(
   if (row.schemaVersion !== 1) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_desired_revisions row for ${row.targetId} has unsupported schema_version ${String(row.schemaVersion)}.`
+      `Retained desired-revision row for ${row.targetId} has unsupported schema_version ${String(row.schemaVersion)}.`
     );
   }
   if (
@@ -752,7 +752,7 @@ export function parseStoredHostDesiredRevisionRow(
   ) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_desired_revisions row for ${row.targetId} has corrupt revision or updated_at.`
+      `Retained desired-revision row for ${row.targetId} has corrupt revision or updated_at.`
     );
   }
   const fields = [
@@ -769,7 +769,7 @@ export function parseStoredHostDesiredRevisionRow(
   if (nonNullCount !== 5) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_desired_revisions row for ${row.targetId} has partial last_sync coordinates (${nonNullCount}/5 populated).`
+      `Retained desired-revision row for ${row.targetId} has partial last_sync coordinates (${nonNullCount}/5 populated).`
     );
   }
   if (
@@ -790,7 +790,7 @@ export function parseStoredHostDesiredRevisionRow(
   ) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_desired_revisions row for ${row.targetId} has invalid last_sync coordinate values.`
+      `Retained desired-revision row for ${row.targetId} has invalid last_sync coordinate values.`
     );
   }
   return {
@@ -1541,14 +1541,14 @@ export function parseStoredOutboxRow(
   if (row.schemaVersion !== 1) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_native_handoff_outbox row ${row.handoffId} has unsupported schema_version ${String(row.schemaVersion)}.`
+      `Retained handoff outbox row ${row.handoffId} has unsupported schema_version ${String(row.schemaVersion)}.`
     );
   }
   const expectedId = `${row.targetId}:${row.objectId}:${row.handoffKind}`;
   if (row.handoffId !== expectedId) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_native_handoff_outbox row ${row.handoffId} disagrees with canonical id ${expectedId}.`
+      `Retained handoff outbox row ${row.handoffId} disagrees with canonical id ${expectedId}.`
     );
   }
   if (
@@ -1557,7 +1557,7 @@ export function parseStoredOutboxRow(
   ) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_native_handoff_outbox row ${row.handoffId} state (${row.state}) disagrees with completed_at.`
+      `Retained handoff outbox row ${row.handoffId} state (${row.state}) disagrees with completed_at.`
     );
   }
   let rawProj: unknown;
@@ -1566,13 +1566,13 @@ export function parseStoredOutboxRow(
   } catch {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_native_handoff_outbox row ${row.handoffId} projection_json is not valid JSON.`
+      `Retained handoff outbox row ${row.handoffId} projection_json is not valid JSON.`
     );
   }
   if (!isPlainRecord(rawProj)) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_native_handoff_outbox row ${row.handoffId} projection_json must be a JSON object.`
+      `Retained handoff outbox row ${row.handoffId} projection_json must be a JSON object.`
     );
   }
 
@@ -1677,7 +1677,7 @@ export function parseStoredObjectBlobRow(row: typeof hostObjectBlobs.$inferSelec
   if (row.schemaVersion !== 1) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_object_blobs row ${row.digest} has unsupported schema_version ${String(row.schemaVersion)}.`
+      `Retained object blob row ${row.digest} has unsupported schema_version ${String(row.schemaVersion)}.`
     );
   }
   if (
@@ -1688,21 +1688,21 @@ export function parseStoredObjectBlobRow(row: typeof hostObjectBlobs.$inferSelec
   ) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_object_blobs row ${row.digest} has invalid digest or byte_length.`
+      `Retained object blob row ${row.digest} has invalid digest or byte_length.`
     );
   }
   const body = Buffer.from(row.contentBase64, 'base64');
   if (body.byteLength !== row.byteLength) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_object_blobs row ${row.digest} decoded length (${body.byteLength}) disagrees with byte_length (${row.byteLength}).`
+      `Retained object blob row ${row.digest} decoded length (${body.byteLength}) disagrees with byte_length (${row.byteLength}).`
     );
   }
   const actualDigest = `sha256:${sha256Hex(body)}`;
   if (actualDigest !== row.digest) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained host_object_blobs row ${row.digest} content digest (${actualDigest}) disagrees with primary key.`
+      `Retained object blob row ${row.digest} content digest (${actualDigest}) disagrees with primary key.`
     );
   }
   return { digest: row.digest, byteLength: row.byteLength, body };

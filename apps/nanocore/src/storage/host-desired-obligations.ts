@@ -699,8 +699,7 @@ export function withdrawCancelledImageDesiredObject(
     },
     obligationHooks,
     null,
-    new Date().toISOString(),
-    null
+    new Date().toISOString()
   );
 }
 
@@ -1656,7 +1655,6 @@ export function withdrawCoreOnlySandboxAllocationInDb(
   if (!existingAny || !existingAny.desired) {
     return { withdrawn: false, want: null };
   }
-  const desired = existingAny.desired;
   if (input.targetId !== undefined && existingAny.targetId !== input.targetId) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_spec_conflict',
@@ -1675,8 +1673,7 @@ export function withdrawCoreOnlySandboxAllocationInDb(
     },
     obligationHooks,
     null,
-    input.observedAt,
-    null
+    input.observedAt
   );
   if (advanced.kind === 'advance-want' && advanced.record === null) {
     throw new NanoHostDesiredObjectsRefusal(
