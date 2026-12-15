@@ -34,6 +34,7 @@ import {
   type ControlNanoHostDesiredObjectsResult,
   HOST_OBJECT_BLOB_MAX_BYTES,
   NanoHostDesiredObjectsRefusal,
+  type ParsedOutboxProjection,
   type ParsedStoredOutboxRow,
   parseAuthoritativeReadyPin,
   parseCallerSandboxWithdrawPatch,
@@ -1526,19 +1527,21 @@ export function readNanoHostObjectBlob(
 }
 
 /** Reads and strictly decodes one `host_native_handoff_outbox` row by canonical `(targetId, objectId, handoffKind)`. */
-export function readHostNativeHandoffOutboxRow(
+export function readHostNativeHandoffOutboxRow<
+  K extends 'image-prepared' | 'sandbox-runtime' | 'storage-binding',
+>(
   sqlite: Database.Database,
   targetId: string,
   objectId: string,
-  handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding'
+  handoffKind: K
 ): {
   readonly handoffId: string;
   readonly targetId: string;
   readonly objectId: string;
-  readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+  readonly handoffKind: K;
   readonly originalKey: string;
   readonly resultDigest: string;
-  readonly projection: Record<string, unknown>;
+  readonly projection: Extract<ParsedOutboxProjection, { readonly handoffKind: K }>;
   readonly state: 'pending' | 'completed';
   readonly createdAt: string;
   readonly completedAt: string | null;
@@ -1552,14 +1555,20 @@ export function readHostNativeHandoffOutboxRow(
     .get();
   if (row === undefined) return null;
   const parsed = parseStoredOutboxRow(row);
+  if (parsed.handoffKind !== handoffKind || parsed.projection.handoffKind !== handoffKind) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained handoff outbox row ${handoffId} handoffKind (${parsed.handoffKind}) disagrees with requested kind ${handoffKind}.`
+    );
+  }
   return {
     handoffId: parsed.handoffId,
     targetId: parsed.targetId,
     objectId: parsed.objectId,
-    handoffKind: parsed.handoffKind,
+    handoffKind,
     originalKey: parsed.originalKey,
     resultDigest: parsed.resultDigest,
-    projection: { ...parsed.rawProjection },
+    projection: parsed.projection as Extract<ParsedOutboxProjection, { readonly handoffKind: K }>,
     state: parsed.state,
     createdAt: parsed.createdAt,
     completedAt: parsed.completedAt,
