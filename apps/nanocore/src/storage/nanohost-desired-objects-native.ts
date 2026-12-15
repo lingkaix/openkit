@@ -1243,6 +1243,22 @@ function parseCompleteApplySyncCursorReply(
   return parsed as Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
 }
 
+function readDurableMaxSentRevision(orm: ReturnType<typeof drizzle>, targetId: string): number {
+  const rows = orm
+    .select({ settlementMetaJson: hostDesiredObjects.settlementMetaJson })
+    .from(hostDesiredObjects)
+    .where(eq(hostDesiredObjects.targetId, targetId))
+    .all();
+  let maxSent = 0;
+  for (const row of rows) {
+    const rev = readLastSentRevision(row.settlementMetaJson);
+    if (rev !== null && rev > maxSent) {
+      maxSent = rev;
+    }
+  }
+  return maxSent;
+}
+
 /**
  * Shared Sync envelope validator (S4/S9/B01) used by both read-worker preflight and in-tx `apply-sync`.
  * Verifies monotonic generation/seq, exact canonical digest on repeated seq, appliedRevision bound,
@@ -1251,6 +1267,7 @@ function parseCompleteApplySyncCursorReply(
 function validateHostObjectSyncEnvelope(input: {
   readonly currentRevision: number;
   readonly cursorSentRevision: number | null;
+  readonly durableMaxSentRevision: number;
   readonly lastSync: StoredHostDesiredSyncCoordinates | null;
   readonly activeObjects: ReadonlyArray<{
     readonly objectId: string;
@@ -1268,6 +1285,7 @@ function validateHostObjectSyncEnvelope(input: {
   const {
     currentRevision,
     cursorSentRevision,
+    durableMaxSentRevision,
     lastSync,
     activeObjects,
     inventory,
@@ -1319,6 +1337,12 @@ function validateHostObjectSyncEnvelope(input: {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
       `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's last sent revision ${cursorSentRevision}.`
+    );
+  }
+  if (inventory.appliedRevision > durableMaxSentRevision) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Host inventory claims appliedRevision ${inventory.appliedRevision} above Core's highest durably sent revision ${durableMaxSentRevision}.`
     );
   }
   const reportedById = new Map<string, HostObjectStatus>();
@@ -3390,9 +3414,11 @@ function applyNanoHostDesiredObjectsMutationInner(
       }
     }
   }
+  const durableMaxSentRevision = readDurableMaxSentRevision(orm, input.targetId);
   const { syncDigest, reportedById } = validateHostObjectSyncEnvelope({
     currentRevision,
     cursorSentRevision,
+    durableMaxSentRevision,
     lastSync: existingRevRow
       ? {
           epoch: existingRevRow.lastSyncEpoch,

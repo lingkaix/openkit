@@ -1509,6 +1509,7 @@ function decideDesiredObjectTransitionCore(
           const nextRevision = state.currentRevision + 1;
           const nextObject: DesiredObjectRecordState = {
             ...existing,
+            lastSentRevision: nextRevision,
             forgottenAt: event.observedAt,
             updatedAt: event.observedAt,
           };
