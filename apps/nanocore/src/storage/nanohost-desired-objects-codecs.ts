@@ -729,7 +729,7 @@ export const OutboxImagePreparedProjectionSchema = z.union([
       operation: z.literal('image.acquire'),
       ...OutboxImagePreparedBaseShape,
       originalExecutionRef: ExecutionStepRefSchema,
-      acquisitionDecisionDigest: z.string().min(1),
+      acquisitionDecisionDigest: Sha256DigestSchema,
     })
     .strict(),
   z

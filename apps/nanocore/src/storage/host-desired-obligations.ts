@@ -52,6 +52,7 @@ import type {
 import {
   doesRetainedExactStopCoverSandboxRequest,
   NanoHostDesiredObjectsRefusal,
+  type ParsedOutboxImagePreparedProjection,
   type StoredNanoHostDesiredObject,
   type StoredSettlementMeta,
 } from './nanohost-desired-objects-codecs.js';
@@ -408,6 +409,7 @@ export type DesiredAllocationJournal = Readonly<
 /** The one fact-resolver query (B-R5): admission, withdrawal and reload all ask it. */
 export interface DesiredFactQuery {
   readonly mode: 'admit' | 'reload';
+  readonly imageHandoff: ParsedOutboxImagePreparedProjection | null;
   readonly targetId: string;
   readonly object: HostDesiredObject;
   readonly meta: StoredSettlementMeta;
@@ -650,6 +652,28 @@ function resolveImageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObjectFa
     throw factRefusal(
       `Core image.acquire step (${found.executionId}/${found.stepId}) disagrees with desired image ${object.id} (definition, operation, request, target, imageReference or inputRefs).`
     );
+  }
+  const handoff = query.imageHandoff;
+  if (handoff !== null && handoff.originalExecutionRef !== null) {
+    const failure = handoff.resultDigest === 'failure:effect_failed';
+    const settlement = imageAcquisitionSettlement(
+      object.id,
+      identity,
+      failure
+        ? { kind: 'failure', failureCode: 'effect_failed' }
+        : { kind: 'success', imageDigest: handoff.resultDigest }
+    );
+    const digest = commandInputHash(settlement);
+    if (
+      (root.phase !== 'closed' && !(failure && root.phase === 'closing')) ||
+      step.state !== (failure ? 'failed' : 'completed') ||
+      handoff.acquisitionDecisionDigest !== digest ||
+      !isDeepStrictEqual(step.control.outputRefs, [digest])
+    ) {
+      throw factRefusal(
+        `Image handoff for ${object.id} disagrees with its terminal Core acquisition decision.`
+      );
+    }
   }
   const open = root.phase !== 'closed' && step.state === 'intent';
   if (open) {
@@ -1103,6 +1127,22 @@ export function resolveDesiredObjectFactsInDb(
   };
 }
 
+function imageAcquisitionSettlement(
+  requestId: string,
+  identity: ReturnType<typeof preparedIdentityOf>,
+  outcome: ControlCoreImageResult['settlement']['outcome']
+): ControlCoreImageResult['settlement'] {
+  return {
+    authoredArtifactId: identity.authoredArtifactId,
+    authoredArtifactVersion: 1,
+    authoredContentDigest: identity.authoredContentDigest,
+    inputDigest: identity.inputDigest,
+    requestId,
+    operation: 'image.acquire',
+    outcome,
+  };
+}
+
 function prepareImageResult(
   objectId: string,
   meta: StoredSettlementMeta,
@@ -1122,15 +1162,7 @@ function prepareImageResult(
       execution: { owner: { kind: 'server' }, executionId: acquireStep.executionId },
       stepId: acquireStep.stepId,
     },
-    settlement: {
-      authoredArtifactId: identity.authoredArtifactId,
-      authoredArtifactVersion: 1,
-      authoredContentDigest: identity.authoredContentDigest,
-      inputDigest: identity.inputDigest,
-      requestId: objectId,
-      operation: 'image.acquire',
-      outcome,
-    },
+    settlement: imageAcquisitionSettlement(objectId, identity, outcome),
     target: {
       targetId: observer.targetId,
       identityId: observer.identityId,
@@ -1327,9 +1359,6 @@ export function createCoreHostObligationHooks(
         },
       };
     },
-    isBoundCoreExecutionStepTerminal(input) {
-      return isBoundImageStepTerminal(db, input);
-    },
     writeJournal(write) {
       switch (write.kind) {
         case 'settle-step':
@@ -1364,46 +1393,6 @@ export function createCoreHostObligationHooks(
       }
     },
   };
-}
-
-/** Whether the Core step bound to an image handoff is terminal with the handed-off decision digest. */
-function isBoundImageStepTerminal(
-  db: CoreDb,
-  input: Parameters<HostDesiredSyncObligationHooks['isBoundCoreExecutionStepTerminal']>[0]
-): boolean {
-  const steps = findImageAcquireSteps(db, input.objectId);
-  const ref = input.originalExecutionRef;
-  if (ref === null) {
-    // An unbound image (build, or acquire without a Core step) may not have an acquire step.
-    return input.acquisitionDecisionDigest === null && steps.length === 0;
-  }
-  if (
-    input.acquisitionDecisionDigest === null ||
-    steps.length !== 1 ||
-    steps[0]!.executionId !== ref.executionId ||
-    steps[0]!.stepId !== ref.stepId
-  ) {
-    return false;
-  }
-  const execution = { owner: { kind: 'server' as const }, executionId: ref.executionId };
-  const root = readJournalOrRefuse(() => readExecutionJournalRoot(db, execution));
-  const step = readJournalOrRefuse(() =>
-    readExecutionJournalInvocation(db, { execution, stepId: ref.stepId })
-  );
-  const phaseOk =
-    input.expectedOutcome === 'failure'
-      ? root.phase === 'closed' || root.phase === 'closing'
-      : root.phase === 'closed';
-  return (
-    root.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
-    step.carriage.operation === 'image.acquire' &&
-    step.carriage.requestId === input.objectId &&
-    step.control.target?.targetId === input.targetId &&
-    phaseOk &&
-    step.state === (input.expectedOutcome === 'success' ? 'completed' : 'failed') &&
-    step.control.outputRefs.length === 1 &&
-    step.control.outputRefs[0] === input.acquisitionDecisionDigest
-  );
 }
 
 const RetainedIdleDeleteExactStopResultSchema = SandboxPhysicalStopResultSchema.options[1].extend({

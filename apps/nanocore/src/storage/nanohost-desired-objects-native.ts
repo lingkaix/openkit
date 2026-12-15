@@ -128,14 +128,6 @@ export interface HostDesiredSyncObligationHooks {
     | { readonly kind: 'replayed' }
     | { readonly kind: 'refused'; readonly reason: string }
     | { readonly kind: 'none' };
-  /** Whether the Core step bound to an image handoff is terminal with the handed-off decision. */
-  isBoundCoreExecutionStepTerminal(input: {
-    readonly targetId: string;
-    readonly objectId: string;
-    readonly originalExecutionRef: { readonly executionId: string; readonly stepId: string } | null;
-    readonly acquisitionDecisionDigest: string | null;
-    readonly expectedOutcome: 'success' | 'failure';
-  }): boolean;
   /** Write-only journal port: executes one prepared write and never reads to decide. */
   writeJournal(write: DesiredJournalWrite): void;
 }
@@ -377,21 +369,11 @@ function deriveStepOutcomeFromRealState(
 function hydrateRecordState(input: {
   readonly row: typeof hostDesiredObjects.$inferSelect;
   readonly outboxRowsForObject: readonly ParsedStoredOutboxRow[];
-  readonly obligationHooks: HostDesiredSyncObligationHooks;
-  readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
-  readonly observedAt: string;
+  readonly resolveReloadFacts: (row: ParsedStoredDesiredObjectRow) => DesiredObjectFacts;
 }): { readonly state: DesiredObjectRecordState; readonly facts: DesiredObjectFacts } {
-  const { record, meta, object } = parseStoredDesiredObjectRow(input.row);
-  // B-R5: reload resolves every reference through the same resolver as admission and withdrawal.
-  const facts = input.obligationHooks.resolveDesiredObjectFacts({
-    mode: 'reload',
-    targetId: record.targetId,
-    object,
-    meta,
-    desiredRowExists: true,
-    authoritativeReady: input.authoritativeReady,
-    observedAt: input.observedAt,
-  });
+  const parsed = parseStoredDesiredObjectRow(input.row);
+  const { record, meta } = parsed;
+  const facts = input.resolveReloadFacts(parsed);
 
   const pendingOutbox = input.outboxRowsForObject.find((r) => r.state === 'pending');
   const completedOutbox =
@@ -490,6 +472,19 @@ function loadTargetDecisionState(input: {
     return list !== undefined ? list : [];
   };
 
+  const resolveReloadFacts = ({ record, object, meta }: ParsedStoredDesiredObjectRow) => {
+    const image = outboxOf(record.objectId).find((row) => row.handoffKind === 'image-prepared');
+    return obligationHooks.resolveDesiredObjectFacts({
+      mode: 'reload',
+      targetId,
+      object,
+      meta,
+      desiredRowExists: true,
+      authoritativeReady,
+      observedAt,
+      imageHandoff: image?.projection.handoffKind === 'image-prepared' ? image.projection : null,
+    });
+  };
   const facts = new Map<string, DesiredObjectFacts>();
   const rawActiveRows = orm
     .select()
@@ -501,9 +496,7 @@ function loadTargetDecisionState(input: {
       const hydrated = hydrateRecordState({
         row,
         outboxRowsForObject: outboxOf(row.objectId),
-        obligationHooks,
-        authoritativeReady,
-        observedAt,
+        resolveReloadFacts,
       });
       facts.set(hydrated.state.objectId, hydrated.facts);
       return hydrated.state;
@@ -530,9 +523,7 @@ function loadTargetDecisionState(input: {
         const hydrated = hydrateRecordState({
           row: historicalRow,
           outboxRowsForObject: outboxOf(historicalRow.objectId),
-          obligationHooks,
-          authoritativeReady,
-          observedAt,
+          resolveReloadFacts,
         });
         facts.set(hydrated.state.objectId, hydrated.facts);
         subject = hydrated.state;
@@ -557,7 +548,14 @@ function loadTargetDecisionState(input: {
   }
 
   assertTargetRowsAgree(targetId, targetRevision, activeObjects, subject);
-  assertOutboxRowsAgree(orm, targetId, parsedOutboxRows, activeObjects, subject);
+  assertOutboxRowsAgree(
+    orm,
+    targetId,
+    parsedOutboxRows,
+    activeObjects,
+    subject,
+    resolveReloadFacts
+  );
 
   return {
     state: {
@@ -652,7 +650,8 @@ function assertOutboxRowsAgree(
   targetId: string,
   outboxRows: readonly ParsedStoredOutboxRow[],
   activeObjects: readonly DesiredObjectRecordState[],
-  subject: DesiredObjectRecordState | null
+  subject: DesiredObjectRecordState | null,
+  resolveReloadFacts: (row: ParsedStoredDesiredObjectRow) => DesiredObjectFacts
 ): void {
   for (const ob of outboxRows) {
     const fault = (detail: string): NanoHostDesiredObjectsRefusal =>
@@ -678,6 +677,7 @@ function assertOutboxRowsAgree(
       throw fault('is pending for a closed desired object.');
     }
     if (ob.projection.handoffKind === 'image-prepared') {
+      if (decoded !== null) resolveReloadFacts(decoded);
       const proj = ob.projection;
       if (kind !== 'image' || meta.metaKind !== 'image-prepared') {
         throw fault('hands off a desired object without prepared-image metadata.');
@@ -706,15 +706,14 @@ function assertOutboxRowsAgree(
       }
       const failure = ob.resultDigest === 'failure:effect_failed';
       const statusAgrees =
-        ob.state === 'completed' ||
-        (lastStatus !== null &&
-          (lastStatus.phase === 'absent' ||
-            (failure && lastStatus.phase === 'failed') ||
-            (!failure &&
-              lastStatus.phase === 'succeeded' &&
-              lastStatus.result.digest === ob.resultDigest)));
+        lastStatus !== null &&
+        (lastStatus.phase === 'absent' ||
+          (failure && lastStatus.phase === 'failed') ||
+          (!failure &&
+            lastStatus.phase === 'succeeded' &&
+            lastStatus.result.digest === ob.resultDigest));
       if (!statusAgrees) {
-        throw fault('is pending but its result digest has no matching stored Host status.');
+        throw fault('has a result digest without a matching stored Host status.');
       }
     } else if (ob.projection.handoffKind === 'sandbox-runtime') {
       if (kind !== 'sandbox' || spec.deleteRequestId !== ob.projection.deleteRequestId) {
@@ -1092,6 +1091,7 @@ function validateHostDesiredObjectAdmission(input: {
     }
     const facts = obligationHooks.resolveDesiredObjectFacts({
       mode: 'admit',
+      imageHandoff: null,
       targetId,
       object,
       meta: callerMeta,
@@ -1222,6 +1222,7 @@ function validateHostDesiredObjectAdmission(input: {
 
   const facts = obligationHooks.resolveDesiredObjectFacts({
     mode: 'admit',
+    imageHandoff: null,
     targetId,
     object,
     meta: callerMeta,
@@ -1855,8 +1856,7 @@ function reconcileNativeHandoffOutboxInner(
   let idleDeleteClosed = false;
 
   if (outboxRow.projection.handoffKind === 'image-prepared') {
-    // B-5: load already proved the outbox projection equals the desired prepared identity.
-    const proj = outboxRow.projection;
+    // Reload verified the prepared identity, Host status and bound terminal step together.
     const nativeVerified = obligationHooks.verifyNativeHandoffReceipt({
       targetId: input.targetId,
       objectId: input.objectId,
@@ -1867,13 +1867,7 @@ function reconcileNativeHandoffOutboxInner(
     });
     if (nativeVerified === true) {
       receiverDecision = 'verified';
-      stepTerminalVerified = obligationHooks.isBoundCoreExecutionStepTerminal({
-        targetId: input.targetId,
-        objectId: input.objectId,
-        originalExecutionRef: proj.originalExecutionRef,
-        acquisitionDecisionDigest: proj.acquisitionDecisionDigest,
-        expectedOutcome: outboxRow.resultDigest === 'failure:effect_failed' ? 'failure' : 'success',
-      });
+      stepTerminalVerified = true;
     }
   } else if (outboxRow.projection.handoffKind === 'sandbox-runtime') {
     const proj = outboxRow.projection;
