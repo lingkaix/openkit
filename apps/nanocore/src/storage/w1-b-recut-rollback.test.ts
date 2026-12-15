@@ -18,7 +18,7 @@ import { countWrites, removeCounters } from './w1-b-store.fixture.js';
 
 // w1-b-exact-rows.test.ts already arms the object, revision, blob, outbox, and step-update
 // probes. w1-a-rules.test.ts A-F2 (55aade2e3) arms receipt insert, ack, prune, and horizon.
-// image-intent does not insert idempotency_requests. These probes add the Core rows it does
+// A-F2 keeps the receipt insert probe. These probes add the Core rows image-intent inserts
 // insert, and they re-check the desired object and revision through the journal entry.
 const events = [
   'INSERT ON control_executions',

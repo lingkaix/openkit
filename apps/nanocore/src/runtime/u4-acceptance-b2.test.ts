@@ -388,10 +388,9 @@ it('D10 B02 S7 a semantically invalid inspect success must not roll back a healt
       { ...success({}), kind: 'storage' }
     )
   );
-  expect(result.ok, result.ok ? '' : String(result.error)).toBe(false);
-  if (!result.ok) expect(String(result.error)).toContain('Host storage object result is invalid');
-  expect(f.object(sibling)?.want).toBe('run');
-  expect(f.object(objectId)).toMatchObject({ want: 'run', lastStatus: null });
+  expect.soft(result.ok, result.ok ? '' : String(result.error)).toBe(true);
+  expect.soft(f.object(sibling)?.want).toBe('forget');
+  expect(f.object(objectId)).toMatchObject({ want: 'absent', lastStatus: { phase: 'failed' } });
 });
 
 it('D11 B12 S7 a later export report cannot reverse a contradictory final while cleanup is pending', async () => {

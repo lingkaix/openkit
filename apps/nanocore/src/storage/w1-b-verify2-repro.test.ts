@@ -166,7 +166,22 @@ it('A-1 the same target keeps a blob a sibling still references', async () => {
   expect(f.object(otherId)?.want).toBe('run');
 });
 
-it('A-2 a later generation cannot prove the first generation never started', async () => {
+it('A-2 a new physical Epoch cannot prove the first Epoch never started', async () => {
+  const f = await owner();
+  await f.send(acquireInput);
+  await f.sync(0);
+  await f.advance();
+  expect(f.object(objectId)).toMatchObject({ want: 'absent', contactLevel: 1 });
+  f.current.physicalEpoch = 'hepoch_01950000-0000-7000-8000-000000000002';
+  f.current.connectionGeneration += 1;
+  const emitted = await f.sync(0);
+  expect(emitted.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'absent' }));
+  await f.sync(emitted.revision, neverStarted(objectId));
+  expect(f.object(objectId)?.want).toBe('absent');
+  expect(f.object(objectId)?.forgottenAt ?? null).toBeNull();
+});
+
+it('A-2 the same Epoch accepts never_started after a generation change', async () => {
   const f = await owner();
   await f.send(acquireInput);
   await f.sync(0);
@@ -176,8 +191,7 @@ it('A-2 a later generation cannot prove the first generation never started', asy
   const emitted = await f.sync(0);
   expect(emitted.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'absent' }));
   await f.sync(emitted.revision, neverStarted(objectId));
-  expect(f.object(objectId)?.want).toBe('absent');
-  expect(f.object(objectId)?.forgottenAt ?? null).toBeNull();
+  expect(f.object(objectId)?.want).toBe('forget');
 });
 
 it('A-3 an open idle-delete receipt survives a verified epoch replacement', async () => {

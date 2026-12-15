@@ -249,9 +249,17 @@ export interface CoreWriteEntryWrapper {
  * can never occupy an admission receipt and a caller cannot choose the domain. Main and the worker call this one function.
  */
 export function deriveDesiredObjectOriginalKey(
-  mutation: ControlNanoHostDesiredObjectsInput
+  mutation:
+    | ControlNanoHostDesiredObjectsInput
+    | Extract<ControlCoreJournalInput, { kind: 'image-intent' }>
 ): CoreWriteOriginalKey {
   switch (mutation.kind) {
+    case 'image-intent':
+      return {
+        kind: 'host-desired-object',
+        scope: mutation.target.targetId,
+        key: mutation.objectId,
+      };
     case 'upsert':
       return mutation.object.want === 'run'
         ? { kind: 'host-desired-object', scope: mutation.targetId, key: mutation.object.id }
@@ -291,8 +299,11 @@ export function deriveDesiredObjectOriginalKey(
 export function deriveTableOriginalKey(
   command: ControlWorkerCommand
 ): CoreWriteOriginalKey | undefined {
-  if (command.operation === 'core-journal' && command.input.kind === 'host-desired-objects') {
-    return deriveDesiredObjectOriginalKey(command.input.mutation);
+  if (command.operation === 'core-journal') {
+    if (command.input.kind === 'image-intent') return deriveDesiredObjectOriginalKey(command.input);
+    if (command.input.kind === 'host-desired-objects') {
+      return deriveDesiredObjectOriginalKey(command.input.mutation);
+    }
   }
   if (command.operation === 'nanohost-owner') {
     const mutation = command.mutation;
