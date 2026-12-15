@@ -131,7 +131,7 @@ async function createFixture() {
     inspectStorage: vi.fn(),
     prepareImage: vi.fn(async (input) => {
       order.push('prepare');
-      if (!input.authorize()) throw new Error('authorization lost');
+      if (!(await input.authorize())) throw new Error('authorization lost');
       return {
         imageDigest,
         environmentDefaults: {
@@ -180,7 +180,7 @@ async function createFixture() {
           },
         }),
       }),
-      deriveAffectedStorage: ({ replaceNow }) =>
+      deriveAffectedStorage: async ({ replaceNow }) =>
         replaceNow ? [{ expectedRevision: state.affectedRevision, storageRef }] : [],
       now: () => timestamp,
       privateWorkspaceIdForUser: quickChatWorkspaceIdForUser,
@@ -494,7 +494,7 @@ describe('Worker environment preparation', () => {
   it('refuses B publication when administrator or private-home authority is revoked', async () => {
     const fixture = await createFixture();
     vi.mocked(fixture.runtimeEffects.prepareImage).mockImplementationOnce(async (input) => {
-      expect(input.authorize()).toBe(true);
+      expect(await input.authorize()).toBe(true);
       fixture.state.administrator = false;
       return {
         imageDigest,
@@ -541,7 +541,7 @@ describe('Worker environment preparation', () => {
       },
     };
     vi.mocked(fixture.runtimeEffects.prepareImage).mockImplementationOnce(async (input) => {
-      expect(input.authorize()).toBe(true);
+      expect(await input.authorize()).toBe(true);
       fixture.state.affectedRevision = 8;
       return {
         imageDigest,
