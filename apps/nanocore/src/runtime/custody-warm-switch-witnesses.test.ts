@@ -424,7 +424,7 @@ async function createWarmSwitchFixture(
         : [],
     });
   };
-  let configuration = snapshot(A);
+  let configuration = await snapshot(A);
   const interception = new PolicyInterception();
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => configuration,
@@ -444,7 +444,7 @@ async function createWarmSwitchFixture(
     const admittedThreadId = otherThread
       ? (await store.createThread(DEMO_WORKSPACE_ID, `Separate custody Thread ${name}`)).id
       : threadId;
-    configuration = snapshot(resources);
+    configuration = await snapshot(resources);
     const index = ordinal++;
     const requestId = testEntityId('tu', `custody-${label}-request-${index}`).slice(3);
     const triggerActor = { kind: 'user' as const, id: requesterUserId };
