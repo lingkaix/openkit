@@ -1112,20 +1112,6 @@ function validateHostDesiredObjectAdmission(input: {
         `Sandbox desired object ${object.id} originPhysicalEpoch (${object.spec.originPhysicalEpoch}) does not match the authoritative Ready Epoch.`
       );
     }
-    if (callerMeta.metaKind === 'sandbox' && callerMeta.originalExecutionRef !== null) {
-      // The caller may only repeat the allocation reference that Core itself resolves.
-      if (
-        callerMeta.originalExecutionRef.executionId !==
-          `sandbox-allocation:${object.spec.createRequestId}` ||
-        callerMeta.originalExecutionRef.stepId !== `admit:${object.spec.incarnationId}`
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_spec_conflict',
-          `Caller metadata originalExecutionRef cannot override Turn Sandbox allocation sandbox-allocation:${object.spec.createRequestId}.`
-        );
-      }
-      callerMeta = { ...callerMeta, originalExecutionRef: null };
-    }
     const facts = obligationHooks.resolveDesiredObjectFacts({
       mode: 'admit',
       targetId,
@@ -1631,10 +1617,14 @@ function applyNanoHostDesiredObjectsMutationInner(
       obligationHooks,
       observedAt,
     });
-    if (located !== null && state.subject === null) {
+    if (
+      located !== null &&
+      (state.subject?.kind !== 'sandbox' ||
+        state.subject.spec.createRequestId !== input.createRequestId)
+    ) {
       throw new NanoHostDesiredObjectsRefusal(
         'nanohost_object_protocol_fault',
-        `Core Sandbox allocation ${input.createRequestId} names incarnation ${located.incarnationId} without a desired object.`
+        `Core Sandbox allocation ${input.createRequestId} names incarnation ${located.incarnationId} without a matching desired object.`
       );
     }
     const reply = runDesiredTransaction(
