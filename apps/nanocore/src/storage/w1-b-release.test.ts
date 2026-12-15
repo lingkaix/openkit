@@ -210,11 +210,13 @@ it('[B-2] never_started cancels the matching unstarted acquisition before Forget
   const f = await open();
   const a = await acquire(f);
   await a.send();
-  await f.sync(1, 0);
-  const revision = await f.exchange.withdrawImageObject(objectId, targetId);
+  const sent = await f.sync(1, 0);
+  await f.exchange.withdrawImageObject(objectId, targetId);
   expect(f.object(objectId)).toMatchObject({ contactLevel: 1, want: 'absent' });
   const proof = { id: objectId, kind: 'image', phase: 'absent', proof: { kind: 'never_started' } };
-  const reply = await f.sync(2, revision, proof);
+  // The first Absent send stamps absentSentRevision. never_started is valid only on a later claim that covers it.
+  const absent = await f.sync(2, sent.revision, proof);
+  const reply = await f.sync(3, absent.revision, proof);
   expect(a.steps()).toMatchObject([{ state: 'cancelled' }]);
   expect(reply.objects).toMatchObject([{ id: objectId, want: 'forget' }]);
   expect(f.object(objectId)?.forgottenAt).toBeNull();
