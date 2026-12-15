@@ -2,7 +2,6 @@
 
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   imageDigest,
   objectId,
@@ -87,14 +86,12 @@ it('[B-F6] replacement needs a durable fence of the originating physical epoch',
   const sent = await f.sync(0);
   await f.advance(id);
   expect(f.object(id)).toMatchObject({ want: 'absent', contactLevel: 1 });
-  const fence = readAdmittedTestNanoHost(f.core, (db) =>
-    db
-      .prepare(
-        'SELECT fenced_by_epoch FROM nanohost_physical_epochs WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?'
-      )
-      .get(f.deploymentId, targetId, physicalEpoch)
-  );
-  expect(fence).toEqual({ fenced_by_epoch: null });
+  const history = await f.storage.owner.readSnapshot('nanohost.epoch-history', {
+    targetId,
+    physicalEpoch,
+  });
+  if (history.state !== 'ready') throw new Error(`NanoHost epoch history read is ${history.state}`);
+  expect(history.value).toMatchObject({ invalidation: null, pendingRetirement: null });
   // Present the successor observation without adding the durable predecessor fence.
   const next = allocateEntityId('hepoch');
   f.current.physicalEpoch = next;
