@@ -318,7 +318,7 @@ async function fixture(
     toState: 'materialized',
     observedAt: timestamp,
   });
-  seedTestNanoHostCompletedWorkspaceHandoff(coreDb, preparedAttempt.attemptId);
+  await seedTestNanoHostCompletedWorkspaceHandoff(coreDb, preparedAttempt.attemptId);
   const { grant: attempt } = retainPreparedTestNanoHostSubmission(coreDb, {
     admission: entry,
     attemptId: preparedAttempt.attemptId,

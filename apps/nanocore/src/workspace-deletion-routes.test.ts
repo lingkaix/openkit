@@ -780,14 +780,14 @@ it.each([
         suffix: 'deletion_recovery',
         workspaceId: workspace.id,
       });
-      retainDeletionQuiescenceBackend(coreDb, {
+      await retainDeletionQuiescenceBackend(coreDb, {
         ...recovery,
         physicalCleanedAt: timestamp,
         state: 'cleaned',
         suffix: 'deletion_recovery',
       });
     } else if (blocker === 'physical worker cleanup') {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite
           .prepare(
             `INSERT INTO worker_backend_sessions (
@@ -1018,7 +1018,7 @@ function insertDeletionQuiescenceLease(
   return { workerRecovery };
 }
 
-function retainDeletionQuiescenceBackend(
+async function retainDeletionQuiescenceBackend(
   coreDb: ReturnType<typeof openCoreDb>,
   input: {
     physicalCleanedAt: string | null;
@@ -1028,7 +1028,7 @@ function retainDeletionQuiescenceBackend(
   }
 ): void {
   const attemptId = testEntityId('attempt', `lease_${input.suffix}`);
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const result = sqlite
       .prepare(`UPDATE worker_backend_sessions
         SET state = ?, physical_cleaned_at = ?, worker_recovery_json = ? WHERE attempt_id = ?`)
@@ -1110,7 +1110,7 @@ it('keeps W5 closed for five cleaned legacy attempts without Workspace generatio
         suffix,
         workspaceId: workspace.id,
       });
-      retainDeletionQuiescenceBackend(coreDb, {
+      await retainDeletionQuiescenceBackend(coreDb, {
         ...recovery,
         physicalCleanedAt,
         state: 'cleaned',
@@ -1196,7 +1196,7 @@ it('refuses deletion when one of five failed attempts remains closing without re
         suffix,
         workspaceId: workspace.id,
       });
-      retainDeletionQuiescenceBackend(coreDb, {
+      await retainDeletionQuiescenceBackend(coreDb, {
         ...recovery,
         physicalCleanedAt: unproved ? null : physicalCleanedAt,
         state: unproved ? 'launching' : 'cleaned',
@@ -1307,7 +1307,7 @@ it.each([
       workspaceId: workspace.id,
     });
     // Establish an intact private cleanup observation before any deliberate corruption.
-    retainDeletionQuiescenceBackend(coreDb, {
+    await retainDeletionQuiescenceBackend(coreDb, {
       ...recovery,
       physicalCleanedAt: new Date().toISOString(),
       state: 'cleaned',
@@ -1331,11 +1331,11 @@ it.each([
     const recoveryBeforeRemovingBackend =
       fixture.backend === 'missing' ? deletionFixtureRecoveryState(coreDb, attemptId) : undefined;
     if (fixture.backend === 'missing') {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite.prepare('DELETE FROM worker_backend_sessions WHERE attempt_id = ?').run(attemptId)
       );
     } else if (fixture.backend === 'mismatched-thread') {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite
           .prepare('UPDATE worker_backend_sessions SET thread_id = ? WHERE attempt_id = ?')
           .run(
@@ -1344,7 +1344,7 @@ it.each([
           )
       );
     } else if (fixture.backend === 'physical-cleaned') {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite
           .prepare(
             "UPDATE worker_backend_sessions SET state = 'physical-cleaned' WHERE attempt_id = ?"
@@ -1352,7 +1352,7 @@ it.each([
           .run(testEntityId('attempt', `lease_${fixture.suffix}`))
       );
     } else if (fixture.backend === 'cleaned-without-timestamp') {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite
           .prepare(
             'UPDATE worker_backend_sessions SET physical_cleaned_at = NULL WHERE attempt_id = ?'

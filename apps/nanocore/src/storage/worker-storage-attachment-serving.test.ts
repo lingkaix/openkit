@@ -293,7 +293,7 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
           break;
         case 'target':
           expect(
-            mutateAdmittedTestNanoHost(
+            await mutateAdmittedTestNanoHost(
               core,
               (sqlite) =>
                 sqlite
@@ -305,7 +305,7 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
           ).toBe(1);
           break;
         case 'revision':
-          expect(bumpAdmittedTestStorageRevision(core, reserved)).toBe(1);
+          expect(await bumpAdmittedTestStorageRevision(core, reserved)).toBe(1);
           break;
       }
     } finally {

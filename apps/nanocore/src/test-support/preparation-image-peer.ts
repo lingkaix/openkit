@@ -224,7 +224,7 @@ export function preparationImagePeer(
         : null;
     },
     async settlePreparedImage({ objectId, meta, outcome }) {
-      mutateAdmittedTestNanoHost(core, (sqlite) =>
+      await mutateAdmittedTestNanoHost(core, (sqlite) =>
         insertWorkerImageSettlementInTransaction(
           { sqlite },
           { ...meta, requestId: objectId, outcome }

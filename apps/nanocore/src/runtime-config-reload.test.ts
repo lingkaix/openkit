@@ -158,7 +158,7 @@ describe('NanoHost restart-required reload fencing', () => {
         });
         const authority = getNanoHostTransportSessionAuthority(app);
         authorities.push(authority);
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
               'INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at) VALUES (?, ?, ?, ?)'

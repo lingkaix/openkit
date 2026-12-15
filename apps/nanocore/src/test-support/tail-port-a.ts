@@ -62,16 +62,17 @@ export function admittedWorkerControlRecorders(coreDb: CoreDb) {
     acceptedRecordRecorder: {
       prepareObservation: (record: Parameters<typeof prepareWorkerControlObservation>[1]) =>
         prepareWorkerControlObservation(coreDb, record),
-      record: (input: Parameters<typeof writeWorkerControlAcceptedRecord>[1]) =>
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      record: async (input: Parameters<typeof writeWorkerControlAcceptedRecord>[1]) => {
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           writeWorkerControlAcceptedRecord({ sqlite }, input)
-        ),
+        );
+      },
     },
     sequenceRecorder: {
-      accept: (
+      accept: async (
         input: Parameters<ReturnType<typeof createWorkerControlSequenceRecorder>['accept']>[0]
       ) =>
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           createWorkerControlSequenceRecorder({ sqlite }).accept(input)
         ),
     },
@@ -103,7 +104,7 @@ export function readAdmittedTestNanoHostRefusing<Value>(
  * acknowledged Native launching anchor, as the configured Harness does after K8. The shared
  * submit fixture creates its own attempt; this one keeps the caller's preparation.
  */
-export function submitPreparedTestNanoHostLease(
+export async function submitPreparedTestNanoHostLease(
   coreDb: CoreDb,
   input: {
     readonly admission: CoreSchedulerQueueEntry;
@@ -133,7 +134,7 @@ export function submitPreparedTestNanoHostLease(
   const deploymentId = 'test-worker-deployment';
   const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
   const startupDeadline = nanoHostStartupDeadline({ createdAt: observedAt });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     sqlite
       .prepare(`INSERT INTO nanohost_runtime_targets (
         target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
@@ -207,14 +208,14 @@ export function submitPreparedTestNanoHostLease(
  * The Core attempt row no longer carries them. An attempt with no Native anchor gets a pre-submit
  * anchor on the admitted RuntimeTarget, the same Worker evidence a recovering Worker would leave.
  */
-export function patchTestNanoHostRecoveryProof(
+export async function patchTestNanoHostRecoveryProof(
   coreDb: CoreDb,
   attemptId: string,
   patch: { recoveryState?: 'awaiting-reconnect'; recoveryDeadline?: string }
-): void {
+): Promise<void> {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
   const startupDeadline = nanoHostStartupDeadline(attempt);
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const row = sqlite
       .prepare(
         'SELECT worker_recovery_json AS proof FROM worker_backend_sessions WHERE attempt_id = ?'
@@ -280,12 +281,12 @@ export function patchTestNanoHostRecoveryProof(
 }
 
 /** Marks the exact Native anchor as awaiting its Worker's reconnect proof, as boot recovery does. */
-export function markTestNanoHostAwaitingReconnect(
+export async function markTestNanoHostAwaitingReconnect(
   coreDb: CoreDb,
   attemptId: string,
   recoveryDeadline: string
-): void {
-  patchTestNanoHostRecoveryProof(coreDb, attemptId, {
+): Promise<void> {
+  await patchTestNanoHostRecoveryProof(coreDb, attemptId, {
     recoveryState: 'awaiting-reconnect',
     recoveryDeadline,
   });
@@ -312,8 +313,8 @@ export async function admittedRootNanoHostFixture(coreDb: CoreDb): Promise<{
   return {
     storage: opened.value,
     sqlite,
-    setup: (write: (sqlite: Database.Database) => void): void => {
-      mutateAdmittedTestNanoHost(coreDb, write);
+    setup: async (write: (sqlite: Database.Database) => void): Promise<void> => {
+      await mutateAdmittedTestNanoHost(coreDb, write);
     },
     reopen: async (): Promise<void> => {
       await reopenAdmittedTestNanoHost(coreDb);

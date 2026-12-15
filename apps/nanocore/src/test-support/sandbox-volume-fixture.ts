@@ -1,3 +1,4 @@
+import { assertAdmittedNanoHostReady } from './admitted-nanohost.js';
 import { sandboxFixture } from './sandbox-fixture.js';
 import type { TestVolume } from './sandbox-volume-records.js';
 
@@ -52,6 +53,7 @@ export async function createTestHarnessOnReadySandbox(
   runtime: HarnessInput,
   volume?: TestVolume
 ): Promise<void> {
+  await assertAdmittedNanoHostReady(coreDb);
   sandboxFixture(coreDb)('harness', { runtime, volume });
   await createNanoHostHarnessRuntime(writer, runtime);
 }

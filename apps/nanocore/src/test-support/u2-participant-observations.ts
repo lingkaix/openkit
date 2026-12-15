@@ -10,18 +10,19 @@ export async function withTestChargedParticipant(
   participantId: string,
   probe: () => Promise<void>
 ): Promise<void> {
-  const change = (from: 'disposed' | 'claimed', to: 'disposed' | 'claimed') =>
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+  const change = async (from: 'disposed' | 'claimed', to: 'disposed' | 'claimed') => {
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
       const result = sqlite
         .prepare('UPDATE sandbox_participants SET state=? WHERE participant_id=? AND state=?')
         .run(to, participantId, from);
       if (result.changes !== 1) throw new Error('Fixture did not isolate the original claim.');
     });
-  change('disposed', 'claimed');
+  };
+  await change('disposed', 'claimed');
   try {
     await probe();
   } finally {
-    change('claimed', 'disposed');
+    await change('claimed', 'disposed');
   }
 }
 
@@ -52,7 +53,7 @@ export async function withTestSandboxRemovalRefusal(
   probe: () => Promise<void>
 ) {
   const id = incarnationId.replaceAll("'", "''");
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     sqlite.exec(`
     CREATE TRIGGER refuse_original_retirement_delete BEFORE UPDATE OF lifecycle_state ON sandbox_runtime_records
     WHEN NEW.sandbox_runtime_id = '${id}' AND NEW.lifecycle_state = 'stopped'
@@ -62,7 +63,7 @@ export async function withTestSandboxRemovalRefusal(
   try {
     await probe();
   } finally {
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec('DROP TRIGGER refuse_original_retirement_delete')
     );
   }

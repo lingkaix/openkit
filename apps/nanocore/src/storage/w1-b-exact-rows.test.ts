@@ -91,7 +91,7 @@ it('[B-3] short Native settlement leaves Native unchanged and the earlier Core d
       ])
     );
   const before = read();
-  const hits = mutateAdmittedTestNanoHost(f.core, (db) => countWrites(db, event, true));
+  const hits = await mutateAdmittedTestNanoHost(f.core, (db) => countWrites(db, event, true));
   try {
     const result = await observe(f.sync(1, admitted.revision, succeeded));
     expect(hits()).toBe(1);
@@ -102,7 +102,7 @@ it('[B-3] short Native settlement leaves Native unchanged and the earlier Core d
       settlementMeta: { pendingNativeHandoff: { handoffKind: 'image-prepared' } },
     });
   } finally {
-    mutateAdmittedTestNanoHost(f.core, (db) => removeCounters(db, event));
+    await mutateAdmittedTestNanoHost(f.core, (db) => removeCounters(db, event));
   }
 });
 

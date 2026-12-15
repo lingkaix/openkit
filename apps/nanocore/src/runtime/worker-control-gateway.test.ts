@@ -1133,13 +1133,13 @@ describe('WorkerControlGateway', () => {
           replayFrames.push(record);
           if (record.event.data.chunkIndex === 1 && !retriedPublication) {
             // The accepted-record table lives in the admitted NanoHost file after K8.
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
               sqlite.exec(
                 "CREATE TRIGGER fail_receipt BEFORE INSERT ON worker_control_records BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END"
               )
             );
             await expect(send(record)).rejects.toThrow('injected receipt failure');
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
               sqlite.exec('DROP TRIGGER fail_receipt')
             );
             coreDb.sqlite.close();

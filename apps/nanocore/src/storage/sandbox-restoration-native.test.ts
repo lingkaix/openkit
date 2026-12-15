@@ -476,7 +476,7 @@ it('rolls back the Sandbox update when the Harness update fails in the actual wo
   const f = await fixture();
   const before = tuple(f.db);
   // No writer is in flight; install a persistent fault on the Native side of the held pair.
-  mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+  await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
     sqlite.exec(`CREATE TRIGGER fail_restore_harness BEFORE UPDATE OF drain_state
       ON harness_instance_records WHEN NEW.drain_state = 'accepting'
       BEGIN SELECT RAISE(ABORT, 'restore harness update fault'); END`)
@@ -486,7 +486,9 @@ it('rolls back the Sandbox update when the Harness update fails in the actual wo
   ).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
   expect(tuple(f.db)).toEqual(before);
   // The schema admission on reopen must see the shipped schema, not the injected fault.
-  mutateAdmittedTestNanoHost(f.db, (sqlite) => sqlite.exec('DROP TRIGGER fail_restore_harness'));
+  await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+    sqlite.exec('DROP TRIGGER fail_restore_harness')
+  );
   expect(await coldTuple(f)).toEqual(before);
 });
 
@@ -528,7 +530,7 @@ it.each(['sandbox', 'sessions'] as const)(
 it('rolls back the whole-Sandbox drain when the actual native Harness update fails', async () => {
   const f = await fixture(false, false);
   const before = tuple(f.db);
-  mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+  await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
     sqlite.exec(`CREATE TRIGGER fail_claim_harness BEFORE UPDATE OF drain_state
       ON harness_instance_records WHEN NEW.drain_state = 'draining'
       BEGIN SELECT RAISE(ABORT, 'claim harness update fault'); END`)
@@ -538,7 +540,9 @@ it('rolls back the whole-Sandbox drain when the actual native Harness update fai
     commit: 'not-committed',
   });
   expect(tuple(f.db)).toEqual(before);
-  mutateAdmittedTestNanoHost(f.db, (sqlite) => sqlite.exec('DROP TRIGGER fail_claim_harness'));
+  await mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+    sqlite.exec('DROP TRIGGER fail_claim_harness')
+  );
   expect(await coldTuple(f)).toEqual(before);
 });
 

@@ -14,14 +14,16 @@ import {
 } from '../scheduler-records.js';
 import {
   ControlStoreWorkerError,
-  getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -51,7 +53,6 @@ import {
   workerBackendLineageFromRuntimeImage,
 } from './worker-backend-session-records.js';
 import { getWorkerCheckpoint, updateWorkerCheckpoint } from './worker-checkpoints.js';
-import { getWorkerControlAcceptedFinalStatus } from './worker-control-records.js';
 import {
   endWorkerTurnJournalRelease,
   endWorkerTurnMaterialization,
@@ -928,16 +929,19 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
         workerSessionId: sessionId,
       });
       const [original] = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint);
-      const lineage = {
-        ...checkpoint,
-        launchId: sessionId,
-        packageSnapshotId: original!.inputRef!,
+      const readFinal = async () => {
+        const owner = currentAdmittedTestNanoHostOwner(coreDb);
+        if (!owner) throw new Error('NanoHost fixture read: missing');
+        const result = await owner.readSnapshot('nanohost.worker-control', {
+          attemptId: original!.attemptId,
+        });
+        if (result.state !== 'ready') {
+          const reason = result.state === 'unavailable' ? result.reason : result.state;
+          throw new Error(`NanoHost fixture read: ${reason}`);
+        }
+        return result.value.acceptedFinalStatus;
       };
-      const readFinal = () =>
-        getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-          getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
-        );
-      expect(readFinal()).toEqual({ state: 'ready', value: null });
+      expect(await readFinal()).toBeNull();
       if (failure !== 'authority-denial') {
         // Supply the retained cleanup tuple for this classifier fixture while K7 holds the
         // production mixed recovery writer pending K8.
@@ -990,7 +994,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
         });
         expect(closed).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
         await endWorkerTurnJournalRelease(store, workspaceDb, checkpoint.turnId, closed.fenceRef!);
-        expect(readFinal()).toEqual({ state: 'ready', value: null });
+        expect(await readFinal()).toBeNull();
       }
       if (failure === 'incomplete-lease')
         coreDb.sqlite
@@ -1008,11 +1012,16 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
       const reopenedNative = await openAdmittedTestNanoHost(reopenedCore);
       try {
         const reopenedStore = await createDemoStore({ dataRoot: coreDb.dataRoot });
-        expect(
-          reopenedNative.value.owner.read((sqlite) =>
-            getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
-          )
-        ).toEqual({ state: 'ready', value: null });
+        const reopenedFinal = await reopenedNative.value.owner.readSnapshot(
+          'nanohost.worker-control',
+          { attemptId: original!.attemptId }
+        );
+        if (reopenedFinal.state !== 'ready') {
+          const reason =
+            reopenedFinal.state === 'unavailable' ? reopenedFinal.reason : reopenedFinal.state;
+          throw new Error(`NanoHost fixture read: ${reason}`);
+        }
+        expect(reopenedFinal.value.acceptedFinalStatus).toBeNull();
         expect(
           getWorkerCheckpoint(
             reopenedWorkspace,
@@ -1426,17 +1435,17 @@ it('proves an attached never-submitted checkpoint only from the exact admitted N
     expect(checkpoint).toMatchObject({ stage: 'running_worker', workerSessionId: sessionId });
     const prove = () =>
       hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint);
-    expect(prove()).toBe(true);
+    expect(await prove()).toBe(true);
     await shutdownControlStoreWorkerClient();
-    expect(prove()).toBe(false);
+    expect(await prove()).toBe(false);
     await openAdmittedTestNanoHost(coreDb);
-    expect(prove()).toBe(true);
+    expect(await prove()).toBe(true);
     writeNanoHostFixture(coreDb, ({ sqlite }) => {
       sqlite
         .prepare('UPDATE worker_backend_sessions SET physical_cleaned_at=NULL WHERE turn_id=?')
         .run(reservedTurnId);
     });
-    expect(prove()).toBe(false);
+    expect(await prove()).toBe(false);
     expect(getWorkerCheckpoint(workspaceDb, workspaceId, threadId, reservedTurnId!)).toEqual(
       checkpoint
     );

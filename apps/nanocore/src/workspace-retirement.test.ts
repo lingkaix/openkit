@@ -308,7 +308,7 @@ async function retainRuntimeFences(f: {
 }) {
   const target = await recordTestNativeRuntimeTarget(f.coreDb, 'retirement-target');
   // Three earlier Turns each hold one Sandbox allocation on this Host.
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     setTestNanoHostSandboxSlots(sqlite, target.targetId, 3)
   );
   const nanoHost = currentAdmittedTestNanoHostOwner(f.coreDb);

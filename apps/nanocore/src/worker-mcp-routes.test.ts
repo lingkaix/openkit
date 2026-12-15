@@ -2858,7 +2858,7 @@ describe('worker MCP routes', () => {
           claimPeer(index, turn.id);
         }
         const target = await recordTestNativeRuntimeTarget(coreDb);
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           setTestNanoHostSandboxSlots(sqlite, target.targetId, 2)
         );
         await createTestHarnessOnReadySandbox(coreDb, nativeStorage.value.owner, {
@@ -3046,7 +3046,7 @@ describe('worker MCP routes', () => {
         ).toEqual([expect.objectContaining({ id: queued.id, status: 'pending' })]);
         peersByIndex.delete(2);
         // Lose only the valid, unstarted binding; the fixture claims no physical close.
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
           const { changes } = sqlite
             .prepare(`DELETE FROM harness_handles
             WHERE harness_handle_id = ? AND launch_id = ?

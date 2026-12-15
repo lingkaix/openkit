@@ -222,8 +222,8 @@ export async function createAttemptAbandonmentStorage(dataRoot: string) {
       return { beforeCount, deletedCount };
     },
     /** Removes the accepted final's companion event for the at-rest-loss regression. */
-    removeNativeTerminalEvent(turnId: string): number {
-      return mutateAdmittedTestNanoHost(
+    async removeNativeTerminalEvent(turnId: string): Promise<number> {
+      return await mutateAdmittedTestNanoHost(
         coreDb,
         (sqlite) =>
           sqlite
@@ -234,8 +234,8 @@ export async function createAttemptAbandonmentStorage(dataRoot: string) {
       );
     },
     /** Damages only the retained cleanup generation, after a genuine acknowledged cleanup. */
-    mismatchCleanupGeneration(attemptId: string) {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    async mismatchCleanupGeneration(attemptId: string) {
+      await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         const row = sqlite
           .prepare(
             'SELECT worker_recovery_json AS proofJson FROM worker_backend_sessions WHERE attempt_id=?'

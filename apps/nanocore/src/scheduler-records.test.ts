@@ -1861,7 +1861,7 @@ describe('admitted NanoHost scheduler replacements', () => {
       reason: 'attempt-not-live',
     });
     // The retained heartbeat is still live across this boundary. The original grant cannot renew.
-    seedTestNanoHostHeartbeat(coreDb, {
+    await seedTestNanoHostHeartbeat(coreDb, {
       attemptId: f.attemptId,
       heartbeatTimeoutMs: 30_000,
       workerSequence: 1,

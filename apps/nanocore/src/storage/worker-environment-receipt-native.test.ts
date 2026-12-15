@@ -383,7 +383,7 @@ async function fixture(kind: Kind) {
       threadId: thread.id,
       workspaceId: home.id,
     };
-    binding = mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    binding = await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
       const owner = { sqlite };
       const created = createWorkerStorageBinding(owner, seed);
       const reserved = reserveWorkerStorageAttachment(owner, {

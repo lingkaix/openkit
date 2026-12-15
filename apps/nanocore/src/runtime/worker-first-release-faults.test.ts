@@ -744,7 +744,7 @@ async function faultFixture({
     }
   );
   const selectedVolume = priorVolume
-    ? mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    ? await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         const binding = createWorkerStorageBinding(
           { sqlite },
           {
@@ -2281,7 +2281,7 @@ describe('first-release worker faults (real Core crossings)', () => {
       ).toEqual([]);
       expect(readAttempt()).toEqual(attempt);
       expect(readExclusions()).toEqual(exclusions);
-      expect(readStoppedTestNanoHost(f.coreDb, readNativeEvidence)).toEqual(nativeEvidence);
+      expect(await readStoppedTestNanoHost(f.coreDb, readNativeEvidence)).toEqual(nativeEvidence);
       expect(f.effects.map((effect) => effect.kind)).not.toContain('file.export');
       expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
       expect(inspect.operation).toBe('session.inspect');
@@ -2436,7 +2436,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toEqual(attempt);
         expect(readExecutionJournalRoot(f.coreDb, execution).exclusionRefs).toEqual(exclusions);
         expect(
-          readStoppedTestNanoHost(f.coreDb, (sqlite) =>
+          await readStoppedTestNanoHost(f.coreDb, (sqlite) =>
             getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
           )
         ).toMatchObject(final);
@@ -2702,7 +2702,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           .filter(
             (event) => event.event === 'turn.completed' || event.event === 'turn.interrupted'
           );
-        const accepted = readStoppedTestNanoHost(f.coreDb, (sqlite) =>
+        const accepted = await readStoppedTestNanoHost(f.coreDb, (sqlite) =>
           getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
         );
         if (failureWins) {
@@ -2866,7 +2866,7 @@ it('records one bound release refusal and leaves a foreign Sandbox untouched', a
     const binding = onNative(f.coreDb, (owner) =>
       getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
     )!.sandboxBindingRef;
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
       sqlite
         .prepare(`INSERT INTO sandbox_runtime_records (
       sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
@@ -2953,7 +2953,7 @@ it('records one bound release refusal and leaves a foreign Sandbox untouched', a
     ).toEqual({ drain_state: 'accepting' });
     expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
   } finally {
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
       sqlite
         .prepare(`DELETE FROM sandbox_runtime_records
       WHERE sandbox_runtime_id = 'other-sandbox'`)
@@ -3211,18 +3211,18 @@ function releaseRefusalNativeState(f: { coreDb: CoreDb; integration(): string })
   );
 }
 
-function refuseNativeDrain(f: Awaited<ReturnType<typeof faultFixture>>) {
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+async function refuseNativeDrain(f: Awaited<ReturnType<typeof faultFixture>>) {
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     sqlite.exec(`
     CREATE TRIGGER release_refusal_cut BEFORE UPDATE OF drain_state ON harness_instance_records
     WHEN NEW.drain_state='draining' AND NEW.lifecycle_state='failed'
     BEGIN SELECT RAISE(ABORT, 'Native refused Harness drain'); END
   `)
   );
-  return () =>
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      sqlite.exec('DROP TRIGGER release_refusal_cut')
-    );
+  return async () =>
+    await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      sqlite.exec('DROP TRIGGER release_refusal_cut');
+    });
 }
 
 async function bootRefusalFixture() {
@@ -3253,7 +3253,7 @@ async function bootRefusalFixture() {
     freshEmpty: true,
   });
   // Two resident Sandboxes (original + sibling) on this Host.
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     setTestNanoHostSandboxSlots(sqlite, target.targetId, 2)
   );
   // The Harness writer requires an admitted Ready Sandbox with its attached Volume.
@@ -3359,13 +3359,13 @@ it.each([false, true])(
     const f = await faultFixture({ orderReleaseRefusalRecycle: true });
     try {
       await f.waitQueued('session.open');
-      const restore = refuseNativeDrain(f);
+      const restore = await refuseNativeDrain(f);
       try {
         const first = await f.post(releaseRefusalPoll, mismatchedBuild);
         expect(first.status).toBe(503);
         expect(first.body).toContain('NanoHost Sandbox release refusal is unavailable.');
         if (parentDrained) {
-          mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
             sqlite
               .prepare(
                 "UPDATE sandbox_runtime_records SET drain_state='draining' WHERE sandbox_integration_binding_ref=?"
@@ -3397,7 +3397,7 @@ it.each([false, true])(
         }
         expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
       } finally {
-        restore();
+        await restore();
       }
       const restored = await f.post(releaseRefusalPoll, mismatchedBuild);
       expect(restored.status).toBe(503);
@@ -3421,7 +3421,7 @@ it('lets an ordinary drain dispatch without assigning it a release refusal', asy
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
   try {
     await f.waitQueued('session.open');
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
       sqlite
         .prepare(
           "UPDATE sandbox_runtime_records SET drain_state='draining' WHERE sandbox_integration_binding_ref=?"
@@ -3495,7 +3495,7 @@ it('keeps the original release refusal held when its resident has disappeared', 
       },
     });
   })();
-  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
     sqlite
       .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_integration_binding_ref=?')
       .run(f.integration());
@@ -3555,7 +3555,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
       expect(
         await harnessRecords.removeNanoHostSandboxRuntimeByBinding(f.nativeOwner, predecessor)
       ).toBe('incomplete');
-      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+      await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
         setTestNanoHostSandboxSlots(sqlite, targetId, 2)
       );
       const successor = 'sandbox-binding-refusal-successor';
@@ -3580,7 +3580,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
       const accepting = [{ drain: 'accepting', harnessDrain: 'accepting', harnessLife: 'open' }];
       expect(successorState()).toEqual(accepting);
       // Count committed successor drain writes alongside the reopened state.
-      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
         sqlite.exec(`
           CREATE TABLE test_successor_drains (binding TEXT);
           CREATE TRIGGER test_successor_drain AFTER UPDATE OF drain_state ON sandbox_runtime_records
@@ -4289,7 +4289,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
     };
 
     if (cut === 'before Native FULL') {
-      mutateAdmittedTestNanoHost(db, (sqlite) =>
+      await mutateAdmittedTestNanoHost(db, (sqlite) =>
         sqlite.exec(`CREATE TRIGGER row7_cut BEFORE UPDATE OF state ON worker_backend_sessions
           WHEN NEW.state='cleaned'
           BEGIN SELECT RAISE(ABORT, 'Row 7 cut before coupled backend completion'); END`)
@@ -4297,7 +4297,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       await checkHoldAfterRestart();
       expect(readVolume()).toEqual(originalHold);
       expect(readBackend().state).toBe('cleanup-failed');
-      mutateAdmittedTestNanoHost(db, (sqlite) => sqlite.exec('DROP TRIGGER row7_cut'));
+      await mutateAdmittedTestNanoHost(db, (sqlite) => sqlite.exec('DROP TRIGGER row7_cut'));
       await restart().run();
       expect(readVolume().revision).toBe(originalHold!.revision + 1);
     } else if (cut === 'absent completion') {
@@ -4349,7 +4349,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
         } else if (cut.endsWith('contributor') || cut === 'different binding') {
           const exactBackend = readBackend();
           // Withhold only one original proof. Keep the later writer intact.
-          mutateAdmittedTestNanoHost(db, (sqlite) => {
+          await mutateAdmittedTestNanoHost(db, (sqlite) => {
             const changed =
               cut === 'different binding'
                 ? sqlite

@@ -1321,7 +1321,7 @@ describe('Worker storage bindings', () => {
       });
       expect(transferred.currentWorkSlotRef).toBe(first.currentWorkSlotRef);
       expect(
-        workerStorageWorkSlotRef(
+        await workerStorageWorkSlotRef(
           {
             kind: 'selected',
             storageRef: transferred.storageRef,
