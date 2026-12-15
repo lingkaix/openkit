@@ -14,7 +14,7 @@ import {
   type DiscordRetentionSelection,
   DiscordRetentionSelectionSchema,
 } from './communication-retention-native.js';
-import { freezeEntry } from './core-write-command.js';
+import { freezeEntry } from './core-write-ports.js';
 import type { StorageResult, StorageStatus, StorageUnavailable } from './storage-owner.js';
 
 type Result<T> = StorageResult<'communication', T>;

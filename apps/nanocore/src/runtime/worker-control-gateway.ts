@@ -370,6 +370,30 @@ export interface WorkerControlTokenBindingInput {
   readonly lineage: WorkerControlLineage;
 }
 
+export type WorkerBindingProof = Pick<
+  WorkerControlTokenBindingInput,
+  'sandboxBindingRef' | 'lineage'
+> & {
+  readonly tokenFamily?: WorkerControlTokenBindingInput['tokenFamily'];
+  readonly token?: never;
+  readonly tokenHash?: string;
+};
+
+/** Tokens stay at the gateway. A malformed token never becomes a tokenless lookup. */
+export function projectWorkerBinding(input: WorkerControlTokenBindingInput): WorkerBindingProof {
+  const { lineage, sandboxBindingRef, token, tokenFamily } = input;
+  return {
+    lineage,
+    sandboxBindingRef,
+    tokenFamily,
+    ...(token === undefined
+      ? {}
+      : {
+          tokenHash: isWorkerRouteToken(token) ? hashWorkerRouteToken(token) : '',
+        }),
+  };
+}
+
 /**
  * Result returned by the durable sandbox binding resolver.
  */

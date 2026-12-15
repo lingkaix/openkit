@@ -9,6 +9,7 @@ import { readRetainedV1, ThreadSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { readNanoHostIssuanceGeneration } from '../auth/nanohost-transport-native.js';
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import {
   getNanoHostTransportTokenRecord,
@@ -180,11 +181,6 @@ import {
   findSchedulerAdmissionForTurn,
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
-import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import {
-  getVaultInjectionReceipt,
-  listVaultInjectionReceipts,
-} from '../vault-injection-receipts.js';
 import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
 import { readProduct, readThreadItemPosition } from './control-store-product-records.js';
 import { readSandboxResidentByBindingRefs } from './control-store-read-metadata.js';
@@ -207,7 +203,12 @@ import type {
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-ports.js';
-import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from './db.js';
+import {
+  type CoreDb,
+  readWorkspaceLifecycle,
+  readWorkspaceRegistryStatus,
+  type WorkspaceDb,
+} from './db.js';
 import {
   readActiveParticipantLaunchesWithJoinCommit,
   readDurableOriginalCommitByKey,
@@ -266,6 +267,11 @@ import {
   readTaskRetirementAddressesForJ2,
   readTaskRetirementAddressesForSandboxStop,
 } from './task-execution-census.js';
+import {
+  getVaultInjectionPlan,
+  getVaultInjectionReceipt,
+  listVaultInjectionReceipts,
+} from './vault-native-codecs.js';
 import { readControlWorkObservations } from './work-observations.js';
 import {
   readPublishedTurnRun,
@@ -783,7 +789,10 @@ export type CommunicationSnapshotRead = <
   name: Name,
   params: Readonly<CoreWriteReadQueryMap[Name]['params']>
 ) => Promise<
-  import('./storage-owner.js').StorageResult<'communication', CoreWriteReadQueryMap[Name]['result']>
+  import('./core-write-ports.js').StorageResult<
+    'communication',
+    CoreWriteReadQueryMap[Name]['result']
+  >
 >;
 
 export type NanoHostSnapshotQuery = Exclude<
@@ -797,7 +806,7 @@ export type NanoHostSnapshotRead = <Name extends NanoHostSnapshotQuery>(
   params: Readonly<CoreWriteReadQueryMap[Name]['params']>,
   signal?: AbortSignal
 ) => Promise<
-  import('./storage-owner.js').StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>
+  import('./core-write-ports.js').StorageResult<'nanohost', CoreWriteReadQueryMap[Name]['result']>
 >;
 
 /** Bounded off-Main read descriptor targeting an admitted opening's query-only WAL snapshot pool (W6, A1). */
@@ -1060,12 +1069,20 @@ function projectAttempt(attempt: SchedulerExecutionAttemptRecord) {
   };
 }
 
-/** The registry status, not the lifecycle projection, selects the retirement reader. */
-export function cleanupWorkspaceStatus(core: CoreDb, workspaceId: string): string | undefined {
-  return core.sqlite
-    .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-    .pluck()
-    .get(workspaceId) as string | undefined;
+/** Only a unique terminal occurrence can prove the predecessor fence in this snapshot. */
+export function readWorkerTerminalInvocation(
+  db: WorkspaceDb,
+  root: ReturnType<typeof readExecutionJournalRoot>
+) {
+  const steps = db.sqlite
+    .prepare(
+      `SELECT step_id AS stepId FROM control_execution_steps
+       WHERE execution_id=? AND json_extract(control_json,'$.kind')='terminal-publication' LIMIT 2`
+    )
+    .all(root.ref.executionId) as { stepId: string }[];
+  return steps.length === 1
+    ? readExecutionJournalInvocation(db, { execution: root.ref, stepId: steps[0]!.stepId })
+    : null;
 }
 
 /** Admits a fixed source target before the public schema selects its known fields. */
@@ -1080,7 +1097,7 @@ function projectRecord(
   if (source !== 'sandbox-runtime') {
     const status =
       typeof row.workspace_id === 'string'
-        ? cleanupWorkspaceStatus(coreDb, row.workspace_id)
+        ? readWorkspaceRegistryStatus(coreDb, row.workspace_id)
         : undefined;
     if (!status || !['active', 'deleting', 'deleted', 'retired'].includes(status)) {
       throw new Error('Cleanup source scope is unavailable.');
@@ -1711,12 +1728,7 @@ export const nanoHostQueries = {
       )
     )
       return null;
-    const row = sqlite
-      .prepare(
-        'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
-      )
-      .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
-    return { token, issuanceGeneration: row.count };
+    return { token, issuanceGeneration: readNanoHostIssuanceGeneration(sqlite, token) };
   },
   'nanohost.sandbox-resident': readSandboxResidentByBindingRefs,
   'nanohost.epoch-coverage': readClosedNanoHostEpochCoverage,
@@ -2299,7 +2311,7 @@ export const pairedQueries = {
     readRetainedV1(anchor, () => anchor);
     return {
       anchor,
-      workspaceStatus: cleanupWorkspaceStatus(core, anchor.workspaceId),
+      workspaceStatus: readWorkspaceRegistryStatus(core, anchor.workspaceId),
       storage: getWorkerStorageBindingForSandbox(
         { sqlite },
         { sandboxBindingRef: anchor.sandboxBindingRef }
@@ -2337,7 +2349,7 @@ export const pairedQueries = {
     const owner = {
       anchor,
       refusal,
-      workspaceStatus: cleanupWorkspaceStatus(core, anchor.workspaceId),
+      workspaceStatus: readWorkspaceRegistryStatus(core, anchor.workspaceId),
       triggerActor:
         candidate === 'journal'
           ? requireSchedulerExecutionAttemptAdmissionContext(core, attemptId).triggerActor

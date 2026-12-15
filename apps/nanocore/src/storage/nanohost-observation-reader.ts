@@ -1,6 +1,10 @@
-import { freezeCallOptions, freezePlainEntryValue } from './core-write-command.js';
 import type { AdmittedNanoHostOwnerV2 } from './core-write-ports.js';
-import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  freezeCallOptions,
+  freezePlainEntryValue,
+} from './core-write-ports.js';
 import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,
