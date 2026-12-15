@@ -992,6 +992,13 @@ impl ExecDeadline {
         }
     }
 
+    /// Returns a child `ExecDeadline` sharing the same cancel handle, Epoch permit, and clock,
+    /// with its deadline capped to `min(self.deadline_at, self.clock.now() + cap)`.
+    pub fn with_capped_duration(&self, cap: Duration) -> Self {
+        let cap_at = self.clock.now() + cap;
+        self.with_capped_deadline(cap_at)
+    }
+
     fn unregister_pid(&self, entry: RegisteredPid) {
         let mut guard = self
             .cancel
@@ -1123,6 +1130,15 @@ impl ExecCtx {
         Self {
             attempt_id: self.attempt_id,
             deadline: self.deadline.with_capped_deadline(cap),
+        }
+    }
+
+    /// Returns a derived `ExecCtx` with the same attempt/cancel/Epoch permit and its deadline
+    /// capped to `min(self.deadline_at(), clock.now() + cap)` on the attempt's `Clock`.
+    pub fn with_capped_duration(&self, cap: Duration) -> Self {
+        Self {
+            attempt_id: self.attempt_id,
+            deadline: self.deadline.with_capped_duration(cap),
         }
     }
 

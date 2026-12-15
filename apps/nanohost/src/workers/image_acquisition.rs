@@ -30,7 +30,7 @@ use oci_client::{Client, Reference, RegistryOperation};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline};
 use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
 use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
@@ -2646,23 +2646,11 @@ pub async fn run_image_acquire_attempt(
                     .await
                 {
                     Ok(res) => res,
-                    Err(err)
-                        if err.contains("revoked before start")
-                            || err.contains("aborted before queue") =>
-                    {
-                        if let Err(reason) = ctx.check() {
-                            IssueResult::Proved {
-                                value: Err(Err(reason)),
-                                settlement: None,
-                            }
-                        } else {
-                            IssueResult::Uncertain {
-                                what: "image.acquire import task panicked".to_string(),
-                                inspection: "inspect_local_image_store".to_string(),
-                            }
-                        }
-                    }
-                    Err(_) => IssueResult::Uncertain {
+                    Err(BlockingError::Aborted(reason)) => IssueResult::Proved {
+                        value: Err(Err(reason)),
+                        settlement: None,
+                    },
+                    Err(BlockingError::Failed(_)) => IssueResult::Uncertain {
                         what: "image.acquire import task panicked".to_string(),
                         inspection: "inspect_local_image_store".to_string(),
                     },
@@ -2687,14 +2675,14 @@ pub async fn run_image_acquire_attempt(
         _ => crate::exec_core::test_points::ImageAcquireDispositionKind::Other,
     });
     let contacted = backend_contacted.load(Ordering::SeqCst);
-    if let Err(reason) = grant.ctx.check() {
-        return image_abort_result("image.acquire", contacted, reason, returns);
-    }
     match disposition.into_kind() {
         DispositionKind::ProvedOutcome {
             value: Some(Ok(())),
             ..
         } => {
+            if let Err(reason) = grant.ctx.check() {
+                return image_abort_result("image.acquire", contacted, reason, returns);
+            }
             let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
             if evidence.validate_result_identity(&request_id).is_err() {
                 return AttemptWorkResult {
@@ -3149,23 +3137,11 @@ pub async fn run_image_build_attempt(
                     .await
                 {
                     Ok(res) => res,
-                    Err(err)
-                        if err.contains("revoked before start")
-                            || err.contains("aborted before queue") =>
-                    {
-                        if let Err(reason) = ctx.check() {
-                            IssueResult::Proved {
-                                value: Err(Err(reason)),
-                                settlement: None,
-                            }
-                        } else {
-                            IssueResult::Uncertain {
-                                what: "image build worker task panicked".to_string(),
-                                inspection: "inspect_local_image_store".to_string(),
-                            }
-                        }
-                    }
-                    Err(_) => IssueResult::Uncertain {
+                    Err(BlockingError::Aborted(reason)) => IssueResult::Proved {
+                        value: Err(Err(reason)),
+                        settlement: None,
+                    },
+                    Err(BlockingError::Failed(_)) => IssueResult::Uncertain {
                         what: "image build worker task panicked".to_string(),
                         inspection: "inspect_local_image_store".to_string(),
                     },
@@ -3191,21 +3167,23 @@ pub async fn run_image_build_attempt(
         }
     };
     let did_mutate = mutated.load(Ordering::SeqCst);
-    if let Err(reason) = grant.ctx.check() {
-        return image_abort_result("image.build", did_mutate, reason, returns);
-    }
     match disposition.into_kind() {
         DispositionKind::ProvedOutcome {
             value: Some(Ok(digest)),
             ..
-        } => AttemptWorkResult {
-            outcome: ExecutorOutcome::Succeeded {
-                result: serde_json::json!({ "digest": digest }),
-            },
-            returns,
-            residue: AttemptResidue::None,
-            proof: None,
-        },
+        } => {
+            if let Err(reason) = grant.ctx.check() {
+                return image_abort_result("image.build", did_mutate, reason, returns);
+            }
+            AttemptWorkResult {
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "digest": digest }),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            }
+        }
         DispositionKind::ProvedOutcome {
             value: Some(Err(Err(abort))),
             ..
@@ -3349,10 +3327,10 @@ pub async fn run_image_inspect_attempt(
         .await
     {
         Ok(inspected) => inspected,
-        Err(_) => {
-            if let Err(reason) = grant.ctx.check() {
-                return image_abort_result("image.inspect", false, reason, returns);
-            }
+        Err(BlockingError::Aborted(reason)) => {
+            return image_abort_result("image.inspect", false, reason, returns);
+        }
+        Err(BlockingError::Failed(_)) => {
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Failed {
                     cause: "image inspect worker task panicked".to_string(),

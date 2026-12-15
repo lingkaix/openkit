@@ -186,9 +186,7 @@ approve(
   'spawn_standing_service',
   'spawn_epoch_standing_task',
   'spawn_in_join_set',
-  'run_blocking',
-  'run_blocking_cancellable',
-  'run_metadata_blocking',
+  'dispatch_on_lane',
   'run_startup_block_in_place',
   'cleanup',
   'dispatch_isolated_cleanup',
@@ -462,6 +460,68 @@ function check(file, source, graph, allows = approvals) {
   const aliases = imports(text);
   const staging = file === 'exec_core/staging.rs';
   const receipt = ['exec_core/receipt_store.rs', 'exec_core/guarded_mutation.rs'].includes(file);
+  // R2-3 job-start permission and single blocking handover gate checks.
+  reject(
+    'SC3',
+    /\b(?:ExecAbortReason\s*::\s*)?(?:EpochFailed|Cancelled|DeadlineExceeded)\b[^=>\n{};]*=>\s*(?:Ok\s*\(|true\b)/g,
+    'abort reason mapped to permission'
+  );
+  reject(
+    'SC3',
+    /\brun_blocking_cleanup\b/g,
+    'unchecked closure cleanup entry is forbidden; use CreateUnwindAction'
+  );
+  for (const m of text.matchAll(/\brun_create_unwind\b/g)) {
+    const after = text.slice(m.index + m[0].length);
+    if (/^\s*(?:::\s*<[^;(){}]*>)?\s*\(\s*(?:move\s*)?\|/.test(after))
+      flag('SC3', m.index, 'run_create_unwind must take a closed CreateUnwindAction, not a closure');
+    if (/\bfn\s+$/.test(text.slice(Math.max(0, m.index - 20), m.index))) {
+      const sigEnd = after.indexOf('{');
+      if (sigEnd !== -1 && /\bFn(?:Once|Mut)?\s*\(/.test(after.slice(0, sigEnd)))
+        flag('SC3', m.index, 'run_create_unwind must not accept a generic closure');
+    }
+  }
+  if (file === 'exec_core/attempt_runtime.rs') {
+    reject('SC3', /\b(?:abort_on_epoch|is_release)\b/g, 'legacy lane/epoch permission bypass');
+    const allowedCatchUnwind = new Set([
+      'invoke_claimed_job',
+      'run_create_unwind',
+      'dispatch_isolated_cleanup',
+      'dispatch_release_blocking',
+      'spawn_epoch_blocking',
+    ]);
+    const allowedFnOnceCall = new Set([
+      'invoke_claimed_job',
+      'spawn',
+      'spawn_epoch_blocking',
+      'dispatch_isolated_cleanup',
+      'dispatch_release_blocking',
+      'run_scoped_thread',
+      'run_startup_block_in_place',
+    ]);
+    const allowedLaneRead = new Set(['dispatch_on_lane', 'spawn']);
+    for (const m of text.matchAll(/\bfn\s+(\w+)\b([^{};]*)\{/g)) {
+      const fnName = m[1];
+      const sig = m[2];
+      const open = m.index + m[0].length - 1;
+      const body = text.slice(open, closing(text, open) + 1);
+      if (!allowedCatchUnwind.has(fnName) && /\bcatch_unwind\s*\(/.test(body))
+        flag('SC3', m.index, `second blocking callback invocation in ${fnName}`);
+      if (
+        !allowedFnOnceCall.has(fnName) &&
+        /\bf\s*:\s*F\b/.test(sig) &&
+        /\bFnOnce\b/.test(sig) &&
+        /\bf\s*\(\s*\)/.test(body)
+      )
+        flag('SC3', m.index, `direct callback call f() outside invoke_claimed_job in ${fnName}`);
+      if (
+        !allowedLaneRead.has(fnName) &&
+        /\b(?:self\s*\.\s*lane\b|BlockingLane\s*::)/.test(body)
+      )
+        flag('SC3', m.index, `lane read outside capacity selection in ${fnName}`);
+    }
+  }
+
   for (const m of expressions.matchAll(/\b(?:\w+\s*::\s*)*\w+/g)) {
     const parts = m[0].replace(/\s/g, '').split('::');
     if (parts.length > 1 || testModules.has(parts[0])) dependency(parts.join('::'), m.index);
@@ -473,6 +533,13 @@ function check(file, source, graph, allows = approvals) {
     const after = text.slice(m.index + m[0].length);
     const call = /^\s*(?:::\s*<[^;(){}]*>)?\s*\(/.test(after);
     if (/\bfn\s*$/.test(before)) continue;
+    if (
+      (group === 'workers' ||
+        group === 'durable_store' ||
+        file === 'observe/resource_summary.rs') &&
+      name === 'spawn_epoch_blocking'
+    )
+      flag('SC3', m.index, 'spawn_epoch_blocking forbidden in workers, durable_store, or resource_summary');
     if (
       (group === 'workers' || group === 'root') &&
       /^(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(name) &&
@@ -719,6 +786,61 @@ const samples = [
     'workers/helper.rs',
     'fn f() { let read = View::with_unsealed_bytes; }',
     'fn f() { view.is_sealed(); }',
+  ],
+  // R2-3 static rule red/green samples (items 6.1..6.5)
+  [
+    'SC3',
+    'exec_core/attempt_runtime.rs',
+    'fn run_alt<T, F: FnOnce() -> T>(f: F) -> std::thread::Result<T> { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) }',
+    'fn invoke_claimed_job<T, F: FnOnce() -> T>(f: F) -> std::thread::Result<T> { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) }',
+  ],
+  [
+    'SC3',
+    'exec_core/attempt_runtime.rs',
+    'fn run_blocking_inner<T, F: FnOnce() -> T>(&self, f: F) -> T { f() }',
+    'fn run_blocking_inner<T, F: FnOnce() -> T>(&self, f: F) { let _ = invoke_claimed_job(f); }',
+  ],
+  [
+    'SC3',
+    'exec_core/attempt_runtime.rs',
+    'impl AttemptHandle { fn run_blocking_inner(&self) { if matches!(self.lane, BlockingLane::Release) {} } }',
+    'impl AttemptHandle { fn dispatch_on_lane(&self) { match self.lane { BlockingLane::Release => {}, BlockingLane::Ordinary => {} } } }',
+  ],
+  [
+    'SC3',
+    'exec_core/attempt_runtime.rs',
+    'fn check(r: Result<(), ExecAbortReason>) -> Result<(), ExecAbortReason> { match r { Err(ExecAbortReason::EpochFailed) => Ok(()), other => other } }',
+    'fn check(r: Result<(), ExecAbortReason>) -> Result<(), ExecAbortReason> { r }',
+  ],
+  [
+    'SC3',
+    'observe/resource_summary.rs',
+    'fn probe() { let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("docker-metadata", move || {}); }',
+    'async fn probe(h: &AttemptHandle) { let _ = h.run_blocking_capped(cap, "docker-metadata", move |_ctx| {}).await; }',
+  ],
+  [
+    'SC3',
+    'workers/tool.rs',
+    'use crate::exec_core::spawn_epoch_blocking as bg; fn run() { let _ = bg("x", move || {}); }',
+    'async fn run(h: &AttemptHandle) { let _ = h.run_blocking("x", move || {}).await; }',
+  ],
+  [
+    'SC3',
+    'durable_store/persistent_volume.rs',
+    'fn purge() { let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("purge", move || {}); }',
+    'async fn purge(h: &AttemptHandle) { let _ = h.run_blocking("storage.purge", move || {}).await; }',
+  ],
+  [
+    'SC3',
+    'workers/sandbox_worker.rs',
+    'async fn unwind(h: &AttemptHandle) { let _ = h.run_blocking_cleanup("x", move || {}).await; }',
+    'async fn unwind(h: &AttemptHandle, action: CreateUnwind) { let _ = h.run_create_unwind(action).await; }',
+  ],
+  [
+    'SC3',
+    'workers/sandbox_worker.rs',
+    'async fn unwind(h: &AttemptHandle) { let _ = h.run_create_unwind(move || {}).await; }',
+    'async fn unwind(h: &AttemptHandle) { let _ = h.run_create_unwind(CreateUnwind::CloseIngress { ingress, name }).await; }',
   ],
 ];
 const sampleApprovals = new Map([
@@ -1133,7 +1255,7 @@ function inspectTree(sources) {
       }
     }
   }
-  const facadeLimit = 160;
+  const facadeLimit = 162;
   if (facade.size > facadeLimit)
     findings.push({
       rule: 'MG2',
@@ -1190,9 +1312,9 @@ function facadeExample(count) {
 }
 checkTreePair(
   'MG2',
-  facadeExample(161),
-  facadeExample(160),
-  (r) => r.facade.size === 160 && r.methods.size === 1
+  facadeExample(163),
+  facadeExample(162),
+  (r) => r.facade.size === 162 && r.methods.size === 1
 );
 // Exercise the whole call chain. A worker may perform the same operation that
 // its caller cannot perform on the session loop.

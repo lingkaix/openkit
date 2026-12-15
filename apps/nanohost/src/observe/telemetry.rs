@@ -61,30 +61,28 @@ impl Observation {
     /// Captures bounded pre-delete container resource diagnostics.
     pub async fn before_delete(
         handle: &crate::exec_core::AttemptHandle,
-        ctx: &crate::exec_core::ExecCtx,
         socket: &std::path::Path,
         sandbox_id: &str,
         sandbox_name: &str,
     ) -> Option<serde_json::Value> {
-        super::resource_summary::observe_before_delete(
+        super::resource_summary::observe_before_delete(handle, socket, sandbox_id, sandbox_name)
+            .await
+    }
+
+    /// Captures bounded credential-mount diagnostics for a live container.
+    pub async fn credential_mounts(
+        handle: &crate::exec_core::AttemptHandle,
+        socket: &std::path::Path,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Option<serde_json::Value> {
+        super::resource_summary::observe_credential_mounts_with_handle(
             handle,
-            ctx,
             socket,
             sandbox_id,
             sandbox_name,
         )
         .await
-    }
-
-    /// Captures bounded credential-mount diagnostics for a live container.
-    pub async fn credential_mounts(
-        ctx: &crate::exec_core::ExecCtx,
-        socket: &std::path::Path,
-        sandbox_id: &str,
-        sandbox_name: &str,
-    ) -> Option<serde_json::Value> {
-        super::resource_summary::observe_credential_mounts(ctx, socket, sandbox_id, sandbox_name)
-            .await
     }
 }
 

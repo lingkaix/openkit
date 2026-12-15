@@ -23,7 +23,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::exec_core::{ExecAbortReason, ExecCtx};
 #[cfg(test)]
 use crate::exec_core::ExecDeadline;
@@ -1632,11 +1632,10 @@ pub async fn run_storage_inspect_attempt(
         .await;
     let mut inspection = match inspected {
         Ok(Ok(inspection)) => inspection,
-        Ok(Err(reason)) => return storage_abort_result(false, false, reason, returns),
-        Err(_) => {
-            if let Err(reason) = grant.ctx.check() {
-                return storage_abort_result(false, false, reason, returns);
-            }
+        Ok(Err(reason)) | Err(BlockingError::Aborted(reason)) => {
+            return storage_abort_result(false, false, reason, returns);
+        }
+        Err(BlockingError::Failed(_)) => {
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Failed {
                     cause: "storage inspect worker task panicked".to_string(),
@@ -1760,23 +1759,11 @@ pub async fn run_storage_purge_attempt(
                     .await
                 {
                     Ok(res) => res,
-                    Err(err)
-                        if err.contains("revoked before start")
-                            || err.contains("aborted before queue") =>
-                    {
-                        if let Err(reason) = ctx.check() {
-                            IssueResult::Proved {
-                                value: Err(reason),
-                                settlement: None,
-                            }
-                        } else {
-                            IssueResult::Uncertain {
-                                what: "storage worker task panicked".to_string(),
-                                inspection: "inspect_host_state".to_string(),
-                            }
-                        }
-                    }
-                    Err(_) => IssueResult::Uncertain {
+                    Err(BlockingError::Aborted(reason)) => IssueResult::Proved {
+                        value: Err(reason),
+                        settlement: None,
+                    },
+                    Err(BlockingError::Failed(_)) => IssueResult::Uncertain {
                         what: "storage worker task panicked".to_string(),
                         inspection: "inspect_host_state".to_string(),
                     },

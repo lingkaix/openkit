@@ -24,7 +24,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
 #[cfg(test)]
 use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
@@ -548,24 +548,10 @@ pub async fn run_transfer_collect_attempt(
         .await
     {
         Ok(delivery) => delivery,
-        Err(err)
-            if err.contains("revoked before start") || err.contains("aborted before queue") =>
-        {
-            if let Err(abort) = grant.ctx.check() {
-                return collect_abort_result(abort, returns);
-            }
-            return AttemptWorkResult {
-                outcome: ExecutorOutcome::Unknown {
-                    what: "transfer.collect worker task panicked".to_string(),
-                    inspection: "retry_collect".to_string(),
-                    detail: None,
-                },
-                returns,
-                residue: AttemptResidue::Unknown,
-                proof: None,
-            };
+        Err(BlockingError::Aborted(abort)) => {
+            return collect_abort_result(abort, returns);
         }
-        Err(_) => {
+        Err(BlockingError::Failed(_)) => {
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Unknown {
                     what: "transfer.collect worker task panicked".to_string(),
@@ -4013,6 +3999,7 @@ mod tests {
 
         fn observe_credential_mounts<'a>(
             &'a self,
+            _handle: &'a AttemptHandle,
             _ctx: &'a ExecCtx,
             _sandbox_id: &'a str,
             _sandbox_name: &'a str,
