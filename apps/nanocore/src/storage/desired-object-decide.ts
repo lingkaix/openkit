@@ -21,14 +21,16 @@ export type DesiredStepOutcome =
   | { readonly state: 'open' }
   | {
       readonly state: 'succeeded';
-      readonly imageDigest?: string | undefined;
+      /** Committed image sha256 digest for image objects; `null` for non-image objects. */
+      readonly imageDigest: string | null;
       readonly settledAt: string;
     }
   | {
       readonly state: 'failed';
       readonly owner: 'core' | 'host';
       readonly reason: string;
-      readonly failedCheck?: string | undefined;
+      /** Named Core schema/evidence check that failed; `null` for Host-reported failures. */
+      readonly failedCheck: string | null;
       readonly settledAt: string;
     }
   | {
@@ -116,27 +118,38 @@ export interface DesiredObjectRecordState {
   readonly desiredRevision: number;
   readonly contactLevel: DesiredContactLevel;
   readonly originEpochId: string;
+  /** Sandbox incarnation id; `null` for non-sandbox objects. */
   readonly incarnationId: string | null;
+  /** Sandbox createRequestId; `null` for non-sandbox objects. */
   readonly createRequestId: string | null;
   readonly stepOutcome: DesiredStepOutcome;
   readonly handoff: DesiredHandoffState;
   readonly allocationState: DesiredAllocationState;
   readonly obligations: readonly DesiredBoundObligation[];
+  /** Latest accepted Host status; `null` = no Host status accepted yet. */
   readonly lastStatus: HostObjectStatus | null;
-  readonly releaseProved?: boolean | undefined;
-  readonly retainedExactStopProof?: Readonly<Record<string, unknown>> | null | undefined;
-  readonly lastObservedEpoch?: string | null | undefined;
-  readonly lastObservedSeq?: number | null | undefined;
-  readonly lastObservedAttempt?: number | null | undefined;
-  /** B-2: Desired-set revision at which `want === 'forget'` was actually sent to the Host in a committed Sync reply. */
-  readonly forgetSentRevision?: number | null | undefined;
-  readonly lastSentRevision?: number | null | undefined;
-  /** B-1: Complete durable settlement metadata computed solely by `decideDesiredObjectTransition`. */
-  readonly settlementMeta?: Readonly<Record<string, unknown>> | null | undefined;
+  /** `true` iff durable physical release proof has been committed; `false` otherwise. */
+  readonly releaseProved: boolean;
+  /** Retained `exact_stop` proof payload; `null` = none retained. */
+  readonly retainedExactStopProof: Readonly<Record<string, unknown>> | null;
+  /** Physical epoch of the last accepted Host observation; `null` = never observed. */
+  readonly lastObservedEpoch: string | null;
+  /** Sync sequence of the last accepted Host observation; `null` = never observed. */
+  readonly lastObservedSeq: number | null;
+  /** Host attempt counter of the last accepted Host observation; `null` = none observed. */
+  readonly lastObservedAttempt: number | null;
+  /** Desired-set revision at which `want === 'forget'` was emitted in a committed Sync reply; `null` = not yet emitted as Forget. */
+  readonly forgetSentRevision: number | null;
+  /** Desired-set revision of the latest committed Sync reply that emitted this object; `null` = never emitted. */
+  readonly lastSentRevision: number | null;
+  /** Complete durable settlement metadata computed solely by `decideDesiredObjectTransition`; `null` = none. */
+  readonly settlementMeta: Readonly<Record<string, unknown>> | null;
   readonly refusalRecords: readonly DesiredRefusalRecord[];
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** Timestamp when terminal step outcome was locked; `null` = still open. */
   readonly settledAt: string | null;
+  /** Timestamp when Host omitted an emitted Forget and closed the row; `null` = still active. */
   readonly forgottenAt: string | null;
 }
 
@@ -146,13 +159,15 @@ export interface DesiredObjectDecisionState {
   readonly objectId: string;
   readonly kind: DesiredObjectKind;
   readonly currentRevision: number;
+  /** Existing persisted row snapshot; `null` = object does not exist yet. */
   readonly existing: DesiredObjectRecordState | null;
+  /** Authoritative Ready facts read in the deciding tx; `null` = no live Ready session. */
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
 }
 
 /**
  * Closed event union covering EVERY change reason for a desired object (B-P1..B-P5).
- * Every caller entry builds one frozen event and invokes `decideDesiredObjectTransition` inside the writer tx.
+ * Every field is required; absent facts use explicit `T | null` with one documented meaning.
  */
 export type DesiredObjectDecideEvent =
   | {
@@ -161,14 +176,19 @@ export type DesiredObjectDecideEvent =
       readonly inputDigest: string;
       readonly spec: Readonly<Record<string, unknown>>;
       readonly specDigest: string;
-      readonly initialWant?: DesiredObjectWant | undefined;
-      readonly originEpochId?: string | null | undefined;
-      readonly incarnationId?: string | null | undefined;
-      readonly createRequestId?: string | null | undefined;
+      readonly initialWant: DesiredObjectWant;
+      /** Originating physical Epoch; `null` = none supplied (for `run`, bound from verified authoritativeReady). */
+      readonly originEpochId: string | null;
+      /** Sandbox incarnation id; `null` for non-sandbox objects. */
+      readonly incarnationId: string | null;
+      /** Sandbox createRequestId; `null` for non-sandbox objects. */
+      readonly createRequestId: string | null;
+      /** Entry-pinned Ready session; `null` = no Ready session pinned (refused for `initialWant === 'run'`). */
       readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
       readonly initialObligations: readonly DesiredBoundObligation[];
       readonly admitAllocation: boolean;
-      readonly initialSettlementMeta?: Readonly<Record<string, unknown>> | null | undefined;
+      /** Initial validated settlement metadata; `null` = none. */
+      readonly initialSettlementMeta: Readonly<Record<string, unknown>> | null;
       readonly observedAt: string;
     }
   | {
@@ -183,8 +203,10 @@ export type DesiredObjectDecideEvent =
         | 'idle-delete'
         | 'turn-cleanup';
       readonly targetWant: 'absent';
-      readonly explicitObligation?: DesiredBoundObligation | null | undefined;
-      readonly settlementMetaPatch?: Readonly<Record<string, unknown>> | null | undefined;
+      /** Additional bound obligation (e.g. idle-delete); `null` = none. */
+      readonly explicitObligation: DesiredBoundObligation | null;
+      /** Allow-listed withdrawal metadata patch; `null` = none. */
+      readonly settlementMetaPatch: Readonly<Record<string, unknown>> | null;
       readonly observedAt: string;
     }
   | {
@@ -195,32 +217,38 @@ export type DesiredObjectDecideEvent =
       readonly connectionGeneration: number;
       readonly syncSeq: number;
       readonly appliedDesiredRevision: number;
+      /** Reported Host status; `null` = object omitted from a complete Host inventory. */
       readonly status: HostObjectStatus | null;
       readonly requiresPreparedImageHandoff: boolean;
-      readonly acquisitionDecisionDigest?: string | undefined;
-      readonly awaitsAttachedStorageDelete?: boolean | undefined;
-      readonly sandboxStopHandoffDigest?: string | undefined;
-      readonly sandboxStopHandoffProjection?: Readonly<Record<string, unknown>> | undefined;
-      readonly observer?: Readonly<Record<string, unknown>> | null | undefined;
-      readonly sanitizedStorageResult?: Readonly<Record<string, unknown>> | undefined;
-      readonly refusalEpoch?: string | null | undefined;
-      readonly epochReplacementFenceVerified?: boolean | undefined;
-      readonly operatorFenceAttestationVerified?: boolean | undefined;
-      readonly contradictoryFinal?:
-        | {
-            readonly reason: string;
-            readonly failedCheck: string;
-            readonly adjudicatedStatus: HostObjectStatus;
-          }
-        | undefined;
+      /** Prepared-image Core decision digest; `null` = not applicable. */
+      readonly acquisitionDecisionDigest: string | null;
+      readonly awaitsAttachedStorageDelete: boolean;
+      /** Digest of the validated sandbox idle-delete stop receipt; `null` = none. */
+      readonly sandboxStopHandoffDigest: string | null;
+      /** Durable outbox projection for a sandbox idle-delete handoff; `null` = none. */
+      readonly sandboxStopHandoffProjection: Readonly<Record<string, unknown>> | null;
+      /** Authenticated Host observer coordinates; `null` = none. */
+      readonly observer: Readonly<Record<string, unknown>> | null;
+      /** Sanitized storage.inspect result payload; `null` = not a storage.inspect report. */
+      readonly sanitizedStorageResult: Readonly<Record<string, unknown>> | null;
+      /** Epoch recorded on any non-proof or contradictory refusal log entry; `null` = none. */
+      readonly refusalEpoch: string | null;
+      readonly epochReplacementFenceVerified: boolean;
+      readonly operatorFenceAttestationVerified: boolean;
+      /** Pre-adjudicated contradictory final fault; `null` = none. */
+      readonly contradictoryFinal: {
+        readonly reason: string;
+        readonly failedCheck: string;
+        readonly adjudicatedStatus: HostObjectStatus;
+      } | null;
       readonly observedAt: string;
     }
   | {
       readonly kind: 'sync-emit';
       readonly syncEpoch: string;
       readonly syncSeq: number;
-      /** Revision of the committed Sync response carrying this object (B-2: records sent Forget revision). */
-      readonly sentRevision?: number | undefined;
+      /** Revision of the committed Sync response carrying this object (positive integer). */
+      readonly sentRevision: number;
       readonly observedAt: string;
     }
   | {
@@ -230,16 +258,29 @@ export type DesiredObjectDecideEvent =
       readonly handoffKind: DesiredHandoffKind;
       readonly handoffOriginalKey: string;
       readonly resultDigest: string;
-      readonly receiverDecision: 'committed' | 'refused';
-      readonly refusalReason?: string | undefined;
+      readonly receiverDecision: 'committed';
+      readonly observedAt: string;
+    }
+  | {
+      readonly kind: 'complete-handoff';
+      readonly originalKey: CoreWriteOriginalKey;
+      readonly inputDigest: string;
+      readonly handoffKind: DesiredHandoffKind;
+      readonly handoffOriginalKey: string;
+      readonly resultDigest: string;
+      readonly receiverDecision: 'refused';
+      /** Non-empty reason recorded in refusalRecords when the receiver refused the handoff. */
+      readonly refusalReason: string;
       readonly observedAt: string;
     }
   | {
       readonly kind: 'record-staged-transfer';
       readonly originalKey: CoreWriteOriginalKey;
       readonly inputDigest: string;
+      /** Entry-pinned Ready session; `null` = no Ready session pinned (always refused). */
       readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
-      readonly settlementMetaPatch?: Readonly<Record<string, unknown>> | null | undefined;
+      /** Allow-listed transfer staging patch (`stagedExport` / `stagedCollect` only); `null` = no change. */
+      readonly settlementMetaPatch: Readonly<Record<string, unknown>> | null;
       readonly observedAt: string;
     }
   | {
@@ -258,8 +299,10 @@ export interface DesiredStepTransition {
   readonly obligationId: string;
   readonly obligationKind: DesiredBoundObligation['kind'];
   readonly outcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }>;
-  readonly observer?: Readonly<Record<string, unknown>> | null | undefined;
-  readonly sanitizedStorageResult?: Readonly<Record<string, unknown>> | undefined;
+  /** Authenticated Host observer coordinates; `null` = not a Host Sync observation. */
+  readonly observer: Readonly<Record<string, unknown>> | null;
+  /** Sanitized storage.inspect result payload; `null` = not a storage.inspect settlement. */
+  readonly sanitizedStorageResult: Readonly<Record<string, unknown>> | null;
 }
 
 /** Bound Sandbox allocation transition emitted by the decide step for same-tx persistence (B-P1, B-P3). */
@@ -275,7 +318,8 @@ interface DesiredHandoffStart {
   readonly handoffKind: DesiredHandoffKind;
   readonly originalKey: string;
   readonly resultDigest: string;
-  readonly acquisitionDecisionDigest?: string | undefined;
+  /** Prepared-image Core decision digest; `null` = not applicable. */
+  readonly acquisitionDecisionDigest: string | null;
   readonly projection: Readonly<Record<string, unknown>>;
 }
 
@@ -298,6 +342,7 @@ interface DesiredWaiterAnswer {
 
 /** Closed domain refusal codes returned when an event cannot legally be admitted or applied. */
 type DesiredDecideRefusalCode =
+  | 'invalid_event_input'
   | 'missing_authoritative_epoch'
   | 'epoch_mismatch'
   | 'connection_mismatch'
@@ -321,19 +366,21 @@ export interface DesiredObjectDecideOutput {
   readonly handoffsToComplete: readonly DesiredHandoffCompletion[];
   readonly waiterAnswers: readonly DesiredWaiterAnswer[];
   readonly refusalRecord: DesiredRefusalRecord | null;
-  readonly refusalError?:
-    | {
-        readonly code: DesiredDecideRefusalCode;
-        readonly reason: string;
-      }
-    | undefined;
+  /** Populated iff `disposition === 'refused'`; `null` otherwise. */
+  readonly refusalError: {
+    readonly code: DesiredDecideRefusalCode;
+    readonly reason: string;
+  } | null;
 }
 
 type RawDesiredObjectDecideOutput = Omit<
   DesiredObjectDecideOutput,
   'persistenceOp' | 'handoffsToStart' | 'handoffsToComplete'
 > & {
-  readonly handoffsToStart: readonly Omit<DesiredHandoffStart, 'projection'>[];
+  readonly handoffsToStart: readonly Omit<
+    DesiredHandoffStart,
+    'projection' | 'acquisitionDecisionDigest'
+  >[];
 };
 
 const VALID_SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -400,6 +447,7 @@ function noChangeOutput(state: DesiredObjectDecisionState): DesiredObjectDecideO
     handoffsToComplete: [],
     waiterAnswers: [],
     refusalRecord: null,
+    refusalError: null,
   };
 }
 
@@ -417,6 +465,8 @@ function closeOpenObligations(
       obligationId: obligation.obligationId,
       obligationKind: obligation.kind,
       outcome,
+      observer: null,
+      sanitizedStorageResult: null,
     });
     return { ...obligation, open: false };
   });
@@ -463,15 +513,105 @@ function isValidStorageInspectResult(result: unknown): boolean {
   return true;
 }
 
+const PURE_RESERVED_INTERNAL_META_KEYS: ReadonlySet<string> = new Set([
+  'appliedAdvanceKeys',
+  'pendingNativeHandoff',
+  'completedNativeHandoff',
+  'refusedEvidence',
+  'retainedExactStopProof',
+  'decidedStepOutcome',
+  'releaseProved',
+  'forgetSentRevision',
+  'lastSentRevision',
+]);
+const PURE_IMMUTABLE_IDENTITY_META_KEYS: ReadonlySet<string> = new Set([
+  'operation',
+  'authoredArtifactId',
+  'authoredArtifactVersion',
+  'authoredContentDigest',
+  'inputDigest',
+  'requiresNativeImageHandoff',
+  'originalExecutionRef',
+  'attemptId',
+  'createRequestId',
+  'targetId',
+]);
+const PURE_TRANSFER_STAGE_ALLOWED_META_KEYS: ReadonlySet<string> = new Set([
+  'stagedExport',
+  'stagedCollect',
+]);
+const PURE_SANDBOX_WITHDRAW_ALLOWED_META_KEYS: ReadonlySet<string> = new Set([
+  'stopMode',
+  'idleDeleteReceiptRequired',
+  'bridgeCloseObligationRegistered',
+  'deleteObligationRegistered',
+  'deleteRequestId',
+]);
+
+function validatePureSettlementMetaPatch(
+  existing: DesiredObjectRecordState,
+  patch: Readonly<Record<string, unknown>> | null,
+  targetWant: 'run' | 'absent'
+):
+  | { readonly ok: true; readonly hasChange: boolean }
+  | { readonly ok: false; readonly reason: string } {
+  if (patch === null) {
+    return { ok: true, hasChange: false };
+  }
+  if (!isPlainObject(patch)) {
+    return { ok: false, reason: 'settlementMetaPatch must be a plain object or null.' };
+  }
+  const base: Readonly<Record<string, unknown>> =
+    existing.settlementMeta !== null && existing.settlementMeta !== undefined
+      ? existing.settlementMeta
+      : {};
+  let hasChange = false;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) {
+      return { ok: false, reason: `settlementMetaPatch key (${key}) cannot be undefined.` };
+    }
+    if (PURE_RESERVED_INTERNAL_META_KEYS.has(key)) {
+      return {
+        ok: false,
+        reason: `settlementMetaPatch cannot set reserved internal key (${key}).`,
+      };
+    }
+    const hasBase = Object.hasOwn(base, key) && base[key] !== undefined;
+    const unchanged = hasBase && stableEqual(base[key], value);
+    if (unchanged) continue;
+    if (PURE_IMMUTABLE_IDENTITY_META_KEYS.has(key)) {
+      return {
+        ok: false,
+        reason: `Desired object identity key (${key}) cannot be added or modified after initial admission.`,
+      };
+    }
+    if (targetWant === 'run') {
+      if (existing.kind !== 'transfer' || !PURE_TRANSFER_STAGE_ALLOWED_META_KEYS.has(key)) {
+        return {
+          ok: false,
+          reason: `Desired object ${existing.kind} Run update cannot add or change metadata key (${key}).`,
+        };
+      }
+    } else if (existing.kind !== 'sandbox' || !PURE_SANDBOX_WITHDRAW_ALLOWED_META_KEYS.has(key)) {
+      return {
+        ok: false,
+        reason: `Desired object ${existing.kind} withdrawal cannot add or change metadata key (${key}).`,
+      };
+    }
+    hasChange = true;
+  }
+  return { ok: true, hasChange };
+}
+
 function computeSettlementMeta(
-  baseMeta: Readonly<Record<string, unknown>> | null | undefined,
-  patch: Readonly<Record<string, unknown>> | null | undefined,
+  baseMeta: Readonly<Record<string, unknown>> | null,
+  patch: Readonly<Record<string, unknown>> | null,
   nextObject: DesiredObjectRecordState,
   refusalEpoch: string | null,
-  acquisitionDecisionDigest?: string | undefined
+  acquisitionDecisionDigest: string | null
 ): Record<string, unknown> | null {
-  const next: Record<string, unknown> = baseMeta ? { ...baseMeta } : {};
-  if (patch) {
+  const next: Record<string, unknown> = baseMeta !== null ? { ...baseMeta } : {};
+  if (patch !== null) {
     for (const [key, value] of Object.entries(patch)) {
       if (value !== undefined) {
         next[key] = value;
@@ -491,7 +631,7 @@ function computeSettlementMeta(
   if (nextObject.releaseProved === true) {
     next.releaseProved = true;
   }
-  if (nextObject.retainedExactStopProof) {
+  if (nextObject.retainedExactStopProof !== null) {
     next.retainedExactStopProof = nextObject.retainedExactStopProof;
   }
   if (typeof nextObject.forgetSentRevision === 'number') {
@@ -501,19 +641,21 @@ function computeSettlementMeta(
     next.lastSentRevision = nextObject.lastSentRevision;
   }
   if (nextObject.handoff.state === 'pending') {
-    const prevPending = isPlainObject(baseMeta?.pendingNativeHandoff)
-      ? baseMeta.pendingNativeHandoff
-      : null;
+    const prevPending =
+      baseMeta !== null && isPlainObject(baseMeta.pendingNativeHandoff)
+        ? baseMeta.pendingNativeHandoff
+        : null;
     const digest =
-      acquisitionDecisionDigest ??
-      (typeof prevPending?.acquisitionDecisionDigest === 'string'
-        ? prevPending.acquisitionDecisionDigest
-        : undefined);
+      acquisitionDecisionDigest !== null
+        ? acquisitionDecisionDigest
+        : prevPending !== null && typeof prevPending.acquisitionDecisionDigest === 'string'
+          ? prevPending.acquisitionDecisionDigest
+          : null;
     next.pendingNativeHandoff = {
       handoffKind: nextObject.handoff.handoffKind,
       originalKey: nextObject.handoff.originalKey,
       resultDigest: nextObject.handoff.resultDigest,
-      ...(digest !== undefined ? { acquisitionDecisionDigest: digest } : {}),
+      ...(digest !== null ? { acquisitionDecisionDigest: digest } : {}),
     };
   } else if (nextObject.handoff.state === 'completed') {
     next.completedNativeHandoff = {
@@ -524,15 +666,16 @@ function computeSettlementMeta(
     };
   }
   if (nextObject.refusalRecords.length > 0) {
-    const existingList = Array.isArray(baseMeta?.refusedEvidence)
-      ? (baseMeta.refusedEvidence as Array<{
-          readonly seq?: unknown;
-          readonly epoch?: unknown;
-          readonly reason?: unknown;
-        }>)
-      : [];
+    const existingList =
+      baseMeta !== null && Array.isArray(baseMeta.refusedEvidence)
+        ? (baseMeta.refusedEvidence as Array<{
+            readonly seq?: unknown;
+            readonly epoch?: unknown;
+            readonly reason?: unknown;
+          }>)
+        : [];
     const latest = nextObject.refusalRecords[nextObject.refusalRecords.length - 1]!;
-    const epoch = refusalEpoch ?? nextObject.originEpochId;
+    const epoch = refusalEpoch !== null ? refusalEpoch : nextObject.originEpochId;
     const already = existingList.some((item) => item.seq === latest.seq && item.epoch === epoch);
     if (!already) {
       next.refusedEvidence = [
@@ -555,20 +698,29 @@ function finalizeDecisionOutput(
       persistenceOp: 'none',
       handoffsToStart: [],
       handoffsToComplete: [],
+      refusalError: raw.refusalError,
     };
   }
-  const baseMeta =
-    event.kind === 'admit' ? event.initialSettlementMeta : state.existing?.settlementMeta;
-  const patch =
+  const baseMeta: Readonly<Record<string, unknown>> | null =
+    event.kind === 'admit'
+      ? event.initialSettlementMeta
+      : state.existing !== null && state.existing.settlementMeta !== undefined
+        ? state.existing.settlementMeta
+        : null;
+  const patch: Readonly<Record<string, unknown>> | null =
     event.kind === 'withdraw' || event.kind === 'record-staged-transfer'
       ? event.settlementMetaPatch
-      : undefined;
-  const refusalEpoch =
+      : null;
+  const refusalEpoch: string | null =
     event.kind === 'sync-report'
-      ? (event.refusalEpoch ?? raw.nextObject.originEpochId)
-      : raw.nextObject.originEpochId || null;
-  const acquisitionDecisionDigest =
-    event.kind === 'sync-report' ? event.acquisitionDecisionDigest : undefined;
+      ? event.refusalEpoch !== null
+        ? event.refusalEpoch
+        : raw.nextObject.originEpochId
+      : raw.nextObject.originEpochId.length > 0
+        ? raw.nextObject.originEpochId
+        : null;
+  const acquisitionDecisionDigest: string | null =
+    event.kind === 'sync-report' ? event.acquisitionDecisionDigest : null;
   const settlementMeta = computeSettlementMeta(
     baseMeta,
     patch,
@@ -581,36 +733,41 @@ function finalizeDecisionOutput(
     settlementMeta,
   };
   const stepTransitions: DesiredStepTransition[] =
-    event.kind === 'sync-report' &&
-    (event.observer !== undefined || event.sanitizedStorageResult !== undefined)
+    event.kind === 'sync-report'
       ? raw.stepTransitions.map((transition) => ({
           ...transition,
-          ...(event.observer !== undefined ? { observer: event.observer } : {}),
-          ...(event.sanitizedStorageResult !== undefined
-            ? { sanitizedStorageResult: event.sanitizedStorageResult }
-            : {}),
+          observer: event.observer,
+          sanitizedStorageResult: event.sanitizedStorageResult,
         }))
       : [...raw.stepTransitions];
-  const metaRecord = settlementMeta ?? {};
+  const metaRecord: Readonly<Record<string, unknown>> =
+    settlementMeta !== null ? settlementMeta : {};
   const handoffsToStart: DesiredHandoffStart[] = raw.handoffsToStart.map((handoff) => {
     const projection: Record<string, unknown> =
       handoff.handoffKind === 'image-prepared'
         ? {
-            operation: metaRecord.operation ?? null,
-            authoredArtifactId: metaRecord.authoredArtifactId ?? null,
-            authoredArtifactVersion: metaRecord.authoredArtifactVersion ?? null,
-            authoredContentDigest: metaRecord.authoredContentDigest ?? null,
-            inputDigest: metaRecord.inputDigest ?? null,
+            operation: metaRecord.operation !== undefined ? metaRecord.operation : null,
+            authoredArtifactId:
+              metaRecord.authoredArtifactId !== undefined ? metaRecord.authoredArtifactId : null,
+            authoredArtifactVersion:
+              metaRecord.authoredArtifactVersion !== undefined
+                ? metaRecord.authoredArtifactVersion
+                : null,
+            authoredContentDigest:
+              metaRecord.authoredContentDigest !== undefined
+                ? metaRecord.authoredContentDigest
+                : null,
+            inputDigest: metaRecord.inputDigest !== undefined ? metaRecord.inputDigest : null,
             requestId: handoff.originalKey,
             resultDigest: handoff.resultDigest,
             ...(metaRecord.originalExecutionRef !== undefined
               ? { originalExecutionRef: metaRecord.originalExecutionRef }
               : {}),
-            ...(acquisitionDecisionDigest !== undefined ? { acquisitionDecisionDigest } : {}),
+            ...(acquisitionDecisionDigest !== null ? { acquisitionDecisionDigest } : {}),
           }
         : handoff.handoffKind === 'sandbox-runtime' &&
             event.kind === 'sync-report' &&
-            event.sandboxStopHandoffProjection
+            event.sandboxStopHandoffProjection !== null
           ? { ...event.sandboxStopHandoffProjection }
           : {
               originalKey: handoff.originalKey,
@@ -618,9 +775,8 @@ function finalizeDecisionOutput(
             };
     return {
       ...handoff,
-      ...(handoff.handoffKind === 'image-prepared' && acquisitionDecisionDigest !== undefined
-        ? { acquisitionDecisionDigest }
-        : {}),
+      acquisitionDecisionDigest:
+        handoff.handoffKind === 'image-prepared' ? acquisitionDecisionDigest : null,
       projection,
     };
   });
@@ -647,6 +803,7 @@ function finalizeDecisionOutput(
     stepTransitions,
     handoffsToStart,
     handoffsToComplete,
+    refusalError: null,
   };
 }
 
@@ -662,15 +819,38 @@ export function decideDesiredObjectTransition(
   return finalizeDecisionOutput(state, event, decideDesiredObjectTransitionCore(state, event));
 }
 
+function isCompleteReadyContext(
+  ctx: DesiredAuthoritativeReadyContext | null
+): ctx is DesiredAuthoritativeReadyContext {
+  if (ctx === null || typeof ctx !== 'object') return false;
+  return (
+    typeof ctx.deploymentId === 'string' &&
+    ctx.deploymentId.length > 0 &&
+    typeof ctx.identityId === 'string' &&
+    ctx.identityId.length > 0 &&
+    typeof ctx.targetId === 'string' &&
+    ctx.targetId.length > 0 &&
+    typeof ctx.physicalEpoch === 'string' &&
+    ctx.physicalEpoch.length > 0 &&
+    typeof ctx.receiptStoreId === 'string' &&
+    ctx.receiptStoreId.length > 0 &&
+    typeof ctx.connectionId === 'string' &&
+    ctx.connectionId.length > 0 &&
+    typeof ctx.connectionGeneration === 'number' &&
+    Number.isSafeInteger(ctx.connectionGeneration) &&
+    ctx.connectionGeneration >= 1
+  );
+}
+
 function verifyAuthoritativeReadyPin(
   state: DesiredObjectDecisionState,
   pinnedReady: DesiredAuthoritativeReadyContext | null
 ): RawDesiredObjectDecideOutput | null {
-  if (!state.authoritativeReady || !pinnedReady) {
+  if (!isCompleteReadyContext(state.authoritativeReady) || !isCompleteReadyContext(pinnedReady)) {
     return refusedOutput(
       state,
       'missing_authoritative_epoch',
-      'Admitting or updating a Run desired object requires both authoritative Ready facts and a pinned Ready session.'
+      'Admitting or updating a Run desired object requires complete authoritative Ready facts and a complete pinned Ready session.'
     );
   }
   if (
@@ -704,7 +884,30 @@ function decideDesiredObjectTransitionCore(
 ): RawDesiredObjectDecideOutput {
   switch (event.kind) {
     case 'admit': {
-      const initialWant = event.initialWant ?? 'run';
+      if (
+        event.initialWant !== 'run' &&
+        event.initialWant !== 'absent' &&
+        event.initialWant !== 'forget'
+      ) {
+        return refusedOutput(
+          state,
+          'invalid_event_input',
+          'admit requires an explicit initialWant (run, absent, or forget).'
+        );
+      }
+      if (
+        (event.originEpochId !== null && typeof event.originEpochId !== 'string') ||
+        (event.incarnationId !== null && typeof event.incarnationId !== 'string') ||
+        (event.createRequestId !== null && typeof event.createRequestId !== 'string') ||
+        (event.initialSettlementMeta !== null && !isPlainObject(event.initialSettlementMeta))
+      ) {
+        return refusedOutput(
+          state,
+          'invalid_event_input',
+          'admit requires explicit closed fields (null when absent, never undefined).'
+        );
+      }
+      const initialWant = event.initialWant;
       if (state.existing !== null) {
         if (state.existing.specDigest !== event.specDigest) {
           return refusedOutput(
@@ -723,10 +926,27 @@ function decideDesiredObjectTransitionCore(
         const readyRefusal = verifyAuthoritativeReadyPin(state, event.pinnedReady);
         if (readyRefusal) return readyRefusal;
       }
-      const resolvedOriginEpoch =
-        event.originEpochId ?? state.authoritativeReady?.physicalEpoch ?? '';
+      let resolvedOriginEpoch: string;
+      if (initialWant === 'run') {
+        const authoritativeEpoch = state.authoritativeReady!.physicalEpoch;
+        if (event.originEpochId !== null && event.originEpochId !== authoritativeEpoch) {
+          return refusedOutput(
+            state,
+            'epoch_mismatch',
+            `Admit originEpochId ${event.originEpochId} disagrees with authoritative Epoch ${authoritativeEpoch}.`
+          );
+        }
+        resolvedOriginEpoch = authoritativeEpoch;
+      } else {
+        resolvedOriginEpoch = event.originEpochId !== null ? event.originEpochId : '';
+      }
       if (state.kind === 'sandbox') {
-        if (!event.incarnationId || !event.createRequestId) {
+        if (
+          event.incarnationId === null ||
+          event.incarnationId.length === 0 ||
+          event.createRequestId === null ||
+          event.createRequestId.length === 0
+        ) {
           return refusedOutput(
             state,
             'missing_occurrence_id',
@@ -766,8 +986,8 @@ function decideDesiredObjectTransitionCore(
         desiredRevision: nextRevision,
         contactLevel: 0,
         originEpochId: resolvedOriginEpoch,
-        incarnationId: event.incarnationId ?? null,
-        createRequestId: event.createRequestId ?? null,
+        incarnationId: event.incarnationId,
+        createRequestId: event.createRequestId,
         stepOutcome: { state: 'open' },
         handoff: { state: 'none' },
         allocationState: event.admitAllocation ? 'open' : 'none',
@@ -778,6 +998,9 @@ function decideDesiredObjectTransitionCore(
         lastObservedEpoch: null,
         lastObservedSeq: null,
         lastObservedAttempt: null,
+        forgetSentRevision: null,
+        lastSentRevision: null,
+        settlementMeta: event.initialSettlementMeta,
         refusalRecords: [],
         createdAt: event.observedAt,
         updatedAt: event.observedAt,
@@ -793,6 +1016,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
+        refusalError: null,
       };
     }
 
@@ -806,13 +1030,15 @@ function decideDesiredObjectTransitionCore(
         );
       }
       if (
-        event.sentRevision !== undefined &&
-        (!Number.isSafeInteger(event.sentRevision) || event.sentRevision < existing.desiredRevision)
+        typeof event.sentRevision !== 'number' ||
+        !Number.isSafeInteger(event.sentRevision) ||
+        event.sentRevision < 1 ||
+        event.sentRevision < existing.desiredRevision
       ) {
         return refusedOutput(
           state,
           'stale_sent_revision',
-          `Sync emission revision ${String(event.sentRevision)} is older than desiredRevision ${existing.desiredRevision}.`
+          `Sync emission revision ${String(event.sentRevision)} is missing, invalid, or older than desiredRevision ${existing.desiredRevision}.`
         );
       }
       const nextContactLevel: DesiredContactLevel =
@@ -820,13 +1046,11 @@ function decideDesiredObjectTransitionCore(
       const shouldRecordForgetSent =
         existing.want === 'forget' &&
         existing.forgottenAt === null &&
-        event.sentRevision !== undefined &&
         (typeof existing.forgetSentRevision !== 'number' ||
           existing.forgetSentRevision < existing.desiredRevision);
       const shouldRecordLastSent =
-        event.sentRevision !== undefined &&
-        (typeof existing.lastSentRevision !== 'number' ||
-          existing.lastSentRevision < existing.desiredRevision);
+        typeof existing.lastSentRevision !== 'number' ||
+        existing.lastSentRevision < existing.desiredRevision;
       if (
         nextContactLevel === existing.contactLevel &&
         !shouldRecordForgetSent &&
@@ -843,10 +1067,8 @@ function decideDesiredObjectTransitionCore(
       const nextObject: DesiredObjectRecordState = {
         ...existing,
         contactLevel: nextContactLevel,
-        ...(nextForgetSentRevision !== undefined
-          ? { forgetSentRevision: nextForgetSentRevision }
-          : {}),
-        ...(nextLastSentRevision !== undefined ? { lastSentRevision: nextLastSentRevision } : {}),
+        forgetSentRevision: nextForgetSentRevision,
+        lastSentRevision: nextLastSentRevision,
         updatedAt: event.observedAt,
       };
       return {
@@ -858,6 +1080,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
+        refusalError: null,
       };
     }
 
@@ -870,8 +1093,23 @@ function decideDesiredObjectTransitionCore(
           `Desired object ${state.objectId} not found.`
         );
       }
+      if (event.explicitObligation === undefined || event.settlementMetaPatch === undefined) {
+        return refusedOutput(
+          state,
+          'invalid_event_input',
+          'withdraw requires explicit explicitObligation and settlementMetaPatch (null when absent).'
+        );
+      }
+      const patchCheck = validatePureSettlementMetaPatch(
+        existing,
+        event.settlementMetaPatch,
+        'absent'
+      );
+      if (!patchCheck.ok) {
+        return refusedOutput(state, 'spec_digest_mismatch', patchCheck.reason);
+      }
       if (
-        event.explicitObligation &&
+        event.explicitObligation !== null &&
         event.explicitObligation.receiptRequired &&
         !event.explicitObligation.occurrenceId
       ) {
@@ -885,7 +1123,7 @@ function decideDesiredObjectTransitionCore(
         return noChangeOutput(state);
       }
       const mergedObligations =
-        event.explicitObligation &&
+        event.explicitObligation !== null &&
         !existing.obligations.some(
           (item) => item.obligationId === event.explicitObligation!.obligationId
         )
@@ -928,7 +1166,7 @@ function decideDesiredObjectTransitionCore(
           obligations: nextObligations,
           releaseProved: true,
           updatedAt: event.observedAt,
-          settledAt: existing.settledAt ?? event.observedAt,
+          settledAt: existing.settledAt !== null ? existing.settledAt : event.observedAt,
           forgottenAt: null,
         };
         const waiterAnswers =
@@ -944,20 +1182,14 @@ function decideDesiredObjectTransitionCore(
           handoffsToStart: [],
           waiterAnswers,
           refusalRecord: null,
+          refusalError: null,
         };
       }
 
-      const hasMetaChange =
-        event.settlementMetaPatch !== undefined &&
-        event.settlementMetaPatch !== null &&
-        Object.entries(event.settlementMetaPatch).some(
-          ([key, value]) =>
-            value !== undefined && !stableEqual(existing.settlementMeta?.[key], value)
-        );
       if (
         existing.want === 'absent' &&
         mergedObligations.length === existing.obligations.length &&
-        !hasMetaChange
+        !patchCheck.hasChange
       ) {
         return noChangeOutput(state);
       }
@@ -983,6 +1215,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
+        refusalError: null,
       };
     }
 
@@ -1032,11 +1265,18 @@ function decideDesiredObjectTransitionCore(
       }
 
       if (event.receiverDecision === 'refused') {
+        if (typeof event.refusalReason !== 'string' || event.refusalReason.length === 0) {
+          return refusedOutput(
+            state,
+            'invalid_event_input',
+            'Refused complete-handoff requires a non-empty refusalReason.'
+          );
+        }
         const refusalRecord: DesiredRefusalRecord = {
           objectId: state.objectId,
           seq: 0,
           disposition: 'non-proof',
-          reason: event.refusalReason ?? 'handoff_refused',
+          reason: event.refusalReason,
           observedAt: event.observedAt,
         };
         const nextObject: DesiredObjectRecordState = {
@@ -1053,6 +1293,7 @@ function decideDesiredObjectTransitionCore(
           handoffsToStart: [],
           waiterAnswers: [],
           refusalRecord,
+          refusalError: null,
         };
       }
 
@@ -1103,6 +1344,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers,
         refusalRecord: null,
+        refusalError: null,
       };
     }
 
@@ -1117,17 +1359,25 @@ function decideDesiredObjectTransitionCore(
       }
       const readyRefusal = verifyAuthoritativeReadyPin(state, event.pinnedReady);
       if (readyRefusal) return readyRefusal;
+      if (event.settlementMetaPatch === undefined) {
+        return refusedOutput(
+          state,
+          'invalid_event_input',
+          'record-staged-transfer requires an explicit settlementMetaPatch (null when absent).'
+        );
+      }
+      const patchCheck = validatePureSettlementMetaPatch(
+        existing,
+        event.settlementMetaPatch,
+        'run'
+      );
+      if (!patchCheck.ok) {
+        return refusedOutput(state, 'spec_digest_mismatch', patchCheck.reason);
+      }
       if (existing.want === 'forget') {
         return noChangeOutput(state);
       }
-      const hasMetaChange =
-        event.settlementMetaPatch !== undefined &&
-        event.settlementMetaPatch !== null &&
-        Object.entries(event.settlementMetaPatch).some(
-          ([key, value]) =>
-            value !== undefined && !stableEqual(existing.settlementMeta?.[key], value)
-        );
-      if (!hasMetaChange) {
+      if (!patchCheck.hasChange) {
         return noChangeOutput(state);
       }
       if (existing.kind !== 'transfer' || existing.want !== 'run' || existing.settledAt !== null) {
@@ -1150,6 +1400,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
+        refusalError: null,
       };
     }
 
@@ -1214,7 +1465,7 @@ function decideDesiredObjectTransitionCore(
         obligations: nextObligations,
         releaseProved: true,
         updatedAt: event.observedAt,
-        settledAt: existing.settledAt ?? event.observedAt,
+        settledAt: existing.settledAt !== null ? existing.settledAt : event.observedAt,
         forgottenAt: existing.forgottenAt,
       };
       const waiterAnswers =
@@ -1230,6 +1481,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers,
         refusalRecord: null,
+        refusalError: null,
       };
     }
 
@@ -1269,6 +1521,7 @@ function decideDesiredObjectTransitionCore(
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
+            refusalError: null,
           };
         }
         return noChangeOutput(state);
@@ -1307,13 +1560,14 @@ function decideDesiredObjectTransitionCore(
           handoffsToStart: [],
           waiterAnswers: [],
           refusalRecord,
+          refusalError: null,
         };
       };
 
       const recordContradictoryFinal = (
         reason: string,
         failedCheck: string,
-        adjudicatedStatus?: HostObjectStatus
+        adjudicatedStatus: HostObjectStatus | null
       ): RawDesiredObjectDecideOutput => {
         const refusalRecord: DesiredRefusalRecord = {
           objectId: state.objectId,
@@ -1358,10 +1612,12 @@ function decideDesiredObjectTransitionCore(
           allocationState:
             existing.allocationState === 'open' ? 'closed-failed' : existing.allocationState,
           obligations: nextObligations,
-          ...(adjudicatedStatus ? { lastStatus: adjudicatedStatus, ...observedCoords } : {}),
+          ...(adjudicatedStatus !== null
+            ? { lastStatus: adjudicatedStatus, ...observedCoords }
+            : {}),
           releaseProved: false,
           refusalRecords: [...existing.refusalRecords, refusalRecord],
-          settledAt: existing.settledAt ?? event.observedAt,
+          settledAt: existing.settledAt !== null ? existing.settledAt : event.observedAt,
           forgottenAt: null,
           updatedAt: event.observedAt,
         };
@@ -1380,6 +1636,7 @@ function decideDesiredObjectTransitionCore(
           handoffsToStart: [],
           waiterAnswers,
           refusalRecord,
+          refusalError: null,
         };
       };
 
@@ -1394,9 +1651,9 @@ function decideDesiredObjectTransitionCore(
             return { ok: false, reason: 'never_started_wrong_epoch' };
           }
           if (
-            existing.lastSentRevision === null ||
-            (typeof existing.lastSentRevision === 'number' &&
-              existing.lastSentRevision < existing.desiredRevision)
+            typeof existing.lastSentRevision !== 'number' ||
+            !Number.isSafeInteger(existing.lastSentRevision) ||
+            existing.lastSentRevision < existing.desiredRevision
           ) {
             return { ok: false, reason: 'never_started_withdrawal_not_sent' };
           }
@@ -1412,7 +1669,8 @@ function decideDesiredObjectTransitionCore(
           if (
             state.kind !== 'sandbox' ||
             proof.incarnationId !== existing.incarnationId ||
-            proof.sandboxId !== (existing.spec.sandboxId ?? existing.incarnationId) ||
+            typeof existing.spec.sandboxId !== 'string' ||
+            proof.sandboxId !== existing.spec.sandboxId ||
             proof.originPhysicalEpoch !== existing.originEpochId ||
             proof.observingPhysicalEpoch !== event.syncEpoch ||
             proof.originPhysicalEpoch !== event.syncEpoch
@@ -1477,9 +1735,12 @@ function decideDesiredObjectTransitionCore(
             status.proof.kind === 'exact_stop' &&
             openIdleDelete &&
             existing.handoff.state !== 'pending' &&
-            event.sandboxStopHandoffDigest
+            event.sandboxStopHandoffDigest !== null
           ) {
-            const handoffKey = openIdleDelete.occurrenceId ?? state.objectId;
+            if (openIdleDelete.occurrenceId === null || openIdleDelete.occurrenceId.length === 0) {
+              return recordNonProof('missing_idle_delete_occurrence_id');
+            }
+            const handoffKey = openIdleDelete.occurrenceId;
             const nextHandoff: DesiredHandoffState = {
               state: 'pending',
               handoffKind: 'sandbox-runtime',
@@ -1522,6 +1783,7 @@ function decideDesiredObjectTransitionCore(
               ],
               waiterAnswers: [],
               refusalRecord: null,
+              refusalError: null,
             };
           }
           const hasOpenDuty =
@@ -1553,6 +1815,7 @@ function decideDesiredObjectTransitionCore(
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
+            refusalError: null,
           };
         }
         return noChangeOutput(state);
@@ -1620,16 +1883,21 @@ function decideDesiredObjectTransitionCore(
               cancelOutcome
             ),
             refusalRecord: null,
+            refusalError: null,
           };
         }
         if (proof.kind === 'exact_stop') {
           const openIdleDelete = existing.obligations.find(
             (o) => o.kind === 'idle-delete' && o.open
           );
-          if (openIdleDelete && event.sandboxStopHandoffDigest) {
-            const handoffKey = openIdleDelete.occurrenceId ?? state.objectId;
+          if (openIdleDelete && event.sandboxStopHandoffDigest !== null) {
+            if (openIdleDelete.occurrenceId === null || openIdleDelete.occurrenceId.length === 0) {
+              return recordNonProof('missing_idle_delete_occurrence_id');
+            }
+            const handoffKey = openIdleDelete.occurrenceId;
             const stopOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
               state: 'succeeded',
+              imageDigest: null,
               settledAt: event.observedAt,
             };
             const nextHandoff: DesiredHandoffState = {
@@ -1679,6 +1947,7 @@ function decideDesiredObjectTransitionCore(
               ],
               waiterAnswers: [],
               refusalRecord: null,
+              refusalError: null,
             };
           }
           if (event.awaitsAttachedStorageDelete) {
@@ -1699,10 +1968,12 @@ function decideDesiredObjectTransitionCore(
               handoffsToStart: [],
               waiterAnswers: [],
               refusalRecord: null,
+              refusalError: null,
             };
           }
           const stopOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
             state: 'succeeded',
+            imageDigest: null,
             settledAt: event.observedAt,
           };
           const openBefore = existing.obligations.filter((o) => o.open);
@@ -1753,6 +2024,7 @@ function decideDesiredObjectTransitionCore(
               stopOutcome
             ),
             refusalRecord: null,
+            refusalError: null,
           };
         }
         // epoch_replacement / operator_fence
@@ -1803,6 +2075,7 @@ function decideDesiredObjectTransitionCore(
           handoffsToStart: [],
           waiterAnswers: buildWaiterAnswers(state.objectId, nextRevision, openBefore, fenceOutcome),
           refusalRecord: null,
+          refusalError: null,
         };
       }
 
@@ -1833,6 +2106,7 @@ function decideDesiredObjectTransitionCore(
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
+            refusalError: null,
           };
         }
         if (state.kind === 'sandbox') {
@@ -1856,6 +2130,7 @@ function decideDesiredObjectTransitionCore(
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
+            refusalError: null,
           };
         }
         const unknownOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
@@ -1894,6 +2169,7 @@ function decideDesiredObjectTransitionCore(
             handoffsToStart: [],
             waiterAnswers: [],
             refusalRecord: null,
+            refusalError: null,
           };
         }
         // B-2 (Q2 / R8): `unknown` NEVER discharges to `forget`; hold at `want: 'absent'` until release proof.
@@ -1932,6 +2208,7 @@ function decideDesiredObjectTransitionCore(
             unknownOutcome
           ),
           refusalRecord: null,
+          refusalError: null,
         };
       }
 
@@ -1943,7 +2220,7 @@ function decideDesiredObjectTransitionCore(
           const digest =
             resultObj && typeof resultObj.digest === 'string' ? resultObj.digest : null;
           if (!digest || !VALID_SHA256_DIGEST.test(digest)) {
-            return recordContradictoryFinal('invalid_image_digest', 'image.result.digest');
+            return recordContradictoryFinal('invalid_image_digest', 'image.result.digest', null);
           }
           const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
             state: 'succeeded',
@@ -1993,6 +2270,7 @@ function decideDesiredObjectTransitionCore(
               ],
               waiterAnswers: [],
               refusalRecord: null,
+              refusalError: null,
             };
           }
           const nextRevision = normalNonWithdrawn
@@ -2026,6 +2304,7 @@ function decideDesiredObjectTransitionCore(
               successOutcome
             ),
             refusalRecord: null,
+            refusalError: null,
           };
         }
 
@@ -2037,19 +2316,28 @@ function decideDesiredObjectTransitionCore(
             resultObj.state === 'exported' &&
             (typeof resultObj.sha256 !== 'string' || !VALID_SHA256_DIGEST.test(resultObj.sha256))
           ) {
-            return recordContradictoryFinal('invalid_transfer_sha256', 'transfer.result.sha256');
+            return recordContradictoryFinal(
+              'invalid_transfer_sha256',
+              'transfer.result.sha256',
+              null
+            );
           }
         }
 
         if (state.kind === 'storage' && existing.spec.operation === 'inspect') {
           const resultObj = 'result' in status ? status.result : null;
           if (!isValidStorageInspectResult(resultObj)) {
-            return recordContradictoryFinal('invalid_storage_inspect_result', 'storage.result');
+            return recordContradictoryFinal(
+              'invalid_storage_inspect_result',
+              'storage.result',
+              null
+            );
           }
         }
 
         const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
           state: 'succeeded',
+          imageDigest: null,
           settledAt: event.observedAt,
         };
         const openBefore = existing.obligations.filter((o) => o.open);
@@ -2096,6 +2384,7 @@ function decideDesiredObjectTransitionCore(
               successOutcome
             ),
             refusalRecord: null,
+            refusalError: null,
           };
         }
 
@@ -2128,6 +2417,7 @@ function decideDesiredObjectTransitionCore(
             successOutcome
           ),
           refusalRecord: null,
+          refusalError: null,
         };
       }
 
@@ -2137,6 +2427,7 @@ function decideDesiredObjectTransitionCore(
           owner: 'host',
           reason:
             'cause' in status && typeof status.cause === 'string' ? status.cause : 'effect_failed',
+          failedCheck: null,
           settledAt: event.observedAt,
         };
         const openBefore = existing.obligations.filter((o) => o.open);
@@ -2205,6 +2496,7 @@ function decideDesiredObjectTransitionCore(
             ? []
             : buildWaiterAnswers(state.objectId, nextRevision, openBefore, failOutcome),
           refusalRecord: null,
+          refusalError: null,
         };
       }
 
@@ -2228,6 +2520,7 @@ function decideDesiredObjectTransitionCore(
         handoffsToStart: [],
         waiterAnswers: [],
         refusalRecord: null,
+        refusalError: null,
       };
     }
   }
