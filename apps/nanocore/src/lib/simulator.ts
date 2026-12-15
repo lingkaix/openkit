@@ -877,7 +877,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         await endWorkerTurnJournalStep(store, workspaceDb, deliveryJournal, 'completed', [
           submission.operationId!,
         ]);
-        context.onSubmissionSettled?.();
+        await context.onSubmissionSettled?.();
         // This deterministic executor accepts the same frozen input at its modeled native start.
         await store.applyPendingRequestCommand(workspaceIdForOwner(turn.owner), {
           action: 'delivery-prove',
@@ -1042,7 +1042,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       throw error;
     } finally {
       workspaceDb?.sqlite.close();
-      context.onSubmissionSettled?.();
+      await context.onSubmissionSettled?.();
       if (
         this.coreDb &&
         context.attemptId &&
@@ -1689,15 +1689,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   ): Promise<TerminalTurnPublication> {
     if (!this.coreDb) return {};
     const turn = store.getTurnById(turnId);
-    const workspaceDb = openAdmittedWorkspaceReadDb(
-      this.coreDb.dataRoot,
-      workspaceIdForOwner(turn.owner)
+    return workerTurnTerminalPublication(
+      { dataRoot: this.coreDb.dataRoot, workspaceId: workspaceIdForOwner(turn.owner) },
+      turnId,
+      outcome
     );
-    try {
-      return await workerTurnTerminalPublication(workspaceDb, turnId, outcome);
-    } finally {
-      workspaceDb.sqlite.close();
-    }
   }
 
   /**

@@ -334,7 +334,7 @@ export interface TurnStartRuntimeContext {
   readonly harnessLoginSelection?: PreparedHarnessLoginSelection;
   /** Exact attempt that owns preparation and native submission. */
   /** Ends the existing preparation claim after the exact submit operation settles. */
-  readonly onSubmissionSettled?: () => void;
+  readonly onSubmissionSettled?: () => Promise<void>;
   /** Fences capacity retry before the first published materialization effect. */
   readonly onMaterialization?: () => void;
   readonly attemptId?: string;

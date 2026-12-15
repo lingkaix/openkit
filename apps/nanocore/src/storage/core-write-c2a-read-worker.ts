@@ -131,6 +131,7 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { captureThreadContinuityInSnapshot } from '../runtime/native-resume-selection.js';
 import type { WorkerProviderCredentialBinding } from '../runtime/provider-credential-binding.js';
+import { readWorkerTerminalFacts, readWorkerTerminalFence } from '../runtime/runtime-evidence.js';
 import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
   getWorkerBackendSession,
@@ -4637,6 +4638,43 @@ function executeSnapshot(
         }
         return {
           state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value,
+        };
+      }
+    );
+  }
+  if (request.queryName === 'workspace.terminal-publication') {
+    const params =
+      request.params as CoreWriteReadQueryMap['workspace.terminal-publication']['params'];
+    const root = opening.dataRoot;
+    if (!root || opening.path !== workspaceDbPath(root, params.workspaceId))
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid terminal Workspace binding.',
+      };
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const db = bindWorkspaceSqlite(sqlite, root, params.workspaceId);
+        const value =
+          params.kind === 'fence'
+            ? { kind: params.kind, ...readWorkerTerminalFence(db, params) }
+            : {
+                kind: params.kind,
+                publication:
+                  readWorkerTerminalFacts(
+                    db,
+                    params.turnId,
+                    params.outcome,
+                    params.attemptId ?? undefined
+                  )?.publication ?? null,
+              };
+        return {
+          state: 'value',
           openingGeneration: opening.openingGeneration,
           readerGeneration,
           value,
