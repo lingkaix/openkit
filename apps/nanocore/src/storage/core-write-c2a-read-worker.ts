@@ -4167,6 +4167,49 @@ export type OwnerReadQueries = {
   };
 };
 
+function workerTurnJournal(
+  db: WorkspaceDb,
+  { turnId, selection }: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']
+): CoreWriteReadQueryMap['workspace.worker-turn-journal']['result'] {
+  const executions = listWorkspaceExecutionIdsByWorkId(db, turnId);
+  if (executions.length !== 1)
+    throw new Error('Worker Turn requires exactly one admitted execution.');
+  const ref = {
+    owner: { kind: 'workspace' as const, workspaceId: db.workspaceId },
+    executionId: executions[0]!.id,
+  };
+  const root = readExecutionJournalRoot(db, ref);
+  if (root.workId !== turnId) throw new Error('Worker Turn journal owner conflicts.');
+  if (selection.kind === 'root') return { kind: 'root', root };
+  if (selection.kind === 'ended') {
+    if (selection.executionId !== ref.executionId)
+      throw new Error('Worker Turn execution changed.');
+    return { kind: 'ended', steps: endedJournalSteps(db, root) };
+  }
+  const expected = selection.ref.execution;
+  if (
+    expected.executionId !== ref.executionId ||
+    expected.owner.kind !== 'workspace' ||
+    expected.owner.workspaceId !== db.workspaceId
+  )
+    throw new Error('Worker Turn invocation owner changed.');
+  const step = { execution: ref, stepId: selection.ref.stepId };
+  return selection.kind === 'linked'
+    ? { kind: 'linked', links: readExecutionJournalLinkedInspections(db, step) }
+    : { kind: 'invocation', invocation: readExecutionJournalInvocation(db, step) };
+}
+
+function endedJournalSteps(db: WorkspaceDb, root: ReturnType<typeof readExecutionJournalRoot>) {
+  const rows = db.sqlite
+    .prepare(
+      "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
+    )
+    .all(root.ref.executionId) as { step_id: string }[];
+  return rows.map(({ step_id }) =>
+    readExecutionJournalEndedStep(db, { execution: root.ref, stepId: step_id }, root)
+  );
+}
+
 /** Project the six original occurrences from a single verified Workspace WAL snapshot. */
 function releaseSteps(
   db: WorkspaceDb,
@@ -4180,15 +4223,7 @@ function releaseSteps(
     executionId: executions[0]!.id,
   };
   const root = readExecutionJournalRoot(db, ref);
-  const rows = db.sqlite
-    .prepare(
-      "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
-    )
-    .all(ref.executionId) as { step_id: string }[];
-  const completed = rows
-    .map(({ step_id }) =>
-      readExecutionJournalEndedStep(db, { execution: ref, stepId: step_id }, root)
-    )
+  const completed = endedJournalSteps(db, root)
     .filter((step) => step.state === 'completed' && step.control.attemptId === attempt.attemptId)
     .map((step) => ({ step, carriage: readExecutionJournalInvocation(db, step.ref).carriage }));
   const proof = (kind: ExecutionStepKind, operation: string) => {
@@ -4488,6 +4523,31 @@ function executeSnapshot(
           value,
         };
       }
+    );
+  }
+  if (request.queryName === 'workspace.worker-turn-journal') {
+    const params =
+      request.params as CoreWriteReadQueryMap['workspace.worker-turn-journal']['params'];
+    const root = opening.dataRoot;
+    if (
+      !root ||
+      opening.path !== params.path ||
+      opening.path !== workspaceDbPath(root, params.workspaceId)
+    )
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid Worker Turn Workspace binding.',
+      };
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => ({
+        state: 'value',
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value: workerTurnJournal(bindWorkspaceSqlite(sqlite, root, params.workspaceId), params),
+      })
     );
   }
   if (request.queryName === 'workspace.release-steps') {

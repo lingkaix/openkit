@@ -91,6 +91,7 @@ import {
   hasCoreWorkerFinalIntake,
   type NanoHostAcceptedFinalCommitment,
 } from '../storage/core-journal-native.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
@@ -103,6 +104,7 @@ import {
   prepareKnowledgeRetrievalTraceRead,
   resolveWorkspaceKnowledgeRetrievalPages,
 } from '../storage/index-rebuild.js';
+import { currentScopeLifetime } from '../storage/main-read-handles.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
   type NanoHostUnenqueuedTurnStart,
@@ -195,7 +197,6 @@ import {
 } from './execution-attempts.js';
 import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import {
-  createExecutionStepJournalReader,
   decodeExecutionJournalSpan,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
@@ -7346,22 +7347,58 @@ export function prepareWorkerTurnJournalIntents(
 
 /** Reads original descriptors through their owning journal; this read grants no effect or new allowance. */
 async function readWorkerTurnJournal(workspaceDb: WorkspaceDb, turnId: string) {
-  const rows = workspaceDb.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=?')
-    .all(turnId) as { id: string }[];
-  if (rows.length !== 1) throw new Error('Worker Turn requires exactly one admitted execution.');
-  const ref = {
-    owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
-    executionId: rows[0]!.id,
+  const opening = currentScopeLifetime(workspaceDb, true);
+  if (!opening) throw new Error('Worker Turn Workspace is unavailable.');
+  const { dataRoot, workspaceId } = workspaceDb;
+  let generation: number | undefined;
+  const read = async (
+    selection: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']['selection']
+  ) => {
+    if (currentScopeLifetime(workspaceDb, true) !== opening)
+      throw new Error('Worker Turn Workspace changed.');
+    const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+      dataRoot,
+      workspaceId,
+      'workspace.worker-turn-journal',
+      { workspaceId, turnId, path: opening.path, selection }
+    );
+    if (
+      result.state !== 'value' ||
+      currentScopeLifetime(workspaceDb, true) !== opening ||
+      (generation !== undefined && result.openingGeneration !== generation)
+    )
+      throw new Error('Worker Turn journal is unavailable.');
+    generation = result.openingGeneration;
+    return result.value;
   };
-  const reader = createExecutionStepJournalReader(workspaceDb, ref.owner);
-  const root = await reader.readExecution(ref);
+  const original = await read({ kind: 'root' });
+  if (original.kind !== 'root') throw new Error('Worker Turn journal root is unavailable.');
+  const { root } = original;
+  const reader = {
+    async readInvocation(ref: ExecutionStepRef) {
+      const result = await read({ kind: 'invocation', ref });
+      if (result.kind !== 'invocation') throw new Error('Worker Turn invocation is unavailable.');
+      return result.invocation;
+    },
+    async readEndedSteps(execution: ExecutionStepRef['execution']) {
+      if (!isDeepStrictEqual(execution, root.ref))
+        throw new Error('Worker Turn execution changed.');
+      const result = await read({ kind: 'ended', executionId: execution.executionId });
+      if (result.kind !== 'ended') throw new Error('Worker Turn steps are unavailable.');
+      return result.steps;
+    },
+    async readLinkedInspections(ref: ExecutionStepRef) {
+      const result = await read({ kind: 'linked', ref });
+      if (result.kind !== 'linked') throw new Error('Worker Turn inspections are unavailable.');
+      return result.links;
+    },
+  };
   if (
     root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
     root.workId !== turnId
   )
     throw new Error('Worker Turn journal definition or owner conflicts.');
-  return { root, reader };
+  return { root, reader, generation };
 }
 
 /** Reads this attempt's acknowledged output prefix; terminality or physical absence supplies no substitute. */
@@ -7372,7 +7409,7 @@ export async function hasCompletedWorkerTurnCollection(
     'turnId' | 'attemptId' | 'sandboxBindingRef' | 'packageSnapshotId'
   >
 ): Promise<boolean> {
-  const { root, reader } = await readWorkerTurnJournal(workspaceDb, session.turnId);
+  const { root, reader, generation } = await readWorkerTurnJournal(workspaceDb, session.turnId);
   const client = getControlStoreWorkerClient();
   const stepRead = await client.readWorkspaceSnapshotAtRoot(
     workspaceDb.dataRoot,
@@ -7380,7 +7417,7 @@ export async function hasCompletedWorkerTurnCollection(
     'workspace.worker-turn-collection-steps',
     { executionId: root.ref.executionId }
   );
-  if (stepRead.state !== 'value') {
+  if (stepRead.state !== 'value' || stepRead.openingGeneration !== generation) {
     throw new Error('Workspace execution step collection read is unavailable.');
   }
   const rows = stepRead.value;
@@ -7424,7 +7461,7 @@ async function readWorkerTurnJournalObligation(
       operation: `worker.${kind}`,
     }
   );
-  if (stepRead.state !== 'value') {
+  if (stepRead.state !== 'value' || stepRead.openingGeneration !== journal.generation) {
     throw new Error('Workspace execution step obligation read is unavailable.');
   }
   const candidates = stepRead.value;

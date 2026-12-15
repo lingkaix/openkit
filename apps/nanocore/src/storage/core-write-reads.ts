@@ -2,7 +2,9 @@ import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-to
 import type { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import type {
+  readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
+  readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
 } from '../runtime/execution-journal.js';
 import type {
@@ -298,6 +300,25 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly invocationJson: string;
       readonly spanJson: string;
     } | null;
+  };
+  readonly 'workspace.worker-turn-journal': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly path: string;
+      readonly turnId: string;
+      readonly selection:
+        | { kind: 'root' }
+        | { kind: 'ended'; executionId: string }
+        | {
+            kind: 'invocation' | 'linked';
+            ref: Parameters<typeof readExecutionJournalInvocation>[1];
+          };
+    };
+    readonly result:
+      | { kind: 'root'; root: ReturnType<typeof readExecutionJournalRoot> }
+      | { kind: 'invocation'; invocation: ReturnType<typeof readExecutionJournalInvocation> }
+      | { kind: 'ended'; steps: ReturnType<typeof readExecutionJournalEndedStep>[] }
+      | { kind: 'linked'; links: ReturnType<typeof readExecutionJournalLinkedInspections> };
   };
   readonly 'workspace.worker-turn-collection-steps': {
     readonly params: { readonly executionId: string };
