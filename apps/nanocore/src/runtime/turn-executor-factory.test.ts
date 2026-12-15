@@ -981,10 +981,8 @@ async function publishTestNanoHostWorkerFinal(
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!original || !owner) throw new Error('Fixture final has no original Core grant or admitted owner.');
   // The Worker presents the control token issued to its Sandbox; the route admits only its hash.
-  const tokenHash = await readAdmittedTestNanoHostSettled(
-    coreDb,
-    (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).attempt.workerControlTokenHash
-  );
+  const submitted = await requireNanoHostExecutionAttempt(coreDb, attemptId);
+  const tokenHash = submitted.workerControlTokenHash;
   if (!tokenHash) throw new Error('Fixture final has no issued Worker control token.');
   await owner.workerControlFinalStatus({
     lineage: nanoHostWorkerLineage(original),
