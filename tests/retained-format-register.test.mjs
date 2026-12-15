@@ -43,7 +43,7 @@ test('the retained-format register carries the complete SQLite authority table',
   assert.equal(register.kind, 'openkit-retained-format-register/v1');
   assert.equal(register.owner, 'docs/core/storage.md');
   assert.equal(register.source, 'pre-reset retained-format register, SQLite authority families');
-  assert.equal(rows.length, 49, 'all SQLite Authority Families rows are present');
+  assert.equal(rows.length, 52, 'all SQLite Authority Families rows are present');
   assert.deepEqual(register.ownerCodes, {
     L: 'pre-reset storage layout record ownership owner',
     E: 'pre-reset schema evolution record envelope owner',
@@ -107,7 +107,7 @@ function assertNanoHostBoundary(registerRows) {
 }
 
 test('the retained-format register places every NanoHost baseline table in the NanoHost journal', () => {
-  assert.equal(tables.length, 21);
+  assert.equal(tables.length, 19);
   assert.deepEqual(
     journal.entries.map((entry) => [entry.idx, entry.tag]),
     [[0, '0000_baseline']]
