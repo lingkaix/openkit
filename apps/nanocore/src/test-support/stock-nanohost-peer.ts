@@ -36,7 +36,7 @@ import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.
 import {
   currentAdmittedTestNanoHostStorage,
   readAdmittedNanoHostNamed,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
 } from './admitted-nanohost.js';
 import { createRealBackedModeledNanoHostExchange } from './modeled-nanohost-exchange.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
@@ -218,7 +218,7 @@ export async function withStockNanoHostStopPeer<T>(
     if (predecessor) {
       sessionAuthority.fencePredecessor(predecessor.identityId, predecessor.connectionGeneration);
     }
-    const sequence = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const sequence = readTestEvidence(coreDb, (sqlite) => {
       const h2Max = sqlite
         .prepare(`SELECT MAX(json_extract(intent_json, '$.hostSequence')) FROM lifecycle_original_commits
           WHERE object_name='Host' AND edge_id='H2'
@@ -691,7 +691,7 @@ export function createStockDetachedWriterHost(coreDb: CoreDb) {
       const proof = stockExactStopProof(request.input, physicalEpoch);
       const incarnationId = request.input.incarnationId;
       if (typeof incarnationId !== 'string') return proof;
-      const writer = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const writer = readTestEvidence(coreDb, (sqlite) => {
         const sandboxBindingRef = sqlite
           .prepare(
             'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'

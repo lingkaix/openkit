@@ -52,12 +52,6 @@ import {
 } from '../context/model-request-admission.js';
 import { prepareTurnFileSourceInputs } from '../context/turn-source-files.js';
 import {
-  createWorkerContextPackageAuthorityReader,
-  createWorkerContextPackageAuthorityStepReader,
-  readCurrentWorkerContextTrace,
-  withWorkerContextHandoffs,
-} from '../context/worker-context-authorities.js';
-import {
   createWorkerContextPackageFiles,
   createWorkerContextPackageTrace,
   isChatSubordinateTaskTurn,
@@ -71,8 +65,11 @@ import {
   type WorkerContextPackageSourceFileInput,
   type WorkerContextPackageTrace,
   writeWorkerContextPackageFiles,
-  writeWorkerContextPackageTraceSteps,
 } from '../context/worker-context-package.js';
+import {
+  readCurrentWorkerContextTrace,
+  writeCurrentWorkerContextTrace,
+} from '../context/worker-context-projection.js';
 import { workerInputWithKnowledgeOverview } from '../context/worker-overview-input.js';
 import { readAssistantTaskHandoffSource } from '../internal-agents/assistant-handoff-source.js';
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
@@ -1027,17 +1024,7 @@ export async function acceptPreparedWorkerTurnContextPackage(input: {
     requestId: preparedContext.requestId,
     taskId: preparedContext.checkpoint?.taskId ?? null,
   });
-  await withWorkerContextHandoffs(input.coreDb.dataRoot, (readNativeBackendHandoff) =>
-    writeWorkerContextPackageTraceSteps({
-      authorities: createWorkerContextPackageAuthorityStepReader({
-        ...owners,
-        readNativeBackendHandoff,
-      }),
-      readSourceFile: createWorkerContextPackageAuthorityReader(owners).readSourceFile!,
-      trace,
-      workspaceRoot: preparedContext.workspaceRoot,
-    })
-  );
+  await writeCurrentWorkerContextTrace(owners, trace, preparedContext.workspaceRoot);
   const acceptedTrace = await readCurrentWorkerContextTrace({
     ...owners,
     threadId: environmentPackage.scope.threadId,

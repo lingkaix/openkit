@@ -152,7 +152,7 @@ import type {
   CoreWriteOperationOutcome,
   CoreWriteSqlOutcome,
 } from './core-write-types.js';
-import { coreDbPath, resolveDataRootPath, serverStoragePath } from './fs-layout.js';
+import { coreDbPath, resolveDataRootPath, serverStoragePath, userDbPath } from './fs-layout.js';
 import type { StorageResult } from './storage-owner.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import type {
@@ -395,7 +395,14 @@ interface CoreWriteEntryDeps<
     readonly file: { isFile(): boolean; readonly nlink: number | bigint };
   };
   readonly nanoHostStoreDescriptor: ServerOwnerDescriptor;
-  readonly serverOwnerUnavailable: <Owner extends 'server-work' | 'communication' | 'nanohost'>(
+  readonly reserveScopeReadAcquisition: (path: string) => () => void;
+  readonly runUserOperation: (
+    resource: Omit<OpenCommand, 'operation'>,
+    operation: () => Promise<null>
+  ) => Promise<null>;
+  readonly serverOwnerUnavailable: <
+    Owner extends 'server-work' | 'communication' | 'nanohost' | 'user',
+  >(
     owner: Owner,
     error: unknown
   ) => StorageResult<Owner, never>;
@@ -489,11 +496,22 @@ export interface CoreWriteEntry<
   readonly reconciler: CoreWriteC1Reconciler;
   readonly reader: BoundedSnapshotReader;
   readUserSnapshot<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
-    opening: TOpening,
-    request: Omit<BoundedSnapshotReadRequest<Name>, 'expectedOpeningGeneration'> & {
-      userScope: { dataRoot: string; userId: string };
-    }
-  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[Name]['result']>>;
+    dataRoot: string,
+    userId: string,
+    queryName: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<StorageResult<'user', CoreWriteReadQueryMap[Name]['result']>>;
+  readServerWorkSnapshot<
+    Name extends Extract<keyof CoreWriteReadQueryMap, `server-work.${string}`>,
+  >(
+    dataRoot: string,
+    name: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ): Promise<StorageResult<'server-work', CoreWriteReadQueryMap[Name]['result']>>;
+  userNotebookStage(
+    dataRoot: string,
+    input: import('./user-notebook-stage.js').UserNotebookStage
+  ): Promise<null>;
   assertAdmitted(options?: CoreWriteCallOptions): void;
   isAdmitted(options?: CoreWriteCallOptions): boolean;
   awaitSupervised<T>(work: Promise<T>, options?: CoreWriteCallOptions): Promise<T>;
@@ -4639,56 +4657,237 @@ export function createCoreWriteEntry<
     }
   };
 
+  function ownerSnapshot<Owner extends 'server-work' | 'communication'>(
+    owner: Owner,
+    opening: TOpening,
+    available: () => boolean
+  ) {
+    const databaseKey = opening.command.database;
+    const identity = opening.identity;
+    return async <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+    ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
+      try {
+        params = freezeEntry(params);
+        if (
+          !identity ||
+          identity !== opening.identity ||
+          deps.openings.get(databaseKey) !== opening ||
+          !available() ||
+          opening.retirement ||
+          !opening.acknowledged
+        )
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        const snapshot = await reader.readSnapshot({
+          commandClass: 'read',
+          databaseKey,
+          expectedOpeningGeneration: opening.openingGeneration,
+          queryName,
+          params,
+          deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+        });
+        if (snapshot.state === 'value') return { state: 'ready', value: snapshot.value };
+        return {
+          state: 'unavailable',
+          owner,
+          reason: snapshot.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
+        };
+      } catch (error) {
+        return deps.serverOwnerUnavailable(owner, error);
+      }
+    };
+  }
+  async function readAdmittedUser<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
+    opening: TOpening,
+    raw: Omit<BoundedSnapshotReadRequest<Name>, 'expectedOpeningGeneration'> & {
+      userScope: { dataRoot: string; userId: string };
+    }
+  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[Name]['result']>> {
+    const request = freezePlainEntryValue(raw);
+    const {
+      databaseKey,
+      deadline,
+      userScope: { dataRoot, userId },
+    } = request;
+    if (opening.retirement || opening.closing)
+      throw new ControlStoreWorkerError('busy', 'not-committed');
+    if (deps.openings.get(databaseKey) !== opening || opening.command.initialize !== 'user')
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    // Register before waiting for OPEN. Close joins acquisition and then the physical
+    // Worker flight, even when the caller times out before the Worker reply.
+    const acquisition = Promise.withResolvers<void>();
+    opening.inFlightReads.add(acquisition.promise);
+    try {
+      if (!opening.acknowledged) await awaitSupervised(opening.promise, { deadline });
+      const identity = opening.identity;
+      const reattach = hosts[opening.hostIndex]!.reattachPromise;
+      if (reattach) await awaitSupervised(reattach, { deadline });
+      const expectedOpeningGeneration = opening.openingGeneration;
+      const assertCurrent = () => {
+        assertScopeAdmitted(dataRoot, 'user', userId);
+        if (
+          deps.isStoppingOrClosed() ||
+          !identity ||
+          !opening.acknowledged ||
+          deps.openings.get(databaseKey) !== opening ||
+          opening.identity !== identity ||
+          opening.openingGeneration !== expectedOpeningGeneration
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+      };
+      assertCurrent();
+      const result = await executeBoundedSnapshotRead(
+        { ...request, expectedOpeningGeneration },
+        undefined,
+        opening
+      );
+      assertCurrent();
+      return result;
+    } finally {
+      opening.inFlightReads.delete(acquisition.promise);
+      acquisition.resolve();
+      completeBackupDrain();
+    }
+  }
+
   return {
     hostPlacement: CORE_HOST_PLACEMENT_RULE,
     reconciler,
     reader,
-    async readUserSnapshot(opening, raw) {
-      const request = freezePlainEntryValue(raw);
-      const {
-        databaseKey,
-        deadline,
-        userScope: { dataRoot, userId },
-      } = request;
-      if (opening.retirement || opening.closing)
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      if (deps.openings.get(databaseKey) !== opening || opening.command.initialize !== 'user')
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      // Register before waiting for OPEN. Close joins acquisition and then the physical
-      // Worker flight, even when the caller times out before the Worker reply.
-      const acquisition = Promise.withResolvers<void>();
-      opening.inFlightReads.add(acquisition.promise);
+    /** Join the original User OPEN. Absence is distinct from an uncertain or retired opening. */
+    async readUserSnapshot<Name extends Extract<CoreWriteReadQueryName, `user.${string}`>>(
+      dataRoot: string,
+      userId: string,
+      queryName: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+    ): Promise<StorageResult<'user', CoreWriteReadQueryMap[Name]['result']>> {
+      const owner = 'user';
       try {
-        if (!opening.acknowledged) await awaitSupervised(opening.promise, { deadline });
-        const identity = opening.identity;
-        const reattach = hosts[opening.hostIndex]!.reattachPromise;
-        if (reattach) await awaitSupervised(reattach, { deadline });
-        const expectedOpeningGeneration = opening.openingGeneration;
-        const assertCurrent = () => {
-          assertScopeAdmitted(dataRoot, 'user', userId);
-          if (
-            deps.isStoppingOrClosed() ||
-            !identity ||
-            !opening.acknowledged ||
-            deps.openings.get(databaseKey) !== opening ||
-            opening.identity !== identity ||
-            opening.openingGeneration !== expectedOpeningGeneration
-          )
+        params = freezeEntry(params);
+        if (
+          typeof dataRoot !== 'string' ||
+          typeof userId !== 'string' ||
+          typeof queryName !== 'string' ||
+          !queryName.startsWith('user.')
+        )
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        assertScopeAdmitted(dataRoot, 'user', userId);
+        const path = userDbPath(dataRoot, userId);
+        const database = `user:${path}`;
+        const pending = deps.openings.get(database);
+        const release = deps.reserveScopeReadAcquisition(path);
+        try {
+          if (!pending) {
+            if (
+              !(await stat(path).catch((error: NodeJS.ErrnoException) => {
+                if (error.code === 'ENOENT') return undefined;
+                throw error;
+              }))
+            ) {
+              if (!deps.openings.has(database))
+                return { state: 'unavailable', owner, reason: 'missing' };
+            }
+          }
+          const initial = pending ?? deps.openings.get(database);
+          if (initial) {
+            if (initial.retirement || initial.closing)
+              return { state: 'unavailable', owner, reason: 'busy' };
+            if (
+              !isDeepStrictEqual(initial.command, {
+                database,
+                path,
+                create: initial.command.create,
+                initialize: 'user',
+              })
+            )
+              throw new ControlStoreWorkerError('precondition', 'not-committed');
+          } else await deps.openDatabase({ database, path, create: false, initialize: 'user' });
+          const opening = initial ?? deps.openings.get(database);
+          if (!opening || opening.path !== path)
             throw new ControlStoreWorkerError('precondition', 'not-committed');
-        };
-        assertCurrent();
-        const result = await executeBoundedSnapshotRead(
-          { ...request, expectedOpeningGeneration },
-          undefined,
-          opening
-        );
-        assertCurrent();
-        return result;
-      } finally {
-        opening.inFlightReads.delete(acquisition.promise);
-        acquisition.resolve();
-        completeBackupDrain();
+          const result = await readAdmittedUser(opening, {
+            commandClass: 'read',
+            databaseKey: database,
+            userScope: { dataRoot, userId },
+            queryName,
+            params,
+            deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+          });
+          if (result.state !== 'value')
+            return {
+              state: 'unavailable',
+              owner,
+              reason: result.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
+            };
+          return { state: 'ready', value: result.value };
+        } finally {
+          release();
+        }
+      } catch (error) {
+        if (error instanceof ControlStoreWorkerError && error.code === 'busy')
+          return { state: 'unavailable', owner, reason: 'busy' };
+        return deps.serverOwnerUnavailable(owner, error);
       }
+    },
+    /** Only the existing acknowledged Server-work owner may serve a product snapshot. */
+    async readServerWorkSnapshot<
+      Name extends Extract<keyof CoreWriteReadQueryMap, `server-work.${string}`>,
+    >(
+      dataRoot: string,
+      name: Name,
+      params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+    ): Promise<StorageResult<'server-work', CoreWriteReadQueryMap[Name]['result']>> {
+      const owner = 'server-work';
+      try {
+        params = freezeEntry(params);
+        if (
+          typeof dataRoot !== 'string' ||
+          typeof name !== 'string' ||
+          !name.startsWith('server-work.')
+        )
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        const path = serverStoragePath(dataRoot, owner);
+        const opening = deps.openings.get(`server-owner:${path}`);
+        if (
+          !opening?.acknowledged ||
+          opening.path !== path ||
+          opening.command.serverOwner?.owner !== owner ||
+          opening.command.dataRoot !== dataRoot
+        )
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        const generation = opening.openingGeneration;
+        const available = () =>
+          !deps.isStoppingOrClosed() &&
+          !hosts[opening.hostIndex]!.failed &&
+          opening.openingGeneration === generation;
+        return await ownerSnapshot(owner, opening, available)(name, params);
+      } catch (error) {
+        return deps.serverOwnerUnavailable(owner, error);
+      }
+    },
+    /** One User journal stage, with the receipt and its Audit in the same deciding transaction. */
+    async userNotebookStage(
+      dataRoot: string,
+      input: import('./user-notebook-stage.js').UserNotebookStage
+    ): Promise<null> {
+      input = freezeEntry(input);
+      assertScopeAdmitted(dataRoot, 'user', input.userId);
+      const path = userDbPath(dataRoot, input.userId);
+      const database = `user:${path}`;
+      const command = { database, path, create: false, initialize: 'user' as const };
+      return deps.runUserOperation(command, async () => {
+        await deps.openDatabase(command);
+        assertScopeAdmitted(dataRoot, 'user', input.userId);
+        const reply = await executeInternal({
+          operation: 'user-notebook-stage',
+          database,
+          input,
+        });
+        if (reply.operation !== 'user-notebook-stage' || reply.result !== null)
+          throw new ControlStoreWorkerError('invalid-request', 'unknown');
+        return null;
+      });
     },
     assertAdmitted,
     isAdmitted,
@@ -4812,47 +5011,7 @@ export function createCoreWriteEntry<
     pauseForDataRootBackup,
     drainAndUnregisterOpeningReads: (databaseKey, openingGeneration) =>
       readWorkerClient.drainAndUnregisterOpening(databaseKey, openingGeneration),
-    ownerSnapshot<Owner extends 'server-work' | 'communication'>(
-      owner: Owner,
-      opening: TOpening,
-      available: () => boolean
-    ) {
-      const databaseKey = opening.command.database;
-      const identity = opening.identity;
-      return async <Name extends Extract<keyof CoreWriteReadQueryMap, `${Owner}.${string}`>>(
-        queryName: Name,
-        params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-      ): Promise<StorageResult<Owner, CoreWriteReadQueryMap[Name]['result']>> => {
-        try {
-          params = freezeEntry(params);
-          if (
-            !identity ||
-            identity !== opening.identity ||
-            deps.openings.get(databaseKey) !== opening ||
-            !available() ||
-            opening.retirement ||
-            !opening.acknowledged
-          )
-            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          const snapshot = await reader.readSnapshot({
-            commandClass: 'read',
-            databaseKey,
-            expectedOpeningGeneration: opening.openingGeneration,
-            queryName,
-            params,
-            deadline: deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
-          });
-          if (snapshot.state === 'value') return { state: 'ready', value: snapshot.value };
-          return {
-            state: 'unavailable',
-            owner,
-            reason: snapshot.state === 'failed-verification' ? 'corrupt' : 'recovery-required',
-          };
-        } catch (error) {
-          return deps.serverOwnerUnavailable(owner, error);
-        }
-      };
-    },
+    ownerSnapshot,
     async readWorkspaceSnapshotAtRoot<
       Name extends Extract<keyof CoreWriteReadQueryMap, `workspace.${string}`>,
     >(

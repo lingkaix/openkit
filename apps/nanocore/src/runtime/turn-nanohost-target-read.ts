@@ -1,17 +1,165 @@
 import { allocateEntityId } from '@openkit/protocol';
 
 import { OperationError } from '../operation-error.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
 } from '../storage/core-write-ports.js';
+import type { CoreWriteReadQueryMap, NanoHostSnapshotQuery } from '../storage/core-write-reads.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
   type AdmittedNanoHostTransportStorage,
   resolveTargetPublicationBarrier,
 } from '../storage/nanohost-transport-owner.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
+import type { InspectNanoHostHarnessContinuityInput } from './nanohost-harness-records.js';
+import type { TaskSteerRunTarget } from './types.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
+import type { WorkerStorageBinding } from './worker-storage-binding-records.js';
+import type { WorkspaceCollectionIdentity } from './workspace-snapshot-chain.js';
+
+interface TurnHarnessSubject {
+  readonly environmentPackage: AgentEnvironmentPackagePreview;
+  readonly attemptId: string;
+  readonly harnessHandleId: string;
+  readonly harnessInstanceId: string;
+}
+
+/** Read the named, verified snapshots for this Turn. Never substitute the root for a refused owner. */
+export class TurnNanoHostReads {
+  constructor(
+    private readonly dataRoot: string,
+    private readonly nanoHostOwner:
+      | StorageResult<'nanohost', Pick<AdmittedNanoHostTransportStorage['owner'], 'readSnapshot'>>
+      | undefined
+  ) {}
+  snapshot<Name extends NanoHostSnapshotQuery>(
+    name: Name,
+    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+  ) {
+    const owner = this.nanoHostOwner;
+    if (owner?.state === 'unavailable')
+      throw new OperationError(
+        'operation_storage_unavailable',
+        'NanoHost runtime storage is unavailable.',
+        503
+      );
+    return requireNanoHostSnapshot(
+      { dataRoot: this.dataRoot },
+      name,
+      params,
+      owner?.value.readSnapshot
+    );
+  }
+  readHandleEvidence(session: TurnHarnessSubject) {
+    const { workspaceId, threadId, launchId } = session.environmentPackage.scope;
+    return this.snapshot('nanohost.handle-evidence', [
+      {
+        harnessHandleId: session.harnessHandleId,
+        harnessInstanceId: session.harnessInstanceId,
+        workspaceId,
+        threadId,
+        launchId,
+      },
+    ]);
+  }
+  inspectHarnessContinuity(input: InspectNanoHostHarnessContinuityInput, requireCurrent: boolean) {
+    return this.snapshot('nanohost.core-continuity', [
+      {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        launchId: input.launchId,
+        ...(input.admissionAttemptId !== undefined
+          ? { admissionAttemptId: input.admissionAttemptId }
+          : {}),
+        ...(input.admissionLaunchId !== undefined
+          ? { admissionLaunchId: input.admissionLaunchId }
+          : {}),
+        ...(input.sessionCompatibilityKey !== undefined
+          ? { sessionCompatibilityKey: input.sessionCompatibilityKey }
+          : {}),
+      },
+      requireCurrent,
+    ]);
+  }
+  /** Same exact native binding read used by delivery; no operation is prepared or reserved. */
+  readSteerEvidence(session: TurnHarnessSubject, target: TaskSteerRunTarget, inspectSlot: boolean) {
+    return this.snapshot('nanohost.core-steer', [
+      {
+        workspaceId: target.workspaceId,
+        threadId: target.threadId,
+        turnId: target.turnId,
+        attemptId: session.attemptId,
+        launchId: session.environmentPackage.scope.launchId,
+        harnessInstanceId: session.harnessInstanceId,
+        harnessHandleId: session.harnessHandleId,
+      },
+      inspectSlot,
+    ]);
+  }
+}
+
+/** Reads the exact work slot already validated into one Agent Environment Package. */
+export function packageWorkerStorageWorkSlotRef(
+  environmentPackage: AgentEnvironmentPackagePreview
+): string {
+  return (
+    environmentPackage.extensions.openkit as {
+      workerStorage: { workSlotRef: string };
+    }
+  ).workerStorage.workSlotRef;
+}
+
+/** Compare the current attachment against the exact materialized Sandbox and contributor. */
+export function collectionIdentityFromBinding(
+  session: {
+    readonly environmentPackage: AgentEnvironmentPackagePreview;
+    readonly identity: WorkerGovernanceBackendSessionIdentity;
+    readonly sharedHarness: {
+      readonly sandbox: {
+        readonly workerStorageBinding: WorkerStorageBinding;
+        readonly sandboxBindingRef: string;
+        readonly sandboxId: string;
+      };
+    };
+  },
+  collectionId: string,
+  current: WorkerStorageBinding | null | undefined
+): WorkspaceCollectionIdentity {
+  const storage = session.sharedHarness.sandbox.workerStorageBinding;
+  if (
+    !current ||
+    current.state !== 'attached' ||
+    current.workspaceId !== session.environmentPackage.scope.workspaceId ||
+    current.runtimeTargetId !== session.identity.runtimeTargetId ||
+    current.deploymentId !== session.identity.deploymentId ||
+    !current.contributors.some(
+      (item) =>
+        item.workSlotRef === packageWorkerStorageWorkSlotRef(session.environmentPackage) &&
+        item.threadId === session.environmentPackage.scope.threadId &&
+        item.attachmentGeneration === storage.attachmentGeneration
+    ) ||
+    current.scopeDigest !== storage.scopeDigest ||
+    current.attachmentGeneration !== storage.attachmentGeneration ||
+    current.currentSandboxBindingRef !== session.sharedHarness.sandbox.sandboxBindingRef
+  )
+    throw new Error('Workspace collection attachment association is unavailable.');
+  return {
+    workspaceId: session.environmentPackage.scope.workspaceId,
+    storageRef: storage.storageRef,
+    scopeDigest: storage.scopeDigest,
+    attachmentGeneration: storage.attachmentGeneration,
+    sandboxId: session.sharedHarness.sandbox.sandboxId,
+    workSlot: packageWorkerStorageWorkSlotRef(session.environmentPackage),
+    collectionId,
+    launchId: session.environmentPackage.scope.launchId,
+    threadId: session.environmentPackage.scope.threadId,
+    turnId: session.environmentPackage.scope.turnId,
+    packageSnapshotId: session.environmentPackage.snapshotId,
+  };
+}
 
 /**
  * First Turn production read entry (X5, W7): awaits any active per-target publication on

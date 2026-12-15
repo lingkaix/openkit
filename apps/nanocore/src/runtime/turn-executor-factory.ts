@@ -75,7 +75,7 @@ import {
 } from '../storage/core-journal-codecs.js';
 
 import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
-import type { CoreWriteReadQueryMap, NanoHostSnapshotQuery } from '../storage/core-write-reads.js';
+
 import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
@@ -89,7 +89,7 @@ import {
   ControlStoreWorkerError,
   isControlWorkerCommitUnknown,
 } from '../storage/lifecycle-commit-p03.js';
-import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+
 import {
   type NanoHostWorkspaceCleanupProof,
   nanoHostPhysicalCleanupFenceRef,
@@ -140,8 +140,11 @@ import {
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import { harnessSlotRequest } from './nanohost-harness-records.js';
 import {
+  collectionIdentityFromBinding,
+  packageWorkerStorageWorkSlotRef,
   planNanoHostSessionAsyncHelper,
   readTurnNanoHostRuntimeTarget,
+  TurnNanoHostReads,
   waitForNanoHostTargetPublicationHelper,
 } from './turn-nanohost-target-read.js';
 
@@ -229,7 +232,6 @@ import {
   expireNanoHostHarnessQueuedOperation,
   fenceNanoHostSandboxRuntime,
   initializeNanoHostRuntimeCheckVersions,
-  type inspectNanoHostHarnessContinuity,
   markNanoHostHarnessOperationUnknown,
   NANO_HOST_HARNESS_RESULT_BUDGET_MS,
   type NanoHostHarnessCommand,
@@ -1326,7 +1328,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     private readonly readWithWorkspaceMembership?: NonNullable<
       CreateConfiguredTurnExecutorOptions['nanoHostRecovery']
     >['readWithWorkspaceMembership']
-  ) {}
+  ) {
+    this.observations = new TurnNanoHostReads(this.coreDb.dataRoot, this.nanoHostOwner);
+  }
+  private readonly observations: TurnNanoHostReads;
 
   private unavailableNanoHostRuntime(): never {
     throw new OperationError(
@@ -1366,44 +1371,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   private readIdleCloseAuthority(input: Parameters<typeof readNanoHostIdleCloseAuthority>[1]) {
-    return this.snapshot('nanohost.core-idle-close', [input]);
-  }
-
-  private snapshot<Name extends NanoHostSnapshotQuery>(
-    name: Name,
-    params: Readonly<CoreWriteReadQueryMap[Name]['params']>
-  ) {
-    const owner = this.nanoHostOwner;
-    if (owner?.state === 'unavailable') return this.unavailableNanoHostRuntime();
-    return requireNanoHostSnapshot(this.coreDb, name, params, owner?.value.readSnapshot);
+    return this.observations.snapshot('nanohost.core-idle-close', [input]);
   }
 
   private readAcceptedFinal(lineage: Parameters<typeof getWorkerControlAcceptedFinalStatus>[1]) {
-    return this.snapshot('nanohost.worker-final', [lineage]);
+    return this.observations.snapshot('nanohost.worker-final', [lineage]);
   }
 
   private async prepareHarnessOperation(
     input: Parameters<typeof prepareNanoHostHarnessOperation>[0]
   ) {
     const request = harnessSlotRequest(input);
-    const slot = await this.snapshot('nanohost.core-harness-slot', [request]);
+    const slot = await this.observations.snapshot('nanohost.core-harness-slot', [request]);
     return prepareNanoHostHarnessOperation({ ...request, timestamp: input.timestamp }, slot);
   }
 
   private readSubmittedAttempt(attemptId: string) {
-    return this.snapshot('nanohost.core-submitted-attempt', [attemptId]);
-  }
-  private readHandleEvidence(session: NanoHostBackendTurnSession) {
-    const { workspaceId, threadId, launchId } = session.environmentPackage.scope;
-    return this.snapshot('nanohost.handle-evidence', [
-      {
-        harnessHandleId: session.harnessHandleId,
-        harnessInstanceId: session.harnessInstanceId,
-        workspaceId,
-        threadId,
-        launchId,
-      },
-    ]);
+    return this.observations.snapshot('nanohost.core-submitted-attempt', [attemptId]);
   }
 
   private workerStorageAudienceAuthorizer(environmentPackage: AgentEnvironmentPackagePreview) {
@@ -1551,13 +1535,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (idleClose.drain) await this.requireIdleSandboxCloseDrain(session, idleClose.drain);
         if (
           idleClose.memberHandoff &&
-          !(await this.snapshot('nanohost.warm-closing', [
+          !(await this.observations.snapshot('nanohost.warm-closing', [
             session.harnessInstanceId,
             prepared.command.body,
           ]))
         )
           throw new Error('NanoHost member close no longer matches the sealed original.');
-        const { currentReceipt, dispatched } = await this.snapshot(
+        const { currentReceipt, dispatched } = await this.observations.snapshot(
           'nanohost.core-dispatched-close',
           [
             {
@@ -1700,32 +1684,35 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!child.carriage.bindingRef)
         throw new Error('NanoHost command has no original Harness binding.');
       const run = session?.runAdmission;
-      const { proof, currentBinding, admission } = await this.snapshot('nanohost.core-carriage', [
-        {
-          harnessInstanceId: command.harnessInstanceId,
-          bindingRef: child.carriage.bindingRef,
-          operationId: command.operationId,
-          sequence: command.sequence,
-          harnessHandleId: prepared.command.body.harnessHandleId,
-          launchId: prepared.command.body.launchId,
-          original: run && (mayLaunch || pending.requiresTurnAdmission) ? run.original : null,
-          launch:
-            session && mayLaunch
-              ? {
-                  workspaceId: session.environmentPackage.scope.workspaceId,
-                  incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
-                  sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
-                  storageRef: session.sharedHarness.sandbox.workerStorageBinding.storageRef,
-                  launchId: session.environmentPackage.scope.launchId,
-                  bindingId: session.harnessHandleId,
-                  ...(command.operation === 'session.open'
-                    ? { originalLaunchRef: command.operationId }
-                    : {}),
-                  submittedId: command.operation === 'turn.start' ? session.attemptId : null,
-                }
-              : null,
-        },
-      ]);
+      const { proof, currentBinding, admission } = await this.observations.snapshot(
+        'nanohost.core-carriage',
+        [
+          {
+            harnessInstanceId: command.harnessInstanceId,
+            bindingRef: child.carriage.bindingRef,
+            operationId: command.operationId,
+            sequence: command.sequence,
+            harnessHandleId: prepared.command.body.harnessHandleId,
+            launchId: prepared.command.body.launchId,
+            original: run && (mayLaunch || pending.requiresTurnAdmission) ? run.original : null,
+            launch:
+              session && mayLaunch
+                ? {
+                    workspaceId: session.environmentPackage.scope.workspaceId,
+                    incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
+                    sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
+                    storageRef: session.sharedHarness.sandbox.workerStorageBinding.storageRef,
+                    launchId: session.environmentPackage.scope.launchId,
+                    bindingId: session.harnessHandleId,
+                    ...(command.operation === 'session.open'
+                      ? { originalLaunchRef: command.operationId }
+                      : {}),
+                    submittedId: command.operation === 'turn.start' ? session.attemptId : null,
+                  }
+                : null,
+          },
+        ]
+      );
       signal?.throwIfAborted();
       requireCurrentInvocation();
       if (session?.runAdmission !== run)
@@ -1747,7 +1734,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           throw new WorkerGovernanceCapacityUnavailableError(
             'NanoHost rc2 has no free AgentSession participant place.'
           );
-        this.collectionIdentityFromBinding(session, 'baseline', admission.storage);
+        collectionIdentityFromBinding(session, 'baseline', admission.storage);
         const { environmentPackage } = session;
         assertCurrentWorkerCredentialAuthority(this.coreDb, environmentPackage);
         assertCurrentSchedulerRetirementSelection(this.coreDb, {
@@ -2080,7 +2067,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
     if (!pending) {
       const known = sharedHarness?.knownLoginClose;
-      const consumed = await this.snapshot('nanohost.core-consumed-result', [result]);
+      const consumed = await this.observations.snapshot('nanohost.core-consumed-result', [result]);
       if (
         sharedHarness &&
         (![...this.sharedHarnesses.values()].includes(sharedHarness) ||
@@ -2293,7 +2280,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       body.harnessHandleId !== session.harnessHandleId
     )
       throw new Error('NanoHost Login close receiver conflicts with its session.');
-    const receiver = await this.snapshot('nanohost.core-close-receiver', [
+    const receiver = await this.observations.snapshot('nanohost.core-close-receiver', [
       {
         harnessInstanceId: session.harnessInstanceId,
         harnessBindingRef: session.harnessBindingRef,
@@ -2598,7 +2585,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     runtimeTargetId: string
   ): Promise<NanoHostSharedSandbox | null> {
     const currentPhysicalEpoch = await this.requireCurrentPhysicalEpoch(runtimeTargetId);
-    const retained = await this.snapshot('nanohost.prebind-census', [{ sandboxCompatibilityKey }]);
+    const retained = await this.observations.snapshot('nanohost.prebind-census', [
+      { sandboxCompatibilityKey },
+    ]);
     const existing = this.sharedSandboxes.get(sandboxCompatibilityKey);
     if (existing) {
       if (existing.originPhysicalEpoch !== currentPhysicalEpoch) {
@@ -2621,7 +2610,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     _adapterVersion: string,
     durableOriginPhysicalEpoch?: string
   ): Promise<NanoHostSharedHarness | null> {
-    const retained = await this.snapshot('nanohost.retained-harness', [
+    const retained = await this.observations.snapshot('nanohost.retained-harness', [
       sandboxCompatibilityKey,
       harnessCompatibilityKey,
     ]);
@@ -2845,7 +2834,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       readonly reuseWorkSlotRef?: string;
     }
   ): Promise<WorkerStorageBinding> {
-    const binding = await this.snapshot('nanohost.storage-binding-by-ref', {
+    const binding = await this.observations.snapshot('nanohost.storage-binding-by-ref', {
       storageRef: selection.storageRef,
     });
     if (!binding) throw new Error('Worker storage association was not found.');
@@ -2866,30 +2855,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     readonly threadId: string;
     readonly workspaceId: string;
   }): Promise<{ readonly launchId: string } | null> {
-    return this.snapshot('nanohost.thread-handle', [
+    return this.observations.snapshot('nanohost.thread-handle', [
       { workspaceId: input.workspaceId, threadId: input.threadId },
-    ]);
-  }
-  private inspectHarnessContinuity(
-    input: Parameters<typeof inspectNanoHostHarnessContinuity>[1],
-    requireCurrent: boolean
-  ) {
-    return this.snapshot('nanohost.core-continuity', [
-      {
-        workspaceId: input.workspaceId,
-        threadId: input.threadId,
-        launchId: input.launchId,
-        ...(input.admissionAttemptId !== undefined
-          ? { admissionAttemptId: input.admissionAttemptId }
-          : {}),
-        ...(input.admissionLaunchId !== undefined
-          ? { admissionLaunchId: input.admissionLaunchId }
-          : {}),
-        ...(input.sessionCompatibilityKey !== undefined
-          ? { sessionCompatibilityKey: input.sessionCompatibilityKey }
-          : {}),
-      },
-      requireCurrent,
     ]);
   }
 
@@ -2926,7 +2893,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.sessionDispatch?.readNativeStorage?.() ??
         (this.nanoHostOwner?.state === 'ready' ? this.nanoHostOwner.value : undefined)
     );
-    const runtimeTargets = await this.snapshot('nanohost.continuity-targets', []);
+    const runtimeTargets = await this.observations.snapshot('nanohost.continuity-targets', []);
     requireAdmission();
     if (
       runtimeTargets.length !== 1 ||
@@ -2993,7 +2960,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const inspection = replacesRequestedBinding
       ? null
-      : await this.inspectHarnessContinuity(input, false);
+      : await this.observations.inspectHarnessContinuity(input, false);
     requireAdmission();
     const readOnlyReplacement =
       input.reuseAllowed &&
@@ -3205,7 +3172,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       'originPhysicalEpoch' | 'priorEpoch' | 'sandboxBindingRef'
     >
   ): Promise<void> {
-    const bindings = await this.snapshot('nanohost.ready-handles', [bindingRef]);
+    const bindings = await this.observations.snapshot('nanohost.ready-handles', [bindingRef]);
     for (const binding of bindings) {
       const candidates = [...this.sessions.values()].filter(
         (session) =>
@@ -3236,7 +3203,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<void> {
     try {
       await this.handoffSandboxHarnessHandleProofs(scope.sandboxBindingRef);
-      const hasBinding = await this.snapshot('nanohost.sandbox-storage', [scope.sandboxBindingRef]);
+      const hasBinding = await this.observations.snapshot('nanohost.sandbox-storage', [
+        scope.sandboxBindingRef,
+      ]);
       if (hasBinding) {
         // A8: releaseWorkerStorageForSandbox atomically commits Sandbox S12 (Stopped) + Volume V2 in one transaction.
         await this.releaseWorkerStorageForSandbox(scope.sandboxBindingRef, {
@@ -3268,7 +3237,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (session) return session.sharedHarness.sandbox.bridgeOpen;
     const durable = await this.findDurableSandboxBinding(identity);
     return (
-      !!durable && !!(await this.snapshot('nanohost.sandbox-storage', [durable.sandboxBindingRef]))
+      !!durable &&
+      !!(await this.observations.snapshot('nanohost.sandbox-storage', [durable.sandboxBindingRef]))
     );
   }
 
@@ -3291,7 +3261,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     carriage: NanoHostCleanupCarriage
   ): Promise<NanoHostClaimedCleanupResult> {
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
-    const { anchor, creator } = await this.snapshot('nanohost.cleanup-anchor', [attemptId, false]);
+    const { anchor, creator } = await this.observations.snapshot('nanohost.cleanup-anchor', [
+      attemptId,
+      false,
+    ]);
     await carriage.assertCurrent();
     if (
       !anchor ||
@@ -3304,7 +3277,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
       const qualification =
         creator &&
-        (await this.snapshot('nanohost.core-workspace-epoch', [
+        (await this.observations.snapshot('nanohost.core-workspace-epoch', [
           creator.workspaceId,
           creator,
           carriage.target,
@@ -3365,10 +3338,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const recovery = options?.recovery;
     await recovery?.carriage.assertCurrent();
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
-    const { anchor, creator, stopped } = await this.snapshot('nanohost.cleanup-anchor', [
-      attemptId,
-      !!options?.wholeSandbox,
-    ]);
+    const { anchor, creator, stopped } = await this.observations.snapshot(
+      'nanohost.cleanup-anchor',
+      [attemptId, !!options?.wholeSandbox]
+    );
     await recovery?.carriage.assertCurrent();
     if (
       this.requireAttemptId(identity.packageSnapshotId) !== attemptId ||
@@ -3522,7 +3495,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ['unknown', 'not_accepted'].includes(attempt.disposition) &&
           attempt.operationId === null &&
           attempt.deadline === null &&
-          (await this.snapshot('nanohost.core-untouched', [attempt])) &&
+          (await this.observations.snapshot('nanohost.core-untouched', [attempt])) &&
           isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(this.coreDb, attemptId))
       );
       if (this.failedPreSandboxPreparations.has(identity.packageSnapshotId) || untouchedResident)
@@ -3608,7 +3581,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // Neither local close nor a process locator supplies physical member disposition in rc2.
         // Keep capture and routing evidence if the original cannot take the exact whole Stop.
         retainUnrecordedProof = true;
-        const retiredOwnUnused = await this.snapshot('nanohost.disposed-unused', [
+        const retiredOwnUnused = await this.observations.snapshot('nanohost.disposed-unused', [
           resident.sandboxBindingRef,
           attemptId,
         ]);
@@ -3826,7 +3799,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<Set<string>> {
     const disposed = new Set<string>();
     if (!sandboxBindingRef) return disposed;
-    const anchors = await this.snapshot('nanohost.capture-anchors', [sandboxBindingRef]);
+    const anchors = await this.observations.snapshot('nanohost.capture-anchors', [
+      sandboxBindingRef,
+    ]);
     for (const anchor of anchors) {
       if (
         mode === 'require-source-absent' &&
@@ -3870,7 +3845,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (releaseReceipts) {
       try {
-        const current = await this.snapshot('nanohost.core-capture-release', [sandboxBindingRef]);
+        const current = await this.observations.snapshot('nanohost.core-capture-release', [
+          sandboxBindingRef,
+        ]);
         if (!isDeepStrictEqual(current.anchors, anchors))
           throw new Error('Workspace capture anchors changed.');
         releaseReceipts.push(...current.receipts);
@@ -3894,7 +3871,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const claim = this.liveClaimedCleanup.get(identity.packageSnapshotId);
     if (!claim || !binding)
       throw new WorkspaceCaptureRecoveryRequired('Original capture authority is unavailable.');
-    const anchors = await this.snapshot('nanohost.capture-anchors', [binding]);
+    const anchors = await this.observations.snapshot('nanohost.capture-anchors', [binding]);
     if (
       !anchors.some(
         (anchor) =>
@@ -3933,7 +3910,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<NanoHostCleanupCarriage | undefined> {
     const live = this.liveClaimedCleanup.get(identity.packageSnapshotId)?.carriage;
     if (live) return live;
-    if (await this.snapshot('nanohost.core-cleanup-claimed', [attemptId]))
+    if (await this.observations.snapshot('nanohost.core-cleanup-claimed', [attemptId]))
       throw new NanoHostCleanupFencePendingError();
     return this.liveClaimedCleanup.get(identity.packageSnapshotId)?.carriage;
   }
@@ -3951,8 +3928,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<void> {
     cleanupCarriage ??= await this.idleCleanupCarriage(identity, attemptId);
     const creator =
-      operation === 'sandbox.delete'
-        ? await this.snapshot('nanohost.member-creator', [identity.backendSessionId, attemptId])
+      operation === NANOHOST_SANDBOX_DELETE_OPERATION
+        ? await this.observations.snapshot('nanohost.member-creator', [
+            identity.backendSessionId,
+            attemptId,
+          ])
         : null;
     const request = createNanoHostMemberEffectRequest(
       identity,
@@ -4003,7 +3983,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // This includes the original first delivery and registered result-only waiters.
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
-    const anchor = await this.snapshot('nanohost.backend-session', { attemptId });
+    const anchor = await this.observations.snapshot('nanohost.backend-session', { attemptId });
     if (this.cleanupRecoveryResults.has(identity.packageSnapshotId)) return;
     const resident = await this.findDurableSandboxBinding(identity);
     const refusal = readSandboxReleaseRefusalFence(
@@ -4126,7 +4106,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const invocation = JSON.parse(row.invocationJson);
       const control = JSON.parse(row.controlJson);
       const operation = invocation.carriage.operation;
-      if (operation !== 'bridge.close' && operation !== 'sandbox.delete')
+      if (operation !== 'bridge.close' && operation !== NANOHOST_SANDBOX_DELETE_OPERATION)
         throw new Error('Selected idle cleanup result kind is invalid.');
       const intent = decodeExecutionJournalIntent(
         encodeExecutionJournalValue({
@@ -4152,10 +4132,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         operation,
         originPhysicalEpoch,
         deleteRequestId: intent.carriage.requestId,
-        ...(operation === 'sandbox.delete' ? { idleDeleteReceiptRequired: true as const } : {}),
+        ...(operation === NANOHOST_SANDBOX_DELETE_OPERATION
+          ? { idleDeleteReceiptRequired: true as const }
+          : {}),
         consumeResult: async (value) => {
           if (
-            operation === 'sandbox.delete' &&
+            operation === NANOHOST_SANDBOX_DELETE_OPERATION &&
             value.failureCode !== 'effect_failed' &&
             (value.state !== 'deleted' ||
               value.proofKind !== 'exact' ||
@@ -4166,7 +4148,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               value.sandboxId !== value.incarnationId)
           )
             throw new Error('Retained Sandbox delete result disagrees with its original binding.');
-          if (operation === 'sandbox.delete') return;
+          if (operation === NANOHOST_SANDBOX_DELETE_OPERATION) return;
           const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
           await this.settleIdleCleanupJournal(
             intent,
@@ -4198,7 +4180,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (!sameEpoch) throw new NanoHostCleanupFencePendingError();
     this.markProvedSandboxDeletion(sandboxBindingRef, originPhysicalEpoch);
-    const storage = await this.snapshot('nanohost.sandbox-storage', [sandboxBindingRef]);
+    const storage = await this.observations.snapshot('nanohost.sandbox-storage', [
+      sandboxBindingRef,
+    ]);
     try {
       let workspaceFence:
         | Awaited<ReturnType<typeof fenceWorkerTurnTerminalPublication>>
@@ -4238,7 +4222,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
         return;
       }
-      const stop = await this.snapshot('nanohost.core-idle-delete', [anchor]);
+      const stop = await this.observations.snapshot('nanohost.core-idle-delete', [anchor]);
       if (!stop) throw new NanoHostCleanupFencePendingError();
       let storageInspectionRequestId: string | undefined;
       if (storage) {
@@ -4262,7 +4246,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             objectId: storageInspectionRequestId,
             retirementInspection: inspection,
             beforeDelivery: () => async () => {
-              const current = await this.snapshot('nanohost.storage-binding-by-ref', {
+              const current = await this.observations.snapshot('nanohost.storage-binding-by-ref', {
                 storageRef: inspection.storageRef,
               });
               if (
@@ -4317,7 +4301,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     incomingRetirementClaim?: IncomingRetirementClaim,
     recheckSoleParticipant?: (launches: readonly string[]) => void
   ): Promise<NanoHostClaimedCleanupResult | undefined> {
-    const anchor = await this.snapshot('nanohost.backend-session', {
+    const anchor = await this.observations.snapshot('nanohost.backend-session', {
       attemptId: cleanupInput.attemptId,
     });
 
@@ -4338,7 +4322,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !cleanupCarriage?.cleanupOnly &&
       requireSchedulerExecutionAttempt(this.coreDb, cleanupInput.attemptId).phase === 'closed'
     ) {
-      const current = await this.snapshot('nanohost.cleanup-anchor', [
+      const current = await this.observations.snapshot('nanohost.cleanup-anchor', [
         cleanupInput.attemptId,
         false,
       ]);
@@ -4387,14 +4371,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cleanupCarriage,
         resumeAbandonedCapture
       );
-      if (operation === 'sandbox.delete') {
+      if (operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
         if (
           cleanupCarriage &&
           (result.sandboxId !== cleanupInput.sandboxId || result.state !== 'deleted')
         )
           throw new Error('NanoHost cleanup result contradicts its original delete command.');
         if (result.state !== 'deleted') continue;
-        const creator = await this.snapshot('nanohost.member-creator', [
+        const creator = await this.observations.snapshot('nanohost.member-creator', [
           identity.backendSessionId,
           cleanupInput.attemptId,
         ]);
@@ -4455,7 +4439,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     await this.requireCurrentBackendPhysicalEpoch(identity, partial.originPhysicalEpoch);
     const input = { attemptId: partial.attemptId, sandboxId: partial.sandboxId };
     // This process created the partial Sandbox, so its Delete is keyed by the acting attempt.
-    const creator = await this.snapshot('nanohost.member-creator', [
+    const creator = await this.observations.snapshot('nanohost.member-creator', [
       identity.backendSessionId,
       partial.attemptId,
     ]);
@@ -4497,7 +4481,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     },
     expected?: WorkerStorageBinding | null
   ): Promise<WorkerStorageBinding | null> {
-    const binding = await this.snapshot('nanohost.sandbox-storage', [sandboxBindingRef]);
+    const binding = await this.observations.snapshot('nanohost.sandbox-storage', [
+      sandboxBindingRef,
+    ]);
     if (!binding) {
       console.warn(
         'NanoHost Sandbox storage binding is missing after proved writer cleanup; retiring only the runtime projection.'
@@ -4546,7 +4532,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async findWorkerStorageForFailedMaterialization(
     session: WorkerBackendSessionRecord
   ): Promise<WorkerStorageBinding | null> {
-    const bindings = await this.snapshot('nanohost.failed-reservations', [
+    const bindings = await this.observations.snapshot('nanohost.failed-reservations', [
       session.workspaceId,
       session.launchId,
       session.threadId,
@@ -4610,7 +4596,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.nanoHostOwner?.state === 'ready' &&
       !this.sharedSandboxes.has(sandboxCompatibilityKey)
     ) {
-      const selected = await this.snapshot('nanohost.prebind-selection', [
+      const selected = await this.observations.snapshot('nanohost.prebind-selection', [
         sandboxCompatibilityKey,
         choice?.kind === 'selected' ? choice.storageRef : null,
       ]);
@@ -4764,7 +4750,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 const admittedUnixMs = Date.now();
                 const deadlineMonotonicMs = performance.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS;
                 const assertCurrent = async () => {
-                  const current = await this.snapshot('nanohost.prebind-census', [
+                  const current = await this.observations.snapshot('nanohost.prebind-census', [
                     { sandboxBindingRef: bindingRef },
                   ]);
                   const check = () => {
@@ -4960,7 +4946,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async readIdleSandboxTarget(
     targetId: string
   ): Promise<NanoHostIdleSandboxAuthority['target'] | null> {
-    const target = await this.snapshot('nanohost.runtime-target', { targetId });
+    const target = await this.observations.snapshot('nanohost.runtime-target', { targetId });
     if (!target?.ready || !target.predecessorFenced || !target.physicalEpoch) return null;
     const { identityId, deploymentId, connectionGeneration, physicalEpoch, slotCount } = target;
     return { targetId, identityId, deploymentId, connectionGeneration, physicalEpoch, slotCount };
@@ -4976,7 +4962,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       attempt.deadline !== null
     )
       return true;
-    const held = await this.snapshot('nanohost.core-workspace-slot', [
+    const held = await this.observations.snapshot('nanohost.core-workspace-slot', [
       attempt.workspaceId,
       attempt,
     ]);
@@ -4989,7 +4975,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   /** A closed handle can leave a Closing participant awaiting whole Stop. */
   private retainedSandboxLaunchIds(binding: string) {
-    return this.snapshot('nanohost.resident-launches', [binding]);
+    return this.observations.snapshot('nanohost.resident-launches', [binding]);
   }
 
   /** A member-specific request cannot cause the whole Stop to close a sibling. */
@@ -5018,7 +5004,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       scope: { workspaceId, threadId, turnId },
       snapshotId: environmentPackage.snapshotId,
     };
-    const census = await this.snapshot('nanohost.core-capacity', [
+    const census = await this.observations.snapshot('nanohost.core-capacity', [
       this.id,
       selector,
       runtimeTargetId,
@@ -5034,7 +5020,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         census.unplaced.length &&
         !isDeepStrictEqual(
           census,
-          await this.snapshot('nanohost.core-capacity', [this.id, selector, runtimeTargetId])
+          await this.observations.snapshot('nanohost.core-capacity', [
+            this.id,
+            selector,
+            runtimeTargetId,
+          ])
         )
       )
         return 'capacity-saturated';
@@ -5227,7 +5217,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         continue;
       }
       const qualification = priorEpoch
-        ? await this.snapshot('nanohost.core-workspace-epoch', [
+        ? await this.observations.snapshot('nanohost.core-workspace-epoch', [
             retirementOwner.workspaceId,
             retirementOwner,
             target,
@@ -5237,7 +5227,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         priorEpoch &&
         (!isDeepStrictEqual(
           census,
-          await this.snapshot('nanohost.core-capacity', [this.id, selector, runtimeTargetId])
+          await this.observations.snapshot('nanohost.core-capacity', [
+            this.id,
+            selector,
+            runtimeTargetId,
+          ])
         ) ||
           this.isRestartHeld?.(retirementOwner.attemptId) ||
           this.cleanupRecoveryResults.has(retirementOwner.packageSnapshotId))
@@ -5340,7 +5334,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? (await this.readThreadHandleLaunch(originalSubject))?.launchId === predecessorId
           ? binding
           : null
-        : await this.inspectHarnessContinuity(originalSubject, true);
+        : await this.observations.inspectHarnessContinuity(originalSubject, true);
     if (
       !predecessor?.nativeHandleDigest ||
       !resident.bindings.some(
@@ -5497,7 +5491,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         authorizedReplacementBinding = selectedBinding;
     }
     const readRetainedStorage = () =>
-      this.snapshot('nanohost.sandbox-storage', [eviction.sandboxBindingRef]);
+      this.observations.snapshot('nanohost.sandbox-storage', [eviction.sandboxBindingRef]);
     const storageAtObservation = eviction.priorEpoch ? await readRetainedStorage() : undefined;
     let cleanupProved = false;
     if (eviction.priorEpoch) {
@@ -5699,7 +5693,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               binding.launchId === loginDeparture?.launchId ? loginDeparture.observation : undefined
             );
           } catch (error) {
-            const unknownClose = await this.snapshot('nanohost.unknown-close', [
+            const unknownClose = await this.observations.snapshot('nanohost.unknown-close', [
               {
                 harnessInstanceId: binding.harnessInstanceId,
                 harnessBindingRef: binding.harnessBindingRef,
@@ -5746,7 +5740,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             : undefined
         );
         if (proof?.kind === 'idle-deleted') {
-          const consumed = await this.snapshot('nanohost.core-idle-delete', [
+          const consumed = await this.observations.snapshot('nanohost.core-idle-delete', [
             eviction.retirementOwner,
           ]);
           stop = consumed?.requestId === proof.requestId ? consumed : null;
@@ -5771,7 +5765,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           priorEpoch: eviction.qualification,
         });
         this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
-        const released = await this.snapshot('nanohost.storage-binding-by-ref', {
+        const released = await this.observations.snapshot('nanohost.storage-binding-by-ref', {
           storageRef: originalStorageBinding.storageRef,
         });
         return authorizedReplacementBinding &&
@@ -5785,7 +5779,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const consumedStop = stop;
       const stopAlreadyCommitted =
         consumedStop !== null &&
-        (await this.snapshot('nanohost.stop-committed', [
+        (await this.observations.snapshot('nanohost.stop-committed', [
           consumedStop.requestId,
           eviction.sandboxBindingRef,
           consumedStop.result.incarnationId,
@@ -5847,7 +5841,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
       const releasedBinding =
         authorizedReplacementBinding &&
-        (await this.snapshot('nanohost.storage-binding-by-ref', {
+        (await this.observations.snapshot('nanohost.storage-binding-by-ref', {
           storageRef: authorizedReplacementBinding.storageRef,
         }));
       return authorizedReplacementBinding &&
@@ -5891,7 +5885,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     eviction: NanoHostIdleSandboxEviction
   ): Promise<void> {
     // Absence proves cleanup, not the outcome of an old command; preserve truthful uncertainty.
-    const operations = await this.snapshot('nanohost.absent-operations', [
+    const operations = await this.observations.snapshot('nanohost.absent-operations', [
       eviction.sandboxRuntimeId,
     ]);
     const timestamp = new Date().toISOString();
@@ -5956,7 +5950,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const { bindingRef, workspaceId } = attempt;
       if (bindingRef && bindingRef === context.sandboxBindingRef) {
         try {
-          const resident = await this.snapshot('nanohost.retired-resident', [
+          const resident = await this.observations.snapshot('nanohost.retired-resident', [
             bindingRef,
             workspaceId,
           ]);
@@ -6045,7 +6039,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // An existing anchor still owns its exact origin; a not-yet-published incoming anchor must use this same Epoch.
     const capacityPhysicalEpoch =
       context.beforeMaterialization &&
-      !(await this.snapshot('nanohost.backend-session', { attemptId }))
+      !(await this.observations.snapshot('nanohost.backend-session', { attemptId }))
         ? await this.requireCurrentPhysicalEpoch(identity.runtimeTargetId)
         : await this.requireCurrentBackendPhysicalEpoch(identity);
     if (
@@ -6077,7 +6071,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const selectedSlot =
       choice?.kind === 'selected'
-        ? await this.snapshot('nanohost.storage-binding-by-ref', { storageRef: choice.storageRef })
+        ? await this.observations.snapshot('nanohost.storage-binding-by-ref', {
+            storageRef: choice.storageRef,
+          })
         : undefined;
     let sharedHarness = await this.restoreSharedHarness(
       sandboxCompatibilityKey,
@@ -6164,7 +6160,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // Refuse before effects so the contender can close without changing the resident's lineage.
     if (
       (!sharedSandbox || replaceSharedSandbox) &&
-      !(await this.snapshot('nanohost.matches-incarnation', [
+      !(await this.observations.snapshot('nanohost.matches-incarnation', [
         sandboxBindingRef,
         identity.backendSessionId,
       ]))
@@ -6201,7 +6197,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (context.sandboxBindingRef && context.sandboxBindingRef !== resident.sandboxBindingRef)
         throw new Error('NanoHost reuse requires the admitted resident binding.');
       const workspaceId = environmentPackage.scope.workspaceId;
-      const original = await this.snapshot('nanohost.original-placement', [
+      const original = await this.observations.snapshot('nanohost.original-placement', [
         {
           workspaceId,
           runtimeTargetId: resident.runtimeTargetId,
@@ -6345,7 +6341,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             }
           : null;
       const selected = selectedChoice
-        ? await this.snapshot('nanohost.storage-binding-by-ref', {
+        ? await this.observations.snapshot('nanohost.storage-binding-by-ref', {
             storageRef: selectedChoice.storageRef,
           })
         : null;
@@ -6375,7 +6371,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             .map(({ target, volumeRef }) => ({ target, volumeRef })),
         },
       };
-      const target = await this.snapshot('nanohost.runtime-target', {
+      const target = await this.observations.snapshot('nanohost.runtime-target', {
         targetId: identity.runtimeTargetId,
       });
       if (
@@ -6681,7 +6677,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
         throw error;
       }
-      const attachedStorage = await this.snapshot('nanohost.storage-binding-by-ref', {
+      const attachedStorage = await this.observations.snapshot('nanohost.storage-binding-by-ref', {
         storageRef: storageBinding.storageRef,
       });
       if (
@@ -6990,7 +6986,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const beforeRun = admitSandboxTurn ? { workspaceDb, admit: admitSandboxTurn } : undefined;
     this.assertProviderProtection(session);
     await this.workspaceCollectionIdentity(session, 'baseline');
-    const storage = await this.snapshot('nanohost.sandbox-storage', [
+    const storage = await this.observations.snapshot('nanohost.sandbox-storage', [
       session.sharedHarness.sandbox.sandboxBindingRef,
     ]);
     const authorizeContributor = this.workerStorageAudienceAuthorizer(session.environmentPackage);
@@ -7065,7 +7061,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('NanoHost BIND plan requires its exact live resident binding.');
       }
       if (
-        await this.snapshot('nanohost.launch-committed', [
+        await this.observations.snapshot('nanohost.launch-committed', [
           session.environmentPackage.scope.launchId,
         ])
       ) {
@@ -7076,7 +7072,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await yieldToMain();
       if (beforeRun && session.sessionPlan) {
         const preflightAttempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
-        const durableOriginal = await this.snapshot('nanohost.run-reservation', [
+        const durableOriginal = await this.observations.snapshot('nanohost.run-reservation', [
           preflightAttempt.attemptId,
         ]);
         if (
@@ -7157,7 +7153,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         timestamp: new Date().toISOString(),
         workspaceId: session.environmentPackage.scope.workspaceId,
       });
-      const retainedBinding = await this.readHandleEvidence(session);
+      const retainedBinding = await this.observations.readHandleEvidence(session);
       if (!retainedBinding) throw new Error('Original credential binding lineage is unavailable.');
       await initializeNanoHostRuntimeCheckVersions(this.harnessWriter(), {
         harnessHandleId: session.harnessHandleId,
@@ -7301,7 +7297,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async requireHarnessLoginSession(
     context: HarnessLoginContext
   ): Promise<NanoHostBackendTurnSession> {
-    if (!(await this.snapshot('nanohost.core-login-binding', [context, new Date().toISOString()])))
+    if (
+      !(await this.observations.snapshot('nanohost.core-login-binding', [
+        context,
+        new Date().toISOString(),
+      ]))
+    )
       throw new Error('Native Login consumer binding is unavailable.');
     const session = this.requireSession(context.packageSnapshotId);
     const scope = session.environmentPackage.scope;
@@ -7704,7 +7705,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     try {
       const values = await this.restoreCollectionRuntimeCredentials(session, db);
-      const row = await this.readHandleEvidence(session);
+      const row = await this.observations.readHandleEvidence(session);
       if (!row?.versions) throw new Error('Original credential binding lineage is unavailable.');
       readRetainedV1(row, () => row);
       const versions = JSON.parse(row.versions) as NonNullable<
@@ -7802,7 +7803,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     input: Parameters<NonNullable<WorkerGovernanceBackend['revokeCredentialBinding']>>[0]
   ): Promise<{ state: 'removed' | 'unknown'; fenceRef: string | null }> {
     if (this.nanoHostOwner?.state === 'unavailable') return this.unavailableNanoHostRuntime();
-    const anchor = await this.snapshot('nanohost.backend-session', { attemptId: input.attemptId });
+    const anchor = await this.observations.snapshot('nanohost.backend-session', {
+      attemptId: input.attemptId,
+    });
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
     if (
       attempt.backendId !== this.id ||
@@ -7948,7 +7951,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.initialSubmitOwners.add(session);
     if (livenessDeadline <= observedAt || (native !== null && native.recoveryState !== null)) {
       if (this.nanoHostOwner?.state === 'ready' && livenessDeadline <= observedAt) {
-        const target = await this.snapshot('nanohost.runtime-target', {
+        const target = await this.observations.snapshot('nanohost.runtime-target', {
           targetId: session.identity.runtimeTargetId,
         });
         const original = readRetainedNanoHostSubmission(this.coreDb, attempt.attemptId);
@@ -8026,7 +8029,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       commandInputHash(schedulerExecutionCorrelation(attempt)) !== commandInputHash(input)
     )
       return null;
-    const evidence = await this.snapshot('nanohost.core-inspect', [attempt]);
+    const evidence = await this.observations.snapshot('nanohost.core-inspect', [attempt]);
     if (
       !evidence ||
       !isDeepStrictEqual(
@@ -8093,7 +8096,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !input.proof.routesRevoked
     )
       return { ...correlation, state: 'pending' as const, fenceRef: null };
-    const anchor = await this.snapshot('nanohost.backend-session', {
+    const anchor = await this.observations.snapshot('nanohost.backend-session', {
       attemptId: attempt.attemptId,
     });
     if (!anchor || anchor.state !== 'cleaned' || !anchor.physicalCleanedAt)
@@ -8101,9 +8104,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     let releaseFence: string | null =
       `worker-backend:${anchor.attemptId}:${anchor.physicalCleanedAt}`;
     if (this.nanoHostOwner) {
-      let receipt = await this.snapshot('nanohost.core-release-proof', [attempt, anchor]);
+      let receipt = await this.observations.snapshot('nanohost.core-release-proof', [
+        attempt,
+        anchor,
+      ]);
       if (receipt === 'workspace')
-        receipt = await this.snapshot('nanohost.core-workspace-release-proof', [
+        receipt = await this.observations.snapshot('nanohost.core-workspace-release-proof', [
           attempt.workspaceId,
           attempt,
           anchor,
@@ -8124,7 +8130,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (!attempt.launchId || attempt.launchId !== anchor.launchId)
       return { ...correlation, state: 'pending' as const, fenceRef: null };
-    const resident = await this.snapshot('nanohost.release-resident', [attempt.launchId]);
+    const resident = await this.observations.snapshot('nanohost.release-resident', [
+      attempt.launchId,
+    ]);
     const current = this.sessions.get(anchor.packageSnapshotId);
     if (
       (current && current !== session) ||
@@ -8159,26 +8167,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
   }
 
-  /** Same exact native binding read used by delivery; no operation is prepared or reserved. */
-  private readSteerEvidence(
-    session: NanoHostBackendTurnSession,
-    target: TaskSteerRunTarget,
-    inspectSlot: boolean
-  ) {
-    return this.snapshot('nanohost.core-steer', [
-      {
-        workspaceId: target.workspaceId,
-        threadId: target.threadId,
-        turnId: target.turnId,
-        attemptId: session.attemptId,
-        launchId: session.environmentPackage.scope.launchId,
-        harnessInstanceId: session.harnessInstanceId,
-        harnessHandleId: session.harnessHandleId,
-      },
-      inspectSlot,
-    ]);
-  }
-
   /** Advisory current adopted pin/binding/slot facts; send still repeats all original checks. */
   public async readSteerAvailability(
     packageSnapshotId: string,
@@ -8190,7 +8178,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!this.hasQualifiedSteerPin(session))
       return { availability: 'unsupported', reason: 'steer_unsupported' };
     try {
-      const { native, binding } = await this.readSteerEvidence(session, target, true);
+      const { native, binding } = await this.observations.readSteerEvidence(session, target, true);
       if (this.sessions.get(packageSnapshotId) !== session || !this.hasQualifiedSteerPin(session))
         return unavailable;
       const deadline =
@@ -8257,7 +8245,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
     const assertCurrent = async () => {
       await control.recheck();
-      const { native, binding } = await this.readSteerEvidence(session, target, false);
+      const { native, binding } = await this.observations.readSteerEvidence(session, target, false);
       const deadline =
         native.lastAcceptedHeartbeatAt === null ? native.startupDeadline : native.heartbeatDeadline;
       if (
@@ -8486,7 +8474,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const lineage = { ...scope, packageSnapshotId: input.packageSnapshotId };
     const requireLive = async () => {
       input.signal?.throwIfAborted();
-      const lease = await this.snapshot('nanohost.core-artifact-lease', [
+      const lease = await this.observations.snapshot('nanohost.core-artifact-lease', [
         session.attemptId,
         {
           workspaceId: lineage.workspaceId,
@@ -8642,7 +8630,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     } finally {
       observationDb.sqlite.close();
     }
-    for (const metadata of await this.snapshot('nanohost.worker-events', [lineage])) {
+    for (const metadata of await this.observations.snapshot('nanohost.worker-events', [lineage])) {
       // Ordinary transcript reconciliation separately verifies these original accepted envelopes.
       if (
         metadata.event.type !== 'observation.recorded' ||
@@ -8817,7 +8805,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     signal?: AbortSignal
   ): Promise<Record<string, string>> {
     signal?.throwIfAborted();
-    const row = await this.readHandleEvidence(session);
+    const row = await this.observations.readHandleEvidence(session);
     signal?.throwIfAborted();
     try {
       const consumer = session.environmentPackage;
@@ -9065,45 +9053,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     collectionId: string
   ) {
     const { storageRef } = session.sharedHarness.sandbox.workerStorageBinding;
-    const current = await this.snapshot('nanohost.storage-binding-by-ref', { storageRef });
-    return this.collectionIdentityFromBinding(session, collectionId, current);
-  }
-  private collectionIdentityFromBinding(
-    session: NanoHostBackendTurnSession,
-    collectionId: string,
-    current: WorkerStorageBinding | null | undefined
-  ): WorkspaceCollectionIdentity {
-    const storage = session.sharedHarness.sandbox.workerStorageBinding;
-    if (
-      !current ||
-      current.state !== 'attached' ||
-      current.workspaceId !== session.environmentPackage.scope.workspaceId ||
-      current.runtimeTargetId !== session.identity.runtimeTargetId ||
-      current.deploymentId !== session.identity.deploymentId ||
-      !current.contributors.some(
-        (item) =>
-          item.workSlotRef === packageWorkerStorageWorkSlotRef(session.environmentPackage) &&
-          item.threadId === session.environmentPackage.scope.threadId &&
-          item.attachmentGeneration === storage.attachmentGeneration
-      ) ||
-      current.scopeDigest !== storage.scopeDigest ||
-      current.attachmentGeneration !== storage.attachmentGeneration ||
-      current.currentSandboxBindingRef !== session.sharedHarness.sandbox.sandboxBindingRef
-    )
-      throw new Error('Workspace collection attachment association is unavailable.');
-    return {
-      workspaceId: session.environmentPackage.scope.workspaceId,
-      storageRef: storage.storageRef,
-      scopeDigest: storage.scopeDigest,
-      attachmentGeneration: storage.attachmentGeneration,
-      sandboxId: session.sharedHarness.sandbox.sandboxId,
-      workSlot: packageWorkerStorageWorkSlotRef(session.environmentPackage),
-      collectionId,
-      launchId: session.environmentPackage.scope.launchId,
-      threadId: session.environmentPackage.scope.threadId,
-      turnId: session.environmentPackage.scope.turnId,
-      packageSnapshotId: session.environmentPackage.snapshotId,
-    };
+    const current = await this.observations.snapshot('nanohost.storage-binding-by-ref', {
+      storageRef,
+    });
+    return collectionIdentityFromBinding(session, collectionId, current);
   }
 
   /** Loads the original session environment and loopback evidence for both collection consumers. */
@@ -9113,7 +9066,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     signal?: AbortSignal
   ) {
     signal?.throwIfAborted();
-    const digests = await this.readHandleEvidence(session);
+    const digests = await this.observations.readHandleEvidence(session);
     signal?.throwIfAborted();
     // Already-exposed values remain a confidentiality deny-list during revocation cleanup.
     // Reuse admission and uncached resolution still validate current original authority.
@@ -9196,7 +9149,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         else {
           // A released pre-T1 BIND never owned the Workspace attachment or its capture.
           const sandbox = session.sharedHarness.sandbox;
-          const previous = await this.snapshot('nanohost.previous-session', [
+          const previous = await this.observations.snapshot('nanohost.previous-session', [
             {
               launchId: identity.launchId,
               packageSnapshotId: identity.packageSnapshotId,
@@ -9287,7 +9240,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           requireWorkspaceBaselineInitialization(db, identity);
           if (
             !isDeepStrictEqual(
-              this.collectionIdentityFromBinding(session, identity.collectionId, binding),
+              collectionIdentityFromBinding(session, identity.collectionId, binding),
               identity
             ) ||
             readWorkspaceSnapshotCursor(db, identity)
@@ -9354,7 +9307,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
         const idleAnchor =
           requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).phase === 'closed'
-            ? await this.snapshot('nanohost.backend-session', { attemptId: session.attemptId })
+            ? await this.observations.snapshot('nanohost.backend-session', {
+                attemptId: session.attemptId,
+              })
             : null;
         if (idleAnchor) {
           await claimIdleWorkspaceCapture(db, idleAnchor, identity, handoff?.successorAttemptId);
@@ -9393,7 +9348,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           () => (binding) => {
             if (
               !isDeepStrictEqual(
-                this.collectionIdentityFromBinding(session, identity.collectionId, binding),
+                collectionIdentityFromBinding(session, identity.collectionId, binding),
                 identity
               ) ||
               !isDeepStrictEqual(readWorkspaceSnapshotCursor(db, identity), cursor) ||
@@ -9451,7 +9406,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             originPhysicalEpoch: session.sharedHarness.sandbox.originPhysicalEpoch,
           });
           try {
-            const anchor = await this.snapshot('nanohost.backend-session', {
+            const anchor = await this.observations.snapshot('nanohost.backend-session', {
               attemptId: session.attemptId,
             });
             if (!anchor) throw new Error('Workspace capture lost its original backend anchor.');
@@ -9496,15 +9451,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       incomingRetirementClaim !== undefined;
     if (
       !mountedWithdrawal &&
-      !['bridge.close', 'sandbox.delete', 'workspace.collect', 'file.export'].includes(operation)
+      ![
+        'bridge.close',
+        NANOHOST_SANDBOX_DELETE_OPERATION,
+        'workspace.collect',
+        'file.export',
+      ].includes(operation)
     )
       throw new Error('Core idle cleanup has no admitted physical producer.');
-    const anchor = await this.snapshot('nanohost.backend-session', { attemptId });
+    const anchor = await this.observations.snapshot('nanohost.backend-session', { attemptId });
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     const resident = await this.findDurableSandboxBinding(identity);
     const refusal =
       resident &&
-      ['bridge.close', 'sandbox.delete'].includes(operation) &&
+      ['bridge.close', NANOHOST_SANDBOX_DELETE_OPERATION].includes(operation) &&
       readSandboxReleaseRefusalFence(
         this.coreDb,
         resident.sandboxBindingRef,
@@ -9569,8 +9529,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Core idle cleanup immutable package actor or physical lineage conflicts.');
     const creator =
-      operation === 'sandbox.delete'
-        ? await this.snapshot('nanohost.member-creator', [identity.backendSessionId, attemptId])
+      operation === NANOHOST_SANDBOX_DELETE_OPERATION
+        ? await this.observations.snapshot('nanohost.member-creator', [
+            identity.backendSessionId,
+            attemptId,
+          ])
         : null;
     const request = createNanoHostMemberEffectRequest(
       identity,
@@ -9636,7 +9599,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         kind:
           operation === 'workspace.collect' || operation === 'file.export'
             ? 'collect'
-            : operation === 'sandbox.delete'
+            : operation === NANOHOST_SANDBOX_DELETE_OPERATION
               ? 'release'
               : 'inspect-cleanup',
         target: {
@@ -9801,8 +9764,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('NanoHost retiring Sandbox physical Epoch is no longer current.');
     }
     const creator =
-      operation === 'sandbox.delete'
-        ? await this.snapshot('nanohost.member-creator', [identity.backendSessionId, attemptId])
+      operation === NANOHOST_SANDBOX_DELETE_OPERATION
+        ? await this.observations.snapshot('nanohost.member-creator', [
+            identity.backendSessionId,
+            attemptId,
+          ])
         : null;
     const request = createNanoHostMemberEffectRequest(
       identity,
@@ -9823,13 +9789,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         })
       : null;
     const cleanupIncarnation =
-      operation === 'bridge.close' || operation === 'sandbox.delete'
+      operation === 'bridge.close' || operation === NANOHOST_SANDBOX_DELETE_OPERATION
         ? request.input.incarnationId
         : null;
     if (cleanupIncarnation !== null && typeof cleanupIncarnation !== 'string')
       throw new Error('NanoHost cleanup has no original incarnation.');
     const readEffect = async () => {
-      const facts = await this.snapshot('nanohost.core-fixed-effect', [
+      const facts = await this.observations.snapshot('nanohost.core-fixed-effect', [
         {
           attemptId,
           backendId: this.id,
@@ -9924,7 +9890,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const ref = { execution: journal.execution.ref, stepId: journal.stepId };
     // S6: A late sandbox.delete whose exact_stop was already retained during idle-intent admission
     // settles immediately in Core without dispatching a second delete to NanoHost.
-    if (!workspaceScope && operation === 'sandbox.delete') {
+    if (!workspaceScope && operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
       const preSettled = await reader.readInvocation(ref);
       if (preSettled.state === 'completed' || preSettled.state === 'failed') {
         const retainedReceipt = readCoreIdleDeleteReceipt(this.coreDb, preSettled);
@@ -10120,7 +10086,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const checkDeleteResult = (value: Readonly<Record<string, unknown>>) => {
       if (
         requireMatchingDeletion &&
-        operation === 'sandbox.delete' &&
+        operation === NANOHOST_SANDBOX_DELETE_OPERATION &&
         (value.sandboxId !== input.sandboxId ||
           value.incarnationId !== request.input.incarnationId ||
           value.originPhysicalEpoch !== originPhysicalEpoch ||
@@ -10145,7 +10111,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!outcome.success || typeof currentPhysicalEpoch !== 'string')
           throw new Error('NanoHost Create receipt is invalid.');
         const current = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-        const proof = await this.snapshot('nanohost.core-workspace-create-proof', [
+        const proof = await this.observations.snapshot('nanohost.core-workspace-create-proof', [
           current.workspaceId,
           current,
           identity.runtimeTargetId,
@@ -10201,7 +10167,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           (operation === 'file.export' && value.reasonCode === 'binding_conflict');
         const outcome = refused ? 'failed' : 'completed';
         if (!workspaceScope) {
-          if (operation === 'sandbox.delete') {
+          if (operation === NANOHOST_SANDBOX_DELETE_OPERATION) {
             this.idleCleanup.onCommit();
             return;
           }
@@ -10255,7 +10221,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const resident = cleanupTarget;
         const storage =
           resident &&
-          (await this.snapshot('nanohost.sandbox-storage', [resident.sandboxBindingRef]));
+          (await this.observations.snapshot('nanohost.sandbox-storage', [
+            resident.sandboxBindingRef,
+          ]));
         if (!storage)
           throw new NanoHostEffectNotEnqueuedError(
             operation,
@@ -10316,7 +10284,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   ...(preparedCreate?.createBinding
                     ? { createBinding: preparedCreate.createBinding }
                     : {}),
-                  ...(!workspaceScope && operation === 'sandbox.delete'
+                  ...(!workspaceScope && operation === NANOHOST_SANDBOX_DELETE_OPERATION
                     ? { idleDeleteReceiptRequired: true as const }
                     : {}),
                   ...(cleanupCarriage ? { cleanupCarriage } : {}),
@@ -10386,7 +10354,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         });
       throw error;
     }
-    if (cleanupTarget && operation === 'sandbox.delete' && result.state === 'deleted')
+    if (
+      cleanupTarget &&
+      operation === NANOHOST_SANDBOX_DELETE_OPERATION &&
+      result.state === 'deleted'
+    )
       this.markProvedSandboxDeletion(cleanupTarget.sandboxBindingRef, originPhysicalEpoch);
     if (cleanupTarget)
       await drainNanoHostSandboxAdmission(this.harnessWriter(), {
@@ -10423,8 +10395,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed') return null;
     const deleteOp = 'sandbox.delete' as const;
     const exchange = this.sessionDispatch.objectExchange;
-    return this.snapshot('nanohost.member-creator', [identity.backendSessionId, attemptId]).then(
-      (creator) => {
+    return this.observations
+      .snapshot('nanohost.member-creator', [identity.backendSessionId, attemptId])
+      .then((creator) => {
         if (
           this.requireAttemptId(identity.packageSnapshotId) !== attemptId ||
           requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed'
@@ -10443,17 +10416,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           originPhysicalEpoch,
           deleteRequestId: request.requestId,
         });
-      }
-    );
+      });
   }
 
   /** Reads the Sandbox of this exact backend incarnation; another binding cannot select its cleanup. */
   private async findDurableSandboxBinding(identity: WorkerGovernanceBackendSessionIdentity) {
     const incarnation = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
-    const { anchor, durableSandbox } = await this.snapshot('nanohost.durable-sandbox', [
-      identity.packageSnapshotId,
-      incarnation,
-    ]);
+    const { anchor, durableSandbox } = await this.observations.snapshot(
+      'nanohost.durable-sandbox',
+      [identity.packageSnapshotId, incarnation]
+    );
     if (
       (anchor && !this.matchesDurableBackendSessionIdentity(anchor, identity)) ||
       (durableSandbox &&
@@ -10523,7 +10495,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     expectedOrigin?: string
   ): Promise<string> {
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
-    const { session, target } = await this.snapshot('nanohost.backend-epoch', [
+    const { session, target } = await this.observations.snapshot('nanohost.backend-epoch', [
       identity.runtimeTargetId,
       attemptId,
     ]);
@@ -10598,11 +10570,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const scope = environmentPackage.scope;
     const proof = historical
       ? {
-          ...(await this.snapshot('nanohost.core-provenance', [attemptId, scope.launchId])),
+          ...(await this.observations.snapshot('nanohost.core-provenance', [
+            attemptId,
+            scope.launchId,
+          ])),
           record: historical,
           resume: null,
         }
-      : await this.snapshot('nanohost.core-workspace-provenance', [
+      : await this.observations.snapshot('nanohost.core-workspace-provenance', [
           scope.workspaceId,
           attemptId,
           scope.launchId,
@@ -10710,7 +10685,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     inspection: NanoHostHarnessContinuityInspection,
     retirement?: Pick<NanoHostIdleSandboxEviction, 'sandboxBindingRef' | 'originPhysicalEpoch'>
   ) {
-    return this.snapshot('nanohost.proof-anchor', [
+    return this.observations.snapshot('nanohost.proof-anchor', [
       {
         harnessHandleId: inspection.harnessHandleId,
         harnessInstanceId: inspection.harnessInstanceId,
@@ -10995,7 +10970,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     drain: IdleSandboxCloseDrain
   ): Promise<void> {
     const sandbox = session.sharedHarness.sandbox;
-    const { target, matches } = await this.snapshot('nanohost.harness-close-drain', [
+    const { target, matches } = await this.observations.snapshot('nanohost.harness-close-drain', [
       sandbox.sandboxRuntimeId,
       drain.sandboxBindingRef,
       sandbox.runtimeTargetId,
@@ -11056,7 +11031,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         inspection.launchId,
         session.sharedHarness.sandbox.sandboxBindingRef
       );
-    const sandbox = await this.snapshot('nanohost.close-sandbox', [
+    const sandbox = await this.observations.snapshot('nanohost.close-sandbox', [
       session.sharedHarness.sandbox.sandboxBindingRef,
     ]);
     if (this.harnessHandleCloseOwners.has(inspection.harnessHandleId))
@@ -11517,7 +11492,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           retainedStorage: basis.retainedStorage,
         });
         if (beforeRun) {
-          const durableReservation = await this.snapshot('nanohost.run-reservation', [
+          const durableReservation = await this.observations.snapshot('nanohost.run-reservation', [
             attempt.attemptId,
           ]);
           if (durableReservation) {
@@ -11553,7 +11528,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             };
             const storageBinding =
               operation === 'session.inspect'
-                ? await this.snapshot('nanohost.sandbox-storage', [
+                ? await this.observations.snapshot('nanohost.sandbox-storage', [
                     session.sharedHarness.sandbox.sandboxBindingRef,
                   ])
                 : null;
@@ -11692,7 +11667,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           } catch (error) {
             if (
               !isControlWorkerCommitUnknown(error) ||
-              !(await this.snapshot('nanohost.run-admission', [original]))
+              !(await this.observations.snapshot('nanohost.run-admission', [original]))
             )
               throw error;
           }
@@ -11810,7 +11785,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               : undefined;
           const warm =
             preparedWarm &&
-            (await this.snapshot('nanohost.warm-closing', [
+            (await this.observations.snapshot('nanohost.warm-closing', [
               preparedWarm.harnessInstanceId,
               preparedWarm.body,
             ]));
@@ -12101,17 +12076,6 @@ function requireWorkerStorageWorkSlot(
     throw new Error('Worker storage work slot is missing.');
   }
   return contributor.workSlotRef;
-}
-
-/** Reads the exact work slot already validated into one Agent Environment Package. */
-function packageWorkerStorageWorkSlotRef(
-  environmentPackage: AgentEnvironmentPackagePreview
-): string {
-  return (
-    environmentPackage.extensions.openkit as {
-      workerStorage: { workSlotRef: string };
-    }
-  ).workerStorage.workSlotRef;
 }
 
 /** Reads the RuntimeTarget identity already proved by NanoHost session planning. */
