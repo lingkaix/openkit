@@ -121,6 +121,31 @@ it.each(['missing Run', 'unsent revision'] as const)(
   }
 );
 
+it('[R5 B-F7] a successful image cannot complete after its decided digest disappears', async () => {
+  const f = await owner();
+  await f.send(buildInput);
+  const sent = await f.sync(0);
+  await f.sync(sent.revision, success({ digest: imageDigest }));
+  expect(f.object(objectId)?.settlementMeta).toMatchObject({
+    decidedStepOutcome: { state: 'succeeded', imageDigest },
+    pendingNativeHandoff: { resultDigest: imageDigest },
+  });
+  expect(
+    f.core.sqlite
+      .prepare(
+        "UPDATE host_desired_objects SET settlement_meta_json=json_remove(settlement_meta_json,'$.decidedStepOutcome.imageDigest') WHERE object_id=?"
+      )
+      .run(objectId).changes
+  ).toBe(1);
+  const result = await f.pump(true);
+  const after = f.object(objectId);
+  expect
+    .soft(after?.settlementMeta?.decidedStepOutcome)
+    .not.toMatchObject({ state: 'succeeded', imageDigest: null });
+  expect.soft(result.changes).toBe(0);
+  expect(after?.want).not.toBe('forget');
+});
+
 it('[R5 B-F7] an empty retained stop proof cannot release a withdrawn image', async () => {
   const f = await owner();
   await f.send(buildInput);
