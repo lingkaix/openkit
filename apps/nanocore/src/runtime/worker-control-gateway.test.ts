@@ -106,7 +106,7 @@ async function createWorkerControlFixture(
     pi: '1.5.2',
   }[adapter];
   const environmentPackage = await resolveAgentEnvironmentPackage({
-    captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
+    captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
     agentSetup,
     launchId: testEntityId('launch', `as_control_${suffix}`),
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
@@ -251,7 +251,7 @@ describe('descriptive admission normalization', () => {
     const authorization = `Bearer ${registration.token}`;
     const event = createEventRecord(lineage, 1);
     const summary = createCapabilitySummary(lineage, 1);
-    gateway.appendEvent({
+    await gateway.appendEvent({
       authorization,
       lineage,
       record: {
@@ -260,7 +260,7 @@ describe('descriptive admission normalization', () => {
         event: { ...event.event, futureNote: 'ignored' },
       },
     });
-    gateway.recordCapabilitySummary({
+    await gateway.recordCapabilitySummary({
       authorization,
       lineage,
       summary: {
@@ -270,7 +270,11 @@ describe('descriptive admission normalization', () => {
       },
     });
     expect(
-      gateway.appendEvent({ authorization, lineage, record: { ...event, futureNote: 'changed' } })
+      await gateway.appendEvent({
+        authorization,
+        lineage,
+        record: { ...event, futureNote: 'changed' },
+      })
     ).toMatchObject({ accepted: true });
     expect(gateway.getSessionSnapshot(environmentPackage.snapshotId)?.events).toEqual([event]);
     expect(gateway.getSessionSnapshot(environmentPackage.snapshotId)?.capabilitySummaries).toEqual([
@@ -283,7 +287,7 @@ describe('descriptive admission normalization', () => {
       }),
     ]);
     expect(JSON.stringify(persisted)).not.toContain('futureNote');
-    expect(() =>
+    await expect(
       gateway.appendEvent({
         authorization,
         lineage,
@@ -293,8 +297,8 @@ describe('descriptive admission normalization', () => {
           event: { type: 'invented', data: {} },
         },
       })
-    ).toThrow('canonical schema validation');
-    expect(() =>
+    ).rejects.toThrow('canonical schema validation');
+    await expect(
       gateway.recordCapabilitySummary({
         authorization,
         lineage,
@@ -304,7 +308,7 @@ describe('descriptive admission normalization', () => {
           family: 'invented',
         },
       })
-    ).toThrow('canonical schema validation');
+    ).rejects.toThrow('canonical schema validation');
     expect(persisted).toHaveLength(2);
   });
 });
@@ -1404,10 +1408,10 @@ describe('WorkerControlGateway', () => {
     });
     const registration = gateway.registerSession(environmentPackage);
 
-    const heartbeat = gateway.recordHeartbeat(
+    const heartbeat = await gateway.recordHeartbeat(
       heartbeatRequest(`Bearer ${registration.token}`, lineage, 1, 'Codex worker is running.')
     );
-    const artifact = gateway.recordArtifactNotice({
+    const artifact = await gateway.recordArtifactNotice({
       artifact: {
         mediaType: 'text/markdown',
         path: '/openkit/artifacts/report.md',
@@ -1455,9 +1459,9 @@ describe('WorkerControlGateway', () => {
 
     expect(gateway.unregisterSession(environmentPackage.snapshotId)).toBe(true);
     expect(gateway.getSessionSnapshot(environmentPackage.snapshotId)).toBeNull();
-    expect(() =>
+    await expect(
       gateway.recordHeartbeat(heartbeatRequest(`Bearer ${registration.token}`, lineage, 1))
-    ).toThrow('missing a valid sandbox token');
+    ).rejects.toThrow('missing a valid sandbox token');
     expect(gateway.unregisterSession(environmentPackage.snapshotId)).toBe(false);
   });
 
@@ -1470,11 +1474,13 @@ describe('WorkerControlGateway', () => {
     const firstRegistration = gateway.registerSession(environmentPackage);
     const secondRegistration = gateway.registerSession(environmentPackage);
 
-    expect(() =>
+    await expect(
       gateway.recordHeartbeat(heartbeatRequest(`Bearer ${firstRegistration.token}`, lineage, 1))
-    ).toThrow('missing a valid sandbox token');
+    ).rejects.toThrow('missing a valid sandbox token');
     expect(
-      gateway.recordHeartbeat(heartbeatRequest(`Bearer ${secondRegistration.token}`, lineage, 1))
+      await gateway.recordHeartbeat(
+        heartbeatRequest(`Bearer ${secondRegistration.token}`, lineage, 1)
+      )
     ).toEqual({
       schemaVersion: 2,
       accepted: true,
@@ -1513,7 +1519,7 @@ describe('WorkerControlGateway', () => {
     });
     const registration = gateway.registerSession(environmentPackage);
 
-    const response = gateway.appendEvent({
+    const response = await gateway.appendEvent({
       authorization: `Bearer ${registration.token}`,
       lineage,
       record: createEventRecord(lineage, 3),
@@ -1542,7 +1548,7 @@ describe('WorkerControlGateway', () => {
     });
     const registration = gateway.registerSession(environmentPackage);
 
-    const ack = gateway.recordSupplyRefreshAck({
+    const ack = await gateway.recordSupplyRefreshAck({
       authorization: `Bearer ${registration.token}`,
       lineage,
       refreshId: 'refresh_1',
@@ -1566,7 +1572,7 @@ describe('WorkerControlGateway', () => {
     const gateway = new WorkerControlGateway({ createToken: () => 'token_control_1' });
     const registration = gateway.registerSession(environmentPackage);
 
-    const response = gateway.recordCapabilitySummary({
+    const response = await gateway.recordCapabilitySummary({
       authorization: `Bearer ${registration.token}`,
       lineage,
       summary: createCapabilitySummary(lineage, 5),
@@ -1603,40 +1609,40 @@ describe('WorkerControlGateway', () => {
 
     const authorization = `Bearer ${registration.token}`;
 
-    gateway.recordHeartbeat(heartbeatRequest(authorization, lineage, 1));
-    gateway.recordHeartbeat(heartbeatRequest(authorization, lineage, 1));
-    gateway.recordArtifactNotice({
+    await gateway.recordHeartbeat(heartbeatRequest(authorization, lineage, 1));
+    await gateway.recordHeartbeat(heartbeatRequest(authorization, lineage, 1));
+    await gateway.recordArtifactNotice({
       artifact: { path: '/openkit/artifacts/report.md', title: 'Worker report' },
       authorization,
       lineage,
       sequence: 2,
     });
-    gateway.recordArtifactNotice({
+    await gateway.recordArtifactNotice({
       artifact: { path: '/openkit/artifacts/report.md', title: 'Worker report' },
       authorization,
       lineage,
       sequence: 2,
     });
-    gateway.recordSupplyRefreshAck({
+    await gateway.recordSupplyRefreshAck({
       authorization,
       lineage,
       refreshId: 'refresh_1',
       sequence: 3,
       status: 'applied',
     });
-    gateway.recordSupplyRefreshAck({
+    await gateway.recordSupplyRefreshAck({
       authorization,
       lineage,
       refreshId: 'refresh_1',
       sequence: 3,
       status: 'applied',
     });
-    gateway.recordCapabilitySummary({
+    await gateway.recordCapabilitySummary({
       authorization,
       lineage,
       summary: createCapabilitySummary(lineage, 4),
     });
-    gateway.recordCapabilitySummary({
+    await gateway.recordCapabilitySummary({
       authorization,
       lineage,
       summary: createCapabilitySummary(lineage, 4),
@@ -1687,9 +1693,11 @@ describe('WorkerControlGateway', () => {
     );
     const heartbeat = heartbeatRequest(`Bearer ${registration.token}`, lineage, 1);
 
-    expect(() => gateway.recordHeartbeat(heartbeat)).toThrow('heartbeat projection unavailable');
+    await expect(gateway.recordHeartbeat(heartbeat)).rejects.toThrow(
+      'heartbeat projection unavailable'
+    );
     expect(gateway.getSessionSnapshot(environmentPackage.snapshotId)?.heartbeat).toBeNull();
-    expect(gateway.recordHeartbeat(heartbeat)).toEqual({
+    expect(await gateway.recordHeartbeat(heartbeat)).toEqual({
       schemaVersion: 2,
       accepted: true,
       nextExpectedSequence: 2,
@@ -1708,7 +1716,7 @@ describe('WorkerControlGateway', () => {
     const registration = gateway.registerSession(environmentPackage);
     const authorization = `Bearer ${registration.token}`;
 
-    gateway.recordSupplyRefreshAck({
+    await gateway.recordSupplyRefreshAck({
       authorization,
       lineage,
       refreshId: 'refresh_1',
@@ -1716,7 +1724,7 @@ describe('WorkerControlGateway', () => {
       status: 'applied',
     });
 
-    expect(() =>
+    await expect(
       gateway.recordSupplyRefreshAck({
         authorization,
         lineage,
@@ -1724,13 +1732,13 @@ describe('WorkerControlGateway', () => {
         sequence: 3,
         status: 'rejected',
       })
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_sequence_conflict',
         status: 409,
       }) as WorkerControlGatewayError
     );
-    expect(() =>
+    await expect(
       gateway.recordSupplyRefreshAck({
         authorization,
         lineage,
@@ -1738,7 +1746,7 @@ describe('WorkerControlGateway', () => {
         sequence: 2,
         status: 'applied',
       })
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_sequence_stale',
         status: 409,
@@ -1752,12 +1760,12 @@ describe('WorkerControlGateway', () => {
     const registration = gateway.registerSession(environmentPackage);
     const record = createEventRecord(lineage, 3);
 
-    gateway.appendEvent({
+    await gateway.appendEvent({
       authorization: `Bearer ${registration.token}`,
       lineage,
       record,
     });
-    const retry = gateway.appendEvent({
+    const retry = await gateway.appendEvent({
       authorization: `Bearer ${registration.token}`,
       lineage,
       record,
@@ -1792,9 +1800,9 @@ describe('WorkerControlGateway', () => {
       record: createEventRecord(lineage, 3),
     };
 
-    expect(() => gateway.appendEvent(request)).toThrow('event persistence unavailable');
+    await expect(gateway.appendEvent(request)).rejects.toThrow('event persistence unavailable');
     expect(gateway.getSessionSnapshot(environmentPackage.snapshotId)?.events).toEqual([]);
-    expect(gateway.appendEvent(request)).toMatchObject({
+    expect(await gateway.appendEvent(request)).toMatchObject({
       accepted: true,
       nextExpectedSequence: 4,
     });
@@ -1817,31 +1825,31 @@ describe('WorkerControlGateway', () => {
     const gateway = new WorkerControlGateway({ createToken: () => 'token_control_1' });
     const registration = gateway.registerSession(environmentPackage);
 
-    gateway.appendEvent({
+    await gateway.appendEvent({
       authorization: `Bearer ${registration.token}`,
       lineage,
       record: createEventRecord(lineage, 3),
     });
 
-    expect(() =>
+    await expect(
       gateway.appendEvent({
         authorization: `Bearer ${registration.token}`,
         lineage,
         record: createEventRecord(lineage, 3, 'different'),
       })
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_sequence_conflict',
         status: 409,
       }) as WorkerControlGatewayError
     );
-    expect(() =>
+    await expect(
       gateway.appendEvent({
         authorization: `Bearer ${registration.token}`,
         lineage,
         record: createEventRecord(lineage, 2),
       })
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_sequence_stale',
         status: 409,
@@ -1854,7 +1862,7 @@ describe('WorkerControlGateway', () => {
     const gateway = new WorkerControlGateway({ createToken: () => 'token_control_1' });
     const registration = gateway.registerSession(environmentPackage);
 
-    expect(() =>
+    await expect(
       gateway.appendEvent({
         authorization: `Bearer ${registration.token}`,
         lineage,
@@ -1863,7 +1871,7 @@ describe('WorkerControlGateway', () => {
           3
         ),
       })
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_lineage_mismatch',
         status: 403,
@@ -1876,15 +1884,15 @@ describe('WorkerControlGateway', () => {
     const gateway = new WorkerControlGateway({ createToken: () => 'token_control_1' });
     const registration = gateway.registerSession(environmentPackage);
 
-    expect(() =>
+    await expect(
       gateway.recordHeartbeat(heartbeatRequest('Bearer wrong', lineage, 1))
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_unauthorized',
         status: 401,
       }) as WorkerControlGatewayError
     );
-    expect(() =>
+    await expect(
       gateway.recordHeartbeat(
         heartbeatRequest(
           `Bearer ${registration.token}`,
@@ -1892,7 +1900,7 @@ describe('WorkerControlGateway', () => {
           1
         )
       )
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_lineage_mismatch',
         status: 403,
@@ -1918,7 +1926,7 @@ describe('WorkerControlGateway', () => {
       'lease-binding:control_1'
     );
 
-    gateway.recordHeartbeat(heartbeatRequest(`Bearer ${registration.token}`, lineage, 1));
+    await gateway.recordHeartbeat(heartbeatRequest(`Bearer ${registration.token}`, lineage, 1));
 
     expect(resolvedBindings).toEqual([
       {
@@ -1948,19 +1956,21 @@ describe('WorkerControlGateway', () => {
       'lease-binding:inference_1'
     );
 
-    expect(gateway.authenticatePackageToken(`Bearer ${registration.token}`)).toEqual(
+    expect(await gateway.authenticatePackageToken(`Bearer ${registration.token}`)).toEqual(
       environmentPackage
     );
     expect(
-      gateway.authenticatePackageToken(`Bearer ${registration.workerCapabilityToken}`, {
+      await gateway.authenticatePackageToken(`Bearer ${registration.workerCapabilityToken}`, {
         tokenFamily: 'capability',
       })
     ).toEqual(environmentPackage);
-    expect(() =>
+    await expect(
       gateway.authenticatePackageToken(`Bearer ${registration.workerInferenceToken}`, {
         tokenFamily: 'capability',
       })
-    ).toThrowError(expect.objectContaining({ code: 'worker_control_unauthorized' }) as Error);
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: 'worker_control_unauthorized' }) as Error
+    );
     expect(resolvedBindings).toEqual([
       {
         lineage,
@@ -1993,7 +2003,7 @@ describe('WorkerControlGateway', () => {
       workerInferenceTokenHash: hashWorkerRouteToken(WORKER_INFERENCE_TOKEN),
     });
 
-    expect(gateway.authenticatePackageToken(`Bearer ${WORKER_CONTROL_TOKEN}`)).toEqual(
+    expect(await gateway.authenticatePackageToken(`Bearer ${WORKER_CONTROL_TOKEN}`)).toEqual(
       environmentPackage
     );
   });
@@ -2013,10 +2023,12 @@ describe('WorkerControlGateway', () => {
       workerInferenceTokenHash: hashWorkerRouteToken(WORKER_INFERENCE_TOKEN),
     });
 
-    expect(() => gateway.authenticatePackageToken('Bearer invalid')).toThrowError(
+    await expect(gateway.authenticatePackageToken('Bearer invalid')).rejects.toThrowError(
       expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 }) as Error
     );
-    expect(() => gateway.authenticatePackageToken(`Bearer ${WORKER_CONTROL_TOKEN}`)).toThrowError(
+    await expect(
+      gateway.authenticatePackageToken(`Bearer ${WORKER_CONTROL_TOKEN}`)
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_package_unavailable',
         status: 409,
@@ -2037,7 +2049,9 @@ describe('WorkerControlGateway', () => {
     for (const gateway of gateways) {
       const registration = gateway.registerSession(environmentPackage);
 
-      expect(() => gateway.authenticatePackageToken(`Bearer ${registration.token}`)).toThrowError(
+      await expect(
+        gateway.authenticatePackageToken(`Bearer ${registration.token}`)
+      ).rejects.toThrowError(
         expect.objectContaining({
           code: 'worker_control_lease_binding_required',
           status: 403,
@@ -2080,9 +2094,9 @@ describe('WorkerControlGateway', () => {
       'lease-binding:control_1'
     );
 
-    expect(() =>
+    await expect(
       gateway.recordHeartbeat(heartbeatRequest(`Bearer ${registration.token}`, lineage, 1))
-    ).toThrowError(
+    ).rejects.toThrowError(
       expect.objectContaining({
         code: 'worker_control_lease_not_live',
         status: 403,
