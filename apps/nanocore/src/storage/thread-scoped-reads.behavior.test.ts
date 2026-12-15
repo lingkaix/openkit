@@ -19,15 +19,36 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
+import { bindServerWorkProductReadHandle } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { openServerOwnerReadConnection } from './db.js';
+import { ServerOwnerAdmissionError } from './migrate.js';
 import { publishedTurnState, turnRowJson } from './retained-work-metadata-v1.js';
 import { withServerWorkProducer } from './server-work-command.js';
 import { serverWorkProductScope } from './server-work-product-reads.js';
 import * as products from './workspace-file-records.js';
-import { nativeProductScope } from './workspace-file-records.js';
+import { type NativeProductScope, nativeProductScope } from './workspace-file-records.js';
+
+async function readAdmittedServer<T>(
+  dataRoot: string,
+  read: (scope: NativeProductScope) => T
+): Promise<T> {
+  const placed = serverWorkProductScope(dataRoot);
+  const admitted = bindServerWorkProductReadHandle(
+    placed.path,
+    await openServerOwnerReadConnection(dataRoot, 'server-work', (identity) => {
+      if (!/^\d+:\d+$/.test(identity)) throw new ServerOwnerAdmissionError('recovery-required');
+    })
+  );
+  try {
+    return read({ ...placed, sqlite: admitted.sqlite });
+  } finally {
+    if (admitted.sqlite.open) admitted.close();
+  }
+}
 
 /**
  * Independent TB1 oracle, fixed from Conversation Timeline TB1/G1/G9 and Core Storage.
@@ -153,8 +174,9 @@ describe('TB1 independent Thread-scoped behavior', () => {
     const second = await store.createServerTurn(thread.id, 'Second', actor, null, {
       startedAt: '2026-11-08T11:00:00.000Z',
     });
-    const scope = serverWorkProductScope(dataRoot);
-    const before = [...products.readNativeThreadTurnPages(scope, thread.id)].flat();
+    const before = await readAdmittedServer(dataRoot, (scope) =>
+      [...products.readNativeThreadTurnPages(scope, thread.id)].flat()
+    );
     await store.updateServerTurn(second.id, { configVersion: 4 });
     await store.completeTurn(second.id, {
       status: 'completed',
@@ -163,7 +185,9 @@ describe('TB1 independent Thread-scoped behavior', () => {
     const pending = await store.createServerTurn(thread.id, 'Pending', actor, null, {
       status: 'pending',
     });
-    const retained = products.readNativeProduct(scope, 'turn', pending.id)!;
+    const retained = (await readAdmittedServer(dataRoot, (scope) =>
+      products.readNativeProduct(scope, 'turn', pending.id)
+    ))!;
     const binding = store.getServerWorkBinding()!;
     const admission = await store.getServerTurnAdmission(pending.id);
     const applied = await withServerWorkProducer(binding, () =>
@@ -181,7 +205,9 @@ describe('TB1 independent Thread-scoped behavior', () => {
     expect(applied.state).toBe('ready');
     const expected = [first.id, second.id, pending.id];
     expect((await store.listServerThreadTurns(thread.id)).map((turn) => turn.id)).toEqual(expected);
-    const after = [...products.readNativeThreadTurnPages(scope, thread.id)].flat();
+    const after = await readAdmittedServer(dataRoot, (scope) =>
+      [...products.readNativeThreadTurnPages(scope, thread.id)].flat()
+    );
     expect(after.slice(0, 2).map((row) => row.admissionOrder)).toEqual(
       before.map((row) => row.admissionOrder)
     );

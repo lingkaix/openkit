@@ -37,6 +37,7 @@ import {
   openCoreDb,
   openCoreDbWithIntegrityCheck,
   openExistingCoreDbWithIntegrityCheck,
+  openServerOwnerReadConnection,
   openUserDb,
   openUserReadDb,
   openWorkspaceDb,
@@ -52,6 +53,7 @@ import {
   applyMigrations,
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
+  ServerOwnerAdmissionError,
 } from './migrate.js';
 import { verifyAndMigrateExistingScopedDatabases } from './workspace-storage-migration.js';
 
@@ -1206,6 +1208,49 @@ function tableColumns(
     .map((column) => (column as { name: string }).name);
 }
 
+/** The query-only opener passes dev:ino. An empty identity is not a file. */
+function requireOwnerFileIdentity(identity: string): void {
+  if (!/^\d+:\d+$/.test(identity)) throw new ServerOwnerAdmissionError('recovery-required');
+}
+
+/**
+ * Refuses when no acknowledged opening is visible.
+ * openServerOwnerReadDb checked that map and rejected recovery-required. The map is no longer on the client.
+ */
+async function readUnacknowledgedOwner(
+  client: ReturnType<typeof getControlStoreWorkerClient>,
+  dataRoot: string,
+  owner: 'server-work' | 'communication' | 'nanohost'
+): Promise<Database.Database> {
+  const database = `server-owner:${serverStoragePath(dataRoot, owner)}`;
+  const openings = (
+    client as {
+      openings?: Map<
+        string,
+        {
+          acknowledged?: boolean;
+          identity?: string;
+          retirement?: unknown;
+          command?: { dataRoot?: string; serverOwner?: { owner?: string } };
+        }
+      >;
+    }
+  ).openings;
+  const opening = openings?.get(database);
+  if (
+    !opening?.acknowledged ||
+    opening.retirement ||
+    opening.command?.dataRoot !== dataRoot ||
+    opening.command.serverOwner?.owner !== owner ||
+    !opening.identity
+  )
+    throw new ServerOwnerAdmissionError('recovery-required');
+  const identity = opening.identity;
+  return openServerOwnerReadConnection(dataRoot, owner, (current) => {
+    if (current !== identity) throw new ServerOwnerAdmissionError('recovery-required');
+  });
+}
+
 /**
  * Lists recorded native migration ids in stable order.
  *
@@ -1307,9 +1352,22 @@ describe('split Server owner admission through the native worker', () => {
         { mode: 'run', sql: "INSERT INTO owner_rows VALUES (1, 'legacy')", parameters: [] },
       ])
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-    const admitted = await client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
+    const evidence = await openServerOwnerReadConnection(
       dataRoot,
-    ]);
+      work.owner,
+      requireOwnerFileIdentity
+    );
+    try {
+      expect(evidence.open).toBe(true);
+      expect(evidence.readonly).toBe(true);
+      expect(evidence.pragma('query_only', { simple: true })).toBe(1);
+      expect(evidence.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
+      expect(evidence.prepare('SELECT created_at FROM __drizzle_migrations').all()).toEqual([
+        { created_at: 1000 },
+      ]);
+    } finally {
+      evidence.close();
+    }
     const racing = client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
       dataRoot,
     ]);
@@ -1328,7 +1386,6 @@ describe('split Server owner admission through the native worker', () => {
       await expect
         .poll(() => client.openServerOwner(dataRoot, work), { timeout: 3_000 })
         .toEqual({ state: 'unavailable', owner: work.owner, reason: 'recovery-required' });
-      expect(admitted).toMatchObject({ state: 'ready', value: { threads: [] } });
     } finally {
       await closed;
     }
@@ -1453,11 +1510,23 @@ describe('split Server owner admission through the native worker', () => {
       owner: communication.owner,
       reason: 'unsupported',
     });
+    await expect(
+      readUnacknowledgedOwner(client, dataRoot, communication.owner)
+    ).rejects.toMatchObject({
+      reason: 'recovery-required',
+    });
     expect(readFileSync(path)).toEqual(bytes);
     expect(readdirSync(dirname(path))).toEqual(['state.sqlite']);
-    await expect(
-      client.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [dataRoot])
-    ).resolves.toMatchObject({ state: 'ready', value: { threads: [] } });
+    const sibling = await openServerOwnerReadConnection(
+      dataRoot,
+      work.owner,
+      requireOwnerFileIdentity
+    );
+    try {
+      expect(sibling.prepare('SELECT * FROM owner_rows').all()).toEqual([]);
+    } finally {
+      sibling.close();
+    }
   });
 
   it('holds a supported existing prefix with pending DDL until a verified copy path is available', async () => {
