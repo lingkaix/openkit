@@ -102,6 +102,17 @@ function initial(kind: Kind): State {
 }
 
 function stored(kind: Kind, changes: Partial<Row> = {}): State {
+  const observed = changes.contactLevel === 2;
+  const evidence = {
+    releaseProved: false,
+    retainedExactStopProof: null,
+    lastObservedEpoch: observed ? epoch : null,
+    lastObservedSeq: observed ? 20 : null,
+    lastObservedAttempt: observed ? 1 : null,
+    forgetSentRevision: null,
+    lastSentRevision: null,
+    settlementMeta: null,
+  };
   return {
     ...initial(kind),
     existing: {
@@ -132,6 +143,7 @@ function stored(kind: Kind, changes: Partial<Row> = {}): State {
               deadlineMs: 60000,
             }
           : null,
+      ...evidence,
       refusalRecords: [],
       createdAt,
       updatedAt: createdAt,
@@ -161,35 +173,72 @@ function keyed(kind: Kind, body: Body<Keyed>): Keyed {
   };
 }
 
+// Only negative controls remove a field. Start from the same complete input
+// and check that the property was actually present before deleting it.
+function without<T extends object>(input: T, field: string): T {
+  expect(Object.hasOwn(input, field)).toBe(true);
+  const partial = structuredClone(input);
+  Reflect.deleteProperty(partial, field);
+  return partial;
+}
+
 function admit(kind: Kind, pinnedReady: State['authoritativeReady'] = ready) {
-  return keyed(kind, {
-    kind: 'admit',
+  const body = {
+    kind: 'admit' as const,
+    initialWant: 'run' as const,
+    originEpochId: null,
+    initialSettlementMeta: null,
     spec: specs[kind],
     specDigest: sha256CanonicalJson(specs[kind]),
-    ...(kind === 'sandbox' ? { incarnationId: sandbox, createRequestId: create } : {}),
+    incarnationId: kind === 'sandbox' ? sandbox : null,
+    createRequestId: kind === 'sandbox' ? create : null,
     pinnedReady,
     initialObligations: [duty(kind)],
     admitAllocation: kind === 'sandbox',
-  });
+  };
+  return keyed(kind, body);
 }
 
 function withdraw(
   kind: Kind,
   reason: Withdrawal['reason'] = 'advance-want',
-  explicitObligation?: Duty
+  explicitObligation: Duty | null = null
 ) {
-  return keyed(kind, {
-    kind: 'withdraw',
+  const body = {
+    kind: 'withdraw' as const,
     reason,
-    targetWant: 'absent',
-    ...(explicitObligation ? { explicitObligation } : {}),
-  });
+    targetWant: 'absent' as const,
+    explicitObligation,
+    settlementMetaPatch: null,
+  };
+  return keyed(kind, body);
 }
 
-const emit = { kind: 'sync-emit', syncEpoch: epoch, syncSeq: 21, observedAt } as const;
+const emit = {
+  kind: 'sync-emit',
+  syncEpoch: epoch,
+  syncSeq: 21,
+  sentRevision: 17,
+  observedAt,
+} as const;
+function reportEvidence(refusalEpoch: string) {
+  return {
+    refusalEpoch,
+    acquisitionDecisionDigest: null,
+    awaitsAttachedStorageDelete: false,
+    sandboxStopHandoffDigest: null,
+    sandboxStopHandoffProjection: null,
+    observer: null,
+    sanitizedStorageResult: null,
+    epochReplacementFenceVerified: false,
+    operatorFenceAttestationVerified: false,
+    contradictoryFinal: null,
+  };
+}
 function report(kind: Kind, status: HostObjectStatus | null, applied = 17, seq = 22) {
   return keyed(kind, {
     kind: 'sync-report',
+    ...reportEvidence(epoch),
     syncEpoch: epoch,
     connectionGeneration: 4,
     syncSeq: seq,
@@ -368,6 +417,9 @@ const phases = [
   { want: 'absent', contactLevel: 1 },
   { want: 'absent', contactLevel: 2 },
 ] as const;
+// The nonzero-contact rows in this table have already been emitted at r12.
+const sentAt12 = { lastSentRevision: 12 };
+const sentForgetAt12 = { ...sentAt12, forgetSentRevision: 12 };
 const table = kinds.flatMap((kind) => [
   { name: `${kind}/missing`, state: initial(kind) },
   {
@@ -375,6 +427,7 @@ const table = kinds.flatMap((kind) => [
     state: stored(kind, {
       contactLevel: 1,
       want: 'forget',
+      ...sentForgetAt12,
       settledAt: createdAt,
       stepOutcome: {
         state: 'cancelled',
@@ -387,7 +440,11 @@ const table = kinds.flatMap((kind) => [
   },
   ...phases.map(({ want, contactLevel }) => ({
     name: `${kind}/${want}/${contactLevel}`,
-    state: stored(kind, { want, contactLevel }),
+    state: stored(kind, {
+      want,
+      contactLevel,
+      ...(contactLevel === 0 ? {} : sentAt12),
+    }),
   })),
 ]);
 
@@ -406,7 +463,7 @@ it.each([
     initialSettlementMeta: null,
     ...origin,
   };
-  refused(state, event);
+  refused(state, Object.hasOwn(origin, 'originEpochId') ? event : without(event, 'originEpochId'));
 });
 
 describe('desired object state × event', () => {
@@ -550,7 +607,9 @@ function complete(
     handoffKind: 'image-prepared',
     handoffOriginalKey,
     resultDigest,
-    receiverDecision,
+    ...(receiverDecision === 'refused'
+      ? { receiverDecision, refusalReason: 'Native receiver refused the handoff' }
+      : { receiverDecision }),
   });
 }
 
@@ -580,7 +639,12 @@ describe('evidence and original duties', () => {
   });
 
   it('allows never_started only after this Host applied the withdrawal', () => {
-    const state = stored('sandbox', { contactLevel: 1, want: 'absent' });
+    const sentWithdrawal = {
+      contactLevel: 1 as const,
+      want: 'absent' as const,
+      lastSentRevision: 12,
+    };
+    const state = stored('sandbox', sentWithdrawal);
     const out = decide(state, neverStarted('sandbox', 12));
     expect(out.nextObject?.want).toBe('forget');
     expectStep(out, 'sandbox', 'cancelled');
@@ -591,6 +655,7 @@ describe('evidence and original duties', () => {
     };
     const event = keyed('sandbox', {
       kind: 'sync-report',
+      ...reportEvidence(successor),
       syncEpoch: successor,
       connectionGeneration: 5,
       syncSeq: 22,
@@ -717,10 +782,12 @@ describe('[B-1] complete persistence decisions', () => {
     existing: { ...pending.existing!, settlementMeta: {} },
   };
 
-  it.each(['omitted', 'explicit'])('admit with %s metadata decides an insert', (mode) => {
-    const event = admit('image');
-    const explicitAdmission = { ...event, initialSettlementMeta: null };
-    const result = mutation(initial('image'), mode === 'omitted' ? event : explicitAdmission);
+  it('refuses admission with omitted initialSettlementMeta', () => {
+    refused(initial('image'), without(admit('image'), 'initialSettlementMeta'));
+  });
+
+  it('admit with explicit null metadata decides an insert', () => {
+    const result = mutation(initial('image'), admit('image'));
     expect(result).toMatchObject({
       persistenceOp: 'insert',
       nextObject: { want: 'run', settlementMeta: null },
@@ -728,18 +795,21 @@ describe('[B-1] complete persistence decisions', () => {
     });
   });
 
-  it.each(['omitted', 'explicit'])(
-    'complete with %s metadata decides one outbox update',
-    (mode) => {
-      const event = { ...complete('committed'), handoffId };
-      const result = mutation(mode === 'omitted' ? pending : withMeta, event);
-      expect(result).toMatchObject({
-        persistenceOp: 'update',
-        nextObject: { handoff: { state: 'completed' } },
-        handoffsToComplete: [completion],
-      });
-    }
-  );
+  it('refuses completion with omitted persisted settlementMeta', () => {
+    const partial = { ...pending, existing: without(pending.existing!, 'settlementMeta') };
+    const event = { ...complete('committed'), handoffId };
+    refused(partial, event);
+  });
+
+  it.each(['null', 'empty'])('complete with %s metadata decides one outbox update', (mode) => {
+    const event = { ...complete('committed'), handoffId };
+    const result = mutation(mode === 'null' ? pending : withMeta, event);
+    expect(result).toMatchObject({
+      persistenceOp: 'update',
+      nextObject: { handoff: { state: 'completed' } },
+      handoffsToComplete: [completion],
+    });
+  });
 
   it('refuses a mismatched handoffId both before and after completion', () => {
     const event = { ...complete('committed'), handoffId };
@@ -787,7 +857,8 @@ it.each([
       settlementMeta: null,
     };
     const state = stored('image', forgotten);
-    const event = sentRevision === undefined ? emit : { ...emit, sentRevision };
+    const event =
+      sentRevision === undefined ? without(emit, 'sentRevision') : { ...emit, sentRevision };
     const sent = decide(state, event);
     const closure = decide(committedState(state, sent), report('image', null, 17));
     expect(closure.nextObject?.forgottenAt).toBe(closes ? observedAt : null);
@@ -817,7 +888,7 @@ describe('[R4] closed decision inputs', () => {
     const state = stored('image');
     const sent = { ...emit, sentRevision: 17 };
     expect(decide(state, sent).nextObject?.contactLevel).toBe(1);
-    const partial = decide(state, emit);
+    const partial = decide(state, without(emit, 'sentRevision'));
     expect.soft(partial.nextObject?.contactLevel).not.toBe(1);
     expect(partial.disposition).toBe('refused');
   });
@@ -829,7 +900,11 @@ describe('[R4] closed decision inputs', () => {
     const unsent = { ...row, lastSentRevision: null };
     expect(decide(stored('sandbox', sent), input).nextObject?.want).toBe('forget');
     expect(decide(stored('sandbox', unsent), input).nextObject?.want).not.toBe('forget');
-    expect(decide(stored('sandbox', row), input).nextObject?.want).not.toBe('forget');
+    const partial = stored('sandbox', row);
+    expect(
+      decide({ ...partial, existing: without(partial.existing!, 'lastSentRevision') }, input)
+        .nextObject?.want
+    ).not.toBe('forget');
   });
 
   it('does not allow an identity field through the pure transfer Stage', () => {
@@ -856,7 +931,8 @@ describe('adjacent orders and rollback', () => {
     expect(mayHaveRun.nextObject?.want).toBe('absent');
     expect(mayHaveRun.stepTransitions).toEqual([]);
     const cancelled = mutation(state, cancellation);
-    const tombstone = decide(committedState(state, cancelled), emit);
+    const sentForget = { ...emit, sentRevision: cancelled.nextRevision };
+    const tombstone = decide(committedState(state, cancelled), sentForget);
     expect(tombstone.nextObject?.want).toBe('forget');
     expect(tombstone.nextObject?.stepOutcome.state).toBe('cancelled');
     expect(tombstone.stepTransitions).toEqual([]);
@@ -1106,10 +1182,16 @@ it('T02/T05, T08–T10, T13–T21 keep physical release separate from a locked r
 
         const afterWithdrawal = committedState(active, withdrawal);
         if (!local) {
-          // T02/T05 require a post-Absent report before any observed attempt.
-          // A receipt-bound duty needs independent evidence even on that path.
+          // T02/T05: first commit the reply carrying Absent. The next inventory
+          // acknowledges it; a receipt-bound duty still needs independent evidence.
+          const sentAbsent = { ...emit, sentRevision: withdrawal.nextRevision };
+          const emitted = decide(afterWithdrawal, sentAbsent);
+          expect(emitted.nextObject, label).toMatchObject({
+            want: 'absent',
+            lastSentRevision: withdrawal.nextRevision,
+          });
           const early = decideDesiredObjectTransition(
-            afterWithdrawal,
+            committedState(afterWithdrawal, emitted),
             neverStarted(kind, withdrawal.nextRevision)
           );
           const canCancel = contactLevel === 1 && !duty(kind).receiptRequired;
