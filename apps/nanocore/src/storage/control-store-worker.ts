@@ -407,7 +407,13 @@ import type {
   WorkerBarrierEntry,
   WorkerBarrierReply,
 } from './core-write-lifecycle.js';
+import {
+  deriveTableOriginalKey,
+  formatAllocationOccurrenceKey,
+  parseCloseOccurrenceKey,
+} from './core-write-operation-table.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import { sameCoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type CoreWriteClassifiedOutcome,
   classifyOutcomeFromAckEvidence,
@@ -430,6 +436,7 @@ import {
   extractReplayReplyFromReceipt,
   lookupDecidingReceiptInTx,
   pruneSettledDecidingReceiptsInTx,
+  readDecidingReceiptRow,
   readReceiptPruneHorizon,
   recordDecidingReceiptInTx,
 } from './core-write-receipts.js';
@@ -531,7 +538,10 @@ import {
   NanoHostDesiredObjectsRefusal,
   type StoredHostDesiredSyncCoordinates,
 } from './nanohost-desired-objects-codecs.js';
-import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
+import {
+  readNanoHostDesiredObject,
+  readNanoHostDesiredSet,
+} from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
@@ -6486,23 +6496,6 @@ function flush(owner: OwnedDatabase): void {
         onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
-        enforceWorkspaceLifecycleInTxHelper(
-          owner,
-          request,
-          (dataRoot, workspaceId) => {
-            const corePath = coreDbPath(dataRoot);
-            if (!existsSync(corePath)) return undefined;
-            const core = openCurrentPeerRead(corePath);
-            try {
-              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
-            } finally {
-              core.close();
-            }
-          },
-          () => {
-            throw new ControlProductPreconditionError();
-          }
-        );
         bodyStarted = true;
         if (isRefusalAudit) {
           apply(sqlite, [request.protocolAudit!]);
@@ -6522,28 +6515,38 @@ function flush(owner: OwnedDatabase): void {
         const writeReceiptOwnerKind: CoreWriteReceiptOwnerKind | null = v101.keyless
           ? null
           : ackOwnerKind;
-        // K8 / C4 (UB11 / A4 / R6): advance-want MUST carry an explicit advanceRequestId bound
-        // strictly to its own `(targetId, objectId, advanceRequestId)` and can NEVER occupy the
-        // object's or any sibling object's admission receipt key.
+        // A-7: the same operation table owns the address on both sides of the post.
+        const tableKey = deriveTableOriginalKey(request);
+        if (tableKey && (v101.keyless || !sameCoreWriteOriginalKey(v101.originalKey, tableKey))) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            'The mutation must use its operation-table receipt address.'
+          );
+        }
+        // A-1: a Sync older than the durable last Sync coordinate is refused before any receipt lookup.
         if (
-          isAdvanceWant &&
           request.operation === 'core-journal' &&
           request.input.kind === 'host-desired-objects' &&
-          request.input.mutation.kind === 'advance-want'
+          request.input.mutation.kind === 'apply-sync'
         ) {
-          const advMut = request.input.mutation;
-          const badAdvanceId =
-            typeof advMut.advanceRequestId !== 'string' ||
-            advMut.advanceRequestId.length === 0 ||
-            advMut.advanceRequestId === advMut.objectId;
-          const badBoundReceiptKey =
-            !v101.keyless &&
-            (v101.originalKey.scope !== advMut.targetId ||
-              v101.originalKey.key !== advMut.advanceRequestId);
-          if (badAdvanceId || badBoundReceiptKey) {
+          const { targetId, inventory } = request.input.mutation;
+          const last = readNanoHostDesiredSet(sqlite, targetId).lastSync;
+          const cursor = owner.hostSyncCursorByTarget.get(targetId);
+          if (
+            [last, cursor].some(
+              (coordinate) =>
+                coordinate != null &&
+                coordinate.generation !== null &&
+                (inventory.session.connectionGeneration < coordinate.generation ||
+                  (coordinate.epoch === inventory.session.physicalEpoch &&
+                    inventory.session.connectionGeneration === coordinate.generation &&
+                    coordinate.seq !== null &&
+                    inventory.seq < coordinate.seq))
+            )
+          ) {
             throw new NanoHostDesiredObjectsRefusal(
-              'nanohost_object_protocol_fault',
-              'advance-want requires an explicit advanceRequestId bound to its own receipt key and distinct from any desired object admission key.'
+              'nanohost_object_sync_rejected',
+              'Host inventory is older than the last committed Sync.'
             );
           }
         }
@@ -6643,6 +6646,71 @@ function flush(owner: OwnedDatabase): void {
             return buildReplyNotRetainedOkReply(request);
           }
         }
+        enforceWorkspaceLifecycleInTxHelper(
+          owner,
+          request,
+          (dataRoot, workspaceId) => {
+            const corePath = coreDbPath(dataRoot);
+            if (!existsSync(corePath)) return undefined;
+            const core = openCurrentPeerRead(corePath);
+            try {
+              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+            } finally {
+              core.close();
+            }
+          },
+          () => {
+            throw new ControlProductPreconditionError();
+          }
+        );
+        // A-1: the exact receipt answers first; live tenure and connection checks gate only a new effect.
+        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead, {
+          activeByTarget: owner.activeConnectionByTarget,
+          revokedIds: revokedConnectionIds,
+        });
+        if (request.operation === 'nanohost-owner') {
+          const { mutation } = request;
+          const close =
+            mutation.kind === 'runtime-target-close'
+              ? mutation
+              : mutation.kind === 'runtime-target' && mutation.input.input.kind === 'close'
+                ? mutation.input.input
+                : null;
+          if (close) {
+            const occurrence = parseCloseOccurrenceKey(v101.originalKey.key);
+            if (
+              !occurrence ||
+              occurrence.targetId !== close.targetId ||
+              (occurrence.generation !== null && occurrence.generation !== close.closedGeneration)
+            ) {
+              throw new RuntimeTargetRefusal(
+                'Close occurrence does not match the target generation.'
+              );
+            }
+            // A-4: an allocation key without an embedded generation must name the exact issuing receipt.
+            if (occurrence.generation === null) {
+              const allocation = readDecidingReceiptRow(sqlite, 'nanohost-native-original-owner', {
+                kind: 'transport-occurrence',
+                scope: close.targetId,
+                key: formatAllocationOccurrenceKey(close.targetId, occurrence.id),
+              });
+              const reply = allocation && extractReplayReplyFromReceipt(allocation);
+              if (
+                !isControlWorkerReply(reply) ||
+                reply.status !== 'ok' ||
+                reply.operation !== 'nanohost-owner' ||
+                reply.result.kind !== 'runtime-target' ||
+                reply.result.value.state !== 'ready' ||
+                reply.result.value.value?.targetId !== close.targetId ||
+                reply.result.value.value.connectionGeneration !== close.closedGeneration
+              ) {
+                throw new RuntimeTargetRefusal(
+                  'Close occurrence has no matching allocation receipt.'
+                );
+              }
+            }
+          }
+        }
         if (
           ackOwnerKind !== null &&
           !isApplySync &&
@@ -6725,6 +6793,73 @@ function flush(owner: OwnedDatabase): void {
     let outcome: ControlWorkerReply;
     let commitSucceeded = false;
     const checkpointBlocked = txResult.reason === 'checkpoint-pressure';
+
+    // A-1: only a newly decided Sync updates the census and cursor; a receipt replay never does.
+    if (
+      (txResult.reason === 'committed' || txResult.reason === 'no-write-verified') &&
+      txResult.value &&
+      isApplySync &&
+      !replayState.exactReplayMatched &&
+      !replayReplyNotRetained &&
+      request.operation === 'core-journal' &&
+      request.input.kind === 'host-desired-objects' &&
+      request.input.mutation.kind === 'apply-sync' &&
+      txResult.value.status === 'ok' &&
+      txResult.value.operation === 'core-journal' &&
+      typeof txResult.value.result === 'string'
+    ) {
+      const parsedSync = JSON.parse(txResult.value.result) as {
+        readonly kind?: unknown;
+        readonly lastSync?: StoredHostDesiredSyncCoordinates;
+        readonly untrackedObjects?: readonly HostObjectStatus[];
+        readonly exactCursorReplay?: boolean;
+      };
+      if (
+        parsedSync.kind === 'apply-sync' &&
+        !parsedSync.exactCursorReplay &&
+        parsedSync.lastSync &&
+        Array.isArray(parsedSync.untrackedObjects)
+      ) {
+        const syncTargetId = request.input.mutation.targetId;
+        const nextCoords = parsedSync.lastSync;
+        const existingCensus = owner.hostCensusByTarget.get(syncTargetId);
+        const censusAdvances =
+          !existingCensus ||
+          nextCoords.epoch !== existingCensus.lastSync.epoch ||
+          (nextCoords.generation ?? 0) > (existingCensus.lastSync.generation ?? 0) ||
+          ((nextCoords.generation ?? 0) === (existingCensus.lastSync.generation ?? 0) &&
+            (nextCoords.seq ?? 0) >= (existingCensus.lastSync.seq ?? 0));
+        if (censusAdvances) {
+          owner.hostCensusByTarget.set(syncTargetId, {
+            lastSync: nextCoords,
+            untrackedObjects: parsedSync.untrackedObjects,
+          });
+        }
+        if (
+          nextCoords.epoch !== null &&
+          nextCoords.generation !== null &&
+          nextCoords.seq !== null &&
+          nextCoords.digest !== null
+        ) {
+          const existingCursor = owner.hostSyncCursorByTarget.get(syncTargetId);
+          const cursorAdvances =
+            !existingCursor ||
+            nextCoords.epoch !== existingCursor.epoch ||
+            nextCoords.generation > existingCursor.generation ||
+            (nextCoords.generation === existingCursor.generation &&
+              nextCoords.seq >= existingCursor.seq);
+          if (cursorAdvances) {
+            owner.hostSyncCursorByTarget.set(syncTargetId, {
+              epoch: nextCoords.epoch,
+              generation: nextCoords.generation,
+              seq: nextCoords.seq,
+              digest: nextCoords.digest,
+              replyJson: txResult.value.result,
+            });
+          }
+        }
+      }
+    }
 
     if (txResult.reason === 'committed' && txResult.value) {
       commitSucceeded = true;

@@ -267,7 +267,12 @@ import type {
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-lifecycle.js';
-import type { CoreWriteClientPort, CoreWritePerCallContext } from './core-write-ports.js';
+import {
+  type CoreWriteClientPort,
+  type CoreWritePerCallContext,
+  formatAllocationOccurrenceKey,
+  formatCloseOccurrenceKey,
+} from './core-write-ports.js';
 import type {
   BoundedSnapshotReader,
   CoreWriteReadQueryMap,
@@ -4634,12 +4639,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       };
 
       const allocateTransportConnection: NanoHostOwnerBinding['allocateTransportConnection'] =
-        async (kernel, request, connection) => {
+        async (kernel, request, connection, allocationId) => {
           const producer = this.operationContext.getStore();
           const closed = () => connection.destroyed || connection.closed;
           if (!producer?.active || !hasConsumedNanoHostPhysicalAdmission(connection) || closed())
             throw new ControlStoreWorkerError('precondition', 'not-committed');
-          const input = structuredClone(request);
+          const input = freezeEntry(request);
           const coreKey = `core:${serverStoragePath(root, 'control-kernel')}`;
           const core = this.#openings.get(coreKey);
           const originalCoreOpening = core?.acknowledged ? core : undefined;
@@ -4650,7 +4655,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               commandClass: 'read',
               expectedOpeningGeneration: opening.openingGeneration,
               queryName: 'nanohost.prepare-runtime-target-transition',
-              params: { input: facts, occurrenceKey: randomUUID() },
+              params: {
+                input: facts,
+                occurrenceKey:
+                  facts.kind === 'close'
+                    ? formatCloseOccurrenceKey({
+                        form: 'close-disconnected',
+                        targetId: facts.targetId,
+                        generation: null,
+                        id: allocationId,
+                      })
+                    : formatAllocationOccurrenceKey(input.targetId, allocationId),
+              },
               deadline: deadlineFromTimeoutMs(5_000),
             });
             if (prepared.state === 'value') return prepared.value;

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type {
   ControlNanoHostTransportInput,
@@ -135,7 +134,11 @@ export function createTargetPublicationBarrier(
 
   const activeByTarget = new Map<string, ActivePublicationEntry>();
   const lastPublishedGenerationByTarget = new Map<string, number>();
-  const activeConnectionByTarget = new Map<string, HostTenureBinding>();
+  /** A-3: a slot is never deleted; a missing or closed slot refuses every live check. */
+  const activeConnectionByTarget = new Map<
+    string,
+    { state: 'active' | 'closed'; readonly binding: HostTenureBinding }
+  >();
   const activeConnectionObservers = new Set<(binding: HostTenureBinding) => void>();
   const revokedConnections = new Set<string>();
   const pendingCloseByOccurrence = new Map<string, ExactCloseIdentity>();
@@ -368,6 +371,9 @@ export function createTargetPublicationBarrier(
 
     revokeSessionSynchronously(binding, closeIdentity): void {
       revokedConnections.add(binding.connectionId);
+      for (const slot of activeConnectionByTarget.values()) {
+        if (slot.binding.connectionId === binding.connectionId) slot.state = 'closed';
+      }
       pendingCloseByOccurrence.set(closeIdentity.originalOccurrenceKey, closeIdentity);
       connectionRevoker?.(binding.connectionId);
       recordDiagnostic({
@@ -382,7 +388,9 @@ export function createTargetPublicationBarrier(
 
     isOriginalConnectionCurrent(expected): boolean {
       if (revokedConnections.has(expected.connectionId)) return false;
-      const current = activeConnectionByTarget.get(expected.targetId);
+      const slot = activeConnectionByTarget.get(expected.targetId);
+      if (slot?.state !== 'active') return false;
+      const current = slot.binding;
       return (
         current.connectionId === expected.connectionId &&
         current.connectionGeneration === expected.connectionGeneration &&
@@ -393,9 +401,17 @@ export function createTargetPublicationBarrier(
       );
     },
 
-    registerActiveConnection(binding): void {
+    registerActiveConnection(rawBinding): void {
+      const binding = freezePlainEntryValue(rawBinding);
+      const previous = activeConnectionByTarget.get(binding.targetId);
+      if (previous?.state === 'active' && previous.binding.connectionId !== binding.connectionId) {
+        // A-3: replacing a connection revokes the decision cells of the old connection before the new one is published.
+        previous.state = 'closed';
+        revokedConnections.add(previous.binding.connectionId);
+        connectionRevoker?.(previous.binding.connectionId);
+      }
       revokedConnections.delete(binding.connectionId);
-      activeConnectionByTarget.set(binding.targetId, binding);
+      activeConnectionByTarget.set(binding.targetId, { state: 'active', binding });
       for (const observer of activeConnectionObservers) {
         observer(binding);
       }
@@ -407,8 +423,8 @@ export function createTargetPublicationBarrier(
 
     bindActiveConnectionObserver(observer): void {
       activeConnectionObservers.add(observer);
-      for (const existing of activeConnectionByTarget.values()) {
-        observer(existing);
+      for (const slot of activeConnectionByTarget.values()) {
+        if (slot.state === 'active') observer(slot.binding);
       }
     },
 
@@ -552,7 +568,8 @@ export interface AdmittedNanoHostTransportStorage {
     allocateTransportConnection?(
       kernel: NanoHostRuntimeTargetEpochKernel,
       input: Extract<ControlRuntimeTargetInput, { kind: 'allocate' }>,
-      connection: import('node:http2').Http2Session
+      connection: import('node:http2').Http2Session,
+      allocationId: string
     ): Promise<{
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;

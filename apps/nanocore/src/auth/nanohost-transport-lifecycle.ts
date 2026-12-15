@@ -5,7 +5,7 @@ import {
   recordNanoHostRuntimeTargetConnectionClose,
 } from '../runtime/nanohost-runtime-target.js';
 import type { ExactCloseIdentity } from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-ports.js';
+import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
@@ -109,7 +109,12 @@ export async function fenceNanoHostTransportAuthority(
     targetId: target.targetId,
   };
   const closeIdentity: ExactCloseIdentity = {
-    originalOccurrenceKey: `session-close:fence:${target.targetId}:${target.connectionGeneration}:${randomUUID()}`,
+    originalOccurrenceKey: formatCloseOccurrenceKey({
+      form: 'session-fence',
+      targetId: target.targetId,
+      generation: target.connectionGeneration,
+      id: randomUUID(),
+    }),
     closedGeneration: target.connectionGeneration,
     observedAuthorityGeneration: null,
     entry: 'session-close',

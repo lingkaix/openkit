@@ -7,6 +7,7 @@ export type CoreWriteOriginalKeyKind =
   | 'revision'
   | 'execution-step'
   | 'host-desired-object'
+  | 'host-desired-object-advance'
   | 'transport-occurrence';
 
 /** Immutable original key carried on every frozen command and used for W8 product readback (W1, W8). */
@@ -14,6 +15,19 @@ export interface CoreWriteOriginalKey {
   readonly kind: CoreWriteOriginalKeyKind;
   readonly scope: string;
   readonly key: string;
+}
+
+/** Encodes the one receipt address (`idempotency_requests.request_key` / Native `original_key`) for an original key (A-7). */
+export function formatCoreWriteReceiptKey(originalKey: CoreWriteOriginalKey): string {
+  return `core-write.receipt:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
+}
+
+/** True when both original keys name the same receipt address. */
+export function sameCoreWriteOriginalKey(
+  a: CoreWriteOriginalKey,
+  b: CoreWriteOriginalKey
+): boolean {
+  return a.kind === b.kind && a.scope === b.scope && a.key === b.key;
 }
 
 /** Reasons why W8 readback cannot yet establish committed or proved-not-committed (F200-F204, D1-W8). */

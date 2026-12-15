@@ -261,6 +261,7 @@ const VALID_ORIGINAL_KEY_KINDS: ReadonlySet<string> = new Set<CoreWriteOriginalK
   'revision',
   'execution-step',
   'host-desired-object',
+  'host-desired-object-advance',
   'transport-occurrence',
 ]);
 
@@ -433,7 +434,7 @@ export interface CoreWriteClientPort {
   /** Typed Core-journal mutation returning classified outcome + canonical input digest (R1, R2). */
   coreJournalClassified(
     database: string,
-    input: ControlCoreJournalInput,
+    input: Extract<ControlCoreJournalInput, { kind: 'host-desired-objects' }>,
     options?: {
       readonly signal?: AbortSignal | undefined;
       readonly deadline?: AbsoluteMonotonicDeadline | undefined;
@@ -617,6 +618,10 @@ export {
   tryWorkerDecide,
 } from './core-write-decision-word.js';
 export type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
+export {
+  formatAllocationOccurrenceKey,
+  formatCloseOccurrenceKey,
+} from './core-write-operation-table.js';
 export type {
   CoreWriteOriginalKey,
   CoreWriteReadbackEvidence,

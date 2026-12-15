@@ -95,7 +95,12 @@ import {
 } from './core-write-decision-word.js';
 import { settleAttemptFromFinalAck } from './core-write-final-ack.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import { deriveTableOriginalKey } from './core-write-operation-table.js';
+import {
+  type CoreWriteOriginalKey,
+  formatCoreWriteReceiptKey,
+  sameCoreWriteOriginalKey,
+} from './core-write-original-key.js';
 import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import {
   type AdmittedNanoHostOwnerV2,
@@ -626,7 +631,7 @@ export function createCoreWriteEntry<
       byKey = new Map();
       pendingReceiptAcks.set(databaseKey, byKey);
     }
-    const requestKey = formatReceiptAckKey(originalKey);
+    const requestKey = formatCoreWriteReceiptKey(originalKey);
     if (byKey.has(requestKey)) return;
     const nowMs = Date.now();
     byKey.set(requestKey, {
@@ -2888,13 +2893,32 @@ export function createCoreWriteEntry<
       if (!isControlWorkerRequest(request, isNanoHostResultOp)) {
         return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
       }
-      const keyless = callOptions?.originalKey === undefined;
-      const originalKey: CoreWriteOriginalKey = callOptions?.originalKey
-        ? {
-            kind: callOptions.originalKey.kind,
-            scope: callOptions.originalKey.scope,
-            key: callOptions.originalKey.key,
-          }
+      // A-7: the operation table owns the receipt address of keyed table operations; a different caller key is refused before lookup.
+      const tableKey = deriveTableOriginalKey(posted);
+      if (
+        callOptions?.originalKey !== undefined &&
+        (tableKey !== undefined
+          ? !sameCoreWriteOriginalKey(tableKey, callOptions.originalKey)
+          : callOptions.originalKey.kind === 'transport-occurrence' ||
+            callOptions.originalKey.kind === 'host-desired-object' ||
+            callOptions.originalKey.kind === 'host-desired-object-advance' ||
+            (callOptions.originalKey.kind === 'revision' &&
+              callOptions.originalKey.key.startsWith('sync:')))
+      ) {
+        return Promise.reject(
+          new ControlStoreWorkerError('invalid-request', 'not-committed', {
+            operation: posted.operation,
+            code: 'original_key_mismatch',
+            reasonCode: 'original_key_mismatch',
+            status: 409,
+            message: 'The supplied original key differs from the operation-table receipt address.',
+          })
+        );
+      }
+      const callerKey = tableKey ?? callOptions?.originalKey;
+      const keyless = callerKey === undefined;
+      const originalKey: CoreWriteOriginalKey = callerKey
+        ? { kind: callerKey.kind, scope: callerKey.scope, key: callerKey.key }
         : {
             kind: 'receipt',
             scope: database ?? 'control-store',
@@ -3475,7 +3499,7 @@ export function createCoreWriteEntry<
         }),
       };
     }
-    const originalKey: CoreWriteOriginalKey = callOptions?.originalKey ?? {
+    let originalKey: CoreWriteOriginalKey = callOptions?.originalKey ?? {
       kind: 'receipt',
       scope: 'database' in command ? String(command.database) : 'control-store',
       key: `${command.operation}:${clientIncarnationId}:classified`,
@@ -3492,6 +3516,9 @@ export function createCoreWriteEntry<
           },
           captureInputDigest: (digest) => {
             capturedDigest = digest;
+          },
+          captureOriginalKey: (key) => {
+            originalKey = key;
           },
           ...(expectedOpeningGeneration !== undefined ? { expectedOpeningGeneration } : {}),
         }
@@ -3730,23 +3757,7 @@ export function createCoreWriteEntry<
           scope: frozenTargetId,
           key: frozenCloseIdentity.originalOccurrenceKey,
         });
-        if (
-          frozenExpectedTenure &&
-          frozenExpectedTenure.connectionGeneration !== frozenCloseIdentity.closedGeneration
-        ) {
-          return buildCoreWriteFailureResult({
-            originalKey: frozenOriginalKey,
-            ack: null,
-            candidate: {
-              outcomeClass: 'refused',
-              provedNotCommitted: true,
-              productWritten: false,
-              auditWritten: false,
-              domainCode: 'tenure_mismatch',
-              message: `Close session generation (${frozenExpectedTenure.connectionGeneration}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
-            },
-          });
-        }
+
         const wait = await publicationBarrier.awaitPublished(
           frozenTargetId,
           frozenDeadline,
@@ -3857,6 +3868,16 @@ export function createCoreWriteEntry<
             opening.openingGeneration
           );
           if (submitted.ok) {
+            if (
+              !submitted.ack?.exactReplay &&
+              frozenExpectedTenure &&
+              publicationBarrier.isOriginalConnectionCurrent(frozenExpectedTenure)
+            ) {
+              publicationBarrier.revokeSessionSynchronously(
+                frozenExpectedTenure,
+                frozenCloseIdentity
+              );
+            }
             publicationBarrier.completePublication(
               closeToken,
               frozenCloseIdentity.closedGeneration
@@ -4224,6 +4245,17 @@ export function createCoreWriteEntry<
     executeSqlWrite,
     executeWithOutcome,
     executeClassified,
+    coreJournalClassified: (database, rawInput, options, rawContext) => {
+      const input = copyPublicInput(database, rawInput);
+      if (input.kind !== 'host-desired-objects') {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      const context = rawContext ? copyPublicInput(database, rawContext) : undefined;
+      return executeClassified<'core-journal'>(
+        { operation: 'core-journal', database, input, ...(context ? { context } : {}) },
+        options
+      );
+    },
     selectHostIndex,
     isHostIndexFailed: (hostIndex) => hosts[hostIndex]!.failed === true,
     awaitHostIndexExited: async (hostIndex) => {

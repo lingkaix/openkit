@@ -20,11 +20,7 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type {
-  CoreWriteClassifiedOutcome,
-  CoreWriteOriginalKey,
-  HostTenureBinding,
-} from '../storage/core-write-ports.js';
+import type { CoreWriteClassifiedOutcome, HostTenureBinding } from '../storage/core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
   attachClassifiedWriteInputDigest,
@@ -939,7 +935,6 @@ export function createNanoHostObjectExchange(
       readonly readinessFrozen?: boolean | undefined;
       readonly deadline?: AbsoluteMonotonicDeadline | undefined;
       readonly signal?: AbortSignal | undefined;
-      readonly originalKey?: CoreWriteOriginalKey | undefined;
       readonly observedAt?: string | undefined;
     }
   ): Promise<
@@ -963,8 +958,7 @@ export function createNanoHostObjectExchange(
     const v2 = storage?.v2;
     const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
     const tenure = buildHostTenureBinding(effectiveReadiness);
-    const originalKey = options?.originalKey;
-    if (v2 && mutation.kind !== 'admit-sandbox-allocation') {
+    if (v2) {
       let lastTemporaryOutcome:
         | Extract<CoreWriteClassifiedOutcome, { readonly outcomeClass: 'temporary' }>
         | undefined;
@@ -980,7 +974,6 @@ export function createNanoHostObjectExchange(
           v2.coreOpening.databaseKey,
           { kind: 'host-desired-objects' as const, mutation },
           {
-            originalKey,
             expectedTenure: tenure,
             deadline,
             ...(options?.signal ? { signal: options.signal } : {}),
@@ -1347,11 +1340,6 @@ export function createNanoHostObjectExchange(
           deadline: writeOptions?.deadline ?? entry?.deadline,
           signal: writeOptions?.signal,
           observedAt: now(),
-          originalKey: {
-            kind: 'host-desired-object',
-            scope: targetId,
-            key: advanceRequestId,
-          },
         }
       );
       if (result.kind === 'committed-reply-not-retained') {

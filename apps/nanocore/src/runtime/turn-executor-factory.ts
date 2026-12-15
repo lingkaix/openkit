@@ -6923,24 +6923,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           error instanceof WorkerStorageBindingError ||
           (error instanceof ControlStoreWorkerError && error.commit === 'not-committed');
         if (!provedNotCommitted && submittedAllocationSpec) {
-          await publishCoreJournal(
-            this.coreDb,
-            {
-              kind: 'host-desired-objects',
-              mutation: {
-                kind: 'withdraw-core-sandbox-allocation',
-                targetId: target.targetId,
-                createRequestId: submittedAllocationSpec.createRequestId,
-              },
+          await publishCoreJournal(this.coreDb, {
+            kind: 'host-desired-objects',
+            mutation: {
+              kind: 'withdraw-core-sandbox-allocation',
+              targetId: target.targetId,
+              createRequestId: submittedAllocationSpec.createRequestId,
             },
-            {
-              originalKey: {
-                kind: 'host-desired-object',
-                scope: target.targetId,
-                key: `withdraw-allocation:${submittedAllocationSpec.createRequestId}`,
-              },
-            }
-          );
+          });
         }
         if (provedNotCommitted) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
@@ -6972,24 +6962,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
         let cleanupProved = false;
         try {
-          const withdrawnJson = await publishCoreJournal(
-            this.coreDb,
-            {
-              kind: 'host-desired-objects',
-              mutation: {
-                kind: 'withdraw-core-sandbox-allocation',
-                targetId: target.targetId,
-                createRequestId: submittedAllocationSpec.createRequestId,
-              },
+          const withdrawnJson = await publishCoreJournal(this.coreDb, {
+            kind: 'host-desired-objects',
+            mutation: {
+              kind: 'withdraw-core-sandbox-allocation',
+              targetId: target.targetId,
+              createRequestId: submittedAllocationSpec.createRequestId,
             },
-            {
-              originalKey: {
-                kind: 'host-desired-object',
-                scope: target.targetId,
-                key: `withdraw-allocation:${submittedAllocationSpec.createRequestId}`,
-              },
-            }
-          );
+          });
           if (withdrawnJson) {
             const parsed = JSON.parse(withdrawnJson) as { readonly want?: unknown };
             cleanupProved = parsed.want === 'forget';

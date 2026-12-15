@@ -3,7 +3,12 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { StageCommitOutcome } from './core-write-decision-word.js';
 import type { CoreWriteFinalAckKind } from './core-write-final-ack.js';
-import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import {
+  type CoreWriteOriginalKey,
+  type CoreWriteReadbackEvidence,
+  formatCoreWriteReceiptKey,
+  sameCoreWriteOriginalKey as originalKeysEqual,
+} from './core-write-original-key.js';
 
 /**
  * Internal verb scope stored in `idempotency_requests.command_name` for deciding write receipts
@@ -321,10 +326,6 @@ export function acknowledgeDecidingReceiptsInTx(
     `).changes;
   }
   return updated;
-}
-
-function originalKeysEqual(a: CoreWriteOriginalKey, b: CoreWriteOriginalKey): boolean {
-  return a.kind === b.kind && a.scope === b.scope && a.key === b.key;
 }
 
 /** Reads an existing deciding receipt row from the database's existing receipt owner without requiring a write transaction. */

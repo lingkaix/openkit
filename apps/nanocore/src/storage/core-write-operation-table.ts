@@ -241,6 +241,71 @@ export interface CoreWriteEntryWrapper {
   ): FrozenEntryEnvelope<Op>;
 }
 
+/**
+ * A-7: the receipt address of a desired-object mutation. Admission, advance and Sync use disjoint domains, so an advance
+ * can never occupy an admission receipt and a caller cannot choose the domain. Main and the worker call this one function.
+ */
+export function deriveDesiredObjectOriginalKey(
+  mutation: ControlNanoHostDesiredObjectsInput
+): CoreWriteOriginalKey {
+  switch (mutation.kind) {
+    case 'upsert':
+      return mutation.object.want === 'run'
+        ? { kind: 'host-desired-object', scope: mutation.targetId, key: mutation.object.id }
+        : {
+            kind: 'host-desired-object-advance',
+            scope: mutation.targetId,
+            key: JSON.stringify(['withdraw', mutation.object.id, mutation.object.want]),
+          };
+    case 'admit-sandbox-allocation':
+      return {
+        kind: 'host-desired-object',
+        scope: mutation.targetId,
+        key: mutation.spec.incarnationId,
+      };
+    case 'advance-want':
+      return {
+        kind: 'host-desired-object-advance',
+        scope: mutation.targetId,
+        key: JSON.stringify(['advance', mutation.objectId, mutation.advanceRequestId]),
+      };
+    case 'withdraw-core-sandbox-allocation':
+      return {
+        kind: 'host-desired-object-advance',
+        scope: mutation.targetId,
+        key: JSON.stringify(['allocation', mutation.createRequestId]),
+      };
+    case 'apply-sync':
+      return {
+        kind: 'revision',
+        scope: mutation.targetId,
+        key: `sync:${mutation.inventory.session.physicalEpoch}:${mutation.inventory.session.connectionGeneration}:${mutation.inventory.seq}`,
+      };
+  }
+}
+
+/** A-7: the operation-table receipt address of a command, when the table owns it. */
+export function deriveTableOriginalKey(
+  command: ControlWorkerCommand
+): CoreWriteOriginalKey | undefined {
+  if (command.operation === 'core-journal' && command.input.kind === 'host-desired-objects') {
+    return deriveDesiredObjectOriginalKey(command.input.mutation);
+  }
+  if (command.operation === 'nanohost-owner') {
+    const mutation = command.mutation;
+    if (mutation.kind === 'runtime-target-close') {
+      return { kind: 'transport-occurrence', scope: mutation.targetId, key: mutation.occurrenceId };
+    }
+    if (mutation.kind === 'runtime-target') {
+      const { input, occurrenceId } = mutation.input;
+      if (input.kind === 'allocate' || input.kind === 'close') {
+        return { kind: 'transport-occurrence', scope: input.targetId, key: occurrenceId };
+      }
+    }
+  }
+  return undefined;
+}
+
 function extractDirectTarget(mutation: unknown): string | null {
   if (mutation === null || typeof mutation !== 'object') return null;
   const record = mutation as Record<string, unknown>;
@@ -341,13 +406,88 @@ function workerControlPermission<
   };
 }
 
+/** One parsed close occurrence key (A-4). Allocation forms carry a generation only when the allocation had none to embed. */
+export type CloseOccurrence =
+  | {
+      readonly form: 'session-close' | 'session-fence' | 'disconnected';
+      readonly targetId: string;
+      readonly generation: number;
+      readonly id: string;
+    }
+  | {
+      readonly form: 'close-disconnected' | 'close-allocated';
+      readonly targetId: string;
+      readonly generation: number | null;
+      readonly id: string;
+    };
+
+const OCCURRENCE_PART = /^[^:]+$/;
+const OCCURRENCE_GENERATION = /^(0|[1-9]\d*)$/;
+
+/** Builds the transport allocation occurrence that an allocation close key embeds (A-4). */
+export function formatAllocationOccurrenceKey(
+  targetId: string,
+  id: string,
+  generation?: number
+): string {
+  return generation === undefined
+    ? `allocate:${targetId}:${id}`
+    : `allocate:${targetId}:${generation}:${id}`;
+}
+
+/** The one builder of close occurrence keys (A-4). */
+export function formatCloseOccurrenceKey(occurrence: CloseOccurrence): string {
+  switch (occurrence.form) {
+    case 'session-close':
+      return `session-close:${occurrence.targetId}:${occurrence.generation}:${occurrence.id}`;
+    case 'disconnected':
+      return `close-disconnected:${occurrence.targetId}:${occurrence.generation}:${occurrence.id}`;
+    case 'session-fence':
+      return `session-close:fence:${occurrence.targetId}:${occurrence.generation}:${occurrence.id}`;
+    case 'close-disconnected':
+    case 'close-allocated':
+      return `${occurrence.form}:${formatAllocationOccurrenceKey(
+        occurrence.targetId,
+        occurrence.id,
+        occurrence.generation ?? undefined
+      )}`;
+  }
+}
+
+/** The one parser of close occurrence keys (A-4). Any other shape is `null`, and the close is refused. */
+export function parseCloseOccurrenceKey(key: string): CloseOccurrence | null {
+  const parts = key.split(':');
+  if (!parts.every((part) => OCCURRENCE_PART.test(part))) return null;
+  const [head, ...rest] = parts;
+  if (head === 'session-close' || (head === 'close-disconnected' && rest[0] !== 'allocate')) {
+    const fenced = head === 'session-close' && rest[0] === 'fence';
+    const tail = fenced ? rest.slice(1) : rest;
+    if (tail.length !== 3 || !OCCURRENCE_GENERATION.test(tail[1]!)) return null;
+    return {
+      form:
+        head === 'close-disconnected' ? 'disconnected' : fenced ? 'session-fence' : 'session-close',
+      targetId: tail[0]!,
+      generation: Number(tail[1]),
+      id: tail[2]!,
+    };
+  }
+  if ((head === 'close-disconnected' || head === 'close-allocated') && rest[0] === 'allocate') {
+    const tail = rest.slice(1);
+    if (tail.length === 2)
+      return { form: head, targetId: tail[0]!, generation: null, id: tail[1]! };
+    if (tail.length === 3 && OCCURRENCE_GENERATION.test(tail[1]!))
+      return { form: head, targetId: tail[0]!, generation: Number(tail[1]), id: tail[2]! };
+  }
+  return null;
+}
+
 function originalConnectionClosePermission<
   K extends CoreWriteMutationKey,
 >(): CoreWritePermissionDefinition<K> {
   return {
     permissionKind: 'original-connection-close',
     selectTarget: (mutation) => extractDirectTarget(mutation),
-    evaluate: ({ extractedTargetId, originalKey, closeIdentity }) => {
+    evaluate: ({ extractedTargetId, originalKey, closeIdentity, expectedTenure }) => {
       if (!closeIdentity) {
         return {
           ok: false,
@@ -357,7 +497,10 @@ function originalConnectionClosePermission<
       }
       if (
         closeIdentity.originalOccurrenceKey.length === 0 ||
-        !Number.isInteger(closeIdentity.closedGeneration)
+        !Number.isSafeInteger(closeIdentity.closedGeneration) ||
+        closeIdentity.closedGeneration < 0 ||
+        (expectedTenure !== null &&
+          expectedTenure.connectionGeneration !== closeIdentity.closedGeneration)
       ) {
         return {
           ok: false,
@@ -367,14 +510,27 @@ function originalConnectionClosePermission<
         };
       }
       if (
-        extractedTargetId !== null &&
-        originalKey.kind === 'transport-occurrence' &&
+        extractedTargetId === null ||
+        originalKey.kind !== 'transport-occurrence' ||
+        originalKey.key !== closeIdentity.originalOccurrenceKey ||
         originalKey.scope !== extractedTargetId
       ) {
         return {
           ok: false,
           code: 'close_occurrence_mismatch',
           reason: `Close occurrence scope (${originalKey.scope}) does not match target (${extractedTargetId}).`,
+        };
+      }
+      const parsed = parseCloseOccurrenceKey(closeIdentity.originalOccurrenceKey);
+      if (
+        parsed === null ||
+        parsed.targetId !== extractedTargetId ||
+        (parsed.generation !== null && parsed.generation !== closeIdentity.closedGeneration)
+      ) {
+        return {
+          ok: false,
+          code: 'close_occurrence_mismatch',
+          reason: 'Close occurrence key does not name this target and generation.',
         };
       }
       return { ok: true };

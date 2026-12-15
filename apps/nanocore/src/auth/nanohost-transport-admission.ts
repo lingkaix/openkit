@@ -13,7 +13,12 @@ import {
 } from '../runtime/nanohost-runtime-target.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { ExactCloseIdentity, StorageResult } from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs, projectOutcomeForRoute } from '../storage/core-write-ports.js';
+import {
+  deadlineFromTimeoutMs,
+  formatAllocationOccurrenceKey,
+  formatCloseOccurrenceKey,
+  projectOutcomeForRoute,
+} from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -112,7 +117,8 @@ type TransportAdmissionStorage = {
     connection: Http2Session
   ): Promise<{
     readonly target: NanoHostRuntimeTargetRecord;
-    readonly occurrenceKey?: string;
+    /** The allocation occurrence id that its close keys embed (A-4). */
+    readonly allocationId?: string;
     closeDisconnected?(
       authoritativeGeneration: number | null,
       closeIdentity?: ExactCloseIdentity
@@ -234,7 +240,8 @@ export async function admitNativeNanoHostTransportConnection(
             );
             if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
           }
-          const occurrenceKey = `allocate:${target.targetId}:${randomUUID()}`;
+          const allocationId = randomUUID();
+          const occurrenceKey = formatAllocationOccurrenceKey(target.targetId, allocationId);
           const allocToken = barrier?.beginPublication(
             target.targetId,
             occurrenceKey,
@@ -256,18 +263,24 @@ export async function admitNativeNanoHostTransportConnection(
             const allocated = await owner.allocateTransportConnection(
               storage.kernel,
               { ...target, kind: 'allocate' },
-              connection
+              connection,
+              allocationId
             );
             return {
               target: allocated.target,
-              occurrenceKey,
+              allocationId,
               finishAllocationPublication: () => {
                 tracker.releaseOwnAllocToken(allocated.target.connectionGeneration);
               },
               closeDisconnected: async (authoritativeGeneration, closeIdentity) => {
                 tracker.releaseOwnAllocToken(allocated.target.connectionGeneration);
                 const identity: ExactCloseIdentity = closeIdentity ?? {
-                  originalOccurrenceKey: `close-disconnected:${occurrenceKey}`,
+                  originalOccurrenceKey: formatCloseOccurrenceKey({
+                    form: 'close-disconnected',
+                    targetId: target.targetId,
+                    generation: null,
+                    id: allocationId,
+                  }),
                   closedGeneration: allocated.target.connectionGeneration,
                   observedAuthorityGeneration: authoritativeGeneration,
                   entry: 'close-disconnected',
@@ -322,7 +335,12 @@ export async function admitNativeNanoHostTransportConnection(
         async close(target, closeIdentity) {
           tracker.releaseOwnAllocToken(target.closedGeneration);
           const identity: ExactCloseIdentity = closeIdentity ?? {
-            originalOccurrenceKey: `session-close:${target.targetId}:${target.closedGeneration}:${randomUUID()}`,
+            originalOccurrenceKey: formatCloseOccurrenceKey({
+              form: 'session-close',
+              targetId: target.targetId,
+              generation: target.closedGeneration,
+              id: randomUUID(),
+            }),
             closedGeneration: target.closedGeneration,
             observedAuthorityGeneration: target.authoritativeGeneration,
             entry: 'session-close',
@@ -442,7 +460,7 @@ async function admitTransportConnection(
   return getControlStoreWorkerClient().runOperation(async () => {
     const targetId = request.targetId?.trim() || verified.ownerNanoHostIdentityId;
     const observedAt = (request.now ?? new Date()).toISOString();
-    const { target, occurrenceKey, closeDisconnected, finishAllocationPublication } =
+    const { target, allocationId, closeDisconnected, finishAllocationPublication } =
       await storage.allocate(
         {
           deploymentId: verified.deploymentId,
@@ -452,14 +470,16 @@ async function admitTransportConnection(
         },
         connection
       );
-    const allocationOccurrenceKey =
-      occurrenceKey ?? `allocate:${targetId}:${target.connectionGeneration}:${randomUUID()}`;
+    const allocation =
+      allocationId !== undefined
+        ? { targetId, generation: null, id: allocationId }
+        : { targetId, generation: target.connectionGeneration, id: randomUUID() };
     const authoritativeGeneration = () =>
       authority.authoritativeGeneration(verified.ownerNanoHostIdentityId);
     const closeAllocated = () => {
       const observedAuthorityGeneration = authoritativeGeneration();
       const closeIdentity: ExactCloseIdentity = {
-        originalOccurrenceKey: `close-allocated:${allocationOccurrenceKey}`,
+        originalOccurrenceKey: formatCloseOccurrenceKey({ form: 'close-allocated', ...allocation }),
         closedGeneration: target.connectionGeneration,
         observedAuthorityGeneration,
         entry: 'session-close',
@@ -478,7 +498,10 @@ async function admitTransportConnection(
     const closePhysicalAllocation = () => {
       const observedAuthorityGeneration = authoritativeGeneration();
       const closeIdentity: ExactCloseIdentity = {
-        originalOccurrenceKey: `close-disconnected:${allocationOccurrenceKey}`,
+        originalOccurrenceKey: formatCloseOccurrenceKey({
+          form: 'close-disconnected',
+          ...allocation,
+        }),
         closedGeneration: target.connectionGeneration,
         observedAuthorityGeneration,
         entry: 'close-disconnected',
@@ -535,7 +558,12 @@ async function admitTransportConnection(
         const closeIdentity: ExactCloseIdentity = {
           originalOccurrenceKey:
             closed.originalOccurrenceKey ??
-            `session-close:${targetId}:${closed.closedGeneration}:${randomUUID()}`,
+            formatCloseOccurrenceKey({
+              form: 'session-close',
+              targetId,
+              generation: closed.closedGeneration,
+              id: randomUUID(),
+            }),
           closedGeneration: closed.closedGeneration,
           observedAuthorityGeneration: closed.authoritativeGeneration,
           entry: 'session-close',

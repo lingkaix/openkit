@@ -8,7 +8,7 @@ import type {
   TargetPublicationBarrier,
   TargetPublicationToken,
 } from '../storage/core-write-ports.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-ports.js';
+import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type {
@@ -195,7 +195,12 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
   ): string => {
     const originalOccurrenceKey =
       record.closeOccurrenceKey ??
-      `${entry}:${record.targetId}:${record.connectionGeneration}:${record.connectionId}`;
+      formatCloseOccurrenceKey({
+        form: entry === 'session-close' ? 'session-close' : 'disconnected',
+        targetId: record.targetId,
+        generation: record.connectionGeneration,
+        id: record.connectionId,
+      });
     record.closeOccurrenceKey = originalOccurrenceKey;
     if (!record.revokedSynchronously) {
       record.revokedSynchronously = true;
