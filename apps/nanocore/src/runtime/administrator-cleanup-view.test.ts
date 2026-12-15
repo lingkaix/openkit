@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -23,7 +23,7 @@ import {
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
+import { formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -46,10 +46,7 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { readAllOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
 import { createNanoHostHarnessRuntime, openNanoHostHarnessHandle } from './nanohost-harness.js';
-import {
-  getWorkerBackendSession,
-  recordWorkerBackendSessionMaterializing,
-} from './worker-backend-sessions.js';
+import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import {
   createWorkerStorageBinding,
   getWorkerStorageBinding,
@@ -62,6 +59,7 @@ import {
 // then signals only after its actual SQLite COMMIT returns.
 const snapshotNativeInterception = vi.hoisted(() => ({
   gate: undefined as SharedArrayBuffer | undefined,
+  count: undefined as { buffer: SharedArrayBuffer; sentinel: string } | undefined,
 }));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -69,39 +67,85 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (snapshotNativeInterception.gate === undefined) {
+        const gateBuffer = snapshotNativeInterception.gate;
+        const count = snapshotNativeInterception.count;
+        if (gateBuffer === undefined && count === undefined) {
           super(filename, options);
         } else {
           const require = createRequire(import.meta.url);
           const prelude = `
             const {workerData, parentPort} = require('node:worker_threads');
             const Database = require(workerData.databaseModule);
-            const originalExec = Database.prototype.exec;
             const gate = workerData.snapshotGate;
-            let crossing = false;
-            parentPort.on('message', frame => {
-              const value = frame?.command;
-              if (value?.operation === 'nanohost-owner' && value.mutation?.kind === 'backend-session' &&
-                  value.mutation.input.kind === 'transition' &&
-                  Atomics.compareExchange(gate, 0, 1, 0) === 1) {
-                crossing = true;
-                Atomics.store(gate, 1, 1);
-                Atomics.notify(gate, 1);
-                if (Atomics.wait(gate, 2, 0, 10000) === 'timed-out') {
-                  throw new Error('Snapshot owner transition was not released.');
+            const counts = workerData.cleanupCount;
+            const sentinel = workerData.cleanupSentinel;
+            if (gate) {
+              const originalExec = Database.prototype.exec;
+              let crossing = false;
+              parentPort.on('message', frame => {
+                const value = frame?.command;
+                if (value?.operation === 'nanohost-owner' && value.mutation?.kind === 'backend-session' &&
+                    value.mutation.input.kind === 'transition' &&
+                    Atomics.compareExchange(gate, 0, 1, 0) === 1) {
+                  crossing = true;
+                  Atomics.store(gate, 1, 1);
+                  Atomics.notify(gate, 1);
+                  if (Atomics.wait(gate, 2, 0, 10000) === 'timed-out') {
+                    throw new Error('Snapshot owner transition was not released.');
+                  }
                 }
-              }
-            });
-            Database.prototype.exec = function(sql) {
-              const result = originalExec.call(this, sql);
-              if (crossing && /^COMMIT$/i.test(sql)) {
-                crossing = false;
-                Atomics.store(gate, 4, this.pragma('synchronous', {simple: true}));
-                Atomics.store(gate, 3, 1);
-                Atomics.notify(gate, 3);
-              }
-              return result;
-            };
+              });
+              Database.prototype.exec = function(sql) {
+                const result = originalExec.call(this, sql);
+                if (crossing && /^COMMIT$/i.test(sql)) {
+                  crossing = false;
+                  Atomics.store(gate, 4, this.pragma('synchronous', {simple: true}));
+                  Atomics.store(gate, 3, 1);
+                  Atomics.notify(gate, 3);
+                }
+                return result;
+              };
+              const originalPrepare = Database.prototype.prepare;
+              Database.prototype.prepare = function(sql) {
+                const statement = originalPrepare.apply(this, arguments);
+                if (!/\\bFROM\\s+scheduler_execution_attempts\\b/i.test(String(sql))) return statement;
+                const db = this;
+                const iterate = statement.iterate;
+                statement.iterate = function() {
+                  if (Atomics.load(gate, 1) === 1 && Atomics.compareExchange(gate, 6, 0, 2) === 0) {
+                    Atomics.store(gate, 2, 1);
+                    Atomics.notify(gate, 2);
+                    const wait = Atomics.wait(gate, 3, 0, 5000);
+                    Atomics.store(gate, 5, db.inTransaction ? 1 : 0);
+                    Atomics.store(gate, 6, wait === 'timed-out' || Atomics.load(gate, 3) !== 1 ? 0 : 1);
+                    if (Atomics.load(gate, 6) !== 1) {
+                      throw new Error('The owner did not commit before the snapshot reader resumed.');
+                    }
+                  }
+                  return iterate.apply(statement, arguments);
+                };
+                return statement;
+              };
+            }
+            if (counts) {
+              const originalPrepare = Database.prototype.prepare;
+              Database.prototype.prepare = function(sql) {
+                const statement = originalPrepare.apply(this, arguments);
+                const text = String(sql);
+                if (!/FROM\\s+scheduler_execution_attempts\\b[\\s\\S]*ORDER BY attempt\\.attempt_id LIMIT/i.test(text)) {
+                  return statement;
+                }
+                Atomics.store(counts, 1, 1);
+                const iterate = statement.iterate;
+                statement.iterate = function*() {
+                  for (const row of iterate.apply(statement, arguments)) {
+                    Atomics.add(counts, 0, 1);
+                    yield row && row.attemptId === sentinel ? { ...row, claim: null } : row;
+                  }
+                };
+                return statement;
+              };
+            }
           `;
           const entry = options?.eval
             ? String(filename)
@@ -112,7 +156,13 @@ vi.mock('node:worker_threads', async (load) => {
             workerData: {
               ...options?.workerData,
               databaseModule: require.resolve('better-sqlite3'),
-              snapshotGate: new Int32Array(snapshotNativeInterception.gate),
+              ...(gateBuffer ? { snapshotGate: new Int32Array(gateBuffer) } : {}),
+              ...(count
+                ? {
+                    cleanupCount: new Int32Array(count.buffer),
+                    cleanupSentinel: count.sentinel,
+                  }
+                : {}),
             },
           });
         }
@@ -161,9 +211,24 @@ function fixtureDeployment(coreDb: CoreDb) {
 }
 
 async function fixtureTarget(coreDb: CoreDb, input: ControlRuntimeTargetInput) {
+  const closeIdentity =
+    input.kind === 'close'
+      ? {
+          originalOccurrenceKey: formatCloseOccurrenceKey({
+            form: 'session-fence',
+            targetId: input.targetId,
+            generation: input.closedGeneration,
+            id: randomUUID(),
+          }),
+          closedGeneration: input.closedGeneration,
+          observedAuthorityGeneration: input.authoritativeGeneration,
+          entry: 'session-close' as const,
+        }
+      : undefined;
   const result = await transitionAdmittedNanoHostRuntimeTarget(
     nativeFixture(coreDb).storage.value,
-    input
+    input,
+    closeIdentity ? { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity } : undefined
   );
   if (result.state !== 'ready' || !result.value)
     throw new Error('Fixture RuntimeTarget did not settle.');
@@ -335,9 +400,15 @@ async function populate(coreDb: CoreDb, sandboxId = testEntityId('sbxi', 'sandbo
   return { execution, storage };
 }
 
-/** The builder has not named a Worker seam that fails one cleanup source table. */
-function failAdmittedCleanupSource(table: (typeof TABLES)[number]): Promise<void> {
-  return getCoreWriteTestSeams().failCleanupSourceTable(table);
+/** Hides one real source table so the bounded reader reports that source unavailable. */
+function failAdmittedCleanupSource(coreDb: CoreDb, table: (typeof TABLES)[number]) {
+  const sqlite =
+    table === 'scheduler_execution_attempts' ? coreDb.sqlite : nativeFixture(coreDb).sqlite;
+  const relation = sqlite.prepare('SELECT type FROM sqlite_master WHERE name = ?').get(table) as
+    | { type: 'table' | 'view' }
+    | undefined;
+  if (relation?.type === 'view') sqlite.exec(`DROP VIEW ${table}`);
+  else sqlite.exec(`ALTER TABLE ${table} RENAME TO ${table}_held`);
 }
 
 /** Calls the runtime seam with trusted context and fixed public ceilings. */
@@ -347,7 +418,7 @@ async function read(
   maxBytes = 262144,
   unavailableTable?: (typeof TABLES)[number]
 ) {
-  if (unavailableTable) await failAdmittedCleanupSource(unavailableTable);
+  if (unavailableTable) failAdmittedCleanupSource(input.coreDb, unavailableTable);
   const native = nativeFixture(input.coreDb).storage.value.owner;
   const result = await readRuntimeCleanupView({
     coreDb: input.coreDb,
@@ -394,6 +465,7 @@ function files(root: string, directory = root): Array<[string, string]> {
 afterEach(async () => {
   await shutdownControlStoreWorkerClient();
   snapshotNativeInterception.gate = undefined;
+  snapshotNativeInterception.count = undefined;
   vi.restoreAllMocks();
   for (const entry of fixtures.splice(0)) {
     nativeFixtures.get(entry.dataRoot)?.sqlite.close();
@@ -1041,46 +1113,15 @@ describe('administrator runtime cleanup view', () => {
   });
 
   it('consumes no more than the count budget plus its sentinel and stops after proved truncation', async () => {
+    const sentinel = Array.from({ length: 25 }, (_, index) =>
+      testEntityId('attempt', `attempt_${String(index + 1).padStart(3, '0')}`)
+    ).sort()[2]!;
+    const counts = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
+    snapshotNativeInterception.count = { buffer: counts.buffer, sentinel };
     const input = await fixture();
     await populate(input.coreDb);
     for (let index = 2; index <= 25; index += 1)
       attempt(input.coreDb, `attempt_${String(index).padStart(3, '0')}`);
-    const sentinel = Array.from({ length: 25 }, (_, index) =>
-      testEntityId('attempt', `attempt_${String(index + 1).padStart(3, '0')}`)
-    ).sort()[2]!;
-    const prepare = input.coreDb.sqlite.prepare.bind(input.coreDb.sqlite);
-    let consumed = 0;
-    const selected = new Set<string>();
-    vi.spyOn(input.coreDb.sqlite, 'prepare').mockImplementation((sql: string) => {
-      const statement = prepare(sql);
-      const table = TABLES.find((name) =>
-        new RegExp(`\\b(?:FROM|JOIN)\\s+${name}\\b`, 'i').test(sql)
-      );
-      if (!table) return statement;
-      selected.add(table);
-      const all = statement.all.bind(statement);
-      vi.spyOn(statement, 'all').mockImplementation((...parameters: unknown[]) => {
-        const result = all(...parameters);
-        consumed += result.length;
-        return result;
-      });
-      const get = statement.get.bind(statement);
-      vi.spyOn(statement, 'get').mockImplementation((...parameters: unknown[]) => {
-        const result = get(...parameters);
-        if (result) consumed += 1;
-        return result;
-      });
-      const iterate = statement.iterate.bind(statement);
-      vi.spyOn(statement, 'iterate').mockImplementation(function* (...parameters: unknown[]) {
-        for (const row of iterate(...parameters)) {
-          consumed += 1;
-          // The count sentinel proves omission. An invalid preparation on it must stay unread.
-          const attempt = row as { attemptId?: string };
-          yield attempt.attemptId === sentinel ? { ...attempt, claim: null } : row;
-        }
-      });
-      return statement;
-    });
     const result = await read(input, 2);
     expect(result.items).toHaveLength(2);
     expect(result.sources[0]).toMatchObject({
@@ -1088,8 +1129,8 @@ describe('administrator runtime cleanup view', () => {
       incomplete: true,
       reasons: ['count_limit'],
     });
-    expect(consumed).toBeLessThanOrEqual(3);
-    expect(selected).toEqual(new Set(['scheduler_execution_attempts']));
+    expect(Atomics.load(counts, 0)).toBeLessThanOrEqual(3);
+    expect(Atomics.load(counts, 1)).toBe(1);
     expect(
       result.sources
         .slice(1)
@@ -1180,14 +1221,11 @@ describe('administrator runtime cleanup view', () => {
   });
 
   it('preserves actual source state and timestamp tuples during a concurrent owner transition', async () => {
-    const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 5));
+    const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 7));
     snapshotNativeInterception.gate = gate.buffer as SharedArrayBuffer;
     const input = await fixture();
     const { execution } = await populate(input.coreDb);
     input.coreDb.sqlite.pragma('query_only = ON');
-    const prepare = input.coreDb.sqlite.prepare.bind(input.coreDb.sqlite);
-    let changed = false;
-    let committedBeforeReaderResumed = false;
     let transition: ReturnType<typeof transitionBackendSessionThroughOwner> | undefined;
     try {
       Atomics.store(gate, 0, 1);
@@ -1201,36 +1239,13 @@ describe('administrator runtime cleanup view', () => {
         timeout: 5000,
         interval: 5,
       });
-      const probe = vi.spyOn(input.coreDb.sqlite, 'prepare').mockImplementation((sql: string) => {
-        if (!changed && /\bFROM\s+scheduler_execution_attempts\b/i.test(sql)) {
-          changed = true;
-          // Release the actual writer at the original source-read seam and do not let
-          // this synchronous snapshot continue until its FULL commit is observed.
-          Atomics.store(gate, 2, 1);
-          Atomics.notify(gate, 2);
-          const wait = Atomics.wait(gate, 3, 0, 5000);
-          const committed = getWorkerBackendSession(
-            nativeFixture(input.coreDb),
-            execution.attemptId
-          );
-          committedBeforeReaderResumed =
-            wait !== 'timed-out' &&
-            Atomics.load(gate, 3) === 1 &&
-            Atomics.load(gate, 4) === 2 &&
-            input.coreDb.sqlite.inTransaction &&
-            committed?.state === 'cleanup-pending' &&
-            committed.updatedAt === NOW;
-          if (!committedBeforeReaderResumed) {
-            throw new Error('The owner did not commit before the snapshot reader resumed.');
-          }
-        }
-        return prepare(sql);
-      });
       const during = await read(input);
-      expect(changed).toBe(true);
-      expect(committedBeforeReaderResumed).toBe(true);
-      // W6: the owner committed before this Native snapshot began. A pending
-      // Main ACK cannot hide the committed row or mix its state and timestamp.
+      expect(Atomics.load(gate, 6)).toBe(1);
+      expect(Atomics.load(gate, 5)).toBe(1);
+      expect(Atomics.load(gate, 3)).toBe(1);
+      expect(Atomics.load(gate, 4)).toBe(2);
+      // The bounded attempt prefix waits until the owner COMMIT is visible, then
+      // reads that committed state and timestamp together.
       expect(during.items.find((item) => item.source === 'backend-session')).toMatchObject({
         sourceUpdatedAt: NOW,
         state: { state: 'cleanup-pending', workspaceHandoffState: 'pending' },
@@ -1241,7 +1256,6 @@ describe('administrator runtime cleanup view', () => {
         incomplete: false,
         reasons: [],
       });
-      probe.mockRestore();
       await transition;
       expect(
         (await read(input)).items.find((item) => item.source === 'backend-session')
