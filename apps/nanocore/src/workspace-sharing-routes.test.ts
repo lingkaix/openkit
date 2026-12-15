@@ -475,7 +475,7 @@ describe('Workspace sharing routes', () => {
         userId: inviteeId,
         sessionId: session!.id,
       };
-      const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+      const freeze = await getControlStoreWorkerClient().tryFreezeWorkspace(
         fixture.coreDb.dataRoot,
         fixture.workspaceId,
         () => []

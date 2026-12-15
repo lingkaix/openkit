@@ -1168,7 +1168,7 @@ it('W5/S12 rejects the original archive reference after a new freeze on the same
         .get(f.workspaceId);
     const before = registry();
     expect(before).toMatchObject({ lifecycle_state: 'archived' });
-    const successor = client.tryFreezeWorkspace(f.dataRoot, f.workspaceId, () => []);
+    const successor = await client.tryFreezeWorkspace(f.dataRoot, f.workspaceId, () => []);
     if (successor.status !== 'frozen') throw new Error('Expected a new Workspace freeze.');
     try {
       await expect(client.write(...archive)).rejects.toMatchObject({
