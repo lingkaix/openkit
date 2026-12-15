@@ -6417,12 +6417,6 @@ function flush(owner: OwnedDatabase): void {
         onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
-        bodyStarted = true;
-        if (isRefusalAudit) {
-          apply(sqlite, [request.protocolAudit!]);
-          return refusal!;
-        }
-        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
         enforceWorkspaceLifecycleInTxHelper(
           owner,
           request,
@@ -6440,6 +6434,12 @@ function flush(owner: OwnedDatabase): void {
             throw new ControlProductPreconditionError();
           }
         );
+        bodyStarted = true;
+        if (isRefusalAudit) {
+          apply(sqlite, [request.protocolAudit!]);
+          return refusal!;
+        }
+        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
         const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
           isRefusalAudit || isPumpOutbox
             ? null
@@ -7199,25 +7199,23 @@ function maintainDatabase(
           sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
           return;
         }
-        if (request.requireWorkspaceArchiving) {
-          enforceWorkspaceLifecycleInTxHelper(
-            owner,
-            request,
-            (dataRoot, workspaceId) => {
-              const corePath = coreDbPath(dataRoot);
-              if (!existsSync(corePath)) return undefined;
-              const core = openCurrentPeerRead(corePath);
-              try {
-                return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
-              } finally {
-                core.close();
-              }
-            },
-            () => {
-              throw new PreconditionError();
+        enforceWorkspaceLifecycleInTxHelper(
+          owner,
+          request,
+          (dataRoot, workspaceId) => {
+            const corePath = coreDbPath(dataRoot);
+            if (!existsSync(corePath)) return undefined;
+            const core = openCurrentPeerRead(corePath);
+            try {
+              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+            } finally {
+              core.close();
             }
-          );
-        }
+          },
+          () => {
+            throw new PreconditionError();
+          }
+        );
         if (request.truncate) {
           if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
           workLifecycleOwner.drainWorkspaceAgents(owner.sqlite, owner.scopeDb.workspaceId);
