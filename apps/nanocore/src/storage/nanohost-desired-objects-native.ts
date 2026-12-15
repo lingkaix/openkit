@@ -3794,6 +3794,25 @@ function reconcileNativeHandoffOutboxInner(
           }
         : {}),
     };
+    // B-F12 (UB15 / R10): Core completion of a `sandbox-runtime` handoff ALWAYS requires
+    // verified committed Native stop evidence matching THIS Sandbox's exact binding; if an open
+    // Core idle-delete step still exists, settle it only AFTER Native verification passes.
+    const nativeVerified =
+      obligationHooks?.verifyNativeHandoffReceipt?.({
+        targetId: input.targetId,
+        objectId: input.objectId,
+        handoffKind: input.handoffKind,
+        originalKey,
+        resultDigest,
+        meta: {
+          ...baseMeta,
+          deleteRequestId,
+          ...(parsedSpec.success ? { sandboxBindingRef: parsedSpec.data.sandboxBindingRef } : {}),
+        },
+      }) === true;
+    if (!nativeVerified) {
+      return null;
+    }
     const hasOpenIdleDelete =
       obligationHooks !== undefined &&
       obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope);
@@ -3814,23 +3833,6 @@ function reconcileNativeHandoffOutboxInner(
         }
       }
       if (!coreIdleDeleteSettled) {
-        return null;
-      }
-    } else {
-      const nativeVerified =
-        obligationHooks?.verifyNativeHandoffReceipt?.({
-          targetId: input.targetId,
-          objectId: input.objectId,
-          handoffKind: input.handoffKind,
-          originalKey,
-          resultDigest,
-          meta: {
-            ...baseMeta,
-            deleteRequestId,
-            ...(parsedSpec.success ? { sandboxBindingRef: parsedSpec.data.sandboxBindingRef } : {}),
-          },
-        }) === true;
-      if (!nativeVerified) {
         return null;
       }
     }
