@@ -284,6 +284,11 @@ export function createRealBackedModeledNanoHostExchange(
   let connectionGeneration = shared?.connectionGeneration ?? 1;
   const sessionReceiptStoreId = shared?.receiptStoreId ?? MODELED_RECEIPT_STORE_ID;
   let syncSeq = 0;
+  let receivedSyncReply: {
+    readonly targetId: string;
+    readonly epoch: string;
+    readonly revision: number;
+  } | null = null;
   if (shared) allocatedTargets.add(shared.targetId);
 
   const setSessionEpoch = (epoch: string, pin: boolean) => {
@@ -512,6 +517,14 @@ export function createRealBackedModeledNanoHostExchange(
       syncSeq += 1;
       seq = syncSeq;
     }
+    // Core accepts appliedRevision only up to the revision it sent in a Sync reply
+    // for this Epoch. The first report in an Epoch has received nothing, so it is 0.
+    const appliedRevision =
+      receivedSyncReply !== null &&
+      receivedSyncReply.targetId === targetId &&
+      receivedSyncReply.epoch === activePhysicalEpoch
+        ? receivedSyncReply.revision
+        : 0;
     const inventory = {
       schemaVersion: 1 as const,
       session: {
@@ -520,11 +533,19 @@ export function createRealBackedModeledNanoHostExchange(
         receiptStoreId: sessionReceiptStoreId,
       },
       seq,
-      appliedRevision: desired.revision,
+      appliedRevision,
       health: { status: 'healthy' as const, ownerReviewLagMs: 0 },
       objects: [...byId.values()],
     };
-    await realExchange.exchange(physicalConnection, Buffer.from(JSON.stringify(inventory)));
+    const reply = await realExchange.exchange(
+      physicalConnection,
+      Buffer.from(JSON.stringify(inventory))
+    );
+    receivedSyncReply = {
+      targetId,
+      epoch: reply.session.physicalEpoch,
+      revision: reply.revision,
+    };
   };
 
   const gateOptional = async (request: {
