@@ -25,7 +25,8 @@ export function createServerRunHistory(input: {
         input.assertCurrent();
         const query = AssistantHistoryReadSchema.parse(raw);
         if (query.range.threadId !== input.turn.threadId) throw new Error('History unavailable.');
-        const turn = input.store.getServerTurnById(input.turn.id);
+        const turn = await input.store.getServerTurn(input.turn.threadId, input.turn.id);
+        input.assertCurrent();
         const all = turn.items.filter(
           (item) =>
             item.type !== 'context-summary' &&

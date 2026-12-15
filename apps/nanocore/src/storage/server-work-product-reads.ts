@@ -1,35 +1,49 @@
-import { join, resolve } from 'node:path';
-import {
-  bindServerWorkProductReadHandle,
-  type ControlStoreProductReadHandle,
-  isAdmittedServerWorkProductReader,
-} from './control-store-product-records.js';
+import { join } from 'node:path';
 import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { StorageResult } from './core-write-ports.js';
-import { serverStoragePath } from './db.js';
+import { serverStoragePath } from './fs-layout.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
-import { openServerOwnerReadDb } from './server-owner-bindings.js';
+import type { ServerThreadRecords, serverWorkProductQueries } from './server-thread-records.js';
 import { serverWorkUnavailable } from './server-work-command.js';
+import type { readStagedServerWork } from './server-work-intents.js';
 import type { NativeProductScope } from './workspace-file-records.js';
 
-/** Takes one query-only product reader from the acknowledged Server-work worker generation. */
-export async function openServerWorkProductReadHandle(
+type ProductQueries = typeof serverWorkProductQueries & {
+  'server-work.staged': typeof readStagedServerWork;
+};
+
+/** Boot records and named snapshots checked against the admitted owner on every read. */
+export interface ServerWorkProducts {
+  readonly dataRoot: string;
+  readonly records: ServerThreadRecords;
+  read<Name extends keyof ProductQueries>(
+    name: Name,
+    params: Parameters<ProductQueries[Name]> extends [unknown, ...infer Args] ? Args : never
+  ): Promise<ReturnType<ProductQueries[Name]>>;
+}
+
+/** Loads Server history once for file admission and Store initialization. No handle crosses Main. */
+export async function readServerWorkProducts(
   dataRoot: string,
-  worker?: ReturnType<typeof getControlStoreWorkerClient>
-): Promise<StorageResult<'server-work', ControlStoreProductReadHandle>> {
-  if (!worker) return { state: 'unavailable', owner: 'server-work', reason: 'disabled' };
+  worker: ReturnType<typeof getControlStoreWorkerClient>
+): Promise<StorageResult<'server-work', ServerWorkProducts>> {
   try {
-    const sqlite = await openServerOwnerReadDb(worker, dataRoot, 'server-work');
-    try {
-      const reader = bindServerWorkProductReadHandle(
-        serverStoragePath(dataRoot, 'server-work'),
-        sqlite
-      );
-      return { state: 'ready', value: reader };
-    } catch (error) {
-      if (sqlite.open) sqlite.close();
-      throw error;
-    }
+    const records = await worker.readServerWorkSnapshot(dataRoot, 'server-work.thread-records', [
+      dataRoot,
+    ]);
+    if (records.state !== 'ready') return records;
+    return {
+      state: 'ready',
+      value: {
+        dataRoot,
+        records: records.value,
+        async read(name, params) {
+          const result = await worker.readServerWorkSnapshot(dataRoot, name, params);
+          if (result.state !== 'ready') throw serverWorkUnavailable();
+          return result.value;
+        },
+      },
+    };
   } catch (error) {
     return {
       state: 'unavailable',
@@ -39,22 +53,11 @@ export async function openServerWorkProductReadHandle(
   }
 }
 
-/** Borrows the admitted reader and preserves the immutable Server content binding. */
-export function serverWorkProductScope(
-  dataRoot: string,
-  reader?: ControlStoreProductReadHandle
-): NativeProductScope & { readonly sqlite: ControlStoreProductReadHandle['sqlite'] } {
-  const path = serverStoragePath(dataRoot, 'server-work');
-  if (
-    !reader?.sqlite.open ||
-    !isAdmittedServerWorkProductReader(reader.sqlite) ||
-    resolve(reader.sqlite.name) !== resolve(path)
-  )
-    throw serverWorkUnavailable();
+/** Placement only. Server reads must supply the verified read worker's own connection. */
+export function serverWorkProductScope(dataRoot: string): NativeProductScope {
   return {
-    path,
+    path: serverStoragePath(dataRoot, 'server-work'),
     owner: { kind: 'server' },
-    sqlite: reader.sqlite,
     contentMount: {
       root: join(dataRoot, 'server', 'evidence', 'backend'),
       mount: 'backend-evidence',

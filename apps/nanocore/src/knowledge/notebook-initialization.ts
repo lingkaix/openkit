@@ -181,7 +181,9 @@ export function initializeNotebook(
 
 /** Publishes the two original User/Core Audit stages through their existing native scope owner. */
 export async function initializeNotebookNative(
-  input: Parameters<typeof prepareNotebookInitialization>[0],
+  input: Parameters<typeof prepareNotebookInitialization>[0] & {
+    readonly revalidateInfluence?: () => Promise<void>;
+  },
   store: Pick<NotebookPublicationDependencies['store'], 'commitScopedNotebookStage'>
 ): Promise<string> {
   if (input.owner.kind === 'workspace') throw new NotebookError('invalid_request');
@@ -193,12 +195,15 @@ export async function initializeNotebookNative(
   await store.commitScopedNotebookStage(
     db,
     { kind: 'audit', event: prepared.audits[0]! },
-    revalidate
+    revalidate,
+    input.revalidateInfluence
   );
   // The admission ACK can cross a current scope, Source or schema change before the first ref.
+  if (input.revalidateInfluence) await input.revalidateInfluence();
   revalidate();
   prepared.notebook.publishInitialRevision(prepared.revision);
   await store.commitScopedNotebookStage(db, { kind: 'audit', event: prepared.audits[1]! });
+  if (input.revalidateInfluence) await input.revalidateInfluence();
   revalidate();
   writeFileAtomic(
     join(input.notebookRoot, 'schema', 'scope-schema.yaml'),
