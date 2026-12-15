@@ -27,7 +27,6 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
-import { commandInputHash } from '../runtime/idempotent-command.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { prepareWorkerTurnJournalIntents } from '../runtime/worker-governance-turn-executor.js';
@@ -37,8 +36,7 @@ import {
 } from '../scheduler-records.js';
 import {
   openAdmittedTestNanoHost,
-  readAdmittedBackendSession,
-  readAdmittedNanoHostAggregate,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
@@ -80,8 +78,10 @@ import {
 } from './db.js';
 import { readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
-import { type NanoHostRecoveryLease, NanoHostRecoveryRefusal } from './nanohost-recovery-native.js';
+import {
+  type NanoHostRecoveryLease,
+  readNanoHostRecoveryLease,
+} from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
@@ -864,83 +864,11 @@ it('refuses a new valid same-Turn Item publication after Workspace retirement be
   ).toEqual(a.receipt);
 });
 
-/**
- * The admitted `nanohost.backend-session` snapshot is the session.
- * The route binding and recovery proof have no named snapshot, so they stay the committed row,
- * with the same grant cover, canonical proof, and missing-lease refusal as the retired callback.
- */
-async function admittedRecoveryLease(coreDb: CoreDb, lease: NanoHostRecoveryLease) {
-  const { grant, attempt } = lease;
-  if (
-    grant.attemptId !== attempt.attemptId ||
-    grant.turnId !== attempt.turnId ||
-    grant.operationId !== attempt.operationId ||
-    grant.inputRef !== attempt.inputRef ||
-    grant.bindingRef !== attempt.bindingRef ||
-    grant.deadline !== attempt.deadline ||
-    grant.backendId !== attempt.backendId
-  ) {
-    throw new Error('NanoHost recovery grant does not cover the original attempt.');
-  }
-  if (
-    grant.backendId !== 'nanohost' ||
-    grant.execution.owner.kind !== 'server' ||
-    grant.execution.executionId !== grant.attemptId ||
-    grant.deadline === null ||
-    grant.inputRef === null ||
-    grant.bindingRef === null ||
-    grant.operationId !==
-      commandInputHash({
-        attemptId: grant.attemptId,
-        inputRef: grant.inputRef,
-        operation: 'submit',
-      })
-  ) {
-    throw new NanoHostRecoveryRefusal('missing-lease');
-  }
-  const session = await readAdmittedBackendSession(coreDb, grant.attemptId);
-  if (
-    !session ||
-    session.workspaceId !== attempt.workspaceId ||
-    session.threadId !== attempt.threadId ||
-    session.launchId !== attempt.launchId ||
-    session.turnId !== grant.turnId ||
-    session.packageSnapshotId !== grant.inputRef ||
-    session.sandboxBindingRef !== grant.bindingRef
-  ) {
-    throw new NanoHostRecoveryRefusal('missing-lease');
-  }
-  if (!/^[A-Za-z0-9_:-]+$/.test(grant.attemptId)) {
-    throw new Error('NanoHost recovery attempt id is not a fixture id.');
-  }
-  const row = readAdmittedNanoHostAggregate<{ proof: string | null; route: string | null }>(
-    coreDb,
-    `SELECT worker_recovery_json AS proof, worker_route_binding_json AS route
-       FROM worker_backend_sessions WHERE attempt_id = '${grant.attemptId}'`
+/** One read-only transaction. The product rereads this lease; the case asserts its classification. */
+function admittedRecoveryLease(coreDb: CoreDb, lease: NanoHostRecoveryLease) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    sqlite.transaction(() => readNanoHostRecoveryLease(sqlite, lease))()
   );
-  if (typeof row?.route !== 'string' || canonicalJsonText(JSON.parse(row.route)) !== row.route) {
-    throw new NanoHostRecoveryRefusal('missing-lease');
-  }
-  const binding = JSON.parse(row.route) as {
-    operationId?: string;
-    generation?: string;
-    deadline?: string;
-  };
-  if (
-    binding.operationId !== grant.operationId ||
-    binding.generation !== grant.generation ||
-    binding.deadline !== grant.deadline
-  ) {
-    throw new NanoHostRecoveryRefusal('missing-lease');
-  }
-  if (typeof row.proof !== 'string') {
-    throw new Error('NanoHost recovery has no original liveness proof.');
-  }
-  const proof = NanoHostWorkerRecoveryState.parse(JSON.parse(row.proof));
-  if (canonicalJsonText(proof) !== row.proof) {
-    throw new Error('NanoHost recovery proof is invalid.');
-  }
-  return { session, proof };
 }
 
 async function prepareColdTerminalReleaseAttempt(prefix: string) {
@@ -1072,7 +1000,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
       sequence: consumeKey.sequence,
     },
   };
-  const session = (await admittedRecoveryLease(coreDb, lease)).session;
+  const session = admittedRecoveryLease(coreDb, lease).session;
   const cleanupDraft = occurrence('w1-cleanup', 'inspect-cleanup', 'worker.inspect-cleanup');
   const cleanupStep = {
     ...cleanupDraft,
@@ -1167,7 +1095,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     },
     { kind: 'finish-cleanup' as const },
   ]) {
-    const current = await admittedRecoveryLease(coreDb, closingLease);
+    const current = admittedRecoveryLease(coreDb, closingLease);
     expect(
       (
         await native.value.owner.classifyRecovery({
