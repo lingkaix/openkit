@@ -20,23 +20,103 @@ import {
   listSchedulerAdmissionEntriesForWorkspace,
   readSchedulerAdmissionPagesForWorkspace,
 } from '../scheduler-records.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { StoredTurnV1Schema } from '../storage/retained-work-metadata-v1.js';
 import {
   nativeProductMetadataScope,
   readNativeProductPages,
 } from '../storage/workspace-file-records.js';
-
 import {
+  createWorkerContextPackageAuthorityReader,
   createWorkerContextPackageAuthorityStepReader,
-  readCurrentWorkerContextTrace,
-  withWorkerContextHandoffs,
+  type HandoffRead,
+  type WorkerContextPackageAuthorityReaderInput,
 } from './worker-context-authorities.js';
 import {
   readPortableWorkerContextPackageTraceSteps,
   type WorkerContextPackageTrace,
+  writeWorkerContextPackageTraceSteps,
 } from './worker-context-package.js';
+
+/** Suspend only at the selected strict handoff. No Native read for an imported trace or an earlier refusal. */
+export async function withWorkerContextHandoffs<T>(
+  dataRoot: string,
+  verify: (read: HandoffRead) => Generator<void, T, void>
+): Promise<T> {
+  let pending: (() => Promise<void>) | undefined;
+  const steps = verify(function* (attemptId) {
+    let session: CoreWriteReadQueryMap['nanohost.backend-session']['result'] = null;
+    pending = async () => {
+      session = await requireNanoHostSnapshot({ dataRoot }, 'nanohost.backend-session', {
+        attemptId,
+      });
+    };
+    yield;
+    return session;
+  });
+  let step = steps.next();
+  while (!step.done) {
+    if (pending) {
+      const read = pending;
+      pending = undefined;
+      try {
+        await read();
+      } catch (error) {
+        step = steps.throw(error);
+        continue;
+      }
+    }
+    step = steps.next();
+  }
+  return step.value;
+}
+
+/** Verify one delivery on Main, including the exact completed Native handoff. */
+export async function readCurrentWorkerContextTrace(
+  input: WorkerContextPackageAuthorityReaderInput & {
+    workspaceId: string;
+    threadId: string;
+    turnId: string;
+    workspaceRoot: string;
+  }
+): Promise<WorkerContextPackageTrace> {
+  const verified = await withWorkerContextHandoffs(
+    input.coreDb.dataRoot,
+    (readNativeBackendHandoff) =>
+      readPortableWorkerContextPackageTraceSteps({
+        ...input,
+        authorities: createWorkerContextPackageAuthorityStepReader({
+          ...input,
+          readNativeBackendHandoff,
+        }),
+      })
+  );
+  if (verified.verification !== 'strict')
+    throw new Error('Worker Context Package strict delivery rejects reserved import lineage.');
+  return verified.trace;
+}
+
+/** Publish only after the asynchronous Native proof and synchronous first-delivery source checks. */
+export function writeCurrentWorkerContextTrace(
+  owners: WorkerContextPackageAuthorityReaderInput,
+  trace: WorkerContextPackageTrace,
+  workspaceRoot: string
+) {
+  return withWorkerContextHandoffs(owners.coreDb.dataRoot, (readNativeBackendHandoff) =>
+    writeWorkerContextPackageTraceSteps({
+      authorities: createWorkerContextPackageAuthorityStepReader({
+        ...owners,
+        readNativeBackendHandoff,
+      }),
+      readSourceFile: createWorkerContextPackageAuthorityReader(owners).readSourceFile!,
+      trace,
+      workspaceRoot,
+    })
+  );
+}
 
 /** One fully verified trace paired with its owning Turn timestamp. */
 export interface VerifiedWorkerContextTrace {

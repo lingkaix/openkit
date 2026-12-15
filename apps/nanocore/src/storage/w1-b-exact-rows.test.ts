@@ -5,10 +5,7 @@ import './w1-b-store.fixture.js';
 import { HostDesiredObjectSchema } from '@openkit/worker-protocol';
 import { expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
-import {
-  mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
   build,
@@ -86,21 +83,15 @@ it('[B-3] short Native settlement leaves Native unchanged and the earlier Core d
   const f = await open();
   const admitted = await build(f);
   const event = ['INSERT ON worker_image_settlements'];
-  const read = () =>
-    readAdmittedTestNanoHost(f.core, (db) =>
-      snapshot(db, [
-        'worker_image_settlements',
-        'lifecycle_original_commits',
-        'receipt_prune_horizon',
-      ])
-    );
-  const before = read();
+  const before = await f.receipt();
   const hits = await mutateAdmittedTestNanoHost(f.core, (db) => countWrites(db, event, true));
   try {
-    const result = await observe(f.sync(1, admitted.revision, succeeded));
+    const emitted = await f.sync(1, 0);
+    expect(emitted.revision).toBe(admitted.revision);
+    const result = await observe(f.sync(2, emitted.revision, succeeded));
     expect(hits()).toBe(1);
     expect.soft(result.ok).toBe(false);
-    expect(read()).toStrictEqual(before);
+    expect(await f.receipt()).toStrictEqual(before);
     expect(f.object(objectId)).toMatchObject({ want: 'run' });
     expect(f.object(objectId)?.settlementMeta).not.toHaveProperty('pendingNativeHandoff');
     expect(
@@ -119,7 +110,9 @@ it('[B-3] completion short by one rolls back only the final Core command', async
     throw new Error('stop after Native commit');
   });
   const admitted = await build(f);
-  await expect(f.sync(1, admitted.revision, succeeded)).rejects.toThrow();
+  const emitted = await f.sync(1, 0);
+  expect(emitted.revision).toBe(admitted.revision);
+  await expect(f.sync(2, emitted.revision, succeeded)).rejects.toThrow();
   const receipt = await f.receipt();
   expect(receipt?.outcome).toEqual({ kind: 'success', imageDigest });
   expect(

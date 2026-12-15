@@ -15,7 +15,9 @@ import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-ow
 import { nativeProductScope } from './workspace-file-records.js';
 
 // Keep raw SQLite values (including JSON bytes) for rollback and replay comparisons.
-export function snapshot(db: Awaited<ReturnType<typeof host>>['core']['sqlite']) {
+export function snapshot(
+  db: Awaited<ReturnType<typeof host>>['core']['sqlite']
+): Record<string, unknown[]> {
   return Object.fromEntries(
     [
       'host_desired_objects',
@@ -77,7 +79,11 @@ export async function openJournal(): Promise<Journal> {
     if (!result) throw new Error('No committed journal reply');
     return JSON.parse(result);
   }
-  function report(seq: number, appliedRevision = 0, ...objects: unknown[]) {
+  function report(
+    seq: number,
+    appliedRevision = 0,
+    ...objects: unknown[]
+  ): ReturnType<Journal['report']> {
     const { identityId, deploymentId, receiptStoreId, physicalEpoch, connectionGeneration } =
       tenure;
     return {

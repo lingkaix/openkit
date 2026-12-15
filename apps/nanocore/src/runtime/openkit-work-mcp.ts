@@ -23,7 +23,7 @@ import { assertArtifactReviewPublication } from '../artifact-reviews.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { searchPdfSourceSnapshot } from '../context/pdf-source-representation.js';
-import { readCurrentWorkerContextTrace } from '../context/worker-context-authorities.js';
+import { readCurrentWorkerContextTrace } from '../context/worker-context-projection.js';
 import {
   readWorkerSourceSnapshot,
   resolveCurrentWorkerSource,

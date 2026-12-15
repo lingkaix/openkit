@@ -43,12 +43,12 @@ import type { MediaByteSource } from './media-process.js';
 import { PdfTextLayerEvidenceSchema } from './pdf-text-layer.js';
 import { prepareTurnFileSourceInputs } from './turn-source-files.js';
 import { isWeavonPlainRepresentationId, weavonFormatForMediaType } from './weavon-document-text.js';
-import { readCurrentWorkerContextTrace } from './worker-context-authorities.js';
 import type {
   WorkerContextPackageKnowledgeSelection,
   WorkerContextPackageSourceFile,
   WorkerContextPackageSourceFileInput,
 } from './worker-context-package.js';
+import { readCurrentWorkerContextTrace } from './worker-context-projection.js';
 
 type Coverage =
   | NonNullable<WorkerContextPackageSourceFile['projection']['pdfTextLayer']>['coverage']
