@@ -1232,12 +1232,16 @@ async fn r2_05_session_end_does_not_lock_queued_publication_on_driver() {
     })
     .await
     .expect("provider publication was not queued");
-    assert!(points::observe_material_units().iter().any(|unit| {
-        unit.kind == points::MaterialUnitKind::QueuedPublication
-            && !unit.revoked
-            && !unit.scrubbed
-            && !unit.read_denied
-    }));
+    let queued_id = points::observe_material_units()
+        .into_iter()
+        .find(|unit| {
+            unit.kind == points::MaterialUnitKind::QueuedPublication
+                && !unit.revoked
+                && !unit.scrubbed
+                && !unit.read_denied
+        })
+        .expect("live queued material")
+        .id;
 
     // End the watched member without polling another owner message.
     let signal = host.member_failure_signal();
@@ -1248,12 +1252,133 @@ async fn r2_05_session_end_does_not_lock_queued_publication_on_driver() {
     }
     assert!(signal.is_failed());
     points::reset_secret_zero_now_try_lock_count();
-    s.close_epoch_off_loop("nanohost epoch member failed");
     let queued = s.owner_rx.len();
+    assert!(queued > 0);
+    s.shutdown_and_drain("nanohost epoch member failed").await;
+    assert!(s.owner_rx.is_empty());
+    assert!(s.cleanup_tasks.is_empty());
     drop(s);
     assert_eq!(
         points::secret_zero_now_try_lock_count(),
         0,
         "driver tried to lock material during session end with {queued} queued"
     );
+    let ended = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.id == queued_id)
+        .unwrap();
+    assert!(ended.scrubbed && ended.read_denied, "queued cleanup missing");
+}
+
+#[tokio::test]
+async fn r2_05_reconnect_preserves_standing_material() {
+    use crate::exec_core::ControlEvent;
+    let dir = root("material-reconnect");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    let view = s.control.provider_secret_views(ID).pop().unwrap();
+    let len = view.byte_len().unwrap();
+    assert!(len > 0);
+    s.step_and_dispatch_cleanup(ControlEvent::SessionDisconnected);
+    assert_eq!(view.byte_len().unwrap(), len);
+    let actions = s.control.step(
+        ControlEvent::SessionConnected {
+            physical_epoch: s.worker_env.physical_epoch.clone(),
+            connection_generation: 2,
+            receipt_store_id: s.shared_receipts.instance_id().unwrap(),
+        },
+        s.clock.now(),
+    );
+    s.apply_control_actions(actions, None, None).unwrap();
+    s.handle_tick(None, None).unwrap();
+    assert_eq!(status(&mut s, ID)["phase"], "running");
+    assert_eq!(s.control.provider_material_count(ID), 1);
+    assert_eq!(view.byte_len().unwrap(), len);
+    assert_eq!(
+        s.control.provider_secret_views(ID)[0].byte_len().unwrap(),
+        len
+    );
+}
+
+#[tokio::test]
+async fn r2_05_cleanup_failure_keeps_sandbox_slot() {
+    let dir = root("cleanup-failed");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+
+    // Keep the owner's actual object and token. Change only the outcome
+    // at the completion boundary to exercise the failure transition.
+    let mut message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    let crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
+        object_id, outcome, ..
+    } = &mut message else {
+        panic!("expected release cleanup completion");
+    };
+    assert_eq!(object_id, ID);
+    assert_eq!(*outcome, Ok(()));
+    *outcome = Err("cleanup failed".into());
+    s.handle_owner_msg(message, None, None).unwrap();
+    let report = status(&mut s, ID);
+    assert_eq!(report["phase"], "unknown");
+    assert_eq!(report["inspection"], "release_cleanup_failed");
+
+    // There are two Sandbox slots. A failed release leaves only one
+    // available to two new objects with independent storage and requests.
+    let third = "sbxi_00000000-0000-7000-8000-000000000003";
+    let mut next = sandbox(third, Run);
+    next.spec["createRequestId"] = json!("ef".repeat(32));
+    next.spec["deleteRequestId"] = json!("56".repeat(32));
+    next.spec["storage"]["storageRef"] = json!("storage-three");
+    next.spec["storage"]["targets"][0]["volumeRef"] = json!("storage-three-volume");
+    let event = frame(&mut s, 4, vec![sandbox(OTHER, Run), next]).await;
+    let actions = s.control.step(event, s.clock.now());
+    assert_eq!(status(&mut s, ID)["phase"], "unknown");
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(status(&mut s, OTHER)["phase"], "attempting");
+    assert_eq!(status(&mut s, third)["waitsFor"], json!(["slot:sandbox"]));
+}
+
+#[tokio::test]
+async fn r2_05_pending_cleanup_reports_cancel_unjoined_after_grace() {
+    use crate::exec_core::ControlEvent;
+    let dir = root("cleanup-grace");
+    let (_host, mut s, _calls) = gateway_session(&dir.0, false, true).await;
+    seed_stop(&s.shared_receipts, ID);
+    start_import(&mut s, true, false).await;
+    join(&mut s).await;
+    send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+
+    // Hold the real completion message across T22 and T23.
+    let message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(
+        &message,
+        crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
+            outcome: Ok(()), ..
+        }
+    ));
+    let due = s.clock.now()
+        + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let actions = s.control.step(ControlEvent::Tick, due);
+    s.apply_control_actions(actions, None, None).unwrap();
+    assert_ne!(status(&mut s, ID)["step"], "cancel_unjoined");
+    let grace = due + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS + 1);
+    let actions = s.control.step(ControlEvent::Tick, grace);
+    s.apply_control_actions(actions, None, None).unwrap();
+    let report = status(&mut s, ID);
+    assert_eq!(report["phase"], "releasing");
+    assert_eq!(report["step"], "cancel_unjoined");
+    s.handle_owner_msg(message, None, None).unwrap();
+    assert_eq!(status(&mut s, ID)["phase"], "absent");
 }
