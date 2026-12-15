@@ -149,7 +149,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
   ): Promise<PreparedLaunchForTurn> {
     this.prepareCalls.push({ threadId: input.turn.threadId, turnId: input.turn.id });
     const current = this.resident?.threadId === input.turn.threadId ? this.resident : undefined;
-    const resolveKey = (launchId: string) =>
+    const resolveKey = async (launchId: string) =>
       resolveSessionCompatibilityKey({
         launchId,
         coreDb: this.fixtureCore,
@@ -171,7 +171,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
       });
 
     if (current) {
-      const sessionCompatibilityKey = resolveKey(current.id);
+      const sessionCompatibilityKey = await resolveKey(current.id);
       const currentResident = { id: current.id, agentId: current.agentId };
       if (
         current.agentId === input.agentSetup.manifest.id &&
@@ -188,7 +188,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
         launchId: input.freshLaunchId,
         currentResident,
         replacementRequired: true,
-        sessionCompatibilityKey: resolveKey(input.freshLaunchId),
+        sessionCompatibilityKey: await resolveKey(input.freshLaunchId),
       };
     }
 
@@ -3818,7 +3818,7 @@ describe('scheduler dispatch loop', () => {
       );
 
       const setup = createTestAgentSetup();
-      const sessionCompatibilityKey = resolveSessionCompatibilityKey({
+      const sessionCompatibilityKey = await resolveSessionCompatibilityKey({
         launchId: testEntityId('launch', 'as_live_continuity'),
         agentSetup: setup,
         backend: { kind: 'openshell' },
