@@ -76,6 +76,7 @@ import {
 import {
   ControlPhysicalForecastDecisionSchema,
   ControlSchemaApplicationRefusalSchema,
+  type ControlWorkerRequest,
   isControlWorkerRequest,
 } from './control-store-worker-protocol.js';
 import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
@@ -650,6 +651,25 @@ vi.mock('node:worker_threads', async (load) => {
     },
   };
 });
+
+/** The held write carries a typed Workspace command receipt. The worker owns the receipt SQL. */
+function isHeldWorkspaceReceipt(
+  value: unknown,
+  requestId: string
+): value is Extract<ControlWorkerRequest, { operation: 'write' }> {
+  if (
+    !isControlWorkerRequest(value) ||
+    value.operation !== 'write' ||
+    value.database !== schemaFreshness.database
+  )
+    return false;
+  const action = value.receiptAction;
+  return (
+    action !== undefined &&
+    action.kind === 'workspace-command-receipt' &&
+    action.record.requestId === requestId
+  );
+}
 
 it('applies only a reviewed complete schema report and respects an existing external freeze', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'schema-application-'));
@@ -2373,16 +2393,7 @@ it('commits a real foreground accepted Review during schema preparation with no 
       Atomics.notify(new Int32Array(schemaFreshness.preparationGate), 1);
       return true;
     }
-    if (
-      isControlWorkerRequest(value) &&
-      value.operation === 'write' &&
-      value.database === schemaFreshness.database &&
-      value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(decision.requestId)
-      )
-    ) {
+    if (isHeldWorkspaceReceipt(value, decision.requestId)) {
       reviewNativeId = value.id;
       forwardReview = forward;
       reached();
@@ -2718,16 +2729,7 @@ it('keeps a typed pre-promotion schema refusal local to its original request', a
   const history = schemaHistoryBytes(historyRoot);
   const rearm = schemaFreshness.holdPost!;
   schemaFreshness.holdPost = (value, forward) => {
-    if (
-      isControlWorkerRequest(value) &&
-      value.operation === 'write' &&
-      value.database === schemaFreshness.database &&
-      value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(decision.requestId)
-      )
-    ) {
+    if (isHeldWorkspaceReceipt(value, decision.requestId)) {
       reviewId = value.id;
       forwardReview = forward;
       reached();
@@ -3991,17 +3993,7 @@ it('refuses an actual pending Notebook publication validated under the prior Sch
   Atomics.store(new Int32Array(schemaFreshness.commitGate), 0, 0);
   Atomics.store(new Int32Array(schemaFreshness.sqlFaultGate), 0, 0);
   schemaFreshness.holdPost = (value, forward) => {
-    if (
-      !isControlWorkerRequest(value) ||
-      value.operation !== 'write' ||
-      value.database !== schemaFreshness.database ||
-      !value.statements.some(
-        (row) =>
-          row.sql.includes('INSERT INTO idempotency_requests') &&
-          row.parameters.includes(pendingRequestId)
-      )
-    )
-      return false;
+    if (!isHeldWorkspaceReceipt(value, pendingRequestId)) return false;
     pendingPosts += 1;
     if (resumePending) return false;
     const cas = value.statements.find((row) => row.sql.includes('UPDATE knowledge_notebook_heads'));
