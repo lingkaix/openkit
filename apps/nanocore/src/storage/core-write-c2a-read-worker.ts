@@ -51,7 +51,11 @@ import {
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
-import { hasStoppedParticipantRun } from '../runtime/nanohost-harness-records.js';
+import {
+  hasStoppedParticipantRun,
+  inspectNanoHostHarnessContinuity,
+  readNanoHostThreadHandleLaunch,
+} from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { RuntimeCredentialWithdrawal } from '../runtime/types.js';
 import {
@@ -329,6 +333,17 @@ const ownerQueries = {
     backendSession: getWorkerBackendSession({ sqlite }, attemptId),
     accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
   }),
+  'nanohost.thread-handle': (
+    sqlite: Database.Database,
+    scope: Parameters<typeof readNanoHostThreadHandleLaunch>[1]
+  ) => readNanoHostThreadHandleLaunch({ sqlite }, scope),
+  'nanohost.continuity-targets': (sqlite: Database.Database) =>
+    sqlite
+      .prepare(
+        `SELECT predecessor_fenced AS predecessorFenced, ready, physical_epoch AS physicalEpoch
+         FROM nanohost_runtime_targets`
+      )
+      .all() as Array<{ physicalEpoch: string | null; predecessorFenced: 0 | 1; ready: 0 | 1 }>,
   'nanohost.cleanup-anchor': (
     sqlite: Database.Database,
     attemptId: string,
@@ -783,6 +798,18 @@ const pairedQueries = {
       attemptId
     ),
   }),
+  'nanohost.core-continuity': (
+    { core, sqlite }: NativeCorePair,
+    scope: Parameters<typeof inspectNanoHostHarnessContinuity>[1],
+    requireCurrent: boolean
+  ) => {
+    if (
+      requireCurrent &&
+      readNanoHostThreadHandleLaunch({ sqlite }, scope)?.launchId !== scope.launchId
+    )
+      return null;
+    return inspectNanoHostHarnessContinuity(core, scope, { sqlite });
+  },
   'nanohost.core-inspect': (
     { core, sqlite }: NativeCorePair,
     original: ReturnType<typeof requireSchedulerExecutionAttempt>

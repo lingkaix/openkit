@@ -257,7 +257,7 @@ import {
   fenceNanoHostSandboxRuntime,
   hasRc2SandboxParticipantClaim,
   initializeNanoHostRuntimeCheckVersions,
-  inspectNanoHostHarnessContinuity,
+  type inspectNanoHostHarnessContinuity,
   markNanoHostHarnessOperationUnknown,
   NANO_HOST_HARNESS_RESULT_BUDGET_MS,
   type NanoHostHarnessCommand,
@@ -275,7 +275,6 @@ import {
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostPreBindCensus,
-  readNanoHostThreadHandleLaunch,
   readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
   removeNanoHostSandboxRuntimeByBinding,
@@ -2920,51 +2919,68 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public readThreadHandleLaunch(input: {
     readonly threadId: string;
     readonly workspaceId: string;
-  }): { readonly launchId: string } | null {
-    return this.readNanoHost((native) => readNanoHostThreadHandleLaunch(native, input));
+  }): Promise<{ readonly launchId: string } | null> {
+    return this.snapshot('nanohost.thread-handle', [
+      { workspaceId: input.workspaceId, threadId: input.threadId },
+    ]);
+  }
+  private inspectHarnessContinuity(
+    input: Parameters<typeof inspectNanoHostHarnessContinuity>[1],
+    requireCurrent: boolean
+  ) {
+    return this.snapshot('nanohost.core-continuity', [
+      {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        launchId: input.launchId,
+        ...(input.admissionAttemptId !== undefined
+          ? { admissionAttemptId: input.admissionAttemptId }
+          : {}),
+        ...(input.admissionLaunchId !== undefined
+          ? { admissionLaunchId: input.admissionLaunchId }
+          : {}),
+        ...(input.sessionCompatibilityKey !== undefined
+          ? { sessionCompatibilityKey: input.sessionCompatibilityKey }
+          : {}),
+      },
+      requireCurrent,
+    ]);
   }
 
   /** Proves retained continuity or retires the original incarnation through exact Stop. */
   public async prepareHarnessContinuity(
     input: WorkerGovernanceHarnessContinuityInput
   ): Promise<WorkerGovernanceHarnessContinuityDisposition> {
-    // Same boot hold as the capacity inspection: refuse before any launch effect exists.
-    if (this.workerControlGateway?.restoreHeld())
-      throw new WorkerGovernanceCapacityUnavailableError('Worker Control restore is held.');
-    const closing =
-      [...this.sessions.values()].some(
-        (session) =>
-          session.pendingHarnessOperation?.closeDeparture?.expectedReferenceId != null &&
-          session.environmentPackage.scope.workspaceId === input.workspaceId &&
-          session.environmentPackage.scope.threadId === input.threadId
-      ) ||
-      [...this.harnessHandleCloseOwners.values()].some(
-        (owner) =>
-          owner.pending?.closeDeparture?.expectedReferenceId != null &&
-          owner.pending.closeDeparture.workspaceId === input.workspaceId &&
-          owner.pending.closeDeparture.threadId === input.threadId
-      );
-    if (closing)
-      throw new WorkerGovernanceCapacityUnavailableError(
-        'The original Login close still owns Thread admission.'
-      );
+    const requireAdmission = () => {
+      // Same boot hold as the capacity inspection: refuse before any launch effect exists.
+      if (this.workerControlGateway?.restoreHeld())
+        throw new WorkerGovernanceCapacityUnavailableError('Worker Control restore is held.');
+      const closing =
+        [...this.sessions.values()].some(
+          (session) =>
+            session.pendingHarnessOperation?.closeDeparture?.expectedReferenceId != null &&
+            session.environmentPackage.scope.workspaceId === input.workspaceId &&
+            session.environmentPackage.scope.threadId === input.threadId
+        ) ||
+        [...this.harnessHandleCloseOwners.values()].some(
+          (owner) =>
+            owner.pending?.closeDeparture?.expectedReferenceId != null &&
+            owner.pending.closeDeparture.workspaceId === input.workspaceId &&
+            owner.pending.closeDeparture.threadId === input.threadId
+        );
+      if (closing)
+        throw new WorkerGovernanceCapacityUnavailableError(
+          'The original Login close still owns Thread admission.'
+        );
+    };
+    requireAdmission();
     // W7 (B14): Wait for any in-flight target publication before reading RuntimeTarget or idle capacity.
     await waitForNanoHostTargetPublicationHelper(
       this.sessionDispatch?.readNativeStorage?.() ??
         (this.nanoHostOwner?.state === 'ready' ? this.nanoHostOwner.value : undefined)
     );
-    const runtimeTargets = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT predecessor_fenced AS predecessorFenced, ready, physical_epoch AS physicalEpoch
-         FROM nanohost_runtime_targets`
-        )
-        .all()
-    ) as Array<{
-      readonly physicalEpoch: string | null;
-      readonly predecessorFenced: 0 | 1;
-      readonly ready: 0 | 1;
-    }>;
+    const runtimeTargets = await this.snapshot('nanohost.continuity-targets', []);
+    requireAdmission();
     if (
       runtimeTargets.length !== 1 ||
       runtimeTargets[0]?.predecessorFenced !== 1 ||
@@ -2975,8 +2991,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         'The configured NanoHost RuntimeTarget is not ready for admission.'
       );
     }
-    if (!input.reuseAllowed && this.nanoHostOwner && this.readThreadHandleLaunch(input))
+    if (!input.reuseAllowed && this.nanoHostOwner && (await this.readThreadHandleLaunch(input))) {
+      requireAdmission();
       return this.retireAdmittedHarnessHandle(input);
+    }
     const retirement = input.environmentPackage
       ? this.inspectIncompatibleIdleSandbox(
           input.environmentPackage,
@@ -3028,7 +3046,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const inspection = replacesRequestedBinding
       ? null
-      : this.readNanoHost((owner) => inspectNanoHostHarnessContinuity(this.coreDb, input, owner));
+      : await this.inspectHarnessContinuity(input, false);
+    requireAdmission();
     const readOnlyReplacement =
       input.reuseAllowed &&
       input.environmentPackage !== undefined &&
@@ -5620,14 +5639,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             threadId: original.threadId,
             launchId: predecessorId,
           };
-    const predecessor = this.readNanoHost((owner) => {
-      if (readNanoHostThreadHandleLaunch(owner, originalSubject)?.launchId !== predecessorId)
-        return null;
-      // The physical-only cohort can prove A even when the reusable/local-close reader must refuse.
-      return resident.closeCleanupRequired || resident.priorEpoch
-        ? binding
-        : inspectNanoHostHarnessContinuity(this.coreDb, originalSubject, owner);
-    });
+    // A physical-only retirement may have no reusable/local-close evidence.
+    const predecessor =
+      resident.closeCleanupRequired || resident.priorEpoch
+        ? (await this.readThreadHandleLaunch(originalSubject))?.launchId === predecessorId
+          ? binding
+          : null
+        : await this.inspectHarnessContinuity(originalSubject, true);
     if (
       !predecessor?.nativeHandleDigest ||
       !resident.bindings.some(
@@ -7355,6 +7373,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         workspaceId: session.environmentPackage.scope.workspaceId,
         threadId: session.environmentPackage.scope.threadId,
       };
+      const currentHandle = await this.readThreadHandleLaunch(receiver);
       const thread = readProduct(
         workspaceDb.sqlite,
         { kind: 'workspace', workspaceId: receiver.workspaceId },
@@ -7370,8 +7389,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // canonical selection/cooldown checks. A cleared private Thread remains private.
       if (
         login?.referenceId != null &&
-        this.readNanoHost((native) => readNanoHostThreadHandleLaunch(native, receiver))
-          ?.launchId !== session.environmentPackage.scope.launchId
+        currentHandle?.launchId !== session.environmentPackage.scope.launchId
       )
         throw new WorkerGovernanceCapacityUnavailableError(
           'The active Thread Login has no current native binding; inspection is required.'
