@@ -536,7 +536,7 @@ export async function interruptProductTurn(input: {
       currentTurn.error?.code === 'provider_call_aborted'
     ) {
       if (error instanceof TurnStartValidationError && error.code === 'turn_not_interruptible') {
-        const receipts = store.listCommandRequests();
+        const receipts = store.listCommandRequests(workspaceId);
         const hasSubmitReceipt = receipts.some(
           (receipt) =>
             receipt.command === 'conversation.submit' &&
