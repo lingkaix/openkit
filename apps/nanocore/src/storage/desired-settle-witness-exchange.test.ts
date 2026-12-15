@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
-import { afterEach, expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import {
   localCoreJournalIntent,
   readCoreIdleDeleteReceipt,
@@ -23,36 +23,17 @@ import { recordTestNativeRuntimeTarget } from '../test-support/native-environmen
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { commandInputHash } from './control-store-input.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { observeReceiptPump, refuseIdleReceipt } from './core-write-idle-receipt.fixture.js';
-import { openCoreDb, serverStoragePath } from './db.js';
+import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
-import { nativeProductScope } from './workspace-file-records.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
 const PRIOR_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000091';
 // Same receipt store recordTestNativeRuntimeTarget writes when it marks the target ready.
 const TEST_STORE = 'b'.repeat(64);
 const TEST_DIGEST = `sha256:${'c'.repeat(64)}`;
-const tempDirs: string[] = [];
-
-// The worker's Host tenure read uses the first admitted NanoHost in the process.
-// Close that registration before the next test opens another, or later writes see a stale file.
-afterEach(async () => {
-  const worker = getControlStoreWorkerClient();
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (!dir) continue;
-    const root = realpathSync(dir);
-    const nano = `server-owner:${serverStoragePath(root, 'nanohost')}`;
-    const core = `core:${nativeProductScope(root, { kind: 'server' }).path}`;
-    await worker.close(nano).catch(() => undefined);
-    await worker.close(core).catch(() => undefined);
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSandboxObjectSpec {
   return {
@@ -93,11 +74,8 @@ function coreSnapshot(sqlite: ReturnType<typeof openCoreDb>['sqlite']): string {
 
 async function openExchange(label: string) {
   const dir = mkdtempSync(join(tmpdir(), `openkit-ds-${label}-`));
-  tempDirs.push(dir);
   const coreDb = openCoreDb(dir);
-  onTestFinished(() => {
-    if (coreDb.sqlite.open) coreDb.sqlite.close();
-  });
+  onTestFinished(() => disposeTestStore(dir, coreDb));
   applyMigrations(coreDb);
   const { deploymentId } = readDataRootLayoutMarker(dir);
   const targetId = `host-ds-${label}`;
