@@ -5,7 +5,15 @@ import {
   type WorkspaceMaterializationRecord,
 } from '@openkit/app-api-schemas';
 import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import type { TerminalTurnPublication } from '../lib/store.js';
+import { listWorkspaceExecutionIdsByWorkId } from '../storage/control-store-read-metadata.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import {
+  decodeExecutionJournalSpan,
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+} from './execution-journal.js';
 import { StoredRuntimeEvidenceV1Schema } from './runtime-evidence-v1.js';
 import type { WorkerCheckpointRecord } from './worker-checkpoints.js';
 
@@ -676,4 +684,125 @@ function insertRuntimeEvidence(
     );
 
   return record;
+}
+
+/** The recovery writer and the registered Workspace reader decide from the same original journal. */
+export function readWorkerTerminalFacts(
+  workspaceDb: WorkspaceDb,
+  turnId: string,
+  outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted',
+  attemptId?: string
+) {
+  const roots = listWorkspaceExecutionIdsByWorkId(workspaceDb, turnId);
+  if (roots.length === 0) return null;
+  if (roots.length !== 1)
+    throw new Error('Worker terminal publication requires its original unique execution.');
+  const ref = {
+    owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
+    executionId: roots[0]!.id,
+  };
+  const root = readExecutionJournalRoot(workspaceDb, ref);
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.workId !== turnId
+  )
+    throw new Error('Worker terminal journal definition or lineage conflicts.');
+  const obligations = workspaceDb.sqlite
+    .prepare(`SELECT step_id AS id, state, json_extract(control_json,'$.kind') AS kind,
+      json_extract(control_json,'$.attemptId') AS attemptId FROM control_execution_steps
+      WHERE execution_id=? AND json_extract(control_json,'$.kind') IN ('terminal-publication','release')`)
+    .all(ref.executionId) as {
+    id: string;
+    kind: string;
+    state: string;
+    attemptId: string | null;
+  }[];
+  const terminals = obligations.filter((step) => step.kind === 'terminal-publication');
+  const terminal = terminals.filter((step) =>
+    attemptId === undefined
+      ? terminals.length === 1 || step.state !== 'cancelled'
+      : step.attemptId === attemptId
+  );
+  const release = obligations.filter(
+    (step) => step.kind === 'release' && step.attemptId === terminal[0]?.attemptId
+  );
+  if (terminal.length !== 1 || release.length !== 1)
+    throw new Error('Worker terminal journal requires original terminal and release obligations.');
+  const terminalStep = readExecutionJournalInvocation(workspaceDb, {
+    execution: ref,
+    stepId: terminal[0]!.id,
+  });
+  const releaseStep = readExecutionJournalInvocation(workspaceDb, {
+    execution: ref,
+    stepId: release[0]!.id,
+  });
+  const evidence = listWorkspaceRuntimeEvidence(workspaceDb, workspaceDb.workspaceId).filter(
+    (record) => record.turnId === turnId
+  );
+  if (!['failed', 'cancelled', 'interrupted'].includes(outcome) && !evidence.length)
+    throw new Error('Worker terminal publication requires actual runtime evidence.');
+  const publication = {
+    execution: {
+      executionId: ref.executionId,
+      terminalStepId: terminal[0]!.id,
+      cleanupStepId: release[0]!.id,
+      expectedRevision: root.revision,
+    },
+    evidence: evidence.map((record) => writeRetainedV1(record)),
+  } satisfies TerminalTurnPublication;
+  return { publication, root, terminal: terminalStep, release: releaseStep };
+}
+
+/** A release refusal cancels only the original terminal obligation paired with an open release. */
+export function readWorkerTerminalFence(
+  workspaceDb: WorkspaceDb,
+  input: { readonly turnId: string; readonly attemptId: string; readonly refusalRef: string }
+) {
+  const facts = readWorkerTerminalFacts(workspaceDb, input.turnId, 'failed', input.attemptId);
+  if (!facts) throw new Error('Worker terminal publication requires its original execution.');
+  const { root, terminal, release } = facts;
+  const execution = root.ref;
+  const fence = {
+    workspaceId: workspaceDb.workspaceId,
+    executionId: execution.executionId,
+    stepId: terminal.ref.stepId,
+  };
+  if (
+    root.phase !== 'open' ||
+    terminal.control.attemptId !== input.attemptId ||
+    release.control.attemptId !== input.attemptId ||
+    release.state !== 'intent'
+  )
+    throw new Error('Sandbox release refusal no longer owns the original Workspace Turn.');
+  if (
+    terminal.state === 'cancelled' &&
+    terminal.control.outputRefs.length === 1 &&
+    terminal.control.outputRefs[0] === input.refusalRef
+  )
+    return { fence, settlement: null };
+  if (terminal.state !== 'intent')
+    throw new Error('Sandbox release refusal lost the Workspace terminal publication race.');
+  const row = workspaceDb.sqlite
+    .prepare(
+      'SELECT span_json AS span FROM control_execution_steps WHERE execution_id = ? AND step_id = ?'
+    )
+    .get(execution.executionId, terminal.ref.stepId) as { span: string };
+  const span = decodeExecutionJournalSpan(JSON.parse(row.span));
+  return {
+    fence,
+    settlement: {
+      ref: terminal.ref,
+      expectedExecutionRevision: root.revision,
+      state: 'cancelled' as const,
+      outputRefs: [input.refusalRef],
+      span: {
+        ...span,
+        endTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+        status: { code: 'ERROR' as const },
+      },
+      nextPhase: root.phase,
+      terminalCause: root.terminalCause,
+      exclusionRefs: root.exclusionRefs,
+    },
+  };
 }

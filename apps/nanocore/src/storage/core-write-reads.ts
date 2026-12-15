@@ -1,7 +1,12 @@
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import type { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
-import type { readExecutionJournalRoot } from '../runtime/execution-journal.js';
+import type {
+  readExecutionJournalEndedStep,
+  readExecutionJournalInvocation,
+  readExecutionJournalLinkedInspections,
+  readExecutionJournalRoot,
+} from '../runtime/execution-journal.js';
 import type {
   NanoHostHarnessContinuityInspection,
   NanoHostParticipantOwner,
@@ -278,6 +283,14 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
     readonly result: { readonly workspaceId: string | null };
   };
   // 13. Off-Main execution step reads (SUP-W1-RULEB-SCOPE-1214 b3)
+  readonly 'core.idle-invocation': {
+    readonly params: Parameters<typeof readExecutionJournalInvocation>[1];
+    readonly result: ReturnType<typeof readExecutionJournalInvocation>;
+  };
+  readonly 'workspace.harness-invocation': {
+    readonly params: Parameters<typeof readExecutionJournalInvocation>[1];
+    readonly result: ReturnType<typeof readExecutionJournalInvocation>;
+  };
   readonly 'core.execution-step-raw': {
     readonly params: { readonly executionId: string; readonly stepId: string };
     readonly result: {
@@ -287,6 +300,66 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly invocationJson: string;
       readonly spanJson: string;
     } | null;
+  };
+  readonly 'workspace.worker-turn-coverage': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+    };
+    readonly result: ReturnType<
+      typeof import('./work-observations.js').readControlWorkObservationTurnBinding
+    >['coverage'];
+  };
+  readonly 'workspace.terminal-publication': {
+    readonly params: { workspaceId: string; turnId: string } & (
+      | {
+          kind: 'publication';
+          outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted';
+          attemptId: string | null;
+        }
+      | { kind: 'fence'; attemptId: string; refusalRef: string }
+    );
+    readonly result:
+      | {
+          kind: 'publication';
+          publication:
+            | NonNullable<
+                ReturnType<typeof import('../runtime/runtime-evidence.js').readWorkerTerminalFacts>
+              >['publication']
+            | null;
+        }
+      | ({ kind: 'fence' } & ReturnType<
+          typeof import('../runtime/runtime-evidence.js').readWorkerTerminalFence
+        >);
+  };
+  readonly 'workspace.worker-turn-root': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly path: string;
+      readonly turnId: string;
+      readonly predecessor: { readonly attemptId: string; readonly fenceRef: string } | null;
+    };
+    readonly result: ReturnType<typeof readExecutionJournalRoot> | null;
+  };
+  readonly 'workspace.worker-turn-journal': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly path: string;
+      readonly turnId: string;
+      readonly selection:
+        | { kind: 'root' }
+        | { kind: 'ended'; executionId: string }
+        | {
+            kind: 'invocation' | 'linked';
+            ref: Parameters<typeof readExecutionJournalInvocation>[1];
+          };
+    };
+    readonly result:
+      | { kind: 'root'; root: ReturnType<typeof readExecutionJournalRoot> }
+      | { kind: 'invocation'; invocation: ReturnType<typeof readExecutionJournalInvocation> }
+      | { kind: 'ended'; steps: ReturnType<typeof readExecutionJournalEndedStep>[] }
+      | { kind: 'linked'; links: ReturnType<typeof readExecutionJournalLinkedInspections> };
   };
   readonly 'workspace.worker-turn-collection-steps': {
     readonly params: { readonly executionId: string };
@@ -323,6 +396,25 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly status: 'active' | 'quarantined' | 'deleted';
       readonly lifecycle: string | undefined;
     } | null;
+  };
+  readonly 'core.scheduler-attempt': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: SchedulerExecutionAttemptRecord;
+  };
+  readonly 'core.worker-attempt-status': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: {
+      readonly attempt: SchedulerExecutionAttemptRecord;
+      readonly finalIntake: boolean;
+    };
+  };
+  readonly 'core.worker-refused-submission': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: SchedulerExecutionAttemptRecord | null;
+  };
+  readonly 'core.worker-failure-close': {
+    readonly params: { readonly attemptId: string; readonly path: string };
+    readonly result: SchedulerExecutionAttemptRecord | null;
   };
   readonly 'core.attempt-workspace-id': {
     readonly params: { readonly attemptId: string };

@@ -398,6 +398,13 @@ export function createTargetPublicationBarrier(
       });
     },
 
+    listActiveConnections() {
+      return Array.from(activeConnectionByTarget.values()).flatMap((id) => {
+        const slot = connectionSlots.get(id);
+        return slot?.state === 'active' ? [slot.issuedBinding] : [];
+      });
+    },
+
     isOriginalConnectionCurrent(expected): boolean {
       expected = freezeEntry(expected);
       if (revokedConnections.has(expected.connectionId)) return false;

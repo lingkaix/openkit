@@ -536,11 +536,13 @@ export async function commitWorkspaceLifecycle(
             originalKey: {
               kind: 'receipt',
               scope: workspaceId,
-              key: JSON.stringify([
-                options.receipt.command,
-                workspaceId,
-                options.receipt.requestId,
-              ]),
+              // W7 reuses the inventory slot. W2 (workspace-restore.ts:771) advances the
+              // predecessor revision for the next restore. An exact retry keeps this revision.
+              key: JSON.stringify(
+                edgeId === 'W7'
+                  ? [options.receipt.command, workspaceId, edgeId, fact.revision]
+                  : [options.receipt.command, workspaceId, options.receipt.requestId]
+              ),
             },
           }
         : undefined

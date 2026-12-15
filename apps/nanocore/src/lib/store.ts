@@ -42,7 +42,10 @@ import {
   StoredTaskSteerDispositionV1Schema,
   type TaskSteerDisposition,
 } from '../storage/retained-work-items-v1.js';
-import { ControlScopedNotebookSqlInputSchema } from '../storage/scoped-notebook-sql-codecs.js';
+import {
+  ControlScopedNotebookSqlInputSchema,
+  UserNotebookStageSchema,
+} from '../storage/scoped-notebook-sql-codecs.js';
 import {
   DEFAULT_THREAD_SEGMENTATION,
   threadSegmentHead,
@@ -371,7 +374,6 @@ import {
 } from '../storage/server-work-product-reads.js';
 import { storageRequestId } from '../storage/storage-owner.js';
 import type { UserScope } from '../storage/user-memory-records.js';
-import { UserNotebookStageSchema } from '../storage/user-notebook-stage.js';
 import {
   assertCanonicalDirectory,
   assertCanonicalRegularFile,

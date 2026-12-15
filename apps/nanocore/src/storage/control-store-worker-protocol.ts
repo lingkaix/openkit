@@ -1635,7 +1635,7 @@ export type ControlWorkerCommand =
         }
       | {
           readonly operation: 'user-notebook-stage';
-          readonly input: import('./user-notebook-stage.js').UserNotebookStage;
+          readonly input: import('./scoped-notebook-sql-codecs.js').UserNotebookStage;
         }
       | { readonly operation: 'scoped-notebook-sql'; readonly input: ControlScopedNotebookSqlInput }
       | { readonly operation: 'workspace-apply-plan'; readonly input: ControlWorkspaceApplyPlan }

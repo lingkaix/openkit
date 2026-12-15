@@ -3,29 +3,20 @@ import {
   GitFailureExplanationSchema,
   isSealedTurnTerminal,
   workspaceIdForOwner,
-  writeRetainedV1,
 } from '@openkit/protocol';
-import { sql } from 'drizzle-orm';
-
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import {
-  hasCoreWorkerFinalIntake,
-  readCoreWorkerFailureClose,
-} from '../storage/core-journal-native.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { currentScopeLifetime } from '../storage/main-read-handles.js';
 import {
   closeSchedulerExecutionAttemptWithoutEffects,
   markSchedulerExecutionAttemptClosing,
-  requireSchedulerExecutionAttempt,
+  readWorkerFailureCloseAsync,
+  requireSchedulerExecutionAttemptAsync,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempts.js';
-import {
-  createExecutionStepJournalReader,
-  decodeExecutionJournalSpan,
-  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
-} from './execution-journal.js';
-import { listWorkspaceRuntimeEvidence } from './runtime-evidence.js';
 
 /** Failure publication waits for the owner of the original attempt. */
 class WorkerFailurePublicationHeld extends Error {
@@ -37,19 +28,13 @@ class WorkerFailurePublicationHeld extends Error {
 }
 
 /** Preserves accepted-final authority through the live, restart and scheduler failure boundaries. */
-export function acceptedWorkerFinalCloseoutHold(
-  error: unknown,
-  evidence?: true | { readonly coreDb: CoreDb; readonly attemptId: string }
-): Error | null {
+export function acceptedWorkerFinalCloseoutHold(error: unknown, accepted = false): Error | null {
   let cause = error;
   for (let depth = 0; cause instanceof Error && depth < 8; depth += 1) {
     if (cause instanceof WorkerFailurePublicationHeld) return error as Error;
     cause = cause.cause;
   }
-  return evidence === true ||
-    (evidence && hasCoreWorkerFinalIntake(evidence.coreDb, evidence.attemptId))
-    ? new WorkerFailurePublicationHeld(error)
-    : null;
+  return accepted ? new WorkerFailurePublicationHeld(error) : null;
 }
 
 /** Generic failure needs an acknowledged exclusion of first-final admission, or its exact Core readback. */
@@ -61,7 +46,7 @@ export async function requireWorkerFailureClose(
   now?: () => string
 ): Promise<SchedulerExecutionAttemptRecord> {
   try {
-    const original = requireSchedulerExecutionAttempt(db, attemptId);
+    const original = await requireSchedulerExecutionAttemptAsync(db, attemptId);
     if (original.operationId === null) {
       await closeSchedulerExecutionAttemptWithoutEffects(db, {
         attemptId,
@@ -74,7 +59,7 @@ export async function requireWorkerFailureClose(
     }
   } catch (closeError) {
     if (closeError instanceof ControlStoreWorkerError && closeError.commit === 'unknown') {
-      const proved = readCoreWorkerFailureClose(db, attemptId);
+      const proved = await readWorkerFailureCloseAsync(db, attemptId).catch(() => null);
       if (proved) return proved;
     }
     throw new WorkerFailurePublicationHeld(
@@ -83,7 +68,7 @@ export async function requireWorkerFailureClose(
       })
     );
   }
-  const proved = readCoreWorkerFailureClose(db, attemptId);
+  const proved = await readWorkerFailureCloseAsync(db, attemptId).catch(() => null);
   if (!proved) throw new WorkerFailurePublicationHeld(error);
   return proved;
 }
@@ -366,66 +351,41 @@ function isGovernedWorkerTerminalCode(errorCode: string): boolean {
   );
 }
 
-/** Supplies only original journal descriptors and actual runtime evidence to native terminal publication. */
+type TerminalSelection = CoreWriteReadQueryMap['workspace.terminal-publication']['params'];
+
+async function readTerminalSelection(
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  selection: TerminalSelection
+) {
+  const read = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    db.dataRoot,
+    db.workspaceId,
+    'workspace.terminal-publication',
+    selection
+  );
+  if (read.state === 'unavailable' && read.kind === 'recovery-required')
+    throw new Error(read.reason);
+  if (read.state !== 'value') throw new Error('Worker terminal publication is unavailable.');
+  return read.value;
+}
+
+/** Completion and receipt recovery require a retained journal. */
 export async function workerTurnTerminalPublication(
-  workspaceDb: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   turnId: string,
   outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted' = 'completed',
   attemptId?: string
 ): Promise<TerminalTurnPublication> {
-  const roots = workspaceDb.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=?')
-    .all(turnId) as { id: string }[];
-  if (roots.length !== 1)
+  const value = await readTerminalSelection(db, {
+    kind: 'publication',
+    workspaceId: db.workspaceId,
+    turnId,
+    outcome,
+    attemptId: attemptId ?? null,
+  });
+  if (value.kind !== 'publication' || !value.publication)
     throw new Error('Worker terminal publication requires its original unique execution.');
-  const ref = {
-    owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
-    executionId: roots[0]!.id,
-  };
-  const reader = createExecutionStepJournalReader(workspaceDb, ref.owner);
-  const root = await reader.readExecution(ref);
-  if (
-    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-    root.workId !== turnId
-  )
-    throw new Error('Worker terminal journal definition or lineage conflicts.');
-  const obligations = workspaceDb.sqlite
-    .prepare(`SELECT step_id AS id, state, json_extract(control_json,'$.kind') AS kind,
-      json_extract(control_json,'$.attemptId') AS attemptId FROM control_execution_steps
-      WHERE execution_id=? AND json_extract(control_json,'$.kind') IN ('terminal-publication','release')`)
-    .all(ref.executionId) as {
-    id: string;
-    kind: string;
-    state: string;
-    attemptId: string | null;
-  }[];
-  const terminals = obligations.filter((step) => step.kind === 'terminal-publication');
-  const terminal = terminals.filter((step) =>
-    attemptId === undefined
-      ? terminals.length === 1 || step.state !== 'cancelled'
-      : step.attemptId === attemptId
-  );
-  const release = obligations.filter(
-    (step) => step.kind === 'release' && step.attemptId === terminal[0]?.attemptId
-  );
-  if (terminal.length !== 1 || release.length !== 1)
-    throw new Error('Worker terminal journal requires original terminal and release obligations.');
-  await reader.readInvocation({ execution: ref, stepId: terminal[0]!.id });
-  await reader.readInvocation({ execution: ref, stepId: release[0]!.id });
-  const evidence = listWorkspaceRuntimeEvidence(workspaceDb, workspaceDb.workspaceId).filter(
-    (record) => record.turnId === turnId
-  );
-  if (!['failed', 'cancelled', 'interrupted'].includes(outcome) && !evidence.length)
-    throw new Error('Worker terminal publication requires actual runtime evidence.');
-  return {
-    execution: {
-      executionId: ref.executionId,
-      terminalStepId: terminal[0]!.id,
-      cleanupStepId: release[0]!.id,
-      expectedRevision: root.revision,
-    },
-    evidence: evidence.map((record) => writeRetainedV1(record)),
-  };
+  return value.publication;
 }
 
 /** Revokes the exact predecessor's terminal obligation while keeping its single Workspace root open. */
@@ -434,66 +394,18 @@ export async function fenceWorkerTurnTerminalPublication(
   workspaceDb: WorkspaceDb,
   input: { readonly turnId: string; readonly attemptId: string; readonly refusalRef: string }
 ) {
-  const publication = await workerTurnTerminalPublication(
-    workspaceDb,
-    input.turnId,
-    'failed',
-    input.attemptId
-  );
-  const projection = publication.execution!;
-  const owner = { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId };
-  const execution = { owner, executionId: projection.executionId };
-  const reader = createExecutionStepJournalReader(workspaceDb, owner);
-  const root = await reader.readExecution(execution);
-  const terminal = await reader.readInvocation({
-    execution,
-    stepId: projection.terminalStepId,
-  });
-  const release = await reader.readInvocation({
-    execution,
-    stepId: projection.cleanupStepId,
-  });
-  const fence = {
+  const lifetime = currentScopeLifetime(workspaceDb, true);
+  if (!lifetime) throw new Error('Worker Turn Workspace is unavailable.');
+  const value = await readTerminalSelection(workspaceDb, {
+    kind: 'fence',
     workspaceId: workspaceDb.workspaceId,
-    executionId: execution.executionId,
-    stepId: terminal.ref.stepId,
-  };
-  if (
-    root.phase !== 'open' ||
-    terminal.control.attemptId !== input.attemptId ||
-    release.control.attemptId !== input.attemptId ||
-    release.state !== 'intent'
-  )
-    throw new Error('Sandbox release refusal no longer owns the original Workspace Turn.');
-  if (
-    terminal.state === 'cancelled' &&
-    terminal.control.outputRefs.length === 1 &&
-    terminal.control.outputRefs[0] === input.refusalRef
-  )
-    return fence;
-  if (terminal.state !== 'intent' || root.revision !== projection.expectedRevision)
-    throw new Error('Sandbox release refusal lost the Workspace terminal publication race.');
-  const row = workspaceDb.sqlite
-    .prepare(
-      'SELECT span_json AS span FROM control_execution_steps WHERE execution_id = ? AND step_id = ?'
-    )
-    .get(execution.executionId, terminal.ref.stepId) as { span: string };
-  const span = decodeExecutionJournalSpan(JSON.parse(row.span));
-  await store.settleWorkspaceExecutionJournalStep(workspaceDb.workspaceId, {
-    ref: terminal.ref,
-    expectedExecutionRevision: root.revision,
-    state: 'cancelled',
-    outputRefs: [input.refusalRef],
-    span: {
-      ...span,
-      endTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
-      status: { code: 'ERROR' },
-    },
-    nextPhase: root.phase,
-    terminalCause: root.terminalCause,
-    exclusionRefs: root.exclusionRefs,
+    ...input,
   });
-  return fence;
+  if (value.kind !== 'fence' || currentScopeLifetime(workspaceDb, true) !== lifetime)
+    throw new Error('Worker Turn Workspace changed during terminal selection.');
+  if (value.settlement)
+    await store.settleWorkspaceExecutionJournalStep(workspaceDb.workspaceId, value.settlement);
+  return value.fence;
 }
 
 /** Resolves native facts only when the existing terminal owner must write; no-op reads stay no-ops. */
@@ -504,17 +416,20 @@ async function readTerminalPublication(
   if (input.publication) return input.publication;
   const dataRoot = input.store.getDataRoot();
   if (!dataRoot || (!input.launchId && !input.attemptId)) return undefined;
-  const workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, workspaceIdForOwner(turn.owner));
-  try {
-    if (!workspaceDb.db.get(sql`SELECT 1 FROM control_executions WHERE work_id=${input.turnId}`))
-      return undefined;
-    return await workerTurnTerminalPublication(
-      workspaceDb,
-      input.turnId,
-      turn.status === 'completed' ? 'completed' : input.outcome,
-      input.attemptId
-    );
-  } finally {
-    workspaceDb.sqlite.close();
-  }
+  const workspaceId = workspaceIdForOwner(turn.owner);
+  const value = await readTerminalSelection(
+    { dataRoot, workspaceId },
+    {
+      kind: 'publication',
+      workspaceId,
+      turnId: input.turnId,
+      outcome: turn.status === 'completed' ? 'completed' : input.outcome,
+      attemptId: input.attemptId ?? null,
+    }
+  );
+  if (value.kind !== 'publication') throw new Error('Worker terminal selection changed.');
+  // Pre-anchor Turns can need event repair. A known attempt completing a Turn needs its journal.
+  if (!value.publication && turn.status === 'completed' && input.attemptId)
+    throw new Error('Worker completion requires its original execution.');
+  return value.publication ?? undefined;
 }

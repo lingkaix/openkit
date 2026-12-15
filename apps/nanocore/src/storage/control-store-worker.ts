@@ -288,7 +288,7 @@ import {
   ControlItemAppendError,
   type ControlPublicationInput,
   type ControlTerminalTransition,
-  nativeUserDatabasePath,
+  nativeUserDb,
   type PreparedControlEntry,
   type PreparedControlPublication,
   type PreparedControlTerminal,
@@ -622,7 +622,7 @@ import {
   ThreadReadItemIdsSchema,
 } from './thread-read-membership-codecs.js';
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
-import { applyUserNotebookStage, UserNotebookStageSchema } from './user-notebook-stage.js';
+import { handleUserNotebookStage } from './user-notebook-stage.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import {
   runWithActiveVaultStageContext,
@@ -5347,17 +5347,7 @@ const transactionHandlers: {
       result,
     };
   },
-  'user-notebook-stage'(owner, _sqlite, request) {
-    const stage = UserNotebookStageSchema.parse(request.input);
-    const result = applyUserNotebookStage(nativeUserDb(owner, stage.userId), stage);
-    return {
-      version: CONTROL_WORKER_VERSION,
-      id: request.id,
-      status: 'ok',
-      operation: 'user-notebook-stage',
-      result,
-    };
-  },
+  'user-notebook-stage': handleUserNotebookStage,
   'scoped-notebook-sql'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
     applyScopedNotebookSqlInDb(owner.scopeDb, request.input);
@@ -7813,15 +7803,6 @@ function shutdownWorker(
     }
   };
   void finish();
-}
-
-/** The existing canonical User physical owner, shared by its typed native families. */
-function nativeUserDb(owner: OwnedDatabase, userId: string) {
-  const dataRoot = dirname(dirname(dirname(dirname(owner.path))));
-  if (owner.productOwner) throw new ControlProductPreconditionError();
-  const db = { scope: 'user' as const, sqlite: owner.sqlite, dataRoot, userId };
-  nativeUserDatabasePath(db);
-  return db;
 }
 
 /** Exact pre-inspection source facts; no SQLite connection escapes the private stage. */

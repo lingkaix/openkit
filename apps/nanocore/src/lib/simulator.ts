@@ -30,7 +30,7 @@ import {
   markSchedulerExecutionAttemptClosing,
   recordSchedulerExecutionOperation,
   recordSimulatorFinalStatus,
-  requireSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttemptAsync,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempts.js';
 import type {
@@ -219,7 +219,8 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     input: ExecutionBackendCorrelation & { readonly deadline: string }
   ): Promise<ExecutionBackendObservation> {
     if (!this.coreDb) throw new Error('Self-check submission requires Core authority.');
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
+    input = structuredClone(input);
+    const attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, input.attemptId);
     if (
       attempt.phase !== 'open' ||
       attempt.deadline !== input.deadline ||
@@ -246,7 +247,8 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     input: ExecutionBackendCorrelation
   ): Promise<ExecutionBackendObservation | null> {
     if (!this.coreDb) return null;
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
+    input = structuredClone(input);
+    const attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, input.attemptId);
     if (commandInputHash(schedulerExecutionCorrelation(attempt)) !== commandInputHash(input))
       return null;
     return {
@@ -499,8 +501,9 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     if (this.coreDb && context.attemptId)
       context = {
         ...context,
-        sandboxBindingRef: requireSchedulerExecutionAttempt(this.coreDb, context.attemptId)
-          .bindingRef!,
+        sandboxBindingRef: (
+          await requireSchedulerExecutionAttemptAsync(this.coreDb, context.attemptId)
+        ).bindingRef!,
       };
     const turn = store.getTurnById(turnId);
     const launchId = context.launchId ?? (this.coreDb ? null : allocateEntityId('launch'));
@@ -711,7 +714,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
                 throw new Error('Simulator journal requires its original package and attempt.');
               const target = await readSimulatorRuntimeTarget(core);
               if (!target) throw new Error('Simulator journal RuntimeTarget is unavailable.');
-              const attempt = requireSchedulerExecutionAttempt(core, context.attemptId);
+              const attempt = await requireSchedulerExecutionAttemptAsync(core, context.attemptId);
               return prepareWorkerTurnJournalIntents(workspaceDb, environmentPackage, attempt, {
                 backendKind: 'openshell',
                 targetId: target.targetId,
@@ -874,7 +877,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         await endWorkerTurnJournalStep(store, workspaceDb, deliveryJournal, 'completed', [
           submission.operationId!,
         ]);
-        context.onSubmissionSettled?.();
+        await context.onSubmissionSettled?.();
         // This deterministic executor accepts the same frozen input at its modeled native start.
         await store.applyPendingRequestCommand(workspaceIdForOwner(turn.owner), {
           action: 'delivery-prove',
@@ -1039,7 +1042,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       throw error;
     } finally {
       workspaceDb?.sqlite.close();
-      context.onSubmissionSettled?.();
+      await context.onSubmissionSettled?.();
       if (
         this.coreDb &&
         context.attemptId &&
@@ -1686,15 +1689,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   ): Promise<TerminalTurnPublication> {
     if (!this.coreDb) return {};
     const turn = store.getTurnById(turnId);
-    const workspaceDb = openAdmittedWorkspaceReadDb(
-      this.coreDb.dataRoot,
-      workspaceIdForOwner(turn.owner)
+    return workerTurnTerminalPublication(
+      { dataRoot: this.coreDb.dataRoot, workspaceId: workspaceIdForOwner(turn.owner) },
+      turnId,
+      outcome
     );
-    try {
-      return await workerTurnTerminalPublication(workspaceDb, turnId, outcome);
-    } finally {
-      workspaceDb.sqlite.close();
-    }
   }
 
   /**

@@ -41,6 +41,7 @@ import {
   isArtifactVisible,
   isThreadVisible,
 } from '../auth/thread-visibility.js';
+import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { prepareArtifactSourceInputs } from '../context/artifact-source-files.js';
 import { openBoundedSourceView } from '../context/bounded-source-view.js';
@@ -84,15 +85,11 @@ import {
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { receiveContextInfluence } from '../security/context-influence.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import type { NanoHostAcceptedFinalCommitment } from '../storage/core-journal-native.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import {
-  hasCoreWorkerFinalIntake,
-  type NanoHostAcceptedFinalCommitment,
-} from '../storage/core-journal-native.js';
-import {
-  bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -103,6 +100,7 @@ import {
   prepareKnowledgeRetrievalTraceRead,
   resolveWorkspaceKnowledgeRetrievalPages,
 } from '../storage/index-rebuild.js';
+import { currentScopeLifetime } from '../storage/main-read-handles.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import {
   type NanoHostUnenqueuedTurnStart,
@@ -114,13 +112,9 @@ import {
   matchesNanoHostCleanupInspection,
   type NanoHostRecoveryMutation,
 } from '../storage/nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
-import {
-  readWorkObservationTurnBinding,
-  readWorkspaceObservationCutoff,
-} from '../storage/work-observations.js';
+import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
 import {
   captureSandboxTurnRunningRead,
   readPublishedTurnRun,
@@ -188,17 +182,17 @@ import {
   listOpenSchedulerExecutionAttempts,
   listSchedulerExecutionAttemptsForTurn,
   markSchedulerExecutionAttemptClosing,
+  readRefusedWorkerSubmission,
+  readWorkerAttemptStatus,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttemptAsync,
   schedulerExecutionCorrelation,
   withSchedulerPreparationPublication,
 } from './execution-attempts.js';
 import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import {
-  createExecutionStepJournalReader,
   decodeExecutionJournalSpan,
-  readExecutionJournalInvocation,
-  readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import type {
@@ -1087,6 +1081,7 @@ export async function withPreparedWorkerSubmission<Value>(
   },
   submit: (attempt: WorkerSubmissionAttempt) => Promise<Value>
 ): Promise<Value> {
+  input = { ...input };
   const operationId = commandInputHash({
     attemptId: input.attemptId,
     inputRef: input.inputRef,
@@ -1106,22 +1101,20 @@ export async function withPreparedWorkerSubmission<Value>(
         error instanceof ExecutionAttemptRefusal &&
         error.message === 'Execution authority was revoked before the operation.'
       ) {
-        let original: WorkerSubmissionAttempt;
+        let original: WorkerSubmissionAttempt | null;
         try {
-          original = requireSchedulerExecutionAttempt(input.coreDb, input.attemptId);
+          original = await readRefusedWorkerSubmission(input.coreDb, input.attemptId);
         } catch {
           throw new NanoHostSubmissionHeld();
         }
         if (
-          original.phase === 'closing' &&
+          original?.phase === 'closing' &&
           original.terminalCause === 'authority-revoked' &&
           original.bindingRef === input.bindingRef &&
           original.inputRef === input.inputRef &&
           (original.operationId === null
             ? original.disposition === 'not_accepted'
-            : original.operationId !== operationId &&
-              original.disposition === 'accepted' &&
-              !readRetainedNanoHostSubmission(input.coreDb, original.attemptId)) &&
+            : original.operationId !== operationId && original.disposition === 'accepted') &&
           original.deadline === null
         )
           throw error;
@@ -2533,7 +2526,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Reads durable admission before preview or dispatch; missing history cannot become default-off. */
-  private requireTurnCaptureCoverage(
+  private async requireTurnCaptureCoverage(
     turn: Pick<import('@openkit/protocol').Turn, 'owner' | 'threadId' | 'id'>
   ) {
     if (!this.coreDb)
@@ -2543,16 +2536,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     try {
-      const workspaceDb = borrowAdmittedWorkspaceReadDb(
-        this.coreDb.dataRoot,
-        workspaceIdForOwner(turn.owner)
+      const { dataRoot } = this.coreDb;
+      const workspaceId = workspaceIdForOwner(turn.owner);
+      assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+      const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+        dataRoot,
+        workspaceId,
+        'workspace.worker-turn-coverage',
+        {
+          workspaceId,
+          threadId: turn.threadId,
+          turnId: turn.id,
+        }
       );
-      const binding = readWorkObservationTurnBinding(workspaceDb, {
-        threadId: turn.threadId,
-        turnId: turn.id,
-      });
-      if (!binding.coverage) throw new Error('Missing persisted capture coverage');
-      return binding.coverage;
+      assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+      if (result.state !== 'value' || !result.value)
+        throw new Error('Missing persisted capture coverage');
+      return result.value;
     } catch {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -3598,7 +3598,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     if (!this.coreDb || !context.attemptId)
       throw new Error('Governed execution requires its exact durable attempt.');
-    const executionAttempt = requireSchedulerExecutionAttempt(this.coreDb, context.attemptId);
+    context = { ...context };
+    const executionAttempt = await requireSchedulerExecutionAttemptAsync(
+      this.coreDb,
+      context.attemptId!
+    );
     if (
       executionAttempt.phase !== 'open' ||
       executionAttempt.turnId !== turnId ||
@@ -3671,9 +3675,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let primaryError: unknown;
     let cleanupFailureIndex = -1;
     const errors: unknown[] = [];
-    const finalIntake = this.coreDb
-      ? { coreDb: this.coreDb, attemptId: executionAttempt.attemptId }
-      : undefined;
 
     try {
       if (!context.agentSetup) {
@@ -3690,7 +3691,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
       const resolvedLaunchId = launchId ?? this.createLaunchId();
       launchId = resolvedLaunchId;
-      const captureCoverage = this.requireTurnCaptureCoverage(turn);
+      const captureCoverage = await this.requireTurnCaptureCoverage(turn);
       const launchPreparation: PrepareLaunchForTurnInput = {
         ...(context.harnessLoginSelection
           ? { harnessLoginSelection: context.harnessLoginSelection }
@@ -4110,7 +4111,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             { attemptId: recycle.predecessor.attemptId, keepOpen: true }
           );
         }
-        const journalIntents = prepareWorkerTurnJournalIntents(
+        const journalIntents = await prepareWorkerTurnJournalIntents(
           workspaceDb,
           launchPackage,
           executionAttempt,
@@ -4504,7 +4505,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         } finally {
           // Publish the accepted observation before the Scheduler inspects its exact attempt.
           // Definite and unknown failures still release this invocation's preparation claim.
-          context.onSubmissionSettled?.();
+          await context.onSubmissionSettled?.();
         }
       } catch (error) {
         if (!workspaceDb) {
@@ -4623,7 +4624,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       backendCleanupRequired = false;
       if (workerFinalStatus !== null) {
-        context.onSubmissionSettled?.();
+        await context.onSubmissionSettled?.();
         workspaceDb?.sqlite.close();
         workspaceDb = null;
         const removalCloseout = this.credentialRemovalCloseouts.get(executionAttempt.attemptId);
@@ -4647,7 +4648,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     } catch (error) {
       let hold: Error | null;
       try {
-        hold = acceptedWorkerFinalCloseoutHold(error, workerFinalStatus ? true : finalIntake);
+        hold = acceptedWorkerFinalCloseoutHold(error, !!workerFinalStatus);
+        if (
+          !hold &&
+          (await readWorkerAttemptStatus(this.coreDb, executionAttempt.attemptId)).finalIntake
+        )
+          hold = acceptedWorkerFinalCloseoutHold(error, true);
       } catch (classificationError) {
         try {
           if (workspaceDb?.sqlite.open) workspaceDb.sqlite.close();
@@ -4668,13 +4674,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       primaryError instanceof NanoHostStartupRefused ? primaryError.unenqueued : undefined;
     let failedAttempt: ReturnType<typeof requireSchedulerExecutionAttempt> | undefined;
     try {
-      context.onSubmissionSettled?.();
+      await context.onSubmissionSettled?.();
       if (
         primaryError instanceof WorkerGovernanceCapacityUnavailableError &&
         !materializationPublished &&
         !journalAdmitted &&
         !backendCleanupRequired &&
-        requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!).operationId === null
+        (await requireSchedulerExecutionAttemptAsync(this.coreDb!, context.attemptId!))
+          .operationId === null
       ) {
         workspaceDb?.sqlite.close();
         throw primaryError;
@@ -4682,7 +4689,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (primaryFailed) errors.unshift(primaryError);
       let beforeFailure: ReturnType<typeof requireSchedulerExecutionAttempt>;
       try {
-        beforeFailure = requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!);
+        beforeFailure = await requireSchedulerExecutionAttemptAsync(
+          this.coreDb!,
+          context.attemptId!
+        );
       } catch (error) {
         if (!primaryFailed) throw error;
         // An unreadable owner cannot publish or clean up. Keep the earlier failure as the cause.
@@ -4717,7 +4727,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             primaryError,
             this.now
           )
-        : requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!);
+        : await requireSchedulerExecutionAttemptAsync(this.coreDb!, context.attemptId!);
       if (
         backendCleanupRequired &&
         failedAttempt &&
@@ -4976,7 +4986,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(
       accepted,
-      requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).terminalCause
+      (await requireSchedulerExecutionAttemptAsync(this.coreDb, session.attemptId)).terminalCause
     );
     const recoveredStatus = turnStatusForCanonicalWorkerStopReason(stopReason);
     const workspaceDb = this.openWorkspaceDb(environmentPackage.scope.workspaceId);
@@ -5160,24 +5170,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       )
         await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
     };
-    let attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    let attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, attemptId);
     if (attempt.deadline === null && attempt.operationId !== null && this.readNanoHostEnvironment) {
-      const observed = await requireNanoHostSnapshot(
+      const cleanedAt = await requireNanoHostSnapshot(
         this.coreDb,
-        'nanohost.cleanup-only',
+        'nanohost.core-unused-fence',
         [attempt],
         this.readNanoHostEnvironment
       );
-      if (!isDeepStrictEqual(attempt, requireSchedulerExecutionAttempt(this.coreDb, attemptId)))
-        throw nanoHostCloseoutHeld();
-      const proof = observed?.proof;
-      if (
-        observed?.session.state === 'cleaned' &&
-        proof?.physicalCleanup &&
-        (proof.imageDecision || (proof.occurrence && !proof.readyBindingProof))
-      ) {
+      if (cleanedAt !== null) {
         if (!this.releaseTerminalScopes) throw nanoHostCloseoutHeld();
-        const fenceRef = `worker-backend:${attempt.attemptId}:${proof.physicalCleanup.observedAt}`;
+        const fenceRef = `worker-backend:${attempt.attemptId}:${cleanedAt}`;
         await acknowledgeRelease(attempt, fenceRef);
         if (attempt.phase !== 'closed')
           await this.releaseTerminalScopes(attemptId, fenceRef, 'unused-preparation');
@@ -5224,7 +5227,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           this.releaseTerminalScopes &&
           this.readNanoHostEnvironment &&
           attempt.backendId === 'nanohost' &&
-          !hasCoreWorkerFinalIntake(this.coreDb, attemptId)
+          !(await readWorkerAttemptStatus(this.coreDb, attemptId)).finalIntake
         ) {
           const workspace = this.openWorkspaceDb(attempt.workspaceId);
           if (!workspace) throw nanoHostCloseoutHeld();
@@ -5644,7 +5647,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!workspaceDb) throw new Error('Worker collection requires its native journal owner.');
     const attempt =
       backendLifecycle.session && this.coreDb
-        ? requireSchedulerExecutionAttempt(this.coreDb, backendLifecycle.session.attemptId)
+        ? await requireSchedulerExecutionAttemptAsync(
+            this.coreDb,
+            backendLifecycle.session.attemptId
+          )
         : undefined;
     const collectionCarriage = {
       operation: 'worker.collect.transcript',
@@ -5821,7 +5827,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           'collect',
           { ...collectionCarriage, operation: 'worker.collect.capture' },
           backendLifecycle.session && this.coreDb
-            ? requireSchedulerExecutionAttempt(this.coreDb, backendLifecycle.session.attemptId)
+            ? await requireSchedulerExecutionAttemptAsync(
+                this.coreDb,
+                backendLifecycle.session.attemptId
+              )
             : undefined
         );
         let workspaceChanges: readonly WorkerGovernanceWorkspaceChangeRecord[];
@@ -5854,7 +5863,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           'collect',
           { ...collectionCarriage, operation: 'worker.collect.publication' },
           backendLifecycle.session && this.coreDb
-            ? requireSchedulerExecutionAttempt(this.coreDb, backendLifecycle.session.attemptId)
+            ? await requireSchedulerExecutionAttemptAsync(
+                this.coreDb,
+                backendLifecycle.session.attemptId
+              )
             : undefined
         );
         const publishesArtifacts = Boolean(workspaceChanges.length);
@@ -6034,10 +6046,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const commit = this.commitNanoHostCloseout;
     const session = lifecycle.session!;
     if (!coreDb || !read || !commit) throw nanoHostCloseoutHeld();
-    const original = readRetainedNanoHostSubmission(coreDb, session.attemptId);
-    if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
-      throw nanoHostCloseoutHeld();
-    const { lease } = original;
+
     const readCurrent = async () => {
       const current = await requireNanoHostSnapshot(
         coreDb,
@@ -6047,16 +6056,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       if (
         !current ||
-        !isDeepStrictEqual(current.lease, lease) ||
+        current.lease.attempt.attemptId !== session.attemptId ||
+        current.lease.attempt.phase !== 'closing' ||
+        current.lease.attempt.fenceRef ||
         !isDeepStrictEqual(current.session, lifecycle.session)
       )
         throw nanoHostCloseoutHeld();
       return current;
     };
-    const { target } = await readCurrent();
+    const { target, lease } = await readCurrent();
     const observe = async () => {
       const current = await readCurrent();
-      if (!isDeepStrictEqual(current.target, target)) throw nanoHostCloseoutHeld();
+      if (!isDeepStrictEqual(current.target, target) || !isDeepStrictEqual(current.lease, lease))
+        throw nanoHostCloseoutHeld();
       return current;
     };
     return {
@@ -6147,41 +6159,32 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       this.readNanoHostEnvironment &&
       this.nanoHostHarnessWriter
     ) {
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId);
-      const retirable =
-        attempt.backendId === 'nanohost' &&
-        attempt.deadline === null &&
-        ((attempt.phase === 'closing' &&
-          (attempt.terminalCause === 'restart-interrupted' ||
-            attempt.terminalCause === 'execution-failed')) ||
-          (attempt.phase === 'closed' &&
-            attempt.operationId === null &&
-            attempt.terminalCause === 'turn-start-failed'));
-      if (retirable) {
-        const hasLiveReservation = await this.readNanoHostEnvironment('nanohost.live-reservation', [
-          attempt.attemptId,
-        ]);
-        if (
-          !isDeepStrictEqual(
-            attempt,
-            requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId)
+      const owner = lifecycle.session;
+      const reservation = await this.readNanoHostEnvironment(
+        'nanohost.core-retirable-reservation',
+        [owner.attemptId]
+      );
+      if (reservation.state !== 'ready' || lifecycle.session !== owner)
+        throw nanoHostCloseoutHeld();
+      if (reservation.value) {
+        await retireUnusedNanoHostSandboxTurn(this.nanoHostHarnessWriter(), {
+          attemptId: owner.attemptId,
+          timestamp: this.currentTime(),
+        });
+        const refreshed = await this.readNanoHostEnvironment('nanohost.backend-session', {
+          attemptId: owner.attemptId,
+        });
+        if (lifecycle.session !== owner) throw nanoHostCloseoutHeld();
+        if (refreshed.state === 'ready' && refreshed.value) {
+          if (
+            refreshed.value.backendSessionId !== owner.backendSessionId ||
+            refreshed.value.attemptId !== owner.attemptId
           )
-        )
-          throw nanoHostCloseoutHeld();
-        if (hasLiveReservation.state === 'ready' && hasLiveReservation.value) {
-          await retireUnusedNanoHostSandboxTurn(this.nanoHostHarnessWriter(), {
-            attemptId: attempt.attemptId,
-            timestamp: this.currentTime(),
-          });
-          const refreshed = await this.readNanoHostEnvironment('nanohost.backend-session', {
-            attemptId: lifecycle.session.attemptId,
-          });
-          if (refreshed.state === 'ready' && refreshed.value) {
-            lifecycle.session = refreshed.value;
-            lifecycle.physicalCleanedAt = refreshed.value.physicalCleanedAt;
-            lifecycle.workspaceHandoffState = refreshed.value.workspaceHandoffState;
-            if (lifecycle.session.state === 'cleaned') return;
-          }
+            throw nanoHostCloseoutHeld();
+          lifecycle.session = refreshed.value;
+          lifecycle.physicalCleanedAt = refreshed.value.physicalCleanedAt;
+          lifecycle.workspaceHandoffState = refreshed.value.workspaceHandoffState;
+          if (lifecycle.session.state === 'cleaned') return;
         }
       }
     }
@@ -6194,17 +6197,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       this.cleanupPreparation &&
       this.readNanoHostEnvironment
     ) {
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId);
-      const observed = await this.readNanoHostEnvironment('nanohost.cleanup-only', [attempt]);
-      if (
-        observed.state !== 'ready' ||
-        !isDeepStrictEqual(
-          attempt,
-          requireSchedulerExecutionAttempt(this.coreDb, attempt.attemptId)
-        )
-      )
-        throw nanoHostCloseoutHeld();
-      if (observed.value) unusedAttempt = attempt;
+      const owner = lifecycle.session;
+      const observed = await this.readNanoHostEnvironment('nanohost.core-unused-attempt', [
+        owner.attemptId,
+      ]);
+      if (observed.state !== 'ready' || lifecycle.session !== owner) throw nanoHostCloseoutHeld();
+      unusedAttempt = observed.value;
     }
     const adoptPreparation =
       unusedAttempt && this.cleanupPreparation
@@ -6279,7 +6277,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'inspect-cleanup',
         undefined,
         lifecycle.session && this.coreDb
-          ? requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId)
+          ? await requireSchedulerExecutionAttemptAsync(this.coreDb, lifecycle.session.attemptId)
           : undefined
       );
       const workspaceProof = closeout
@@ -6770,7 +6768,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     attemptId: string
   ): Promise<void> {
     if (!this.coreDb) throw new Error('Worker outcome requires its Core attempt.');
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    const attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, attemptId);
     if (
       attempt.workspaceId !== workspaceIdForOwner(turnScope.owner) ||
       attempt.threadId !== turnScope.threadId ||
@@ -6934,17 +6932,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!this.coreDb) throw new Error('Worker terminal journal requires Core lineage.');
     const turn = store.getTurnById(turnId);
     const workspaceId = workspaceIdForOwner(turn.owner);
-    // Preparing a terminal tuple reads authority; only its worker commit can write it.
-    const reader = openControlStoreProductReadHandle(
-      workspaceDbPath(this.coreDb.dataRoot, workspaceId),
-      turn.owner
+    return workerTurnTerminalPublication(
+      { dataRoot: this.coreDb.dataRoot, workspaceId },
+      turnId,
+      outcome,
+      attemptId
     );
-    const workspaceDb = bindWorkspaceSqlite(reader.sqlite, this.coreDb.dataRoot, workspaceId);
-    try {
-      return await workerTurnTerminalPublication(workspaceDb, turnId, outcome, attemptId);
-    } finally {
-      reader.close();
-    }
   }
 
   /**
@@ -7204,13 +7197,13 @@ export async function workerStorageWorkSlotRef(
 }
 
 /** Creates only actual pre-effect obligations; the first Turn binding commits these intents atomically. */
-export function prepareWorkerTurnJournalIntents(
+export async function prepareWorkerTurnJournalIntents(
   workspaceDb: WorkspaceDb,
   environmentPackage: AgentEnvironmentPackage,
   attempt: ReturnType<typeof requireSchedulerExecutionAttempt>,
   target: ExecutionStepControl['target'],
   predecessor?: ReturnType<typeof requireSchedulerExecutionAttempt>
-): ExecutionJournalIntent[] {
+): Promise<ExecutionJournalIntent[]> {
   const turnId = environmentPackage.scope.turnId;
   if (
     attempt.turnId !== turnId ||
@@ -7220,38 +7213,26 @@ export function prepareWorkerTurnJournalIntents(
     attempt.phase !== 'open'
   )
     throw new Error('Worker journal requires its original unexecuted admission.');
-  const rows = workspaceDb.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=?')
-    .all(turnId) as { id: string }[];
-  let original: ReturnType<typeof readExecutionJournalRoot> | undefined;
-  if (predecessor) {
-    if (rows.length !== 1) throw new Error('Successor requires one original Workspace execution.');
-    const execution = {
-      owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
-      executionId: rows[0]!.id,
-    };
-    original = readExecutionJournalRoot(workspaceDb, execution);
-    const steps = workspaceDb.sqlite
-      .prepare(
-        `SELECT step_id AS stepId FROM control_execution_steps
-       WHERE execution_id=? AND json_extract(control_json,'$.kind')='terminal-publication'`
-      )
-      .all(execution.executionId) as { stepId: string }[];
-    const terminal =
-      steps.length === 1
-        ? readExecutionJournalInvocation(workspaceDb, { execution, stepId: steps[0]!.stepId })
-        : null;
-    if (
-      original.phase !== 'open' ||
-      original.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-      terminal?.state !== 'cancelled' ||
-      terminal.control.attemptId !== predecessor.attemptId ||
-      !isDeepStrictEqual(terminal.control.outputRefs, [predecessor.fenceRef])
-    )
-      throw new Error('Successor requires the exact predecessor Workspace fence.');
-  } else if (rows.length !== 0) {
-    throw new Error('Worker journal requires its original unexecuted admission.');
-  }
+  const opening = currentScopeLifetime(workspaceDb, true);
+  if (!opening || (predecessor && !predecessor.fenceRef))
+    throw new Error('Worker journal requires its original Workspace and predecessor fence.');
+  const { dataRoot, workspaceId } = workspaceDb;
+  const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    workspaceId,
+    'workspace.worker-turn-root',
+    {
+      workspaceId,
+      path: opening.path,
+      turnId,
+      predecessor: predecessor
+        ? { attemptId: predecessor.attemptId, fenceRef: predecessor.fenceRef! }
+        : null,
+    }
+  );
+  if (result.state !== 'value' || currentScopeLifetime(workspaceDb, true) !== opening)
+    throw new Error('Worker Turn journal admission is unavailable.');
+  const original = result.value;
   const startTimeUnixNano = BigInt(Date.now()) * 1_000_000n;
   const newSpan: ExecutionJournalAdmission['span'] = {
     traceId: randomBytes(16).toString('hex'),
@@ -7345,23 +7326,28 @@ export function prepareWorkerTurnJournalIntents(
 }
 
 /** Reads original descriptors through their owning journal; this read grants no effect or new allowance. */
-async function readWorkerTurnJournal(workspaceDb: WorkspaceDb, turnId: string) {
-  const rows = workspaceDb.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=?')
-    .all(turnId) as { id: string }[];
-  if (rows.length !== 1) throw new Error('Worker Turn requires exactly one admitted execution.');
-  const ref = {
-    owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
-    executionId: rows[0]!.id,
-  };
-  const reader = createExecutionStepJournalReader(workspaceDb, ref.owner);
-  const root = await reader.readExecution(ref);
+async function readWorkerTurnJournal(
+  workspaceDb: WorkspaceDb,
+  turnId: string,
+  selection: CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']['selection'],
+  generation?: number
+) {
+  const opening = currentScopeLifetime(workspaceDb, true);
+  if (!opening) throw new Error('Worker Turn Workspace is unavailable.');
+  const { dataRoot, workspaceId } = workspaceDb;
+  const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    workspaceId,
+    'workspace.worker-turn-journal',
+    { workspaceId, turnId, path: opening.path, selection }
+  );
   if (
-    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-    root.workId !== turnId
+    result.state !== 'value' ||
+    currentScopeLifetime(workspaceDb, true) !== opening ||
+    (generation !== undefined && result.openingGeneration !== generation)
   )
-    throw new Error('Worker Turn journal definition or owner conflicts.');
-  return { root, reader };
+    throw new Error('Worker Turn journal is unavailable.');
+  return { ...result.value, generation: result.openingGeneration };
 }
 
 /** Reads this attempt's acknowledged output prefix; terminality or physical absence supplies no substitute. */
@@ -7372,7 +7358,9 @@ export async function hasCompletedWorkerTurnCollection(
     'turnId' | 'attemptId' | 'sandboxBindingRef' | 'packageSnapshotId'
   >
 ): Promise<boolean> {
-  const { root, reader } = await readWorkerTurnJournal(workspaceDb, session.turnId);
+  const journal = await readWorkerTurnJournal(workspaceDb, session.turnId, { kind: 'root' });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
+  const { root, generation } = journal;
   const client = getControlStoreWorkerClient();
   const stepRead = await client.readWorkspaceSnapshotAtRoot(
     workspaceDb.dataRoot,
@@ -7380,7 +7368,7 @@ export async function hasCompletedWorkerTurnCollection(
     'workspace.worker-turn-collection-steps',
     { executionId: root.ref.executionId }
   );
-  if (stepRead.state !== 'value') {
+  if (stepRead.state !== 'value' || stepRead.openingGeneration !== generation) {
     throw new Error('Workspace execution step collection read is unavailable.');
   }
   const rows = stepRead.value;
@@ -7391,7 +7379,14 @@ export async function hasCompletedWorkerTurnCollection(
   ];
   let prefix = 0;
   for (const { stepId } of rows) {
-    const invocation = await reader.readInvocation({ execution: root.ref, stepId });
+    const read = await readWorkerTurnJournal(
+      workspaceDb,
+      session.turnId,
+      { kind: 'invocation', ref: { execution: root.ref, stepId } },
+      generation
+    );
+    if (read.kind !== 'invocation') throw new Error('Worker Turn collection step is unavailable.');
+    const { invocation } = read;
     if (
       invocation.state === 'completed' &&
       invocation.control.attemptId === session.attemptId &&
@@ -7412,7 +7407,8 @@ async function readWorkerTurnJournalObligation(
   kind: 'materialize' | 'terminal-publication' | 'release',
   selector?: { attemptId?: string; bindingRef?: string }
 ) {
-  const journal = await readWorkerTurnJournal(workspaceDb, turnId);
+  const journal = await readWorkerTurnJournal(workspaceDb, turnId, { kind: 'root' });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
   const client = getControlStoreWorkerClient();
   const stepRead = await client.readWorkspaceSnapshotAtRoot(
     workspaceDb.dataRoot,
@@ -7424,7 +7420,7 @@ async function readWorkerTurnJournalObligation(
       operation: `worker.${kind}`,
     }
   );
-  if (stepRead.state !== 'value') {
+  if (stepRead.state !== 'value' || stepRead.openingGeneration !== journal.generation) {
     throw new Error('Workspace execution step obligation read is unavailable.');
   }
   const candidates = stepRead.value;
@@ -7439,10 +7435,14 @@ async function readWorkerTurnJournalObligation(
         )
       : candidates;
   if (rows.length !== 1) throw new Error('Worker journal requires its original unique obligation.');
-  const invocation = await journal.reader.readInvocation({
-    execution: journal.root.ref,
-    stepId: rows[0]!.step_id,
-  });
+  const selected = await readWorkerTurnJournal(
+    workspaceDb,
+    turnId,
+    { kind: 'invocation', ref: { execution: journal.root.ref, stepId: rows[0]!.step_id } },
+    journal.generation
+  );
+  if (selected.kind !== 'invocation') throw new Error('Worker Turn obligation is unavailable.');
+  const { invocation } = selected;
   return {
     ...journal,
     invocation,
@@ -7496,14 +7496,30 @@ export async function beginWorkerTurnJournalStep(
   const { root, invocation } = original;
   if (root.phase === 'closed') throw new Error('Worker journal execution is already closed.');
   const parent = correlation?.parent;
-  const inspected = correlation?.inspectedStep
-    ? await original.reader.readInvocation(correlation.inspectedStep)
-    : undefined;
-  const inspectedSpan = inspected
-    ? (await original.reader.readEndedSteps(inspected.ref.execution)).find(
-        (step) => step.ref.stepId === inspected.ref.stepId
-      )?.span
-    : undefined;
+  let inspectedSpan: ReturnType<typeof decodeExecutionJournalSpan> | undefined;
+  if (correlation?.inspectedStep) {
+    const inspected = await readWorkerTurnJournal(
+      workspaceDb,
+      turnId,
+      { kind: 'invocation', ref: correlation.inspectedStep },
+      original.generation
+    );
+    if (
+      inspected.kind !== 'invocation' ||
+      !isDeepStrictEqual(inspected.invocation.ref.execution, root.ref)
+    )
+      throw new Error('Worker Turn inspection owner changed.');
+    const ended = await readWorkerTurnJournal(
+      workspaceDb,
+      turnId,
+      { kind: 'ended', executionId: root.ref.executionId },
+      original.generation
+    );
+    if (ended.kind !== 'ended') throw new Error('Worker Turn inspection steps unavailable.');
+    inspectedSpan = ended.steps.find(
+      (step) => step.ref.stepId === inspected.invocation.ref.stepId
+    )?.span;
+  }
   const selectedCarriage = carriage ?? { ...invocation.carriage, operation: `worker.${kind}` };
   let deadlineUnixNano = correlation
     ? correlation.deadline === null
@@ -7612,19 +7628,27 @@ export async function endWorkerTurnJournalStep(
     workspaceScope.dataRoot,
     workspaceScope.workspaceId
   );
-  const { root, reader } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
+  const journal = await readWorkerTurnJournal(workspaceDb, intent.execution.workId, {
+    kind: 'root',
+  });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
+  const { root } = journal;
   const { control, parent, carriage, inspectedStep } = intent;
   const ref = { execution: root.ref, stepId: intent.stepId };
   // A reservation request advancing after this read makes the settlement revision stale.
-  if (
-    control.kind === 'materialize' &&
-    carriage.operation === 'sandbox.create' &&
-    !isDeepStrictEqual(
-      control.authorityRefs,
-      (await reader.readInvocation(ref)).control.authorityRefs
+  if (control.kind === 'materialize' && carriage.operation === 'sandbox.create') {
+    const selected = await readWorkerTurnJournal(
+      workspaceDb,
+      intent.execution.workId,
+      { kind: 'invocation', ref },
+      journal.generation
+    );
+    if (
+      selected.kind !== 'invocation' ||
+      !isDeepStrictEqual(control.authorityRefs, selected.invocation.control.authorityRefs)
     )
-  )
-    throw new Error('NanoHost Create reservation changed before settlement.');
+      throw new Error('NanoHost Create reservation changed before settlement.');
+  }
   const acknowledgedHarnessWait =
     control.operationId === null &&
     parent === null &&
@@ -7720,7 +7744,14 @@ export async function endWorkerTurnJournalRelease(
     if (release.root.phase === 'closed' || selection?.keepOpen) return;
   } else if (release.invocation.state !== 'intent')
     throw new Error('Worker release obligation conflicts with its result.');
-  const ended = await release.reader.readEndedSteps(release.root.ref);
+  const steps = await readWorkerTurnJournal(
+    workspaceDb,
+    turnId,
+    { kind: 'ended', executionId: release.root.ref.executionId },
+    release.generation
+  );
+  if (steps.kind !== 'ended') throw new Error('Worker release steps unavailable.');
+  const ended = steps.steps;
   // This entry is reached only after releaseTerminalAttempt verifies output, collection,
   // drain, route revocation and the exact backend fence. Link that later proof separately.
   for (const unknown of ended.filter(
@@ -7728,7 +7759,14 @@ export async function endWorkerTurnJournalRelease(
       step.state === 'unknown' &&
       (selection === undefined || step.control.attemptId === selection.attemptId)
   )) {
-    const linked = await release.reader.readLinkedInspections(unknown.ref);
+    const inspections = await readWorkerTurnJournal(
+      workspaceDb,
+      turnId,
+      { kind: 'linked', ref: unknown.ref },
+      release.generation
+    );
+    if (inspections.kind !== 'linked') throw new Error('Worker release inspections unavailable.');
+    const linked = inspections.links;
     if (
       linked.some(
         ({ inspection }) =>

@@ -148,7 +148,7 @@ export interface StartTurnInput
    *
    * Callers that need a bounded acceptance signal must filter to the exact requested Turn.
    */
-  onSubmissionSettled?: () => void;
+  onSubmissionSettled?: () => Promise<void>;
   onMaterialization?: () => void;
   onTurnCreated?: (turn: z.infer<typeof TurnSchema>) => void | Promise<void>;
 }

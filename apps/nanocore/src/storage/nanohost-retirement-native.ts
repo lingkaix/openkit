@@ -1,17 +1,90 @@
+import { isDeepStrictEqual } from 'node:util';
+import { isIdleDeleteReceiptFor } from '../runtime/core-journal-records.js';
 import type { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import type { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
+import {
+  readConsumedIdleDelete,
+  readIdleDeleteOccurrence,
+} from '../runtime/execution-reconciler.js';
 import type {
   NanoHostRetirementProof,
   readOriginalNanoHostRetirementProof,
 } from '../runtime/nanohost-create-journal.js';
+import {
+  type NanoHostCreatorSession,
+  nanoHostIncarnationIdFromBackendSessionId,
+} from '../runtime/nanohost-effect-identity.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
+import type { CoreDb } from './db.js';
+import { evaluateRetainedExactStopForIdleDelete } from './host-desired-obligations.js';
+import {
+  readHostNativeHandoffOutboxRow,
+  readNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 
 type OriginalPlacement = NonNullable<WorkerBackendSessionRecord['originalPlacement']>;
+
+/** Authorize Native release from the original committed Host proof. Core consumption follows Native stop. */
+export function readIdleReleaseAuthorization(
+  core: CoreDb,
+  session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession
+) {
+  const occurrence = readIdleDeleteOccurrence(core, session, creator);
+  if (!occurrence) return null;
+  const { root, original, requestId } = occurrence;
+  if (root.phase === 'closed') {
+    // Late Delete admission can already have consumed a retained stop.
+    const completed = readConsumedIdleDelete(core, session, creator);
+    return completed && { result: completed.result, observer: completed.observer, pending: false };
+  }
+  if (
+    original.state !== 'intent' ||
+    original.carriage.bindingRef !== session.sandboxBindingRef ||
+    creator.sandboxBindingRef !== session.sandboxBindingRef
+  )
+    return null;
+  const targetId = session.runtimeTargetId;
+  const sandboxId = nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId);
+  const handoff = readHostNativeHandoffOutboxRow(
+    core.sqlite,
+    targetId,
+    sandboxId,
+    'sandbox-runtime'
+  );
+  if (
+    handoff?.state !== 'pending' ||
+    handoff.originalKey !== requestId ||
+    !handoff.projection.observer ||
+    handoff.projection.observer.deploymentId !== session.deploymentId ||
+    handoff.projection.observer.identityId !== creator.originalPlacement?.hostId
+  )
+    return null;
+  const desired = readNanoHostDesiredObject(core.sqlite, targetId, sandboxId);
+  if (
+    desired?.kind !== 'sandbox' ||
+    desired.spec.deleteRequestId !== requestId ||
+    desired.spec.sandboxBindingRef !== session.sandboxBindingRef
+  )
+    return null;
+  const stop = evaluateRetainedExactStopForIdleDelete(desired, {
+    deleteRequestId: requestId,
+    sandboxId,
+    originPhysicalEpoch: session.originPhysicalEpoch,
+    observer: handoff.projection.observer,
+  });
+  if (
+    !stop ||
+    !('state' in stop.result) ||
+    !isIdleDeleteReceiptFor(original, stop) ||
+    !isDeepStrictEqual(stop.result, handoff.projection.receiptResult)
+  )
+    return null;
+  return { result: stop.result, observer: stop.observer, pending: true };
+}
 
 interface HeldRetirementReaders {
   readonly requireAttempt: typeof requireSchedulerExecutionAttempt;
   readonly readRetirementProof: typeof readOriginalNanoHostRetirementProof;
-  readonly readConsumedDelete: typeof readConsumedIdleDelete;
   readonly hashPlacement: (placement: OriginalPlacement) => string;
 }
 
@@ -66,7 +139,7 @@ export function readHeldRetirementStop(
       : null;
   const original =
     proofKind === 'exact'
-      ? sessions.map((item) => readers.readConsumedDelete(core, item, creator)).find(Boolean)
+      ? sessions.map((item) => readIdleReleaseAuthorization(core, item, creator)).find(Boolean)
       : covered && {
           result: covered.proof.stop,
           observer: covered.proof.observer,

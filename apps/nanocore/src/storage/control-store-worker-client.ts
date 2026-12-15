@@ -247,11 +247,7 @@ import {
   type CoreWriteHostIndex,
   createCoreWriteEntry,
 } from './core-write-entry.js';
-import type {
-  CaptureGeneration,
-  OpeningGeneration,
-  ReaderGeneration,
-} from './core-write-lifecycle.js';
+import type { CaptureGeneration, OpeningGeneration } from './core-write-lifecycle.js';
 import {
   type CoreWriteClientPort,
   type CoreWritePerCallContext,
@@ -902,8 +898,6 @@ interface Opening extends CoreWriteEntryOpening {
   readonly hostIndex: CoreWriteHostIndex;
   readonly path: string;
   openingGeneration: OpeningGeneration;
-  readerGeneration: ReaderGeneration;
-  activeReaders: number;
   closing?: boolean;
   readonly inFlightReads: Set<Promise<unknown>>;
   identity: string | undefined;
@@ -3647,6 +3641,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         rawInput
       ) => {
         const input = freezeEntry(rawInput);
+        const expectedTenure = this.#entry.pinInspectionConnection(root, input.targetId);
         return onHost0CoreAndNative(async (core, openingRequestId, nanoHostOwnerIdentity) => {
           if (!journalReceiver)
             throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
@@ -3666,12 +3661,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               this.#entry.hasRootBackupHold()
             )
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            const reply = await this.#entry.execute({
-              operation: 'core-journal',
-              database: coreDatabase,
-              input: { ...input, kind: 'retirement-inspection-intent', openingRequestId },
-              context: { nanoHostOwnerIdentity },
-            });
+            const reply = await this.#entry.execute(
+              {
+                operation: 'core-journal',
+                database: coreDatabase,
+                input: { ...input, kind: 'retirement-inspection-intent', openingRequestId },
+                context: { nanoHostOwnerIdentity },
+              },
+              { callOptions: { expectedTenure } }
+            );
             if (reply.operation !== 'core-journal')
               throw new ControlStoreWorkerError('integrity', 'unknown');
             if (reply.result === null) return null;
@@ -6648,8 +6646,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         command: binding,
         ...physical,
         openingGeneration,
-        readerGeneration: 0 as ReaderGeneration,
-        activeReaders: 0,
         closing: false,
         inFlightReads: new Set(),
         acknowledged: false,
@@ -10985,6 +10981,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
           closeWorkspaceProductReadHandles(opening.path);
           while (opening.inFlightReads.size) await Promise.allSettled([...opening.inFlightReads]);
+          await this.#entry.drainAndUnregisterOpeningReads(database, opening.openingGeneration);
         }
         const reply = await this.#entry.execute(
           { operation: 'recovery-seal', database },

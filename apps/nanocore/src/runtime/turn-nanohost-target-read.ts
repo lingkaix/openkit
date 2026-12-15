@@ -1,5 +1,7 @@
-import { allocateEntityId } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
 
+import type { WorkerCredentialFileBinding } from '@openkit/config-schema';
+import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
 import {
@@ -14,6 +16,10 @@ import {
 } from '../storage/nanohost-transport-owner.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import type { InspectNanoHostHarnessContinuityInput } from './nanohost-harness-records.js';
+import type {
+  WorkerProviderAccessShapeReader,
+  WorkerProviderCredentialBinding,
+} from './provider-credential-binding.js';
 import type { TaskSteerRunTarget } from './types.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
@@ -25,6 +31,38 @@ interface TurnHarnessSubject {
   readonly attemptId: string;
   readonly harnessHandleId: string;
   readonly harnessInstanceId: string;
+}
+
+/** Authority needs the reference declarations and the consumer identity, never supplied values. */
+export function turnCredentialConsumer(pkg: AgentEnvironmentPackagePreview) {
+  return {
+    scope: pkg.scope,
+    snapshotId: pkg.snapshotId,
+    agent: { agentId: pkg.agent.agentId },
+    credentials: pkg.credentials,
+  };
+}
+
+/** Recheck the live profile and expiry after the durable observation, including at enqueue. */
+export function assertProviderDelivery(
+  bindings: readonly WorkerProviderCredentialBinding[],
+  expiries: readonly (string | null)[],
+  readShape: WorkerProviderAccessShapeReader | undefined
+) {
+  if (
+    bindings.length !== expiries.length ||
+    bindings.some((binding, index) => {
+      const expiry = expiries[index];
+      return (
+        expiry === undefined ||
+        (expiry !== null && !(Date.parse(expiry) > Date.now())) ||
+        (readShape && !isDeepStrictEqual(readShape(binding.profileId), binding.accessShape))
+      );
+    })
+  )
+    throw new Error(
+      'Provider supply has no current exact grant, generation and network authority.'
+    );
 }
 
 /** Read the named, verified snapshots for this Turn. Never substitute the root for a refused owner. */
@@ -53,17 +91,82 @@ export class TurnNanoHostReads {
       owner?.value.readSnapshot
     );
   }
-  readHandleEvidence(session: TurnHarnessSubject) {
+  /** Pin the original file grant cutoff, not the secret or a reusable authorization result. */
+  async prepareRuntimeFileCarriage(
+    session: TurnHarnessSubject,
+    isCurrent: () => boolean,
+    binding: WorkerCredentialFileBinding,
+    checkAll = false
+  ) {
+    const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
+    const file = {
+      declarationId: binding.declarationId,
+      targetPath: binding.target.path,
+      referenceId: binding.material.referenceId,
+      version: binding.material.version,
+    };
+    const { attempt, expiresAt, expiries } = await this.snapshot(
+      'nanohost.core-workspace-file-authority',
+      [consumer.scope.workspaceId, session.attemptId, consumer, file, checkAll]
+    );
+    const assertCurrent = (expiry: string | null) => {
+      if (
+        !isCurrent() ||
+        session.attemptId !== attempt.attemptId ||
+        !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
+        binding.declarationId !== file.declarationId ||
+        binding.target.path !== file.targetPath ||
+        binding.material.referenceId !== file.referenceId ||
+        binding.material.version !== file.version ||
+        [expiry, ...expiries].some((value) => value !== null && !(Date.parse(value) > Date.now()))
+      )
+        throw new Error('Credential carriage lost its current session or material authority.');
+    };
+    assertCurrent(expiresAt);
+    return {
+      attempt,
+      consumer,
+      file,
+      assertCurrent,
+      deadlineUnixMs: expiresAt === null ? undefined : Date.parse(expiresAt),
+    };
+  }
+
+  async requirePackageAttempt(packageSnapshotId: string) {
+    const attempt = await this.snapshot('nanohost.core-package-attempt', [packageSnapshotId]);
+    if (!attempt) throw new Error('NanoHost effect lineage has no durable execution attempt.');
+    return attempt;
+  }
+  private handleIdentity(session: TurnHarnessSubject) {
     const { workspaceId, threadId, launchId } = session.environmentPackage.scope;
-    return this.snapshot('nanohost.handle-evidence', [
-      {
-        harnessHandleId: session.harnessHandleId,
-        harnessInstanceId: session.harnessInstanceId,
-        workspaceId,
-        threadId,
-        launchId,
-      },
+    return {
+      harnessHandleId: session.harnessHandleId,
+      harnessInstanceId: session.harnessInstanceId,
+      workspaceId,
+      threadId,
+      launchId,
+    };
+  }
+  readHandleEvidence(session: TurnHarnessSubject) {
+    return this.snapshot('nanohost.core-handle-evidence', [this.handleIdentity(session)]);
+  }
+  async readCollectionAuthority(session: TurnHarnessSubject) {
+    const handle = this.handleIdentity(session);
+    const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
+    const result = await this.snapshot('nanohost.core-workspace-comparison', [
+      handle.workspaceId,
+      handle,
+      consumer,
     ]);
+    if (
+      !isDeepStrictEqual(handle, this.handleIdentity(session)) ||
+      !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
+      result.evidence.some(
+        (item) => item.expiresAt !== null && !(Date.parse(item.expiresAt) > Date.now())
+      )
+    )
+      throw new Error('Credential comparison owner changed.');
+    return result;
   }
   inspectHarnessContinuity(input: InspectNanoHostHarnessContinuityInput, requireCurrent: boolean) {
     return this.snapshot('nanohost.core-continuity', [
@@ -85,8 +188,15 @@ export class TurnNanoHostReads {
     ]);
   }
   /** Same exact native binding read used by delivery; no operation is prepared or reserved. */
-  readSteerEvidence(session: TurnHarnessSubject, target: TaskSteerRunTarget, inspectSlot: boolean) {
-    return this.snapshot('nanohost.core-steer', [
+  async readSteerEvidence(
+    session: TurnHarnessSubject,
+    target: TaskSteerRunTarget,
+    inspectSlot: boolean,
+    delivery?: { inputItemId: string; inputDigest: string }
+  ) {
+    const consumer = structuredClone(turnCredentialConsumer(session.environmentPackage));
+    const result = await this.snapshot('nanohost.core-workspace-steer', [
+      target.workspaceId,
       {
         workspaceId: target.workspaceId,
         threadId: target.threadId,
@@ -97,7 +207,17 @@ export class TurnNanoHostReads {
         harnessHandleId: session.harnessHandleId,
       },
       inspectSlot,
+      consumer,
+      delivery ?? null,
     ]);
+    if (
+      !isDeepStrictEqual(consumer, turnCredentialConsumer(session.environmentPackage)) ||
+      result.credentials.some(
+        (value) => value.expiresAt && !(Date.parse(value.expiresAt) > Date.now())
+      )
+    )
+      throw new Error('Steer credential authority changed.');
+    return result;
   }
 }
 

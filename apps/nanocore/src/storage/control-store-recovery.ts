@@ -46,6 +46,7 @@ import {
   readPendingRequest,
   renderPendingOutcomeItems,
 } from '../runtime/pending-requests.js';
+import { readWorkerTerminalFacts } from '../runtime/runtime-evidence.js';
 import {
   hasTerminalTaskWorkerOutcome,
   listExportableWorkerCheckpoints,
@@ -735,15 +736,7 @@ export async function prepareControlRecoveryHistory(
         .pluck()
         .get(turn.id)
     );
-    const governed = db.sqlite
-      .prepare('SELECT 1 FROM control_executions WHERE work_id=?')
-      .get(turn.id)
-      ? await (await import('../runtime/worker-turn-failure.js')).workerTurnTerminalPublication(
-          db,
-          turn.id,
-          'interrupted'
-        )
-      : undefined;
+    const governed = readWorkerTerminalFacts(db, turn.id, 'interrupted')?.publication;
     const input: ControlTerminalTransition = {
       owner,
       turn: {
