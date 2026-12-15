@@ -130,6 +130,7 @@ export interface DesiredObjectRecordState {
   readonly lastObservedAttempt?: number | null | undefined;
   /** B-2: Desired-set revision at which `want === 'forget'` was actually sent to the Host in a committed Sync reply. */
   readonly forgetSentRevision?: number | null | undefined;
+  readonly lastSentRevision?: number | null | undefined;
   /** B-1: Complete durable settlement metadata computed solely by `decideDesiredObjectTransition`. */
   readonly settlementMeta?: Readonly<Record<string, unknown>> | null | undefined;
   readonly refusalRecords: readonly DesiredRefusalRecord[];
@@ -478,6 +479,7 @@ function computeSettlementMeta(
   delete next.releaseProved;
   delete next.retainedExactStopProof;
   delete next.forgetSentRevision;
+  delete next.lastSentRevision;
   delete next.pendingNativeHandoff;
   delete next.completedNativeHandoff;
   if (nextObject.stepOutcome.state !== 'open') {
@@ -491,6 +493,9 @@ function computeSettlementMeta(
   }
   if (typeof nextObject.forgetSentRevision === 'number') {
     next.forgetSentRevision = nextObject.forgetSentRevision;
+  }
+  if (typeof nextObject.lastSentRevision === 'number') {
+    next.lastSentRevision = nextObject.lastSentRevision;
   }
   if (nextObject.handoff.state === 'pending') {
     const prevPending = isPlainObject(baseMeta?.pendingNativeHandoff)
@@ -803,18 +808,30 @@ function decideDesiredObjectTransitionCore(
         event.sentRevision !== undefined &&
         (typeof existing.forgetSentRevision !== 'number' ||
           existing.forgetSentRevision < existing.desiredRevision);
-      if (nextContactLevel === existing.contactLevel && !shouldRecordForgetSent) {
+      const shouldRecordLastSent =
+        event.sentRevision !== undefined &&
+        (typeof existing.lastSentRevision !== 'number' ||
+          existing.lastSentRevision < existing.desiredRevision);
+      if (
+        nextContactLevel === existing.contactLevel &&
+        !shouldRecordForgetSent &&
+        !shouldRecordLastSent
+      ) {
         return noChangeOutput(state);
       }
       const nextForgetSentRevision = shouldRecordForgetSent
         ? event.sentRevision
         : existing.forgetSentRevision;
+      const nextLastSentRevision = shouldRecordLastSent
+        ? event.sentRevision
+        : existing.lastSentRevision;
       const nextObject: DesiredObjectRecordState = {
         ...existing,
         contactLevel: nextContactLevel,
         ...(nextForgetSentRevision !== undefined
           ? { forgetSentRevision: nextForgetSentRevision }
           : {}),
+        ...(nextLastSentRevision !== undefined ? { lastSentRevision: nextLastSentRevision } : {}),
         updatedAt: event.observedAt,
       };
       return {
@@ -1350,6 +1367,13 @@ function decideDesiredObjectTransitionCore(
           }
           if (event.syncEpoch !== existing.originEpochId) {
             return { ok: false, reason: 'never_started_wrong_epoch' };
+          }
+          if (
+            existing.lastSentRevision === null ||
+            (typeof existing.lastSentRevision === 'number' &&
+              existing.lastSentRevision < existing.desiredRevision)
+          ) {
+            return { ok: false, reason: 'never_started_withdrawal_not_sent' };
           }
           if (event.appliedDesiredRevision < existing.desiredRevision) {
             return { ok: false, reason: 'never_started_before_withdrawal_revision' };
