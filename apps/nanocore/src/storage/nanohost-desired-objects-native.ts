@@ -7,7 +7,7 @@ import {
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { type HostDesiredObject, HostSandboxObjectSpecSchema } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import {
@@ -568,6 +568,7 @@ function hydrateRecordState(input: {
       : completedOutbox !== undefined
         ? {
             state: 'completed',
+            handoffId: completedOutbox.handoffId,
             handoffKind: completedOutbox.handoffKind,
             originalKey: completedOutbox.originalKey,
             resultDigest: completedOutbox.resultDigest,
@@ -872,23 +873,6 @@ function applyDesiredObjectDecisionInTx(
   }
 
   for (const digest of decision.blobPruneDigests) {
-    const stillActive = orm
-      .select({ objectId: hostDesiredObjects.objectId })
-      .from(hostDesiredObjects)
-      .where(
-        and(
-          isNull(hostDesiredObjects.forgottenAt),
-          sql`json_extract(${hostDesiredObjects.specJson}, '$.dockerfileDigest') = ${digest}`
-        )
-      )
-      .get();
-    if (stillActive !== undefined) continue;
-    const blobExists = orm
-      .select({ digest: hostObjectBlobs.digest })
-      .from(hostObjectBlobs)
-      .where(eq(hostObjectBlobs.digest, digest))
-      .get();
-    if (blobExists === undefined) continue;
     runExactChanges(
       1,
       `delete host_object_blobs ${digest}`,
