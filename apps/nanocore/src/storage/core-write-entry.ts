@@ -420,6 +420,7 @@ interface CoreWriteEntryDeps<
     workspaceId: string,
     leases: CoreWriteWorkspaceLease[]
   ) => void;
+  readonly isWorkspaceGateClosed: (dataRoot: string, workspaceId: string) => boolean;
   readonly retainParentWorkspaceLeases: (
     parents: readonly CoreWriteWorkspaceLease[],
     leases: CoreWriteWorkspaceLease[]
@@ -2098,6 +2099,17 @@ export function createCoreWriteEntry<
           if (deps.isStoppingOrClosed() || host.failed) {
             reconciler.markHostReattachFailed(host.index);
             return false;
+          }
+          const physical = opening.command.physicalScope ?? opening.command.productOwner;
+          if (
+            opening.command.dataRoot &&
+            (physical?.kind === 'workspace' || physical?.kind === 'app') &&
+            deps.isWorkspaceGateClosed(opening.command.dataRoot, physical.workspaceId)
+          ) {
+            // Do not take a workspace lease or reopen a closed/frozen Workspace DB on worker exit;
+            // the next admitted call after the gate reopens will re-open cleanly.
+            opening.acknowledged = false;
+            continue;
           }
           const nextOpeningGeneration = (opening.openingGeneration + 1) as OpeningGeneration;
           const reply = await executeInternalRef(

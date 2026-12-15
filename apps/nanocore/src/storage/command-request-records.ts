@@ -792,7 +792,7 @@ export function* readCommandRequestRecordPagesFromSqlite(
   for (;;) {
     const rows = sqlite
       .prepare(
-        `${COMMAND_REQUEST_SELECT} WHERE response_kind <> 'storage-receipt'${afterKey === undefined ? '' : ' AND request_key > ?'} ORDER BY request_key ASC LIMIT 128`
+        `${COMMAND_REQUEST_SELECT} WHERE response_kind <> 'storage-receipt' AND command_name <> 'core-write.receipt'${afterKey === undefined ? '' : ' AND request_key > ?'} ORDER BY request_key ASC LIMIT 128`
       )
       .all(...(afterKey === undefined ? [] : [afterKey])) as CommandRequestRow[];
     if (rows.length === 0) return;
@@ -837,7 +837,7 @@ export function readDurableCommandRequestRecords(dataRoot: string): DurableComma
         }
         const rows = sqlite
           .prepare(
-            `${COMMAND_REQUEST_SELECT} WHERE response_kind <> 'storage-receipt' ORDER BY created_at ASC, request_key ASC`
+            `${COMMAND_REQUEST_SELECT} WHERE response_kind <> 'storage-receipt' AND command_name <> 'core-write.receipt' ORDER BY created_at ASC, request_key ASC`
           )
           .all() as CommandRequestRow[];
         for (const row of rows) {
@@ -978,7 +978,7 @@ export function listCommandRequestRecords(
       return (
         db.sqlite
           .prepare(
-            `${commandRequestSelect(db)} WHERE response_kind <> 'storage-receipt' ORDER BY created_at ASC, request_key ASC`
+            `${commandRequestSelect(db)} WHERE response_kind <> 'storage-receipt' AND command_name <> 'core-write.receipt' ORDER BY created_at ASC, request_key ASC`
           )
           .all() as CommandRequestRow[]
       ).flatMap((row) => {

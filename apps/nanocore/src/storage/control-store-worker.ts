@@ -523,6 +523,7 @@ import {
 } from './migrate.js';
 import {
   createNanoHostCoreReads,
+  isAdmittedWorkerStorageContributorAuthorized,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
 import {
@@ -3302,7 +3303,14 @@ function applyNanoHostOwnerMutation(
                       .get(attempt.workspaceId, contributor.responsibleUserId) as
                       | { readonly status: string }
                       | undefined;
-                    if (memberRow?.status !== 'active') {
+                    if (
+                      memberRow?.status !== 'active' &&
+                      !isAdmittedWorkerStorageContributorAuthorized(
+                        coreDb,
+                        attempt.attemptId,
+                        contributor.responsibleUserId
+                      )
+                    ) {
                       throw new WorkerStorageBindingError(
                         'authorization_denied',
                         'Worker storage contributor is not currently authorized.'

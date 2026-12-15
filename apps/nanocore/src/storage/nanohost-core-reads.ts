@@ -10,7 +10,10 @@ import {
   getNanoHostTransportTokenRecord,
   listNanoHostTransportTokenRecords,
 } from '../auth/nanohost-transport-token-store.js';
-import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
+import {
+  currentSchedulerAdmissionWorkspaceAuthority,
+  isCurrentDeploymentAdministrator,
+} from '../auth/operation-authorizer.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,
@@ -1383,6 +1386,29 @@ export function matchesNativeSandboxStopReceipt(
     return false;
   }
   return row.sandboxBindingRef === input.meta.sandboxBindingRef;
+}
+
+export function isAdmittedWorkerStorageContributorAuthorized(
+  coreDb: Parameters<typeof requireSchedulerExecutionAttemptAdmissionContext>[0],
+  attemptId: string,
+  responsibleUserId: string
+): boolean {
+  try {
+    const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attemptId);
+    const triggerUserId =
+      admission.triggerActor.kind === 'user'
+        ? admission.triggerActor.id
+        : 'responsibleUserId' in admission.triggerActor
+          ? (admission.triggerActor.responsibleUserId ?? null)
+          : null;
+    if (triggerUserId !== responsibleUserId) return false;
+    return (
+      currentSchedulerAdmissionWorkspaceAuthority(coreDb, admission, 'runtime.launch', true) !==
+      null
+    );
+  } catch {
+    return false;
+  }
 }
 
 export { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
