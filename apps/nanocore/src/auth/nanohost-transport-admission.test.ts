@@ -69,6 +69,8 @@ describe('NanoHost transport production admission', () => {
       harnessLifecycle: vi.fn(),
       transitionRuntimeTarget: vi.fn(),
       allocateTransportConnection: vi.fn(),
+      readSnapshot: vi.fn(),
+      readIngressSealed: vi.fn(),
     };
     const kernel = {
       reserveHolderIntent: vi.fn(),
@@ -78,7 +80,6 @@ describe('NanoHost transport production admission', () => {
     const app = new Hono<{ Variables: AuthVariables }>();
     registerNanoHostTransportAdmissionRoutes({
       app,
-      coreDb: undefined,
       nativeStorage: { state: 'ready', value: { owner, kernel } },
       sessionAuthority: createNanoHostTransportSessionAuthority(),
     });
@@ -96,12 +97,14 @@ describe('NanoHost transport production admission', () => {
     expect(owner.allocateTransportConnection).not.toHaveBeenCalled();
   });
 
-  it('does not allocate a generation when verification does not return a token record', async () => {
+  it('reports an unavailable admitted owner without verifying a token or allocating a generation', async () => {
     const owner = {
-      transport: vi.fn(async () => ({ kind: 'absent' as const })),
+      transport: vi.fn(),
       harnessLifecycle: vi.fn(),
       transitionRuntimeTarget: vi.fn(),
       allocateTransportConnection: vi.fn(),
+      readSnapshot: vi.fn(),
+      readIngressSealed: vi.fn(),
     };
     const kernel = {
       reserveHolderIntent: vi.fn(),
@@ -109,10 +112,22 @@ describe('NanoHost transport production admission', () => {
       inspectNanoHostEpochFence: vi.fn(),
     };
     const app = new Hono<{ Variables: AuthVariables }>();
+    const nativeStorage = new Proxy(
+      {
+        state: 'unavailable' as const,
+        owner: 'nanohost' as const,
+        reason: 'recovery-required' as const,
+      },
+      {
+        get(target, key, receiver) {
+          if (key === 'value') return { owner, kernel };
+          return Reflect.get(target, key, receiver);
+        },
+      }
+    );
     registerNanoHostTransportAdmissionRoutes({
       app,
-      coreDb: undefined,
-      nativeStorage: { state: 'ready', value: { owner, kernel } },
+      nativeStorage,
       sessionAuthority: createNanoHostTransportSessionAuthority(),
     });
     const response = await app.request('/api/nanohost/transport/session/admit', {
@@ -124,7 +139,7 @@ describe('NanoHost transport production admission', () => {
     await expect(response.json()).resolves.toMatchObject({
       code: 'nanohost_transport_storage_unavailable',
     });
-    expect(owner.transport).toHaveBeenCalledOnce();
+    expect(owner.transport).not.toHaveBeenCalled();
     expect(owner.transitionRuntimeTarget).not.toHaveBeenCalled();
     expect(owner.allocateTransportConnection).not.toHaveBeenCalled();
   });
