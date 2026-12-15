@@ -409,7 +409,6 @@ export function createRealBackedModeledNanoHostExchange(
   };
 
   return {
-    notifySessionReady: realExchange.notifySessionReady,
     async waitForSessionReady(signal) {
       await ensureStorage();
       await realExchange.waitForSessionReady(signal);
@@ -452,6 +451,10 @@ export function createRealBackedModeledNanoHostExchange(
     async readDesiredObject(targetId, objectId) {
       if (!storage) return null;
       return realExchange.readDesiredObject(targetId, objectId);
+    },
+    async readHostCensus(targetId, signal) {
+      await ensureStorage();
+      return realExchange.readHostCensus(targetId, signal);
     },
     async readDesiredSet(targetId) {
       if (!storage) return { revision: 0, objects: [] };

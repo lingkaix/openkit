@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -23,9 +24,9 @@ const TEST_DIGEST = `sha256:${'a'.repeat(64)}`;
 
 const tempDirs: string[] = [];
 
-async function openTestStorage() {
-  const dir = mkdtempSync(join(tmpdir(), 'openkit-contract-witness-'));
-  tempDirs.push(dir);
+async function openTestStorage(restartRoot?: string) {
+  const dir = restartRoot ?? mkdtempSync(join(tmpdir(), 'openkit-contract-witness-'));
+  if (!restartRoot) tempDirs.push(dir);
   const coreDb = openCoreDb(dir);
   applyMigrations(coreDb);
   const { deploymentId } = readDataRootLayoutMarker(dir);
@@ -38,17 +39,19 @@ async function openTestStorage() {
     observedAt: '2026-12-13T00:00:00.000Z',
   });
   expect(allocated.state).toBe('ready');
+  if (allocated.state !== 'ready' || !allocated.value) throw new Error('Host allocation failed.');
+  const generation = allocated.value.connectionGeneration;
   const ready = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
     kind: 'ready',
     targetId: 'host-1',
     identityId: 'host-1',
     deploymentId,
-    connectionGeneration: 1,
+    connectionGeneration: generation,
     slotCount: 2,
     freshEmpty: true,
     predecessorFenced: true,
     ready: true,
-    hostSequence: 1,
+    hostSequence: generation,
     liveSandboxes: [],
     liveMounts: [],
     physicalEpoch: TEST_EPOCH,
@@ -56,7 +59,7 @@ async function openTestStorage() {
     observedAt: '2026-12-13T00:00:00.000Z',
   });
   expect(ready.state).toBe('ready');
-  return { coreDb, deploymentId, storage: nativeStorage.value };
+  return { coreDb, deploymentId, storage: nativeStorage.value, generation };
 }
 
 afterEach(() => {
@@ -88,14 +91,15 @@ function makeSync(
   health: { status: string; cause?: string; ownerReviewLagMs: number } = {
     status: 'healthy',
     ownerReviewLagMs: 10,
-  }
+  },
+  connectionGeneration = 1
 ) {
   return new TextEncoder().encode(
     JSON.stringify({
       schemaVersion: 1,
       session: {
         physicalEpoch: TEST_EPOCH,
-        connectionGeneration: 1,
+        connectionGeneration,
         receiptStoreId: TEST_STORE,
       },
       seq,
@@ -1154,47 +1158,90 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
     }
   });
 
+  function censusSession({ coreDb, deploymentId, storage, generation }: TestStorage) {
+    const physicalConnection = {};
+    const readiness = { ...makeReadiness(storage, deploymentId), connectionGeneration: generation };
+    const exchange = createNanoHostObjectExchange({
+      requireExchangeReadiness: (conn) => {
+        if (conn !== physicalConnection) throw new Error('wrong connection');
+        return readiness;
+      },
+      readCurrentReadiness: () => readiness,
+      readFallbackTargetId: () => readiness.targetId,
+      readNativeStorage: () => storage,
+      readCoreDb: () => coreDb,
+      onHealthySync: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+      createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+    });
+
+    const sync = (seq: number, objects: unknown[]) =>
+      exchange.exchange(physicalConnection, makeSync(seq, 0, objects, undefined, generation));
+    return { exchange, sync, targetId: readiness.targetId };
+  }
+
+  const untracked = {
+    id: 'c25'.padEnd(64, '0'),
+    kind: 'sandbox',
+    phase: 'running',
+    attempt: 1,
+    facts: {},
+  };
+
   it('C2/T25 (stage-2 product-bug witness): an untracked census entry is consumed, not silently dropped — the unknown physically-labeled object leaves inspectable evidence (contract T25 record_untracked_census)', async () => {
-    const { coreDb, deploymentId, storage } = await openTestStorage();
+    const initial = await openTestStorage();
+    const { exchange, sync, targetId } = censusSession(initial);
     try {
-      const physicalConnection = {};
-      const readiness = makeReadiness(storage, deploymentId);
-      const exchange = createNanoHostObjectExchange({
-        requireExchangeReadiness: (conn) => {
-          if (conn !== physicalConnection) throw new Error('wrong connection');
-          return readiness;
-        },
-        readCurrentReadiness: () => readiness,
-        readFallbackTargetId: () => readiness.targetId,
-        readNativeStorage: () => storage,
-        readCoreDb: () => coreDb,
-        onHealthySync: () => {},
-        readSettledPreparedImage: async () => null,
-        settlePreparedImage: async () => {},
-        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
-      });
-      const untrackedId = 'c25'.padEnd(64, '0');
-      // The Host census reports a physically-labeled object Core never admitted (T25:
-      // census_untracked — the object is not in the Host table Core projected).
-      await exchange.exchange(
-        physicalConnection,
-        makeSync(1, 0, [
-          {
-            id: untrackedId,
-            kind: 'sandbox',
-            phase: 'running',
-            attempt: 1,
-            facts: {},
-          },
-        ])
-      );
-      // Contract T25 record_untracked_census: the unknown object must not vanish without a
-      // trace at Core. Inspectable evidence must exist for the operator or the recovery
-      // owner — a silent drop makes a physically live object invisible to every later cut.
-      const evidence = await exchange.readDesiredObject('host-1', untrackedId);
+      const desired = await sync(1, [untracked]);
+      expect(desired).toMatchObject({ revision: 0, objects: [] });
+      const evidence = await exchange.readHostCensus(targetId);
       expect(evidence).not.toBeNull();
+      expect(evidence).toMatchObject({ targetId, untrackedObjects: [untracked] });
+      expect(evidence?.untrackedObjects[0]).not.toHaveProperty('want');
+      expect(await exchange.readDesiredObject(targetId, untracked.id)).toBeNull();
+      expect((await exchange.readDesiredSet(targetId)).objects).toEqual([]);
+      expect(
+        initial.coreDb.sqlite.prepare('SELECT count(*) FROM host_desired_objects').pluck().get()
+      ).toBe(0);
+
+      const successor = { ...untracked, id: 'd25'.padEnd(64, '0') };
+      expect((await sync(2, [successor])).objects).toEqual([]);
+      expect((await exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([successor]);
+      await expect(sync(3, [untracked, untracked])).rejects.toThrow();
+      expect((await exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([successor]);
+      expect((await sync(4, [])).objects).toEqual([]);
+      expect((await exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([]);
     } finally {
-      coreDb.sqlite.close();
+      initial.coreDb.sqlite.close();
+    }
+  });
+
+  it('T25 keeps the Host census unknown after a Core restart until the first accepted Sync', async () => {
+    const first = await openTestStorage();
+    const root = first.coreDb.dataRoot;
+    try {
+      const { exchange, sync, targetId } = censusSession(first);
+      await sync(1, [untracked]);
+      expect((await exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([untracked]);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      first.coreDb.sqlite.close();
+    }
+    const next = await openTestStorage(root);
+    try {
+      expect(next.generation).toBeGreaterThan(first.generation);
+      const { exchange, sync, targetId } = censusSession(next);
+      expect(await exchange.readHostCensus(targetId)).toBeNull();
+      await expect(sync(1, [untracked, untracked])).rejects.toThrow();
+      expect(await exchange.readHostCensus(targetId)).toBeNull();
+      await sync(2, []);
+      expect(await exchange.readHostCensus(targetId)).toMatchObject({
+        targetId,
+        untrackedObjects: [],
+      });
+    } finally {
+      next.coreDb.sqlite.close();
     }
   });
 });
