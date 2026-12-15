@@ -1105,6 +1105,15 @@ function decideWithdrawRecord(
   observedAt: string,
   replyKind: 'upsert' | 'advance-want'
 ): DesiredObjectDecideOutput {
+  // Exact retries replay their receipt before this decision. A new withdrawal cannot regress Forget.
+  if (existing.want === 'forget') {
+    return refusedOutput(
+      state,
+      'protocol_fault',
+      'nanohost_object_protocol_fault',
+      `Desired object ${existing.objectId} cannot regress want from forget to absent.`
+    );
+  }
   const patchResult = applySandboxWithdrawPatch(existing.meta, sandboxWithdrawPatch);
   if (!patchResult.ok) {
     return refusedOutput(
@@ -1124,15 +1133,6 @@ function decideWithdrawRecord(
       'protocol_fault',
       'nanohost_object_protocol_fault',
       `Explicit obligation ${explicitObligation.obligationId} requires an occurrenceId.`
-    );
-  }
-  if (existing.want === 'forget') {
-    const record = toStoredRecord(existing);
-    return noChangeOutput(
-      state,
-      replyKind === 'upsert'
-        ? { kind: 'upsert', revision: state.targetRevision.revision, record }
-        : { kind: 'advance-want', revision: state.targetRevision.revision, record }
     );
   }
   const mergedObligations =
