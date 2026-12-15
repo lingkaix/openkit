@@ -182,7 +182,7 @@ afterEach(() => {
 
 describe('nanohost desired objects store and exchange', () => {
   it('enforces immutable specs, monotonic wants, and 64-object snapshot bound via control-store worker', async () => {
-    const { coreDb, deploymentId } = await openTestStorage();
+    const { coreDb, deploymentId, storage } = await openTestStorage();
     try {
       const targetId = 'host-1';
       const expectedTenure = {
@@ -194,6 +194,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         connectionId: randomUUID(),
       };
+      admitReadyConnection(storage, expectedTenure);
       const mutateHostDesiredObjects = async (
         db: typeof coreDb,
         mutation: Extract<
@@ -319,6 +320,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
 
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: (conn) => {
@@ -510,6 +512,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: (conn) => {
           if (conn !== physicalConnection) throw new Error('wrong connection');
@@ -710,6 +713,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: (conn) => {
           if (conn !== physicalConnection) throw new Error('wrong connection');
@@ -861,6 +865,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const makeExchange = () =>
         createNanoHostObjectExchange({
           requireExchangeReadiness: (conn) => {
@@ -924,6 +929,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(deliveredBytes).toEqual(dockerfileBody);
 
       // Host succeeds, Core advances want -> forget, Host drops object -> durable blob pruned.
+      await publishEpochSentBound(instance2, physicalConnection);
       const sync1 = await instance2.exchange(
         physicalConnection,
         new TextEncoder().encode(
@@ -934,7 +940,7 @@ describe('nanohost desired objects store and exchange', () => {
               connectionGeneration: 1,
               receiptStoreId: TEST_STORE,
             },
-            seq: 1,
+            seq: 2,
             appliedRevision: admitted.revision,
             health: { status: 'healthy', ownerReviewLagMs: 10 },
             objects: [
@@ -961,7 +967,7 @@ describe('nanohost desired objects store and exchange', () => {
               connectionGeneration: 1,
               receiptStoreId: TEST_STORE,
             },
-            seq: 2,
+            seq: 3,
             appliedRevision: sync1.revision,
             health: { status: 'healthy', ownerReviewLagMs: 10 },
             objects: [],
@@ -989,6 +995,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1057,6 +1064,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1521,6 +1529,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: (conn) => {
           if (conn !== physicalConnection) throw new Error('wrong connection');
@@ -1716,6 +1725,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1876,6 +1886,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1942,6 +1953,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -2042,10 +2054,11 @@ describe('nanohost desired objects store and exchange', () => {
     const f = await openImageSession(undefined, ttl);
     const { send } = await acquire(f);
     const admitted = await send();
+    await f.sync(1, 0);
     const baseline = renewals();
     expect(baseline).toBeGreaterThan(0);
     await expect(
-      f.sync(1, admitted.revision, success({ digest: 'not-a-digest' }))
+      f.sync(2, admitted.revision, success({ digest: 'not-a-digest' }))
     ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
     expect(f.object(preparedId)).toMatchObject({
       lastStatus: null,
@@ -2054,8 +2067,8 @@ describe('nanohost desired objects store and exchange', () => {
     });
     expect(await f.receipt()).toBeNull();
     expect(renewals() - baseline).toBe(0);
-    // A corrected resend with the same seq=1 must succeed because the rejected Sync left no seq trace.
-    const corrected = await f.sync(1, admitted.revision, success({ digest: TEST_DIGEST }));
+    // A corrected resend with the same seq must succeed because the rejected Sync left no seq trace.
+    const corrected = await f.sync(2, admitted.revision, success({ digest: TEST_DIGEST }));
     expect(corrected.objects[0]).toMatchObject({ id: preparedId, want: 'forget' });
     expect(await f.receipt()).toMatchObject({
       outcome: { kind: 'success', imageDigest: TEST_DIGEST },
@@ -2079,6 +2092,7 @@ describe('nanohost desired objects store and exchange', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: storage,
       };
+      admitReadyConnection(storage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
