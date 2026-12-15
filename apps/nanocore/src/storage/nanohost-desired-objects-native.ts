@@ -181,6 +181,8 @@ export interface HostDesiredSyncObligationHooks {
           readonly requireOpen: boolean;
           /** Spec imageReference on admission; `null` for post-admission lookups. */
           readonly expectedImageReference: string | null;
+          /** Current authoritative Ready context on admission; `null` for post-admission lookups. */
+          readonly expectedAuthoritativeReady: DesiredAuthoritativeReadyContext | null;
         }
       | {
           readonly kind: 'sandbox.allocate';
@@ -1243,6 +1245,104 @@ function parseCompleteApplySyncCursorReply(
   return parsed as Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
 }
 
+function isCompleteAuthoritativeReadyContext(
+  value: DesiredAuthoritativeReadyContext | null | undefined
+): value is DesiredAuthoritativeReadyContext {
+  return (
+    value !== null &&
+    value !== undefined &&
+    typeof value.targetId === 'string' &&
+    value.targetId.length > 0 &&
+    typeof value.deploymentId === 'string' &&
+    value.deploymentId.length > 0 &&
+    typeof value.identityId === 'string' &&
+    value.identityId.length > 0 &&
+    typeof value.physicalEpoch === 'string' &&
+    value.physicalEpoch.length > 0 &&
+    typeof value.connectionGeneration === 'number' &&
+    Number.isSafeInteger(value.connectionGeneration) &&
+    value.connectionGeneration >= 1 &&
+    typeof value.receiptStoreId === 'string' &&
+    value.receiptStoreId.length > 0 &&
+    typeof value.connectionId === 'string' &&
+    value.connectionId.length > 0
+  );
+}
+
+/**
+ * B-F8: Validates that `apply-sync` carries complete, matching authoritative Ready and pinned
+ * Ready facts, and that both `inventory.session` and `observer` agree with the current Ready
+ * session BEFORE any decision, emission, or exposure write.
+ */
+function assertCompleteMatchingAuthoritativeReadyForSync(input: {
+  readonly targetId: string;
+  readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
+  readonly pinnedReady: DesiredAuthoritativeReadyContext | null;
+  readonly session: {
+    readonly physicalEpoch: string;
+    readonly connectionGeneration: number;
+    readonly receiptStoreId: string;
+  };
+  readonly observer:
+    | {
+        readonly identityId: string;
+        readonly deploymentId: string;
+        readonly receiptStoreId: string;
+      }
+    | undefined;
+}): DesiredAuthoritativeReadyContext {
+  const { targetId, authoritativeReady, pinnedReady, session, observer } = input;
+  if (!isCompleteAuthoritativeReadyContext(authoritativeReady)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync for ${targetId} requires complete authoritative Ready facts.`
+    );
+  }
+  if (!isCompleteAuthoritativeReadyContext(pinnedReady)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync for ${targetId} requires a complete pinned Ready context.`
+    );
+  }
+  if (
+    authoritativeReady.targetId !== targetId ||
+    pinnedReady.targetId !== targetId ||
+    authoritativeReady.deploymentId !== pinnedReady.deploymentId ||
+    authoritativeReady.identityId !== pinnedReady.identityId ||
+    authoritativeReady.physicalEpoch !== pinnedReady.physicalEpoch ||
+    authoritativeReady.connectionGeneration !== pinnedReady.connectionGeneration ||
+    authoritativeReady.receiptStoreId !== pinnedReady.receiptStoreId ||
+    authoritativeReady.connectionId !== pinnedReady.connectionId
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync pinned Ready disagrees with the current authoritative Ready session for ${targetId}.`
+    );
+  }
+  if (
+    session.physicalEpoch !== authoritativeReady.physicalEpoch ||
+    session.connectionGeneration !== authoritativeReady.connectionGeneration ||
+    session.receiptStoreId !== authoritativeReady.receiptStoreId
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync inventory session disagrees with the current authoritative Ready session for ${targetId}.`
+    );
+  }
+  if (
+    observer !== undefined &&
+    (observer.identityId !== authoritativeReady.identityId ||
+      observer.deploymentId !== authoritativeReady.deploymentId ||
+      observer.receiptStoreId !== authoritativeReady.receiptStoreId)
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_sync_rejected',
+      `Host Sync observer identity disagrees with the current authoritative Ready session for ${targetId}.`
+    );
+  }
+  return authoritativeReady;
+}
+
 function readDurableMaxSentRevision(orm: ReturnType<typeof drizzle>, targetId: string): number {
   const rows = orm
     .select({ settlementMetaJson: hostDesiredObjects.settlementMetaJson })
@@ -1902,8 +2002,12 @@ function validateHostDesiredObjectAdmission(input: {
         receiptRequired: true,
       });
     }
-    if (input.requireAllocationAttempt) {
-      if (obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) !== true) {
+    const hasCallerOriginalRef =
+      cleanedMeta?.originalExecutionRef !== undefined && cleanedMeta?.originalExecutionRef !== null;
+    const hasAttempt =
+      obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) === true;
+    if (input.requireAllocationAttempt || hasCallerOriginalRef) {
+      if (!hasAttempt) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
           `Core Sandbox allocation ${parsedSandboxSpec.data.createRequestId} requires an existing scheduler execution attempt (${parsedSandboxSpec.data.attemptId}).`
@@ -1912,10 +2016,7 @@ function validateHostDesiredObjectAdmission(input: {
     }
     let sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null = null;
     let admitAllocation = false;
-    if (
-      object.want === 'run' &&
-      obligationHooks.hasSchedulerExecutionAttempt(parsedSandboxSpec.data.attemptId) === true
-    ) {
+    if (object.want === 'run' && hasAttempt) {
       const expectedExecutionId = `sandbox-allocation:${parsedSandboxSpec.data.createRequestId}`;
       const expectedStepId = `admit:${parsedSandboxSpec.data.incarnationId}`;
       const callerRef = isPlainRecord(cleanedMeta?.originalExecutionRef)
@@ -1945,10 +2046,7 @@ function validateHostDesiredObjectAdmission(input: {
         attemptId: parsedSandboxSpec.data.attemptId,
         createRequestId: parsedSandboxSpec.data.createRequestId,
       };
-    } else if (
-      cleanedMeta?.originalExecutionRef !== undefined &&
-      cleanedMeta?.originalExecutionRef !== null
-    ) {
+    } else if (hasCallerOriginalRef) {
       const resolved = obligationHooks.resolveExecutionStepBinding({
         kind: 'sandbox.allocate',
         targetId,
@@ -2112,15 +2210,16 @@ function validateHostDesiredObjectAdmission(input: {
           400
         );
       }
+      const stepBinding = obligationHooks.resolveExecutionStepBinding({
+        kind: 'image.acquire',
+        targetId,
+        objectId: object.id,
+        meta: cleanedMeta,
+        requireOpen: object.want === 'run',
+        expectedImageReference: spec.imageReference,
+        expectedAuthoritativeReady: authoritativeReady,
+      });
       if (hasExecRef) {
-        const stepBinding = obligationHooks.resolveExecutionStepBinding({
-          kind: 'image.acquire',
-          targetId,
-          objectId: object.id,
-          meta: cleanedMeta,
-          requireOpen: object.want === 'run',
-          expectedImageReference: spec.imageReference,
-        });
         if (stepBinding.kind !== 'bound') {
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_protocol_fault',
@@ -2139,10 +2238,41 @@ function validateHostDesiredObjectAdmission(input: {
             receiptRequired: false,
           });
         }
+      } else if (stepBinding.kind !== 'none') {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          stepBinding.kind === 'invalid'
+            ? stepBinding.reason
+            : `Image acquire ${object.id} cannot omit originalExecutionRef for a bound Core intent.`,
+          400
+        );
       }
       requiresPreparedImageHandoff = true;
-    } else if (blob) {
-      storeVerifiedObjectBlob(orm, blob, observedAt);
+    } else {
+      if (spec.operation === 'acquire') {
+        const stepBinding = obligationHooks.resolveExecutionStepBinding({
+          kind: 'image.acquire',
+          targetId,
+          objectId: object.id,
+          meta: null,
+          requireOpen: object.want === 'run',
+          expectedImageReference:
+            typeof spec.imageReference === 'string' ? spec.imageReference : null,
+          expectedAuthoritativeReady: authoritativeReady,
+        });
+        if (stepBinding.kind !== 'none') {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            stepBinding.kind === 'invalid'
+              ? stepBinding.reason
+              : `Image acquire ${object.id} cannot bypass a bound Core intent.`,
+            400
+          );
+        }
+      }
+      if (blob) {
+        storeVerifiedObjectBlob(orm, blob, observedAt);
+      }
     }
 
     let resolvedEpoch: string | null = originEpochId;
@@ -3309,6 +3439,15 @@ function applyNanoHostDesiredObjectsMutationInner(
   for (const row of activeRows) {
     decodeStoredRow(row);
   }
+  // B-F8: Verify current authoritative Ready matches pinnedReady and inventory.session BEFORE
+  // any cursor replay, decision, emission, or exposure write.
+  const syncAuthoritativeReady = assertCompleteMatchingAuthoritativeReadyForSync({
+    targetId: input.targetId,
+    authoritativeReady: obligationHooks.readAuthoritativeReadyFacts(input.targetId),
+    pinnedReady,
+    session: inventory.session,
+    observer: input.observer,
+  });
   const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
   // B-F1 (K6 / R9): Enforce authoritative Sync cursor inside this single transaction.
   // `workerSyncCursor` is closed (`DesiredWorkerSyncCursor | null`): undefined or partial is refused.
@@ -3697,7 +3836,7 @@ function applyNanoHostDesiredObjectsMutationInner(
           kind: freshRow.kind,
           currentRevision: nextRevision,
           existing: freshRow,
-          authoritativeReady: null,
+          authoritativeReady: syncAuthoritativeReady,
           obligationHooks,
         }),
         event: {

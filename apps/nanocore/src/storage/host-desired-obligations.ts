@@ -409,17 +409,20 @@ function resolveDurableImageAcquireBinding(
     readonly meta: Record<string, unknown> | null;
   }
 ): ReturnType<typeof resolveCoreExecutionStepBinding> {
-  const direct = resolveCoreExecutionStepBinding(db, {
-    kind: 'image.acquire',
-    targetId: input.targetId,
-    objectId: input.objectId,
-    meta: input.meta,
-    requireOpen: false,
-    expectedImageReference: null,
-  });
-  if (direct.kind !== 'none') return direct;
+  const rawRef = input.meta?.originalExecutionRef;
+  if (rawRef !== undefined && rawRef !== null) {
+    return resolveCoreExecutionStepBinding(db, {
+      kind: 'image.acquire',
+      targetId: input.targetId,
+      objectId: input.objectId,
+      meta: input.meta,
+      requireOpen: false,
+      expectedImageReference: null,
+      expectedAuthoritativeReady: null,
+    });
+  }
   const durable = findDurableImageAcquireStepRef(db, input.objectId);
-  if (durable.kind === 'none') return direct;
+  if (durable.kind === 'none') return { kind: 'none' };
   if (durable.kind === 'ambiguous') {
     return {
       kind: 'invalid',
@@ -439,6 +442,7 @@ function resolveDurableImageAcquireBinding(
     },
     requireOpen: false,
     expectedImageReference: null,
+    expectedAuthoritativeReady: null,
   });
 }
 
@@ -449,33 +453,20 @@ function resolveDurableImageAcquireBinding(
  */
 function resolveCoreExecutionStepBinding(
   db: CoreDb,
-  input:
-    | {
-        readonly kind: 'image.build';
-        readonly targetId: string;
-        readonly objectId: string;
-        readonly meta: Record<string, unknown> | null;
-        readonly requireOpen: boolean;
-      }
-    | {
-        readonly kind: 'image.acquire';
-        readonly targetId: string;
-        readonly objectId: string;
-        readonly meta: Record<string, unknown> | null;
-        readonly requireOpen: boolean;
-        readonly expectedImageReference: string | null;
-      }
-    | {
-        readonly kind: 'sandbox.allocate';
-        readonly targetId: string;
-        readonly objectId: string;
-        readonly meta: Record<string, unknown> | null;
-        readonly requireOpen: boolean;
-        readonly expectedCreateRequestId: string;
-      }
+  input: Parameters<HostDesiredSyncObligationHooks['resolveExecutionStepBinding']>[0]
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
   if (rawRef === undefined || rawRef === null) {
+    // B-F9: A bound Core image.acquire intent cannot be readmitted without its originalExecutionRef.
+    if (input.kind === 'image.acquire') {
+      const durable = findDurableImageAcquireStepRef(db, input.objectId);
+      if (durable.kind !== 'none') {
+        return {
+          kind: 'invalid',
+          reason: `Core image.acquire execution step exists for requestId ${input.objectId}; admission cannot omit originalExecutionRef.`,
+        };
+      }
+    }
     return { kind: 'none' };
   }
   if (input.kind === 'image.build') {
@@ -583,6 +574,21 @@ function resolveCoreExecutionStepBinding(
         };
       }
     }
+    if (input.expectedAuthoritativeReady !== null) {
+      const ready = input.expectedAuthoritativeReady;
+      const expectedTargetAuthority = `image-acquire-target/v1:${commandInputHash({
+        targetId: ready.targetId,
+        identityId: ready.identityId,
+        deploymentId: ready.deploymentId,
+        physicalEpoch: ready.physicalEpoch,
+      })}`;
+      if (!step.control.authorityRefs.includes(expectedTargetAuthority)) {
+        return {
+          kind: 'invalid',
+          reason: `Core execution step (${executionId}/${stepId}) authorityRefs disagree with current authoritative Ready target/epoch.`,
+        };
+      }
+    }
     if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
       return {
         kind: 'invalid',
@@ -632,6 +638,20 @@ function resolveCoreExecutionStepBinding(
     return {
       kind: 'invalid',
       reason: `Core sandbox allocation step (${executionId}/${stepId}) createRequestId (${step.carriage.requestId}) does not match ${input.expectedCreateRequestId}.`,
+    };
+  }
+  if (typeof step.control.attemptId !== 'string' || step.control.attemptId.length === 0) {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) is missing attemptId.`,
+    };
+  }
+  try {
+    requireSchedulerExecutionAttempt(db, step.control.attemptId);
+  } catch {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) references missing scheduler execution attempt ${step.control.attemptId}.`,
     };
   }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
@@ -1156,6 +1176,7 @@ export function createCoreHostObligationHooks(
               meta: input.meta,
               requireOpen: false,
               expectedImageReference: null,
+              expectedAuthoritativeReady: null,
             });
       if (binding.kind === 'none') {
         if (
