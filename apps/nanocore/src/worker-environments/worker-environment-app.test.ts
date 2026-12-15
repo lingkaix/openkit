@@ -60,6 +60,7 @@ import { operationRequest } from '../test-support/operation-request.js';
 import {
   type FixtureEffect,
   openPreparationHost,
+  preparationHostInventory,
   preparationImagePeer,
 } from '../test-support/preparation-image-peer.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -493,8 +494,10 @@ describe('Worker environment App composition', () => {
         });
         const nanoHostStorage = await openTestNativeImagePeer(coreDb);
         const original = vi.fn(async () => ({ digest: IMAGE_DIGEST }));
-        const compose = (store: FsStore, shutdownSignal: AbortSignal) =>
-          createApp({
+        const inventory = preparationHostInventory();
+        const compose = async (store: FsStore, shutdownSignal: AbortSignal) => {
+          const peer = preparationImagePeer(coreDb, effects, original, inventory);
+          const app = createApp({
             shutdownSignal,
             releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
@@ -503,9 +506,12 @@ describe('Worker environment App composition', () => {
             dataRoot,
             mode: 'server',
             nanoHostStorage,
-            nanoHostSessionDispatch: preparationImagePeer(coreDb, effects, original),
+            nanoHostSessionDispatch: peer,
             store,
           });
+          await peer.syncInventory();
+          return app;
+        };
         if (scenario === 'lost receipt ACK') {
           const publish = store.publishCommandReceipt.bind(store);
           vi.spyOn(store, 'publishCommandReceipt').mockImplementationOnce(async (receipt) => {
@@ -529,7 +535,7 @@ describe('Worker environment App composition', () => {
             stopping.abort();
           });
         }
-        let app = compose(store, stopping.signal);
+        let app = await compose(store, stopping.signal);
         const invoke = (
           name: 'worker-environment.prepare' | 'turn.read',
           body: unknown,
@@ -626,7 +632,7 @@ describe('Worker environment App composition', () => {
           const fresh = new FsStore({ dataRoot });
           if (scenario === 'missing receipt')
             vi.spyOn(fresh, 'getCommandRequest').mockReturnValueOnce(null);
-          app = compose(fresh, new AbortController().signal);
+          app = await compose(fresh, new AbortController().signal);
 
           const service = owner.mock.results.at(-1)!
             .value as preparationOwner.WorkerEnvironmentPreparation;
