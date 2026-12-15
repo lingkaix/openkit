@@ -550,7 +550,6 @@ export interface CoreWriteEntry<
         >['input'];
       }
     | { readonly success: false };
-  getOpeningRef(databaseKey: string): CoreWriteOwnerRef | null;
   revokeConnectionCommands(connectionId: string): number;
   reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
   bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
@@ -4585,7 +4584,6 @@ export function createCoreWriteEntry<
         ? { success: true as const, data: parsed.data }
         : { success: false as const };
     },
-    getOpeningRef,
     revokeConnectionCommands,
     reattachIsolatedHost,
     bindAdmittedNanoHostOwnerV2,

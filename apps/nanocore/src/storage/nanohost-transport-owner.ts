@@ -25,6 +25,7 @@ import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
   type ExactCloseIdentity,
+  freezeEntry,
   freezePlainEntryValue,
   getDefaultRevokeConnectionCommands,
   nowMonotonicMs,
@@ -649,17 +650,14 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     readonly signal?: AbortSignal;
   }
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
-  const { owner, kernel } = storage;
-  // B-P3: Freeze plain transition input and close identity synchronously at entry before any await.
   const input = freezePlainEntryValue(rawInput);
-  const frozenCloseIdentity =
-    options?.closeIdentity !== undefined ? freezePlainEntryValue(options.closeIdentity) : undefined;
+  options = freezeEntry(options);
+  const { owner, kernel } = storage;
+  const frozenCloseIdentity = options?.closeIdentity;
   const signal = options?.signal;
   const publicationBarrier = resolveTargetPublicationBarrier(storage);
   const occurrenceId =
-    options?.occurrenceId !== undefined
-      ? freezePlainEntryValue(options.occurrenceId)
-      : randomUUID();
+    frozenCloseIdentity?.originalOccurrenceKey ?? options?.occurrenceId ?? randomUUID();
   const stage = publicationStageForTransition(input);
   const targetId = 'targetId' in input ? input.targetId : undefined;
   // W7: Wait for any prior in-flight publication on this target before starting a successor transition.

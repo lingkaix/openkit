@@ -2438,6 +2438,7 @@ export function createNanoHostObjectExchange(
   async function waitForImageObject(
     request: HostImageWaitRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const targetId = resolveTargetId(request.targetId);
     if (!targetId) {
       throw new NanoHostObjectExchangeError(
@@ -3458,10 +3459,11 @@ export function createNanoHostObjectExchange(
   async function runTransferObject(
     request: HostTransferRunRequest
   ): Promise<Record<string, unknown>> {
-    // R2 (00:43Z SUP-ANSWER): inspect data descriptor only so zero getters execute before freezeEntry.
+    const rawRequest = request;
+    request = freezeEntry(rawRequest);
     const importPayloadDesc =
-      request !== null && typeof request === 'object'
-        ? Object.getOwnPropertyDescriptor(request, 'importPayload')
+      rawRequest !== null && typeof rawRequest === 'object'
+        ? Object.getOwnPropertyDescriptor(rawRequest, 'importPayload')
         : undefined;
     const rawImportPayload =
       importPayloadDesc && 'value' in importPayloadDesc ? importPayloadDesc.value : undefined;
@@ -3478,7 +3480,6 @@ export function createNanoHostObjectExchange(
     let externalAbort: Disposable | undefined;
     let externalSignal: AbortSignal | undefined;
     try {
-      request = freezeEntry(request);
       externalSignal = request.signal;
       if (request.deliveryDeadlineUnixMs !== undefined) {
         combinedController = new AbortController();
