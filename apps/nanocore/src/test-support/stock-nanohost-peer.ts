@@ -544,7 +544,11 @@ export function withStockIdleDeleteReception(
       carried?: NanoHostSessionEffectRequest
     ) => Promise<unknown>;
   },
-  readIdlePeer?: () => { dispatch: NanoHostSessionDispatch; client: ClientHttp2Session }
+  readIdlePeer?: () => {
+    dispatch: NanoHostSessionDispatch;
+    client: ClientHttp2Session;
+    connectionId: string;
+  }
 ): NanoHostSessionDispatch {
   const baseExchange =
     peer.objectExchange ??

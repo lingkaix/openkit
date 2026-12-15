@@ -242,6 +242,7 @@ export interface RealBackedModeledExchangeConfig {
    * discharge before the caller's stock Stop observes the same desired row.
    */
   readonly sharedLifecycle?: {
+    readonly readConnectionId?: () => string;
     readonly coreDb: CoreDb;
     readonly storage: AdmittedNanoHostTransportStorage;
     readonly targetId: string;
@@ -308,7 +309,7 @@ export function createRealBackedModeledNanoHostExchange(
       identityId: activeIdentityId,
       deploymentId,
       connectionGeneration: liveTarget?.connectionGeneration ?? connectionGeneration,
-      connectionId: physicalConnection.connectionId,
+      connectionId: shared?.readConnectionId?.() ?? physicalConnection.connectionId,
       physicalEpoch: liveTarget?.physicalEpoch ?? activePhysicalEpoch,
       receiptStoreId: liveTarget?.receiptStoreId ?? sessionReceiptStoreId,
       ...(storage ? { nativeStorage: storage } : {}),
@@ -316,7 +317,8 @@ export function createRealBackedModeledNanoHostExchange(
   };
 
   const syncSharedBarrierConnection = () => {
-    if (!shared || !storage) return;
+    // A real H2 session registers its own Ready. The modeled host must not replace it.
+    if (!shared || !storage || shared.readConnectionId) return;
     const read = storage.owner.readRuntimeTarget?.(activeTargetId);
     const liveTarget = read?.state === 'ready' ? read.value : undefined;
     if (!liveTarget?.ready || !liveTarget.physicalEpoch) return;
