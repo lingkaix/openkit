@@ -50,6 +50,20 @@ async function readAdmittedStorageBinding(owner: ServingOwner, storageRef: strin
   return result.value.binding;
 }
 
+async function readCompleteStorageBinding(owner: ServingOwner, storageRef: string) {
+  const result = await owner.readSnapshot('nanohost.storage-binding-row', { storageRef });
+  if (result.state !== 'ready') throw new Error('Serving fixture binding row is unavailable.');
+  if (result.value === null) throw new Error('Serving fixture binding row is absent.');
+  return result.value;
+}
+
+async function readCompleteSandboxRuntime(owner: ServingOwner, sandboxRuntimeId: string) {
+  const result = await owner.readSnapshot('nanohost.sandbox-runtime-row', { sandboxRuntimeId });
+  if (result.state !== 'ready') throw new Error('Serving fixture sandbox row is unavailable.');
+  if (result.value === null) throw new Error('Serving fixture sandbox row is absent.');
+  return result.value;
+}
+
 async function readAdmittedSandboxServing(owner: ServingOwner, sandboxBindingRef: string) {
   const result = await owner.readSnapshot('nanohost.sandbox-runtime-serving', {
     sandboxBindingRef,
@@ -234,8 +248,8 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
     );
     const owner = storage.value.owner;
     const rows = async () => ({
-      volume: await readAdmittedStorageBinding(owner, reserved.storageRef),
-      sandbox: await readAdmittedSandboxServing(owner, allocation.sandboxBindingRef),
+      volume: await readCompleteStorageBinding(owner, reserved.storageRef),
+      sandbox: await readCompleteSandboxRuntime(owner, allocation.sandboxRuntimeId),
     });
     const original = await rows();
     expect(original.volume).toMatchObject({ revision: reserved.revision });
