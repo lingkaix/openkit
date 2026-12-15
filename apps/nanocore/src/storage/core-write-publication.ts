@@ -99,6 +99,9 @@ export interface TargetPublicationBarrier {
    * Eliminates stale `activeLeaseTarget` refresh across replacement sessions (D1-W5).
    */
   isOriginalConnectionCurrent(expected: HostTenureBinding): boolean;
+
+  /** Observes active Ready connection registrations so entry and host-0 worker verify connectionId. */
+  bindActiveConnectionObserver?(observer: (binding: HostTenureBinding) => void): void;
 }
 
 let defaultRevokeConnectionCommands: ((connectionId: string) => number) | null = null;

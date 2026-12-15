@@ -310,7 +310,9 @@ function liveHostPermission<K extends CoreWriteMutationKey>(): CoreWritePermissi
         currentReady.deploymentId !== expectedTenure.deploymentId ||
         currentReady.identityId !== expectedTenure.identityId ||
         currentReady.physicalEpoch !== expectedTenure.physicalEpoch ||
-        currentReady.connectionGeneration !== expectedTenure.connectionGeneration
+        currentReady.connectionGeneration !== expectedTenure.connectionGeneration ||
+        (currentReady.activeConnectionId !== undefined &&
+          currentReady.activeConnectionId !== expectedTenure.connectionId)
       ) {
         return {
           ok: false,
@@ -340,13 +342,27 @@ function workerControlPermission<
   };
 }
 
+function parseCloseOccurrenceTargetAndGeneration(
+  key: string
+): { readonly targetId: string; readonly generation: number } | null {
+  const fenced = /^session-close:fence:([^:]+):(\d+):/.exec(key);
+  if (fenced) {
+    return { targetId: fenced[1]!, generation: Number(fenced[2]) };
+  }
+  const standard = /^(?:session-close|close-disconnected):([^:]+):(\d+):/.exec(key);
+  if (standard) {
+    return { targetId: standard[1]!, generation: Number(standard[2]) };
+  }
+  return null;
+}
+
 function originalConnectionClosePermission<
   K extends CoreWriteMutationKey,
 >(): CoreWritePermissionDefinition<K> {
   return {
     permissionKind: 'original-connection-close',
     selectTarget: (mutation) => extractDirectTarget(mutation),
-    evaluate: ({ closeIdentity }) => {
+    evaluate: ({ extractedTargetId, originalKey, closeIdentity }) => {
       if (!closeIdentity) {
         return {
           ok: false,
@@ -364,6 +380,30 @@ function originalConnectionClosePermission<
           reason:
             'ExactCloseIdentity must carry a valid originalOccurrenceKey and closedGeneration.',
         };
+      }
+      if (extractedTargetId !== null && originalKey.scope !== extractedTargetId) {
+        return {
+          ok: false,
+          code: 'close_occurrence_mismatch',
+          reason: `Close occurrence scope (${originalKey.scope}) does not match target (${extractedTargetId}).`,
+        };
+      }
+      const parsed = parseCloseOccurrenceTargetAndGeneration(closeIdentity.originalOccurrenceKey);
+      if (parsed !== null) {
+        if (extractedTargetId !== null && parsed.targetId !== extractedTargetId) {
+          return {
+            ok: false,
+            code: 'close_occurrence_mismatch',
+            reason: `Close occurrence target (${parsed.targetId}) does not match target (${extractedTargetId}).`,
+          };
+        }
+        if (parsed.generation !== closeIdentity.closedGeneration) {
+          return {
+            ok: false,
+            code: 'close_occurrence_mismatch',
+            reason: `Close occurrence generation (${parsed.generation}) does not match closedGeneration (${closeIdentity.closedGeneration}).`,
+          };
+        }
       }
       return { ok: true };
     },
@@ -466,6 +506,7 @@ export const CORE_WRITE_PERMISSION_TABLE: CoreWritePermissionTable =
     'nanohost-owner.harness-turn-lifecycle': originalRecordPermission(),
     'nanohost-owner.prepared-image-result': originalRecordPermission(),
     'nanohost-owner.recovery-classification': originalRecordPermission(),
+    'nanohost-owner.runtime-target-close': originalConnectionClosePermission(),
     'nanohost-owner.runtime-target.allocate': originalRecordPermission(),
     'nanohost-owner.runtime-target.close': originalConnectionClosePermission(),
     'nanohost-owner.runtime-target.fence': originalRecordPermission(),

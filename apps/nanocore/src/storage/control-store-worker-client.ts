@@ -6630,11 +6630,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const workspaceIdentity = workspaceLease?.physicalIdentity;
       const physical = this.reserveOpening(binding, serverFile, unscopedFile, workspaceIdentity);
       this.assertParentOpenAdmission(binding, physical.path);
+      const openingGeneration = ++this.nextOpeningGeneration as OpeningGeneration;
       const submit = () =>
         this.entry.execute(
           {
             ...binding,
             operation: 'open',
+            openingGeneration,
             ...(unscopedFile ? { unscopedFile } : {}),
             ...(workspaceIdentity ? { workspaceOpeningIdentity: workspaceIdentity } : {}),
           },
@@ -6658,7 +6660,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             return post();
           })
         : post();
-      const openingGeneration = ++this.nextOpeningGeneration as OpeningGeneration;
       const opening: Opening = {
         command: binding,
         ...physical,
