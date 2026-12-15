@@ -664,6 +664,10 @@ export interface NanoHostObjectExchange {
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal
   ): Promise<HostObjectStatus>;
+  /** Notifies waiters that a Host session has reached ready state (00:54Z SUP-ANSWER). */
+  notifySessionReady(): void;
+  /** Waits until a Host session is ready before recovery decisions read Host-owned object state (R5, 00:54Z). */
+  waitForSessionReady(signal?: AbortSignal): Promise<void>;
   /** Durably admits one image object (idempotent by objectId; persists build input blob; never waits). */
   admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult>;
   /** Reads durable status for one image object. */
@@ -734,6 +738,42 @@ export function createNanoHostObjectExchange(
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   /** Waiters receive committed worker records directly with zero Main-thread SQLite reads (B-P5 / R9). */
   const waiters = new Map<string, Set<(record: StoredNanoHostDesiredObject) => void>>();
+  const readyWaiters = new Set<() => void>();
+
+  function notifySessionReady(): void {
+    if (readyWaiters.size === 0) return;
+    for (const resolve of [...readyWaiters]) resolve();
+    readyWaiters.clear();
+  }
+
+  function waitForSessionReady(signal?: AbortSignal): Promise<void> {
+    if (deps.readCurrentReadiness() !== null) return Promise.resolve();
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error('Wait for Host ready aborted.')
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onReady = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        readyWaiters.delete(onReady);
+        reject(
+          signal?.reason instanceof Error
+            ? signal.reason
+            : new Error('Wait for Host ready aborted.')
+        );
+      };
+      readyWaiters.add(onReady);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (deps.readCurrentReadiness() !== null) {
+        readyWaiters.delete(onReady);
+        onReady();
+      }
+    });
+  }
   /** Per-connection monotonic Sync cursor advancing on write-free heartbeats as well as Core writes (RB01 / Ruling 7). */
   const syncCursorByConnection = new WeakMap<
     object,
@@ -1924,6 +1964,7 @@ export function createNanoHostObjectExchange(
     if (inventory.health.status === 'healthy') {
       deps.onHealthySync(readiness, observedAt);
     }
+    notifySessionReady();
 
     for (const record of notifiedRecordsById.values()) {
       notifyWaiters(readiness.targetId, structuredClone(record));
@@ -2562,7 +2603,13 @@ export function createNanoHostObjectExchange(
     targetId?: string
   ): Promise<StoredNanoHostDesiredObject | null> {
     const resolved = resolveTargetId(targetId);
-    if (!resolved) return null;
+    if (!resolved) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        'Host session is not ready; image object state is unknown.'
+      );
+    }
     const record = await readDesiredObject(resolved, objectId);
     return record?.kind === 'image' ? record : null;
   }
@@ -3727,6 +3774,8 @@ export function createNanoHostObjectExchange(
     readDesiredObject,
     readDesiredSet,
     waitForObjectStatus,
+    notifySessionReady,
+    waitForSessionReady,
     admitImageObject,
     readImageObjectStatus,
     withdrawImageObject,

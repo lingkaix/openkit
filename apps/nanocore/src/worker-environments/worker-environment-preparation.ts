@@ -110,6 +110,7 @@ class ImageFailed extends Error {}
 export interface CreateWorkerEnvironmentPreparationInput {
   /** Only the public operation owns a desired image; tools stay on their caller's Turn. */
   readonly imageObjects?: {
+    waitForReady(signal?: AbortSignal): Promise<void>;
     describe(
       operation: ImageBinding['operation'],
       image: RuntimeImage
@@ -471,6 +472,7 @@ export function createWorkerEnvironmentPreparation(
   };
   type Direct = Authored & { turn: Publication };
   const continuations = new Map<string, Promise<PrepareWorkerEnvironmentResponse>>();
+  const activeResumes = new Map<string, Promise<void>>();
   type Outcome =
     | {
         id: string;
@@ -853,7 +855,15 @@ export function createWorkerEnvironmentPreparation(
   }
 
   /** Boot and authorized observation reconcile the same receipt, never a transport request. */
-  async function resume(input: Admission): Promise<void> {
+  function resume(input: Admission): Promise<void> {
+    const existingResume = activeResumes.get(input.turnId);
+    if (existingResume) return existingResume;
+    const runResume = executeResume(input).finally(() => activeResumes.delete(input.turnId));
+    activeResumes.set(input.turnId, runResume);
+    return runResume;
+  }
+
+  async function executeResume(input: Admission): Promise<void> {
     if (dependencies.shutdown?.aborted) return;
     const { threadId, turnId, workspaceId } = input;
     const turn = store.getTurn(workspaceId, threadId, turnId);
@@ -904,6 +914,10 @@ export function createWorkerEnvironmentPreparation(
         return;
       }
       if (!dependencies.imageObjects) throw recoveryRequired('Image object owner unavailable.');
+      // 00:54Z SUP-ANSWER (R5, S-2): After a cold restart, Host facts are unknown until the new
+      // Host session is ready. Gate recovered Turns once here before any image read or admission.
+      await dependencies.imageObjects.waitForReady(dependencies.shutdown);
+      if (dependencies.shutdown?.aborted) return;
       if (!actor) {
         // Withdrawal of authority stops new effects and B publication. It does
         // not discard a result from an already admitted image object.
@@ -919,6 +933,7 @@ export function createWorkerEnvironmentPreparation(
       }
       await continueDirect(actor, source);
     } catch (error) {
+      if (dependencies.shutdown?.aborted) return;
       if (!(error instanceof ImageAdmissionPending)) await failDirect(turn, true);
     }
   }
