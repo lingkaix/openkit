@@ -41,8 +41,7 @@ import {
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
   readAdmittedNanoHostNamed,
-  readAdmittedTestNanoHost,
-  readStoppedTestNanoHost,
+  readTestEvidence,
 } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './demo-store.js';
@@ -235,7 +234,7 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
 
   const reservation = await offered.promise;
   expect(reservation.kind).toBe('bind');
-  const member = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+  const member = readTestEvidence(coreDb, (sqlite) =>
     sqlite
       .prepare(
         `SELECT p.participant_id AS participantId, p.sandbox_incarnation AS incarnationId,
@@ -303,7 +302,7 @@ export async function readC4StoppedFacts(root: string, saved: SavedT1BindCrashCu
     launchRejected = true;
   }
   const history = readT1CrashHistory(root, saved);
-  const native = await readStoppedTestNanoHost({ dataRoot: root }, (sqlite) => ({
+  const native = readTestEvidence({ dataRoot: root }, (sqlite) => ({
     participant: sqlite
       .prepare(
         `SELECT p.participant_id AS participantId, p.state AS state,
@@ -374,9 +373,7 @@ export async function verifyC4PostBootWarmReuse(root: string, saved: SavedT1Bind
         targetId: session.runtimeTargetId,
       })
     : null;
-  const member = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    readT1CrashMember(sqlite, saved.attemptId)
-  );
+  const member = readTestEvidence(coreDb, (sqlite) => readT1CrashMember(sqlite, saved.attemptId));
   if (!target?.physicalEpoch || !member.storageRef) throw new Error('Missing C4 Host inventory.');
   const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, {
     kind: 'allocate',
@@ -417,7 +414,7 @@ export async function verifyC4PostBootWarmReuse(root: string, saved: SavedT1Bind
       launchId: saved.launchId,
       candidateLaunchId: testEntityId('launch', 'c4-third-unused-candidate'),
     });
-    const thirdBind = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+    const thirdBind = readTestEvidence(coreDb, (sqlite) => ({
       bindReceipt: readDurableOriginalCommitByKey(
         sqlite,
         `participant-bind:${saved.participantId}:${thirdAttemptId}`
@@ -881,7 +878,7 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
           .pluck()
           .get(armC.taskThread.id) as string
       );
-      const nativeParticipantA2 = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const nativeParticipantA2 = readTestEvidence(coreDb, (sqlite) =>
         sqlite
           .prepare(
             `SELECT participant_id AS participantId, run_occurrence_id AS runOccurrenceId, state
@@ -889,7 +886,7 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
           )
           .get(attemptA2)
       );
-      const nativeParticipantB2 = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      const nativeParticipantB2 = readTestEvidence(coreDb, (sqlite) =>
         sqlite
           .prepare(
             `SELECT participant_id AS participantId, run_occurrence_id AS runOccurrenceId, state
