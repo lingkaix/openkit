@@ -83,9 +83,22 @@ describe('desired-settle S6 bridge order', () => {
     const scenario = 'ordered' as const;
     const modeled = await import('../test-support/modeled-nanohost-exchange.js');
     const witness = await import('../test-support/desired-settle-witness-modeled.js');
+    let peerSession:
+      | {
+          dispatch: import('./nanohost-session-dispatch.js').NanoHostSessionDispatch;
+          client: ClientHttp2Session;
+          connectionId: string;
+        }
+      | undefined;
+    const currentPeer = () => {
+      if (!peerSession) throw new Error('Stock peer has not authenticated.');
+      return peerSession;
+    };
     const replace = vi
       .spyOn(modeled, 'createRealBackedModeledNanoHostExchange')
-      .mockImplementation(witness.createRealBackedModeledNanoHostExchange);
+      .mockImplementation((config) =>
+        witness.createRealBackedModeledNanoHostExchange(config, () => currentPeer().connectionId)
+      );
     (globalThis as { reviewBridgeCut?: 'early' | 'releasing' }).reviewBridgeCut = bridgeCut;
     onTestFinished(() => {
       replace.mockRestore();
@@ -120,6 +133,7 @@ describe('desired-settle S6 bridge order', () => {
     const release = Promise.withResolvers<void>();
     const native = await createNativeTaskAdmissionFixture(coreDb, store, {
       shareDesiredLifecycle: true,
+      readIdlePeer: currentPeer,
       readRuntimeConfig: () => snapshot,
       afterHarnessQueue: async (command) => {
         if (scenario !== 'ordered' || command.operation !== 'session.open') return;
@@ -138,7 +152,9 @@ describe('desired-settle S6 bridge order', () => {
       const peer = withStockNanoHostStopPeer(
         coreDb,
         { ...target, physicalEpoch: target.physicalEpoch },
-        async (_dispatcher, client) => {
+        async (dispatch, client, _reconnect, authenticatedId) => {
+          if (!authenticatedId) throw new Error('Missing stock peer connection ID.');
+          peerSession = { dispatch, client, connectionId: authenticatedId };
           ready.resolve(client);
           await finish.promise;
         },

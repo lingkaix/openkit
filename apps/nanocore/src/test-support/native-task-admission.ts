@@ -109,6 +109,7 @@ export async function createNativeTaskAdmissionFixture(
      * The modeled host does not discharge that row before the stock observer reads it.
      */
     shareDesiredLifecycle?: boolean;
+    readIdlePeer?: Parameters<typeof withStockIdleDeleteReception>[2];
     /** Observe the real reservation after Native commits and before its caller receives the reply. */
     afterStorageReservation?: (createRequestId: string) => void;
     /** Routes Create through the supplied native dispatcher and the stock Host's real H2 posts. */
@@ -679,7 +680,11 @@ export async function createNativeTaskAdmissionFixture(
         objectExchange: peerDispatch.objectExchange,
       }
     : peerDispatch;
-  const sessionDispatch = withStockIdleDeleteReception(coreDb, baseSessionDispatch);
+  const sessionDispatch = withStockIdleDeleteReception(
+    coreDb,
+    baseSessionDispatch,
+    options.readIdlePeer
+  );
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,

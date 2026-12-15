@@ -150,7 +150,8 @@ export async function withStockNanoHostStopPeer<T>(
   use: (
     dispatch: NanoHostSessionDispatch,
     client: ClientHttp2Session,
-    reconnect: (successor: StockStopObserver) => Promise<ClientHttp2Session>
+    reconnect: (successor: StockStopObserver) => Promise<ClientHttp2Session>,
+    initialConnectionId: string | null
   ) => Promise<T>,
   harness?: Pick<
     Parameters<typeof registerNanoHostSessionSemanticRoutes>[0],
@@ -252,7 +253,12 @@ export async function withStockNanoHostStopPeer<T>(
   };
   try {
     const client = await connectPeer(observer);
-    return await use(dispatch, client, (successor) => connectPeer(successor, currentObserver));
+    return await use(
+      dispatch,
+      client,
+      (successor) => connectPeer(successor, currentObserver),
+      sessionAuthority.connectionId?.(await physical.promise) ?? null
+    );
   } finally {
     for (const client of clients) client.destroy();
     await new Promise<void>((resolve, reject) =>
@@ -537,7 +543,8 @@ export function withStockIdleDeleteReception(
       requestOrConnection: object,
       carried?: NanoHostSessionEffectRequest
     ) => Promise<unknown>;
-  }
+  },
+  readIdlePeer?: () => { dispatch: NanoHostSessionDispatch; client: ClientHttp2Session }
 ): NanoHostSessionDispatch {
   const baseExchange =
     peer.objectExchange ??
@@ -579,79 +586,78 @@ export function withStockIdleDeleteReception(
     const physicalEpoch = target.physicalEpoch;
     const writerObservation =
       (outcome as { readonly writerObservation?: Record<string, unknown> }).writerObservation ?? {};
-    return withStockNanoHostStopPeer(
-      coreDb,
-      { ...target, physicalEpoch },
-      async (dispatch, client) => {
-        const existingRow = coreDb.sqlite
-          .prepare('SELECT want FROM host_desired_objects WHERE target_id = ? AND object_id = ?')
-          .get(target.targetId, incarnationId) as { want: string } | undefined;
-        if (!existingRow || existingRow.want === 'run') {
-          const modeled = await baseExchange.readSandboxObjectStatus(incarnationId);
-          await dispatch.objectExchange.withdrawSandboxObject({
-            targetId: target.targetId,
-            incarnationId,
-            stopMode: 'live',
-            idleDeleteReceiptRequired: true,
-            deleteRequestId,
-            operationLabel: 'sandbox.delete',
-            ...(!existingRow && modeled ? { spec: modeled.spec as HostSandboxObjectSpec } : {}),
-          });
-        }
-        const exchangePath = '/api/nanohost/transport/objects/exchange';
-        let seq = nextStockExchangeSeq(coreDb, {
+    const deliver = async (dispatch: NanoHostSessionDispatch, client: ClientHttp2Session) => {
+      const existingRow = coreDb.sqlite
+        .prepare('SELECT want FROM host_desired_objects WHERE target_id = ? AND object_id = ?')
+        .get(target.targetId, incarnationId) as { want: string } | undefined;
+      if (!existingRow || existingRow.want === 'run') {
+        const modeled = await baseExchange.readSandboxObjectStatus(incarnationId);
+        await dispatch.objectExchange.withdrawSandboxObject({
           targetId: target.targetId,
+          incarnationId,
+          stopMode: 'live',
+          idleDeleteReceiptRequired: true,
+          deleteRequestId,
+          operationLabel: 'sandbox.delete',
+          ...(!existingRow && modeled ? { spec: modeled.spec as HostSandboxObjectSpec } : {}),
+        });
+      }
+      const exchangePath = '/api/nanohost/transport/objects/exchange';
+      let seq = nextStockExchangeSeq(coreDb, {
+        targetId: target.targetId,
+        physicalEpoch,
+        connectionGeneration: target.connectionGeneration,
+      });
+      const sync1 = await postStockNanoHost(
+        client,
+        exchangePath,
+        buildStockInventory({
           physicalEpoch,
           connectionGeneration: target.connectionGeneration,
-        });
-        const sync1 = await postStockNanoHost(
-          client,
-          exchangePath,
-          buildStockInventory({
-            physicalEpoch,
-            connectionGeneration: target.connectionGeneration,
-            seq,
-            appliedRevision: 0,
-            objects: [],
-          })
-        );
-        expect(sync1.status, sync1.body).toBe(200);
-        const desired = JSON.parse(sync1.body) as HostDesiredSet;
-        const targetSandbox = desired.objects.find(
-          (entry) =>
-            entry.id === incarnationId && entry.kind === 'sandbox' && entry.want === 'absent'
-        );
-        expect(targetSandbox, sync1.body).toBeDefined();
-        seq += 1;
-        const sync2 = await postStockNanoHost(
-          client,
-          exchangePath,
-          buildStockInventory({
-            physicalEpoch,
-            connectionGeneration: target.connectionGeneration,
-            seq,
-            appliedRevision: desired.revision,
-            objects: completeStockInventoryObjects(desired, [
-              {
-                id: incarnationId,
-                kind: 'sandbox',
-                phase: 'absent',
-                proof: {
-                  kind: 'exact_stop',
-                  sandboxId: incarnationId,
-                  incarnationId,
-                  originPhysicalEpoch: physicalEpoch,
-                  observingPhysicalEpoch: physicalEpoch,
-                  writerObservation,
-                },
+          seq,
+          appliedRevision: 0,
+          objects: [],
+        })
+      );
+      expect(sync1.status, sync1.body).toBe(200);
+      const desired = JSON.parse(sync1.body) as HostDesiredSet;
+      const targetSandbox = desired.objects.find(
+        (entry) => entry.id === incarnationId && entry.kind === 'sandbox' && entry.want === 'absent'
+      );
+      expect(targetSandbox, sync1.body).toBeDefined();
+      seq += 1;
+      const sync2 = await postStockNanoHost(
+        client,
+        exchangePath,
+        buildStockInventory({
+          physicalEpoch,
+          connectionGeneration: target.connectionGeneration,
+          seq,
+          appliedRevision: desired.revision,
+          objects: completeStockInventoryObjects(desired, [
+            {
+              id: incarnationId,
+              kind: 'sandbox',
+              phase: 'absent',
+              proof: {
+                kind: 'exact_stop',
+                sandboxId: incarnationId,
+                incarnationId,
+                originPhysicalEpoch: physicalEpoch,
+                observingPhysicalEpoch: physicalEpoch,
+                writerObservation,
               },
-            ]),
-          })
-        );
-        expect(sync2.status, sync2.body).toBe(200);
-        return outcome;
-      }
-    );
+            },
+          ]),
+        })
+      );
+      expect(sync2.status, sync2.body).toBe(200);
+      return outcome;
+    };
+    const current = readIdlePeer?.();
+    return current
+      ? deliver(current.dispatch, current.client)
+      : withStockNanoHostStopPeer(coreDb, { ...target, physicalEpoch }, deliver);
   }
 
   return {
