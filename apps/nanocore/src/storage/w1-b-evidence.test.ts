@@ -105,6 +105,7 @@ const substitutions = [
   ['acquisitionDecisionDigest', 'c'.repeat(64)],
   ['originalExecutionRef.executionId', randomUUID()],
   ['originalExecutionRef.stepId', randomUUID()],
+  ['paired outbox binding loss', null],
 ] as const;
 const projections = (['Native admission', 'Core completion'] as const).flatMap((boundary) =>
   substitutions.map(([field, value]) => ({ boundary, field, value }))
@@ -117,16 +118,31 @@ it.each(projections)(
     const { f, input } = await interrupt(afterNative);
     const original = outbox(f).projection_json;
     const projection = JSON.parse(original);
-    const [key, child] = field.split('.');
-    expect(child ? projection[key!][child] : projection[key!]).toBeDefined();
-    expect(child ? projection[key!][child] : projection[key!]).not.toBe(value);
+
     const update = f.core.sqlite.prepare(
       'UPDATE host_native_handoff_outbox SET projection_json=? WHERE object_id=?'
     );
-    const changed = f.core.sqlite
-      .prepare('SELECT json_set(?, ?, ?)')
-      .pluck()
-      .get(original, `$.${field}`, value);
+    let changed: unknown;
+    if (field === 'paired outbox binding loss') {
+      // Lose both fields in the outbox alone. The committed desired binding
+      // still exists. Neither owner may treat this as a step-free acquire.
+      const { originalExecutionRef, acquisitionDecisionDigest, ...unbound } = projection;
+      expect(originalExecutionRef.stepId).toBeTruthy();
+      expect(acquisitionDecisionDigest).toBeTruthy();
+      expect(f.object(objectId)?.settlementMeta).toMatchObject({
+        originalExecutionRef,
+        pendingNativeHandoff: { acquisitionDecisionDigest },
+      });
+      changed = JSON.stringify(unbound);
+    } else {
+      const [key, child] = field.split('.');
+      expect(child ? projection[key!][child] : projection[key!]).toBeDefined();
+      expect(child ? projection[key!][child] : projection[key!]).not.toBe(value);
+      changed = f.core.sqlite
+        .prepare('SELECT json_set(?, ?, ?)')
+        .pluck()
+        .get(original, `$.${field}`, value);
+    }
     expect(update.run(changed, objectId).changes).toBe(1);
     const before = structuredClone(input);
     if (afterNative) await observe(pump(f));
