@@ -3047,7 +3047,26 @@ export function createCoreWriteEntry<
           }
         };
         const settleCallerOnRevokeOrExpiry = (reason: 'aborted' | 'expired') => {
-          if (pending.get(id) !== entry || entry.callerSettledEarly) return;
+          if (pending.get(id) !== entry) return;
+          if (entry.callerSettledEarly) {
+            if (entry.posted && reason === 'expired') {
+              const reachedDeciding = entry.stagePlan
+                ? entry.stagePlan.stages.some((stage) => {
+                    const state = readDecisionWord(stage.cell).state;
+                    return state === 'DECIDING' || state === 'COMMITTED';
+                  })
+                : (() => {
+                    const state = readDecisionWord(entry.decisionCell).state;
+                    return state === 'DECIDING' || state === 'COMMITTED';
+                  })();
+              if (reachedDeciding) {
+                entry.expiredAfterDeciding = true;
+                reconciler.isolateHost(entry.host.index, 'deadline-expired-after-deciding');
+              }
+              armHostSupervision();
+            }
+            return;
+          }
           if (!entry.posted) {
             if (entry.stagePlan) {
               tryMainRevokeStagePlan(entry.stagePlan, reason);
@@ -3085,10 +3104,9 @@ export function createCoreWriteEntry<
             provedNotCommitted = state === 'REVOKED' || state === 'NOT_COMMITTED';
           }
           entry.callerSettledEarly = true;
-          if (reason === 'expired') {
-            // R5 / RA16: Physical worker supervision MUST continue even when caller expired before DECIDING.
-            armHostSupervision();
-          }
+          // R5 / RA16 / A09: Physical worker supervision MUST continue for any posted entry
+          // whose caller settled early (whether via deadline expiry or abort before DECIDING).
+          armHostSupervision();
           if (provedNotCommitted) {
             const err = new ControlStoreWorkerError(
               reason === 'aborted' ? 'precondition' : 'busy',
@@ -3746,35 +3764,40 @@ export function createCoreWriteEntry<
                   },
           });
         }
+        const closeWaitOptions: CoreWriteCallOptions = {
+          deadline: frozenDeadline,
+          ...(liveControl?.signal ? { signal: liveControl.signal } : {}),
+        };
         const pendingOpening = deps.openings.get(nanoHostOpening.databaseKey);
         const pendingHost = pendingOpening ? hosts[pendingOpening.hostIndex] : undefined;
-        if (pendingHost?.failed && !pendingHost.terminated) {
-          const leftMs = Math.max(0, Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs())));
-          let exitTimer: NodeJS.Timeout | undefined;
-          await Promise.race([
-            pendingHost.exited.promise,
-            new Promise<void>((resolveWait) => {
-              exitTimer = setTimeout(resolveWait, leftMs);
-              exitTimer.unref?.();
-            }),
-          ]).finally(() => {
-            if (exitTimer) clearTimeout(exitTimer);
-          });
-        }
-        const reattachOpening = deps.openings.get(nanoHostOpening.databaseKey);
-        const reattachHost = reattachOpening ? hosts[reattachOpening.hostIndex] : undefined;
-        if (reattachHost?.reattachPromise) {
-          const leftMs = Math.max(0, Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs())));
-          let reattachTimer: NodeJS.Timeout | undefined;
-          await Promise.race([
-            reattachHost.reattachPromise.catch(() => false),
-            new Promise<void>((resolveWait) => {
-              reattachTimer = setTimeout(resolveWait, leftMs);
-              reattachTimer.unref?.();
-            }),
-          ]).finally(() => {
-            if (reattachTimer) clearTimeout(reattachTimer);
-          });
+        try {
+          if (pendingHost?.failed && !pendingHost.terminated) {
+            await awaitSupervised(pendingHost.exited.promise, closeWaitOptions);
+          }
+          const reattachOpening = deps.openings.get(nanoHostOpening.databaseKey);
+          const reattachHost = reattachOpening ? hosts[reattachOpening.hostIndex] : undefined;
+          if (reattachHost?.reattachPromise) {
+            await awaitSupervised(
+              reattachHost.reattachPromise.catch(() => false),
+              closeWaitOptions
+            );
+          }
+        } catch (error) {
+          if (error instanceof ControlStoreWorkerError && error.commit === 'not-committed') {
+            return buildCoreWriteFailureResult({
+              originalKey: frozenOriginalKey,
+              ack: null,
+              candidate: {
+                outcomeClass: 'refused',
+                provedNotCommitted: true,
+                productWritten: false,
+                auditWritten: false,
+                domainCode: error.code === 'busy' ? 'deadline_exceeded' : 'aborted',
+                message: error.message,
+              },
+            });
+          }
+          throw error;
         }
         const liveInitial = resolveLiveNanoHostOpening();
         if (!liveInitial) {
