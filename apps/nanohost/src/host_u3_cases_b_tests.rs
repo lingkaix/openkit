@@ -1511,18 +1511,16 @@ async fn r2_05_shutdown_refuses_late_provider_publication() {
         result
     };
     assert!(probe.is_finished() && s.cleanup_tasks.is_empty());
-    let observed = || {
-        points::observe_material_units()
-            .into_iter()
-            .find(|unit| unit.id == id)
-            .unwrap()
-    };
-    let unit = observed();
+    let unit = points::observe_material_units()
+        .into_iter()
+        .find(|unit| unit.id == id)
+        .expect("late publication at shutdown return");
     assert_eq!(
         s.owner_rx.len(), 0,
         "late publication queued after shutdown: wiped={}, refs={}",
         unit.scrubbed, unit.live_worker_refs
     );
+    assert!(unit.scrubbed, "late publication still live at shutdown return");
     assert!(s.owner_rx.is_closed());
     let std::task::Poll::Ready(decision) = sent else {
         panic!("late publication waiting for a reply after shutdown");
@@ -1534,11 +1532,4 @@ async fn r2_05_shutdown_refuses_late_provider_publication() {
         )
     ));
     let _ = reply.send(decision);
-    timeout(LIMIT, async {
-        while !observed().scrubbed {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("sender did not wipe refused publication");
 }
