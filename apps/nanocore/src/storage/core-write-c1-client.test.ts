@@ -23,6 +23,7 @@ import {
   readDecisionWord,
   tryWorkerDecide,
 } from './core-write-decision-word.js';
+import { formatCloseOccurrenceKey } from './core-write-operation-table.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { TargetPublicationBarrier } from './core-write-ports.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
@@ -300,7 +301,8 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
   });
 
   it('A10 + A3 rejects an expired follow-up deadline before posting the journal write', async () => {
-    const f = journal(await host());
+    const h = await host();
+    const f = journal(h, h.readiness.connectionId);
     const client = getControlStoreWorkerClient();
     const posts: string[] = [];
     const stop = observeCoreWriteEntry((event) => {
@@ -375,7 +377,12 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
           entry: 'session-close',
           closedGeneration: 1,
           observedAuthorityGeneration: 1,
-          originalOccurrenceKey: 'occ-close-1',
+          originalOccurrenceKey: formatCloseOccurrenceKey({
+            form: 'session-close',
+            targetId,
+            generation: 1,
+            id: 'occ-close-1',
+          }),
         },
         expectedTenure: options.expectedTenure,
         deadline: deadlineFromTimeoutMs(5000),
