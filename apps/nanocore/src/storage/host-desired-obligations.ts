@@ -371,6 +371,7 @@ function resolveCoreExecutionStepBinding(
     readonly meta: Record<string, unknown> | null;
     readonly requireOpen?: boolean | undefined;
     readonly expectedImageReference?: string | undefined;
+    readonly expectedCreateRequestId?: string | undefined;
   }
 ): ResolvedCoreExecutionStepBinding {
   const rawRef = input.meta?.originalExecutionRef;
@@ -522,6 +523,16 @@ function resolveCoreExecutionStepBinding(
     return {
       kind: 'invalid',
       reason: `Core sandbox allocation step (${executionId}/${stepId}) target/incarnation does not match ${input.targetId}/${input.objectId}.`,
+    };
+  }
+  if (
+    input.expectedCreateRequestId !== undefined &&
+    (step.carriage.requestId !== input.expectedCreateRequestId ||
+      root.workId !== input.expectedCreateRequestId)
+  ) {
+    return {
+      kind: 'invalid',
+      reason: `Core sandbox allocation step (${executionId}/${stepId}) createRequestId (${step.carriage.requestId}) does not match ${input.expectedCreateRequestId}.`,
     };
   }
   if (input.requireOpen && (root.phase === 'closed' || step.state !== 'intent')) {
