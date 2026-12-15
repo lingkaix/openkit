@@ -3671,8 +3671,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             readPhysicalDatabaseIdentity(corePath).identity !== core.identity)
         )
           throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-        if (this.entry.hasDatabaseHold(coreKey))
-          throw new ControlStoreWorkerError('busy', 'not-committed');
         const releaseNative = reserveMainScopeReadAcquisition(opening.path);
         try {
           return await run(core, coreOpeningRequestId, nativeIdentity);
@@ -3701,8 +3699,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               this.openings.get(coreDatabase) !== core ||
               this.entry.isOpeningHostFailed(core) ||
               core.retirement ||
-              this.entry.hasRootBackupHold() ||
-              this.entry.hasDatabaseHold(coreDatabase)
+              this.entry.hasRootBackupHold()
             )
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
             const reply = await this.entry.execute({
@@ -3823,8 +3820,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 workspace.retirement
               )
                 throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-              if (this.entry.hasDatabaseHold(workspaceKey))
-                throw new ControlStoreWorkerError('busy', 'not-committed');
 
               const resume = await this.pauseForDataRootBackup(workspaceKey);
               try {
@@ -3943,7 +3938,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                     ? ControlNanoHostPreparationReleaseInputSchema.parse(original)
                     : ControlNanoHostTerminalReleaseInputSchema.parse(original);
             const coreKey = core.command.database;
-            if (this.entry.hasRootBackupHold() || this.entry.hasDatabaseHold(coreKey))
+            if (this.entry.hasRootBackupHold())
               throw new ControlStoreWorkerError('busy', 'not-committed');
             let replay = false;
             if (!mode && 'workspaceSteps' in input) {
@@ -4083,7 +4078,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               scopes: canonicalScopes,
             });
             const coreKey = core.command.database;
-            if (this.entry.hasRootBackupHold() || this.entry.hasDatabaseHold(coreKey))
+            if (this.entry.hasRootBackupHold())
               throw new ControlStoreWorkerError('busy', 'not-committed');
             const reply = await this.entry.execute({
               operation: 'nanohost-terminal-release',
@@ -4124,7 +4119,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             return await withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
               try {
                 readCurrent(() => undefined, true);
-                if (this.entry.hasRootBackupHold() || this.entry.hasDatabaseHold(coreKey))
+                if (this.entry.hasRootBackupHold())
                   throw new ControlStoreWorkerError('busy', 'not-committed');
                 const reply = await this.entry.execute({
                   operation: 'nanohost-first-submission',
@@ -9342,8 +9337,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               this.openings.get(nativeDatabase) !== native ||
               this.entry.isOpeningHostFailed(native) ||
               native.retirement ||
-              this.entry.hasRootBackupHold() ||
-              this.entry.hasDatabaseHold(database)
+              this.entry.hasRootBackupHold()
             )
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
           };
