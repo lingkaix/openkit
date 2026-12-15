@@ -513,7 +513,7 @@ it('D12 B10 W8 existing Run does not prove a rolled-back upsert withdrawal', asy
 });
 
 it('D13 B05 S7 invalid Sandbox failure evidence cannot abort an authenticated inventory', async () => {
-  const { f, sandboxId: sandbox } = await allocation();
+  const { f, sandboxId: sandbox, step } = await allocation();
   const sent = await f.sync(1, 0);
   await expect(
     f.sync(2, sent.revision, {
@@ -526,7 +526,11 @@ it('D13 B05 S7 invalid Sandbox failure evidence cannot abort an authenticated in
       detail: { failureCode: 'effect_failed', outcomeDigest: imageDigest, storageEvidence: {} },
     })
   ).resolves.toHaveProperty('objects');
-  expect(f.object(sandbox)?.want).toBe('absent');
+  expect(f.object(sandbox)).toMatchObject({
+    want: 'run',
+    lastStatus: { phase: 'failed', cause: 'contradictory_final' },
+  });
+  expect(step()).toEqual({ phase: 'closed', state: 'failed' });
 });
 
 it('D14 B14 W7 capacity inspection must await an in-flight Ready before reading idle slots', async () => {
@@ -810,10 +814,7 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
   });
   const sent = await f.sync(1, 0);
   const first = await f.sync(2, sent.revision, success({ digest: imageDigest }));
-  expect(f.object(objectId)).toMatchObject({
-    want: 'forget',
-    settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },
-  });
+  expect(f.object(objectId)?.want).toBe('forget');
   expect(pump).toHaveBeenCalledWith(key);
   const completed = outbox();
   expect(completed).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
@@ -838,10 +839,7 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
     await vi.waitFor(() => expect(writer.threadId).toBe(-1));
     await waitForRestart();
     expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
-    expect(f.object(objectId)).toMatchObject({
-      want: 'forget',
-      settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },
-    });
+    expect(f.object(objectId)?.want).toBe('forget');
     expect(outbox()).toEqual(completed);
     const counts = readCoreWriteWorkerCounters(databaseKey);
     await getControlStoreWorkerClient().pumpNativeHandoffOutbox(key);

@@ -546,8 +546,13 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
   const unchanged = before === desiredTables(f.db.sqlite);
   const pendingBeforeReplay =
     mode === 'build'
-      ? readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId)?.settlementMeta
-          ?.pendingNativeHandoff
+      ? f.db.sqlite
+          .prepare(
+            `SELECT handoff_kind AS handoffKind, original_key AS originalKey,
+                    result_digest AS resultDigest, state
+             FROM host_native_handoff_outbox WHERE object_id=?`
+          )
+          .get(objectId)
       : undefined;
   const stepsBeforeReplay = imageSteps(f.db.sqlite);
   const settledBeforeReplay = readSettlement(f.db, objectId);
@@ -584,11 +589,12 @@ it('S8 an aborted Native build receipt leaves Core pending and identical replay 
     await settleImage('build');
   expect(first).toBeInstanceOf(Error);
   expect(unchanged).toBe(false);
-  expect(row).toMatchObject({ want: 'run', last_observed_seq: 1, settled: 1 });
+  expect(row).toMatchObject({ want: 'run', last_observed_seq: 2, settled: 0 });
   const handoff = {
     handoffKind: 'image-prepared',
     originalKey: objectId,
     resultDigest: imageDigest,
+    state: 'pending',
   };
   expect(pendingBeforeReplay).toMatchObject(handoff);
   expect(settledBeforeReplay).toBeNull();
@@ -596,8 +602,12 @@ it('S8 an aborted Native build receipt leaves Core pending and identical replay 
   expect(again).not.toBeInstanceOf(Error);
   const completed = readNanoHostDesiredObject(f.db.sqlite, f.target.targetId, objectId);
   expect(completed?.want).toBe('forget');
-  expect(completed?.settlementMeta?.pendingNativeHandoff).toBeUndefined();
-  expect(completed?.settlementMeta?.completedNativeHandoff).toMatchObject(handoff);
+  expect(completed?.settledAt).not.toBeNull();
+  expect(
+    f.db.sqlite
+      .prepare('SELECT state FROM host_native_handoff_outbox WHERE object_id=?')
+      .get(objectId)
+  ).toEqual({ state: 'completed' });
   expect(readSettlement(f.db, objectId)).toMatchObject({
     operation: 'image.build',
     outcome: { kind: 'success', imageDigest },
