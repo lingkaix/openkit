@@ -545,12 +545,47 @@ function check(file, source, graph, allows = approvals) {
       );
     }
   }
+  reject(
+    'SC3',
+    /\b(?:READINESS_ACK_HOOK|fire_readiness_ack_hook|scope_readiness_ack|StartedReadinessWrite|arm_readiness_write|adopt_started_readiness_write)\b/g,
+    'deleted R2-4 CR1 readiness ACK hook / arm helper must not be reintroduced'
+  );
   if (file === 'session/nanocore_session.rs') {
     reject(
       'SC3',
       /\bfailure_tx\s*\.\s*send\s*\(/g,
       'SessionLiveness::trip must use failure_tx.send_replace(...) so an end before subscription is never lost'
     );
+    let outsidePublishGate = text;
+    for (const m of text.matchAll(/\bmod\s+session_publish_gate\s*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = closing(text, open);
+      outsidePublishGate =
+        outsidePublishGate.slice(0, open) +
+        ' '.repeat(close - open + 1) +
+        outsidePublishGate.slice(close + 1);
+    }
+    for (const m of outsidePublishGate.matchAll(/\btry_publish\s*\(/g))
+      flag(
+        'SC3',
+        m.index,
+        'SessionLiveness try_publish is restricted to session_publish_gate::admit_connected_session'
+      );
+    let outsideReadinessAck = text;
+    for (const m of text.matchAll(/\bmod\s+readiness_ack\s*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = closing(text, open);
+      outsideReadinessAck =
+        outsideReadinessAck.slice(0, open) +
+        ' '.repeat(close - open + 1) +
+        outsideReadinessAck.slice(close + 1);
+    }
+    for (const m of outsideReadinessAck.matchAll(/\bVerifiedReadinessAck\s*::\s*from_204_eof\b/g))
+      flag(
+        'SC3',
+        m.index,
+        'VerifiedReadinessAck construction is restricted to readiness_ack 204 EOF verification'
+      );
     let outsideAdmit = text;
     for (const m of text.matchAll(/\bpub\s+fn\s+admit_connected_session\b[^{};]*\{/g)) {
       const open = m.index + m[0].length - 1;
@@ -629,6 +664,14 @@ function check(file, source, graph, allows = approvals) {
     }
   }
   if (file === 'main.rs') {
+    for (const m of text.matchAll(
+      /\bspawn_epoch_blocking\s*\(\s*"commit-readiness"/g
+    ))
+      flag(
+        'SC3',
+        m.index,
+        'bare spawn_epoch_blocking("commit-readiness") is forbidden in main.rs; use EstablishedOuterSession::spawn_commit_readiness'
+      );
     for (const m of text.matchAll(/\bpub\s*\(\s*super\s*\)\s+async\s+fn\s+run_readiness_write\b[^{};]*\{/g)) {
       const open = m.index + m[0].length - 1;
       const body = text.slice(open, closing(text, open) + 1);
@@ -1130,7 +1173,7 @@ const samples = [
     'SC3',
     'main.rs',
     'async fn run_sessions() { let _ = AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {}); }',
-    'mod local_work { fn start() { let _ = AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {}); } } async fn run_sessions() { pending.run_readiness_commit().await; }',
+    'mod local_work { fn start() { let _ = established.spawn_commit_readiness(move || Ok(())); } } async fn run_sessions() { pending.run_readiness_commit().await; }',
   ],
   [
     'SC3',
@@ -1172,13 +1215,32 @@ const samples = [
     'SC3',
     'main.rs',
     'pub(super) async fn run_readiness_write(&mut self) { let _ = receipts.record_readiness_async(1).await; }',
-    'pub(super) async fn run_readiness_write(&mut self) { self.adopt_started_readiness_write(); }',
+    'pub(super) async fn run_readiness_write(&mut self) { self.take_registered_readiness_write(); }',
   ],
   [
     'SC3',
     'workers/file_transfer.rs',
     'fn bypass(r: &OuterRouteProjection) { let _ = r.bind_transport(1, "http://a", flag, cancel, f); }',
     'fn ok(s: &SessionSender) { let _ = s.is_closed(); }',
+  ],
+  // R2-4 Clean Room 2 static rule red/green samples (supplementing sessionRuleSamples)
+  [
+    'SC3',
+    'main.rs',
+    'fn f() { let _ = pending.arm_readiness_write(&r); }',
+    'fn f() { let _ = pending.readiness_sink(); }',
+  ],
+  [
+    'SC3',
+    'session/nanocore_session.rs',
+    'fn bypass(l: &SessionLiveness) { let _ = try_publish(l, 1, 1); }',
+    'mod session_publish_gate { fn ok(l: &SessionLiveness) { let _ = try_publish(l, 1, 1); } }',
+  ],
+  [
+    'SC3',
+    'session/nanocore_session.rs',
+    'fn bypass() { let _ = VerifiedReadinessAck::from_204_eof(1); }',
+    'mod readiness_ack { fn ok() { let _ = VerifiedReadinessAck::from_204_eof(1); } }',
   ],
 ];
 const sampleApprovals = new Map([
@@ -1337,7 +1399,7 @@ function checkSessionLoop(sources, fixtures) {
     // synchronous admission code in AttemptRuntime::spawn remain in scope.
     const transfers = [];
     for (const m of body.matchAll(
-      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task|_epoch_thread|_sandbox_create)?|dispatch_release_blocking)\s*\(/g
+      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task|_epoch_thread|_sandbox_create|_commit_readiness|_handshake|_guarded_attempt_task)?|dispatch_release_blocking)\s*\(/g
     )) {
       const from = m.index + m[0].length;
       // An enclosing dispatch may already have hidden this nested callback.

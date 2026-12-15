@@ -790,6 +790,9 @@ impl EpochMemberMonitor {
         member_failure_signal
             .epoch_cancel_token()
             .attach_monitor_wake(Arc::new(move |reason| {
+                if reason == "nanohost epoch member failed" {
+                    return;
+                }
                 let fault = if reason.contains("stop") || reason.contains("delete") {
                     EpochFault::DeleteOutcomeUncertain
                 } else {
@@ -814,12 +817,17 @@ impl EpochMemberMonitor {
             {
                 #[cfg(test)]
                 crate::exec_core::test_points::record_member_exit_observed();
-                if let Some(inspection) = &observed_inspection {
-                    inspection.close();
-                }
+                // R2-4 CR2 Rule 8: signal Epoch failure FIRST, before trace, inspection close,
+                // or fence I/O so no session can observe a live Epoch after exit is known.
                 worker_signal.fail();
                 #[cfg(test)]
                 crate::exec_core::test_points::hit_member_monitor_after_fail_blocking();
+                if let EpochFault::MemberExited(Some(failure)) = &fault {
+                    super::fault::trace_member_failure(failure);
+                }
+                if let Some(inspection) = &observed_inspection {
+                    inspection.close();
+                }
                 fence_initiated(&mut children.children, &fault, &fence_started_path);
                 worker_fence_completed.mark_done();
                 let _ = failure_tx.send(fault);
@@ -850,12 +858,10 @@ impl EpochMemberMonitor {
     ) -> Option<EpochFault> {
         loop {
             if let Some(failure) = Self::watched_task_failure(harness_tasks) {
-                super::fault::trace_member_failure(&failure);
                 return Some(EpochFault::MemberExited(Some(failure)));
             }
             for (index, child) in children.iter_mut().enumerate() {
                 if let Some(failure) = super::fault::member_failure_from_child_wait(index, child.try_wait()) {
-                    super::fault::trace_member_failure(&failure);
                     return Some(EpochFault::MemberExited(Some(failure)));
                 }
             }
@@ -973,10 +979,12 @@ impl EpochMemberMonitor {
 
     /// Requests one export-before-fence and waits for complete sibling reap.
     fn fence(&mut self, fault: EpochFault) {
+        // R2-4 CR2 Rule 8: signal Epoch failure lock-free FIRST, before inspection close, fence IO, or join.
+        self.member_failure_signal.fail();
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
-        let _ = self.fence.send(Some(fault));
+        let _ = self.fence.try_send(Some(fault));
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -996,11 +1004,13 @@ impl EpochMemberMonitor {
 
     /// Stops and joins every epoch member before host-side attachments are released.
     fn stop(&mut self) {
+        // R2-4 CR2 Rule 8: signal Epoch failure lock-free FIRST, before inspection close or worker.join.
+        self.member_failure_signal.fail();
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
         if self.worker.is_some() {
-            let _ = self.fence.send(None);
+            let _ = self.fence.try_send(None);
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -1011,11 +1021,13 @@ impl EpochMemberMonitor {
 impl Drop for EpochMemberMonitor {
     /// Performs normal whole-group termination exactly once.
     fn drop(&mut self) {
+        // R2-4 CR2 Rule 8: signal Epoch failure lock-free FIRST, before inspection close or worker.join.
+        self.member_failure_signal.fail();
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
         if self.worker.is_some() {
-            let _ = self.fence.send(None);
+            let _ = self.fence.try_send(None);
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

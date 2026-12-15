@@ -23,6 +23,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(test)]
+use crate::exec_core::test_points as cr2;
 use crate::epoch_runtime::MemberFailureSignal;
 use crate::exec_core::{EpochCancelToken, ExecCtx, ExecDeadline};
 #[cfg(test)]
@@ -30,19 +32,6 @@ use crate::exec_core::{OwnerBudget, SystemClock};
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
-    static READINESS_ACK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce(u64) + Send>>>;
-}
-
-fn fire_readiness_ack_hook(generation: u64) {
-    let hook = READINESS_ACK_HOOK
-        .try_with(|slot| slot.borrow_mut().take())
-        .ok()
-        .flatten();
-    if let Some(hook) = hook {
-        #[cfg(test)]
-        crate::exec_core::test_points::record_ack_hook_consumed(generation);
-        hook(generation);
-    }
 }
 
 /// Runs `future` where outer-session admission can observe member fencing.
@@ -582,26 +571,50 @@ impl VerifiedSessionTransport {
 }
 
 impl EstablishedOuterSession {
+    /// Creates one stack-scoped `SessionAttempt` BEFORE handshake or H2 driver spawn (R2-4 CR2
+    /// Rule 1): registers the Epoch end hook then checks Epoch state, wires `ConnectionObservation`,
+    /// and prepares the move-only `ReadinessAckRecorder` for the 204 ACK path.
+    pub fn begin_attempt(
+        member_failure: &MemberFailureSignal,
+        shared_receipts: &crate::exec_core::SharedReceiptStore,
+        reconnect_after: Option<u64>,
+        register_readiness_write: impl FnOnce(
+            (
+                tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+                tokio::task::JoinHandle<()>,
+            ),
+        ) + Send
+        + 'static,
+    ) -> SessionAttempt {
+        SessionAttempt::new(
+            member_failure,
+            shared_receipts,
+            reconnect_after,
+            register_readiness_write,
+        )
+    }
+
     pub async fn establish<IO, R>(
         io: IO,
         authority: &str,
         context: &CredentialSelectionContext,
         presentation: &CredentialPresentationOutcome,
         reconnect_after: Option<u64>,
-        readiness: (
-            &str,
-            &str,
-            tokio::time::Instant,
-            Option<Arc<crate::observe::InspectionState>>,
-            R,
-        ),
+        readiness: R,
     ) -> Result<Self, OuterSessionFailure>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
+        R: IntoEstablishReadiness,
     {
-        establish_outer_session(io, authority, context, presentation, reconnect_after, readiness)
-            .await
+        establish_outer_session_with_parts(
+            io,
+            authority,
+            context,
+            presentation,
+            reconnect_after,
+            readiness.into_parts(),
+        )
+        .await
     }
 
     pub async fn exchange_objects(
@@ -1358,9 +1371,10 @@ pub struct EstablishedOuterSession {
     sender: h2::client::SendRequest<Bytes>,
     _admission_request: h2::SendStream<Bytes>,
     _admission_response: h2::RecvStream,
-    _inspection_lifetime: Option<crate::observe::ConnectionObservation>,
+    _inspection_lifetime: Option<Arc<crate::observe::ConnectionObservation>>,
     connection_abort: tokio::task::AbortHandle,
     liveness: SessionLiveness,
+    admitted: Arc<AtomicBool>,
 }
 
 /// Process-owned bounded stderr diagnostic queue with one dedicated writer thread (R2-4 C3).
@@ -1406,14 +1420,26 @@ fn enqueue_diagnostic_line(line: String) {
     }
 }
 
-/// Lock-free monotonic liveness latch shared between one H2 driver, its `EstablishedOuterSession`,
-/// and every `SessionSender` minted for that generation (R2-4 P1 / C1).
+/// Single monotonic atomic state for one session attempt (R2-4 CR2 Rules 1, 4, 7):
+/// - `0`: `Open` (not yet published, not yet ended)
+/// - `1..=u64::MAX - 1`: `Published(generation)` (CAS from `Open` solely inside `try_publish`)
+/// - `u64::MAX`: `Ended` (terminal for this attempt; first trip writes failure class)
+const LIVENESS_OPEN: u64 = 0;
+const LIVENESS_ENDED: u64 = u64::MAX;
+
+static NEXT_SESSION_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Lock-free monotonic liveness latch shared between one `SessionAttempt`, its H2 driver,
+/// its `EstablishedOuterSession`, and every `SessionSender` minted for that generation
+/// (R2-4 P1 / C1 / CR2 Rules 1, 4, 7).
 #[derive(Clone)]
 pub struct SessionLiveness {
     inner: Arc<SessionLivenessInner>,
 }
 
 struct SessionLivenessInner {
+    attempt_id: u64,
+    state: AtomicU64,
     closed: Arc<AtomicBool>,
     observation_active: Option<Arc<AtomicBool>>,
     epoch_cancel: EpochCancelToken,
@@ -1421,22 +1447,34 @@ struct SessionLivenessInner {
 }
 
 impl SessionLiveness {
-    fn new(observation_active: Option<Arc<AtomicBool>>) -> Self {
-        let epoch_cancel = MEMBER_FAILURE_WATCH
-            .try_with(MemberFailureSignal::epoch_cancel_token)
-            .unwrap_or_else(|_| EpochCancelToken::new());
+    fn new_for_attempt(
+        attempt_id: u64,
+        epoch_cancel: EpochCancelToken,
+        observation_active: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let (failure_tx, _) = tokio::sync::watch::channel(None);
         let liveness = Self {
             inner: Arc::new(SessionLivenessInner {
+                attempt_id,
+                state: AtomicU64::new(LIVENESS_OPEN),
                 closed: Arc::new(AtomicBool::new(false)),
                 observation_active,
                 epoch_cancel: epoch_cancel.clone(),
                 failure_tx,
             }),
         };
-        // Register-then-read at the Epoch close owner (R2-4 C1): any monitored child exit or
-        // Epoch invalidation synchronously trips this latch inside `EpochCancelInner::close`
-        // BEFORE member cleanup, fencing, or driver `hs_rx` receive.
+        #[cfg(test)]
+        {
+            let cr2_key = cr2::cr2_next_attempt();
+            cr2::cr2_attach(cr2_key, liveness.closed_flag());
+            crate::exec_core::test_points::record_session_liveness_closed_flag(
+                liveness.closed_flag(),
+            );
+        }
+        // Register-then-check at the Epoch close owner (R2-4 CR2 Rule 1): any monitored child
+        // exit or Epoch invalidation synchronously trips this latch inside `EpochCancelInner::close`
+        // BEFORE member cleanup, fencing, or driver `hs_rx` receive; an already-closed Epoch
+        // produces an attempt that starts already ended.
         let weak = Arc::downgrade(&liveness.inner);
         epoch_cancel.set_session_end_hook(Arc::new(move || {
             if let Some(inner) = weak.upgrade() {
@@ -1444,6 +1482,18 @@ impl SessionLiveness {
             }
         }));
         liveness
+    }
+
+    fn new_standalone(observation_active: Option<Arc<AtomicBool>>) -> Self {
+        let attempt_id = NEXT_SESSION_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
+        let epoch_cancel = MEMBER_FAILURE_WATCH
+            .try_with(MemberFailureSignal::epoch_cancel_token)
+            .unwrap_or_else(|_| EpochCancelToken::new());
+        Self::new_for_attempt(attempt_id, epoch_cancel, observation_active)
+    }
+
+    fn attempt_id(&self) -> u64 {
+        self.inner.attempt_id
     }
 
     fn sync_epoch_cancel_if_invalidated(&self) -> bool {
@@ -1456,7 +1506,8 @@ impl SessionLiveness {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::SeqCst) || self.sync_epoch_cancel_if_invalidated()
+        self.inner.state.load(Ordering::SeqCst) == LIVENESS_ENDED
+            || self.sync_epoch_cancel_if_invalidated()
     }
 
     pub fn closed_flag(&self) -> Arc<AtomicBool> {
@@ -1467,14 +1518,19 @@ impl SessionLiveness {
         self.inner.epoch_cancel.clone()
     }
 
-    /// Monotonically trips the level-triggered latch lock-free: clears observation availability,
-    /// marks closed, stores the end failure unconditionally via `send_replace` (so an end before
-    /// any subscriber is never lost), and wakes all `wait_closed()` observers (R2-4 P1 / C1).
+    /// Monotonically trips the level-triggered latch lock-free (R2-4 CR2 Rules 1, 4, 7):
+    /// clears observation availability, marks closed, transitions `state` to `LIVENESS_ENDED`
+    /// on the same atomic that `try_publish` CASes, and records the first end failure class
+    /// unconditionally via `send_replace` so an end before any subscriber is never lost.
     pub fn trip(&self, failure: OuterSessionFailure) {
         if let Some(active) = &self.inner.observation_active {
             active.store(false, Ordering::Release);
         }
-        if !self.inner.closed.swap(true, Ordering::SeqCst) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let prev = self.inner.state.swap(LIVENESS_ENDED, Ordering::SeqCst);
+        if prev != LIVENESS_ENDED {
+            #[cfg(test)]
+            cr2::cr2_end(cr2::cr2_id(&self.inner.closed));
             self.inner.failure_tx.send_replace(Some(failure));
         }
     }
@@ -1503,7 +1559,13 @@ impl SessionLiveness {
     /// Level-triggered wait: registers the watch subscriber BEFORE reading current state so an
     /// end before or concurrent with subscription is never lost (R2-4 P1).
     pub async fn wait_closed(&self, generation: u64) -> OuterSessionFailure {
+        #[cfg(test)]
+        let cr2_key = cr2::cr2_id(&self.inner.closed);
+        #[cfg(test)]
+        cr2::cr2_hit(cr2_key, 1, false).await;
         let mut rx = self.inner.failure_tx.subscribe();
+        #[cfg(test)]
+        cr2::cr2_hit(cr2_key, 1, true).await;
         if let Some(failure) = self.closed_failure(generation) {
             return failure;
         }
@@ -1531,70 +1593,489 @@ impl SessionLiveness {
     }
 }
 
-/// Drop-armed H2 driver guard ensuring the latch trips lock-free on the first line after
-/// `connection.await` and on abort/panic, strictly before any diagnostic enqueue (R2-4 P1).
-struct H2DriverLivenessGuard {
-    liveness: SessionLiveness,
-    admitted_generation: Arc<AtomicU64>,
-    reconnect_after: Option<u64>,
-    tripped: bool,
+/// Exit trip policy for the single Rule 2 guarded attempt-task spawn helper.
+#[derive(Clone, Copy)]
+enum AttemptTaskTripPolicy {
+    /// H2 driver: trips `SessionLiveness` with Reconnect class on EVERY exit (Ok, Err, panic, drop).
+    AlwaysReconnect,
+    /// Attempt task (handshake, readiness write, exchange): trips `SessionLiveness` on Err, panic,
+    /// or drop strictly BEFORE releasing the result; optionally invalidates the Epoch on failure.
+    OnErrorOrAbort { invalidate_epoch: bool },
 }
 
-impl H2DriverLivenessGuard {
+struct AttemptTaskGuard<FD, AD>
+where
+    FD: FnOnce() -> OuterSessionFailure,
+    AD: FnOnce(),
+{
+    liveness: SessionLiveness,
+    invalidate_epoch_on_drop: bool,
+    on_drop_failure: Option<FD>,
+    after_drop_trip: Option<AD>,
+    armed: bool,
+}
+
+impl<FD, AD> AttemptTaskGuard<FD, AD>
+where
+    FD: FnOnce() -> OuterSessionFailure,
+    AD: FnOnce(),
+{
     fn new(
         liveness: SessionLiveness,
-        admitted_generation: Arc<AtomicU64>,
-        reconnect_after: Option<u64>,
+        invalidate_epoch_on_drop: bool,
+        on_drop_failure: FD,
+        after_drop_trip: AD,
     ) -> Self {
         Self {
             liveness,
-            admitted_generation,
-            reconnect_after,
-            tripped: false,
+            invalidate_epoch_on_drop,
+            on_drop_failure: Some(on_drop_failure),
+            after_drop_trip: Some(after_drop_trip),
+            armed: true,
         }
     }
 
-    fn resolved_generation(&self) -> Option<u64> {
-        let generation = self.admitted_generation.load(Ordering::Acquire);
-        (generation != 0).then_some(generation).or(self.reconnect_after)
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<FD, AD> Drop for AttemptTaskGuard<FD, AD>
+where
+    FD: FnOnce() -> OuterSessionFailure,
+    AD: FnOnce(),
+{
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            if let Some(make_failure) = self.on_drop_failure.take() {
+                let failure = make_failure();
+                self.liveness.trip(failure);
+            }
+            if self.invalidate_epoch_on_drop {
+                self.liveness
+                    .epoch_cancel()
+                    .invalidate("session attempt local write dropped or panicked");
+            }
+            if let Some(after) = self.after_drop_trip.take() {
+                after();
+            }
+        }
+    }
+}
+
+/// Single spawn helper for EVERY attempt task (H2 driver, handshake, readiness write, exchange;
+/// R2-4 CR2 Rule 2). Installs a `Drop`-armed guard that trips `SessionLiveness` with its class
+/// on any exit of the H2 driver, and on Err, panic, or drop of all other attempt tasks, STRICTLY
+/// BEFORE the result is released or diagnostics are enqueued.
+#[allow(clippy::too_many_arguments)]
+fn spawn_guarded_attempt_task<T, E, F, FD, FE, AD, D, A, AFut>(
+    label: &'static str,
+    liveness: SessionLiveness,
+    policy: AttemptTaskTripPolicy,
+    on_drop_failure: FD,
+    on_err_failure: FE,
+    after_drop_trip: AD,
+    fut: F,
+    deliver: D,
+    after_deliver: A,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    FD: FnOnce() -> OuterSessionFailure + Send + 'static,
+    FE: FnOnce(&Result<T, E>) -> OuterSessionFailure + Send + 'static,
+    AD: FnOnce() + Send + 'static,
+    D: FnOnce(Result<T, E>) + Send + 'static,
+    A: FnOnce() -> AFut + Send + 'static,
+    AFut: Future<Output = ()> + Send + 'static,
+{
+    let invalidate_epoch = matches!(
+        policy,
+        AttemptTaskTripPolicy::OnErrorOrAbort {
+            invalidate_epoch: true
+        }
+    );
+    crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(label, async move {
+        let mut guard = AttemptTaskGuard::new(
+            liveness.clone(),
+            invalidate_epoch,
+            on_drop_failure,
+            after_drop_trip,
+        );
+        let result = fut.await;
+        match policy {
+            AttemptTaskTripPolicy::AlwaysReconnect => {
+                guard.disarm();
+                liveness.trip(on_err_failure(&result));
+                deliver(result);
+            }
+            AttemptTaskTripPolicy::OnErrorOrAbort { invalidate_epoch } => {
+                guard.disarm();
+                if result.is_err() {
+                    let failure = on_err_failure(&result);
+                    let reason = failure.reason();
+                    liveness.trip(failure);
+                    if invalidate_epoch {
+                        liveness.epoch_cancel().invalidate(reason);
+                    }
+                }
+                deliver(result);
+            }
+        }
+        after_deliver().await;
+    })
+}
+
+/// Sealed readiness ACK proof and move-only recorder (R2-4 CR2 Rule 5).
+///
+/// `VerifiedReadinessAck` has one private constructor `from_204_eof`, reachable ONLY inside
+/// `verify_empty_204_body` after `StatusCode::NO_CONTENT` and complete empty body EOF.
+/// `ReadinessAckRecorder` is non-`Clone` and consumed by value by `record(self, VerifiedReadinessAck)`.
+mod readiness_ack {
+    use http::StatusCode;
+
+    use super::{
+        AttemptTaskTripPolicy, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
+        SessionLiveness, spawn_guarded_attempt_task,
+    };
+    use crate::exec_core::SharedReceiptStore;
+
+    pub(super) type ReadinessWriteSlot = (
+        tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    /// Proof that Core accepted the readiness POST with `204` and empty body EOF.
+    /// Private fields + private `from_204_eof` prevent construction anywhere else.
+    pub(super) struct VerifiedReadinessAck {
+        generation: u64,
     }
 
-    fn finish(mut self, result: &Result<(), h2::Error>) {
-        self.tripped = true;
+    impl VerifiedReadinessAck {
+        fn from_204_eof(generation: u64) -> Self {
+            Self { generation }
+        }
+
+        pub(super) fn generation(&self) -> u64 {
+            self.generation
+        }
+    }
+
+    /// Drains the readiness response body to empty EOF after `204 No Content` and mints the sole
+    /// `VerifiedReadinessAck`. Any non-204 status, non-empty body, stream reset, or flow-control
+    /// error returns `Err` and constructs nothing.
+    pub(super) async fn verify_empty_204_body(
+        status: StatusCode,
+        response_body: &mut h2::RecvStream,
+        connection_generation: u64,
+    ) -> Result<VerifiedReadinessAck, OuterSessionFailure> {
+        if status != StatusCode::NO_CONTENT {
+            return Err(OuterSessionFailure::terminal(
+                OuterSessionStage::Readiness,
+                OuterSessionOperation::None,
+                Some(status.as_u16()),
+                "outer-session readiness rejected",
+            )
+            .with_reconnect_after(Some(connection_generation)));
+        }
+        while let Some(chunk) = response_body.data().await {
+            let chunk = chunk.map_err(|_| {
+                OuterSessionFailure::reconnect(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    Some(StatusCode::NO_CONTENT.as_u16()),
+                    "outer-session physical connection closed",
+                    Some(connection_generation),
+                )
+            })?;
+            if !chunk.is_empty() {
+                return Err(OuterSessionFailure::terminal(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    Some(StatusCode::NO_CONTENT.as_u16()),
+                    "outer-session readiness response invalid",
+                )
+                .with_reconnect_after(Some(connection_generation)));
+            }
+            response_body
+                .flow_control()
+                .release_capacity(chunk.len())
+                .map_err(|_| {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        Some(StatusCode::NO_CONTENT.as_u16()),
+                        "outer-session readiness flow control failed",
+                    )
+                    .with_reconnect_after(Some(connection_generation))
+                })?;
+        }
+        Ok(VerifiedReadinessAck::from_204_eof(connection_generation))
+    }
+
+    /// Non-`Clone` linear readiness ACK recorder consumed once by `record(self, VerifiedReadinessAck)`.
+    pub(super) struct ReadinessAckRecorder {
+        receipts: SharedReceiptStore,
+        liveness: SessionLiveness,
+        register: Box<dyn FnOnce(ReadinessWriteSlot) + Send>,
+    }
+
+    impl ReadinessAckRecorder {
+        pub(super) fn new(
+            receipts: SharedReceiptStore,
+            liveness: SessionLiveness,
+            register: impl FnOnce(ReadinessWriteSlot) + Send + 'static,
+        ) -> Self {
+            Self {
+                receipts,
+                liveness,
+                register: Box::new(register),
+            }
+        }
+
+        /// Consumes `self` and `ack` in one synchronous step (zero `.await`s): starts the faithful
+        /// `"session.readiness_write"` task through the Rule 2 guarded spawn helper and registers
+        /// it in `PendingSessionLocalWork` whether or not the session has ended.
+        pub(super) fn record(self, ack: VerifiedReadinessAck) {
+            let generation = ack.generation();
+            #[cfg(test)]
+            crate::exec_core::test_points::record_ack_hook_consumed(generation);
+            let receipts = self.receipts;
+            let liveness = self.liveness;
+            let (rw_tx, rw_rx) = tokio::sync::oneshot::channel();
+            // Faithful record (C5 / CR2 Rules 2, 4, 5): task is NOT aborted on session end,
+            // trips liveness + invalidates Epoch on Err/panic/drop BEFORE sending `rw_tx`,
+            // and is registered in PendingSessionLocalWork to be joined before successor start.
+            let handle = spawn_guarded_attempt_task(
+                "session.readiness_write",
+                liveness,
+                AttemptTaskTripPolicy::OnErrorOrAbort {
+                    invalidate_epoch: false,
+                },
+                move || {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::CreateSandbox,
+                        None,
+                        "receipt readiness commit task dropped",
+                    )
+                    .with_reconnect_after(Some(generation))
+                },
+                move |_| {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::CreateSandbox,
+                        None,
+                        "receipt readiness commit unavailable",
+                    )
+                    .with_reconnect_after(Some(generation))
+                },
+                || {},
+                async move {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_readiness_write_before_record_async().await;
+                    receipts.record_readiness_async(generation).await
+                },
+                move |res| {
+                    let _ = rw_tx.send(res);
+                },
+                || async {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_readiness_result_sent_async().await;
+                },
+            );
+            (self.register)((rw_rx, handle));
+        }
+    }
+}
+
+/// Lock-free outer handle held by `RunSessionsGuard` so dropping `run_sessions` synchronously
+/// trips the active attempt's latch and aborts both handshake and H2 driver tasks (R2-4 CR2 Rule 1).
+#[derive(Clone)]
+pub struct SessionAttemptOuterHandle {
+    liveness: SessionLiveness,
+    handshake_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+    h2_driver_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+    reconnect_after: Option<u64>,
+}
+
+impl SessionAttemptOuterHandle {
+    /// Synchronously trips the attempt latch and aborts both handshake and H2 driver tasks
+    /// with zero locks and zero `.await`s.
+    pub fn end_and_abort_all(&self) {
         self.liveness.trip(OuterSessionFailure::reconnect(
             OuterSessionStage::Connect,
             OuterSessionOperation::None,
             None,
-            "outer-session physical connection closed",
-            self.resolved_generation(),
+            "outer-session cancelled",
+            self.reconnect_after,
         ));
-        #[cfg(test)]
-        crate::exec_core::test_points::record_h2_driver_exit();
-        #[cfg(test)]
-        crate::exec_core::test_points::record_outer_session_close_sent();
-        enqueue_diagnostic_line(format_h2_driver_close(result));
+        if let Some(abort) = self.handshake_abort.get() {
+            abort.abort();
+        }
+        if let Some(abort) = self.h2_driver_abort.get() {
+            abort.abort();
+        }
     }
 }
 
-impl Drop for H2DriverLivenessGuard {
+/// Internal per-attempt context moved from `SessionAttempt::spawn_handshake` into
+/// `EstablishedOuterSession::establish` (zero `task_local!` ACK hooks; R2-4 CR2 Rules 1 & 5).
+pub struct EstablishAttemptContext {
+    liveness: SessionLiveness,
+    observation_active: Arc<AtomicBool>,
+    admitted: Arc<AtomicBool>,
+    h2_driver_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+    readiness_recorder: Option<readiness_ack::ReadinessAckRecorder>,
+}
+
+/// Stack-owned session attempt scope created on `run_sessions`'s stack BEFORE spawning handshake
+/// or H2 driver (R2-4 CR2 Rules 1, 2, 3). `Drop` synchronously trips `SessionLiveness` lock-free
+/// and, before admission, aborts handshake and H2 driver handles.
+pub struct SessionAttempt {
+    liveness: SessionLiveness,
+    observation_active: Arc<AtomicBool>,
+    admitted: Arc<AtomicBool>,
+    handshake_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+    h2_driver_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+    readiness_recorder: Option<readiness_ack::ReadinessAckRecorder>,
+    reconnect_after: Option<u64>,
+}
+
+impl SessionAttempt {
+    fn new(
+        member_failure: &MemberFailureSignal,
+        shared_receipts: &crate::exec_core::SharedReceiptStore,
+        reconnect_after: Option<u64>,
+        register_readiness_write: impl FnOnce(readiness_ack::ReadinessWriteSlot) + Send + 'static,
+    ) -> Self {
+        let attempt_id = NEXT_SESSION_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
+        let observation_active = Arc::new(AtomicBool::new(true));
+        let liveness = SessionLiveness::new_for_attempt(
+            attempt_id,
+            member_failure.epoch_cancel_token(),
+            Some(Arc::clone(&observation_active)),
+        );
+        let readiness_recorder = readiness_ack::ReadinessAckRecorder::new(
+            shared_receipts.clone(),
+            liveness.clone(),
+            register_readiness_write,
+        );
+        Self {
+            liveness,
+            observation_active,
+            admitted: Arc::new(AtomicBool::new(false)),
+            handshake_abort: Arc::new(OnceLock::new()),
+            h2_driver_abort: Arc::new(OnceLock::new()),
+            readiness_recorder: Some(readiness_recorder),
+            reconnect_after,
+        }
+    }
+
+    /// Returns a lock-free outer handle for `RunSessionsGuard`.
+    pub fn outer_handle(&self) -> SessionAttemptOuterHandle {
+        SessionAttemptOuterHandle {
+            liveness: self.liveness.clone(),
+            handshake_abort: Arc::clone(&self.handshake_abort),
+            h2_driver_abort: Arc::clone(&self.h2_driver_abort),
+            reconnect_after: self.reconnect_after,
+        }
+    }
+
+    /// Spawns `"session.handshake"` through the ONE Rule 2 guarded helper, passing this attempt's
+    /// stack-born liveness and move-only `ReadinessAckRecorder` directly into the handshake future.
+    pub fn spawn_handshake<F, Fut>(
+        &mut self,
+        member_failure: MemberFailureSignal,
+        build: F,
+    ) -> tokio::sync::oneshot::Receiver<Result<EstablishedOuterSession, OuterSessionFailure>>
+    where
+        F: FnOnce(EstablishAttemptContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<EstablishedOuterSession, OuterSessionFailure>> + Send + 'static,
+    {
+        let attempt_ctx = EstablishAttemptContext {
+            liveness: self.liveness.clone(),
+            observation_active: Arc::clone(&self.observation_active),
+            admitted: Arc::clone(&self.admitted),
+            h2_driver_abort: Arc::clone(&self.h2_driver_abort),
+            readiness_recorder: self.readiness_recorder.take(),
+        };
+        let reconnect_after = self.reconnect_after;
+        let (hs_tx, hs_rx) = tokio::sync::oneshot::channel();
+        let handle = spawn_guarded_attempt_task(
+            "session.handshake",
+            self.liveness.clone(),
+            AttemptTaskTripPolicy::OnErrorOrAbort {
+                invalidate_epoch: false,
+            },
+            move || {
+                OuterSessionFailure::reconnect(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    None,
+                    "handshake task dropped",
+                    reconnect_after,
+                )
+            },
+            move |res| match res {
+                Err(err) => err.clone(),
+                Ok(_) => OuterSessionFailure::reconnect(
+                    OuterSessionStage::Readiness,
+                    OuterSessionOperation::None,
+                    None,
+                    "handshake ended",
+                    reconnect_after,
+                ),
+            },
+            || {},
+            async move {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_handshake_task_id();
+                scope_member_failure(member_failure, build(attempt_ctx)).await
+            },
+            move |res| {
+                #[cfg(test)]
+                {
+                    let ok = res.is_ok();
+                    if hs_tx.send(res).is_ok() && ok {
+                        crate::exec_core::test_points::record_handshake_result_sent_ok();
+                    }
+                }
+                #[cfg(not(test))]
+                let _ = hs_tx.send(res);
+            },
+            || async {},
+        );
+        let abort = handle.abort_handle();
+        let _ = self.handshake_abort.set(abort.clone());
+        if self.liveness.is_closed() && !self.admitted.load(Ordering::Acquire) {
+            abort.abort();
+        }
+        hs_rx
+    }
+}
+
+impl Drop for SessionAttempt {
+    /// Synchronously trips `SessionLiveness` lock-free and, before admission, aborts handshake
+    /// and H2 driver handles (R2-4 CR2 Rules 1 & 3). Post-admission H2 driver stays alive so
+    /// already-admitted streams continue draining across business reconnects (`C2`).
     fn drop(&mut self) {
-        if !self.tripped {
-            self.tripped = true;
-            self.liveness.trip(OuterSessionFailure::reconnect(
-                OuterSessionStage::Connect,
-                OuterSessionOperation::None,
-                None,
-                "outer-session physical connection closed",
-                self.resolved_generation(),
-            ));
-            #[cfg(test)]
-            crate::exec_core::test_points::record_h2_driver_exit();
-            #[cfg(test)]
-            crate::exec_core::test_points::record_outer_session_close_sent();
-            enqueue_diagnostic_line(
-                "nanohost physical connection ended: source=driver_task outcome=aborted initiator=local reason=none io=none"
-                    .to_owned(),
-            );
+        self.liveness.trip(OuterSessionFailure::reconnect(
+            OuterSessionStage::Connect,
+            OuterSessionOperation::None,
+            None,
+            "outer-session attempt ended",
+            self.reconnect_after,
+        ));
+        if !self.admitted.load(Ordering::Acquire) {
+            if let Some(abort) = self.handshake_abort.get() {
+                abort.abort();
+            }
+            if let Some(abort) = self.h2_driver_abort.get() {
+                abort.abort();
+            }
         }
     }
 }
@@ -1671,6 +2152,7 @@ impl SessionSender {
             .send_request(request, end_of_stream)
             .map_err(|_| "outer session send failed")
     }
+
     /// Binds `route_projection` ONLY while this session sender's monotonic liveness latch is open
     /// (R2-4 P3 / C2). Raw `h2::client::SendRequest` never leaves `session::nanocore_session`.
     pub fn bind_route(
@@ -1696,57 +2178,106 @@ impl SessionSender {
     }
 }
 
-impl EstablishedOuterSession {
-    /// Scopes the single synchronous readiness-ACK recorder invoked in the same step Core accepts
-    /// `POST /api/nanohost/transport/session/readiness` (`204 No Content`), BEFORE any deadline
-    /// check, member-failure return, or `hs_tx` handoff (R2-4 C1 / C5).
-    pub async fn scope_readiness_ack<F: Future>(
-        on_ack: impl FnOnce(u64) + Send + 'static,
-        future: F,
-    ) -> F::Output {
-        READINESS_ACK_HOOK
-            .scope(std::cell::RefCell::new(Some(Box::new(on_ack))), future)
-            .await
+/// Sealed publish transition module (R2-4 CR2 Rule 7): `try_publish` is private to this module
+/// so `EstablishedOuterSession::admit_connected_session` is its SOLE caller.
+mod session_publish_gate {
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        EstablishedOuterSession, LIVENESS_ENDED, LIVENESS_OPEN, OuterSessionFailure,
+        SessionLiveness, SessionSender, member_failure_terminal,
+    };
+    use crate::epoch_runtime::MemberFailureSignal;
+
+    /// Atomic `Open -> Published(generation)` transition on the EXACT same `AtomicU64` state
+    /// that end writes (`LIVENESS_ENDED`). Returns `true` ONLY if this attempt was open and
+    /// un-invalidated.
+    fn try_publish(liveness: &SessionLiveness, attempt_id: u64, generation: u64) -> bool {
+        if attempt_id != liveness.attempt_id() || generation == 0 || generation == LIVENESS_ENDED {
+            return false;
+        }
+        if liveness.inner.epoch_cancel.is_invalidated() {
+            liveness.trip(member_failure_terminal(Some(generation)));
+            return false;
+        }
+        liveness
+            .inner
+            .state
+            .compare_exchange(
+                LIVENESS_OPEN,
+                generation,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
     }
 
-    /// Single sealed admission gate (R2-4 P3 / C1 / C2): reads the level-triggered latch and
-    /// `member_failure` as live, emits `ControlEvent::SessionConnected`, mints `SessionSender`
-    /// via its private constructor keeping raw `h2::client::SendRequest` private to
-    /// `session::nanocore_session`, and returns `(SessionSender, connect_actions)`.
-    pub fn admit_connected_session(
-        &self,
-        control: &mut crate::exec_core::HostControl,
-        member_failure: &MemberFailureSignal,
-        physical_epoch: String,
-        receipt_store_id: String,
-        now: std::time::Instant,
-    ) -> Result<(SessionSender, Vec<crate::exec_core::ControlAction>), OuterSessionFailure> {
-        if member_failure.is_failed() {
-            let failure = member_failure_terminal(Some(self.generation));
-            self.liveness.trip(failure.clone());
-            return Err(failure);
+    impl EstablishedOuterSession {
+        /// Single sealed admission gate (R2-4 P3 / C1 / C2 / CR2 Rule 7): checks `member_failure`,
+        /// executes atomic `try_publish(attempt_id, generation)` on the same latch state end
+        /// writes, emits `ControlEvent::SessionConnected` ONLY if `try_publish` returns `true`,
+        /// marks the attempt admitted, and mints `SessionSender` via its private constructor.
+        pub fn admit_connected_session(
+            &self,
+            control: &mut crate::exec_core::HostControl,
+            member_failure: &MemberFailureSignal,
+            physical_epoch: String,
+            receipt_store_id: String,
+            now: std::time::Instant,
+        ) -> Result<(SessionSender, Vec<crate::exec_core::ControlAction>), OuterSessionFailure>
+        {
+            if member_failure.is_failed() {
+                let failure = member_failure_terminal(Some(self.generation));
+                self.liveness.trip(failure.clone());
+                return Err(failure);
+            }
+            #[cfg(test)]
+            let cr2_key = super::cr2::cr2_id(&self.liveness.closed_flag());
+            #[cfg(test)]
+            super::cr2::cr2_hit_sync(cr2_key, 7, false);
+            if !try_publish(&self.liveness, self.liveness.attempt_id(), self.generation) {
+                let failure = self
+                    .liveness
+                    .closed_failure(self.generation)
+                    .unwrap_or_else(|| {
+                        OuterSessionFailure::reconnect(
+                            super::OuterSessionStage::Connect,
+                            super::OuterSessionOperation::None,
+                            None,
+                            "outer-session physical connection closed",
+                            Some(self.generation),
+                        )
+                    });
+                return Err(failure.with_reconnect_after(Some(self.generation)));
+            }
+            self.admitted.store(true, Ordering::Release);
+            #[cfg(test)]
+            crate::exec_core::test_points::record_session_connected_generation(self.generation);
+            let connect_actions = control.step(
+                crate::exec_core::ControlEvent::SessionConnected {
+                    physical_epoch,
+                    connection_generation: self.generation,
+                    receipt_store_id,
+                },
+                now,
+            );
+            #[cfg(test)]
+            super::cr2::cr2_hit_sync(cr2_key, 7, true);
+            let sender = SessionSender::new(
+                self.sender.clone(),
+                self.liveness.closed_flag(),
+                self.liveness.epoch_cancel(),
+            );
+            Ok((sender, connect_actions))
         }
-        if let Some(failure) = self.liveness.closed_failure(self.generation) {
-            return Err(failure.with_reconnect_after(Some(self.generation)));
-        }
-        #[cfg(test)]
-        crate::exec_core::test_points::record_session_connected_generation(self.generation);
-        let connect_actions = control.step(
-            crate::exec_core::ControlEvent::SessionConnected {
-                physical_epoch,
-                connection_generation: self.generation,
-                receipt_store_id,
-            },
-            now,
-        );
-        let sender = SessionSender::new(
-            self.sender.clone(),
-            self.liveness.closed_flag(),
-            self.liveness.epoch_cancel(),
-        );
-        Ok((sender, connect_actions))
     }
 }
+
+pub type ExchangeResult = Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure>;
+pub type SpawnedExchange = (
+    tokio::sync::oneshot::Receiver<(u64, ExchangeResult)>,
+    tokio::task::AbortHandle,
+);
 
 impl EstablishedOuterSession {
     /// Returns `true` once this session generation has ended for any cause.
@@ -1759,18 +2290,106 @@ impl EstablishedOuterSession {
         self.liveness.clone()
     }
 
-    /// Trips the session liveness latch for any non-H2 end cause (HTTP 503, reconnect, failure,
-    /// member exit, local close) so no new request is admitted on this generation (R2-4 C1).
-    pub fn trip_closed(&self, failure: OuterSessionFailure) {
-        self.liveness.trip(failure);
-    }
-
     /// Awaits closure on the lock-free monotonic `SessionLiveness` watch (R2-4 P1 / P3).
     pub async fn wait_closed(&self) -> OuterSessionFailure {
         self.liveness.wait_closed(self.generation).await
     }
 
+    /// Spawns `"session.exchange"` through the ONE Rule 2 guarded helper, tripping this session's
+    /// liveness latch on Err (including HTTP 503), panic, or drop strictly BEFORE releasing the
+    /// result.
+    pub fn spawn_exchange(
+        &self,
+        member_failure: MemberFailureSignal,
+        authority: String,
+        sender: SessionSender,
+        inventory: crate::contract::HostObjectInventory,
+    ) -> SpawnedExchange {
+        let generation = self.generation;
+        let (ex_tx, ex_rx) = tokio::sync::oneshot::channel();
+        let handle = spawn_guarded_attempt_task(
+            "session.exchange",
+            self.liveness.clone(),
+            AttemptTaskTripPolicy::OnErrorOrAbort {
+                invalidate_epoch: false,
+            },
+            move || {
+                OuterSessionFailure::reconnect(
+                    OuterSessionStage::Poll,
+                    OuterSessionOperation::None,
+                    None,
+                    "outer-session exchange task closed without result",
+                    Some(generation),
+                )
+            },
+            move |res| match res {
+                Err(err) => err.clone().with_reconnect_after(Some(generation)),
+                Ok(_) => OuterSessionFailure::reconnect(
+                    OuterSessionStage::Poll,
+                    OuterSessionOperation::None,
+                    None,
+                    "outer-session exchange ended",
+                    Some(generation),
+                ),
+            },
+            || {},
+            async move {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_exchange_task_id();
+                scope_member_failure(
+                    member_failure,
+                    Box::pin(EstablishedOuterSession::exchange_objects(
+                        &authority, &sender, &inventory,
+                    )),
+                )
+                .await
+            },
+            move |res| {
+                let _ = ex_tx.send((generation, res));
+            },
+            || async {},
+        );
+        (ex_rx, handle.abort_handle())
+    }
+
+    /// Spawns `"commit-readiness"` through the Rule 2 guard, tripping this session's liveness
+    /// latch on Err, panic, or drop strictly BEFORE releasing the blocking result.
+    pub fn spawn_commit_readiness<E, F>(
+        &self,
+        work: F,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), (OuterSessionFailure, E)>>
+    where
+        E: Send + 'static,
+        F: FnOnce() -> Result<(), (OuterSessionFailure, E)> + Send + 'static,
+    {
+        let generation = self.generation;
+        let liveness = self.liveness.clone();
+        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {
+            let mut guard = AttemptTaskGuard::new(
+                liveness.clone(),
+                false,
+                move || {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        None,
+                        "readiness commit task dropped",
+                    )
+                    .with_reconnect_after(Some(generation))
+                },
+                || {},
+            );
+            let res = work();
+            guard.disarm();
+            if let Err((err, _)) = &res {
+                liveness.trip(err.clone().with_reconnect_after(Some(generation)));
+            }
+            res
+        })
+    }
+
     /// Explicitly trips the latch and stops the HTTP/2 connection driver.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close(self) {
         self.liveness.trip(OuterSessionFailure::reconnect(
             OuterSessionStage::Connect,
@@ -1780,6 +2399,83 @@ impl EstablishedOuterSession {
             Some(self.generation),
         ));
         self.connection_abort.abort();
+    }
+}
+
+/// Unpacked readiness inputs for `EstablishedOuterSession::establish` supporting both the
+/// production `EstablishAttemptContext` (R2-4 CR2 Rules 1 & 5) and standalone test callers.
+pub struct EstablishReadinessParts<S1, S2, R> {
+    attempt: Option<EstablishAttemptContext>,
+    physical_epoch: S1,
+    receipt_store_id: S2,
+    startup_deadline: tokio::time::Instant,
+    inspection: Option<Arc<crate::observe::InspectionState>>,
+    readiness_gate: R,
+}
+
+pub trait IntoEstablishReadiness {
+    type EpochStr: AsRef<str>;
+    type StoreStr: AsRef<str>;
+    type Gate: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>;
+    fn into_parts(self) -> EstablishReadinessParts<Self::EpochStr, Self::StoreStr, Self::Gate>;
+}
+
+impl<S1, S2, R> IntoEstablishReadiness
+    for (
+        S1,
+        S2,
+        tokio::time::Instant,
+        Option<Arc<crate::observe::InspectionState>>,
+        R,
+    )
+where
+    S1: AsRef<str>,
+    S2: AsRef<str>,
+    R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
+{
+    type EpochStr = S1;
+    type StoreStr = S2;
+    type Gate = R;
+
+    fn into_parts(self) -> EstablishReadinessParts<S1, S2, R> {
+        EstablishReadinessParts {
+            attempt: None,
+            physical_epoch: self.0,
+            receipt_store_id: self.1,
+            startup_deadline: self.2,
+            inspection: self.3,
+            readiness_gate: self.4,
+        }
+    }
+}
+
+impl<S1, S2, R> IntoEstablishReadiness
+    for (
+        EstablishAttemptContext,
+        S1,
+        S2,
+        tokio::time::Instant,
+        Option<Arc<crate::observe::InspectionState>>,
+        R,
+    )
+where
+    S1: AsRef<str>,
+    S2: AsRef<str>,
+    R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
+{
+    type EpochStr = S1;
+    type StoreStr = S2;
+    type Gate = R;
+
+    fn into_parts(self) -> EstablishReadinessParts<S1, S2, R> {
+        EstablishReadinessParts {
+            attempt: Some(self.0),
+            physical_epoch: self.1,
+            receipt_store_id: self.2,
+            startup_deadline: self.3,
+            inspection: self.4,
+            readiness_gate: self.5,
+        }
     }
 }
 
@@ -1803,14 +2499,102 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
 {
-    let (physical_epoch, receipt_store_id, startup_deadline, inspection, readiness_gate) =
-        readiness;
-    let _inspection_lifetime = inspection
-        .as_ref()
-        .map(|state| crate::observe::ConnectionObservation::new(Arc::clone(state)));
-    let observation_active = _inspection_lifetime
-        .as_ref()
-        .map(crate::observe::ConnectionObservation::active_flag);
+    establish_outer_session_with_parts(
+        io,
+        authority,
+        context,
+        presentation,
+        reconnect_after,
+        readiness.into_parts(),
+    )
+    .await
+}
+
+struct EstablishScopeGuard {
+    liveness: SessionLiveness,
+    h2_driver_abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+    reconnect_after: Option<u64>,
+    admitted_generation: Arc<AtomicU64>,
+    completed: bool,
+}
+
+impl Drop for EstablishScopeGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let generation = self.admitted_generation.load(Ordering::Acquire);
+            let reconnect = (generation != 0)
+                .then_some(generation)
+                .or(self.reconnect_after);
+            self.liveness.trip(OuterSessionFailure::reconnect(
+                OuterSessionStage::Connect,
+                OuterSessionOperation::None,
+                None,
+                "outer-session establish aborted",
+                reconnect,
+            ));
+            if let Some(abort) = self.h2_driver_abort.get() {
+                abort.abort();
+            }
+        }
+    }
+}
+
+async fn establish_outer_session_with_parts<IO, S1, S2, R>(
+    io: IO,
+    authority: &str,
+    context: &CredentialSelectionContext,
+    presentation: &CredentialPresentationOutcome,
+    reconnect_after: Option<u64>,
+    parts: EstablishReadinessParts<S1, S2, R>,
+) -> Result<EstablishedOuterSession, OuterSessionFailure>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S1: AsRef<str>,
+    S2: AsRef<str>,
+    R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
+{
+    let EstablishReadinessParts {
+        attempt,
+        physical_epoch,
+        receipt_store_id,
+        startup_deadline,
+        inspection,
+        readiness_gate,
+    } = parts;
+    let physical_epoch = physical_epoch.as_ref();
+    let receipt_store_id = receipt_store_id.as_ref();
+    let (liveness, _inspection_lifetime, admitted, h2_driver_abort, readiness_recorder) =
+        match attempt {
+            Some(ctx) => {
+                let obs = inspection.as_ref().map(|state| {
+                    Arc::new(crate::observe::ConnectionObservation::new_with_active(
+                        Arc::clone(state),
+                        ctx.observation_active,
+                    ))
+                });
+                (
+                    ctx.liveness,
+                    obs,
+                    ctx.admitted,
+                    ctx.h2_driver_abort,
+                    ctx.readiness_recorder,
+                )
+            }
+            None => {
+                let obs = inspection.as_ref().map(|state| {
+                    Arc::new(crate::observe::ConnectionObservation::new(Arc::clone(state)))
+                });
+                let obs_active = obs.as_ref().map(|o| o.active_flag());
+                let liveness = SessionLiveness::new_standalone(obs_active);
+                (
+                    liveness,
+                    obs,
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(OnceLock::new()),
+                    None,
+                )
+            }
+        };
     if !crate::contract::Contract::is_physical_epoch(physical_epoch) || !crate::contract::Contract::hex_id(receipt_store_id) {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
@@ -1921,6 +2705,8 @@ where
     let admitted_generation = Arc::new(AtomicU64::new(0));
     let exchange_generation = Arc::clone(&admitted_generation);
     let (startup_ready, startup_observation) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let cr2_key = cr2::cr2_id(&liveness.closed_flag());
     let exchange = async move {
         let pre_dispatch = async move {
             let mut sender = sender.ready().await.map_err(|_| {
@@ -1955,6 +2741,8 @@ where
                     )
                     .with_reconnect_after(reconnect_after)
                 })?;
+            #[cfg(test)]
+            cr2::cr2_hit(cr2_key, 2, false).await;
             let (response, mut request_body) =
                 sender.send_request(admission, false).map_err(|_| {
                     OuterSessionFailure::reconnect(
@@ -1965,6 +2753,8 @@ where
                         reconnect_after,
                     )
                 })?;
+            #[cfg(test)]
+            cr2::cr2_hit(cr2_key, 2, true).await;
             request_body
                 .send_data(Bytes::from_static(b"{}"), true)
                 .map_err(|_| {
@@ -1976,6 +2766,8 @@ where
                         reconnect_after,
                     )
                 })?;
+            #[cfg(test)]
+            cr2::cr2_hit(cr2_key, 3, false).await;
             let response = response.await.map_err(|_| {
                 OuterSessionFailure::reconnect(
                     OuterSessionStage::Admission,
@@ -1985,6 +2777,8 @@ where
                     reconnect_after,
                 )
             })?;
+            #[cfg(test)]
+            cr2::cr2_hit(cr2_key, 3, true).await;
             let status = response.status();
             if status != StatusCode::OK {
                 let mut reason = "outer-session admission rejected";
@@ -2183,11 +2977,6 @@ where
                         )
                         .with_reconnect_after(Some(connection_generation))
                     })?;
-                // R2-4 C1 / C5: Core accepted the readiness ACK (`204 No Content`). Record the
-                // readiness generation in this same synchronous step BEFORE any deadline check,
-                // member-failure check, or `hs_tx` handoff so the outcome never depends on
-                // handshake-receive vs child-exit ordering.
-                fire_readiness_ack_hook(connection_generation);
                 if readiness_deadline.is_some_and(|deadline| tokio::time::Instant::now() > deadline)
                 {
                     return Err(hard_bound_failure());
@@ -2200,6 +2989,8 @@ where
                 }
                 #[cfg(test)]
                 crate::exec_core::test_points::hit_readiness_before_send_async().await;
+                #[cfg(test)]
+                cr2::cr2_hit(cr2_key, 4, false).await;
                 let (response, mut request_body) =
                     sender.send_request(readiness, false).map_err(|_| {
                         OuterSessionFailure::reconnect(
@@ -2210,6 +3001,8 @@ where
                             Some(connection_generation),
                         )
                     })?;
+                #[cfg(test)]
+                cr2::cr2_hit(cr2_key, 4, true).await;
                 request_body.send_data(readiness_body, true).map_err(|_| {
                     OuterSessionFailure::reconnect(
                         OuterSessionStage::Readiness,
@@ -2219,6 +3012,8 @@ where
                         Some(connection_generation),
                     )
                 })?;
+                #[cfg(test)]
+                cr2::cr2_hit(cr2_key, 5, false).await;
                 let response = response.await.map_err(|_| {
                     OuterSessionFailure::reconnect(
                         OuterSessionStage::Readiness,
@@ -2228,53 +3023,35 @@ where
                         Some(connection_generation),
                     )
                 })?;
-                if response.status() != StatusCode::NO_CONTENT {
+                #[cfg(test)]
+                cr2::cr2_hit(cr2_key, 5, true).await;
+                let status = response.status();
+                if status != StatusCode::NO_CONTENT {
                     return Err(OuterSessionFailure::terminal(
                         OuterSessionStage::Readiness,
                         OuterSessionOperation::None,
-                        Some(response.status().as_u16()),
+                        Some(status.as_u16()),
                         "outer-session readiness rejected",
                     )
                     .with_reconnect_after(Some(connection_generation)));
                 }
                 let mut response_body = response.into_body();
-                while let Some(chunk) = response_body.data().await {
-                    let chunk = chunk.map_err(|_| {
-                        OuterSessionFailure::reconnect(
-                            OuterSessionStage::Readiness,
-                            OuterSessionOperation::None,
-                            Some(StatusCode::NO_CONTENT.as_u16()),
-                            "outer-session physical connection closed",
-                            Some(connection_generation),
-                        )
-                    })?;
-                    if !chunk.is_empty() {
-                        return Err(OuterSessionFailure::terminal(
-                            OuterSessionStage::Readiness,
-                            OuterSessionOperation::None,
-                            Some(StatusCode::NO_CONTENT.as_u16()),
-                            "outer-session readiness response invalid",
-                        )
-                        .with_reconnect_after(Some(connection_generation)));
-                    }
-                    response_body
-                        .flow_control()
-                        .release_capacity(chunk.len())
-                        .map_err(|_| {
-                            OuterSessionFailure::terminal(
-                                OuterSessionStage::Readiness,
-                                OuterSessionOperation::None,
-                                Some(StatusCode::NO_CONTENT.as_u16()),
-                                "outer-session readiness flow control failed",
-                            )
-                            .with_reconnect_after(Some(connection_generation))
-                        })?;
+                // R2-4 CR2 Rule 5: `VerifiedReadinessAck` is constructible ONLY after `204` and
+                // empty body EOF, and consumed immediately (zero `.await`s) by move-only
+                // `ReadinessAckRecorder::record`. 503/other status/reset/no reply mint nothing.
+                let verified_ack = readiness_ack::verify_empty_204_body(
+                    status,
+                    &mut response_body,
+                    connection_generation,
+                )
+                .await?;
+                #[cfg(test)]
+                cr2::cr2_hit_sync(cr2_key, 6, false);
+                if let Some(recorder) = readiness_recorder {
+                    recorder.record(verified_ack);
                 }
-                // R2-4 C1 / C5: Core accepted the readiness ACK (`204 No Content`). Record the
-                // readiness generation in this same synchronous step BEFORE any deadline check,
-                // member-failure check, or `hs_tx` handoff so the outcome never depends on
-                // handshake-receive vs child-exit ordering.
-                fire_readiness_ack_hook(connection_generation);
+                #[cfg(test)]
+                cr2::cr2_hit_sync(cr2_key, 6, true);
                 if readiness_deadline.is_some_and(|deadline| tokio::time::Instant::now() > deadline)
                 {
                     return Err(hard_bound_failure());
@@ -2329,22 +3106,73 @@ where
             _inspection_lifetime,
         ))
     };
-    let liveness = SessionLiveness::new(observation_active);
-    #[cfg(test)]
-    crate::exec_core::test_points::record_session_liveness_closed_flag(liveness.closed_flag());
-    let driver_guard = H2DriverLivenessGuard::new(
-        liveness.clone(),
-        Arc::clone(&admitted_generation),
+    let mut scope_guard = EstablishScopeGuard {
+        liveness: liveness.clone(),
+        h2_driver_abort: Arc::clone(&h2_driver_abort),
         reconnect_after,
-    );
-    let mut connection = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+        admitted_generation: Arc::clone(&admitted_generation),
+        completed: false,
+    };
+    let driver_gen_drop = Arc::clone(&admitted_generation);
+    let driver_gen_finish = Arc::clone(&admitted_generation);
+    #[cfg(test)]
+    cr2::cr2_hit(cr2_key, 0, false).await;
+    let mut connection = spawn_guarded_attempt_task(
         "nanocore-h2-driver",
+        liveness.clone(),
+        AttemptTaskTripPolicy::AlwaysReconnect,
+        move || {
+            let generation = driver_gen_drop.load(Ordering::Acquire);
+            OuterSessionFailure::reconnect(
+                OuterSessionStage::Connect,
+                OuterSessionOperation::None,
+                None,
+                "outer-session physical connection closed",
+                (generation != 0).then_some(generation).or(reconnect_after),
+            )
+        },
+        move |_| {
+            let generation = driver_gen_finish.load(Ordering::Acquire);
+            OuterSessionFailure::reconnect(
+                OuterSessionStage::Connect,
+                OuterSessionOperation::None,
+                None,
+                "outer-session physical connection closed",
+                (generation != 0).then_some(generation).or(reconnect_after),
+            )
+        },
+        || {
+            #[cfg(test)]
+            crate::exec_core::test_points::record_h2_driver_exit();
+            #[cfg(test)]
+            crate::exec_core::test_points::record_outer_session_close_sent();
+            enqueue_diagnostic_line(
+                "nanohost physical connection ended: source=driver_task outcome=aborted initiator=local reason=none io=none"
+                    .to_owned(),
+            );
+        },
         async move {
             let result = connection.await;
-            driver_guard.finish(&result);
+            #[cfg(test)]
+            cr2::cr2_detect(cr2_key);
             result
         },
+        move |result| {
+            #[cfg(test)]
+            crate::exec_core::test_points::record_h2_driver_exit();
+            #[cfg(test)]
+            crate::exec_core::test_points::record_outer_session_close_sent();
+            enqueue_diagnostic_line(format_h2_driver_close(&result));
+        },
+        || async {},
     );
+    #[cfg(test)]
+    cr2::cr2_hit(cr2_key, 0, true).await;
+    let connection_abort = connection.abort_handle();
+    let _ = h2_driver_abort.set(connection_abort.clone());
+    if liveness.is_closed() && !admitted.load(Ordering::Acquire) {
+        connection_abort.abort();
+    }
     tokio::pin!(exchange);
     let startup_timeout = async {
         if matches!(
@@ -2362,20 +3190,10 @@ where
         inspection_lifetime,
     ) = tokio::select! {
         biased;
-        result = &mut exchange => match result {
-            Ok(established) => established,
-            Err(err) => {
-                liveness.trip(err.clone());
-                connection.abort();
-                return Err(err);
-            }
-        },
+        result = &mut exchange => result?,
         () = startup_timeout => {
             let generation = admitted_generation.load(Ordering::Acquire);
-            let err = startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after));
-            liveness.trip(err.clone());
-            connection.abort();
-            return Err(err);
+            return Err(startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after)));
         },
         result = &mut connection => {
             if let Err(error) = result {
@@ -2391,18 +3209,16 @@ where
                 ));
             }
             let generation = admitted_generation.load(Ordering::Acquire);
-            let err = OuterSessionFailure::reconnect(
+            return Err(OuterSessionFailure::reconnect(
                 OuterSessionStage::Connect,
                 OuterSessionOperation::None,
                 None,
                 "outer-session physical connection closed",
                 (generation != 0).then_some(generation).or(reconnect_after),
-            );
-            liveness.trip(err.clone());
-            return Err(err);
+            ));
         }
     };
-    let connection_abort = connection.abort_handle();
+    scope_guard.completed = true;
     Ok(EstablishedOuterSession {
         generation,
         sender,
@@ -2411,6 +3227,7 @@ where
         _inspection_lifetime: inspection_lifetime,
         connection_abort,
         liveness,
+        admitted,
     })
 }
 
@@ -2750,6 +3567,10 @@ async fn exchange_objects_inner(
                 None,
             )
         })?;
+    #[cfg(test)]
+    let cr2_key = cr2::cr2_id(&sender.closed);
+    #[cfg(test)]
+    cr2::cr2_hit(cr2_key, 8, false).await;
     OuterRouteProjection::send_h2_bytes(&mut request_body, Bytes::from(body_text), true)
         .await
         .map_err(|_| {
@@ -2761,6 +3582,8 @@ async fn exchange_objects_inner(
                 None,
             )
         })?;
+    #[cfg(test)]
+    cr2::cr2_hit(cr2_key, 8, true).await;
     #[cfg(all(test, target_os = "linux"))]
     crate::exec_core::test_points::note_poll_send();
     let response = response.await.map_err(|_| {

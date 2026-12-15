@@ -1285,6 +1285,49 @@ impl Drop for SessionTaskGuard {
     }
 }
 
+/// Outer-drop guard for `run_sessions` (R2-4 CR2 Rule 1): declared after `coordinator` so
+/// dropping the `run_sessions` future synchronously trips the active attempt latch and aborts
+/// pre-admission handshake/H2 driver handles before `coordinator` drops, without taking any lock.
+struct RunSessionsGuard {
+    active_end: tokio::sync::watch::Sender<Option<Arc<dyn Fn() + Send + Sync>>>,
+    epoch_cancel: crate::exec_core::EpochCancelToken,
+}
+
+impl RunSessionsGuard {
+    fn new(epoch_cancel: crate::exec_core::EpochCancelToken) -> Self {
+        let (active_end, _rx) = tokio::sync::watch::channel(None);
+        Self {
+            active_end,
+            epoch_cancel,
+        }
+    }
+
+    fn set_active(&self, end: Arc<dyn Fn() + Send + Sync>) {
+        self.active_end.send_replace(Some(end));
+    }
+
+    fn clear_active(&self) {
+        self.active_end.send_replace(None);
+    }
+}
+
+impl Drop for RunSessionsGuard {
+    fn drop(&mut self) {
+        if let Some(end) = self.active_end.borrow().clone() {
+            end();
+        }
+        self.epoch_cancel.invalidate("outer session driver dropped");
+    }
+}
+
+/// Attempt-body exit classification (R2-4 CR2 Rule 3): the attempt body never awaits
+/// `coordinator.wait()` or local-writer joins inline; `run_sessions` resolves cleanup only
+/// after `SessionAttempt` drops.
+enum AttemptExit {
+    MemberFailed(OuterSessionFailure),
+    Failure(OuterSessionFailure),
+}
+
 /// Aborts a read-only session task and flips its inter-stage cancel flag on drop (R2-4 C4).
 struct CancellableSessionTaskGuard {
     abort: tokio::task::AbortHandle,
@@ -1381,12 +1424,6 @@ impl SessionControlLoop {
             tokio::select! {
                 biased;
                 () = member_failure.cancelled() => {
-                    established.trip_closed(OuterSessionFailure::terminal(
-                        OuterSessionStage::Poll,
-                        OuterSessionOperation::None,
-                        None,
-                        "nanohost epoch member failed",
-                    ));
                     return Err(DriveInterrupt::MemberFailed);
                 }
                 closed = established.wait_closed() => {
@@ -1477,10 +1514,6 @@ mod connected_session {
             self.established
         }
 
-        pub(super) fn trip_closed(&self, failure: OuterSessionFailure) {
-            self.established.trip_closed(failure);
-        }
-
         /// Binds `route_projection` ONLY while the session's monotonic liveness latch is open.
         pub(super) fn bind_route(&self, route_projection: &OuterRouteProjection) -> bool {
             if self.established.is_closed() {
@@ -1513,15 +1546,13 @@ mod connected_session {
                 .handle_tick(None, None)
                 .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
             if member_failure.is_failed() {
-                let failure = OuterSessionFailure::terminal(
+                return Err(OuterSessionFailure::terminal(
                     OuterSessionStage::Connect,
                     OuterSessionOperation::None,
                     None,
                     "nanohost epoch member failed",
                 )
-                .with_reconnect_after(Some(generation));
-                established.trip_closed(failure.clone());
-                return Err(failure);
+                .with_reconnect_after(Some(generation)));
             }
             let (sender, connect_actions) = established.admit_connected_session(
                 &mut self.control,
@@ -1537,11 +1568,7 @@ mod connected_session {
             };
             let exchange_due = self
                 .apply_control_actions(connect_actions, Some(authority), Some(connected.sender()))
-                .map_err(|failure| {
-                    let failure = failure.with_reconnect_after(Some(generation));
-                    connected.trip_closed(failure.clone());
-                    failure
-                })?;
+                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
             Ok((connected, exchange_due))
         }
     }
@@ -1557,17 +1584,45 @@ mod local_work {
     use std::time::{Duration, SystemTime};
 
     use crate::epoch_runtime::{EpochCoordinator, MemberFailureSignal};
-    use crate::exec_core::{Clock, SharedReceiptStore, WriterAbsenceProof};
+    use crate::exec_core::{Clock, WriterAbsenceProof};
     use crate::session::{
-        EstablishedOuterSession, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
+        EstablishedOuterSession, OuterSessionDisposition, OuterSessionFailure,
+        OuterSessionOperation, OuterSessionStage,
     };
     use crate::{
-        DriveInterrupt, SessionControlLoop, attach_member_failure, note_readiness_commit_boundary,
-        readiness_member_failure,
+        AttemptExit, DriveInterrupt, SessionControlLoop, attach_member_failure,
+        note_readiness_commit_boundary, readiness_member_failure,
     };
 
     type ReadinessCommitResult =
         Result<(), (OuterSessionFailure, Option<WriterAbsenceProof<'static>>)>;
+
+    type ReadinessWriteSlot = (
+        tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    const READINESS_WRITE_UNAVAILABLE: &str = "receipt readiness commit unavailable";
+
+    fn readiness_write_unavailable(generation: Option<u64>) -> OuterSessionFailure {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Readiness,
+            OuterSessionOperation::CreateSandbox,
+            None,
+            READINESS_WRITE_UNAVAILABLE,
+        )
+        .with_reconnect_after(generation)
+    }
+
+    fn readiness_write_dropped(generation: Option<u64>) -> OuterSessionFailure {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Readiness,
+            OuterSessionOperation::CreateSandbox,
+            None,
+            "receipt readiness commit task dropped",
+        )
+        .with_reconnect_after(generation)
+    }
 
     /// Proof that no local-writing job from the prior session generation remains in flight.
     #[must_use]
@@ -1579,14 +1634,9 @@ mod local_work {
         }
     }
 
-    type StartedReadinessWrite = (
-        tokio::sync::oneshot::Receiver<std::io::Result<()>>,
-        tokio::task::JoinHandle<()>,
-    );
-
     #[must_use]
     pub(super) struct PendingSessionLocalWork {
-        readiness_write_started: Option<tokio::sync::oneshot::Receiver<StartedReadinessWrite>>,
+        readiness_write_reg: Option<tokio::sync::mpsc::UnboundedReceiver<ReadinessWriteSlot>>,
         readiness_write: Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
         readiness_write_task: Option<tokio::task::JoinHandle<()>>,
         readiness_commit: Option<tokio::sync::oneshot::Receiver<ReadinessCommitResult>>,
@@ -1596,7 +1646,7 @@ mod local_work {
     impl PendingSessionLocalWork {
         pub(super) fn begin(_token: QuiescentSessionToken) -> Self {
             Self {
-                readiness_write_started: None,
+                readiness_write_reg: None,
                 readiness_write: None,
                 readiness_write_task: None,
                 readiness_commit: None,
@@ -1604,130 +1654,148 @@ mod local_work {
             }
         }
 
-        /// Arms the single readiness-write launcher invoked synchronously inside
-        /// `EstablishedOuterSession::establish` the instant Core accepts the readiness ACK
-        /// (`204 No Content`), so ACK acceptance and faithful `record_readiness_async` launch
-        /// happen in one step regardless of handshake-receive vs child-exit order (R2-4 C1 / C5).
-        pub(super) fn arm_readiness_write(
-            &mut self,
-            shared_receipts: &SharedReceiptStore,
-        ) -> impl FnOnce(u64) + Send + 'static {
-            let receipts_for_ready = shared_receipts.clone();
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            self.readiness_write_started = Some(started_rx);
-            move |generation: u64| {
-                let (rw_tx, rw_rx) = tokio::sync::oneshot::channel();
-                // Faithful record (C5): task is NOT aborted on session end; tracked and joined.
-                let handle = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
-                    "session.readiness_write",
-                    async move {
-                        #[cfg(test)]
-                        crate::exec_core::test_points::hit_readiness_write_before_record_async()
-                            .await;
-                        let res = receipts_for_ready.record_readiness_async(generation).await;
-                        let _ = rw_tx.send(res);
-                        #[cfg(test)]
-                        crate::exec_core::test_points::hit_readiness_result_sent_async().await;
-                    },
-                );
-                let _ = started_tx.send((rw_rx, handle));
+        /// Returns a lock-free registration sink passed into `SessionAttempt` so
+        /// `ReadinessAckRecorder::record` registers its Rule 2 guarded readiness-write task here
+        /// synchronously after `204 No Content` + empty body EOF (R2-4 CR2 Rule 5).
+        pub(super) fn readiness_sink(&mut self) -> impl FnOnce(ReadinessWriteSlot) + Send + 'static {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.readiness_write_reg = Some(rx);
+            move |slot| {
+                let _ = tx.send(slot);
             }
         }
 
-        fn adopt_started_readiness_write(&mut self) {
-            if let Some(mut started) = self.readiness_write_started.take() {
-                match started.try_recv() {
+        fn take_registered_readiness_write(&mut self) {
+            if let Some(mut reg) = self.readiness_write_reg.take() {
+                match reg.try_recv() {
                     Ok((rw_rx, handle)) => {
                         self.readiness_write = Some(rw_rx);
                         self.readiness_write_task = Some(handle);
                     }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        self.readiness_write_started = Some(started);
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        self.readiness_write_reg = Some(reg);
                     }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {}
                 }
             }
         }
 
-        /// Awaits the already-launched faithful `record_readiness_async` task (R2-4 C1 / C5:
-        /// started atomically upon ACK acceptance, tracked and joined before successor start).
+        /// Awaits the faithful `record_readiness_async` result registered by
+        /// `ReadinessAckRecorder::record` (R2-4 CR2 Rules 3 & 5). Never awaits `JoinHandle` or
+        /// `coordinator.wait()` inline; `readiness_write_task` is joined only after attempt drop.
         pub(super) async fn run_readiness_write(
             &mut self,
             session_loop: &mut SessionControlLoop,
-            coordinator: &mut EpochCoordinator,
             member_failure: &MemberFailureSignal,
             established: &EstablishedOuterSession,
-        ) -> Result<(), OuterSessionFailure> {
+        ) -> Result<(), AttemptExit> {
             let generation = established.generation;
-            self.adopt_started_readiness_write();
+            self.take_registered_readiness_write();
             #[cfg(test)]
             crate::exec_core::test_points::hit_readiness_write_before_wait_async().await;
             let rx = self
                 .readiness_write
                 .as_mut()
-                .expect("readiness_write started atomically at readiness ACK");
+                .expect("readiness_write registered atomically at 204 EOF");
             match session_loop
                 .await_established_io(member_failure, established, None, rx)
                 .await
             {
                 Ok((Ok(()), _)) => {
                     self.readiness_write = None;
-                    if let Some(task) = self.readiness_write_task.take() {
-                        let _ = task.await;
-                    }
                     Ok(())
                 }
                 Ok((Err(_), _)) => {
                     #[cfg(test)]
                     crate::exec_core::test_points::record_readiness_error_received();
                     self.readiness_write = None;
-                    if let Some(task) = self.readiness_write_task.take() {
-                        let _ = task.await;
-                    }
-                    Err(OuterSessionFailure::terminal(
-                        OuterSessionStage::Readiness,
-                        OuterSessionOperation::CreateSandbox,
-                        None,
-                        "receipt readiness commit unavailable",
-                    )
-                    .with_reconnect_after(Some(generation)))
+                    Err(AttemptExit::Failure(readiness_write_unavailable(Some(
+                        generation,
+                    ))))
                 }
                 Err(DriveInterrupt::TaskDropped) => {
                     self.readiness_write = None;
-                    if let Some(task) = self.readiness_write_task.take() {
-                        let _ = task.await;
-                    }
-                    Err(OuterSessionFailure::terminal(
-                        OuterSessionStage::Readiness,
-                        OuterSessionOperation::CreateSandbox,
-                        None,
-                        "receipt readiness commit task dropped",
-                    )
-                    .with_reconnect_after(Some(generation)))
+                    Err(AttemptExit::Failure(readiness_write_dropped(Some(
+                        generation,
+                    ))))
                 }
                 Err(DriveInterrupt::MemberFailed) => {
-                    established.trip_closed(
+                    let rx_failed = if let Some(r) = self.readiness_write.as_mut() {
+                        match r.try_recv() {
+                            Ok(Ok(())) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Ok(Err(_)) => {
+                                self.readiness_write = None;
+                                true
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if rx_failed
+                        || member_failure.epoch_cancel_token().reason().as_deref()
+                            == Some(READINESS_WRITE_UNAVAILABLE)
+                    {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_readiness_error_received();
+                        return Err(AttemptExit::Failure(readiness_write_unavailable(Some(
+                            generation,
+                        ))));
+                    }
+                    Err(AttemptExit::MemberFailed(
                         readiness_member_failure().with_reconnect_after(Some(generation)),
-                    );
-                    #[cfg(test)]
-                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                    let fault = coordinator.wait().await;
-                    session_loop.close_epoch_off_loop("nanohost epoch member failed");
-                    Err(attach_member_failure(
-                        readiness_member_failure().with_reconnect_after(Some(generation)),
-                        fault,
                     ))
                 }
                 Err(DriveInterrupt::ConnectionClosed(failure))
                 | Err(DriveInterrupt::ControlFailure(failure)) => {
-                    Err(failure.with_reconnect_after(Some(generation)))
+                    let rx_failed = if let Some(r) = self.readiness_write.as_mut() {
+                        match r.try_recv() {
+                            Ok(Ok(())) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Ok(Err(_)) => {
+                                self.readiness_write = None;
+                                true
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if rx_failed
+                        || failure.reason() == READINESS_WRITE_UNAVAILABLE
+                        || member_failure.epoch_cancel_token().reason().as_deref()
+                            == Some(READINESS_WRITE_UNAVAILABLE)
+                    {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_readiness_error_received();
+                        return Err(AttemptExit::Failure(readiness_write_unavailable(Some(
+                            generation,
+                        ))));
+                    }
+                    Err(AttemptExit::Failure(
+                        failure.with_reconnect_after(Some(generation)),
+                    ))
                 }
             }
         }
 
         /// Runs `commit-readiness` under `EpochEnableState` (`Pending(proof) -> InFlight -> Done`,
-        /// R2-4 C5/C6): checks the session liveness latch once before its first mutation, runs to
-        /// completion once started, and remains tracked in `PendingSessionLocalWork` on disconnect.
+        /// R2-4 C5/C6/CR2 Rules 2 & 3) via the Rule 2 guarded helper on `EstablishedOuterSession`.
+        /// Never awaits `coordinator.wait()` inline; returns `AttemptExit` so `SessionAttempt`
+        /// drops before cleanup.
         #[allow(clippy::too_many_arguments)]
         pub(super) async fn run_readiness_commit(
             &mut self,
@@ -1738,136 +1806,126 @@ mod local_work {
             fence_started: &mut Option<SystemTime>,
             initial_startup_deadline: &mut Option<tokio::time::Instant>,
             rebuild_marker: PathBuf,
-        ) -> Result<(), OuterSessionFailure> {
+        ) -> Result<(), AttemptExit> {
             let generation = established.generation;
             let (renewed_proof, mut persistent_volumes, liveness_probe) =
                 match coordinator.begin_readiness_enable() {
                     Ok(ports) => ports,
                     Err(Some(fault)) => {
-                        return Err(attach_member_failure(
+                        return Err(AttemptExit::Failure(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
-                        ));
+                        )));
                     }
                     Err(None) => {
-                        established.trip_closed(
+                        return Err(AttemptExit::MemberFailed(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
-                        );
-                        #[cfg(test)]
-                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                        let fault = coordinator.wait().await;
-                        return Err(attach_member_failure(
-                            readiness_member_failure().with_reconnect_after(Some(generation)),
-                            fault,
                         ));
                     }
                 };
             let signal_for_commit = member_failure.clone();
             let fence_snapshot = *fence_started;
             let liveness = established.liveness();
-            let commit_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
-                "commit-readiness",
-                move || {
-                    #[cfg(test)]
-                    let _commit_return_guard =
-                        crate::exec_core::test_points::ReadinessCommitReturnGuard::new();
-                    if let Err(fault) = liveness_probe.check_watched_tasks() {
-                        return Err((
-                            attach_member_failure(readiness_member_failure(), fault),
-                            renewed_proof,
-                        ));
+            let commit_rx = established.spawn_commit_readiness(move || {
+                #[cfg(test)]
+                let _commit_return_guard =
+                    crate::exec_core::test_points::ReadinessCommitReturnGuard::new();
+                if let Err(fault) = liveness_probe.check_watched_tasks() {
+                    return Err((
+                        attach_member_failure(readiness_member_failure(), fault),
+                        renewed_proof,
+                    ));
+                }
+                note_readiness_commit_boundary();
+                // R2-4 C5: check the session liveness latch once before the first local
+                // mutation; once past this boundary, commit runs to completion.
+                if liveness.is_closed() {
+                    let err = liveness.closed_failure(generation).unwrap_or_else(|| {
+                        OuterSessionFailure::reconnect(
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::None,
+                            None,
+                            "outer-session physical connection closed",
+                            Some(generation),
+                        )
+                    });
+                    return Err((err, renewed_proof));
+                }
+                if signal_for_commit.begin_consumption().is_err() {
+                    return Err((readiness_member_failure(), renewed_proof));
+                }
+                let removed = if let Some(started) = fence_snapshot {
+                    match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
+                        Ok(()) => Some(started),
+                        Err(_) => {
+                            let err = if signal_for_commit.observed_failed() {
+                                readiness_member_failure()
+                            } else {
+                                OuterSessionFailure::terminal(
+                                    OuterSessionStage::Readiness,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "epoch rebuild marker could not be consumed",
+                                )
+                            };
+                            return Err((err, renewed_proof));
+                        }
                     }
-                    note_readiness_commit_boundary();
-                    // R2-4 C5: check the session liveness latch once before the first local
-                    // mutation; once past this boundary, commit runs to completion.
-                    if liveness.is_closed() {
-                        let err = liveness.closed_failure(generation).unwrap_or_else(|| {
-                            OuterSessionFailure::reconnect(
-                                OuterSessionStage::Readiness,
-                                OuterSessionOperation::None,
-                                None,
-                                "outer-session physical connection closed",
-                                Some(generation),
-                            )
-                        });
-                        return Err((err, renewed_proof));
-                    }
-                    if signal_for_commit.begin_consumption().is_err() {
-                        return Err((readiness_member_failure(), renewed_proof));
-                    }
-                    let removed = if let Some(started) = fence_snapshot {
-                        match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
-                            Ok(()) => Some(started),
-                            Err(_) => {
-                                let err = if signal_for_commit.observed_failed() {
-                                    readiness_member_failure()
-                                } else {
+                } else {
+                    None
+                };
+                match signal_for_commit.finish_consumption(|| {}) {
+                    Ok(()) => {
+                        if let Some(proof) = renewed_proof {
+                            if signal_for_commit.is_failed() {
+                                return Err((
                                     OuterSessionFailure::terminal(
                                         OuterSessionStage::Readiness,
                                         OuterSessionOperation::None,
                                         None,
-                                        "epoch rebuild marker could not be consumed",
-                                    )
-                                };
-                                return Err((err, renewed_proof));
+                                        "epoch writer renewal readiness unproved",
+                                    ),
+                                    Some(proof),
+                                ));
+                            }
+                            #[cfg(test)]
+                            crate::exec_core::test_points::record_readiness_enable_attempt();
+                            #[cfg(test)]
+                            let release_result = if crate::exec_core::test_points::consume_fail_readiness_writer_release_once() {
+                                Err("injected readiness writer release failure")
+                            } else {
+                                persistent_volumes.release_writer(&proof)
+                            };
+                            #[cfg(not(test))]
+                            let release_result = persistent_volumes.release_writer(&proof);
+                            if let Err(reason) = release_result {
+                                // R2-4 C6: returned error with proof restores `Pending(proof)`
+                                // and reconnects so the successor can safely retry once.
+                                return Err((
+                                    OuterSessionFailure::reconnect(
+                                        OuterSessionStage::Readiness,
+                                        OuterSessionOperation::None,
+                                        None,
+                                        reason,
+                                        Some(generation),
+                                    ),
+                                    Some(proof),
+                                ));
                             }
                         }
-                    } else {
-                        None
-                    };
-                    match signal_for_commit.finish_consumption(|| {}) {
-                        Ok(()) => {
-                            if let Some(proof) = renewed_proof {
-                                if signal_for_commit.is_failed() {
-                                    return Err((
-                                        OuterSessionFailure::terminal(
-                                            OuterSessionStage::Readiness,
-                                            OuterSessionOperation::None,
-                                            None,
-                                            "epoch writer renewal readiness unproved",
-                                        ),
-                                        Some(proof),
-                                    ));
-                                }
-                                #[cfg(test)]
-                                crate::exec_core::test_points::record_readiness_enable_attempt();
-                                #[cfg(test)]
-                                let release_result = if crate::exec_core::test_points::consume_fail_readiness_writer_release_once() {
-                                    Err("injected readiness writer release failure")
-                                } else {
-                                    persistent_volumes.release_writer(&proof)
-                                };
-                                #[cfg(not(test))]
-                                let release_result = persistent_volumes.release_writer(&proof);
-                                if let Err(reason) = release_result {
-                                    // R2-4 C6: returned error with proof restores `Pending(proof)`
-                                    // and reconnects so the successor can safely retry once.
-                                    return Err((
-                                        OuterSessionFailure::reconnect(
-                                            OuterSessionStage::Readiness,
-                                            OuterSessionOperation::None,
-                                            None,
-                                            reason,
-                                            Some(generation),
-                                        ),
-                                        Some(proof),
-                                    ));
-                                }
-                            }
-                            Ok(())
-                        }
-                        Err(()) => {
-                            if let Some(started) = removed {
-                                let _ = EpochCoordinator::record_fence_started_at(
-                                    &rebuild_marker,
-                                    started,
-                                );
-                            }
-                            Err((readiness_member_failure(), renewed_proof))
-                        }
+                        Ok(())
                     }
-                },
-            );
+                    Err(()) => {
+                        if let Some(started) = removed {
+                            let _ = EpochCoordinator::record_fence_started_at(
+                                &rebuild_marker,
+                                started,
+                            );
+                        }
+                        Err((readiness_member_failure(), renewed_proof))
+                    }
+                }
+            });
             self.readiness_commit = Some(commit_rx);
             self.readiness_commit_generation = Some(generation);
             let rx = self.readiness_commit.as_mut().expect("readiness_commit set");
@@ -1885,43 +1943,36 @@ mod local_work {
                         generation,
                         res,
                     )
+                    .map_err(AttemptExit::Failure)
                 }
                 Err(DriveInterrupt::TaskDropped) => {
                     self.readiness_commit = None;
                     self.readiness_commit_generation = None;
                     if coordinator.is_readiness_enable_in_flight() {
                         let fault = coordinator.fault_lost_readiness_enable();
-                        Err(attach_member_failure(
+                        Err(AttemptExit::Failure(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
-                        ))
+                        )))
                     } else {
-                        Err(OuterSessionFailure::terminal(
-                            OuterSessionStage::Readiness,
-                            OuterSessionOperation::None,
-                            None,
-                            "readiness commit task dropped",
-                        )
-                        .with_reconnect_after(Some(generation)))
+                        Err(AttemptExit::Failure(
+                            OuterSessionFailure::terminal(
+                                OuterSessionStage::Readiness,
+                                OuterSessionOperation::None,
+                                None,
+                                "readiness commit task dropped",
+                            )
+                            .with_reconnect_after(Some(generation)),
+                        ))
                     }
                 }
-                Err(DriveInterrupt::MemberFailed) => {
-                    established.trip_closed(
-                        readiness_member_failure().with_reconnect_after(Some(generation)),
-                    );
-                    #[cfg(test)]
-                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                    let fault = coordinator.wait().await;
-                    session_loop.close_epoch_off_loop("nanohost epoch member failed");
-                    Err(attach_member_failure(
-                        readiness_member_failure().with_reconnect_after(Some(generation)),
-                        fault,
-                    ))
-                }
+                Err(DriveInterrupt::MemberFailed) => Err(AttemptExit::MemberFailed(
+                    readiness_member_failure().with_reconnect_after(Some(generation)),
+                )),
                 Err(DriveInterrupt::ConnectionClosed(failure))
-                | Err(DriveInterrupt::ControlFailure(failure)) => {
-                    Err(failure.with_reconnect_after(Some(generation)))
-                }
+                | Err(DriveInterrupt::ControlFailure(failure)) => Err(AttemptExit::Failure(
+                    failure.with_reconnect_after(Some(generation)),
+                )),
             }
         }
 
@@ -1958,8 +2009,9 @@ mod local_work {
         }
 
         /// Joins every in-flight local writer while keeping `SessionControlLoop` ticks (T24),
-        /// attempt exits, and owner messages live, settles `EpochEnableState`, and mints the
-        /// `QuiescentSessionToken` required before generation `g+1` may start (R2-4 P2 / C4–C6).
+        /// attempt exits, and owner messages live, settles `EpochEnableState` losslessly, and
+        /// mints `QuiescentSessionToken` ONLY when every local write settled cleanly and the
+        /// Epoch remains un-faulted (R2-4 CR2 Rules 4 & 6).
         pub(super) async fn drain_and_mint_token(
             mut self,
             session_loop: &mut SessionControlLoop,
@@ -1968,9 +2020,9 @@ mod local_work {
             fence_started: &mut Option<SystemTime>,
             initial_startup_deadline: &mut Option<tokio::time::Instant>,
         ) -> Result<QuiescentSessionToken, OuterSessionFailure> {
-            self.adopt_started_readiness_write();
-            if let Some(started) = self.readiness_write_started.take()
-                && let Ok((rw_rx, handle)) = started.await
+            self.take_registered_readiness_write();
+            if let Some(mut reg) = self.readiness_write_reg.take()
+                && let Some((rw_rx, handle)) = reg.recv().await
             {
                 self.readiness_write = Some(rw_rx);
                 self.readiness_write_task = Some(handle);
@@ -1980,8 +2032,25 @@ mod local_work {
                     .await_unconnected_io(member_failure, &mut rx)
                     .await
                 {
-                    Ok(_) | Err(DriveInterrupt::TaskDropped) => {}
+                    Ok((Ok(()), _)) => {}
+                    Ok((Err(_), _)) => {
+                        session_loop.close_epoch_off_loop(READINESS_WRITE_UNAVAILABLE);
+                        self.drain_for_terminal(session_loop).await;
+                        return Err(readiness_write_unavailable(None));
+                    }
+                    Err(DriveInterrupt::TaskDropped) => {
+                        session_loop.close_epoch_off_loop("receipt readiness commit task dropped");
+                        self.drain_for_terminal(session_loop).await;
+                        return Err(readiness_write_dropped(None));
+                    }
                     Err(DriveInterrupt::MemberFailed) => {
+                        if member_failure.epoch_cancel_token().reason().as_deref()
+                            == Some(READINESS_WRITE_UNAVAILABLE)
+                        {
+                            session_loop.close_epoch_off_loop(READINESS_WRITE_UNAVAILABLE);
+                            self.drain_for_terminal(session_loop).await;
+                            return Err(readiness_write_unavailable(None));
+                        }
                         #[cfg(test)]
                         crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
                         let fault = coordinator.wait().await;
@@ -1996,8 +2065,12 @@ mod local_work {
                     }
                 }
             }
-            if let Some(task) = self.readiness_write_task.take() {
-                let _ = task.await;
+            if let Some(task) = self.readiness_write_task.take()
+                && task.await.is_err()
+            {
+                session_loop.close_epoch_off_loop("receipt readiness commit task failed");
+                self.drain_for_terminal(session_loop).await;
+                return Err(readiness_write_dropped(None));
             }
             if let Some(mut rx) = self.readiness_commit.take() {
                 let commit_gen = self.readiness_commit_generation.take().unwrap_or(0);
@@ -2013,7 +2086,7 @@ mod local_work {
                     Ok((Err((_err, Some(proof))), _)) => {
                         coordinator.finish_readiness_enable_failed_with_proof(proof);
                     }
-                    Ok((Err((_, None)), _)) | Err(DriveInterrupt::TaskDropped) => {
+                    Ok((Err((err, None)), _)) => {
                         if coordinator.is_readiness_enable_in_flight() {
                             let fault = coordinator.fault_lost_readiness_enable();
                             return Err(attach_member_failure(
@@ -2023,6 +2096,27 @@ mod local_work {
                                 fault,
                             ));
                         }
+                        if err.disposition() == OuterSessionDisposition::Terminal {
+                            return Err(err);
+                        }
+                    }
+                    Err(DriveInterrupt::TaskDropped) => {
+                        if coordinator.is_readiness_enable_in_flight() {
+                            let fault = coordinator.fault_lost_readiness_enable();
+                            return Err(attach_member_failure(
+                                readiness_member_failure().with_reconnect_after(
+                                    (commit_gen != 0).then_some(commit_gen),
+                                ),
+                                fault,
+                            ));
+                        }
+                        return Err(OuterSessionFailure::terminal(
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::None,
+                            None,
+                            "readiness commit task dropped",
+                        )
+                        .with_reconnect_after((commit_gen != 0).then_some(commit_gen)));
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         #[cfg(test)]
@@ -2035,20 +2129,35 @@ mod local_work {
                     | Err(DriveInterrupt::ControlFailure(failure)) => return Err(failure),
                 }
             }
+            // R2-4 CR2 Rule 4: an Epoch fault that arrived after a reconnectable end blocks the
+            // next attempt and never mints `QuiescentSessionToken`.
+            if member_failure.is_failed() {
+                if member_failure.epoch_cancel_token().reason().as_deref()
+                    == Some(READINESS_WRITE_UNAVAILABLE)
+                {
+                    session_loop.close_epoch_off_loop(READINESS_WRITE_UNAVAILABLE);
+                    return Err(readiness_write_unavailable(None));
+                }
+                #[cfg(test)]
+                crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                let fault = coordinator.wait().await;
+                session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                return Err(attach_member_failure(readiness_member_failure(), fault));
+            }
             Ok(QuiescentSessionToken(()))
         }
 
         /// Bounded join used on terminal/member-failed exit before `shutdown_and_drain`.
         pub(super) async fn drain_for_terminal(mut self, session_loop: &mut SessionControlLoop) {
-            self.adopt_started_readiness_write();
+            self.take_registered_readiness_write();
             let deadline = crate::exec_core::ExecDeadline::from_std_deadline(
                 session_loop.clock.now()
                     + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
             );
             let _ = deadline
                 .run_cancellable(async {
-                    if let Some(started) = self.readiness_write_started.take()
-                        && let Ok((rx, task)) = started.await
+                    if let Some(mut reg) = self.readiness_write_reg.take()
+                        && let Some((rx, task)) = reg.recv().await
                     {
                         self.readiness_write = Some(rx);
                         self.readiness_write_task = Some(task);
@@ -2071,14 +2180,14 @@ mod local_work {
 use local_work::{PendingSessionLocalWork, QuiescentSessionToken};
 
 /// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip while the resident driver
-/// continues to service ticks, attempt exits, owner messages, and physical connection closure (H-P6 / R2-4).
-#[allow(clippy::too_many_arguments)]
+/// continues to service ticks, attempt exits, owner messages, and physical connection closure
+/// (H-P6 / R2-4 CR2 Rules 2 & 3). Spawns through `EstablishedOuterSession::spawn_exchange` and
+/// never awaits `coordinator.wait()` inline.
 async fn run_object_exchange(
     session_loop: &mut SessionControlLoop,
-    coordinator: &mut EpochCoordinator,
     member_failure: &MemberFailureSignal,
     connected: &ConnectedSession<'_>,
-) -> Result<bool, OuterSessionFailure> {
+) -> Result<bool, AttemptExit> {
     let generation = connected.generation();
     let authority = connected.authority();
     let now_ms = session_loop.clock.now_ms();
@@ -2086,26 +2195,13 @@ async fn run_object_exchange(
         return Ok(false);
     };
     session_loop.control.note_exchange_sent(now_ms);
-    let exchange_sender = connected.sender().clone();
-    let authority_owned = authority.to_owned();
-    let mf = member_failure.clone();
-    let (ex_tx, mut ex_rx) = tokio::sync::oneshot::channel();
-    let _exchange_task = SessionTaskGuard::from_handle(
-        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.exchange", async move {
-            #[cfg(test)]
-            exec_core::test_points::record_exchange_task_id();
-            let res = session::scope_member_failure(
-                mf,
-                Box::pin(session::EstablishedOuterSession::exchange_objects(
-                    &authority_owned,
-                    &exchange_sender,
-                    &inventory,
-                )),
-            )
-            .await;
-            let _ = ex_tx.send((generation, res));
-        }),
+    let (mut ex_rx, exchange_abort) = connected.established().spawn_exchange(
+        member_failure.clone(),
+        authority.to_owned(),
+        connected.sender().clone(),
+        inventory,
     );
+    let _exchange_task = SessionTaskGuard(exchange_abort);
     let ((result_gen, exchanged), mut should_exchange) = match session_loop
         .await_established_io(
             member_failure,
@@ -2117,39 +2213,31 @@ async fn run_object_exchange(
     {
         Ok(pair) => pair,
         Err(DriveInterrupt::MemberFailed) => {
-            let member_failure_end = OuterSessionFailure::terminal(
+            return Err(AttemptExit::MemberFailed(OuterSessionFailure::terminal(
                 OuterSessionStage::Poll,
                 OuterSessionOperation::None,
                 None,
                 "nanohost epoch member failed",
-            );
-            connected.trip_closed(member_failure_end.clone());
-            #[cfg(test)]
-            crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-            let fault = coordinator.wait().await;
-            session_loop.close_epoch_off_loop("nanohost epoch member failed");
-            return Err(attach_member_failure(member_failure_end, fault));
+            )));
         }
         Err(DriveInterrupt::ConnectionClosed(closed)) => {
-            let failure = closed.with_reconnect_after(Some(generation));
-            connected.trip_closed(failure.clone());
-            return Err(failure);
+            return Err(AttemptExit::Failure(
+                closed.with_reconnect_after(Some(generation)),
+            ));
         }
         Err(DriveInterrupt::ControlFailure(failure)) => {
-            let failure = failure.with_reconnect_after(Some(generation));
-            connected.trip_closed(failure.clone());
-            return Err(failure);
+            return Err(AttemptExit::Failure(
+                failure.with_reconnect_after(Some(generation)),
+            ));
         }
         Err(DriveInterrupt::TaskDropped) => {
-            let failure = OuterSessionFailure::reconnect(
+            return Err(AttemptExit::Failure(OuterSessionFailure::reconnect(
                 OuterSessionStage::Poll,
                 OuterSessionOperation::None,
                 None,
                 "outer-session exchange task closed without result",
                 Some(generation),
-            );
-            connected.trip_closed(failure.clone());
-            return Err(failure);
+            )));
         }
     };
     match exchanged {
@@ -2168,22 +2256,17 @@ async fn run_object_exchange(
             should_exchange |= session_loop
                 .apply_control_actions(actions, Some(authority), Some(connected.sender()))
                 .map_err(|failure| {
-                    let failure = failure.with_reconnect_after(Some(generation));
-                    connected.trip_closed(failure.clone());
-                    failure
+                    AttemptExit::Failure(failure.with_reconnect_after(Some(generation)))
                 })?;
             Ok(should_exchange)
         }
         Err(failure) => {
             let failure = failure.with_reconnect_after(Some(generation));
-            // R2-4 C1: business reconnect (e.g. HTTP 503 with H2 alive) trips the same latch so
-            // g1 refuses every new route/worker request immediately.
-            connected.trip_closed(failure.clone());
             session_loop.step_and_dispatch_cleanup(ControlEvent::ExchangeCompleted {
                 generation: result_gen,
                 event: Box::new(ControlEvent::ExchangeFailed),
             });
-            Err(failure)
+            Err(AttemptExit::Failure(failure))
         }
     }
 }
@@ -2208,6 +2291,7 @@ async fn run_sessions(
     let receipt_store_id = receipt_store.instance_id().to_owned();
     let route_projection = coordinator.outer_route_projection();
     let member_failure = coordinator.member_failure_signal();
+    let run_guard = RunSessionsGuard::new(member_failure.epoch_cancel_token());
     let inspection_state = coordinator.inspection_state();
     let worker_env = RootWorkerPorts::from_coordinator(&coordinator);
     #[cfg(test)]
@@ -2584,8 +2668,9 @@ async fn run_sessions(
                     ControlEvent::ReadinessUpdated { ready: true },
                 );
 
-                // U8: HTTP/2 handshake, admission, and readiness HTTP run on an independent spawned
-                // task while the driver loop only receives bounded results.
+                // U8 / R2-4 CR2 Rules 1–3: `SessionAttempt` is created on the stack BEFORE
+                // spawning handshake or H2 driver; its Drop synchronously trips `SessionLiveness`
+                // and aborts pre-admission handles before any cleanup await runs.
                 let hs_url = session_inputs.rendezvous_url.clone();
                 let hs_sel = selection_context.clone();
                 let hs_pres = presentation.clone();
@@ -2593,286 +2678,283 @@ async fn run_sessions(
                 let hs_store_id = receipt_store_id.clone();
                 let hs_insp = inspection_state.clone();
                 let hs_mf = member_failure.clone();
-                let on_readiness_ack = pending_local.arm_readiness_write(&shared_receipts);
-                let (hs_tx, mut hs_rx) = tokio::sync::oneshot::channel();
-                let _handshake_task = SessionTaskGuard::from_handle(
-                    crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.handshake", async move {
-                        #[cfg(test)]
-                        exec_core::test_points::record_handshake_task_id();
-                        let res = session::scope_member_failure(
-                            hs_mf,
-                            session::EstablishedOuterSession::scope_readiness_ack(
-                                on_readiness_ack,
-                                Box::pin(session::EstablishedOuterSession::establish(
-                                    io,
-                                    &hs_url,
-                                    &hs_sel,
-                                    &hs_pres,
-                                    reconnect_after,
-                                    (
-                                        &hs_epoch,
-                                        &hs_store_id,
-                                        startup_deadline,
-                                        hs_insp,
-                                        move || {
-                                            let Some(started) = readiness_fence else {
-                                                return Ok(None);
-                                            };
-                                            SystemClock::wall_now()
-                                                .duration_since(started)
-                                                .ok()
-                                                .filter(|elapsed| {
-                                                    EpochCoordinator::fence_to_ready_within_limit(
-                                                        *elapsed, true,
-                                                    )
-                                                })
-                                                .and_then(|elapsed| {
-                                                    EpochCoordinator::REBUILD_HARD_LIMIT
-                                                        .checked_sub(elapsed)
-                                                })
-                                                .and_then(|remaining| {
-                                                    SystemClock::tokio_now().checked_add(remaining)
-                                                })
-                                                .map(Some)
-                                                .ok_or_else(|| {
-                                                    OuterSessionFailure::terminal(
-                                                        OuterSessionStage::Readiness,
-                                                        OuterSessionOperation::None,
-                                                        None,
-                                                        "epoch rebuild hard bound exceeded",
-                                                    )
-                                                })
-                                        },
-                                    ),
-                                )),
-                            ),
-                        )
-                        .await;
-                        #[cfg(test)]
-                        {
-                            let ok = res.is_ok();
-                            if hs_tx.send(res).is_ok() && ok {
-                                crate::exec_core::test_points::record_handshake_result_sent_ok();
-                            }
-                        }
-                        #[cfg(not(test))]
-                        let _ = hs_tx.send(res);
-                    }),
-                );
-                #[cfg(test)]
-                crate::exec_core::test_points::hit_handshake_before_recv_async().await;
-                let established = match session_loop
-                    .await_unconnected_io(&member_failure, &mut hs_rx)
-                    .await
-                {
-                    Ok((res, _)) => res?,
-                    Err(DriveInterrupt::MemberFailed) => {
-                        #[cfg(test)]
-                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                    let fault = coordinator.wait().await;
-                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
-                        return Err(attach_member_failure(
-                            readiness_member_failure().with_reconnect_after(reconnect_after),
-                            fault,
-                        ));
-                    }
-                    Err(DriveInterrupt::ConnectionClosed(failure))
-                    | Err(DriveInterrupt::ControlFailure(failure)) => {
-                        return Err(failure.with_reconnect_after(reconnect_after));
-                    }
-                    Err(DriveInterrupt::TaskDropped) => {
-                        return Err(OuterSessionFailure::reconnect(
-                            OuterSessionStage::Readiness,
-                            OuterSessionOperation::None,
-                            None,
-                            "handshake task dropped",
-                            reconnect_after,
-                        ));
-                    }
-                };
-                #[cfg(test)]
-                crate::exec_core::test_points::hit_handshake_after_recv_async().await;
-                let generation = established.generation;
-                let authority = session_inputs.rendezvous_url.as_str();
-
-                // R2-4 P2 / C1 / C4 / C5: await the faithful `record_readiness_async` task that
-                // was launched atomically upon Core's `204 No Content` readiness ACK.
-                if let Err(err) = pending_local
-                    .run_readiness_write(
-                        &mut session_loop,
-                        &mut coordinator,
+                let attempt_outcome: Result<u64, AttemptExit> = 'attempt: {
+                    let mut attempt = session::EstablishedOuterSession::begin_attempt(
                         &member_failure,
-                        &established,
-                    )
-                    .await
-                {
-                    established.trip_closed(err.clone());
-                    return Err(err);
-                }
-
-                // R2-4 P2 / C5 / C6: commit-readiness runs under `EpochEnableState` and is tracked
-                // in `pending_local` so successor start always joins it before dialing.
-                if let Err(err) = pending_local
-                    .run_readiness_commit(
-                        &mut session_loop,
-                        &mut coordinator,
-                        &member_failure,
-                        &established,
-                        &mut fence_started,
-                        &mut initial_startup_deadline,
-                        session_inputs.rebuild_marker.clone(),
-                    )
-                    .await
-                {
-                    established.trip_closed(err.clone());
-                    return Err(err);
-                }
-
-                // R2-4 P3: single admission gate — runs pre-connect drain/tick with `(None, None)`
-                // sender, checks the lock-free `SessionLiveness` latch, emits `SessionConnected`,
-                // and mints `ConnectedSession` (sole accessor for `.sender()` and `.bind_route()`).
-                let (connected, mut exchange_due) = match session_loop.admit_connected_session(
-                    &established,
-                    &member_failure,
-                    authority,
-                    physical_epoch.clone(),
-                    receipt_store_id.clone(),
-                ) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        established.trip_closed(err.clone());
-                        if member_failure.is_failed() {
-                            #[cfg(test)]
-                            crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                            let fault = coordinator.wait().await;
-                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
-                            return Err(attach_member_failure(err, fault));
-                        }
-                        return Err(err);
-                    }
-                };
-                let mut last_exchange_at = SystemClock::tokio_now();
-                if exchange_due {
-                    exchange_due = run_object_exchange(
-                        &mut session_loop,
-                        &mut coordinator,
-                        &member_failure,
-                        &connected,
-                    )
-                    .await?;
-                    last_exchange_at = SystemClock::tokio_now();
-                }
-                // Bind resident Harness and capability route projection directly on the session
-                // loop under the current connection generation after initial reconcile (R2 / U8 / R2-4 P3).
-                if session_loop.control.active_generation() == Some(generation) {
-                    let _ = connected.bind_route(&route_projection);
-                }
-                loop {
-                    if drain_object_events(
-                        &mut session_loop,
-                        Some(connected.authority()),
-                        Some(connected.sender()),
-                    )
-                    .map_err(|failure| {
-                        let failure = failure.with_reconnect_after(Some(generation));
-                        connected.trip_closed(failure.clone());
-                        failure
-                    })? {
-                        exchange_due = true;
-                    }
-                    if exchange_due
-                        || session_loop.control.is_dirty()
-                        || last_exchange_at.elapsed() >= OBJECT_EXCHANGE_IDLE_INTERVAL
+                        &shared_receipts,
+                        reconnect_after,
+                        pending_local.readiness_sink(),
+                    );
+                    let outer_handle = attempt.outer_handle();
+                    run_guard.set_active(Arc::new(move || outer_handle.end_and_abort_all()));
+                    let mut hs_rx = attempt.spawn_handshake(hs_mf, move |attempt_ctx| {
+                        Box::pin(async move {
+                            session::EstablishedOuterSession::establish(
+                                io,
+                                &hs_url,
+                                &hs_sel,
+                                &hs_pres,
+                                reconnect_after,
+                                (
+                                    attempt_ctx,
+                                    hs_epoch.as_str(),
+                                    hs_store_id.as_str(),
+                                    startup_deadline,
+                                    hs_insp,
+                                    move || {
+                                        let Some(started) = readiness_fence else {
+                                            return Ok(None);
+                                        };
+                                        SystemClock::wall_now()
+                                            .duration_since(started)
+                                            .ok()
+                                            .filter(|elapsed| {
+                                                EpochCoordinator::fence_to_ready_within_limit(
+                                                    *elapsed, true,
+                                                )
+                                            })
+                                            .and_then(|elapsed| {
+                                                EpochCoordinator::REBUILD_HARD_LIMIT
+                                                    .checked_sub(elapsed)
+                                            })
+                                            .and_then(|remaining| {
+                                                SystemClock::tokio_now().checked_add(remaining)
+                                            })
+                                            .map(Some)
+                                            .ok_or_else(|| {
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Readiness,
+                                                    OuterSessionOperation::None,
+                                                    None,
+                                                    "epoch rebuild hard bound exceeded",
+                                                )
+                                            })
+                                    },
+                                ),
+                            )
+                            .await
+                        })
+                    });
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_handshake_before_recv_async().await;
+                    let established = match session_loop
+                        .await_unconnected_io(&member_failure, &mut hs_rx)
+                        .await
                     {
-                        exchange_due = run_object_exchange(
+                        Ok((Ok(established), _)) => established,
+                        Ok((Err(err), _)) => break 'attempt Err(AttemptExit::Failure(err)),
+                        Err(DriveInterrupt::MemberFailed) => {
+                            break 'attempt Err(AttemptExit::MemberFailed(
+                                readiness_member_failure().with_reconnect_after(reconnect_after),
+                            ));
+                        }
+                        Err(DriveInterrupt::ConnectionClosed(failure))
+                        | Err(DriveInterrupt::ControlFailure(failure)) => {
+                            break 'attempt Err(AttemptExit::Failure(
+                                failure.with_reconnect_after(reconnect_after),
+                            ));
+                        }
+                        Err(DriveInterrupt::TaskDropped) => {
+                            break 'attempt Err(AttemptExit::Failure(
+                                OuterSessionFailure::reconnect(
+                                    OuterSessionStage::Readiness,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "handshake task dropped",
+                                    reconnect_after,
+                                ),
+                            ));
+                        }
+                    };
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_handshake_after_recv_async().await;
+                    let generation = established.generation;
+                    let authority = session_inputs.rendezvous_url.as_str();
+
+                    // R2-4 CR2 Rules 3 & 5: await the faithful `record_readiness_async` result
+                    // registered atomically upon `204 No Content` + empty body EOF.
+                    if let Err(exit) = pending_local
+                        .run_readiness_write(&mut session_loop, &member_failure, &established)
+                        .await
+                    {
+                        break 'attempt Err(exit);
+                    }
+
+                    // R2-4 CR2 Rules 2, 3, 6: commit-readiness runs via the Rule 2 guarded helper
+                    // under `EpochEnableState`, tracked in `pending_local`.
+                    if let Err(exit) = pending_local
+                        .run_readiness_commit(
                             &mut session_loop,
                             &mut coordinator,
                             &member_failure,
+                            &established,
+                            &mut fence_started,
+                            &mut initial_startup_deadline,
+                            session_inputs.rebuild_marker.clone(),
+                        )
+                        .await
+                    {
+                        break 'attempt Err(exit);
+                    }
+
+                    // R2-4 CR2 Rule 7: single admission gate — runs pre-connect drain/tick with
+                    // `(None, None)`, executes atomic `try_publish` on `SessionLiveness`, emits
+                    // `SessionConnected`, and mints `ConnectedSession`.
+                    let (connected, mut exchange_due) = match session_loop.admit_connected_session(
+                        &established,
+                        &member_failure,
+                        authority,
+                        physical_epoch.clone(),
+                        receipt_store_id.clone(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if member_failure.is_failed() {
+                                break 'attempt Err(AttemptExit::MemberFailed(err));
+                            }
+                            break 'attempt Err(AttemptExit::Failure(err));
+                        }
+                    };
+                    let mut last_exchange_at = SystemClock::tokio_now();
+                    if exchange_due {
+                        exchange_due = match run_object_exchange(
+                            &mut session_loop,
+                            &member_failure,
                             &connected,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(due) => due,
+                            Err(exit) => break 'attempt Err(exit),
+                        };
                         last_exchange_at = SystemClock::tokio_now();
-                        if exchange_due || session_loop.control.is_dirty() {
-                            exchange_due = run_object_exchange(
+                    }
+                    // Bind resident Harness and capability route projection directly on the session
+                    // loop under the current connection generation after initial reconcile (R2 / U8 / R2-4 P3).
+                    if session_loop.control.active_generation() == Some(generation) {
+                        let _ = connected.bind_route(&route_projection);
+                    }
+                    loop {
+                        match drain_object_events(
+                            &mut session_loop,
+                            Some(connected.authority()),
+                            Some(connected.sender()),
+                        ) {
+                            Ok(true) => exchange_due = true,
+                            Ok(false) => {}
+                            Err(failure) => {
+                                break 'attempt Err(AttemptExit::Failure(
+                                    failure.with_reconnect_after(Some(generation)),
+                                ));
+                            }
+                        }
+                        if exchange_due
+                            || session_loop.control.is_dirty()
+                            || last_exchange_at.elapsed() >= OBJECT_EXCHANGE_IDLE_INTERVAL
+                        {
+                            exchange_due = match run_object_exchange(
                                 &mut session_loop,
-                                &mut coordinator,
                                 &member_failure,
                                 &connected,
                             )
-                            .await?;
+                            .await
+                            {
+                                Ok(due) => due,
+                                Err(exit) => break 'attempt Err(exit),
+                            };
                             last_exchange_at = SystemClock::tokio_now();
+                            if exchange_due || session_loop.control.is_dirty() {
+                                exchange_due = match run_object_exchange(
+                                    &mut session_loop,
+                                    &member_failure,
+                                    &connected,
+                                )
+                                .await
+                                {
+                                    Ok(due) => due,
+                                    Err(exit) => break 'attempt Err(exit),
+                                };
+                                last_exchange_at = SystemClock::tokio_now();
+                            }
                         }
-                    }
-                    tokio::select! {
-                        biased;
-                        () = member_failure.cancelled() => {
-                            let member_failure_end = OuterSessionFailure::terminal(
-                                OuterSessionStage::Poll,
-                                OuterSessionOperation::None,
-                                None,
-                                "nanohost epoch member failed",
-                            );
-                            connected.trip_closed(member_failure_end.clone());
-                            #[cfg(test)]
-                            crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
-                            let fault = coordinator.wait().await;
-                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
-                            return Err(attach_member_failure(member_failure_end, fault));
-                        }
-                        closed = connected.established().wait_closed() => {
-                            return Err(closed);
-                        }
-                        Some(snap) = session_loop.driver_index_rx.recv() => {
-                            session_loop.control.update_receipt_index(snap);
-                        }
-                        Some(msg) = session_loop.owner_rx.recv() => {
-                            if session_loop
-                                .handle_owner_msg(
+                        tokio::select! {
+                            biased;
+                            () = member_failure.cancelled() => {
+                                break 'attempt Err(AttemptExit::MemberFailed(
+                                    OuterSessionFailure::terminal(
+                                        OuterSessionStage::Poll,
+                                        OuterSessionOperation::None,
+                                        None,
+                                        "nanohost epoch member failed",
+                                    ),
+                                ));
+                            }
+                            closed = connected.established().wait_closed() => {
+                                break 'attempt Err(AttemptExit::Failure(closed));
+                            }
+                            Some(snap) = session_loop.driver_index_rx.recv() => {
+                                session_loop.control.update_receipt_index(snap);
+                            }
+                            Some(msg) = session_loop.owner_rx.recv() => {
+                                match session_loop.handle_owner_msg(
                                     msg,
                                     Some(connected.authority()),
                                     Some(connected.sender()),
-                                )
-                                .map_err(|failure| {
-                                    let failure = failure.with_reconnect_after(Some(generation));
-                                    connected.trip_closed(failure.clone());
-                                    failure
-                                })?
-                            {
-                                exchange_due = true;
+                                ) {
+                                    Ok(true) => exchange_due = true,
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        break 'attempt Err(AttemptExit::Failure(
+                                            failure.with_reconnect_after(Some(generation)),
+                                        ));
+                                    }
+                                }
                             }
-                        }
-                        Some(notice) = session_loop.attempt_done_rx.recv() => {
-                            if session_loop
-                                .handle_attempt_exit(
+                            Some(notice) = session_loop.attempt_done_rx.recv() => {
+                                match session_loop.handle_attempt_exit(
                                     notice,
                                     Some(connected.authority()),
                                     Some(connected.sender()),
-                                )
-                                .map_err(|failure| {
-                                    let failure = failure.with_reconnect_after(Some(generation));
-                                    connected.trip_closed(failure.clone());
-                                    failure
-                                })?
-                            {
-                                exchange_due = true;
+                                ) {
+                                    Ok(true) => exchange_due = true,
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        break 'attempt Err(AttemptExit::Failure(
+                                            failure.with_reconnect_after(Some(generation)),
+                                        ));
+                                    }
+                                }
                             }
-                        }
-                        _ = session_loop.review_tick.tick() => {
-                            if session_loop
-                                .handle_tick(
+                            _ = session_loop.review_tick.tick() => {
+                                match session_loop.handle_tick(
                                     Some(connected.authority()),
                                     Some(connected.sender()),
-                                )
-                                .map_err(|failure| {
-                                    let failure = failure.with_reconnect_after(Some(generation));
-                                    connected.trip_closed(failure.clone());
-                                    failure
-                                })?
-                            {
-                                exchange_due = true;
+                                ) {
+                                    Ok(true) => exchange_due = true,
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        break 'attempt Err(AttemptExit::Failure(
+                                            failure.with_reconnect_after(Some(generation)),
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
+                };
+                // `attempt` has now dropped synchronously (latch tripped + pre-admission handles
+                // aborted); cleanup awaits run strictly after attempt drop (R2-4 CR2 Rule 3).
+                run_guard.clear_active();
+                match attempt_outcome {
+                    Ok(generation) => Ok(generation),
+                    Err(AttemptExit::MemberFailed(base)) => {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        let fault = coordinator.wait().await;
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                        Err(attach_member_failure(base, fault))
+                    }
+                    Err(AttemptExit::Failure(err)) => Err(err),
                 }
             }),
         )

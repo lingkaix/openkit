@@ -17,8 +17,8 @@ impl InspectionState {
 
     pub(crate) fn admit(&self, identity: &str, deployment: &str, generation: u64) {
         if let Ok(mut current) = self.current.lock() {
-            Self::advance(&mut current);
-            if current.alive
+            Self::advance(&mut current, &self.alive);
+            if self.alive.load(std::sync::atomic::Ordering::SeqCst)
                 && !identity.is_empty()
                 && !deployment.is_empty()
                 && generation > 0

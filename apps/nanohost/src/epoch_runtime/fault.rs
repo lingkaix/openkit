@@ -218,11 +218,8 @@ impl MemberFailureSignal {
     }
 
     pub(super) fn fail(&self) {
-        let _gate = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Close the single shared Epoch permit BEFORE notifying waiters or fencing members.
+        // Close the single shared Epoch permit lock-free BEFORE notifying waiters or fencing members
+        // (R7 / H-P4 / R2-4 CR2 Rule 8).
         self.epoch_cancel.invalidate("nanohost epoch member failed");
     }
 

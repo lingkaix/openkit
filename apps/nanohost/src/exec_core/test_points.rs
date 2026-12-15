@@ -1775,6 +1775,9 @@ pub(crate) fn reset_handshake_results_sent_ok() {
 static MEMBER_EXIT_OBSERVED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn record_member_exit_observed() {
+    if let Some(probe) = CR2.get() {
+        let _ = probe.member.set(std::time::Instant::now());
+    }
     MEMBER_EXIT_OBSERVED.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -1794,6 +1797,9 @@ pub(crate) fn arm_readiness_result_sent() -> (PauseGuard, PauseController) {
 }
 
 pub(crate) async fn hit_readiness_result_sent_async() {
+    if let Some(probe) = CR2.get() {
+        let _ = probe.writer.set(std::time::Instant::now());
+    }
     READINESS_RESULT_SENT_HITS.fetch_add(1, Ordering::SeqCst);
     if let Some(p) = current_slot(slot(&READINESS_RESULT_SENT_SLOT)) {
         p.arrive_and_wait_async().await;
@@ -1876,4 +1882,102 @@ pub(crate) fn clear_ack_hook_consumed() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+}
+
+// One matrix cell per process. Only the selected attempt can release the
+// observer or contribute an end timestamp; unrelated tasks are never paused.
+static CR2_ID: AtomicUsize = AtomicUsize::new(0);
+static CR2_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static CR2: OnceLock<Cr2> = OnceLock::new();
+
+#[derive(Default)]
+struct Cr2 {
+    key: (usize, u8, bool),
+    closed: OnceLock<Arc<AtomicBool>>,
+    verified: AtomicBool,
+    detected: OnceLock<std::time::Instant>,
+    member: OnceLock<std::time::Instant>,
+    writer: OnceLock<std::time::Instant>,
+    ended: OnceLock<std::time::Instant>,
+}
+
+pub(crate) fn cr2_arm(attempt: usize, p: u8, after: bool) -> (PauseGuard, PauseController) {
+    assert!(CR2.set(Cr2 { key: (attempt, p, after), ..Default::default() }).is_ok());
+    arm_slot(slot(&CR2_SLOT))
+}
+
+pub(crate) fn cr2_next_attempt() -> usize {
+    CR2_ID.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn cr2_target(id: usize) -> Option<&'static Cr2> {
+    CR2.get().filter(|probe| probe.key.0 == id)
+}
+
+pub(crate) fn cr2_attach(id: usize, closed: Arc<AtomicBool>) {
+    if let Some(probe) = cr2_target(id) {
+        assert!(probe.closed.set(closed).is_ok());
+    }
+}
+
+pub(crate) fn cr2_id(flag: &Arc<AtomicBool>) -> usize {
+    CR2.get()
+        .filter(|probe| probe.closed.get().is_some_and(|f| Arc::ptr_eq(f, flag)))
+        .map_or(0, |probe| probe.key.0)
+}
+
+fn cr2_pause(id: usize, p: u8, after: bool) -> Option<Arc<PauseInner>> {
+    let probe = cr2_target(id)?;
+    if p == 6 && !after {
+        probe.verified.store(true, Ordering::SeqCst);
+    }
+    if probe.key == (id, p, after) {
+        current_slot(slot(&CR2_SLOT))
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn cr2_hit(id: usize, p: u8, after: bool) {
+    if let Some(gate) = cr2_pause(id, p, after) {
+        gate.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn cr2_hit_sync(id: usize, p: u8, after: bool) {
+    if let Some(gate) = cr2_pause(id, p, after) {
+        gate.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn cr2_detect(id: usize) {
+    if let Some(probe) = cr2_target(id) {
+        let _ = probe.detected.set(std::time::Instant::now());
+    }
+}
+
+pub(crate) fn cr2_end(id: usize) {
+    if let Some(probe) = cr2_target(id) {
+        let _ = probe.ended.set(std::time::Instant::now());
+    }
+}
+
+pub(crate) fn cr2_verified(id: usize) -> bool {
+    cr2_target(id).unwrap().verified.load(Ordering::SeqCst)
+}
+
+pub(crate) fn cr2_detected(id: usize) -> Option<std::time::Instant> {
+    cr2_target(id)?.detected.get().copied()
+}
+
+pub(crate) fn cr2_member_at(id: usize) -> std::time::Instant {
+    *cr2_target(id).unwrap().member.get().unwrap()
+}
+
+pub(crate) fn cr2_writer_at(id: usize) -> std::time::Instant {
+    *cr2_target(id).unwrap().writer.get().unwrap()
+}
+
+pub(crate) fn cr2_ended(id: usize) -> Option<std::time::Instant> {
+    cr2_target(id)?.ended.get().copied()
 }

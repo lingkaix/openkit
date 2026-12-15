@@ -128,7 +128,6 @@ struct Binding {
 
 /// Mutex scope is only observation-state access, never OS measurement or await.
 struct Current {
-    alive: bool,
     version: u64,
     binding: Option<Binding>,
     active: Option<Arc<AtomicBool>>,
@@ -147,6 +146,9 @@ pub struct InspectionState {
     epoch: String,
     coordinator: ProcessStamp,
     gateway: ProcessStamp,
+    /// Lock-free liveness flag (R2-4 CR2 Rule 8): `close()` stores `false` first without ever
+    /// blocking on `self.current.lock()`.
+    alive: AtomicBool,
     current: Mutex<Current>,
     readiness_inventory: watch::Sender<ReadinessInventory>,
 }
@@ -164,8 +166,8 @@ impl InspectionState {
             epoch,
             coordinator,
             gateway,
+            alive: AtomicBool::new(true),
             current: Mutex::new(Current {
-                alive: true,
                 version: 0,
                 binding: None,
                 active: None,
@@ -200,35 +202,36 @@ impl InspectionState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&self) {
         if let Ok(mut current) = self.current.lock() {
-            Self::advance(&mut current);
+            Self::advance(&mut current, &self.alive);
         }
     }
 
-    /// Permanently closes this owner before fencing or teardown.
+    /// Permanently closes this owner lock-free before fencing or teardown (R2-4 CR2 Rule 8).
+    /// Stores `alive = false` without taking any lock; all readers check `alive`.
     pub fn close(&self) {
-        if let Ok(mut current) = self.current.lock() {
-            Self::advance(&mut current);
-            current.alive = false;
-        }
+        self.alive.store(false, Ordering::SeqCst);
     }
 
     /// Prevents ABA and refuses a theoretical observation-version overflow.
-    fn advance(current: &mut Current) {
+    fn advance(current: &mut Current, alive: &AtomicBool) {
         current.binding = None;
         current.active = None;
         match current.version.checked_add(1) {
             Some(version) => current.version = version,
-            None => current.alive = false,
+            None => alive.store(false, Ordering::SeqCst),
         }
     }
 
     /// Captures the current connection without allowing measurement to own it.
     fn snapshot(&self) -> Result<(u64, Binding), Failure> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(Failure::ConnectionUnavailable);
+        }
         let current = self
             .current
             .lock()
             .map_err(|_| Failure::ConnectionUnavailable)?;
-        if !current.alive
+        if !self.alive.load(Ordering::SeqCst)
             || current
                 .active
                 .as_ref()
@@ -266,9 +269,17 @@ pub struct ConnectionObservation {
 impl ConnectionObservation {
     /// Starts a non-ready attempt; only the native readiness ACK can admit it.
     pub fn new(state: Arc<InspectionState>) -> Self {
-        let active = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(AtomicBool::new(state.alive.load(Ordering::SeqCst)));
+        Self::new_with_active(state, active)
+    }
+
+    /// Starts a non-ready attempt bound to a pre-allocated lock-free liveness flag (R2-4 CR2).
+    pub fn new_with_active(state: Arc<InspectionState>, active: Arc<AtomicBool>) -> Self {
+        if !state.alive.load(Ordering::SeqCst) {
+            active.store(false, Ordering::Release);
+        }
         let version = state.current.lock().ok().map(|mut current| {
-            InspectionState::advance(&mut current);
+            InspectionState::advance(&mut current, &state.alive);
             current.active = Some(Arc::clone(&active));
             current.version
         });
@@ -288,11 +299,11 @@ impl ConnectionObservation {
 
     /// A transport that ended before readiness cannot republish a stale binding.
     pub fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
-        if !self.active.load(Ordering::Acquire) {
+        if !self.state.alive.load(Ordering::SeqCst) || !self.active.load(Ordering::Acquire) {
             return;
         }
         if let Ok(mut current) = self.state.current.lock()
-            && current.alive
+            && self.state.alive.load(Ordering::SeqCst)
             && self.version == Some(current.version)
             && self.active.load(Ordering::Acquire)
             && !identity.is_empty()
@@ -300,8 +311,8 @@ impl ConnectionObservation {
             && generation > 0
             && generation <= 9_007_199_254_740_991
         {
-            InspectionState::advance(&mut current);
-            if current.alive {
+            InspectionState::advance(&mut current, &self.state.alive);
+            if self.state.alive.load(Ordering::SeqCst) && self.active.load(Ordering::Acquire) {
                 current.binding = Some(Binding {
                     identity: identity.into(),
                     deployment: deployment.into(),
@@ -504,11 +515,14 @@ async fn write_reply(
             .map_err(|_| Failure::MeasurementUnavailable)?;
         let guard = match current {
             Some((state, version)) => {
+                if !state.alive.load(Ordering::SeqCst) {
+                    return Err(Failure::ConnectionUnavailable);
+                }
                 let guard = state
                     .current
                     .lock()
                     .map_err(|_| Failure::ConnectionUnavailable)?;
-                if !guard.alive
+                if !state.alive.load(Ordering::SeqCst)
                     || guard.binding.is_none()
                     || guard.version != version
                     || guard
