@@ -7199,23 +7199,38 @@ function maintainDatabase(
           sendMaintainReply(failure(request.id, !decided.won ? 'precondition' : 'busy'));
           return;
         }
-        enforceWorkspaceLifecycleInTxHelper(
-          owner,
-          request,
-          (dataRoot, workspaceId) => {
-            const corePath = coreDbPath(dataRoot);
-            if (!existsSync(corePath)) return undefined;
-            const core = openCurrentPeerRead(corePath);
-            try {
-              return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
-            } finally {
-              core.close();
+        try {
+          enforceWorkspaceLifecycleInTxHelper(
+            owner,
+            request,
+            (dataRoot, workspaceId) => {
+              const corePath = coreDbPath(dataRoot);
+              if (!existsSync(corePath)) return undefined;
+              const core = openCurrentPeerRead(corePath);
+              try {
+                return readWorkspaceLifecycle(core.sqlite, workspaceId)?.state;
+              } finally {
+                core.close();
+              }
+            },
+            () => {
+              throw new PreconditionError();
             }
-          },
-          () => {
+          );
+          if (request.truncate && owner.scopeDb?.scope !== 'workspace') {
             throw new PreconditionError();
           }
-        );
+        } catch (error) {
+          sealDecisionFinal(v101.decisionCell, 'DECIDING', 'NOT_COMMITTED');
+          v101.decisionState = 'NOT_COMMITTED';
+          v101.productWritten = false;
+          v101.auditWritten = false;
+          const code = failureCode(error, [request.id]);
+          sendMaintainReply(
+            failure(request.id, code === 'sql-failed' ? 'unavailable' : code, 'not-committed')
+          );
+          return;
+        }
         if (request.truncate) {
           if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
           workLifecycleOwner.drainWorkspaceAgents(owner.sqlite, owner.scopeDb.workspaceId);
