@@ -1,12 +1,11 @@
 import type { Item } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+
 import { boundedJsonText } from '../bounded-read-text.js';
 import type { FsStore } from '../lib/store.js';
 import { projectOperationError } from '../operation-error.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+
 import type { CoreDb } from '../storage/db.js';
 import {
   StoredTaskSteerDispositionV1ReaderSchema,
@@ -41,7 +40,13 @@ export function readTaskSteerState(
   workspaceId: string,
   threadId: string,
   item: Item,
-  live: { readonly coreDb?: CoreDb | undefined; readonly inputHash?: string | undefined } = {}
+  live: {
+    readonly coreDb?: CoreDb | undefined;
+    readonly inputHash?: string | undefined;
+    readonly evidence?:
+      | import('../storage/core-write-reads.js').CoreWriteReadQueryMap['nanohost.steer-evidence']['result']
+      | undefined;
+  } = {}
 ) {
   if (
     item.type !== 'user-message' ||
@@ -65,37 +70,9 @@ export function readTaskSteerState(
     // A retained queued/dispatched row alone cannot advertise Sending after Core restart.
     if (live.coreDb && live.inputHash === hash) {
       try {
-        const observed = getControlStoreWorkerClient().readAdmittedNanoHost(
-          live.coreDb.dataRoot,
-          (sqlite) =>
-            drizzle(
-              sqlite
-            ).get(sql`SELECT h.schema_version AS version,h.operation,h.operation_state AS state,
-          h.command_body_json AS command,h.result_json AS result,
-          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.launch_id AS session,
-          b.next_turn_sequence AS sequence
-          FROM harness_residency b
-          JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-          JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
-          WHERE b.workspace_id=${workspaceId} AND b.thread_id=${threadId} AND b.occupied_turn_id=${item.turnId} AND b.occupied_turn_id IS NOT NULL
-            AND t.ready=1 AND t.fresh_empty=1 AND t.predecessor_fenced=1
-            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`) as
-              | {
-                  version: number;
-                  operation: string;
-                  state: string;
-                  command: string;
-                  result: string | null;
-                  attempt: string;
-                  binding: string;
-                  session: string;
-                  sequence: number;
-                }
-              | undefined
-        );
-        if (observed.state !== 'ready') return unknown;
-        const row = observed.value;
+        const rows = live.evidence?.filter((row) => row.turnId === item.turnId);
+        if (rows?.length !== 1) return unknown;
+        const row = rows[0];
         if (
           row?.version === 1 &&
           row.operation === 'turn.steer' &&

@@ -1,5 +1,7 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   getNanoHostTransportTokenRecord,
   isNanoHostTransportIdentityActive,
@@ -15,6 +17,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
 import {
@@ -68,6 +71,33 @@ import {
 
 /** Only this worker can associate an owner query with an executable reader. */
 const ownerQueries = {
+  'nanohost.rejected-evidence': (sqlite: Database.Database, workspaceId: string) =>
+    listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId),
+  'nanohost.steer-evidence': (sqlite: Database.Database, workspaceId: string, threadId: string) =>
+    drizzle(
+      sqlite
+    ).all(sql`SELECT b.occupied_turn_id AS turnId, h.schema_version AS version,h.operation,h.operation_state AS state,
+          h.command_body_json AS command,h.result_json AS result,
+          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.launch_id AS session,
+          b.next_turn_sequence AS sequence
+          FROM harness_residency b
+          JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
+          JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
+          WHERE b.workspace_id=${workspaceId} AND b.thread_id=${threadId} AND h.operation='turn.steer' AND b.occupied_turn_id IS NOT NULL
+            AND t.ready=1 AND t.fresh_empty=1 AND t.predecessor_fenced=1
+            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`) as {
+      turnId: string;
+      version: number;
+      operation: string;
+      state: string;
+      command: string;
+      result: string | null;
+      attempt: string;
+      binding: string;
+      session: string;
+      sequence: number;
+    }[],
   'communication.binding': readCommunicationBinding,
   'communication.account': readCommunicationBindingForAccount,
   'communication.challenge-user': readPairingChallengeUser,
