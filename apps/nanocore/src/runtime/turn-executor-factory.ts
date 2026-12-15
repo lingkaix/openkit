@@ -7787,55 +7787,43 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     input: Parameters<NonNullable<WorkerGovernanceBackend['revokeCredentialBinding']>>[0]
   ): Promise<{ state: 'removed' | 'unknown'; fenceRef: string | null }> {
     if (this.nanoHostOwner?.state === 'unavailable') return this.unavailableNanoHostRuntime();
+    const correlation = inputCorrelation(input);
+    const request = {
+      backendId: this.id,
+      correlationHash: commandInputHash(correlation),
+      declarationId: input.declarationId,
+      planId: input.planId,
+      receiptId: input.receiptId,
+    };
+    const session = correlation.inputRef ? this.sessions.get(correlation.inputRef) : undefined;
     const anchor = await this.observations.snapshot('nanohost.backend-session', {
-      attemptId: input.attemptId,
+      attemptId: correlation.attemptId,
     });
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.attemptId);
-    if (
-      attempt.backendId !== this.id ||
-      commandInputHash(schedulerExecutionCorrelation(attempt)) !==
-        commandInputHash(inputCorrelation(input)) ||
-      !anchor ||
-      anchor.packageSnapshotId !== input.inputRef ||
-      anchor.launchId !== attempt.launchId ||
-      anchor.workspaceId !== attempt.workspaceId ||
-      anchor.threadId !== attempt.threadId
-    )
+    if (!anchor || anchor.packageSnapshotId !== correlation.inputRef)
       throw new Error('Credential revocation has no exact placement authority.');
-    const session = this.sessions.get(input.inputRef!);
-    const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
-    let environmentPackage: AgentEnvironmentPackage;
-    try {
-      environmentPackage =
-        session?.environmentPackage ??
-        requireAgentEnvironmentPackageSnapshot(db, attempt.workspaceId, input.inputRef!).snapshot;
-    } finally {
-      db.sqlite.close();
-    }
-    const declaration = environmentPackage.credentials.declarations.find(
-      (value) => value.id === input.declarationId
-    );
-    const plan = getVaultInjectionPlan(this.coreDb, input.planId);
-    const receipt = getVaultInjectionReceipt(this.coreDb, input.receiptId);
+    const declaration = await this.observations.snapshot('nanohost.core-workspace-revocation', [
+      anchor.workspaceId,
+      anchor,
+      request,
+    ]);
     if (
-      (session && session.attemptId !== input.attemptId) ||
-      !declaration ||
-      (declaration.visibility !== 'runtime-file' &&
-        declaration.visibility !== 'sandbox-provider') ||
-      !plan ||
-      plan.grantId !== declaration.vaultGrantId ||
-      (declaration.visibility === 'runtime-file'
-        ? plan.targetPath !== declaration.targetPath
-        : plan.injectionVisibility !== 'backend-provider' ||
-          plan.targetEnvVarName !== declaration.provider.credentialKey) ||
-      receipt?.planId !== plan.planId ||
-      receipt.launchId !== attempt.launchId
+      this.sessions.get(anchor.packageSnapshotId) !== session ||
+      (session &&
+        (session.attemptId !== correlation.attemptId ||
+          !isDeepStrictEqual(
+            session.environmentPackage.credentials.declarations.find(
+              (value) => value.id === request.declarationId
+            ),
+            declaration
+          )))
     )
       throw new Error('Credential revocation contradicts its exact binding.');
     await drainNanoHostSandboxAdmission(this.harnessWriter(), {
       sandboxBindingRef: anchor.sandboxBindingRef,
       originPhysicalEpoch: anchor.originPhysicalEpoch,
     });
+    if (this.sessions.get(anchor.packageSnapshotId) !== session)
+      throw new Error('Credential revocation lost its original session.');
     await this.cleanupSession(session?.identity ?? this.durableBackendSessionIdentity(anchor), {
       failedCloseout: true,
       wholeSandbox: true,
@@ -8401,34 +8389,35 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     signal?: AbortSignal
   ): Promise<void> {
     signal?.throwIfAborted();
-    const final = await this.readAcceptedFinal(lineage);
+    const { launchId, packageSnapshotId, requestId, workspaceId, threadId, turnId } = lineage;
+    const session = this.requireSession(packageSnapshotId);
+    const original = [...values];
+    const admitted = await this.observations.snapshot('nanohost.core-helper-comparison', [
+      { launchId, packageSnapshotId, requestId, workspaceId, threadId, turnId },
+      receiptId,
+    ]);
     signal?.throwIfAborted();
-    const session = this.requireSession(lineage.packageSnapshotId);
     const scope = session.environmentPackage.scope;
     const resident = session.sharedHarness.bindings.get(scope.launchId);
     const comparison = session.runtimeCredentialValues;
-    const receipt = getVaultInjectionReceipt(this.coreDb, receiptId);
     if (
+      !admitted ||
+      this.sessions.get(packageSnapshotId) !== session ||
       !comparison ||
       !resident ||
-      values.length === 0 ||
-      session.environmentPackage.snapshotId !== lineage.packageSnapshotId ||
-      scope.launchId !== lineage.launchId ||
-      scope.threadId !== lineage.threadId ||
-      scope.workspaceId !== lineage.workspaceId ||
-      scope.turnId !== lineage.turnId ||
-      final ||
-      !receipt ||
-      receipt.launchId !== scope.launchId ||
-      !receipt.backendSummary.startsWith('credential-helper:') ||
-      !receipt.backendSummary.endsWith(':get-produced')
+      original.length === 0 ||
+      session.environmentPackage.snapshotId !== packageSnapshotId ||
+      scope.launchId !== launchId ||
+      scope.threadId !== threadId ||
+      scope.workspaceId !== workspaceId ||
+      scope.turnId !== turnId
     ) {
       throw new Error('Credential comparison owner is unavailable.');
     }
     // Fresh repeated uses still audit/resolve; only duplicate comparison strings are coalesced.
     const known = new Set(Object.values(comparison));
     const additions: Record<string, string> = {};
-    for (const [index, value] of values.entries()) {
+    for (const [index, value] of original.entries()) {
       if (known.has(value)) continue;
       known.add(value);
       additions[credentialComparisonKey('helper', `${receiptId}:${index}`)] = value;

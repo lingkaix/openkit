@@ -1814,6 +1814,20 @@ const pairedQueries = {
     });
   },
   'nanohost.core-provenance': harnessProvenance,
+  'nanohost.core-helper-comparison': (
+    { core, sqlite }: NativeCorePair,
+    lineage: WorkerControlLineage,
+    receiptId: string
+  ) => {
+    if (getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)) return false;
+    const receipt = getVaultInjectionReceipt(core, receiptId);
+    return (
+      !!receipt &&
+      receipt.launchId === lineage.launchId &&
+      receipt.backendSummary.startsWith('credential-helper:') &&
+      receipt.backendSummary.endsWith(':get-produced')
+    );
+  },
   'nanohost.core-closing-owner': (
     { core, sqlite }: NativeCorePair,
     backendId: string,
@@ -2946,6 +2960,57 @@ const membershipQueries = {
 };
 const workspaceQueries = {
   ...membershipQueries,
+  'nanohost.core-workspace-revocation': (
+    { core, sqlite, workspaceDb }: WorkspaceEvidence,
+    workspaceId: string,
+    anchor: WorkerBackendSessionRecord,
+    input: {
+      backendId: string;
+      correlationHash: string;
+      declarationId: string;
+      planId: string;
+      receiptId: string;
+    }
+  ) => {
+    const attempt = requireSchedulerExecutionAttempt(core, anchor.attemptId);
+    if (
+      attempt.backendId !== input.backendId ||
+      commandInputHash(schedulerExecutionCorrelation(attempt)) !== input.correlationHash ||
+      !isDeepStrictEqual(anchor, getWorkerBackendSession({ sqlite }, anchor.attemptId)) ||
+      anchor.packageSnapshotId !== attempt.inputRef ||
+      anchor.launchId !== attempt.launchId ||
+      workspaceId !== attempt.workspaceId ||
+      anchor.workspaceId !== workspaceId ||
+      anchor.threadId !== attempt.threadId
+    )
+      throw new Error('Credential revocation has no exact placement authority.');
+    // Withdrawal needs the original binding, not a fresh grant that may already be revoked.
+    const { snapshot } = requireAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      workspaceId,
+      anchor.packageSnapshotId
+    );
+    const declaration = snapshot.credentials.declarations.find(
+      (value) => value.id === input.declarationId
+    );
+    const plan = getVaultInjectionPlan(core, input.planId);
+    const receipt = getVaultInjectionReceipt(core, input.receiptId);
+    if (
+      !declaration ||
+      (declaration.visibility !== 'runtime-file' &&
+        declaration.visibility !== 'sandbox-provider') ||
+      !plan ||
+      plan.grantId !== declaration.vaultGrantId ||
+      (declaration.visibility === 'runtime-file'
+        ? plan.targetPath !== declaration.targetPath
+        : plan.injectionVisibility !== 'backend-provider' ||
+          plan.targetEnvVarName !== declaration.provider.credentialKey) ||
+      receipt?.planId !== plan.planId ||
+      receipt.launchId !== attempt.launchId
+    )
+      throw new Error('Credential revocation contradicts its exact binding.');
+    return declaration;
+  },
   'nanohost.core-workspace-unknown-image': (
     { core, sqlite, workspaceDb }: WorkspaceEvidence,
     workspaceId: string,
