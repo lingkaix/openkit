@@ -828,7 +828,7 @@ async function exercise(mode: Mode) {
         }),
       ]);
       active();
-      expect(control.nativeHeld?.message.status).toBe('ok');
+      expect(controlWorkerReply(control.nativeHeld?.message)?.status).toBe('ok');
       expect(readState).toBe('pending');
       releaseCore(control); // Distinct scenario: ACK remains held while capture progresses.
       await beforeCaptureEnds(
@@ -876,7 +876,7 @@ async function exercise(mode: Mode) {
       const secondOpen = requests(otherDatabase, 'open');
       expect(secondOpen).toHaveLength(1);
       expect(secondOpen[0]!.seq).toBeGreaterThan(pin!.seq);
-      facts.heldOriginalNativeReply = control.nativeHeld!.message;
+      facts.heldOriginalNativeReply = controlWorkerReply(control.nativeHeld!.message);
     }
     const captured = await capture;
     active();

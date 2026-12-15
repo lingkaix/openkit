@@ -699,7 +699,7 @@ beforeEach(async () => {
 });
 
 /** Returns the fixed persistent-image facts used by NanoHost materialization fixtures. */
-function nanoHostImageInspection(request: NanoHostSessionEffectRequest) {
+function nanoHostImageInspection(request: Pick<NanoHostSessionEffectRequest, 'input'>) {
   return {
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     digest: request.input.imageDigest,
@@ -3990,7 +3990,8 @@ describe('createConfiguredTurnExecutor', () => {
     const coreDb = await createFactoryCoreDb();
     // A production placement carries the Data Root layout marker's deployment (the Epoch fence reserves it).
     const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
-    const effect = vi.fn(async () => ({}));
+    const inspection = nanoHostImageInspection({ input: { imageDigest: `sha256:${'d'.repeat(64)}` } });
+    const effect = vi.fn(async () => inspection);
     const sessionDispatch = withModeledObjectExchange({
       effect,
       async poll() {
@@ -4103,7 +4104,7 @@ describe('createConfiguredTurnExecutor', () => {
         backend.effect(identity, testEntityId('attempt', 'lease_epoch_race'), 'image.inspect', {
           imageDigest: `sha256:${'d'.repeat(64)}`,
         })
-      ).resolves.toEqual({});
+      ).resolves.toEqual(inspection);
       const replacement = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
         deploymentId: identity.deploymentId,
         identityId: 'identity_epoch_race',
