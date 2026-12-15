@@ -50,6 +50,7 @@ import {
   type StoredNanoHostDesiredObject,
   type StoredSettlementMeta,
   serializeStoredSettlementMeta,
+  serializeStoredSettlementMetaForDb,
 } from './nanohost-desired-objects-codecs.js';
 import {
   hostDesiredObjects,
@@ -737,7 +738,7 @@ function applyDesiredObjectDecisionInTx(
 
   for (const op of decision.objectOps) {
     const rec = op.record;
-    const serializedMeta = serializeStoredSettlementMeta(rec.meta);
+    const serializedMeta = serializeStoredSettlementMetaForDb(rec.meta);
     const settlementMetaJson = serializedMeta !== null ? canonicalJsonText(serializedMeta) : null;
     const lastStatusJson = rec.lastStatus !== null ? canonicalJsonText(rec.lastStatus) : null;
     if (op.kind === 'insert') {

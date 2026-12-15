@@ -2215,22 +2215,41 @@ function decideApplySync(
         const isPrepared = existing.meta.metaKind === 'image-prepared';
         if (isPrepared && existing.meta.metaKind === 'image-prepared') {
           const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
-          const projection: Record<string, unknown> = {
-            operation: existing.meta.operation,
-            authoredArtifactId: existing.meta.authoredArtifactId,
-            authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-            authoredContentDigest: existing.meta.authoredContentDigest,
-            inputDigest: existing.meta.inputDigest,
-            requestId: existing.objectId,
-            resultDigest: digest,
-            ...(existing.meta.originalExecutionRef !== null
-              ? { originalExecutionRef: existing.meta.originalExecutionRef }
-              : {}),
-            ...(fact.acquisitionDecisionDigest !== null
-              ? { acquisitionDecisionDigest: fact.acquisitionDecisionDigest }
-              : {}),
-          };
           if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
+            const hasRef = existing.meta.originalExecutionRef !== null;
+            const hasDigest = fact.acquisitionDecisionDigest !== null;
+            if (hasRef !== hasDigest) {
+              return refusedOutput(
+                state,
+                'protocol_fault',
+                'nanohost_object_protocol_fault',
+                `Prepared image ${existing.objectId} handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
+              );
+            }
+            const projection: Record<string, unknown> =
+              existing.meta.originalExecutionRef !== null && fact.acquisitionDecisionDigest !== null
+                ? {
+                    operation: existing.meta.operation,
+                    authoredArtifactId: existing.meta.authoredArtifactId,
+                    authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                    authoredContentDigest: existing.meta.authoredContentDigest,
+                    inputDigest: existing.meta.inputDigest,
+                    requestId: existing.objectId,
+                    resultDigest: digest,
+                    originalExecutionRef: existing.meta.originalExecutionRef,
+                    acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
+                  }
+                : {
+                    operation: existing.meta.operation,
+                    authoredArtifactId: existing.meta.authoredArtifactId,
+                    authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                    authoredContentDigest: existing.meta.authoredContentDigest,
+                    inputDigest: existing.meta.inputDigest,
+                    requestId: existing.objectId,
+                    resultDigest: digest,
+                    originalExecutionRef: null,
+                    acquisitionDecisionDigest: null,
+                  };
             outboxOps.push({
               kind: 'insert',
               handoffId,
@@ -2515,22 +2534,41 @@ function decideApplySync(
       let nextHandoff = existing.handoff;
       if (existing.kind === 'image' && existing.meta.metaKind === 'image-prepared') {
         const handoffId = `${state.targetId}:${existing.objectId}:image-prepared`;
-        const projection: Record<string, unknown> = {
-          operation: existing.meta.operation,
-          authoredArtifactId: existing.meta.authoredArtifactId,
-          authoredArtifactVersion: existing.meta.authoredArtifactVersion,
-          authoredContentDigest: existing.meta.authoredContentDigest,
-          inputDigest: existing.meta.inputDigest,
-          requestId: existing.objectId,
-          resultDigest: 'failure:effect_failed',
-          ...(existing.meta.originalExecutionRef !== null
-            ? { originalExecutionRef: existing.meta.originalExecutionRef }
-            : {}),
-          ...(fact.acquisitionDecisionDigest !== null
-            ? { acquisitionDecisionDigest: fact.acquisitionDecisionDigest }
-            : {}),
-        };
         if (!existingPendingOutboxById.has(handoffId) && existing.handoff.state !== 'completed') {
+          const hasRef = existing.meta.originalExecutionRef !== null;
+          const hasDigest = fact.acquisitionDecisionDigest !== null;
+          if (hasRef !== hasDigest) {
+            return refusedOutput(
+              state,
+              'protocol_fault',
+              'nanohost_object_protocol_fault',
+              `Prepared image ${existing.objectId} failure handoff binding pair (originalExecutionRef, acquisitionDecisionDigest) is half-present.`
+            );
+          }
+          const projection: Record<string, unknown> =
+            existing.meta.originalExecutionRef !== null && fact.acquisitionDecisionDigest !== null
+              ? {
+                  operation: existing.meta.operation,
+                  authoredArtifactId: existing.meta.authoredArtifactId,
+                  authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                  authoredContentDigest: existing.meta.authoredContentDigest,
+                  inputDigest: existing.meta.inputDigest,
+                  requestId: existing.objectId,
+                  resultDigest: 'failure:effect_failed',
+                  originalExecutionRef: existing.meta.originalExecutionRef,
+                  acquisitionDecisionDigest: fact.acquisitionDecisionDigest,
+                }
+              : {
+                  operation: existing.meta.operation,
+                  authoredArtifactId: existing.meta.authoredArtifactId,
+                  authoredArtifactVersion: existing.meta.authoredArtifactVersion,
+                  authoredContentDigest: existing.meta.authoredContentDigest,
+                  inputDigest: existing.meta.inputDigest,
+                  requestId: existing.objectId,
+                  resultDigest: 'failure:effect_failed',
+                  originalExecutionRef: null,
+                  acquisitionDecisionDigest: null,
+                };
           outboxOps.push({
             kind: 'insert',
             handoffId,
