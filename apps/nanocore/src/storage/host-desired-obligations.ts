@@ -197,6 +197,7 @@ export interface CoreHostJournalWriters {
     workspaceId: string
   ) => { readonly state: string } | null | undefined;
   readonly readAuthoritativeTargetEpoch?: (targetId: string) => string | null | undefined;
+  readonly readAuthoritativeReadyFacts?: HostDesiredSyncObligationHooks['readAuthoritativeReadyFacts'];
   readonly verifyNativeHandoffReceipt?: HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt'];
 }
 
@@ -958,6 +959,13 @@ export function createCoreHostObligationHooks(
       ? {
           readAuthoritativeTargetEpoch(targetId: string) {
             return writers.readAuthoritativeTargetEpoch!(targetId);
+          },
+        }
+      : {}),
+    ...(writers.readAuthoritativeReadyFacts
+      ? {
+          readAuthoritativeReadyFacts(targetId: string) {
+            return writers.readAuthoritativeReadyFacts!(targetId);
           },
         }
       : {}),

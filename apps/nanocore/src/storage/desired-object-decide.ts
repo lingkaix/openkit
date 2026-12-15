@@ -198,6 +198,7 @@ export type DesiredObjectDecideEvent =
       readonly appliedDesiredRevision: number;
       readonly status: HostObjectStatus | null;
       readonly requiresPreparedImageHandoff: boolean;
+      readonly acquisitionDecisionDigest?: string | undefined;
       readonly awaitsAttachedStorageDelete?: boolean | undefined;
       readonly sandboxStopHandoffDigest?: string | undefined;
       readonly sandboxStopHandoffProjection?: Readonly<Record<string, unknown>> | undefined;
@@ -273,6 +274,7 @@ interface DesiredHandoffStart {
   readonly handoffKind: DesiredHandoffKind;
   readonly originalKey: string;
   readonly resultDigest: string;
+  readonly acquisitionDecisionDigest?: string | undefined;
   readonly projection?: Readonly<Record<string, unknown>> | undefined;
 }
 
@@ -452,7 +454,8 @@ function computeSettlementMeta(
   baseMeta: Readonly<Record<string, unknown>> | null | undefined,
   patch: Readonly<Record<string, unknown>> | null | undefined,
   nextObject: DesiredObjectRecordState,
-  refusalEpoch: string | null
+  refusalEpoch: string | null,
+  acquisitionDecisionDigest?: string | undefined
 ): Record<string, unknown> | null {
   const next: Record<string, unknown> = baseMeta ? { ...baseMeta } : {};
   if (patch) {
@@ -484,15 +487,16 @@ function computeSettlementMeta(
     const prevPending = isPlainObject(baseMeta?.pendingNativeHandoff)
       ? baseMeta.pendingNativeHandoff
       : null;
-    const prevDigest =
-      typeof prevPending?.acquisitionDecisionDigest === 'string'
+    const digest =
+      acquisitionDecisionDigest ??
+      (typeof prevPending?.acquisitionDecisionDigest === 'string'
         ? prevPending.acquisitionDecisionDigest
-        : undefined;
+        : undefined);
     next.pendingNativeHandoff = {
       handoffKind: nextObject.handoff.handoffKind,
       originalKey: nextObject.handoff.originalKey,
       resultDigest: nextObject.handoff.resultDigest,
-      ...(prevDigest !== undefined ? { acquisitionDecisionDigest: prevDigest } : {}),
+      ...(digest !== undefined ? { acquisitionDecisionDigest: digest } : {}),
     };
   } else if (nextObject.handoff.state === 'completed') {
     next.completedNativeHandoff = {
@@ -549,7 +553,15 @@ function finalizeDecisionOutput(
     event.kind === 'sync-report'
       ? (event.refusalEpoch ?? raw.nextObject.originEpochId)
       : raw.nextObject.originEpochId || null;
-  const settlementMeta = computeSettlementMeta(baseMeta, patch, raw.nextObject, refusalEpoch);
+  const acquisitionDecisionDigest =
+    event.kind === 'sync-report' ? event.acquisitionDecisionDigest : undefined;
+  const settlementMeta = computeSettlementMeta(
+    baseMeta,
+    patch,
+    raw.nextObject,
+    refusalEpoch,
+    acquisitionDecisionDigest
+  );
   const nextObject: DesiredObjectRecordState = {
     ...raw.nextObject,
     settlementMeta,
@@ -580,6 +592,7 @@ function finalizeDecisionOutput(
             ...(metaRecord.originalExecutionRef !== undefined
               ? { originalExecutionRef: metaRecord.originalExecutionRef }
               : {}),
+            ...(acquisitionDecisionDigest !== undefined ? { acquisitionDecisionDigest } : {}),
           }
         : handoff.handoffKind === 'sandbox-runtime' &&
             event.kind === 'sync-report' &&
@@ -589,7 +602,13 @@ function finalizeDecisionOutput(
               originalKey: handoff.originalKey,
               resultDigest: handoff.resultDigest,
             };
-    return { ...handoff, projection };
+    return {
+      ...handoff,
+      ...(handoff.handoffKind === 'image-prepared' && acquisitionDecisionDigest !== undefined
+        ? { acquisitionDecisionDigest }
+        : {}),
+      projection,
+    };
   });
   const handoffsToComplete: DesiredHandoffCompletion[] =
     event.kind === 'complete-handoff' &&
@@ -704,9 +723,9 @@ function decideDesiredObjectTransitionCore(
         }
       }
       const resolvedOriginEpoch =
+        event.originEpochId ??
         state.authoritativeReady?.physicalEpoch ??
         state.authoritativeEpoch ??
-        event.originEpochId ??
         '';
       if (state.kind === 'sandbox') {
         if (!event.incarnationId || !event.createRequestId) {

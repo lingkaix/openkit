@@ -28,6 +28,7 @@ import {
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type DesiredAllocationTransition,
+  type DesiredAuthoritativeReadyContext,
   type DesiredBoundObligation,
   type DesiredHandoffState,
   type DesiredObjectDecideEvent,
@@ -118,6 +119,10 @@ export interface HostDesiredSyncObligationHooks {
   }): { readonly withdrawn: boolean; readonly want: 'run' | 'absent' | 'forget' | null };
   /** Reads the authoritative Ready physical Epoch for `targetId` from Native storage (S5 / B08). */
   readAuthoritativeTargetEpoch?(targetId: string): string | null | undefined;
+  /** B-1: Reads full authoritative Ready session facts from Native storage inside the worker tx (no synthetic Ready). */
+  readAuthoritativeReadyFacts?(
+    targetId: string
+  ): DesiredAuthoritativeReadyContext | null | undefined;
   /** Verifies that a matching committed Native handoff receipt exists before `complete-handoff` forgets (WB3 / DB07). */
   verifyNativeHandoffReceipt?(input: {
     readonly targetId: string;
@@ -225,6 +230,7 @@ interface ValidatedDesiredAdmission {
   readonly specDigest: string;
   readonly resolvedOriginEpochId: string | null;
   readonly authoritativeEpoch: string | null | undefined;
+  readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
   readonly cleanedMeta: Record<string, unknown> | null;
   readonly requiresPreparedImageHandoff: boolean;
   readonly sandboxAllocation: { readonly executionId: string; readonly stepId: string } | null;
@@ -341,6 +347,7 @@ function loadDesiredObjectDecisionState(input: {
   readonly kind: 'image' | 'sandbox' | 'storage' | 'transfer';
   readonly currentRevision: number;
   readonly existing: typeof hostDesiredObjects.$inferSelect | null;
+  readonly authoritativeReady?: DesiredAuthoritativeReadyContext | null | undefined;
   readonly authoritativeEpoch?: string | null | undefined;
   readonly obligationHooks?: HostDesiredSyncObligationHooks | undefined;
 }): DesiredObjectDecisionState {
@@ -350,6 +357,7 @@ function loadDesiredObjectDecisionState(input: {
     kind,
     currentRevision,
     existing,
+    authoritativeReady,
     authoritativeEpoch,
     obligationHooks,
   } = input;
@@ -360,7 +368,7 @@ function loadDesiredObjectDecisionState(input: {
       kind,
       currentRevision,
       existing: null,
-      authoritativeReady: null,
+      authoritativeReady: authoritativeReady ?? null,
       authoritativeEpoch,
     };
   }
@@ -538,23 +546,20 @@ function loadDesiredObjectDecisionState(input: {
     kind,
     currentRevision,
     existing: recordState,
-    authoritativeReady: null,
+    authoritativeReady: authoritativeReady ?? null,
     authoritativeEpoch,
   };
 }
 
 /**
  * B-1 / B-3: SOLE persistence function for `host_desired_objects` in the entire codebase.
- * Consumes ONLY `DesiredObjectDecideOutput` (no `context`, `values`, `patch`, closure, or extra `want`).
+ * Consumes ONLY `(orm, decision)` — zero `context`, zero `obligationHooks`, zero `patch` or `values`.
  */
 function applyDesiredObjectDecisionInTx(
   orm: ReturnType<typeof drizzle>,
-  decision: DesiredObjectDecideOutput,
-  obligationHooks?: HostDesiredSyncObligationHooks
+  decision: DesiredObjectDecideOutput
 ): {
   readonly mutated: boolean;
-  readonly coreSettled: boolean;
-  readonly acquisitionDecisionDigest?: string | undefined;
   readonly startedHandoffs: ReadonlyArray<{
     readonly objectId: string;
     readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
@@ -564,63 +569,10 @@ function applyDesiredObjectDecisionInTx(
   }>;
 } {
   if (decision.disposition !== 'mutated' || decision.nextObject === null) {
-    return { mutated: false, coreSettled: false, startedHandoffs: [] };
+    return { mutated: false, startedHandoffs: [] };
   }
   const next = decision.nextObject;
-  let coreSettled = false;
-  let acquisitionDecisionDigest: string | undefined;
-
-  // Execute decision-driven step transitions in the same transaction.
-  for (const transition of decision.stepTransitions) {
-    const res = obligationHooks?.applyStepTransition?.({
-      objectId: next.objectId,
-      targetId: next.targetId,
-      kind: next.kind,
-      spec: next.spec as Record<string, unknown>,
-      meta: next.settlementMeta ? { ...next.settlementMeta } : null,
-      transition,
-      observer: (transition.observer ?? null) as HostDesiredSyncObserver | null,
-      sanitizedStorageResult: transition.sanitizedStorageResult
-        ? { ...transition.sanitizedStorageResult }
-        : undefined,
-      observedAt: next.updatedAt,
-    });
-    if (res?.refusedReason) {
-      throw new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', res.refusedReason);
-    }
-    if (res?.settled) coreSettled = true;
-    if (res?.acquisitionDecisionDigest !== undefined) {
-      acquisitionDecisionDigest = res.acquisitionDecisionDigest;
-    }
-  }
-
-  // Execute decision-driven sandbox allocation transitions in the same transaction.
-  for (const allocation of decision.allocationTransitions) {
-    if (
-      obligationHooks?.applyAllocationTransition?.({
-        targetId: next.targetId,
-        incarnationId: next.objectId,
-        transition: allocation,
-      })
-    ) {
-      coreSettled = true;
-    }
-  }
-
-  const finalMeta: Record<string, unknown> | null = next.settlementMeta
-    ? { ...next.settlementMeta }
-    : null;
-  if (
-    acquisitionDecisionDigest !== undefined &&
-    finalMeta !== null &&
-    isPlainRecord(finalMeta.pendingNativeHandoff)
-  ) {
-    finalMeta.pendingNativeHandoff = {
-      ...finalMeta.pendingNativeHandoff,
-      acquisitionDecisionDigest,
-    };
-  }
-  const settlementMetaJson = finalMeta ? canonicalJsonText(finalMeta) : null;
+  const settlementMetaJson = next.settlementMeta ? canonicalJsonText(next.settlementMeta) : null;
 
   if (decision.persistenceOp === 'insert') {
     runExactChanges(
@@ -648,7 +600,7 @@ function applyDesiredObjectDecisionInTx(
         schemaVersion: 1,
       })
     );
-    return { mutated: true, coreSettled, acquisitionDecisionDigest, startedHandoffs: [] };
+    return { mutated: true, startedHandoffs: [] };
   }
 
   // Write any newly started handoffs into `host_native_handoff_outbox` strictly from `decision.handoffsToStart`.
@@ -665,9 +617,6 @@ function applyDesiredObjectDecisionInTx(
         originalKey: handoff.originalKey,
         resultDigest: handoff.resultDigest,
       }),
-      ...(handoff.handoffKind === 'image-prepared' && acquisitionDecisionDigest !== undefined
-        ? { acquisitionDecisionDigest }
-        : {}),
     };
     upsertNativeHandoffOutboxInTx(orm, {
       targetId: next.targetId,
@@ -683,7 +632,9 @@ function applyDesiredObjectDecisionInTx(
       handoffKind: handoff.handoffKind,
       originalKey: handoff.originalKey,
       resultDigest: handoff.resultDigest,
-      ...(acquisitionDecisionDigest !== undefined ? { acquisitionDecisionDigest } : {}),
+      ...(handoff.acquisitionDecisionDigest !== undefined
+        ? { acquisitionDecisionDigest: handoff.acquisitionDecisionDigest }
+        : {}),
     });
   }
 
@@ -732,7 +683,7 @@ function applyDesiredObjectDecisionInTx(
         )
       )
   );
-  return { mutated: true, coreSettled, acquisitionDecisionDigest, startedHandoffs };
+  return { mutated: true, startedHandoffs };
 }
 
 type DesiredBatchEntry =
@@ -757,7 +708,8 @@ type DesiredBatchEntry =
 /**
  * B-1: SOLE production driver calling `decideDesiredObjectTransition` and `applyDesiredObjectDecisionInTx`
  * (zero wrapper fan-out, zero second state channel). Computes decisions against the shared pre-batch
- * revision and persists each mutation strictly from `decision`.
+ * revision, persists desired/outbox rows strictly via `applyDesiredObjectDecisionInTx(orm, decision)`,
+ * and runs decision-emitted step/allocation journal transitions in the same SQLite transaction.
  */
 function commitDesiredObjectBatchInTx(
   orm: ReturnType<typeof drizzle>,
@@ -766,12 +718,22 @@ function commitDesiredObjectBatchInTx(
 ): ReadonlyArray<{
   readonly entry: DesiredBatchEntry;
   readonly decision: DesiredObjectDecideOutput;
-  readonly applied: ReturnType<typeof applyDesiredObjectDecisionInTx>;
+  readonly applied: {
+    readonly mutated: boolean;
+    readonly coreSettled: boolean;
+    readonly startedHandoffs: ReturnType<typeof applyDesiredObjectDecisionInTx>['startedHandoffs'];
+  };
 }> {
   const results: Array<{
     readonly entry: DesiredBatchEntry;
     readonly decision: DesiredObjectDecideOutput;
-    readonly applied: ReturnType<typeof applyDesiredObjectDecisionInTx>;
+    readonly applied: {
+      readonly mutated: boolean;
+      readonly coreSettled: boolean;
+      readonly startedHandoffs: ReturnType<
+        typeof applyDesiredObjectDecisionInTx
+      >['startedHandoffs'];
+    };
   }> = [];
   for (const entry of entries) {
     const decision = decideDesiredObjectTransition(entry.state, entry.event);
@@ -786,8 +748,53 @@ function commitDesiredObjectBatchInTx(
         decision.refusalError?.reason ?? 'Desired object transition refused.'
       );
     }
-    const applied = applyDesiredObjectDecisionInTx(orm, decision, obligationHooks);
-    results.push({ entry, decision, applied });
+    const baseApplied = applyDesiredObjectDecisionInTx(orm, decision);
+    let coreSettled = false;
+    if (baseApplied.mutated && decision.nextObject !== null) {
+      const next = decision.nextObject;
+      for (const transition of decision.stepTransitions) {
+        const res = obligationHooks?.applyStepTransition?.({
+          objectId: next.objectId,
+          targetId: next.targetId,
+          kind: next.kind,
+          spec: next.spec as Record<string, unknown>,
+          meta: next.settlementMeta ? { ...next.settlementMeta } : null,
+          transition,
+          observer: (transition.observer ?? null) as HostDesiredSyncObserver | null,
+          sanitizedStorageResult: transition.sanitizedStorageResult
+            ? { ...transition.sanitizedStorageResult }
+            : undefined,
+          observedAt: next.updatedAt,
+        });
+        if (res?.refusedReason) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            res.refusedReason
+          );
+        }
+        if (res?.settled) coreSettled = true;
+      }
+      for (const allocation of decision.allocationTransitions) {
+        if (
+          obligationHooks?.applyAllocationTransition?.({
+            targetId: next.targetId,
+            incarnationId: next.objectId,
+            transition: allocation,
+          })
+        ) {
+          coreSettled = true;
+        }
+      }
+    }
+    results.push({
+      entry,
+      decision,
+      applied: {
+        mutated: baseApplied.mutated,
+        coreSettled,
+        startedHandoffs: baseApplied.startedHandoffs,
+      },
+    });
   }
   return results;
 }
@@ -1475,9 +1482,15 @@ function validateHostDesiredObjectAdmission(input: {
   const { orm, targetId, object, originEpochId, blob, obligationHooks, observedAt } = input;
   let cleanedMeta = stripUndefinedEntries(input.settlementMeta);
   assertNoReservedInternalSettlementMeta(cleanedMeta);
-  const authoritativeEpoch = obligationHooks?.readAuthoritativeTargetEpoch
-    ? obligationHooks.readAuthoritativeTargetEpoch(targetId)
-    : undefined;
+  const authoritativeReady = obligationHooks?.readAuthoritativeReadyFacts
+    ? (obligationHooks.readAuthoritativeReadyFacts(targetId) ?? null)
+    : null;
+  const authoritativeEpoch =
+    authoritativeReady !== null
+      ? authoritativeReady.physicalEpoch
+      : obligationHooks?.readAuthoritativeTargetEpoch
+        ? obligationHooks.readAuthoritativeTargetEpoch(targetId)
+        : undefined;
   const specJson = canonicalJsonText(object.spec);
   const specDigest = sha256CanonicalJson(object.spec);
 
@@ -1617,6 +1630,7 @@ function validateHostDesiredObjectAdmission(input: {
       specDigest,
       resolvedOriginEpochId: resolvedEpoch,
       authoritativeEpoch,
+      authoritativeReady,
       cleanedMeta,
       requiresPreparedImageHandoff: false,
       sandboxAllocation,
@@ -1832,6 +1846,7 @@ function validateHostDesiredObjectAdmission(input: {
       specDigest,
       resolvedOriginEpochId: resolvedEpoch,
       authoritativeEpoch,
+      authoritativeReady,
       cleanedMeta,
       requiresPreparedImageHandoff,
       sandboxAllocation: null,
@@ -1922,6 +1937,7 @@ function validateHostDesiredObjectAdmission(input: {
     specDigest,
     resolvedOriginEpochId: resolvedEpoch,
     authoritativeEpoch,
+    authoritativeReady,
     cleanedMeta,
     requiresPreparedImageHandoff: false,
     sandboxAllocation: null,
@@ -2208,6 +2224,7 @@ interface PreparedSyncReportCheck {
   readonly baseMeta: Record<string, unknown> | null;
   readonly status: HostObjectStatus;
   readonly requiresPreparedImageHandoff: boolean;
+  readonly acquisitionDecisionDigest?: string | undefined;
   readonly awaitsAttachedStorageDelete: boolean;
   readonly sandboxStopHandoffDigest?: string | undefined;
   readonly sandboxStopHandoffProjection?: Record<string, unknown> | undefined;
@@ -2245,6 +2262,7 @@ function preValidateSyncReport(
   const spec = JSON.parse(row.specJson) as Record<string, unknown>;
 
   let requiresPreparedImageHandoff = false;
+  let acquisitionDecisionDigest: string | undefined;
   let awaitsAttachedStorageDelete = false;
   let sandboxStopHandoffDigest: string | undefined;
   let sandboxStopHandoffProjection: Record<string, unknown> | undefined;
@@ -2266,6 +2284,23 @@ function preValidateSyncReport(
           'nanohost_object_protocol_fault',
           `Image desired object ${row.objectId} reported succeeded without a valid sha256 image digest.`
         );
+      }
+      if (isPrepared && baseMeta && obligationHooks?.prepareImageResultSettlement) {
+        acquisitionDecisionDigest = obligationHooks.prepareImageResultSettlement({
+          objectId: row.objectId,
+          meta: baseMeta,
+          outcome: { kind: 'success', imageDigest: status.result.digest },
+          observer,
+        })?.acquisitionDecisionDigest;
+      }
+    } else if (status.phase === 'failed') {
+      if (isPrepared && baseMeta && obligationHooks?.prepareImageResultSettlement) {
+        acquisitionDecisionDigest = obligationHooks.prepareImageResultSettlement({
+          objectId: row.objectId,
+          meta: baseMeta,
+          outcome: { kind: 'failure', failureCode: 'effect_failed' },
+          observer,
+        })?.acquisitionDecisionDigest;
       }
     }
   } else if (row.kind === 'sandbox') {
@@ -2448,6 +2483,7 @@ function preValidateSyncReport(
     baseMeta,
     status,
     requiresPreparedImageHandoff,
+    acquisitionDecisionDigest,
     awaitsAttachedStorageDelete,
     sandboxStopHandoffDigest,
     sandboxStopHandoffProjection,
@@ -2468,7 +2504,8 @@ export function applyNanoHostDesiredObjectsMutation(
     readonly seq: number;
     readonly digest: string;
     readonly replyJson: string;
-  } | null
+  } | null,
+  pinnedReady?: DesiredAuthoritativeReadyContext | null
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   return withExactRowRefusal(() =>
@@ -2477,7 +2514,8 @@ export function applyNanoHostDesiredObjectsMutation(
       rawInput,
       obligationHooks,
       rawObservedAt,
-      workerSyncCursor
+      workerSyncCursor,
+      pinnedReady
     )
   );
 }
@@ -2493,7 +2531,8 @@ function applyNanoHostDesiredObjectsMutationInner(
     readonly seq: number;
     readonly digest: string;
     readonly replyJson: string;
-  } | null
+  } | null,
+  pinnedReady?: DesiredAuthoritativeReadyContext | null
 ): ControlNanoHostDesiredObjectsResult {
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
   const observedAt =
@@ -2639,6 +2678,7 @@ function applyNanoHostDesiredObjectsMutationInner(
       kind: object.kind,
       currentRevision: revRow.revision,
       existing: null,
+      authoritativeReady: validated.authoritativeReady,
       authoritativeEpoch: validated.authoritativeEpoch,
       obligationHooks,
     });
@@ -2664,7 +2704,7 @@ function applyNanoHostDesiredObjectsMutationInner(
               object.kind === 'sandbox' && typeof admitSpec.createRequestId === 'string'
                 ? admitSpec.createRequestId
                 : null,
-            pinnedReady: null,
+            pinnedReady: pinnedReady ?? null,
             initialObligations: validated.initialObligations,
             admitAllocation: validated.admitAllocation,
             initialSettlementMeta: validated.cleanedMeta,
@@ -3016,6 +3056,7 @@ function applyNanoHostDesiredObjectsMutationInner(
         appliedDesiredRevision: inventory.appliedRevision,
         status: check.status,
         requiresPreparedImageHandoff: check.requiresPreparedImageHandoff,
+        acquisitionDecisionDigest: check.acquisitionDecisionDigest,
         awaitsAttachedStorageDelete: check.awaitsAttachedStorageDelete,
         sandboxStopHandoffDigest: check.sandboxStopHandoffDigest,
         sandboxStopHandoffProjection: check.sandboxStopHandoffProjection,
