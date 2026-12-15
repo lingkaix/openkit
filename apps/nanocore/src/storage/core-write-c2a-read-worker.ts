@@ -1780,6 +1780,7 @@ const pairedQueries = {
       checkSiblings: boolean;
       captureReadOnly: boolean;
       checkClaim: boolean;
+      collectionStorageRef: string | null;
     }
   ) => {
     const { core, sqlite } = pair;
@@ -1843,6 +1844,10 @@ const pairedQueries = {
             })
         : [];
     const placement = session.originalPlacement;
+    // A Workspace capture can belong to a later member, not the creator of the Sandbox.
+    const storageRef =
+      input.collectionStorageRef ??
+      (placement?.attachment.kind === 'attached' ? placement.attachment.storageRef : null);
     return {
       cleanupTarget,
       siblings,
@@ -1853,10 +1858,7 @@ const pairedQueries = {
         ? residentLaunches(sqlite, cleanupTarget.sandboxBindingRef)
         : null,
       claimed: input.checkClaim && hasCleanupClaim(pair, attemptId),
-      liveStorage:
-        placement?.attachment.kind === 'attached'
-          ? getWorkerStorageBinding(db, { storageRef: placement.attachment.storageRef })
-          : undefined,
+      liveStorage: storageRef === null ? undefined : getWorkerStorageBinding(db, { storageRef }),
     };
   },
   'nanohost.core-cleanup-observation': (

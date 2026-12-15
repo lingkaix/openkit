@@ -9794,6 +9794,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         : null;
     if (cleanupIncarnation !== null && typeof cleanupIncarnation !== 'string')
       throw new Error('NanoHost cleanup has no original incarnation.');
+    let collectionStorageRef: string | null = null;
+    if (operation === 'workspace.collect') {
+      if (typeof request.input.storageRef !== 'string')
+        throw new Error('Workspace collection requires its original storage reference.');
+      collectionStorageRef = request.input.storageRef;
+    }
     const readEffect = async () => {
       const facts = await this.observations.snapshot('nanohost.core-fixed-effect', [
         {
@@ -9807,6 +9813,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           checkSiblings: !!cleanupCarriage,
           captureReadOnly: !!cleanupCarriage?.captureReadOnly,
           checkClaim: cleanupIncarnation !== null && !cleanupCarriage,
+          collectionStorageRef,
         },
       ]);
       if (
