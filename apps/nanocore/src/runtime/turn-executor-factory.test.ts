@@ -324,7 +324,8 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { readPublishedTurnRun, readThreadResumeProof } from '../storage/work-turn-admission-read.js';
-import { readResidentWorker, observeResidentWorker } from './nanohost-attempt-records.js';
+import { readResidentWorker } from './nanohost-attempt-records.js';
+import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import {
@@ -475,7 +476,6 @@ import * as nanoHostDispatchOwner from './nanohost-session-dispatch.js';
 import {
   createNanoHostSessionDispatch,
   NanoHostEffectNotEnqueuedError,
-  NANO_HOST_EFFECT_OPERATIONS,
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
@@ -4708,7 +4708,7 @@ describe('createConfiguredTurnExecutor', () => {
       },
       beforeFinalStatus: async ({ coreDb: core, environmentPackage: pkg }) => {
         const { workspaceId, threadId, turnId, launchId } = pkg.scope;
-        const participant = observeResidentWorker(core, pkg.scope)!;
+        const participant = await requireNanoHostSnapshot(core, 'nanohost.resident-worker', [pkg.scope])!;
         expect(participant).toMatchObject({ id: launchId, occupiedTurnId: turnId });
         const db = openWorkspaceDb(core.dataRoot, workspaceId);
         historyDb = db;
@@ -6115,7 +6115,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(deletes[0]!.input.sandboxId).toBe(create!.input.sandboxId);
       expect(store.getTurnById(entry.turnId)).toMatchObject({ status: 'running' });
       expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
-      expect(observeResidentWorker(coreDb, entry)).toBeNull();
+      expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toBeNull();
       expect(attempts.requireSchedulerExecutionAttempt(coreDb, originalAttemptId)).toMatchObject({
         phase: 'closing', disposition: 'accepted', fenceRef: null,
       });
@@ -7238,7 +7238,7 @@ describe('createConfiguredTurnExecutor', () => {
           attempts.requireSchedulerExecutionAttempt(coreDb, first.attempt.attemptId)
         ).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
         expect(await backend.inspectMaterializationCapacity?.(first.pkg)).toBe('available');
-        const resident = observeResidentWorker(coreDb, first.pkg.scope)!;
+        const resident = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [first.pkg.scope])!;
         expect(resident).toMatchObject({ id: first.pkg.scope.launchId, occupiedTurnId: null });
         const prior = threadProof(coreDb, first.pkg.scope);
         expect(prior?.launchId).toBe(resident.id);
@@ -7299,7 +7299,7 @@ describe('createConfiguredTurnExecutor', () => {
           expect(native.effects).toHaveLength(faultEffects);
           expect(commands).toHaveLength(beforeIncoming);
           expect(store.getTurnById(completed.id)).toEqual(completed);
-          expect(observeResidentWorker(coreDb, first.pkg.scope)).toEqual(resident);
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [first.pkg.scope])).toEqual(resident);
           expect(threadProof(coreDb, first.pkg.scope)).toEqual(prior);
           expect(
             readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -7354,7 +7354,7 @@ describe('createConfiguredTurnExecutor', () => {
             else await expect(capacity()).resolves.toBe('capacity-saturated');
             expect(cold.effects).toHaveLength(effectsBeforeReopen);
             expect(coldStore.getTurnById(completed.id)).toEqual(completed);
-            expect(observeResidentWorker(reopened, first.pkg.scope)).toEqual(resident);
+            expect(await requireNanoHostSnapshot(reopened, 'nanohost.resident-worker', [first.pkg.scope])).toEqual(resident);
             expect(threadProof(reopened, first.pkg.scope)).toEqual(prior);
           } finally {
             await cold.restore();
@@ -7634,7 +7634,7 @@ describe('createConfiguredTurnExecutor', () => {
     const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
     const registration = vi.spyOn(native.workerControlGateway, 'registerSession');
     const launchId = testEntityId('launch', 'as_skill_pre_effect');
-    let resident: ReturnType<typeof observeResidentWorker>;
+    let resident: ReturnType<typeof readResidentWorker>;
     let storage: ReturnType<typeof listWorkerStorageBindings> = [];
     let originalTurn: ReturnType<FsStore['getTurnById']> | undefined;
     let history: ReturnType<typeof requireAgentEnvironmentPackageSnapshot> | undefined;
@@ -7723,7 +7723,7 @@ describe('createConfiguredTurnExecutor', () => {
           expect(commands.mock.calls.length).toBe(0);
           expect(registration.mock.calls.length).toBe(0);
           expect(native.executor.inputs).toEqual(['Use selected Skill']);
-          expect(observeResidentWorker(coreDb, entry)).toEqual(resident);
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toEqual(resident);
           expect(store.getTurnLineage(failed)?.launchId).toBeNull();
           expect(readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, storageScope))).toEqual(
             storage.map((binding) => ({ ...binding, updatedAt: expect.any(String) }))
@@ -7740,7 +7740,7 @@ describe('createConfiguredTurnExecutor', () => {
           expect(store.getTurnById(turnId).status).toBe('completed');
           expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
           if (label === 'resident') {
-            resident = observeResidentWorker(coreDb, entry);
+            resident = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry]);
             originalTurn = structuredClone(store.getTurnById(turnId));
             history = requireAgentEnvironmentPackageSnapshot(
               workspaceDb,
@@ -7755,7 +7755,7 @@ describe('createConfiguredTurnExecutor', () => {
             storage = readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, storageScope));
             expect(storage.length).toBeGreaterThan(0);
           } else {
-            expect(observeResidentWorker(coreDb, entry)).toMatchObject({
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toMatchObject({
               occupiedTurnId: null,
               id: resident!.id,
             });
@@ -7870,7 +7870,7 @@ describe('createConfiguredTurnExecutor', () => {
         },
         beforeFinalStatus: async ({ coreDb, backend, environmentPackage: pkg }) => {
           const { workspaceId, threadId, turnId, launchId, requestId } = pkg.scope;
-          const participant = observeResidentWorker(coreDb, pkg.scope)!;
+          const participant = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [pkg.scope])!;
           const t1Db = openWorkspaceDb(coreDb.dataRoot, workspaceId);
           try {
             t1Db.sqlite.transaction(() =>
@@ -11089,7 +11089,7 @@ describe('createConfiguredTurnExecutor', () => {
               expect(pkg.supply.mcpServers).toHaveLength(
                 originalPackage.supply.mcpServers.length + 1
               );
-            expect(observeResidentWorker(coreDb, entry)).toMatchObject({
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toMatchObject({
               id: launchId, occupiedTurnId: turnId,
             });
           } else if (!originalPackage) originalPackage = pkg;
@@ -11136,7 +11136,7 @@ describe('createConfiguredTurnExecutor', () => {
             state: 'released',
             fenceRef: expect.any(String),
           });
-          const resident = observeResidentWorker(coreDb, entry)!;
+          const resident = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])!;
           expect(threadProof(coreDb, entry)).toMatchObject({turnId, launchId:launchId, nativeHandleDigest:'a'.repeat(64)});
           expect(resident).toMatchObject({
             id: launchId, occupiedTurnId: null,
@@ -11218,7 +11218,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(new Set(launches.map(({retainedStorage}) => retainedStorage.storageRef)).size).toBe(1);
         expect(new Set(launches.map(({retainedStorage}) => retainedStorage.workSlotRef)).size).toBe(3);
       } else {
-        expect(observeResidentWorker(coreDb, {workspaceId,threadId:initialThreadId})).toMatchObject({
+        expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [{workspaceId,threadId:initialThreadId}])).toMatchObject({
           id: sessionIds.at(-1), occupiedTurnId: null, nativeHandleDigest: resume!.digest,
         });
       }
@@ -11654,7 +11654,7 @@ describe('createConfiguredTurnExecutor', () => {
 
       const freshChoice = { kind: 'fresh' as const, goalId: null, taskId: null };
       const conflict = await entryFor('fresh_conflict', a, freshChoice);
-      const oldSession = observeResidentWorker(coreDb, first.entry);
+      const oldSession = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [first.entry]);
       const history = requireAgentEnvironmentPackageSnapshot(
         workspaceDb,
         workspaceId,
@@ -11673,7 +11673,7 @@ describe('createConfiguredTurnExecutor', () => {
         error: { code: 'worker_preparation_failed' },
       });
       expect([native.effects.length, commands.mock.calls.length]).toEqual(beforeConflict);
-      expect(observeResidentWorker(coreDb, first.entry)).toEqual(oldSession);
+      expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [first.entry])).toEqual(oldSession);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, { workspaceId, authorizeContributor: () => true }))
       ).toEqual(storageBefore);
@@ -12530,7 +12530,7 @@ describe('createConfiguredTurnExecutor', () => {
             expect(claims()).toEqual(originalClaims.map(({ id }) => ({ id, state: 'disposed' })));
             expect(sandboxByBinding(sibling.sandboxBindingRef)).toEqual(readySibling);
             expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
-            expect(observeResidentWorker(coreDb, entry)).toBeNull();
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toBeNull();
             expect(JSON.stringify(await response.json())).not.toContain(secret);
           } finally {
             allowSubmit.resolve();
@@ -12575,8 +12575,8 @@ describe('createConfiguredTurnExecutor', () => {
           binding === 'idle-contradiction';
         if (idle) {
           await admitted.complete();
-          expect(observeResidentWorker(coreDb, entry)).toBeNull();
-        } else expect(observeResidentWorker(coreDb, entry)).toMatchObject({ id: launchId, occupiedTurnId: entry.turnId });
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toBeNull();
+        } else expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toMatchObject({ id: launchId, occupiedTurnId: entry.turnId });
         // Terminal cleanup of an exposed runtime-env Sandbox stops it (M7) before revocation.
         expect(
           [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
@@ -12637,7 +12637,7 @@ describe('createConfiguredTurnExecutor', () => {
           expect(
             listVaultInjectionReceipts(coreDb).map((receipt) => receipt.launchId)
           ).toEqual([launchId]);
-          expect(observeResidentWorker(coreDb, siblingEntry)).toBeNull();
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [siblingEntry])).toBeNull();
           const backend = native.executor.executionBackend as WorkerGovernanceBackend;
           const collect = backend.collectTranscript.bind(backend);
           const firstCloseoutPaused = Promise.withResolvers<void>();
@@ -12796,7 +12796,7 @@ describe('createConfiguredTurnExecutor', () => {
                 fenceRef: expect.any(String),
               });
             expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
-            expect(observeResidentWorker(coreDb, siblingEntry)).toBeNull();
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [siblingEntry])).toBeNull();
             expect(store.getTurnLineage(store.getTurnById(siblingEntry.turnId))?.launchId).toBeNull();
             expect(JSON.stringify(await response.json())).not.toContain(secret);
           } finally {
@@ -13035,7 +13035,7 @@ describe('createConfiguredTurnExecutor', () => {
             phase: 'closed',
             fenceRef: expect.any(String),
           });
-          expect(observeResidentWorker(coreDb, entry)).toBeNull();
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toBeNull();
         } else {
           expect(response.status, await response.clone().text()).toBe(200);
           if (idle) {
@@ -13055,7 +13055,7 @@ describe('createConfiguredTurnExecutor', () => {
             phase: 'closed',
             fenceRef: expect.any(String),
           });
-          expect(observeResidentWorker(coreDb, entry)).toBeNull();
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toBeNull();
           if (binding === 'busy')
             expect(store.getTurnById(entry.turnId).status).toBe('interrupted');
         }
@@ -15115,7 +15115,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(executor.releaseResults).toEqual([]);
         const firstSession = originalLaunch(coreDb, firstAttempt);
         expect(firstSession.launchId).toBe(firstAttempt.launchId);
-        expect(observeResidentWorker(coreDb, firstAttempt)).toMatchObject({
+        expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [firstAttempt])).toMatchObject({
           id: firstAttempt.launchId,
           occupiedTurnId: scenario === 'closeout' ? null : first.id,
         });
@@ -15273,7 +15273,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, firstSession.retainedStorage!))).toMatchObject(
           storageAuthority
         );
-        expect(observeResidentWorker(coreDb, firstAttempt)).toMatchObject({
+        expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [firstAttempt])).toMatchObject({
           id: firstAttempt.launchId,
           occupiedTurnId: scenario === 'closeout' ? null : first.id,
         });
@@ -15299,7 +15299,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(getWorkerCheckpoint(workspaceDb, workspaceId, second.threadId, second.id)).toEqual(
           checkpoint
         );
-        expect(observeResidentWorker(coreDb, { workspaceId, threadId: second.threadId })).toBeNull();
+        expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [{ workspaceId, threadId: second.threadId }])).toBeNull();
         for (const effect of native.effects.slice(effectsBefore))
           expect(['image.acquire', 'image.inspect']).toContain(effect.kind);
         expect(native.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(1);
@@ -17545,7 +17545,7 @@ describe('createConfiguredTurnExecutor', () => {
           }
           expect(outside.effects).toEqual(effectsBefore);
           expect(commands).toEqual(commandsBefore);
-          expect(observeResidentWorker(coreDb, second.entry)?.id).not.toBe(second.launchId);
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [second.entry])?.id).not.toBe(second.launchId);
           expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, originalStorage!))).toEqual(storageBefore);
           expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, first.attemptId))).toEqual(anchorBefore);
           expect(
@@ -17576,7 +17576,7 @@ describe('createConfiguredTurnExecutor', () => {
                 .attachmentGeneration,
             });
           if (!crossThread) {
-            expect(observeResidentWorker(coreDb, second.entry)).toMatchObject({
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [second.entry])).toMatchObject({
               id: second.launchId, occupiedTurnId: null,
             });
             expect(threadProof(coreDb,second.entry)).toMatchObject({
@@ -18744,7 +18744,7 @@ describe('createConfiguredTurnExecutor', () => {
           pendingAdmission = undefined;
           const current = originalLaunch(coreDb, entry);
           expect(current.launchId).toBe(launchId);
-          expect(observeResidentWorker(coreDb,entry)?.nativeHandleDigest).toBe(
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])?.nativeHandleDigest).toBe(
             !index || fresh || eviction ? null : 'a'.repeat(64)
           );
           if (!index) {
@@ -18800,7 +18800,7 @@ describe('createConfiguredTurnExecutor', () => {
             expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, choice))).toEqual(selected);
             setup = setupFor('2');
             // createFactoryCoreDb already admitted this exact immutable image before native startup.
-            const resident = observeResidentWorker(coreDb,entry);
+            const resident = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry]);
             const before = [effects.length, commands.mock.calls.length];
             const stale = await createAdmission({
               ...admissionInput,
@@ -18848,7 +18848,7 @@ describe('createConfiguredTurnExecutor', () => {
               error: { code: 'worker_preparation_failed' },
             });
             expect([effects.length, commands.mock.calls.length]).toEqual(before);
-            expect(observeResidentWorker(coreDb,entry)).toEqual(resident);
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toEqual(resident);
             expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, choice))).toEqual(selected);
           } else {
             const reattached = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, current.retainedStorage!))!;
@@ -18866,7 +18866,7 @@ describe('createConfiguredTurnExecutor', () => {
                 ...predecessor!.retainedStorage,
                 attachmentGeneration: reattached.attachmentGeneration,
               });
-            expect(observeResidentWorker(coreDb,entries[0]!)?.id).not.toBe(predecessor!.launchId);
+            expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entries[0]!])?.id).not.toBe(predecessor!.launchId);
             expect(atomicReleases).toHaveLength(1);
             expect(atomicReleases[0]!.sandboxBindingRef).toBe(selected!.currentSandboxBindingRef);
             expect(atomicReleases[0]!.proof).toMatchObject({
@@ -19033,7 +19033,7 @@ describe('createConfiguredTurnExecutor', () => {
             })
           ).toEqual(receipts[index]);
         if (!failed)
-          expect(observeResidentWorker(coreDb,entries.at(-1)!)).toMatchObject({
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entries.at(-1)!])).toMatchObject({
             id: opens[1]!.body.launchId, occupiedTurnId:null,
           });
         if (coldReceipt) {
@@ -19482,7 +19482,7 @@ describe('createConfiguredTurnExecutor', () => {
       const session = originalLaunch(coreDb,entry);
       expect(session.launchId).toBe(admitted.pkg.scope.launchId);
       expect(threadProof(coreDb,entry)).toMatchObject({launchId:session.launchId, nativeHandleDigest:'a'.repeat(64)});
-      expect(observeResidentWorker(coreDb,entry)).toMatchObject({id:session.launchId, occupiedTurnId:null});
+      expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toMatchObject({id:session.launchId, occupiedTurnId:null});
       expect(store.getTurnById(entry.turnId).status).toBe('completed');
       const closed = attempts.requireSchedulerExecutionAttempt(coreDb, admitted.attempt.attemptId);
       expect(closed).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
@@ -19676,7 +19676,7 @@ describe('createConfiguredTurnExecutor', () => {
         workspaceId,
         absentP.packageSnapshotId
       );
-      const residentR = observeResidentWorker(coreDb,{workspaceId,threadId:r});
+      const residentR = await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [{workspaceId,threadId:r}]);
       const bindingR = await backend.readThreadHandleLaunch!({ workspaceId, threadId: r });
       expect(bindingR).toEqual({ launchId: otherSession.launchId });
       await refuse(
@@ -19688,7 +19688,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(threadProof(coreDb,first)!).toEqual(absentP);
       expect(originalLaunch(coreDb,first)).toEqual(predecessor);
       expect(await backend.readThreadHandleLaunch!({ workspaceId, threadId: p })).toBeNull();
-      expect(observeResidentWorker(coreDb,{workspaceId,threadId:r})).toEqual(residentR);
+      expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [{workspaceId,threadId:r}])).toEqual(residentR);
       expect(await backend.readThreadHandleLaunch!({ workspaceId, threadId: r })).toEqual(
         bindingR
       );
@@ -21559,7 +21559,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               targets: retained.targets,
             });
           }
-          expect(observeResidentWorker(coreDb,previous)?.id).not.toBe(predecessor.launchId);
+          expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [previous])?.id).not.toBe(predecessor.launchId);
         }
         expect(originalLaunch(coreDb,previous)).toEqual({
           launchId:predecessor.launchId, packageSnapshotId:predecessor.packageSnapshotId, retainedStorage:predecessor.retainedStorage,
@@ -25298,7 +25298,7 @@ async function buildRetirementCheckpoint(): Promise<RetirementCheckpoint> {
   expect(threadProof(coreDb,entry)).toMatchObject({
     launchId:launchId, turnId:entry.turnId, nativeHandleDigest:'a'.repeat(64), retainedStorage:expect.any(Object),
   });
-  expect(observeResidentWorker(coreDb,entry)).toMatchObject({id:launchId, occupiedTurnId:null});
+  expect(await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [entry])).toMatchObject({id:launchId, occupiedTurnId:null});
   const effects = JSON.parse(
     JSON.stringify(native.outside.effects)
   ) as NanoHostSessionEffectRequest[];
