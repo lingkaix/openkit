@@ -1626,6 +1626,8 @@ mod local_work {
                             .await;
                         let res = receipts_for_ready.record_readiness_async(generation).await;
                         let _ = rw_tx.send(res);
+                        #[cfg(test)]
+                        crate::exec_core::test_points::hit_readiness_result_sent_async().await;
                     },
                 );
                 let _ = started_tx.send((rw_rx, handle));
@@ -1676,6 +1678,8 @@ mod local_work {
                     Ok(())
                 }
                 Ok((Err(_), _)) => {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_readiness_error_received();
                     self.readiness_write = None;
                     if let Some(task) = self.readiness_write_task.take() {
                         let _ = task.await;

@@ -812,6 +812,8 @@ impl EpochMemberMonitor {
             if let Some(fault) =
                 Self::observe_members(&mut children.children, &fence_rx, &watched_tasks)
             {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_member_exit_observed();
                 if let Some(inspection) = &observed_inspection {
                     inspection.close();
                 }

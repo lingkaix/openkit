@@ -39,6 +39,8 @@ fn fire_readiness_ack_hook(generation: u64) {
         .ok()
         .flatten();
     if let Some(hook) = hook {
+        #[cfg(test)]
+        crate::exec_core::test_points::record_ack_hook_consumed(generation);
         hook(generation);
     }
 }
@@ -2196,6 +2198,8 @@ where
                 {
                     return Err(member_failure_terminal(Some(connection_generation)));
                 }
+                #[cfg(test)]
+                crate::exec_core::test_points::hit_readiness_before_send_async().await;
                 let (response, mut request_body) =
                     sender.send_request(readiness, false).map_err(|_| {
                         OuterSessionFailure::reconnect(

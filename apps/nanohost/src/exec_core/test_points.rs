@@ -1769,3 +1769,111 @@ pub(crate) fn handshake_results_sent_ok() -> usize {
 pub(crate) fn reset_handshake_results_sent_ok() {
     HANDSHAKE_RESULTS_SENT_OK.store(0, Ordering::SeqCst);
 }
+
+// === 21. R2-4 R3 stage-named observation & pause points ===
+
+static MEMBER_EXIT_OBSERVED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_member_exit_observed() {
+    MEMBER_EXIT_OBSERVED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn member_exit_observed_count() -> usize {
+    MEMBER_EXIT_OBSERVED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_member_exit_observed_count() {
+    MEMBER_EXIT_OBSERVED.store(0, Ordering::SeqCst);
+}
+
+static READINESS_RESULT_SENT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static READINESS_RESULT_SENT_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_result_sent() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_RESULT_SENT_SLOT))
+}
+
+pub(crate) async fn hit_readiness_result_sent_async() {
+    READINESS_RESULT_SENT_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_RESULT_SENT_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_result_sent_hits() -> usize {
+    READINESS_RESULT_SENT_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_result_sent_hits() {
+    READINESS_RESULT_SENT_HITS.store(0, Ordering::SeqCst);
+}
+
+static READINESS_ERROR_RECEIVED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_readiness_error_received() {
+    READINESS_ERROR_RECEIVED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn readiness_error_received_count() -> usize {
+    READINESS_ERROR_RECEIVED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_error_received_count() {
+    READINESS_ERROR_RECEIVED.store(0, Ordering::SeqCst);
+}
+
+static READINESS_BEFORE_SEND_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static READINESS_BEFORE_SEND_HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_readiness_before_send() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&READINESS_BEFORE_SEND_SLOT))
+}
+
+pub(crate) async fn hit_readiness_before_send_async() {
+    READINESS_BEFORE_SEND_HITS.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = current_slot(slot(&READINESS_BEFORE_SEND_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn readiness_before_send_hits() -> usize {
+    READINESS_BEFORE_SEND_HITS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_readiness_before_send_hits() {
+    READINESS_BEFORE_SEND_HITS.store(0, Ordering::SeqCst);
+}
+
+static ACK_HOOK_CONSUMED_GENERATIONS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+
+pub(crate) fn record_ack_hook_consumed(generation: u64) {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(generation);
+}
+
+pub(crate) fn observed_ack_hook_consumed_generations() -> Vec<u64> {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn ack_hook_consumed_count() -> usize {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+pub(crate) fn clear_ack_hook_consumed() {
+    ACK_HOOK_CONSUMED_GENERATIONS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
