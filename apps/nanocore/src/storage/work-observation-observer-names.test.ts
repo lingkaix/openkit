@@ -239,7 +239,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     fenceRef: null,
     outcomeRef: null,
   });
-  const journalIntents = prepareWorkerTurnJournalIntents(f.db, environmentPackage, attempt, {
+  const journalIntents = await prepareWorkerTurnJournalIntents(f.db, environmentPackage, attempt, {
     backendKind: 'openshell',
     targetId: `test-target-${f.turn.id}`,
     allocationRef: attempt.bindingRef,
