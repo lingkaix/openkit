@@ -260,19 +260,25 @@ async function statusFixture() {
     want: 'run',
     spec: { operation: 'acquire', imageReference: imageDigest },
   });
-  const frame = (seq: number) =>
-    Buffer.from(
-      JSON.stringify({
-        ...JSON.parse(inventory(seq).toString()),
-        appliedRevision: revision,
-        objects: [success({ digest: imageDigest })],
-      })
-    );
+  const frame = (seq: number) => {
+    const body = JSON.parse(inventory(seq).toString()) as {
+      appliedRevision: number;
+      objects: unknown[];
+    };
+    // Seq 1 is the original revision. Core refuses an applied revision before it has
+    // committed a Sync reply. The apply status is a later seq.
+    if (seq > 1) {
+      body.appliedRevision = revision;
+      body.objects = [success({ digest: imageDigest })];
+    }
+    return Buffer.from(JSON.stringify(body));
+  };
   return { h, frame };
 }
 
 it('UR09 [A3] two exchange instances share the same physical Sync turn until renewal', async () => {
   const { h, frame } = await statusFixture();
+  await observe(h.exchange.exchange(h.connection, frame(1)));
   const second = h.exchangeFor(h.connection, h.readiness);
   const entered = Promise.withResolvers<void>();
   const leave = Promise.withResolvers<void>();
@@ -280,10 +286,10 @@ it('UR09 [A3] two exchange instances share the same physical Sync turn until ren
     entered.resolve();
     await leave.promise;
   });
-  const first = observe(h.exchange.exchange(h.connection, frame(1)));
+  const first = observe(h.exchange.exchange(h.connection, frame(2)));
   try {
     await within(entered.promise);
-    const next = observe(second.exchange(h.connection, frame(2)));
+    const next = observe(second.exchange(h.connection, frame(3)));
     const before = await Promise.race([
       next.then((r) => (r.ok ? 'accepted' : 'declined')),
       delay(600, 'waiting'),
@@ -295,7 +301,7 @@ it('UR09 [A3] two exchange instances share the same physical Sync turn until ren
     await next;
     expect({ before, cursor, renewed }).toEqual({
       before: expect.stringMatching(/waiting|declined/),
-      cursor: 1,
+      cursor: 2,
       renewed: 0,
     });
   } finally {
@@ -319,6 +325,7 @@ it('UR10 [A5] a worker commit through the typed Core journal wakes an exchange s
   const pending = observe(wait());
   try {
     await delay(400);
+    await observe(h.exchange.exchange(h.connection, frame(1)));
     const posted = await client.coreJournalClassified(
       f.database,
       {
@@ -326,7 +333,7 @@ it('UR10 [A5] a worker commit through the typed Core journal wakes an exchange s
         mutation: {
           kind: 'apply-sync',
           targetId,
-          inventory: JSON.parse(frame(1).toString()),
+          inventory: JSON.parse(frame(2).toString()),
           observer: {
             identityId: h.readiness.identityId,
             deploymentId: h.deploymentId,
@@ -336,7 +343,7 @@ it('UR10 [A5] a worker commit through the typed Core journal wakes an exchange s
       },
       {
         ...f.admission('sync').options,
-        originalKey: { kind: 'revision', scope: targetId, key: `sync:${physicalEpoch}:1:1` },
+        originalKey: { kind: 'revision', scope: targetId, key: `sync:${physicalEpoch}:1:2` },
       },
       { observedAt: new Date().toISOString() }
     );
@@ -454,15 +461,16 @@ it('UR16 [A5] an accepted image status wakes its waiter even if the worker stops
     );
   const pending = observe(wait());
   await delay(400);
+  await observe(h.exchange.exchange(h.connection, frame(1)));
   const stop = arm((s) =>
     s.armKillAfterCommitBeforeReply({
       databaseKey: f.database,
       operation: 'core-journal',
-      originalKey: { kind: 'revision', scope: targetId, key: `sync:${physicalEpoch}:1:1` },
+      originalKey: { kind: 'revision', scope: targetId, key: `sync:${physicalEpoch}:1:2` },
     })
   );
   try {
-    const sync = observe(h.exchange.exchange(h.connection, frame(1)));
+    const sync = observe(h.exchange.exchange(h.connection, frame(2)));
     const ended = await within(stop.killed, 7000);
     await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
     expect((await sync).ok).toBe(false);
