@@ -59,6 +59,7 @@ pub(crate) mod host_fix_delta_b_tests;
 pub(crate) mod host_u3_cases_a_tests;
 #[path = "../host_u3_cases_b_tests.rs"]
 pub(crate) mod host_u3_cases_b_tests;
+mod host_u3_claim_tests;
 mod u3_slot_port_tests;
 mod u3_collect_port_tests;
 mod u3_telemetry_port_tests;
