@@ -20,62 +20,44 @@ use std::pin::Pin;
 use super::capabilities::RetainedCleanupFacts;
 use super::exec_ctx::{ExecAbortReason, ExecCtx};
 use super::receipt_store::{
-    CreateOutcome, GuardedReceiptAdmission, GuardedReceiptSettlement, ReadbackEvidence, ReceiptKey,
-    RecoveryPermit, SettledReceiptEvidence, SettlementPermit, SharedReceiptStore, StorageEvidence,
+    AdmitReply, CreateOutcome, GuardedReceiptSettlement, ReadbackError, ReadbackEvidence,
+    ReceiptKey, RecoveryPermit, RecoveryReply, SettlePermit, SettleReply, SettledReceiptEvidence,
+    SettlementPermit, SharedReceiptStore, StorageEvidence,
 };
 use crate::contract::FailureResidue;
 
-/// Sealed internal interface between `GuardedMutation` and `SharedReceiptStore` (U1 / U9).
+/// Sealed internal interface between `GuardedMutation` and `SharedReceiptStore` (U1 / U9 / R3).
 ///
-/// Not exported outside `exec_core`. Every settlement consumes a non-`Clone` `SettlementPermit`
-/// or `RecoveryPermit` minted exclusively by the receipt writer.
+/// Not exported outside `exec_core`. Every settlement consumes a non-`Clone` `SettlePermit`
+/// (`SettlementPermit` or `RecoveryPermit`) minted exclusively by the receipt writer, and every
+/// reply is a closed typed enum (zero string-based error decisions).
 pub(super) trait ReceiptStoreAccess: Send + Sync {
     /// Acquires the writer position, checks `ctx.check()` inside the writer before the first
-    /// write, and returns `First(SettlementPermit)` on first admission.
-    #[allow(clippy::type_complexity)]
+    /// write, and returns a closed typed `AdmitReply`.
     fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
         key: &'a ReceiptKey,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Result<GuardedReceiptAdmission, ExecAbortReason>, String>>
-                + Send
-                + 'a,
-        >,
-    >;
+    ) -> Pin<Box<dyn Future<Output = AdmitReply> + Send + 'a>>;
 
-    /// Consumes a `SettlementPermit` minted by `First` to atomically record and fsync settlement.
+    /// Consumes a `SettlePermit` (`SettlementPermit` or `RecoveryPermit`) to atomically record
+    /// and fsync settlement on the single unified settlement path.
     fn write_settled_async<'a>(
         &'a self,
-        permit: SettlementPermit,
+        permit: SettlePermit,
         settlement: GuardedReceiptSettlement,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = SettleReply> + Send + 'a>>;
 
-    /// Requests a limited `RecoveryPermit` from the writer for a key whose original responsibility
-    /// has ended (re-verifying the original record on disk, including quarantined keys).
-    #[allow(clippy::type_complexity)]
+    /// Requests a proof-gated `RecoveryPermit` from the writer for a key whose original
+    /// responsibility has ended.
     fn acquire_recovery_permit_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
         key: &'a ReceiptKey,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Result<RecoveryPermit, ExecAbortReason>, String>>
-                + Send
-                + 'a,
-        >,
-    >;
+    ) -> Pin<Box<dyn Future<Output = RecoveryReply> + Send + 'a>>;
 
-    /// Consumes a `RecoveryPermit` to atomically record and fsync recovered settlement.
-    fn write_settled_recovered_async<'a>(
-        &'a self,
-        permit: RecoveryPermit,
-        settlement: GuardedReceiptSettlement,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-
-    /// Reads back the current durable state of `key` (`readback(Key) -> Evidence`).
-    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String>;
+    /// Reads back the current durable state of `key` with a closed typed error enum.
+    fn readback_typed(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, ReadbackError>;
 }
 
 impl<T> IssueResult<T> {
@@ -286,11 +268,12 @@ impl ActivePermit {
         self,
         store: &R,
         settlement: GuardedReceiptSettlement,
-    ) -> Result<(), String> {
-        match self {
-            Self::Settlement(permit) => store.write_settled_async(permit, settlement).await,
-            Self::Recovery(permit) => store.write_settled_recovered_async(permit, settlement).await,
-        }
+    ) -> SettleReply {
+        let permit = match self {
+            Self::Settlement(permit) => SettlePermit::Settlement(permit),
+            Self::Recovery(permit) => SettlePermit::Recovery(permit),
+        };
+        store.write_settled_async(permit, settlement).await
     }
 }
 
@@ -383,11 +366,11 @@ impl GuardedMutation {
         };
 
         let permit = match store.write_admitted_async(ctx, &key).await {
-            Ok(Err(reason)) => {
+            AdmitReply::Aborted(reason) => {
                 return MutationDisposition::no_issue(reason.to_string(), Some(reason));
             }
-            Ok(Ok(GuardedReceiptAdmission::First(permit))) => permit,
-            Ok(Ok(GuardedReceiptAdmission::PendingInFlight)) => {
+            AdmitReply::First(permit) => permit,
+            AdmitReply::PendingInFlight => {
                 return MutationDisposition::pending_recovery(
                     Some(key),
                     "receipt_already_pending".to_owned(),
@@ -395,11 +378,22 @@ impl GuardedMutation {
                     ctx.check().err(),
                 );
             }
-            Ok(Ok(GuardedReceiptAdmission::Replay(evidence))) => {
+            AdmitReply::Replay(evidence) => {
                 return Self::map_replay(evidence);
             }
-            Err(err) => {
-                return Self::handle_admit_error(store, &key, err, ctx.check().err());
+            AdmitReply::RefusedPreDisk(refusal) => {
+                return MutationDisposition::no_issue(
+                    format!("receipt admission failed before dispatch: {refusal}"),
+                    None,
+                );
+            }
+            AdmitReply::Uncertain(err) => {
+                return MutationDisposition::pending_recovery(
+                    Some(key),
+                    format!("receipt_admission_unproved: {err}"),
+                    "original_key_recovery_required".to_owned(),
+                    ctx.check().err(),
+                );
             }
         };
 
@@ -442,7 +436,7 @@ impl GuardedMutation {
         if let Err(reason) = ctx.check() {
             return MutationDisposition::no_issue(reason.to_string(), Some(reason));
         }
-        match receipts.readback(&key) {
+        match receipts.readback_typed(&key) {
             Ok(ReadbackEvidence::Settled(evidence)) => return Self::map_replay(evidence),
             Ok(ReadbackEvidence::Absent) => {
                 return MutationDisposition::no_issue(
@@ -450,22 +444,20 @@ impl GuardedMutation {
                     None,
                 );
             }
-            Ok(ReadbackEvidence::PendingAdmitted) => {}
+            Ok(ReadbackEvidence::PendingAdmitted)
+            | Err(ReadbackError::Quarantined(_) | ReadbackError::IdentityUncertain) => {}
             Err(err) => {
-                // U9: quarantined/corrupt record is re-verified from original disk record on recovery.
-                if !err.contains("quarantined") && !err.contains("corrupt") {
-                    return MutationDisposition::pending_recovery(
-                        Some(key),
-                        format!("receipt_readback_failed: {err}"),
-                        "original_key_recovery_required".to_owned(),
-                        ctx.check().err(),
-                    );
-                }
+                return MutationDisposition::pending_recovery(
+                    Some(key),
+                    format!("receipt_readback_failed: {err}"),
+                    "original_key_recovery_required".to_owned(),
+                    ctx.check().err(),
+                );
             }
         }
         let recovery_permit = match receipts.acquire_recovery_permit_async(ctx, &key).await {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(reason)) => {
+            RecoveryReply::Permit(permit) => permit,
+            RecoveryReply::Aborted(reason) => {
                 return MutationDisposition::pending_recovery(
                     Some(key),
                     "pending_receipt_recovery_aborted_before_issue".to_owned(),
@@ -473,16 +465,24 @@ impl GuardedMutation {
                     Some(reason),
                 );
             }
-            Err(err) => {
-                if let Ok(ReadbackEvidence::Settled(evidence)) = receipts.readback(&key) {
-                    return Self::map_replay(evidence);
-                }
-                if let Ok(ReadbackEvidence::Absent) = receipts.readback(&key) {
-                    return MutationDisposition::no_issue(
-                        "no pending receipt to recover".to_owned(),
-                        None,
-                    );
-                }
+            RecoveryReply::AlreadySettled(evidence) => {
+                return Self::map_replay(evidence);
+            }
+            RecoveryReply::Absent => {
+                return MutationDisposition::no_issue(
+                    "no pending receipt to recover".to_owned(),
+                    None,
+                );
+            }
+            RecoveryReply::Refused(refusal) => {
+                return MutationDisposition::pending_recovery(
+                    Some(key),
+                    format!("receipt_recovery_permit_refused: {refusal}"),
+                    "original_key_recovery_required".to_owned(),
+                    ctx.check().err(),
+                );
+            }
+            RecoveryReply::Uncertain(err) => {
                 return MutationDisposition::pending_recovery(
                     Some(key),
                     format!("receipt_recovery_permit_failed: {err}"),
@@ -536,48 +536,6 @@ impl GuardedMutation {
         }
     }
 
-    fn handle_admit_error<R: ReceiptStoreAccess, T>(
-        store: &R,
-        key: &ReceiptKey,
-        err: String,
-        abort: Option<ExecAbortReason>,
-    ) -> MutationDisposition<T> {
-        match store.readback(key) {
-            Ok(ReadbackEvidence::Absent) => MutationDisposition::no_issue(
-                format!("receipt admission failed before dispatch: {err}"),
-                None,
-            ),
-            Ok(ReadbackEvidence::Settled(evidence)) => Self::map_replay(evidence),
-            Ok(ReadbackEvidence::PendingAdmitted) => MutationDisposition::pending_recovery(
-                Some(key.clone()),
-                format!("receipt_admission_committed_reply_lost: {err}"),
-                "original_key_recovery_required".to_owned(),
-                abort,
-            ),
-            Err(readback_err) => {
-                if err.contains("key invalid")
-                    || err.contains("key mismatch")
-                    || err.contains("identity invalid")
-                    || readback_err.contains("retired in current epoch")
-                    || readback_err.contains("key invalid")
-                    || readback_err.contains("key mismatch")
-                {
-                    MutationDisposition::no_issue(
-                        format!("receipt admission failed before dispatch: {err}"),
-                        None,
-                    )
-                } else {
-                    MutationDisposition::pending_recovery(
-                        Some(key.clone()),
-                        format!("receipt_admission_unproved: {err}"),
-                        "original_key_recovery_required".to_owned(),
-                        abort,
-                    )
-                }
-            }
-        }
-    }
-
     async fn handle_post_admit_pre_issue_abort_async<R: ReceiptStoreAccess, T>(
         store: &R,
         permit: SettlementPermit,
@@ -604,7 +562,7 @@ impl GuardedMutation {
                 };
                 match store
                     .write_settled_async(
-                        permit,
+                        SettlePermit::Settlement(permit),
                         GuardedReceiptSettlement::CreatePreDispatchFailed {
                             storage_evidence: StorageEvidence::NotTouched,
                             outcome_digest: digest,
@@ -612,8 +570,10 @@ impl GuardedMutation {
                     )
                     .await
                 {
-                    Ok(()) => MutationDisposition::no_issue(reason.to_string(), Some(reason)),
-                    Err(err) => MutationDisposition::pending_recovery(
+                    SettleReply::Settled => {
+                        MutationDisposition::no_issue(reason.to_string(), Some(reason))
+                    }
+                    err => MutationDisposition::pending_recovery(
                         Some(key),
                         format!("aborted_before_dispatch_settle_failed: {err}"),
                         "original_key_recovery_required".to_owned(),
@@ -647,15 +607,15 @@ impl GuardedMutation {
                         ctx.check().err(),
                     );
                 };
-                if let Err(err) = permit.settle(store, payload).await {
-                    return MutationDisposition::pending_recovery(
+                match permit.settle(store, payload).await {
+                    SettleReply::Settled => MutationDisposition::proved_live(value),
+                    err => MutationDisposition::pending_recovery(
                         Some(key),
                         format!("post_issue_settle_failed: {err}"),
                         "original_key_recovery_required".to_owned(),
                         ctx.check().err(),
-                    );
+                    ),
                 }
-                MutationDisposition::proved_live(value)
             }
             IssueResult::ProvedNotSent { cause } => match &key {
                 ReceiptKey::Create { request_id, .. } => {
@@ -675,7 +635,7 @@ impl GuardedMutation {
                             );
                         }
                     };
-                    if let Err(err) = permit
+                    match permit
                         .settle(
                             store,
                             GuardedReceiptSettlement::CreatePreDispatchFailed {
@@ -685,14 +645,14 @@ impl GuardedMutation {
                         )
                         .await
                     {
-                        return MutationDisposition::pending_recovery(
+                        SettleReply::Settled => MutationDisposition::no_issue(cause, None),
+                        err => MutationDisposition::pending_recovery(
                             Some(key),
                             format!("proved_not_sent_settle_failed: {err}"),
                             "original_key_recovery_required".to_owned(),
                             ctx.check().err(),
-                        );
+                        ),
                     }
-                    MutationDisposition::no_issue(cause, None)
                 }
                 ReceiptKey::Stop { .. } => MutationDisposition::pending_recovery(
                     Some(key),
@@ -707,7 +667,7 @@ impl GuardedMutation {
                 outcome_digest,
             } => match &key {
                 ReceiptKey::Create { .. } => {
-                    if let Err(err) = permit
+                    match permit
                         .settle(
                             store,
                             GuardedReceiptSettlement::CreatePreDispatchFailed {
@@ -717,14 +677,14 @@ impl GuardedMutation {
                         )
                         .await
                     {
-                        return MutationDisposition::pending_recovery(
+                        SettleReply::Settled => MutationDisposition::no_issue(cause, None),
+                        err => MutationDisposition::pending_recovery(
                             Some(key),
                             format!("pre_dispatch_failure_settle_failed: {err}"),
                             "original_key_recovery_required".to_owned(),
                             ctx.check().err(),
-                        );
+                        ),
                     }
-                    MutationDisposition::no_issue(cause, None)
                 }
                 ReceiptKey::Stop { .. } => MutationDisposition::pending_recovery(
                     Some(key),
@@ -741,7 +701,8 @@ impl GuardedMutation {
             } => {
                 if matches!(&key, ReceiptKey::Create { .. })
                     && let (Some(ev), Some(digest)) = (storage_evidence, outcome_digest)
-                    && let Err(err) = permit
+                {
+                    let reply = permit
                         .settle(
                             store,
                             GuardedReceiptSettlement::CreatePreDispatchFailed {
@@ -749,14 +710,15 @@ impl GuardedMutation {
                                 outcome_digest: digest,
                             },
                         )
-                        .await
-                {
-                    return MutationDisposition::pending_recovery(
-                        Some(key),
-                        format!("partial_work_settle_failed: {err}"),
-                        "original_key_recovery_required".to_owned(),
-                        ctx.check().err(),
-                    );
+                        .await;
+                    if !matches!(reply, SettleReply::Settled) {
+                        return MutationDisposition::pending_recovery(
+                            Some(key),
+                            format!("partial_work_settle_failed: {reply}"),
+                            "original_key_recovery_required".to_owned(),
+                            ctx.check().err(),
+                        );
+                    }
                 }
                 MutationDisposition::partial_work(cause, cleanup_facts, storage_evidence)
             }
@@ -773,53 +735,31 @@ impl GuardedMutation {
 
 
 impl ReceiptStoreAccess for SharedReceiptStore {
-    #[allow(clippy::type_complexity)]
     fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
         key: &'a ReceiptKey,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Result<GuardedReceiptAdmission, ExecAbortReason>, String>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> Pin<Box<dyn Future<Output = AdmitReply> + Send + 'a>> {
         SharedReceiptStore::write_admitted_async(self, ctx, key)
     }
 
     fn write_settled_async<'a>(
         &'a self,
-        permit: SettlementPermit,
+        permit: SettlePermit,
         settlement: GuardedReceiptSettlement,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = SettleReply> + Send + 'a>> {
         SharedReceiptStore::write_settled_async(self, permit, settlement)
     }
 
-    #[allow(clippy::type_complexity)]
     fn acquire_recovery_permit_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
         key: &'a ReceiptKey,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Result<RecoveryPermit, ExecAbortReason>, String>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> Pin<Box<dyn Future<Output = RecoveryReply> + Send + 'a>> {
         SharedReceiptStore::acquire_recovery_permit_async(self, ctx, key)
     }
 
-    fn write_settled_recovered_async<'a>(
-        &'a self,
-        permit: RecoveryPermit,
-        settlement: GuardedReceiptSettlement,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        SharedReceiptStore::write_settled_recovered_async(self, permit, settlement)
-    }
-
-    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        SharedReceiptStore::readback(self, key)
+    fn readback_typed(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, ReadbackError> {
+        SharedReceiptStore::readback_typed(self, key)
     }
 }

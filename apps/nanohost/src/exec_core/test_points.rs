@@ -1523,3 +1523,213 @@ pub(super) fn hit_record_read_pause_blocking(path: &std::path::Path) {
         inner.pause.inner.arrive_and_wait_blocking();
     }
 }
+
+/// Filesystem primitive categories routed through `ReceiptFs` (Clean Room 3 fault sweep).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiptFsOp {
+    IsMissing,
+    ReadFile,
+    WriteStagingFile,
+    Rename,
+    RemoveFile,
+    SyncDir,
+    ReadDirNames,
+}
+
+/// One recorded `ReceiptFs` call observed by `arm_receipt_fs_sweep`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReceiptFsCall {
+    /// 1-based sequence number of this call under the armed store root.
+    pub(crate) seq: usize,
+    pub(crate) op: ReceiptFsOp,
+    pub(crate) path: std::path::PathBuf,
+}
+
+/// Disposition returned by a `ReceiptFs` sweep hook before the OS call executes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiptFsAction {
+    /// Proceed with the normal OS operation.
+    Proceed,
+    /// Fail this call immediately with `libc::EIO`.
+    FailEio,
+    /// For `IsMissing` only: report the path as present (`Ok(false)`), simulating a staging file.
+    ReturnPresent,
+    /// For `ReadFile` only: return these replacement bytes instead of reading from disk.
+    ReturnBytes(Vec<u8>),
+}
+
+type ReceiptFsHookFn = Box<dyn Fn(&ReceiptFsCall) -> ReceiptFsAction + Send + Sync>;
+
+struct ReceiptFsSweepInner {
+    root: std::path::PathBuf,
+    calls: Mutex<Vec<ReceiptFsCall>>,
+    seq: AtomicUsize,
+    fault_hits: AtomicUsize,
+    active: AtomicBool,
+    hook: ReceiptFsHookFn,
+}
+
+/// Read-only observer handle returned by `arm_receipt_fs_sweep`.
+#[derive(Clone)]
+pub(crate) struct ReceiptFsSweepHandle {
+    inner: Arc<ReceiptFsSweepInner>,
+}
+
+impl ReceiptFsSweepHandle {
+    /// Returns all `ReceiptFs` calls observed under the armed root since arming, in call order.
+    pub(crate) fn calls(&self) -> Vec<ReceiptFsCall> {
+        self.inner
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the total number of `ReceiptFs` calls observed under the armed root since arming.
+    pub(crate) fn call_count(&self) -> usize {
+        self.inner.seq.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many calls returned a non-`Proceed` action from the sweep hook.
+    pub(crate) fn fault_hits(&self) -> usize {
+        self.inner.fault_hits.load(Ordering::SeqCst)
+    }
+}
+
+/// RAII guard that disarms a `ReceiptFs` fault-sweep hook on drop.
+pub(crate) struct ReceiptFsSweepGuard {
+    slot: &'static Mutex<Option<Arc<ReceiptFsSweepInner>>>,
+    inner: Arc<ReceiptFsSweepInner>,
+}
+
+impl Drop for ReceiptFsSweepGuard {
+    fn drop(&mut self) {
+        self.inner.active.store(false, Ordering::SeqCst);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *guard = None;
+        }
+    }
+}
+
+static RECEIPT_FS_SWEEP_SLOT: OnceLock<Mutex<Option<Arc<ReceiptFsSweepInner>>>> = OnceLock::new();
+
+fn receipt_fs_sweep_slot() -> &'static Mutex<Option<Arc<ReceiptFsSweepInner>>> {
+    RECEIPT_FS_SWEEP_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Arms a scoped `ReceiptFs` call counter and fault/mutation hook for all disk operations under
+/// `root`. Use `|_| ReceiptFsAction::Proceed` on a clean run to record every call `(seq, op, path)`,
+/// then sweep `seq = 1..=call_count()` with `FailEio`, `ReturnPresent`, or `ReturnBytes`.
+pub(crate) fn arm_receipt_fs_sweep(
+    root: &std::path::Path,
+    hook: impl Fn(&ReceiptFsCall) -> ReceiptFsAction + Send + Sync + 'static,
+) -> (ReceiptFsSweepGuard, ReceiptFsSweepHandle) {
+    let inner = Arc::new(ReceiptFsSweepInner {
+        root: root.to_path_buf(),
+        calls: Mutex::new(Vec::new()),
+        seq: AtomicUsize::new(0),
+        fault_hits: AtomicUsize::new(0),
+        active: AtomicBool::new(true),
+        hook: Box::new(hook),
+    });
+    let slot = receipt_fs_sweep_slot();
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.active.store(false, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&inner));
+    }
+    let handle = ReceiptFsSweepHandle {
+        inner: Arc::clone(&inner),
+    };
+    let guard = ReceiptFsSweepGuard { slot, inner };
+    (guard, handle)
+}
+
+pub(super) fn intercept_receipt_fs_call(
+    op: ReceiptFsOp,
+    path: &std::path::Path,
+) -> ReceiptFsAction {
+    let entry = receipt_fs_sweep_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(inner) = entry else {
+        return ReceiptFsAction::Proceed;
+    };
+    if !inner.active.load(Ordering::SeqCst) || !path.starts_with(&inner.root) {
+        return ReceiptFsAction::Proceed;
+    }
+    let seq = inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let call = ReceiptFsCall {
+        seq,
+        op,
+        path: path.to_path_buf(),
+    };
+    inner
+        .calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(call.clone());
+    let action = (inner.hook)(&call);
+    if !matches!(action, ReceiptFsAction::Proceed) {
+        inner.fault_hits.fetch_add(1, Ordering::SeqCst);
+    }
+    action
+}
+
+pub(super) fn intercept_fs_is_missing(path: &std::path::Path) -> Option<std::io::Result<bool>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::IsMissing, path) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        ReceiptFsAction::ReturnPresent => Some(Ok(false)),
+        ReceiptFsAction::Proceed | ReceiptFsAction::ReturnBytes(_) => None,
+    }
+}
+
+pub(super) fn intercept_fs_read_file(path: &std::path::Path) -> Option<std::io::Result<Vec<u8>>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::ReadFile, path) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        ReceiptFsAction::ReturnBytes(bytes) => Some(Ok(bytes)),
+        ReceiptFsAction::Proceed | ReceiptFsAction::ReturnPresent => None,
+    }
+}
+
+pub(super) fn intercept_fs_write_staging(path: &std::path::Path) -> Option<std::io::Result<()>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::WriteStagingFile, path) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        _ => None,
+    }
+}
+
+pub(super) fn intercept_fs_rename(to: &std::path::Path) -> Option<std::io::Result<()>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::Rename, to) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        _ => None,
+    }
+}
+
+pub(super) fn intercept_fs_remove(path: &std::path::Path) -> Option<std::io::Result<()>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::RemoveFile, path) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        _ => None,
+    }
+}
+
+pub(super) fn intercept_fs_sync_dir(root: &std::path::Path) -> Option<std::io::Result<()>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::SyncDir, root) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        _ => None,
+    }
+}
+
+pub(super) fn intercept_fs_read_dir(dir: &std::path::Path) -> Option<std::io::Result<Vec<String>>> {
+    match intercept_receipt_fs_call(ReceiptFsOp::ReadDirNames, dir) {
+        ReceiptFsAction::FailEio => Some(Err(std::io::Error::from_raw_os_error(libc::EIO))),
+        _ => None,
+    }
+}
