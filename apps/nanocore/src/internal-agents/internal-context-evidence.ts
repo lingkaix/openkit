@@ -66,6 +66,9 @@ export function readInternalContextEvidence(
           ? assertKnowledgeRetrievalSelectionReadable
           : assertKnowledgeRetrievalTraceReadable;
       try {
+        // Even an empty selection must have current evidence from its actual User owner.
+        if (trace.retrievalParameters.sourceScope === 'user' && !input.memoryUser)
+          throw unavailable();
         verifyKnowledge({
           dataRoot,
           workspaceId: input.workspaceId,

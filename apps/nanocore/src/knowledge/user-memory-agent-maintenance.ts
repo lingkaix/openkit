@@ -271,16 +271,8 @@ export async function prepareUserMemoryMaintenance(
         if (started || closed) throw new NotebookError('invalid_request');
         started = true;
         try {
-          // Preparation can cross initialization, the Turn ACK and the command receipt ACK.
-          // Bind the editor to the current User audit evidence, not the original request snapshot.
-          const refreshMemory = async () => {
-            input.signal.throwIfAborted();
-            admitMemoryContext(context, 'knowledge.write');
-            context.userDb = await readMemoryUser(coreDb.dataRoot, userDb.userId);
-            input.signal.throwIfAborted();
-            admitMemoryContext(context, 'knowledge.write');
-          };
-          await refreshMemory();
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
           // Source capture is a Notebook commit. Fix the editor base only after that capture,
           // after native admission has retained the maintenance Turn for the existing daily scanner.
           const supplied =
@@ -302,7 +294,13 @@ export async function prepareUserMemoryMaintenance(
                     content: input.tellContent,
                   }
                 );
-          if (supplied) await refreshMemory();
+          // Preparation can cross initialization, the Turn ACK and a new Source commit.
+          // Select fresh evidence once, after all of them, before opening the editor.
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
+          context.userDb = await readMemoryUser(coreDb.dataRoot, userDb.userId);
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
           baseRevision = notebook.publishedRevision();
           const files: Record<string, string> = {};
           const sourceFiles: Record<string, string> = {};
