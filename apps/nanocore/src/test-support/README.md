@@ -47,6 +47,7 @@ The stock Stop peer sends modeled server idle Delete results through the authent
 - `knowledge-operation.ts` projects explicit test selectors and supplied request bytes to definition-derived routes. It supplies no Workspace authority, request identity, data or admission default; malformed bodies stay malformed.
 - Fixtures must use production public paths where practical, stay deterministic, and avoid silently changing production defaults.
 - `knowledge-result.ts` shares the real Knowledge result operation fixture and existing Provider call/feedback builders between result and diagnostic tests. Each invocation keeps its own root and cleanup.
+- `knowledge-main-git-fixture.ts` owns the real-storage setup of the Main-thread Git launch witnesses, so that the witness files open no SQLite handle. Each fixture owns its private data root and closes its handles when the calling test finishes. The witness files keep their counters, windows, controls and assertions.
 - Add shared helpers only when multiple tests repeat the same fixture knowledge.
 
 ## Verification
