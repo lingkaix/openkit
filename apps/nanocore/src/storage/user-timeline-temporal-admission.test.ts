@@ -30,6 +30,9 @@ const seen = vi.hoisted(() => ({
   path: '',
   order: 0,
   readers: [] as Database.Database[],
+  readWorker: undefined as ObservedWorker | undefined,
+  readWorkerReads: [] as Array<{ readonly: boolean; queryOnly: number }>,
+  readWorkerCaptured: undefined as (() => void) | undefined,
   posts: [] as Frame[],
   replies: [] as Frame[],
   holdOpen: false,
@@ -100,14 +103,29 @@ vi.mock('node:worker_threads', async (load) => {
         const prelude = `
           const {parentPort, workerData} = require('node:worker_threads');
           const Database = require(workerData.databaseModule);
+          const nativePrepare = Database.prototype.prepare;
           const nativeClose = Database.prototype.close;
+          const heldReaders = new WeakSet();
           let selectedPath = '';
           const gate = workerData.gate;
+          Database.prototype.prepare = function(...args) {
+            if (selectedPath !== '' && this.readonly && this.name === selectedPath && !heldReaders.has(this)) {
+              heldReaders.add(this);
+              const readonly = this.readonly === true;
+              const queryOnly = Number(this.pragma('query_only', { simple: true }));
+              Atomics.store(gate, 0, 1);
+              parentPort.postMessage({__openkitReadWorkerObserved: true, readonly, queryOnly});
+              Atomics.wait(gate, 4, 0);
+            }
+            return nativePrepare.apply(this, args);
+          };
           Database.prototype.close = function(...args) {
+            const selectedReader = selectedPath !== '' && this.readonly && this.name === selectedPath;
             const selected = selectedPath !== '' && !this.readonly && this.name === selectedPath;
             const retained = selected && Atomics.load(gate, 0) === 1;
             if (selected) Atomics.add(gate, 1, 1);
             const result = nativeClose.apply(this, args);
+            if (selectedReader && heldReaders.has(this)) Atomics.store(gate, 0, 0);
             if (selected) {
               Atomics.add(gate, 2, 1);
               if (retained) Atomics.add(gate, 3, 1);
@@ -139,6 +157,9 @@ vi.mock('node:worker_threads', async (load) => {
             gate: new Int32Array(seen.gate),
           },
         });
+        if (String(filename).includes('core-write-c2a-read-worker')) {
+          seen.readWorker = this as ObservedWorker;
+        }
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
         const frame = args[0] as Record<string, unknown> | undefined;
@@ -161,6 +182,14 @@ vi.mock('node:worker_threads', async (load) => {
           raw?.kind === 'core-write-reply' && typeof raw.reply === 'object' && raw.reply !== null
             ? (raw.reply as Record<string, unknown>)
             : raw;
+        if (event === 'message' && value?.__openkitReadWorkerObserved === true) {
+          seen.readWorkerReads.push({
+            readonly: Boolean(value.readonly),
+            queryOnly: Number(value.queryOnly),
+          });
+          seen.readWorkerCaptured?.();
+          return true;
+        }
         if (event === 'message' && value?.__openkitReaderCloseObservation === true) {
           const pending = this.observationPending;
           if (!pending || value.id !== pending.id)
@@ -210,6 +239,11 @@ vi.mock('node:worker_threads', async (load) => {
 const pending: Promise<unknown>[] = [];
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  if (seen.gate) {
+    const gate = new Int32Array(seen.gate);
+    Atomics.store(gate, 4, 1);
+    Atomics.notify(gate, 4);
+  }
   seen.releaseOpen?.();
   seen.releaseAdmission?.();
   await Promise.allSettled(pending.splice(0));
@@ -220,6 +254,9 @@ afterEach(async () => {
     seen.path = '';
     seen.order = 0;
     seen.readers = [];
+    seen.readWorker = undefined;
+    seen.readWorkerReads = [];
+    seen.readWorkerCaptured = undefined;
     seen.posts = [];
     seen.replies = [];
     seen.holdOpen = false;
@@ -444,45 +481,19 @@ it('repeats actual public Timeline admission after its original cold User OPEN w
   expect(source(f.path)).toEqual(f.originalSource);
 });
 
-it('retains the actual User reader through Timeline current-admission continuation and projection while real native final close remains excluded', async () => {
-  seen.gate = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);
+it('reads User receipts read-only through the off-Main read worker named snapshot during Timeline continuation and projection while real native final close remains excluded', async () => {
+  seen.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
   const gate = new Int32Array(seen.gate);
   const f = await fixture();
   const captured = holdOriginalOpen();
+  const readWorkerObserved = deferred();
   const admission = deferred();
   const release = deferred();
+  seen.readWorkerCaptured = readWorkerObserved.resolve;
   seen.pauseThread = f.thread.id;
   seen.admissionCaptured = admission.resolve;
   seen.admissionRelease = release.promise;
   seen.releaseAdmission = release.resolve;
-  const reading = f.request('thread.timeline', { ...f.selectors, anchor: { kind: 'catch-up' } });
-  pending.push(reading);
-  await reached(captured, reading, 'the genuine successful User OPEN reply');
-  expect(seen.readers).toHaveLength(0);
-  const native = posts('open', f.database).at(-1)!.worker as ObservedWorker;
-  await native.observe(f.path); // The actual selected native receiver is live after its real OPEN.
-  seen.releaseOpen!();
-  await reached(admission.promise, reading, 'return from the actual second Timeline admission');
-  expect(seen.admissions).toBeGreaterThan(1);
-  const liveReaders = seen.readers.filter((reader) => reader.open);
-  report('reader-at-real-admission-continuation', {
-    selectedOriginalOpen: true,
-    actualAdmissionCount: seen.admissions,
-    actualReaderOpen: liveReaders.length > 0,
-    actualMainReaders: seen.readers.length,
-  });
-  expect(liveReaders.length).toBeGreaterThan(0);
-  const retained = liveReaders[0]!;
-  expect(retained.open).toBe(true);
-  expect(retained.readonly).toBe(true);
-  expect(retained.pragma('query_only', { simple: true })).toBe(1);
-  Atomics.store(gate, 0, 1);
-  const originalClose = retained.close.bind(retained);
-  vi.spyOn(retained, 'close').mockImplementation(() => {
-    const result = originalClose();
-    if (!retained.open) Atomics.store(gate, 0, 0); // Observe actual raw close, not request completion.
-    return result;
-  });
   let projections = 0;
   const originalSnapshot = f.store.readThreadTimelineSnapshot.bind(f.store);
   vi.spyOn(f.store, 'readThreadTimelineSnapshot').mockImplementation(
@@ -492,15 +503,9 @@ it('retains the actual User reader through Timeline current-admission continuati
       read: (snapshot: ThreadTimelineSnapshot) => T
     ): T => {
       projections++;
-      expect(retained.open).toBe(true);
-      expect(Atomics.load(gate, 2)).toBe(0);
-      const result = originalSnapshot(workspaceId, threadId, read);
-      expect(retained.open).toBe(true);
-      expect(Atomics.load(gate, 2)).toBe(0);
-      return result;
+      return originalSnapshot(workspaceId, threadId, read);
     }
   );
-  // The native public route now awaits this owner; keep the synchronous control above intact.
   const originalCooperativeSnapshot = f.store.readThreadTimelineSnapshotCooperative.bind(f.store);
   vi.spyOn(f.store, 'readThreadTimelineSnapshotCooperative').mockImplementation(
     async <T>(
@@ -510,44 +515,71 @@ it('retains the actual User reader through Timeline current-admission continuati
       signal?: AbortSignal
     ): Promise<T> => {
       projections++;
-      expect(retained.open).toBe(true);
-      expect(Atomics.load(gate, 2)).toBe(0);
-      const result = await originalCooperativeSnapshot(workspaceId, threadId, read, signal);
-      expect(retained.open).toBe(true);
-      expect(Atomics.load(gate, 2)).toBe(0);
-      return result;
+      return originalCooperativeSnapshot(workspaceId, threadId, read, signal);
     }
   );
+  const reading = f.request('thread.timeline', { ...f.selectors, anchor: { kind: 'catch-up' } });
+  pending.push(reading);
+  await reached(captured, reading, 'the genuine successful User OPEN reply');
+  expect(seen.readers).toHaveLength(0);
+  const native = posts('open', f.database).at(-1)!.worker as ObservedWorker;
+  await native.observe(f.path); // The actual selected native receiver is live after its real OPEN.
+  expect(seen.readWorker).toBeDefined();
+  await seen.readWorker!.observe(f.path);
+  seen.releaseOpen!();
+  await reached(
+    readWorkerObserved.promise,
+    reading,
+    'the off-Main read worker named snapshot on the User database'
+  );
+  expect(seen.readers).toHaveLength(0);
+  expect(
+    seen.posts.some(
+      (row) =>
+        row.worker === seen.readWorker &&
+        row.message.kind === 'read-snapshot' &&
+        typeof row.message.request === 'object' &&
+        row.message.request !== null &&
+        (row.message.request as Record<string, unknown>).databaseKey === f.database &&
+        (row.message.request as Record<string, unknown>).queryName === 'user.thread-membership'
+    )
+  ).toBe(true);
+  expect(seen.readWorkerReads).toEqual([{ readonly: true, queryOnly: 1 }]);
+  expect(Atomics.load(gate, 0)).toBe(1);
   const closeBefore = acks('close', f.database).length;
   const closing = f.client.close(f.database);
   pending.push(closing);
   await native.observe(f.path); // Genuine same-owner progress while its physical close is pending.
-  expect(retained.open).toBe(true);
+  expect(Atomics.load(gate, 0)).toBe(1);
   expect(Atomics.load(gate, 1)).toBe(0);
   expect(Atomics.load(gate, 2)).toBe(0);
   expect(acks('close', f.database)).toHaveLength(closeBefore);
+  Atomics.store(gate, 4, 1);
+  Atomics.notify(gate, 4);
+  await reached(admission.promise, reading, 'return from the actual second Timeline admission');
+  expect(seen.admissions).toBeGreaterThan(1);
   release.resolve();
   const response = await reading;
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual(f.originalBody);
   await closing;
   expect(projections).toBeGreaterThan(0);
-  expect(retained.open).toBe(false);
   expect(acks('close', f.database)).toHaveLength(closeBefore + 1);
   expect(Atomics.load(gate, 0)).toBe(0);
   expect(Atomics.load(gate, 1)).toBe(1);
   expect(Atomics.load(gate, 2)).toBe(1);
   expect(Atomics.load(gate, 3)).toBe(0);
-  expect(seen.readers.every((reader) => reader.readonly && !reader.open)).toBe(true);
+  expect(seen.readers).toHaveLength(0);
   clean(f.path);
   expect(source(f.path)).toEqual(f.originalSource);
-  report('physical-close-after-timeline-continuation', {
+  report('physical-close-after-off-main-timeline-snapshot', {
     actualAdmissionCount: seen.admissions,
     actualProjections: projections,
+    readWorkerReads: seen.readWorkerReads,
     nativeCloseCalls: Atomics.load(gate, 1),
     nativePhysicalCloses: Atomics.load(gate, 2),
     nativeCloseWhileReaderRetained: Atomics.load(gate, 3),
-    allReadersClosed: seen.readers.every((reader) => !reader.open),
+    mainReaders: seen.readers.length,
     sidecarsAbsent: !existsSync(`${f.path}-wal`) && !existsSync(`${f.path}-shm`),
   });
 });
