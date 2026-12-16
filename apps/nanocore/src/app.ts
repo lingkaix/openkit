@@ -1558,12 +1558,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
             });
           },
           result({ objectId, targetId }) {
-            // Use the bound target even before the Host reconnects. The exchange
-            // wakes this wait only after durable settlement of the original object.
             return imageExchange.waitForImageObject({
               objectId,
               targetId,
               requireDurableSettlement: true,
+              observeHostLoss: true,
               ...(options.shutdownSignal ? { signal: options.shutdownSignal } : {}),
             });
           },

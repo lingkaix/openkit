@@ -252,6 +252,8 @@ export interface HostImageWaitRequest {
   readonly targetId?: string | undefined;
   readonly objectId: string;
   readonly requireDurableSettlement?: boolean | undefined;
+  /** Only Worker preparation ends its local wait on confirmed Host loss. */
+  readonly observeHostLoss?: boolean;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -428,11 +430,17 @@ export type HostObjectStatusConsumer = (
   physicalConnection: object
 ) => Promise<void>;
 
+interface HostLeaseObservation {
+  readonly physicalEpoch: string;
+  readonly loss: AbortSignal;
+}
+
 /** Dependencies injected into the object exchange engine from Hosts/Execution composition. */
 export interface CreateNanoHostObjectExchangeInput {
   readonly requireExchangeReadiness: (physicalConnection: object) => NanoHostExchangeReadiness;
   readonly readCurrentReadiness: () => NanoHostExchangeReadiness | null;
   readonly readFallbackTargetId: () => string | null;
+  readonly readHostLease?: (targetId: string) => HostLeaseObservation | undefined;
   readonly readNativeStorage: () => AdmittedNanoHostTransportStorage | undefined;
   readonly readCoreDb: () => CoreDb | undefined;
   /** Sole H1 lease renewal callback, invoked ONLY on accepted healthy Sync snapshots (R2). */
@@ -1323,7 +1331,8 @@ export function createNanoHostObjectExchange(
     objectId: string,
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal,
-    onTerminalRecord?: (record: StoredNanoHostDesiredObject) => Error | null
+    onTerminalRecord?: (record: StoredNanoHostDesiredObject) => Error | null,
+    lease?: HostLeaseObservation
   ): Promise<HostObjectStatus> {
     if (signal?.aborted) {
       throw signal.reason instanceof Error
@@ -1370,21 +1379,32 @@ export function createNanoHostObjectExchange(
         // A diagnostic failure cannot affect admission or completion.
       }
     };
-    reportProgress(initial);
-    const initialStatus = committedStatusOf(initial);
-    if (initial && initialStatus && predicate(initialStatus, initial)) {
-      return structuredClone(initialStatus);
-    }
-    if (initial && onTerminalRecord) {
-      const terminalErr = onTerminalRecord(initial);
-      if (terminalErr) throw terminalErr;
-    }
+    const terminal = (record: StoredNanoHostDesiredObject | null) => {
+      reportProgress(record);
+      const status = committedStatusOf(record);
+      if (record && status && predicate(status, record)) return structuredClone(status);
+      return record && onTerminalRecord?.(record);
+    };
+    const first = terminal(initial);
+    if (first instanceof Error) throw first;
+    if (first) return first;
     if (signal?.aborted) {
       throw signal.reason instanceof Error
         ? signal.reason
         : new Error('NanoHost object wait aborted.');
     }
-    return new Promise<HostObjectStatus>((resolve, reject) => {
+
+    // The lease was captured before the first read. Bind only the stored image origin,
+    // never the connection generation or a new lease installed during that read.
+    const loss =
+      lease &&
+      initial?.kind === 'image' &&
+      initial.targetId === targetId &&
+      initial.originEpochId === lease.physicalEpoch
+        ? lease.loss
+        : undefined;
+    const waitSignal = loss && signal ? AbortSignal.any([signal, loss]) : (loss ?? signal);
+    const observed = await new Promise<HostObjectStatus | null>((resolve, reject) => {
       let settled = false;
       let abortCleanup: Disposable | undefined;
       let sharedUnsubscribe: (() => void) | undefined;
@@ -1396,20 +1416,11 @@ export function createNanoHostObjectExchange(
       };
       const onRecord = (record: StoredNanoHostDesiredObject) => {
         if (settled) return;
-        reportProgress(record);
-        const observed = committedStatusOf(record);
-        if (observed && predicate(observed, record)) {
-          cleanup();
-          resolve(structuredClone(observed));
-          return;
-        }
-        if (onTerminalRecord) {
-          const terminalErr = onTerminalRecord(record);
-          if (terminalErr) {
-            cleanup();
-            reject(terminalErr);
-          }
-        }
+        const result = terminal(record);
+        if (!result) return;
+        cleanup();
+        if (result instanceof Error) reject(result);
+        else resolve(result);
       };
       let reading = false;
       let dirty = false;
@@ -1420,7 +1431,7 @@ export function createNanoHostObjectExchange(
           return;
         }
         reading = true;
-        void readDesiredObject(targetId, objectId, signal)
+        void readDesiredObject(targetId, objectId, waitSignal)
           .then(
             (loaded) => {
               if (loaded) onRecord(loaded);
@@ -1438,7 +1449,12 @@ export function createNanoHostObjectExchange(
           });
       };
       const onAbort = () => {
+        if (settled) return;
         cleanup();
+        if (loss?.aborted && !signal?.aborted) {
+          resolve(null);
+          return;
+        }
         reject(
           signal?.reason instanceof Error
             ? signal.reason
@@ -1446,15 +1462,26 @@ export function createNanoHostObjectExchange(
         );
       };
       sharedUnsubscribe = deps.readNativeStorage()?.v2?.subscribeCoreCommits(reloadFromCore);
-      if (signal) {
-        abortCleanup = addAbortListener(signal, onAbort);
-        if (signal.aborted) {
+      if (waitSignal) {
+        abortCleanup = addAbortListener(waitSignal, onAbort);
+        if (waitSignal.aborted) {
           onAbort();
           return;
         }
       }
       reloadFromCore();
     });
+    if (observed) return observed;
+
+    // H1 ends only the wait. A racing durable settlement still owns the result.
+    const final = terminal(await readDesiredObject(targetId, objectId, signal));
+    if (final instanceof Error) throw final;
+    if (final) return final;
+    throw new NanoHostObjectExchangeError(
+      409,
+      'recovery_required',
+      'Host lost before image settlement. The original outcome is unknown.'
+    );
   }
 
   function registerStatusConsumer(
@@ -2608,7 +2635,8 @@ export function createNanoHostObjectExchange(
           );
         }
         return null;
-      }
+      },
+      request.observeHostLoss ? deps.readHostLease?.(targetId) : undefined
     );
     if (status.phase === 'succeeded') {
       return { ...status.result };

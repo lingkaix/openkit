@@ -505,6 +505,7 @@ export function createNanoHostSessionDispatch(
   type HostLease = {
     readonly target: NanoHostReadinessRuntimeTarget;
     readonly physicalEpoch: string;
+    readonly loss: AbortController;
     readonly deadline: number;
   };
   let bootTargetId: string | null = null;
@@ -537,14 +538,38 @@ export function createNanoHostSessionDispatch(
           retryAfterFailure();
           return;
         }
-        hostLease = null;
+        // A stale expiry can return a ready storage result for a successor. Only H1
+        // clears the matching Epoch. Keep its ended signal for a late image waiter.
+        const retired = result.value;
+        if (
+          retired &&
+          sameHost(target, retired) &&
+          !retired.ready &&
+          retired.physicalEpoch === null
+        )
+          lease.loss.abort();
       }, retryAfterFailure);
     }, delayMs);
     hostLeaseTimer.unref?.();
   }
 
-  function armHostLease(target: NanoHostReadinessRuntimeTarget, physicalEpoch: string): void {
-    hostLease = { target, physicalEpoch, deadline: performance.now() + hostLeaseTtlMs };
+  function sameHost(
+    left: NanoHostReadinessRuntimeTarget,
+    right: Pick<NanoHostReadinessRuntimeTarget, 'deploymentId' | 'targetId' | 'identityId'>
+  ): boolean {
+    return (
+      left.deploymentId === right.deploymentId &&
+      left.targetId === right.targetId &&
+      left.identityId === right.identityId
+    );
+  }
+
+  function armHostLease(
+    target: NanoHostReadinessRuntimeTarget,
+    physicalEpoch: string,
+    loss = new AbortController()
+  ): void {
+    hostLease = { target, physicalEpoch, loss, deadline: performance.now() + hostLeaseTtlMs };
     scheduleHostLeaseTimer(hostLease, hostLeaseTtlMs);
   }
   const requireImageDecidingStorage = () => {
@@ -619,6 +644,10 @@ export function createNanoHostSessionDispatch(
     readCurrentReadiness() {
       return currentReadiness ? toExchangeReadiness(currentReadiness) : null;
     },
+    readHostLease(targetId) {
+      if (hostLease?.target.targetId !== targetId) return undefined;
+      return { physicalEpoch: hostLease.physicalEpoch, loss: hostLease.loss.signal };
+    },
     readFallbackTargetId() {
       return currentReadiness?.runtimeTarget.targetId ?? bootTargetId;
     },
@@ -644,9 +673,9 @@ export function createNanoHostSessionDispatch(
         return;
       }
       // A Sync that finishes after H1 became due cannot race an in-flight retirement.
-      if (!hostLease || performance.now() >= hostLease.deadline)
+      if (!hostLease || hostLease.loss.signal.aborted || performance.now() >= hostLease.deadline)
         throw effectTransportError(409, 'NanoHost lease expired before Sync completed.');
-      armHostLease(currentReadiness.runtimeTarget, readiness.physicalEpoch);
+      armHostLease(currentReadiness.runtimeTarget, readiness.physicalEpoch, hostLease.loss);
     },
     requireImageDecidingStorage,
     async admitCoreImageJournal({
@@ -1330,10 +1359,15 @@ export function createNanoHostSessionDispatch(
       // H2 starts a lease. Reattaching the same Online Epoch changes carriage only (P1/R2).
       if (
         !hostLease ||
-        hostLease.physicalEpoch !== physicalEpoch ||
-        hostLease.target.targetId !== runtimeTarget.targetId
-      )
+        !sameHost(hostLease.target, runtimeTarget) ||
+        hostLease.loss.signal.aborted
+      ) {
         armHostLease(runtimeTarget, physicalEpoch);
+      } else if (hostLease.physicalEpoch !== physicalEpoch) {
+        const previous = hostLease;
+        armHostLease(runtimeTarget, physicalEpoch);
+        previous.loss.abort();
+      }
     },
 
     async route(physicalConnection, request) {
