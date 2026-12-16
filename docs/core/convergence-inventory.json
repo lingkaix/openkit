@@ -685,9 +685,9 @@
         },
         {
           "path": "apps/nanocore/src/worker-environments/worker-environment-operations.test.ts",
-          "lineStart": 1787,
-          "lineEnd": 1787,
-          "name": "recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement"
+          "lineStart": 2074,
+          "lineEnd": 2074,
+          "name": "recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and no transition out of Deleting"
         }
       ]
     },
@@ -1601,8 +1601,8 @@
           "kind": "typescript-schema",
           "symbol": "lossSchema",
           "path": "apps/nanocore/src/storage/control-store-input.ts",
-          "lineStart": 96,
-          "lineEnd": 96
+          "lineStart": 91,
+          "lineEnd": 91
         }
       ],
       "tests": [

@@ -42,6 +42,8 @@ The reader Worker obtains the admitted database set together. A caller timeout e
 
 ### Entry and evidence
 
+- In `docs/core/object-model.json`, the `contradictory-final-proof` hold cites the retained final inspection in `storage/core-journal-native.ts`. In `docs/core/convergence-inventory.json`, `worker_collection_loss` follows the `lossSchema` declaration and `worker_storage_bindings` cites the purge recovery case that keeps the Volume in Deleting. These citation updates preserve the existing decisions and checks.
+
 - `storage/core-write-entry.ts` and `storage/control-store-worker-client.ts` narrow `runOperation` to the operation, publication and closeout. The entry owns cancellation, database admission, commit notices and reopen observations. `storage/core-write-operation-table.ts` owns the allocation and close occurrence codecs and receipt domains.
 - `runtime/nanohost-object-exchange.ts` orders each Sync, delivery and renewal by both physical connection and data root with target. A replacement invalidates old decisions. `packages/protocol/src/common/sandbox-participant.ts` allows `NanoHostCleanupCarriage.admit` and `assertCurrent` to return a promise. The wire stays unchanged.
 - SUP-W1-A-W7-KEY-1215 scopes the internal W7 deciding key to command, Workspace, stage and W2 revision. The public W1 receipt stays unchanged. SUP-W1-A-SCHEMA-OCC-1215 keeps the admission ticket while preparing a read set, then takes the forecast exclusions and rechecks versions, identities and receipt before writing history.

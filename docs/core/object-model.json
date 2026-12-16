@@ -664,9 +664,9 @@
           "state": "open/closing with missing, duplicate, or contradictory final proof",
           "exit": null,
           "evidence": {
-            "path": "apps/nanocore/src/bootstrap/nanohost-recovery.ts",
-            "lineStart": 454,
-            "lineEnd": 464
+            "path": "apps/nanocore/src/storage/core-journal-native.ts",
+            "lineStart": 1302,
+            "lineEnd": 1457
           },
           "note": "the recovery owner explicitly holds this proof condition as recovery_required; no admin, timer, peer, or restart exit was found in current evidence"
         }
