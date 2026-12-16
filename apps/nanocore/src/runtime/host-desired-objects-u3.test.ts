@@ -13,6 +13,9 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyMigrations } from '../storage/migrate.js';
+import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   armU3DesiredInsertFault,
   disarmU3DesiredInsertFault,
@@ -21,10 +24,7 @@ import {
   readU3ExecutionRootPresence,
   readU3ExecutionStepState,
   writeU3RetirementInspectionStep,
-} from '../storage/host-desired-objects-u3.fixture.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+} from '../storage/test-support/host-desired-objects-u3.fixture.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   currentAdmittedTestNanoHostStorage,

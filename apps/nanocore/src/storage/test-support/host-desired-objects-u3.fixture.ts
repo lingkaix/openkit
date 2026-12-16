@@ -3,12 +3,12 @@
  * The test's direct Core reads, one setup write and the A1 fault trigger moved here unchanged.
  * Values feed only expect() or fixture setup.
  */
-import { writeRetirementInspectionStep } from '../runtime/execution-journal.js';
-import type { CoreDb } from './db.js';
+import { writeRetirementInspectionStep } from '../../runtime/execution-journal.js';
+import type { CoreDb } from '../db.js';
 import {
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
-} from './nanohost-desired-objects-native.js';
+} from '../nanohost-desired-objects-native.js';
 
 /** Reads one desired object row. */
 export function readU3DesiredObject(coreDb: CoreDb, targetId: string, objectId: string) {
