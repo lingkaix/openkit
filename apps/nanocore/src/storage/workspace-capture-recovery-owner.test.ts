@@ -639,10 +639,11 @@ it('retains the exact large source through native admission BUSY and discovers r
 });
 
 it('retains unknown delivery after actual capture FULL commit loses its real Worker reply', async () => {
+  // Record the original OPEN too: fixture() already opens the native Workspace, and a reattach
+  // OPEN must match that original opening.
+  const posted = vi.spyOn(Worker.prototype, 'postMessage');
   const f = await fixture();
   const raw = rawBytes(f);
-  // Record the original OPEN too: a reattach OPEN must match it.
-  const posted = vi.spyOn(Worker.prototype, 'postMessage');
   await openNative(f);
   const afterOpen = posted.mock.calls.length;
   const database = `workspace:${
