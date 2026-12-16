@@ -3986,7 +3986,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (
       (selection.action === 'delete' && consumedOperation !== 'bridge.close') ||
       (selection.action === 'release' &&
-        (!current.release || (current.release.stopped && !(refusal && anchor.state === 'cleaned'))))
+        (!current.release ||
+          (current.release.stopped && !(refusal && current.anchor.state === 'cleaned'))))
     )
       throw new Error('Selected idle cleanup has no exact physical authority.');
     if (selection.action === 'delete') {
