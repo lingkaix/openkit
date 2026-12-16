@@ -31,6 +31,7 @@ import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
+import { readMemoryUser } from './memory-lifecycle.js';
 import { appendMemorySuppression } from './memory-maintenance.js';
 import { KnowledgeNotebook } from './notebook.js';
 import {
@@ -193,7 +194,7 @@ async function fixture(enabled = true) {
   });
   const dependencies = {
     coreDb,
-    userDb,
+    userDb: await readMemoryUser(dataRoot, userId),
     store,
     runtimeConfigManager: {
       current: () =>
@@ -365,7 +366,8 @@ describe('User-private bounded Memory maintenance', () => {
       const first = await runUserMemoryMaintenanceCommand(f.dependencies, f.input);
       expect(first.outcome).toBe('published');
       const target = f.notebook().readRevision(first.notebookRevision).files['labels.md']!;
-      const context = { ...f.dependencies, actor: f.input.requestActor };
+      const userDb = await readMemoryUser(f.coreDb.dataRoot, userId);
+      const context = { ...f.dependencies, userDb, actor: f.input.requestActor };
       const pin = pinScopedNotebook({ ...context, target: { kind: 'user' } });
       const authoredTarget = attributedNotebookPageBytes(
         'labels.md',
@@ -601,13 +603,15 @@ describe('User-private bounded Memory maintenance', () => {
     const result = await runUserMemoryMaintenanceCommand(f.dependencies, f.input);
     expect(result.outcome).toBe('review-required');
     expect(f.notebook().publishedRevision()).not.toBe(result.candidateRevision);
+    const userDb = await readMemoryUser(f.coreDb.dataRoot, userId);
     const context = {
       ...f.dependencies,
+      userDb,
       actor: f.input.requestActor,
       revalidate: (files: Readonly<Record<string, string>>, paths?: readonly string[]) =>
         readScopedNotebookPublicationFacts(
           'user',
-          { ...f.dependencies, actor: f.input.requestActor },
+          { ...f.dependencies, userDb, actor: f.input.requestActor },
           files,
           paths
         ),
@@ -645,7 +649,7 @@ describe('User-private bounded Memory maintenance', () => {
     );
     const access = {
       coreDb: f.coreDb,
-      userDb: f.userDb,
+      userDb: await readMemoryUser(f.coreDb.dataRoot, userId),
       store: f.store,
       requestActor: f.input.requestActor,
       actor: { kind: 'user' as const, id: userId },
@@ -699,13 +703,15 @@ describe('User-private bounded Memory maintenance', () => {
       baseRevision: first.notebookRevision,
       candidateRevision: humanRevision,
     });
+    const userDb = await readMemoryUser(f.coreDb.dataRoot, userId);
     const proposalContext = {
       ...f.dependencies,
+      userDb,
       actor: f.input.requestActor,
       revalidate: (files: Readonly<Record<string, string>>, paths?: readonly string[]) =>
         readScopedNotebookPublicationFacts(
           'user',
-          { ...f.dependencies, actor: f.input.requestActor },
+          { ...f.dependencies, userDb, actor: f.input.requestActor },
           files,
           paths
         ),
@@ -882,13 +888,15 @@ it.each(['rejected', 'deferred'] as const)(
     const f = await fixture(false);
     const pending = await runUserMemoryMaintenanceCommand(f.dependencies, f.input);
     expect(pending.outcome).toBe('review-required');
+    const userDb = await readMemoryUser(f.coreDb.dataRoot, userId);
     const context = {
       ...f.dependencies,
+      userDb,
       actor: f.input.requestActor,
       revalidate: (files: Readonly<Record<string, string>>, paths?: readonly string[]) =>
         readScopedNotebookPublicationFacts(
           'user',
-          { ...f.dependencies, actor: f.input.requestActor },
+          { ...f.dependencies, userDb, actor: f.input.requestActor },
           files,
           paths
         ),
@@ -904,7 +912,7 @@ it.each(['rejected', 'deferred'] as const)(
       candidateRevision: proposal.candidateRevision,
       decision,
     };
-    const invoke = createOperationInvocation(f.dependencies);
+    const invoke = createOperationInvocation({ ...f.dependencies, userDb });
     const human = {
       kind: 'public' as const,
       actor: f.input.requestActor,
@@ -1004,13 +1012,15 @@ it.each(['rejected', 'deferred'] as const)(
     const f = await fixture(false);
     const pending = await runUserMemoryMaintenanceCommand(f.dependencies, f.input);
     expect(pending.outcome).toBe('review-required');
+    const userDb = await readMemoryUser(f.coreDb.dataRoot, userId);
     const context = {
       ...f.dependencies,
+      userDb,
       actor: f.input.requestActor,
       revalidate: (files: Readonly<Record<string, string>>, paths?: readonly string[]) =>
         readScopedNotebookPublicationFacts(
           'user',
-          { ...f.dependencies, actor: f.input.requestActor },
+          { ...f.dependencies, userDb, actor: f.input.requestActor },
           files,
           paths
         ),
@@ -1026,7 +1036,7 @@ it.each(['rejected', 'deferred'] as const)(
       candidateRevision: proposal.candidateRevision,
       decision,
     };
-    const invoke = createOperationInvocation(f.dependencies);
+    const invoke = createOperationInvocation({ ...f.dependencies, userDb });
     const human = {
       kind: 'public' as const,
       actor: f.input.requestActor,
@@ -1104,13 +1114,15 @@ it.each(['rejected', 'deferred', 'accepted'] as const)(
     const f = await fixture(false);
     const pending = await runUserMemoryMaintenanceCommand(f.dependencies, f.input);
     expect(pending.outcome).toBe('review-required');
+    const userDb = await readMemoryUser(f.coreDb.dataRoot, userId);
     const context = {
       ...f.dependencies,
+      userDb,
       actor: f.input.requestActor,
       revalidate: (files: Readonly<Record<string, string>>, paths?: readonly string[]) =>
         readScopedNotebookPublicationFacts(
           'user',
-          { ...f.dependencies, actor: f.input.requestActor },
+          { ...f.dependencies, userDb, actor: f.input.requestActor },
           files,
           paths
         ),

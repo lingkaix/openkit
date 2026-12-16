@@ -21,6 +21,7 @@ import { diffMemoryHistory, readMemoryHistory, restoreMemoryHistory } from './me
 import {
   editMemoryPage,
   readMemoryPage,
+  readMemoryUser,
   recordMemorySuppression,
   saveMemoryPage,
 } from './memory-lifecycle.js';
@@ -31,7 +32,7 @@ import { initializeScopedNotebook } from './scoped-notebook-owner.js';
 const userId = 'usr_00000000-0000-7000-8000-000000000001';
 
 /** Real User receipts and Git history exercise current self admission and exact historical bytes. */
-function fixture() {
+async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'memory-history-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
@@ -48,19 +49,20 @@ function fixture() {
     coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  const input = {
+  const opened = {
     coreDb,
-    userDb,
     actor: { kind: 'session' as const, userId },
     store: new FsStore({ dataRoot }),
     runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
     inflightCommands: new WeakMap(),
   };
   const baseRevision = initializeScopedNotebook({
-    ...input,
+    ...opened,
+    userDb,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:memory-history' },
   });
+  const input = { ...opened, userDb: await readMemoryUser(dataRoot, userId) };
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(dataRoot, 'users', userId, 'memory', 'notebook.git'),
   });
@@ -89,7 +91,7 @@ function fixture() {
 }
 
 /** Seed retained disallowed content below native publication to test disclosure independently. */
-function retained(f: ReturnType<typeof fixture>, content: string, publish = true) {
+function retained(f: Awaited<ReturnType<typeof fixture>>, content: string, publish = true) {
   const baseRevision = f.notebook.publishedRevision();
   const candidateRevision = f.notebook.prepare({
     baseRevision,
@@ -102,13 +104,14 @@ function retained(f: ReturnType<typeof fixture>, content: string, publish = true
 
 describe('native self Memory history', () => {
   it('preserves exact history after raw loss and fails closed after canonical Source pointer corruption', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.input, {
       requestId: randomUUID(),
       kind: 'document',
       title: 'Personal source',
       content: 'Exact retained evidence.',
     });
+    f.input.userDb = await readMemoryUser(f.input.coreDb.dataRoot, userId);
     const refs = [`source:${source.id}@${source.contentDigest}`];
     const original = f.request(
       f.notebook.publishedRevision(),
@@ -163,6 +166,7 @@ describe('native self Memory history', () => {
       baseRevision: restored.notebookRevision,
       candidateRevision: corruptRevision,
     });
+    f.input.userDb = await readMemoryUser(f.input.coreDb.dataRoot, userId);
     expect(() => readMemoryHistory(f.input, {})).toThrowError(
       expect.objectContaining({ code: 'recovery_required' })
     );
@@ -183,7 +187,7 @@ describe('native self Memory history', () => {
   });
 
   it('reads published history and exact diffs, then restores through one new publication and receipt', async () => {
-    const f = fixture();
+    const f = await fixture();
     const original = f.request();
     const saved = await saveMemoryPage(f.input, original);
     const edited = await editMemoryPage(
@@ -229,7 +233,7 @@ describe('native self Memory history', () => {
   });
 
   it('checks the current bearer before history, diff and restoration', async () => {
-    const f = fixture();
+    const f = await fixture();
     const saved = await saveMemoryPage(f.input, f.request());
     const token = createOpenKitAccessTokenRecord(f.input.coreDb, {
       ownerUserId: userId,
@@ -261,7 +265,7 @@ describe('native self Memory history', () => {
   });
 
   it('rechecks current authority after reading historical content', async () => {
-    const f = fixture();
+    const f = await fixture();
     await saveMemoryPage(f.input, f.request());
     const read = KnowledgeNotebook.prototype.readRevision;
     vi.spyOn(KnowledgeNotebook.prototype, 'readRevision').mockImplementationOnce(function (
@@ -276,7 +280,7 @@ describe('native self Memory history', () => {
   });
 
   it('withholds forgotten bodies, summaries, producers and paths and cannot restore their identity', async () => {
-    const f = fixture();
+    const f = await fixture();
     const saved = await saveMemoryPage(f.input, f.request());
     const edited = await editMemoryPage(
       f.input,
@@ -329,7 +333,7 @@ describe('native self Memory history', () => {
       (content: string) => content.replace('sensitivity: "normal"', 'sensitivity: "restricted"'),
     ],
   ])('does not disclose retained %s page metadata or text', async (_kind, modify) => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const saved = await saveMemoryPage(f.input, request);
     const revision = retained(f, modify(request.content));
@@ -350,7 +354,7 @@ describe('native self Memory history', () => {
   });
 
   it('fails closed on historical required semantics that the current scope schema cannot admit', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     await saveMemoryPage(f.input, request);
     retained(
@@ -366,7 +370,7 @@ describe('native self Memory history', () => {
   });
 
   it('does not disclose an unpublished candidate through a history cursor or diff', async () => {
-    const f = fixture();
+    const f = await fixture();
     const saved = await saveMemoryPage(f.input, f.request());
     const revision = retained(
       f,
@@ -382,7 +386,7 @@ describe('native self Memory history', () => {
   });
 
   it('clips ordinary UTF-8 display and refuses a partial restore', async () => {
-    const f = fixture();
+    const f = await fixture();
     const saved = await saveMemoryPage(
       f.input,
       f.request(undefined, 'preferences', '€'.repeat(24000))
@@ -413,7 +417,7 @@ describe('native self Memory history', () => {
   });
 
   it('refuses deletion through restore and does not overwrite a changed current base', async () => {
-    const f = fixture();
+    const f = await fixture();
     const saved = await saveMemoryPage(f.input, f.request());
     await expect(
       restoreMemoryHistory(f.input, {

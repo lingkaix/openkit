@@ -35,7 +35,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { readMemoryPage, saveMemoryPage } from './memory-lifecycle.js';
+import { readMemoryPage, readMemoryUser, saveMemoryPage } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { registerUserKnowledgeSource } from './scoped-knowledge-sources.js';
 import { initializeScopedNotebook, resolveScopedNotebookOwner } from './scoped-notebook-owner.js';
@@ -67,19 +67,27 @@ async function deployment() {
     return db;
   };
   workspaceDb(workspace.id);
-  const writer = {
+  const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
+  const inflightCommands = new WeakMap();
+  initializeScopedNotebook({
     coreDb,
     userDb,
     actor,
     store,
-    runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
-    inflightCommands: new WeakMap(),
-  };
-  initializeScopedNotebook({
-    ...writer,
+    runtimeConfigManager,
+    inflightCommands,
     target: { kind: 'user' },
     initialization: { requestId: randomUUID(), instructionReference: 'test:memory-portability' },
   });
+  const memoryUser = await readMemoryUser(dataRoot, userId);
+  const writer = {
+    coreDb,
+    userDb: memoryUser,
+    actor,
+    store,
+    runtimeConfigManager,
+    inflightCommands,
+  };
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(
       resolveScopedNotebookOwner({ ...writer, target: { kind: 'user' } }).notebookRoot,
@@ -89,7 +97,7 @@ async function deployment() {
   const timeline = await openAssistantTimeline(store, workspace.id, userId, 'Private Assistant');
   const access = {
     coreDb,
-    userDb,
+    userDb: memoryUser,
     store,
     requestActor: actor,
     actor: actorRef,
@@ -149,9 +157,18 @@ describe('User Memory selection trace portability', () => {
       title: 'PRIVATE_SOURCE_TITLE_ONLY',
       content: 'PRIVATE_SOURCE_BODY_ONLY',
     });
+    const publishedSource = await readMemoryUser(source.dataRoot, source.userId);
+    source.writer.userDb = publishedSource;
+    source.access.userDb = publishedSource;
     const sourceRefs = [`source:${literal.id}@${literal.contentDigest}`];
     const saved = await source.save(sourceRefs);
+    const savedSource = await readMemoryUser(source.dataRoot, source.userId);
+    source.writer.userDb = savedSource;
+    source.access.userDb = savedSource;
     await target.save();
+    const savedTarget = await readMemoryUser(target.dataRoot, target.userId);
+    target.writer.userDb = savedTarget;
+    target.access.userDb = savedTarget;
     const selected = await retrieveUserMemory({
       dataRoot: source.dataRoot,
       workspaceId: source.workspace.id,
