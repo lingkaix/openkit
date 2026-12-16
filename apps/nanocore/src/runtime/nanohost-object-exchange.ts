@@ -3006,22 +3006,35 @@ export function createNanoHostObjectExchange(
       operationLabel: 'bridge.close',
       signal: request.signal,
     });
+    return awaitSandboxBridgeClose(withdrawn.targetId, request);
+  }
+
+  async function awaitSandboxBridgeClose(
+    targetId: string,
+    request: HostSandboxBridgeCloseRequest & { readonly originPhysicalEpoch?: string }
+  ): Promise<Record<string, unknown>> {
     const status = await waitForObjectStatus(
-      withdrawn.targetId,
-      withdrawn.objectId,
-      (observed) =>
-        observed.phase === 'releasing' ||
-        observed.phase === 'absent' ||
-        (observed.phase === 'failed' &&
-          observed.kind === 'sandbox' &&
-          observed.residue === 'none') ||
-        observed.phase === 'unknown',
+      targetId,
+      request.incarnationId,
+      (observed, record) => {
+        if (observed.kind !== 'sandbox') return false;
+        if (observed.phase === 'releasing') return observed.step === 'bridge.close';
+        if (observed.phase === 'failed') {
+          // A later exact Stop is retained separately because the failed status stays locked.
+          return (
+            observed.residue === 'none' ||
+            doesRetainedExactStopCoverSandboxRequest(record, {
+              incarnationId: request.incarnationId,
+              sandboxId: request.sandboxId,
+              originPhysicalEpoch: request.originPhysicalEpoch,
+            })
+          );
+        }
+        return observed.phase === 'absent' || observed.phase === 'unknown';
+      },
       request.signal
     );
-    if (
-      status.phase === 'unknown' ||
-      (status.phase === 'failed' && status.kind === 'sandbox' && status.residue !== 'none')
-    ) {
+    if (status.phase === 'unknown') {
       throw new NanoHostObjectExchangeError(
         409,
         'recovery_required',
@@ -3102,18 +3115,25 @@ export function createNanoHostObjectExchange(
       },
       entry
     );
+    return awaitSandboxStop(withdrawn.targetId, rawRequest);
+  }
+
+  async function awaitSandboxStop(
+    targetId: string,
+    request: HostSandboxStopRequest
+  ): Promise<Record<string, unknown>> {
     const status = await waitForObjectStatus(
-      withdrawn.targetId,
-      withdrawn.objectId,
+      targetId,
+      request.incarnationId,
       (observed) =>
         observed.phase === 'absent' || observed.phase === 'failed' || observed.phase === 'unknown',
-      signal
+      request.signal
     );
     return projectSandboxStopStatus(
       status,
-      frozen.originPhysicalEpoch,
-      frozen.incarnationId,
-      frozen.sandboxId
+      request.originPhysicalEpoch,
+      request.incarnationId,
+      request.sandboxId
     );
   }
 
@@ -3131,15 +3151,16 @@ export function createNanoHostObjectExchange(
     }
     const durable = await readDesiredObject(targetId, request.incarnationId, request.signal);
     if (!durable || durable.kind !== 'sandbox') {
-      projectSandboxCleanupRecovery(durable, null, request);
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        `NanoHost Sandbox recovery has no durable object record for ${request.incarnationId}.`
+      );
     }
-    const status = await waitForObjectStatus(
-      targetId,
-      request.incarnationId,
-      (observed) => matchesSandboxCleanupRecoveryStatus(request.operation, observed),
-      request.signal
-    );
-    const result = projectSandboxCleanupRecovery(durable, status, request);
+    const result =
+      request.operation === 'bridge.close'
+        ? await awaitSandboxBridgeClose(targetId, request)
+        : await awaitSandboxStop(targetId, request);
     await request.consumeResult?.(result);
     return result;
   }
@@ -3771,55 +3792,6 @@ function sanitizeStorageObjectResult(
     );
   }
   return core;
-}
-
-function matchesSandboxCleanupRecoveryStatus(
-  operation: HostSandboxRecoveryRequest['operation'],
-  observed: HostObjectStatus
-): boolean {
-  return operation === 'bridge.close'
-    ? observed.phase === 'releasing' ||
-        observed.phase === 'absent' ||
-        observed.phase === 'failed' ||
-        observed.phase === 'unknown'
-    : observed.phase === 'absent' || observed.phase === 'failed' || observed.phase === 'unknown';
-}
-
-/**
- * Projects a Sandbox cleanup recovery outcome from a durable desired-object record, its observed
- * Host status, and the recovery request, or throws the typed `409 recovery_required` /
- * `500 effect_failed` error.
- */
-export function projectSandboxCleanupRecovery(
-  durable: Pick<StoredNanoHostDesiredObject, 'kind'> | null | undefined,
-  status: HostObjectStatus | null | undefined,
-  request: Pick<
-    HostSandboxRecoveryRequest,
-    'incarnationId' | 'sandboxId' | 'operation' | 'originPhysicalEpoch'
-  >
-): Record<string, unknown> {
-  if (!durable || durable.kind !== 'sandbox') {
-    throw new NanoHostObjectExchangeError(
-      409,
-      'recovery_required',
-      `NanoHost Sandbox recovery has no durable object record for ${request.incarnationId}.`
-    );
-  }
-  if (!status || !matchesSandboxCleanupRecoveryStatus(request.operation, status)) {
-    throw new NanoHostObjectExchangeError(
-      409,
-      'recovery_required',
-      `NanoHost Sandbox ${request.operation} for ${request.incarnationId} has no settled recovery status.`
-    );
-  }
-  return request.operation === 'bridge.close'
-    ? { sandboxId: request.sandboxId, state: 'closed' }
-    : projectSandboxStopStatus(
-        status,
-        request.originPhysicalEpoch,
-        request.incarnationId,
-        request.sandboxId
-      );
 }
 
 function projectSandboxStopStatus(
