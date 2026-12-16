@@ -57,6 +57,7 @@ import {
 import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 import type { PublicOperationAccess } from './operation-access.js';
+import { withWorkerWorkspaceMembership } from './workspace-membership-worker-read.js';
 
 /** Current eligibility cause; ownership remains a separate registry identity. */
 export type WorkspaceAuthority = 'member' | 'administrator';
@@ -456,6 +457,29 @@ export function currentWorkspaceAuthority(
     if (options?.dependencyFailure === 'throw') throw error;
     return null;
   }
+}
+
+/** Each dispatch or recovery check owns a fresh Worker read for the original responsible user. */
+export function withSchedulerLaunchAuthority<T>(
+  coreDb: CoreDb,
+  entry: CoreSchedulerQueueEntry,
+  run: (authorized: boolean) => T | Promise<T>
+): Promise<T> {
+  const userId = responsibleUserIdForActor(entry.triggerActor);
+  return withWorkerWorkspaceMembership(
+    coreDb,
+    {
+      mode: 'workspace',
+      workspaceId: entry.workspaceId,
+      memberUserIds: userId ? [userId] : [],
+    },
+    () =>
+      run(
+        currentSchedulerAdmissionWorkspaceAuthority(coreDb, entry, 'runtime.launch', true, {
+          dependencyFailure: 'throw',
+        }) !== null
+      )
+  );
 }
 
 /**

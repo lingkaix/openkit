@@ -832,6 +832,7 @@
             "isCurrentDeploymentAdministrator",
             "canPublishScheduledEvent",
             "currentSchedulerAdmissionWorkspaceAuthority",
+            "withSchedulerLaunchAuthority",
             "DeploymentAdminRequiredError",
             "currentScheduledTurnWorkspaceAuthority",
             "currentWorkerLineageWorkspaceAuthority",

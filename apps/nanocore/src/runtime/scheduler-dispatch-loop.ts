@@ -22,7 +22,10 @@ import {
   resolveAgentSetup,
 } from '../agents/setup-resolver.js';
 import { deriveArtifactReviewWorkerRequestId } from '../artifact-reviews.js';
-import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  currentSchedulerAdmissionWorkspaceAuthority,
+  withSchedulerLaunchAuthority,
+} from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadIdVisible } from '../auth/thread-visibility.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { readAssistantTaskHandoffSource } from '../internal-agents/assistant-handoff-source.js';
@@ -249,7 +252,8 @@ export async function runSchedulerDispatchLoop(
       continue;
     }
     if (claims.has(entry.queueEntryId)) return finish({ status: 'queued', reason: 'thread-busy' });
-    let release: (() => void) | undefined;
+    let claimed = false;
+    let release: () => void;
     try {
       release = input.store.enterWorkspaceMutation(entry.workspaceId);
     } catch (error) {
@@ -259,48 +263,6 @@ export async function runSchedulerDispatchLoop(
       continue;
     }
     try {
-      if (
-        !currentSchedulerAdmissionWorkspaceAuthority(input.coreDb, entry, 'runtime.launch', true)
-      ) {
-        const denied = await admitCoreScheduler(input.coreDb, {
-          mode: 'deny',
-          queueEntryId: entry.queueEntryId,
-          denialReason: 'authority-denied',
-        });
-        if (denied.kind !== 'queue')
-          throw new Error('Scheduler publication returned another family.');
-        return finish({ status: 'denied', entry: denied.entry });
-      }
-      if (entry.backendId !== input.executionBackend.id)
-        throw new Error('Queued admission does not name the configured execution backend.');
-      // An incomplete cross-store publication fences only its own request/Thread. Continue
-      // selecting eligible FIFO work; a receipt gap on A cannot veto independent Thread B.
-      const turnInput = readScheduledAdmissionText(input.coreDb, entry);
-      if (turnInput === null) {
-        sourceRecoveryRequired = true;
-        unpublishedQueueEntryIds.add(entry.queueEntryId);
-        count--;
-        continue;
-      }
-      const publication = schedulerEntryPublicationComplete(input, entry, turnInput);
-      if (!publication) {
-        if (entry.triggerActor.kind === 'automation') sourceRecoveryRequired = true;
-        unpublishedQueueEntryIds.add(entry.queueEntryId);
-        count--;
-        continue;
-      }
-      // Admission is only early refusal; the live activated policy decides before effects.
-      const sourceThreadId = publication === true ? null : publication.sourceThreadId;
-      if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) {
-        const denied = await admitCoreScheduler(input.coreDb, {
-          mode: 'deny',
-          queueEntryId: entry.queueEntryId,
-          denialReason: 'authority-denied',
-        });
-        if (denied.kind !== 'queue')
-          throw new Error('Scheduler publication returned another family.');
-        return finish({ status: 'denied', entry: denied.entry });
-      }
       const settling = Promise.withResolvers<void>();
       let acknowledgeSubmission!: (result: SchedulerDispatchLoopResult) => void;
       let submissionResult: SchedulerDispatchLoopResult | undefined;
@@ -310,24 +272,77 @@ export async function runSchedulerDispatchLoop(
           resolve(result);
         };
       });
-      const promise = withTurnDispatchTelemetry(entry.turnId, () =>
-        dispatchSchedulerAdmission(
-          input,
-          entry,
-          sourceThreadId,
-          settling.resolve,
-          acknowledgeSubmission,
-          deferredQueueEntryIds
-        )
+      // The membership context follows this invocation through preparation and submission,
+      // independent of the request that published the Turn.
+      const promise = withSchedulerLaunchAuthority(
+        input.coreDb,
+        entry,
+        async (authorized): Promise<SchedulerDispatchLoopResult> => {
+          // Another pass can claim the FIFO head while the Worker reads membership.
+          if (claims.has(entry.queueEntryId) || preparing())
+            return {
+              startedTurns: [],
+              terminalResult: { status: 'queued', reason: 'thread-busy' },
+            };
+          if (input.agentWorkPaused?.())
+            return {
+              startedTurns: [],
+              terminalResult: { status: 'queued', reason: 'agent-work-paused' },
+            };
+          if (!isScopeAdmitted(input.coreDb.dataRoot, 'workspace', entry.workspaceId))
+            return {
+              startedTurns: [],
+              terminalResult: { status: 'queued', reason: 'recovery-required' },
+            };
+          const deny = async (): Promise<SchedulerDispatchLoopResult> => {
+            const denied = await admitCoreScheduler(input.coreDb, {
+              mode: 'deny',
+              queueEntryId: entry.queueEntryId,
+              denialReason: 'authority-denied',
+            });
+            if (denied.kind !== 'queue')
+              throw new Error('Scheduler publication returned another family.');
+            return { startedTurns: [], terminalResult: { status: 'denied', entry: denied.entry } };
+          };
+          if (!authorized) return deny();
+          if (entry.backendId !== input.executionBackend.id)
+            throw new Error('Queued admission does not name the configured execution backend.');
+          const turnInput = readScheduledAdmissionText(input.coreDb, entry);
+          const publication =
+            turnInput !== null && schedulerEntryPublicationComplete(input, entry, turnInput);
+          if (!publication)
+            return {
+              startedTurns: [],
+              terminalResult: {
+                status: 'queued',
+                reason:
+                  turnInput === null || entry.triggerActor.kind === 'automation'
+                    ? 'recovery-required'
+                    : 'entry-publication-pending',
+              },
+            };
+          const sourceThreadId = publication === true ? null : publication.sourceThreadId;
+          if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) return deny();
+          const invocation = withTurnDispatchTelemetry(entry.turnId, () =>
+            dispatchSchedulerAdmission(
+              input,
+              entry,
+              sourceThreadId,
+              settling.resolve,
+              acknowledgeSubmission,
+              deferredQueueEntryIds
+            )
+          );
+          claims.set(entry.queueEntryId, invocation);
+          const forget = () => {
+            release();
+            if (claims.get(entry.queueEntryId) === invocation) claims.delete(entry.queueEntryId);
+          };
+          void invocation.then(forget, forget);
+          claimed = true;
+          return invocation;
+        }
       );
-      claims.set(entry.queueEntryId, promise);
-      const releaseDispatch = release;
-      const forget = () => {
-        releaseDispatch();
-        if (claims.get(entry.queueEntryId) === promise) claims.delete(entry.queueEntryId);
-      };
-      void promise.then(forget, forget);
-      release = undefined;
       const completion = Promise.race([promise, submitted]).then((result) => {
         if (result === submissionResult)
           void promise.catch((error: unknown) =>
@@ -345,6 +360,7 @@ export async function runSchedulerDispatchLoop(
         result.terminalResult.status === 'queued' &&
         result.terminalResult.reason === 'thread-busy'
       ) {
+        if (!claimed) return finish(result.terminalResult);
         // The Core claim refused a held placement. Keep the admission queued and select the next
         // eligible entry; the release wake or a later pass dispatches it in FIFO order.
         heldQueueEntryIds.add(entry.queueEntryId);
@@ -354,9 +370,11 @@ export async function runSchedulerDispatchLoop(
       }
       if (
         result.terminalResult.status === 'queued' &&
-        result.terminalResult.reason === 'recovery-required'
+        (result.terminalResult.reason === 'recovery-required' ||
+          result.terminalResult.reason === 'entry-publication-pending')
       ) {
-        sourceRecoveryRequired = true;
+        // An incomplete publication fences only its own request and Thread.
+        if (result.terminalResult.reason === 'recovery-required') sourceRecoveryRequired = true;
         unpublishedQueueEntryIds.add(entry.queueEntryId);
         count--;
         continue;
@@ -367,7 +385,7 @@ export async function runSchedulerDispatchLoop(
       )
         return finish(result.terminalResult);
     } finally {
-      release?.();
+      if (!claimed) release();
     }
   }
   return finish({ status: 'queued', reason: 'max-dispatches' });

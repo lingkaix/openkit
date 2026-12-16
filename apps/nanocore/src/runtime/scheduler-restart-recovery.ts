@@ -1,4 +1,4 @@
-import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { withSchedulerLaunchAuthority } from '../auth/operation-authorizer.js';
 import type { BootPhaseOutcome } from '../bootstrap/phases.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import type { FsStore } from '../lib/store.js';
@@ -235,12 +235,10 @@ export async function runSchedulerRecoveryMaintenance(
       if (attempt.backendId !== input.executionBackend.id)
         throw new Error('Attempt backend identity changed.');
       const entry = requireSchedulerAdmissionEntry(coreDb, attempt.queueEntryId);
-      const revoked = !currentSchedulerAdmissionWorkspaceAuthority(
-        coreDb,
-        entry,
-        'runtime.launch',
-        true
-      );
+      const revoked =
+        attempt.phase === 'open' &&
+        (await withSchedulerLaunchAuthority(coreDb, entry, (authorized) => !authorized));
+      if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)) continue;
       const preparationExpired =
         attempt.deadline === null &&
         Date.parse(timestamp) - Date.parse(attempt.createdAt) >= EXECUTION_ATTEMPT_BUDGET_MS;
@@ -266,6 +264,7 @@ export async function runSchedulerRecoveryMaintenance(
           ...(input.now ? { now: input.now } : {}),
         });
         // The native submission intent might have won while the expiry check awaited the writer.
+        if (current.phase === 'closed') continue;
         if (preparationFence && current.terminalCause !== 'preparation-deadline') continue;
         if (current.operationId)
           await observeRecoveryOperation(coreDb, input.executionBackend, 'cancel', current);
