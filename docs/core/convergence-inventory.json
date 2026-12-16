@@ -1210,8 +1210,8 @@
           "kind": "wire-validator",
           "symbol": "fn is_physical_epoch",
           "path": "apps/nanohost/src/contract/shared_values.rs",
-          "lineStart": 104,
-          "lineEnd": 104
+          "lineStart": 103,
+          "lineEnd": 103
         },
         {
           "kind": "wire-schema",
@@ -1241,8 +1241,8 @@
           "kind": "wire-enum",
           "symbol": "pub enum OuterSessionOperation",
           "path": "apps/nanohost/src/session/nanocore_session.rs",
-          "lineStart": 1060,
-          "lineEnd": 1060
+          "lineStart": 1055,
+          "lineEnd": 1055
         }
       ],
       "tests": [
@@ -1439,15 +1439,15 @@
           "kind": "retained-type",
           "symbol": "struct ReceiptRecord",
           "path": "apps/nanohost/src/exec_core/receipt_store.rs",
-          "lineStart": 791,
-          "lineEnd": 791
+          "lineStart": 799,
+          "lineEnd": 799
         },
         {
           "kind": "retained-type",
           "symbol": "enum CreateOutcome",
           "path": "apps/nanohost/src/exec_core/receipt_store.rs",
-          "lineStart": 766,
-          "lineEnd": 766
+          "lineStart": 774,
+          "lineEnd": 774
         }
       ],
       "tests": [
