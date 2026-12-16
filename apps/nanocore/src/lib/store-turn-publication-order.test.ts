@@ -16,6 +16,7 @@ import * as pendingFlow from '../runtime/pending-request-flow.js';
 import type { WorkerArtifactCapture } from '../runtime/worker-governance-backend.js';
 import { importWorkerTranscript } from '../runtime/worker-transcript.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { CONTROL_WORKER_LIMITS } from '../storage/control-store-config.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -43,6 +44,10 @@ import { FsStore } from './store.js';
 // Independent trusted-producer token; old createItem accepts the extra runtime argument without this feature.
 const RETAINED_PROGRESS_PUBLICATION = 'progress' as const;
 
+/** Held progress input size for the byte witness; below the per-request payload limit. */
+const HELD_INPUT_BYTES = 512 * 1024;
+/** Probe margin; covers the 64-byte envelope and JSON quotes, far below HELD_INPUT_BYTES. */
+const PROBE_MARGIN_BYTES = 64 * 1024;
 const transport = vi.hoisted(() => ({
   workers: [] as NativeWorker[],
   postedItemIds: [] as string[],
@@ -95,18 +100,22 @@ vi.mock('node:worker_threads', async (load) => {
         if (event === 'exit') transport.beforeExit?.(this);
         const reply = controlWorkerReply(args[0]),
           hold = transport.hold;
+        // The v101 reply envelope carries the operation and the request id; the inner reply may not.
+        const envelope = args[0] as { id?: unknown; operation?: unknown } | null;
+        const operation =
+          reply && typeof reply === 'object' && 'operation' in reply
+            ? reply.operation
+            : envelope?.operation;
+        const id = reply && typeof reply === 'object' && 'id' in reply ? reply.id : envelope?.id;
         if (
           event === 'message' &&
           hold &&
           !hold.deliver &&
           typeof reply === 'object' &&
           reply !== null &&
-          'operation' in reply &&
-          reply.operation === hold.operation &&
+          operation === hold.operation &&
           (!hold.itemIds ||
-            ('id' in reply &&
-              typeof reply.id === 'number' &&
-              hold.itemIds.has(transport.postedItemRpcIds.get(reply.id) ?? '')))
+            (typeof id === 'number' && hold.itemIds.has(transport.postedItemRpcIds.get(id) ?? '')))
         ) {
           hold.worker = this;
           hold.deliver = () => super.emit(event, ...args);
@@ -1173,30 +1182,55 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     type: 'status',
     level: 'info',
     title: 'Genuine progress before host loss',
-    summary: 'p'.repeat(1024),
+    // Large on purpose: a leak of this input or its progress copy is far above the probe margin.
+    summary: 'p'.repeat(HELD_INPUT_BYTES),
     status: 'completed',
     createdAt: stamp,
     completedAt: stamp,
   });
   const database = `workspace:${workspaceDbPath(f.root, f.workspace.id)}`;
   const client = getControlStoreWorkerClient();
-  const state = client as unknown as {
-    entry: CoreWriteEntry;
-    progressCopyBytes?: Map<string, number>;
-  };
+  // Byte witness through behavior (SUP-W1-A-BYTES-BEHAVIOR-1215): one non-progress publication on
+  // the same database whose JSON needs all of pendingBytes except PROBE_MARGIN_BYTES. The
+  // synchronous admission refuses it with busy while the held input and progress copy are
+  // reserved, and admits it once they are released. Its prepare posts nothing to a Worker.
+  const probeScope = nativeProductScope(f.root, { kind: 'workspace', workspaceId: f.workspace.id });
+  expect(`workspace:${probeScope.path}`).toBe(database);
+  const probeBodyBytes = CONTROL_WORKER_LIMITS.pendingBytes - PROBE_MARGIN_BYTES;
+  let probeSerial = 0;
+  const probe = () =>
+    client.runTurnPublication(
+      {
+        database: `workspace:${probeScope.path}`,
+        path: probeScope.path,
+        dataRoot: f.root,
+        create: false,
+        initialize: 'workspace',
+        productOwner: probeScope.owner,
+        contentMount: probeScope.contentMount,
+      },
+      [`bytes-probe-${probeSerial++}`],
+      // Two halves: one entry string may not exceed the Turn publication string cap.
+      {
+        first: 'x'.repeat(Math.floor(probeBodyBytes / 2)),
+        second: 'x'.repeat(Math.ceil(probeBodyBytes / 2)),
+      },
+      async () => 'admitted' as const
+    );
+  const busy = { code: 'busy', commit: 'not-committed' };
   const gate = holdReply('item', new Set([item.id]));
   const original = observe(
     f.store.refreshDisplayProjectionItem(item, RETAINED_PROGRESS_PUBLICATION)
   );
   let settled = false;
-  let progressAtSettlement: number[] | undefined;
-  let inputBytesAtSettlement: number | undefined;
+  let probeAtSettlement: Promise<unknown> | undefined;
   void original.then(() => {
     settled = true;
-    progressAtSettlement = [...state.progressCopyBytes!.values()];
-    inputBytesAtSettlement = state.entry.inputBytesFor(database);
+    // Started in the settlement callback: input and progress-copy bytes are already released.
+    probeAtSettlement = probe().catch((error: unknown) => error);
   });
-  const exitSnapshots: Array<{ inputBytes: number; settled: boolean }> = [];
+  const exitSnapshots: Array<{ probe: Promise<unknown>; settled: boolean }> = [];
+  let terminated = false;
   let observationErrors = 0;
   try {
     await Promise.race([
@@ -1207,18 +1241,31 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     ]);
     const worker = transport.hold!.worker;
     expect(worker).toBeDefined();
-    expect(state.progressCopyBytes).toBeInstanceOf(Map);
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
+    // Negative control: while the reply is held, the probe size discriminates. The admission
+    // refusal is synchronous, so the outcome is known before the next event-loop turn.
+    const heldProbe = probe().then(
+      () => 'admitted' as const,
+      (error: unknown) => error
+    );
+    expect(
+      await Promise.race([
+        heldProbe,
+        new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+      ])
+    ).toMatchObject(busy);
     transport.beforeExit = (current) => {
       if (current !== worker) return;
       try {
-        exitSnapshots.push({ inputBytes: state.entry.inputBytesFor(database), settled });
+        // The admission check runs synchronously inside this exit callback.
+        exitSnapshots.push({ probe: probe().catch((error: unknown) => error), settled });
       } catch {
         observationErrors++;
       }
     };
     // Only the original real post-COMMIT reply is lost; the original native host actually exits.
     await worker!.terminate();
+    terminated = true;
     gate.release(false);
     const result = await original;
     expect(result).toMatchObject({
@@ -1230,13 +1277,14 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     expect(observationErrors).toBe(0);
     expect(exitSnapshots).toHaveLength(1);
     expect(exitSnapshots[0]!.settled).toBe(false);
-    expect(exitSnapshots[0]!.inputBytes).toBeGreaterThan(0); // Actual request backing survived until real exit processing.
-    // Snapshot at original settlement, independently of termination and R6 OPEN backing:
-    // the lost request's input backing and progress copies are already released.
-    expect(inputBytesAtSettlement).toBe(0);
-    expect(progressAtSettlement?.every((bytes) => bytes === 0)).toBe(true);
-    expect(state.entry.inputBytesFor(database)).toBe(0);
-    expect([...state.progressCopyBytes!.values()].every((bytes) => bytes === 0)).toBe(true);
+    // Actual request backing survived until real exit processing.
+    expect(await exitSnapshots[0]!.probe).toMatchObject(busy);
+    // At original settlement, independently of termination and R6 OPEN backing (below the
+    // margin), the lost request's input backing and progress copy are already released.
+    expect(probeAtSettlement).toBeDefined();
+    expect(await probeAtSettlement).toBe('admitted');
+    // Right after the settlement, with no wait, the same probe is admitted again.
+    await expect(probe()).resolves.toBe('admitted');
     // W8 permits a fresh submission after replacement, never replay of the lost command.
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
     const dependent = message(f.turn, 'New submission after writer replacement');
@@ -1250,7 +1298,8 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
       dependent,
     ]);
   } finally {
-    gate.release(false);
+    // Before the real exit a dropped reply would never settle the original: deliver it instead.
+    gate.release(!terminated);
     transport.beforeExit = undefined;
     await original;
   }
