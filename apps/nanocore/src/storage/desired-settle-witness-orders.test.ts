@@ -26,10 +26,7 @@ import {
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import {
-  admitTestNativeEnvironmentForRoot,
-  recordTestNativeRuntimeTarget,
-} from '../test-support/native-environment.js';
+import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
@@ -141,11 +138,14 @@ describe('desired-settle S6 bridge order', () => {
     });
     onTestFinished(() => native.restore());
     {
-      const target = await recordTestNativeRuntimeTarget(coreDb);
-      if (!target.physicalEpoch) throw new Error('Missing original Host readiness.');
+      // The peer authenticates on the fixture's own NanoHost opening. Opening another one here
+      // would leave the Core exchange on an opening with no live Host connection.
+      const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+      const read = await owner.readRuntimeTarget('target_local');
+      const target = read.state === 'ready' ? read.value : null;
+      if (!target?.physicalEpoch) throw new Error('Missing original Host readiness.');
       const ready = Promise.withResolvers<ClientHttp2Session>();
       const finish = Promise.withResolvers<void>();
-      const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
       const peer = withStockNanoHostStopPeer(
         coreDb,
         { ...target, physicalEpoch: target.physicalEpoch },
