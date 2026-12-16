@@ -119,6 +119,22 @@ function isWorkspaceCaptureAccept(value: unknown): boolean {
   );
 }
 
+/**
+ * Any posted frame for this database except a physical forecast, read at the frame or its
+ * `command`. This keeps the original no-extra-post scope: every non-forecast command counts.
+ */
+function isNonForecastPost(value: unknown, database: string): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  const frame = value as {
+    database?: unknown;
+    operation?: unknown;
+    command?: { database?: unknown; operation?: unknown } | null;
+  };
+  const command = frame.command !== null && typeof frame.command === 'object' ? frame.command : {};
+  if (frame.database !== database && command.database !== database) return false;
+  return frame.operation !== 'physical-forecast' && command.operation !== 'physical-forecast';
+}
+
 /** Builds original attachment, package, Turn and backend provenance through their actual owners. */
 async function fixture(bytes = Buffer.from('original captured work\n')) {
   const root = mkdtempSync(join(tmpdir(), 'capture-recovery-owner-'));
@@ -695,8 +711,11 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     // Existing worker-client test method: each real postMessage call records its actual host.
     // Opening finished before the spy; this scope has only this capture's in-flight operation.
     const capturePosts = posted.mock.calls.flatMap(([request], index) =>
-      isWorkspaceCapturePost(request, database) ? [posted.mock.contexts[index]] : []
+      isNonForecastPost(request, database) ? [posted.mock.contexts[index]] : []
     );
+    expect(
+      posted.mock.calls.filter(([request]) => isWorkspaceCapturePost(request, database)).length
+    ).toBeGreaterThan(0);
     expect(capturePosts.length).toBeGreaterThan(0);
     expect(new Set(capturePosts).size).toBe(1);
     const failedHost = capturePosts[0] as Worker;
@@ -705,7 +724,7 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     expect(failure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
     expect(failure).not.toBeInstanceOf(PreservedWorkspaceCaptureRefusal);
     expect(
-      posted.mock.calls.filter(([request]) => isWorkspaceCapturePost(request, database))
+      posted.mock.calls.filter(([request]) => isNonForecastPost(request, database))
     ).toHaveLength(capturePosts.length);
     expect(rows(f.db)).toEqual(committed);
     expect(await readRawWorkspaceCapture(f.root, f.identity)).toEqual(f.source);

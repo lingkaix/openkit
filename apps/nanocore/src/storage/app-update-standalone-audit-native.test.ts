@@ -16,7 +16,10 @@ import {
 } from '../auth/access-token-store.js';
 import type { BetterAuthServer } from '../auth/middleware.js';
 import { createApp } from '../test-support/app.js';
-import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
+import {
+  controlWorkerRequest,
+  expectOnlyReattachAndReads,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -491,8 +494,18 @@ it.each([0, 1] as const)(
     const response = await result;
     expect(response.status).toBe(500); // Existing HTTP boundary for an unclassified unknown native error.
     expect(f.commands.filter((command) => command.op === 'start').length).toBe(stage);
+    // After the real exit only reattach OPENs follow: each matches an original opening, at most one
+    // per file, and no read, mutation or Ready frame. Exact count: original plus one OPEN per file.
     expectOnlyReattachAndReads(fault.messages, posts);
-    expect(fault.workers).toHaveLength(workers + 1);
+    const after = fault.messages.slice(posts).map((frame) => controlWorkerRequest(frame));
+    const opens = after.filter((request) => request?.operation === 'open');
+    expect(opens).toHaveLength(after.length);
+    expect(new Set(opens.map((request) => (request as { database: string }).database)).size).toBe(
+      opens.length
+    );
+    expect(fault.messages.length).toBe(posts + opens.length);
+    // The reattachment runs on one replacement host only when it reopens a file.
+    expect(fault.workers.length).toBe(workers + (opens.length > 0 ? 1 : 0));
     expect(f.rows()).toEqual(prefix);
     expect(await f.coldRows()).toEqual(prefix);
   }

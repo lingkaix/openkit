@@ -3914,6 +3914,13 @@ it.each(['receipt-sql-failure', 'lost-full-ack'] as const)(
             )
             .all(requestId)
         ).toEqual([]);
+        // The refused replay writes no audit event.
+        expect(
+          f.workspaceDb.sqlite
+            .prepare('SELECT request_id FROM audit_events WHERE request_id = ?')
+            .all(requestId)
+        ).toEqual([]);
+        expect(listSqliteAuditEvents(f.workspaceDb.sqlite, f.workspace.id)).toEqual(originalAudits);
         expect(schemaHistoryBytes(historyRoot)).toEqual(publishedHistory);
       } else {
         expect(actualFailure).toMatchObject({ code: 'unavailable', commit: 'unknown' });

@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import fs, { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
 import {
   ActorRefSchema,
@@ -20,7 +20,10 @@ import { expect, vi } from 'vitest';
 import { createApp, createDefaultWorkerControlGateway, prepareNanoHostOwner } from '../app.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
+  createRuntimeConfigManager,
   loadRuntimeConfig,
+  type RuntimeConfigManager,
+  type RuntimeConfigSnapshot,
 } from '../config/runtime-config.js';
 import type { FsStore } from '../lib/store.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
@@ -46,6 +49,10 @@ import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import {
+  runtimePolicyIdentityForSnapshot,
+  sameRuntimePolicyIdentity,
+} from '../storage/runtime-policy-publication.js';
 import {
   currentAdmittedTestNanoHostStorage,
   openAdmittedTestNanoHost,
@@ -77,6 +84,59 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from './store.js';
+
+/** One fixture Policy publisher per data root, so a Core reopen keeps the same publisher. */
+const fixturePolicyPublishers = new Map<
+  string,
+  { manager: RuntimeConfigManager; publisherId: string | null }
+>();
+
+/**
+ * Publishes the fixture's actual runtime snapshot as the Core runtime Policy, as index.ts:885 and
+ * app.ts:1294 do, through the existing RuntimeConfigManager.bindNativePolicyPublication.
+ * A publisher that this fixture does not own is respected and left in place.
+ * On a Core reopen the same manager publishes again on the new opening.
+ * When the saved configuration changed, the same manager reloads it before it publishes.
+ * @param coreDb Caller-owned Core database of the fixture.
+ * @param snapshot The fixture's current runtime configuration snapshot.
+ */
+export async function publishNativeTaskFixturePolicy(
+  coreDb: ReturnType<typeof openCoreDb>,
+  snapshot: RuntimeConfigSnapshot
+): Promise<void> {
+  const client = getControlStoreWorkerClient();
+  const key = resolve(coreDb.dataRoot);
+  const own = fixturePolicyPublishers.get(key);
+  const observed = await client.runtimePolicyPublication(coreDb, { kind: 'inspect' });
+  if (observed.publisherId !== null && observed.publisherId !== own?.publisherId) {
+    // Another owner (for example createApp) publishes this Core generation.
+    if (observed.state !== 'active') throw new Error('Fixture runtime Policy is unavailable.');
+    return;
+  }
+  const entry = own ?? {
+    manager: createRuntimeConfigManager({ dataRoot: coreDb.dataRoot, initialSnapshot: snapshot }),
+    publisherId: null,
+  };
+  fixturePolicyPublishers.set(key, entry);
+  const wanted = runtimePolicyIdentityForSnapshot(snapshot);
+  if (
+    own &&
+    !sameRuntimePolicyIdentity(runtimePolicyIdentityForSnapshot(entry.manager.current()), wanted)
+  ) {
+    // Changed saved configuration: the same publisher reloads and publishes it.
+    await entry.manager.bindNativePolicyPublication(coreDb);
+    await entry.manager.reload({ mode: 'safe', dryRun: false });
+  }
+  await entry.manager.bindNativePolicyPublication(coreDb);
+  const published = await client.runtimePolicyPublication(coreDb, { kind: 'inspect' });
+  if (
+    published.state !== 'active' ||
+    !published.identity ||
+    !sameRuntimePolicyIdentity(published.identity, wanted)
+  )
+    throw new Error('Fixture runtime Policy publication does not match the fixture snapshot.');
+  entry.publisherId = published.publisherId;
+}
 
 /**
  * Models the peer; native owners fence delivery and release; interrupted finals follow real commands.
@@ -221,9 +281,19 @@ export async function createNativeTaskAdmissionFixture(
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
     configuredFileStorageAdmission(coreDb.dataRoot);
   const startup = observeNativeTaskStartup(store);
+  const readFixtureRuntimeConfig =
+    options.readRuntimeConfig ??
+    (() =>
+      createInMemoryRuntimeConfigSnapshot({
+        dataRoot: coreDb.dataRoot,
+        workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
+      }));
   const admitted = existingReadyStorage
     ? ({ state: 'ready', value: existingReadyStorage } as const)
     : await reopenAdmittedTestNanoHost(coreDb);
+  // Core decisions require the published runtime Policy; publish it on this opening before the
+  // first grant. A reopened Core gets a new opening, so each fixture creation publishes again.
+  await publishNativeTaskFixturePolicy(coreDb, readFixtureRuntimeConfig());
   const { owner } = admitted.value;
   const harnessWriter = owner.harnessTurnLifecycle;
   const workerControlGateway =
@@ -694,13 +764,7 @@ export async function createNativeTaskAdmissionFixture(
     ...(options.policyInterception ? { policyInterception: options.policyInterception } : {}),
     ...(options.vaultBackend ? { vaultBackend: options.vaultBackend } : {}),
     env: {},
-    readRuntimeConfig:
-      options.readRuntimeConfig ??
-      (() =>
-        createInMemoryRuntimeConfigSnapshot({
-          dataRoot: coreDb.dataRoot,
-          workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
-        })),
+    readRuntimeConfig: readFixtureRuntimeConfig,
     nanoHostSessionDispatch: sessionDispatch,
     nanoHostRecovery: {
       owner: { state: 'ready', value: owner },
@@ -1337,6 +1401,8 @@ export async function createNativeTaskAdmissionFixture(
     }
   });
   return {
+    /** Publishes the fixture's current runtime snapshot again, for example after a config change. */
+    refreshPolicy: () => publishNativeTaskFixturePolicy(coreDb, readFixtureRuntimeConfig()),
     adoptionCarriages,
     stockCreatePeer,
     outside,

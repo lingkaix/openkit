@@ -10,7 +10,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
@@ -38,7 +38,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
     write: sandboxFixture(core),
     setup: async (write: (sqlite: Database.Database) => void) =>
       await mutateAdmittedTestNanoHost(core, write),
-    read: <T>(query: (sqlite: Database.Database) => T) => readAdmittedTestNanoHost(core, query),
+    read: <T>(query: (sqlite: Database.Database) => T) => readTestEvidence(core, query),
     async reopen() {
       await shutdownControlStoreWorkerClient();
       admitted = await openAdmittedTestNanoHost(core);
@@ -149,7 +149,7 @@ it.each(['claimed', 'closing'])(
     join('one');
     join('one');
     if (state === 'closing')
-      f.owner.setup((sqlite) => {
+      await f.owner.setup((sqlite) => {
         sqlite
           .prepare("UPDATE sandbox_participants SET state='closing' WHERE participant_id=?")
           .run(spec(f, 'one').participantId);
@@ -366,7 +366,7 @@ it.each(['same', 'different', 'removed'] as const)(
     for (const phase of ['begin', 'dispose'] as const) f.owner.write('close', { ...first, phase });
     expect(claims(f).members).toMatchObject([{ state: 'disposed' }]);
     if (mode === 'removed')
-      f.owner.setup((db) => {
+      await f.owner.setup((db) => {
         db.prepare("DELETE FROM sandbox_participants WHERE state='disposed'").run();
       });
     await f.owner.reopen();
