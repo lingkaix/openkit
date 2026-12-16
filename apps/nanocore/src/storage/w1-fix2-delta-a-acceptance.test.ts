@@ -36,6 +36,10 @@ async function setup() {
   const h = await host();
   const client = getControlStoreWorkerClient();
   const f = journal(h, randomUUID());
+  // The journal session is a distinct connection. The writer admits it only after the slot is registered.
+  h.storage.publicationBarrier?.registerActiveConnection(
+    f.admission('session').options.expectedTenure
+  );
   const inspect = () => client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   await inspect();
   const owner = h.storage.v2?.coreOpening;

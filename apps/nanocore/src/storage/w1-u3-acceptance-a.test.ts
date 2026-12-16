@@ -57,6 +57,10 @@ async function setup() {
   const h = await host();
   const client = getControlStoreWorkerClient();
   const f = journal(h, randomUUID());
+  // The journal session is a distinct connection. The writer admits it only after the slot is registered.
+  h.storage.publicationBarrier?.registerActiveConnection(
+    f.admission('session').options.expectedTenure
+  );
   await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   const owner = h.storage.v2?.coreOpening;
   if (!owner) throw new Error('Core opening is not admitted.');
@@ -793,7 +797,9 @@ it('RA12 a command minted by a retired client cannot run on a later opening with
     return c;
   };
   const old = await start();
-  const ownerGeneration = frames.acknowledgedOpens(f.database).at(-1)?.openingGeneration;
+  const initialOpens = frames.acknowledgedOpens(f.database);
+  const ownerGeneration = initialOpens.at(-1)?.openingGeneration;
+  if (typeof ownerGeneration !== 'number') throw new Error('Opening generation unavailable');
   // PriorCommand rules out shipping a frozen command to another client.
   // Retain the original public operation with its original receiver instead.
   const write = old.write.bind(
@@ -805,7 +811,10 @@ it('RA12 a command minted by a retired client cannot run on a later opening with
   );
   const current = await start();
   expect(current).not.toBe(old);
-  expect(frames.acknowledgedOpens(f.database).at(-1)?.openingGeneration).toBe(ownerGeneration);
+  const reopenedOpens = frames.acknowledgedOpens(f.database);
+  expect(
+    reopenedOpens.length > initialOpens.length ? reopenedOpens.at(-1)?.openingGeneration : undefined
+  ).toBe(ownerGeneration);
   const result = await observe(write());
   const rows = h.core.sqlite
     .prepare("SELECT count(*) FROM sqlite_schema WHERE name='stale_owner'")

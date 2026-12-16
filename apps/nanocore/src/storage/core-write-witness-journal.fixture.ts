@@ -48,7 +48,7 @@ export function observeAcknowledgedNativeFrames() {
     const requests = post.mock.calls.flatMap((args, index) => {
       const request = controlWorkerRequest(args[0]);
       const worker = post.mock.contexts[index];
-      return request && worker instanceof Worker ? [{ request, worker }] : [];
+      return request && worker instanceof Worker ? [{ order: index, request, worker }] : [];
     });
     const replies: {
       reply: NonNullable<ReturnType<typeof controlWorkerReply>>;
@@ -82,6 +82,7 @@ export function observeAcknowledgedNativeFrames() {
       if (!ack) return [];
       return [
         {
+          order: row.order,
           id: request.id,
           openingGeneration: request.operation === 'open' ? request.openingGeneration : undefined,
           worker: row.worker,
@@ -95,8 +96,8 @@ export function observeAcknowledgedNativeFrames() {
     const { exited } = snapshot();
     const lastOpen = opens.at(-1);
     const lastClose = closes.at(-1);
-    if (lastClose && (!lastOpen || lastClose.id > lastOpen.id)) return undefined;
-    if (lastOpen && exited.has(lastOpen.worker)) return undefined;
+    if (lastClose && (!lastOpen || lastClose.order > lastOpen.order)) return undefined;
+    if (lastOpen ? exited.has(lastOpen.worker) : exited.size > 0) return undefined;
     if (typeof lastOpen?.openingGeneration === 'number') return lastOpen.openingGeneration;
     return bound;
   }
