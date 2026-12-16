@@ -63,10 +63,7 @@ import {
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempts.js';
-import {
-  readExecutionJournalInvocation,
-  readExecutionJournalRoot,
-} from './execution-step-journal.js';
+import { readExecutionJournalInvocation, readExecutionJournalRoot } from './execution-journal.js';
 import {
   createNanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
