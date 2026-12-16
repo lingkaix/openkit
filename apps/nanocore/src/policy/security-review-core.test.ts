@@ -31,6 +31,7 @@ import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { getSchedulerPreparationClaims } from '../runtime/scheduler-dispatch-loop.js';
 import { createDefaultWorkerMcpGateway } from '../runtime/worker-mcp-gateway.js';
 import { findSchedulerAdmissionForTurn } from '../scheduler-records.js';
+import { currentAdmittedTestNanoHostStorage } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -460,11 +461,15 @@ async function fixture(agentId: 'security-review' | 'ordinary-reviewer') {
   let turnId = '';
   let protocolId = 0;
   async function start() {
+    // Existing image/placement/Harness metadata peers do NOT prove physical execution.
+    await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => manager.current(),
     });
-    // Existing image/placement/Harness metadata peers do NOT prove physical execution.
-    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    const nanoHostStorage = {
+      state: 'ready' as const,
+      value: currentAdmittedTestNanoHostStorage(coreDb)!,
+    };
     gateway = createDefaultWorkerMcpGateway(coreDb);
     pending = createPendingRequestFixture({ coreDb, store, workspaceId: WORKSPACE });
     taskApp = createApp({
@@ -524,7 +529,7 @@ async function fixture(agentId: 'security-review' | 'ordinary-reviewer') {
     if (!closeout) throw new Error('The actual Turn has no full native closeout owner.');
     await native.waitForStartup(turn.id);
     token = native.executor.capabilityToken;
-    const pkg = native.workerControlGateway.authenticatePackageToken(`Bearer ${token}`, {
+    const pkg = await native.workerControlGateway.authenticatePackageToken(`Bearer ${token}`, {
       tokenFamily: 'capability',
     });
     expect(pkg.scope).toMatchObject({ workspaceId: WORKSPACE, threadId: THREAD, turnId });

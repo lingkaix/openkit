@@ -31,7 +31,10 @@ import {
 import type { CoreDb } from './storage/db.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations } from './storage/migrate.js';
-import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  openAdmittedTestNanoHost,
+} from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
@@ -147,13 +150,17 @@ describe('MCP changed-definition exposure through real Core and native capture',
           { catalog, path: join(dataRoot, 'catalog.json'), workspaceId },
         ],
       });
+      // Existing metadata-only image fixture; this is not image publication or execution evidence.
+      await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
       // This existing peer models unrelated image/placement/Harness effects, not their reality.
       // Core Session, attempts, route tokens, native MCP commands and authorization remain real.
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig: () => snapshot,
       });
-      // Existing metadata-only image fixture; this is not image publication or execution evidence.
-      const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+      const nanoHostStorage = {
+        state: 'ready' as const,
+        value: currentAdmittedTestNanoHostStorage(coreDb)!,
+      };
       const gateway = createDefaultWorkerMcpGateway(coreDb);
       const taskApp = createApp({
         nanoHostStorage,
@@ -225,9 +232,11 @@ describe('MCP changed-definition exposure through real Core and native capture',
         await native.waitForStartup(turnA.id);
         const tokenA = native.executor.capabilityToken;
         expect(
-          native.workerControlGateway.authenticatePackageToken(`Bearer ${tokenA}`, {
-            tokenFamily: 'capability',
-          }).scope
+          (
+            await native.workerControlGateway.authenticatePackageToken(`Bearer ${tokenA}`, {
+              tokenFamily: 'capability',
+            })
+          ).scope
         ).toMatchObject({ workspaceId, threadId, turnId: turnA.id });
         const listA = await taskApp.request('/api/worker-capabilities/mcp/echo', {
           method: 'POST',
@@ -313,9 +322,12 @@ describe('MCP changed-definition exposure through real Core and native capture',
         await native.waitForStartup(turnB.id);
         expect(await parkedController.promise).toBe(turnB.id);
         const tokenB = native.executor.capabilityToken;
-        const packageB = native.workerControlGateway.authenticatePackageToken(`Bearer ${tokenB}`, {
-          tokenFamily: 'capability',
-        });
+        const packageB = await native.workerControlGateway.authenticatePackageToken(
+          `Bearer ${tokenB}`,
+          {
+            tokenFamily: 'capability',
+          }
+        );
         expect(packageB.scope).toMatchObject({ workspaceId, threadId, turnId: turnB.id });
         expect(store.getTurnLineage(store.getTurnById(turnB.id))?.launchId).toBe(
           packageB.scope.launchId
@@ -389,11 +401,14 @@ describe('MCP changed-definition exposure through real Core and native capture',
           undefined,
           restoredStorage
         );
+        await restoredControl.waitForRestore();
         reopenedGateway = createDefaultWorkerMcpGateway(reopenedCore);
         expect(
-          restoredControl.authenticatePackageToken(`Bearer ${tokenB}`, {
-            tokenFamily: 'capability',
-          }).scope
+          (
+            await restoredControl.authenticatePackageToken(`Bearer ${tokenB}`, {
+              tokenFamily: 'capability',
+            })
+          ).scope
         ).toMatchObject({ workspaceId, threadId, turnId: turnB.id });
         const reopenedApp = new Hono();
         registerWorkerMcpRoutes({

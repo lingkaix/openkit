@@ -13,6 +13,7 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { currentAdmittedTestNanoHostStorage } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
@@ -42,9 +43,13 @@ async function createTaskReplayFixture() {
   const coreDb = createTestCoreDb(dataRoot);
   ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot });
-  const native = await createNativeTaskAdmissionFixture(coreDb, store);
   const setup = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] });
-  const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  const native = await createNativeTaskAdmissionFixture(coreDb, store);
+  const nanoHostStorage = {
+    state: 'ready' as const,
+    value: currentAdmittedTestNanoHostStorage(coreDb)!,
+  };
   const app = createAppWithWorkspaceAuthority({
     nanoHostStorage,
     coreDb,
