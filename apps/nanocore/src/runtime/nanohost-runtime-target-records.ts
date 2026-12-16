@@ -505,36 +505,13 @@ export function fenceNanoHostRuntimeTargetAfterRestart(
   );
 }
 
-/** True when a newer heartbeat or an unelapsed monotonic lease supersedes this expiry. */
-export function nanoHostLeaseStillHeld(
-  latestObservedAt: string,
-  input: {
-    readonly observedAt: string;
-    readonly expectedObservedAt?: string | undefined;
-    readonly leaseTtlMs?: number | undefined;
-  }
-): boolean {
-  if (input.expectedObservedAt !== undefined && latestObservedAt > input.expectedObservedAt) {
-    return true;
-  }
-  if (input.leaseTtlMs !== undefined) {
-    const lastMs = Date.parse(latestObservedAt);
-    const nowMs = Date.parse(input.observedAt);
-    if (Number.isFinite(lastMs) && Number.isFinite(nowMs) && nowMs - lastMs < input.leaseTtlMs) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Transitions Host Online -> Unreachable (H1) on monotonic lease_ttl expiry after checking deadline & newer heartbeats. */
+/** H1 expires the original Host Epoch after the dispatcher observes its monotonic deadline. */
 export function expireNanoHostRuntimeTargetLease(
   owner: NanoHostRuntimeTargetDb,
   input: {
     readonly targetId: string;
     readonly observedAt: string;
-    readonly expectedObservedAt?: string | undefined;
-    readonly leaseTtlMs?: number | undefined;
+    readonly expectedPhysicalEpoch?: string | undefined;
   },
   onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
@@ -547,16 +524,10 @@ export function expireNanoHostRuntimeTargetLease(
         throw new RuntimeTargetRefusal('NanoHost RuntimeTarget is not configured.');
       }
       const currentState: HostLifecycleState = current.lifecycle_state ?? 'Unreachable';
-      if (currentState !== 'Online') {
-        return { kind: 'idempotent', value: requireNanoHostRuntimeTarget(owner, input.targetId) };
-      }
-      // A newer heartbeat or an unelapsed lease supersedes this stale expiry timer.
       if (
-        nanoHostLeaseStillHeld(current.observed_at, {
-          observedAt: input.observedAt,
-          expectedObservedAt: input.expectedObservedAt,
-          leaseTtlMs: input.leaseTtlMs,
-        })
+        currentState !== 'Online' ||
+        (input.expectedPhysicalEpoch !== undefined &&
+          current.physical_epoch !== input.expectedPhysicalEpoch)
       ) {
         return { kind: 'idempotent', value: requireNanoHostRuntimeTarget(owner, input.targetId) };
       }

@@ -347,7 +347,10 @@ export interface NanoHostSessionDispatch {
   /** Returns the current admitted Native transport storage for classified route reconciliation (B11). */
   readNativeStorage?(): AdmittedNanoHostTransportStorage | null | undefined;
   /** Arms the monotonic lease_ttl timer after Core boot without treating restart as Host loss (H1). */
-  armBootLeaseTimer?(runtimeTarget: NanoHostReadinessRuntimeTarget, bootObservedAt: string): void;
+  armBootLeaseTimer?(
+    runtimeTarget: NanoHostReadinessRuntimeTarget & { readonly physicalEpoch: string | null },
+    bootObservedAt: string
+  ): void;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
   bindHarnessLogin?(handler: NanoHostHarnessLoginHandler): void;
   /** Truthful serving support only after the closed lifecycle dependency is actually installed. */
@@ -499,68 +502,50 @@ export function createNanoHostSessionDispatch(
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
   let currentReadiness: NanoHostPhysicalReadiness | null = null;
   const hostLeaseTtlMs = input.hostLeaseTtlMs ?? 60_000;
-  let lastHostHeartbeatMonoMs = 0;
-  let lastHostHeartbeatObservedAt: string | null = null;
+  type HostLease = {
+    readonly target: NanoHostReadinessRuntimeTarget;
+    readonly physicalEpoch: string;
+    readonly deadline: number;
+  };
+  let bootTargetId: string | null = null;
+  let hostLease: HostLease | null = null;
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeLeaseTarget: NanoHostReadinessRuntimeTarget | null = null;
 
-  function scheduleHostLeaseTimer(delayMs: number, armedObservedAt: string): void {
+  function scheduleHostLeaseTimer(lease: HostLease, delayMs: number): void {
     if (hostLeaseTimer) clearTimeout(hostLeaseTimer);
     hostLeaseTimer = setTimeout(() => {
+      if (hostLease !== lease) return;
       hostLeaseTimer = null;
-      const target = activeLeaseTarget;
-      if (!target?.nativeStorage || lastHostHeartbeatObservedAt !== armedObservedAt) return;
-      const remaining = () => hostLeaseTtlMs - (performance.now() - lastHostHeartbeatMonoMs);
-      if (remaining() > 0) {
-        scheduleHostLeaseTimer(remaining(), armedObservedAt);
+      const remaining = lease.deadline - performance.now();
+      if (remaining > 0) {
+        scheduleHostLeaseTimer(lease, remaining);
         return;
       }
+      const { target } = lease;
+      if (!target.nativeStorage) return;
       const retryAfterFailure = () => {
-        if (lastHostHeartbeatObservedAt !== armedObservedAt) return;
-        scheduleHostLeaseTimer(HOST_LEASE_FAILURE_RETRY_MS, armedObservedAt);
+        if (hostLease === lease) scheduleHostLeaseTimer(lease, HOST_LEASE_FAILURE_RETRY_MS);
       };
       void transitionAdmittedNanoHostRuntimeTarget(target.nativeStorage, {
         kind: 'lease-expired',
         targetId: target.targetId,
+        expectedPhysicalEpoch: lease.physicalEpoch,
         observedAt: new Date().toISOString(),
-        expectedObservedAt: armedObservedAt,
-        leaseTtlMs: hostLeaseTtlMs,
-      }).then(
-        (result) => {
-          if (lastHostHeartbeatObservedAt !== armedObservedAt) return;
-          const latest = result.state === 'ready' ? result.value : null;
-          if (latest?.physicalEpoch) {
-            const latestMs = Date.parse(latest.observedAt);
-            const elapsed = Number.isFinite(latestMs)
-              ? Math.max(0, Date.now() - latestMs)
-              : hostLeaseTtlMs;
-            const leaseRemaining = hostLeaseTtlMs - elapsed;
-            lastHostHeartbeatObservedAt = latest.observedAt;
-            lastHostHeartbeatMonoMs = performance.now() - elapsed;
-            scheduleHostLeaseTimer(
-              leaseRemaining > 0 ? leaseRemaining : HOST_LEASE_FAILURE_RETRY_MS,
-              latest.observedAt
-            );
-            return;
-          }
-          if (result.state !== 'ready') {
-            retryAfterFailure();
-          }
-        },
-        () => retryAfterFailure()
-      );
+      }).then((result) => {
+        if (hostLease !== lease) return;
+        if (result.state !== 'ready') {
+          retryAfterFailure();
+          return;
+        }
+        hostLease = null;
+      }, retryAfterFailure);
     }, delayMs);
     hostLeaseTimer.unref?.();
   }
 
-  function refreshHostLeaseTimer(
-    runtimeTarget: NanoHostReadinessRuntimeTarget,
-    observedAt: string
-  ): void {
-    activeLeaseTarget = runtimeTarget;
-    lastHostHeartbeatMonoMs = performance.now();
-    lastHostHeartbeatObservedAt = observedAt;
-    scheduleHostLeaseTimer(hostLeaseTtlMs, observedAt);
+  function armHostLease(target: NanoHostReadinessRuntimeTarget, physicalEpoch: string): void {
+    hostLease = { target, physicalEpoch, deadline: performance.now() + hostLeaseTtlMs };
+    scheduleHostLeaseTimer(hostLease, hostLeaseTtlMs);
   }
   const requireImageDecidingStorage = () => {
     if (!input.settlePreparedImage)
@@ -635,12 +620,12 @@ export function createNanoHostSessionDispatch(
       return currentReadiness ? toExchangeReadiness(currentReadiness) : null;
     },
     readFallbackTargetId() {
-      return currentReadiness?.runtimeTarget.targetId ?? activeLeaseTarget?.targetId ?? null;
+      return currentReadiness?.runtimeTarget.targetId ?? bootTargetId;
     },
     readNativeStorage: readNativeStorageForObjects,
     readCoreDb: () => input.coreDb,
-    onHealthySync(readiness, observedAt) {
-      // D1-W5: Require exact current connection tenure; never fall back to a stale `activeLeaseTarget`.
+    onHealthySync(readiness) {
+      // D1-W5: Require exact current connection tenure; a previous lease cannot prove authority.
       if (
         !currentReadiness ||
         currentReadiness.runtimeTarget.targetId !== readiness.targetId ||
@@ -658,7 +643,10 @@ export function createNanoHostSessionDispatch(
       if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
         return;
       }
-      refreshHostLeaseTimer(currentReadiness.runtimeTarget, observedAt);
+      // A Sync that finishes after H1 became due cannot race an in-flight retirement.
+      if (!hostLease || performance.now() >= hostLease.deadline)
+        throw effectTransportError(409, 'NanoHost lease expired before Sync completed.');
+      armHostLease(currentReadiness.runtimeTarget, readiness.physicalEpoch);
     },
     requireImageDecidingStorage,
     async admitCoreImageJournal({
@@ -1220,8 +1208,9 @@ export function createNanoHostSessionDispatch(
       return response;
     },
 
-    armBootLeaseTimer(runtimeTarget, bootObservedAt) {
-      refreshHostLeaseTimer(runtimeTarget, bootObservedAt);
+    armBootLeaseTimer(runtimeTarget) {
+      bootTargetId = runtimeTarget.targetId;
+      if (runtimeTarget.physicalEpoch) armHostLease(runtimeTarget, runtimeTarget.physicalEpoch);
     },
 
     async readiness(physicalConnection, body, runtimeTarget) {
@@ -1338,7 +1327,13 @@ export function createNanoHostSessionDispatch(
       }
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
-      refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
+      // H2 starts a lease. Reattaching the same Online Epoch changes carriage only (P1/R2).
+      if (
+        !hostLease ||
+        hostLease.physicalEpoch !== physicalEpoch ||
+        hostLease.target.targetId !== runtimeTarget.targetId
+      )
+        armHostLease(runtimeTarget, physicalEpoch);
     },
 
     async route(physicalConnection, request) {

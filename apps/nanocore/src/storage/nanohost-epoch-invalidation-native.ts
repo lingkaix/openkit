@@ -8,7 +8,6 @@ import {
   mutateNanoHostRuntimeTarget,
   type NanoHostLossEvent,
   type NanoHostRuntimeTargetRecord,
-  nanoHostLeaseStillHeld,
   retireNanoHostRuntimeTargetEpoch,
   writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
@@ -173,12 +172,7 @@ export function verifyNanoHostStagedEpochInvalidation(
 export function beginNanoHostEpochRetirement(
   sqlite: Database.Database,
   input: NanoHostEpochPlacement,
-  onHostLoss?: (sqlite: Database.Database, loss: NanoHostLossEvent) => void,
-  lease?: {
-    readonly observedAt: string;
-    readonly expectedObservedAt?: string | undefined;
-    readonly leaseTtlMs?: number | undefined;
-  }
+  onHostLoss?: (sqlite: Database.Database, loss: NanoHostLossEvent) => void
 ): boolean {
   assertControlProductWriter(sqlite);
   const placement = epochPlacement.parse(input);
@@ -210,12 +204,6 @@ export function beginNanoHostEpochRetirement(
         throw new RuntimeTargetRefusal(
           'NanoHost epoch retirement conflicts with the current target.'
         );
-      if (lease && target.lifecycleState === 'Online') {
-        const current = getNanoHostRuntimeTarget({ sqlite: db }, placement.runtimeTargetId);
-        if (current && nanoHostLeaseStillHeld(current.observedAt, lease)) {
-          return { kind: 'idempotent', value: false };
-        }
-      }
       return { kind: 'proceed', evidence: { target, previous } };
     },
     ({ target }) => {
@@ -597,6 +585,17 @@ export function applyNanoHostRuntimeTargetMutation(
     return recoveryRequired;
   }
 
+  // Allocation and Ready advance observedAt even on a failed reconnect. Only the
+  // dispatcher's accepted healthy Sync advances its deadline. A successor Epoch
+  // must never be retired by the old timer, even if publication delayed preparation.
+  if (
+    facts.kind === 'lease-expired' &&
+    facts.expectedPhysicalEpoch !== undefined &&
+    facts.expectedPhysicalEpoch !== target?.physicalEpoch
+  ) {
+    return { state: 'ready', value: getNanoHostRuntimeTarget({ sqlite }, facts.targetId) };
+  }
+
   const activeReadyPlacement = readActiveReadyPlacement(target, retained);
   let closedPlacement: NanoHostEpochPlacement | null = null;
   // Only closing the exact generation that held readiness on the retained Epoch
@@ -617,22 +616,7 @@ export function applyNanoHostRuntimeTargetMutation(
       target.ready === 1 || (target.lifecycleState === 'Online' && target.reattachPending === 1);
     if (holdsEpoch && closingGeneration === target.generation && original.retirement) {
       preRetiredEpoch = target.physicalEpoch;
-      const lease =
-        facts.kind === 'lease-expired'
-          ? {
-              observedAt: facts.observedAt,
-              expectedObservedAt: facts.expectedObservedAt,
-              leaseTtlMs: facts.leaseTtlMs,
-            }
-          : undefined;
-      // Read the original lease and the latest heartbeat in this retirement transaction.
-      const retired = beginNanoHostEpochRetirement(sqlite, original.retirement, undefined, lease);
-      if (facts.kind === 'lease-expired' && !retired) {
-        return {
-          state: 'ready',
-          value: getNanoHostRuntimeTarget({ sqlite }, facts.targetId),
-        };
-      }
+      beginNanoHostEpochRetirement(sqlite, original.retirement);
       target = readTransitionTarget(sqlite, facts);
       retained = readRetainedTargetState(target?.epochFence);
       fence = retained?.placement ?? null;

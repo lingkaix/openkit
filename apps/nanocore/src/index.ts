@@ -574,6 +574,7 @@ const bootResult = await runBootPhases({
                 coreDb: recoveryCoreDb,
                 nativeStorage: nanoHostStorage.value,
                 targetId: restart.value.targetId,
+                physicalEpoch: restart.value.physicalEpoch,
                 identityId: restart.value.identityId,
                 deploymentId: restart.value.deploymentId,
               },

@@ -37,8 +37,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('lease-expired'),
       targetId: id,
-      expectedObservedAt: z.string().optional(),
-      leaseTtlMs: z.number().int().positive().safe().optional(),
+      expectedPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
       ...observed,
     })
     .strict(),
