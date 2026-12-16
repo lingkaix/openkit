@@ -38,9 +38,9 @@ import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.j
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as attemptRecords from './execution-attempt-records.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import * as executionAttempts from './execution-attempts.js';
 import { createExecutionStepJournalReader } from './execution-journal.js';
 import { commandInputHash } from './idempotent-command.js';
-
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostSessionEffectRequest,
@@ -59,7 +59,6 @@ import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.
 import { WorkerControlGateway } from './worker-control-gateway.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
-import * as workerTurnFailure from './worker-turn-failure.js';
 
 /** Semantic correlation at the four-operation port; physical proof is deliberately opaque. */
 interface Correlation {
@@ -792,15 +791,15 @@ describe('execution backend port through real Core coordination', () => {
             reopened.push(trackReader(reader));
           return reader;
         });
-      const classify = workerTurnFailure.acceptedWorkerFinalCloseoutHold;
+      const readAttemptStatus = executionAttempts.readWorkerAttemptStatus;
       const observed: { exception?: unknown; openAtThrow?: boolean } = {};
       const classification = vi
-        .spyOn(workerTurnFailure, 'acceptedWorkerFinalCloseoutHold')
-        .mockImplementation((error, evidence) => {
+        .spyOn(executionAttempts, 'readWorkerAttemptStatus')
+        .mockImplementation(async (db, attemptId) => {
           try {
-            return classify(error, evidence);
+            return await readAttemptStatus(db, attemptId);
           } catch (exception) {
-            if (evidence !== true && evidence?.coreDb === f.db && !('exception' in observed)) {
+            if (db === f.db && !('exception' in observed)) {
               observed.exception = exception;
               observed.openAtThrow = reopened[0]?.db.sqlite.open;
             }
@@ -830,7 +829,7 @@ describe('execution backend port through real Core coordination', () => {
         expect(f.executor.isTurnExecutionActive(entry.turnId)).toBe(true);
         f.db.sqlite.close();
         f.settleSubmitResponse();
-        await expect(execution).rejects.toThrow('The database connection is not open');
+        await expect(execution).rejects.toThrow('Core attempt owner is unavailable.');
         await expect(execution).rejects.toBe(observed.exception);
         expect(reopened).toHaveLength(1);
         expect(observed.openAtThrow).toBe(true);

@@ -133,12 +133,21 @@ function discoveryIntent(index: number): ExecutionJournalIntent {
   };
 }
 
-const emptyDrainingOwner: NanoHostSnapshotRead = async (queryName) => {
-  if (queryName === 'nanohost.draining-residents') {
-    return { state: 'ready', value: { bindings: [], next: null } };
-  }
-  return { state: 'ready', value: null };
-};
+function emptyDrainingOwnerFor(db: ReturnType<typeof openCoreDb>): NanoHostSnapshotRead {
+  return async (queryName, params) => {
+    if (queryName === 'nanohost.core-idle-candidates') {
+      const [cursor] = params as [string | null];
+      return {
+        state: 'ready',
+        value: journalOwner.listExecutionCandidates(db, cursor, {
+          state: 'ready',
+          value: { bindings: [], next: null },
+        }),
+      };
+    }
+    return { state: 'ready', value: null };
+  };
+}
 
 describe('Core execution candidate discovery', () => {
   it('rediscovers a commit queued as the last empty page completes', async () => {
@@ -146,8 +155,7 @@ describe('Core execution candidate discovery', () => {
     const db = openCoreDb(dataRoot);
     const advanceIdleCleanup = vi.fn(async () => {});
     const reconciler = new ExecutionReconciler({
-      coreDb: db,
-      nanoHost: emptyDrainingOwner,
+      nanoHost: emptyDrainingOwnerFor(db),
       advanceIdleCleanup,
     });
     const prepared = discoveryIntent(1);
@@ -202,8 +210,7 @@ describe('Core execution candidate discovery', () => {
     const db = openCoreDb(dataRoot);
     const advanceIdleCleanup = vi.fn(async () => {});
     const reconciler = new ExecutionReconciler({
-      coreDb: db,
-      nanoHost: emptyDrainingOwner,
+      nanoHost: emptyDrainingOwnerFor(db),
       advanceIdleCleanup,
     });
     const read = journalOwner.listExecutionCandidates;
@@ -281,7 +288,6 @@ describe('Core execution candidate discovery', () => {
     }
     const advanceIdleCleanup = vi.fn(async () => {});
     const reconciler = new ExecutionReconciler({
-      coreDb: db,
       nanoHost: snapshot,
       advanceIdleCleanup,
     });
@@ -622,7 +628,32 @@ describe('Core execution candidate discovery', () => {
         state: 'ready',
         value: { ...identity, attemptId, originPhysicalEpoch },
       });
-      expect(await snapshot('nanohost.idle-resident', [sandboxBindingRef])).toEqual({
+      expect(
+        read((sqlite) => {
+          const row = sqlite
+            .prepare(
+              `SELECT sandbox_binding_ref AS binding, origin_physical_epoch AS origin,
+                 runtime_target_id AS target, drain_state AS drain,
+                 lifecycle_state = 'open' AND health_state = 'ready' AND cleanup_state = 'clean'
+                 AND drain_state = 'draining' AND NOT EXISTS (
+                   SELECT 1 FROM harness_instance_records h
+                   WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND
+                     (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
+                 ) AS refusalDrained
+               FROM sandbox_runtime_records s WHERE sandbox_binding_ref = ?`
+            )
+            .get(sandboxBindingRef) as
+            | {
+                binding: string;
+                origin: string;
+                target: string;
+                drain: string;
+                refusalDrained: number;
+              }
+            | undefined;
+          return row ? { ...row, refusalDrained: Boolean(row.refusalDrained) } : null;
+        })
+      ).toEqual({
         state: 'ready',
         value: {
           binding: sandboxBindingRef,
@@ -713,6 +744,7 @@ describe('Core execution candidate discovery', () => {
       // DX Global Dispatch and Physical Receipt Consumption: select current draining work only.
       await expect(reconciler.runOnce()).resolves.toBeUndefined();
       expect(advanceIdleCleanup).toHaveBeenCalledExactlyOnceWith({
+        attemptId,
         candidate: { ref: bridge.ref, revision: root.revision },
         identity,
         action: 'delete',

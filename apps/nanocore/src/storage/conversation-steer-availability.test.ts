@@ -11,11 +11,11 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { executeGoalOperation } from '../runtime/goal-owner.js';
-import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   createConfiguredWorkerLifecycleRuntime,
   QUALIFIED_STEER_PINS,
 } from '../runtime/turn-executor-factory.js';
+import { readAdmittedNanoHostNamed } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -245,10 +245,9 @@ describe('Conversation target live-steer availability', () => {
       });
       expect(f.store.getTurnById(f.turnId)).toEqual(before);
       expect(f.native.steerCalls).toHaveLength(0);
-      const resident = observeResidentWorker(f.coreDb, {
-        workspaceId: DEMO_WORKSPACE_ID,
-        threadId: DEMO_THREAD_ID,
-      })!;
+      const resident = (await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.resident-worker', [
+        { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID },
+      ]))!;
       expect(resident.occupiedTurnId).toBe(f.turnId);
       expect(JSON.stringify(result)).not.toContain(resident.id);
       const foreign = await f.store.createThread(DEMO_WORKSPACE_ID, 'Other conversation');

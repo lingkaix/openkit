@@ -37,7 +37,10 @@ describe('Current Thread record durable publication', () => {
         parameters: [],
       },
     ]);
-    expect(policy).toMatchObject([{ row: { synchronization: 2n, journalMode: 'wal' } }]);
+    expect(policy).toMatchObject({
+      disposition: 'committed',
+      results: [{ row: { synchronization: 2n, journalMode: 'wal' } }],
+    });
     const updated = await store.updateThread(workspace.id, formal.id, {
       name: 'Updated formal work',
     });

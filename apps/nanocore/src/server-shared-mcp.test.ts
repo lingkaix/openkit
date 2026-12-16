@@ -733,13 +733,15 @@ describe('Server-shared MCP through governed Worker routes', () => {
         tokenFamily: 'capability',
       });
 
+    expect(await authenticate()).toEqual(redactAgentEnvironmentPackageSnapshot(worker.pkg));
     expect(gateway.getSessionSnapshot(worker.pkg.snapshotId)).not.toBeNull();
-    expect(authenticate()).toEqual(redactAgentEnvironmentPackageSnapshot(worker.pkg));
-    expect(() =>
+    await expect(
       gateway.authenticatePackageToken(`Bearer ${worker.registration.workerInferenceToken}`, {
         tokenFamily: 'capability',
       })
-    ).toThrow(expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 }));
+    ).rejects.toThrow(
+      expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 })
+    );
 
     const { scope, snapshotId } = worker.pkg;
     const request = {
@@ -799,7 +801,7 @@ describe('Server-shared MCP through governed Worker routes', () => {
         'UPDATE worker_backend_sessions SET worker_route_binding_json = ? WHERE attempt_id = ?'
       );
       retain.run(null, worker.attemptId);
-      expect(authenticate).toThrow(
+      await expect(authenticate()).rejects.toThrow(
         expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 })
       );
       retain.run(previous, worker.attemptId);
@@ -811,11 +813,11 @@ describe('Server-shared MCP through governed Worker routes', () => {
       attemptId: worker.attemptId,
       cause: 'turn-cancelled',
     });
-    expect(authenticate).toThrow(
+    await expect(authenticate()).rejects.toThrow(
       expect.objectContaining({ code: 'worker_control_lease_not_live', status: 403 })
     );
     await shutdownControlStoreWorkerClient();
-    expect(authenticate).toThrow(held);
+    await expect(authenticate()).rejects.toThrow(held);
     const unavailable = createDefaultWorkerControlGateway(f.coreDb, undefined, storage);
     expect(() => unavailable.registerSession(worker.pkg)).toThrow(held);
   });

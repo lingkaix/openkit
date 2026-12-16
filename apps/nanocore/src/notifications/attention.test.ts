@@ -273,15 +273,15 @@ describe('attention delivery owner', () => {
           await attention.withWorkspace(source.workspaceId, () => attention.enqueue(input))
         )
       );
-    const observed = () =>
+    const observed = async () =>
       requireChannelStorage(
-        attention.read((db) => new AttentionNotifications(db).listForActor(aliceId, {}, () => true))
-      );
+        await attention.readSnapshot('communication.recipient-page', [aliceId, {}])
+      ).items;
 
     sqlite.exec(`CREATE TRIGGER corrupt_attention_projection AFTER INSERT ON notification_attention
       BEGIN UPDATE notification_attention SET created_at = 'invalid' WHERE id = NEW.id; END`);
     await expect(enqueue()).rejects.toThrow('attention_recovery_required');
-    expect(observed()).toEqual([]);
+    expect(await observed()).toEqual([]);
     sqlite.exec('DROP TRIGGER corrupt_attention_projection');
 
     const before = new Date().toISOString();
@@ -298,7 +298,7 @@ describe('attention delivery owner', () => {
       })
     );
     expect(compactDelivery(concurrent)).toEqual(compactDelivery(first));
-    expect(observed()).toHaveLength(1);
+    expect(await observed()).toHaveLength(1);
 
     sqlite
       .prepare(`INSERT INTO channel_account_bindings(revision,channel_kind,external_account_id,user_id,paired_at)
@@ -326,15 +326,19 @@ describe('attention delivery owner', () => {
     expect(sent.status).toBe('sent');
     expect(compactDelivery(await enqueue())).toEqual(compactDelivery(sent));
     expect(send).toHaveBeenCalledTimes(1);
-    expect(attention.read((db) => db.pragma('query_only', { simple: true }))).toEqual({
-      state: 'ready',
-      value: 1,
-    });
+    expect('read' in attention).toBe(false);
+    expect(
+      compactDelivery(
+        requireChannelStorage(
+          await attention.readSnapshot('communication.delivery', [first.id, aliceId])
+        )!
+      )
+    ).toEqual(compactDelivery(sent));
 
     await close();
     const restarted = requireChannelStorage(await open()).owners.attention;
     const retained = requireChannelStorage(
-      restarted.read((db) => new AttentionNotifications(db).get(first.id))
+      await restarted.readSnapshot('communication.delivery', [first.id, aliceId])
     );
     expect(compactDelivery(retained!)).toEqual(compactDelivery(sent));
     const replay = requireChannelStorage(
@@ -893,10 +897,10 @@ describe('attention delivery owner', () => {
       reconciliationAck.release!();
       reconciliationAck.release = undefined;
       const reopened = requireChannelStorage(await reopening).owners.attention;
-      expect(reopened.read((db) => db.pragma('query_only', { simple: true }))).toEqual({
-        state: 'ready',
-        value: 1,
-      });
+      expect('read' in reopened).toBe(false);
+      await expect(
+        reopened.readSnapshot('communication.recipient-page', [aliceId, {}])
+      ).resolves.toMatchObject({ state: 'ready', value: { items: expect.any(Array) } });
       await expect(reopened.reconcile()).resolves.toEqual({ state: 'ready', value: 0 });
     } finally {
       reconciliationAck.hold = false;
@@ -1034,22 +1038,22 @@ describe('attention delivery owner', () => {
       actorRef: { kind: 'user' as const, id: bobId },
     };
 
-    const page1 = operations['notification.list']({ limit: 2 }, aliceContext);
+    const page1 = await operations['notification.list']({ limit: 2 }, aliceContext);
     expect(page1.items).toHaveLength(2);
     expect(typeof page1.nextCursor).toBe('string');
 
-    const page2 = operations['notification.list'](
+    const page2 = await operations['notification.list'](
       { limit: 2, cursor: page1.nextCursor! },
       aliceContext
     );
     expect(page2.items).toHaveLength(2);
     expect(page2.nextCursor).toBeNull();
 
-    expect(() => operations['notification.list']({ cursor: 'not-a-cursor' }, aliceContext)).toThrow(
-      'Invalid notification continuation.'
-    );
-    expect(() =>
+    await expect(
+      operations['notification.list']({ cursor: 'not-a-cursor' }, aliceContext)
+    ).rejects.toThrow('Invalid notification continuation.');
+    await expect(
       operations['notification.list']({ cursor: page1.nextCursor! }, bobContext)
-    ).toThrow('Invalid notification continuation.');
+    ).rejects.toThrow('Invalid notification continuation.');
   });
 });

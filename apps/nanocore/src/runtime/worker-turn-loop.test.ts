@@ -23,6 +23,7 @@ import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
   currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
+  readAdmittedNanoHostAggregate,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
@@ -1377,12 +1378,10 @@ it.each([true, false])(
       ).toEqual([]);
       if (native)
         expect(
-          native.value.owner.read((sqlite) =>
-            ['worker_backend_sessions', 'worker_control_records'].map((table) =>
-              sqlite.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()
-            )
+          (['worker_backend_sessions', 'worker_control_records'] as const).map((table) =>
+            readAdmittedNanoHostAggregate(coreDb, `SELECT COUNT(*) AS count FROM ${table}`)
           )
-        ).toEqual({ state: 'ready', value: [{ count: 0 }, { count: 0 }] });
+        ).toEqual([{ count: 0 }, { count: 0 }]);
       expect(
         workspaceDb.sqlite.prepare('SELECT COUNT(*) AS count FROM runtime_evidence').get()
       ).toEqual({ count: 0 });

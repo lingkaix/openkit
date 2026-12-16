@@ -1191,7 +1191,8 @@ describe('Workspace synchronization native projections', () => {
       expect(await response.json()).toMatchObject({ code: 'workspace_access_denied' });
       expect(admission).toHaveBeenCalledExactlyOnceWith(
         f.coreDb.dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
+        'ws_00000000-0000-7000-8000-000000000001',
+        'ordinary'
       );
       expect(owner).toHaveBeenCalledOnce();
       expect(f.observedFilesystem()).toEqual(before);

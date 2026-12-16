@@ -8,6 +8,24 @@ import {
   ControlStorePressureTelemetry,
   recordObservationBodyGrowth,
 } from './control-store-pressure-telemetry.js';
+import { createCommandDecisionCell } from './core-write-decision-word.js';
+import { deadlineFromTimeoutMs } from './core-write-time.js';
+
+function commitWitness<Result>(
+  owner: ReturnType<typeof controlStoreFor>,
+  key: string,
+  apply: (db: Database.Database) => Result
+): Result {
+  const result = owner.commitWithDecisionWord({
+    cell: createCommandDecisionCell(),
+    deadline: deadlineFromTimeoutMs(5_000),
+    stage: 'workspace-sql',
+    originalKey: { kind: 'business-key', scope: 'pressure-telemetry', key },
+    apply,
+  });
+  if (result.reason !== 'committed') throw new Error(`Expected commit, got ${result.reason}`);
+  return result.value as Result;
+}
 
 const pressure = {
   walBytes: CONTROL_STORE_BUDGET.checkpointBytes,
@@ -24,7 +42,7 @@ it('samples bounded committed latency and physical body growth on the exact obse
   const sibling = new Database(':memory:');
   try {
     const owner = controlStoreFor(sqlite);
-    owner.write((db) => db.exec('CREATE TABLE witness (value INTEGER)'));
+    commitWitness(owner, 'create-1', (db) => db.exec('CREATE TABLE witness (value INTEGER)'));
     expect(owner.lastCommitMs).toBeGreaterThanOrEqual(0);
     expect(owner.checkpointAgeMs).toBeNull();
     expect(owner.checkpoint()).toMatchObject({ busy: 0 });
@@ -98,16 +116,22 @@ it('continues committing when a diagnostic sink fails at its sampling deadline',
   const sqlite = new Database(path);
   try {
     const owner = controlStoreFor(sqlite);
-    owner.write((db) => db.exec('CREATE TABLE witness (value INTEGER)'));
+    commitWitness(owner, 'create-2', (db) => db.exec('CREATE TABLE witness (value INTEGER)'));
     const emit = vi.fn(() => {
       throw new Error('sink unavailable');
     });
     const telemetry = new ControlStorePressureTelemetry(sqlite, path, { scope: 'core' }, emit);
     telemetry.observe(owner.lastCommitMs, 0, 0, () => pressure);
     telemetry.observe(owner.lastCommitMs, 0, 5_000, () => pressure);
-    expect(owner.write((db) => db.prepare('INSERT INTO witness VALUES (1)').run()).changes).toBe(1);
+    expect(
+      commitWitness(owner, 'insert-1', (db) => db.prepare('INSERT INTO witness VALUES (1)').run())
+        .changes
+    ).toBe(1);
     await vi.waitFor(() => expect(emit).toHaveBeenCalledOnce());
-    expect(owner.write((db) => db.prepare('INSERT INTO witness VALUES (2)').run()).changes).toBe(1);
+    expect(
+      commitWitness(owner, 'insert-2', (db) => db.prepare('INSERT INTO witness VALUES (2)').run())
+        .changes
+    ).toBe(1);
     expect(sqlite.prepare('SELECT value FROM witness ORDER BY value').all()).toEqual([
       { value: 1 },
       { value: 2 },

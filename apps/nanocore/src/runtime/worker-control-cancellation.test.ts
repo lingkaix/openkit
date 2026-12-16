@@ -19,7 +19,6 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { projectWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
 import {
   currentAdmittedTestNanoHostOwner,
@@ -48,11 +47,11 @@ import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
-
 import { runSchedulerRestartRecovery } from './scheduler-restart-recovery.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import {
   hashWorkerRouteToken,
+  projectWorkerBinding,
   WorkerControlGatewayError,
   type WorkerControlLineage,
 } from './worker-control-gateway.js';

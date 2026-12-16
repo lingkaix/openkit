@@ -10,7 +10,10 @@ import { openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -21,10 +24,7 @@ import {
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import {
-  getWorkerBackendSession,
-  recordWorkerBackendSessionMaterializing,
-} from './worker-backend-session-records.js';
+import { recordWorkerBackendSessionMaterializing } from './worker-backend-session-records.js';
 import { workerStorageScopeDigest } from './worker-storage-bindings.js';
 import {
   completeWorkspaceCaptureRecovery,
@@ -156,12 +156,8 @@ describe('workspace reconciliation records', () => {
         } finally {
           sqlite.close();
         }
-        const admitted = native.value.owner.read((sqlite) =>
-          getWorkerBackendSession({ sqlite }, attempt.attemptId)
-        );
-        if (admitted.state !== 'ready' || !admitted.value)
-          throw new Error('Original capture backend fixture is unavailable.');
-        const anchor = admitted.value;
+        const anchor = await readAdmittedBackendSession(coreDb, attempt.attemptId);
+        if (!anchor) throw new Error('Original capture backend fixture is unavailable.');
         const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
         const head = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
         const candidate = Buffer.from('original captured work');

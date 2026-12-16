@@ -331,9 +331,11 @@ describe('worker transcript product-safe diagnostics', () => {
           authorization: `Bearer ${registration.token}`,
           lineage: transcriptLineage(fixture),
         };
-        expect(gateway.appendEvent({ ...input, record: event })).toMatchObject({ accepted: true });
+        expect(await gateway.appendEvent({ ...input, record: event })).toMatchObject({
+          accepted: true,
+        });
         // Removing only ignored additions must keep the same durable sequence identity.
-        expect(gateway.appendEvent({ ...input, record: knownEvent })).toMatchObject({
+        expect(await gateway.appendEvent({ ...input, record: knownEvent })).toMatchObject({
           accepted: true,
         });
         options.acceptedLiveEvents = listWorkerControlAcceptedEvents(coreDb, input.lineage);

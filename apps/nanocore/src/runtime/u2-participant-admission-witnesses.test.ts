@@ -21,7 +21,7 @@ import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -40,8 +40,6 @@ import {
 } from '../test-support/u2-participant-observations.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './idempotent-command.js';
-import { observeResidentWorker } from './nanohost-attempt-records.js';
-import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
 
 const u2Red = it.fails;
 
@@ -184,12 +182,16 @@ describe('U2 participant admission witnesses', () => {
         launchId: firstSessionId,
         candidateLaunchId: firstSessionId,
       });
-      const resident = observeResidentWorker(fixture.coreDb, firstEntry);
+      const resident = await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.resident-worker', [
+        { workspaceId: firstEntry.workspaceId, threadId: firstEntry.threadId },
+      ]);
       expect(resident).toMatchObject({ id: firstSessionId, turnId: firstEntry.turnId });
       const retained = resident?.retainedStorage;
       if (!retained) throw new Error('rc2 fixture requires the original attachment.');
-      const storage = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, retained)
+      const [storage] = await readAdmittedNanoHostNamed(
+        fixture.coreDb,
+        'nanohost.environment-audiences',
+        [[retained.storageRef]]
       );
       if (!storage) throw new Error('rc2 fixture requires the original storage selection.');
       expect(countHarnessHandles(fixture.coreDb)).toBe(1);
@@ -330,12 +332,18 @@ describe('U2 participant admission witnesses', () => {
           launchId: firstSessionId,
           candidateLaunchId: firstSessionId,
         });
-        const resident = observeResidentWorker(fixture.coreDb, firstEntry);
+        const resident = await readAdmittedNanoHostNamed(
+          fixture.coreDb,
+          'nanohost.resident-worker',
+          [{ workspaceId: firstEntry.workspaceId, threadId: firstEntry.threadId }]
+        );
         expect(resident).toMatchObject({ id: firstSessionId, turnId: firstEntry.turnId });
         const retainedStorage = resident?.retainedStorage;
         if (!retainedStorage) throw new Error('U2 N=2 fixture lacks first retained storage.');
-        const storage = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, retainedStorage)
+        const [storage] = await readAdmittedNanoHostNamed(
+          fixture.coreDb,
+          'nanohost.environment-audiences',
+          [[retainedStorage.storageRef]]
         );
         if (!storage) throw new Error('U2 N=2 fixture lacks first storage binding.');
         const secondEntry = await createU2Entry(fixture, 1, 'Participant B performs I/O.', {

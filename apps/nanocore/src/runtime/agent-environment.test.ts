@@ -47,7 +47,10 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from '../storage/test-support/vault-retained-fixtures.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+} from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { createDemoStore } from '../test-support/demo-store.js';
@@ -81,11 +84,11 @@ import {
 import { resolveAgentEnvironmentPackage as resolvePackageWithoutFixture } from './agent-environment.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { markSchedulerExecutionAttemptClosing } from './execution-attempt-records.js';
-import { resolveNanoHostAttemptTokenBinding } from './nanohost-attempt-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import type { PublicNetworkConfiguration } from './public-network-grants.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { PrepareLaunchForTurnInput } from './types.js';
+import { projectWorkerBinding } from './worker-control-gateway.js';
 
 const USER_TRIGGER_ACTOR = {
   kind: 'user',
@@ -2059,16 +2062,18 @@ describe('agent environment package resolver', () => {
         '2099-01-01T00:00:00.000Z'
       );
       expect(
-        resolveNanoHostAttemptTokenBinding(coreDb, {
-          sandboxBindingRef: `lease-token:${turn.id}`,
-          lineage: {
-            workspaceId: workspaceIdForOwner(turn.owner),
-            threadId: turn.threadId,
-            turnId: turn.id,
-            launchId: 'launch_00000000-0000-7cc7-8867-edb4d3f5bad9',
-            packageSnapshotId: `aepsnap_${turn.id}_session_direct_1`,
-          },
-        })
+        await readAdmittedNanoHostNamed(coreDb, 'nanohost.core-control-token', [
+          projectWorkerBinding({
+            sandboxBindingRef: `lease-token:${turn.id}`,
+            lineage: {
+              workspaceId: workspaceIdForOwner(turn.owner),
+              threadId: turn.threadId,
+              turnId: turn.id,
+              launchId: 'launch_00000000-0000-7cc7-8867-edb4d3f5bad9',
+              packageSnapshotId: `aepsnap_${turn.id}_session_direct_1`,
+            },
+          }),
+        ])
       ).toEqual({ status: 'rejected', reason: 'reconnect-required' });
       // Native mediated routes reject adoption independently; the generic AEP resolver owns Core phase authority.
       markSchedulerExecutionAttemptClosing(coreDb, {
