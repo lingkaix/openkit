@@ -47,7 +47,11 @@ import {
 } from '../test-support/mode-entry-fixture.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { readAdmittedBackendSession, readTestEvidence } from './admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  readAdmittedBackendSession,
+  readTestEvidence,
+} from './admitted-nanohost.js';
 import { confirmContextDefaults } from './context-defaults.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
@@ -194,8 +198,11 @@ export async function assertTaskDurableAdmissionResponse({
   const setup = createTestAgentSetup({
     requiredCapabilities: ['trusted-worker-inference-relay'],
   });
-  const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
   const native = await createNativeTaskAdmissionFixture(coreDb, store);
+  const admittedStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!admittedStorage) throw new Error('Admission fixture has no admitted NanoHost owner.');
+  const nanoHostStorage = { state: 'ready' as const, value: admittedStorage };
   const executor = native.executor;
   executor.failCloseout = entry === 'closeout-failure';
   const provider = taskProposalProvider(input, setup.manifest.id);
