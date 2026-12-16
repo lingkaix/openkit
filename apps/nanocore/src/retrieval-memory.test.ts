@@ -19,6 +19,7 @@ import {
 import {
   editMemoryPage,
   readMemoryPage,
+  readMemoryUser,
   recordMemorySuppression,
   saveMemoryPage,
 } from './knowledge/memory-lifecycle.js';
@@ -28,7 +29,7 @@ import {
   readUserKnowledgeSource,
   registerUserKnowledgeSource,
 } from './knowledge/scoped-knowledge-sources.js';
-import { initializeScopedNotebook } from './knowledge/scoped-notebook-owner.js';
+import { initializeScopedNotebookNative } from './knowledge/scoped-notebook-owner.js';
 import { parseSourcePointer } from './knowledge/source-pointers.js';
 import { readManagedSourceText } from './knowledge/source-reading.js';
 import { FsStore } from './lib/store.js';
@@ -125,31 +126,41 @@ async function fixture(imported = false, withServerWork = true) {
     if (userId === aliceId)
       recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
     else admitPlacementTestMember(coreDb, workspaceId, userId, new Date(Date.now()));
-    const userDb = openUserDb(dataRoot, userId);
-    applyScopedMigrations(userDb);
+    const openedUserDb = openUserDb(dataRoot, userId);
+    applyScopedMigrations(openedUserDb);
+    openedUserDb.sqlite.close();
     const actor = { kind: 'session' as const, userId };
     const writer = {
       coreDb,
-      userDb,
+      userDb: await readMemoryUser(dataRoot, userId),
       workspaceDb,
       actor,
       store,
       runtimeConfigManager,
       inflightCommands,
     };
-    const baseRevision = initializeScopedNotebook({
-      ...writer,
-      target: { kind: 'user' },
-      initialization: { requestId: randomUUID(), instructionReference: 'test:memory-search' },
-    });
+    const baseRevision = await initializeScopedNotebookNative(
+      {
+        ...writer,
+        target: { kind: 'user' },
+        initialization: { requestId: randomUUID(), instructionReference: 'test:memory-search' },
+      },
+      store
+    );
+    writer.userDb = await readMemoryUser(dataRoot, userId);
     const timeline = await openAssistantTimeline(store, workspaceId, userId, 'Private Assistant');
     const access = {
       coreDb,
-      userDb,
+      userDb: writer.userDb,
       store,
       requestActor: actor,
       actor: { kind: 'user' as const, id: userId },
       outputThreadId: timeline.id,
+    };
+    const refreshUserDb = async () => {
+      const fresh = await readMemoryUser(dataRoot, userId);
+      writer.userDb = fresh;
+      access.userDb = fresh;
     };
     const query = () => ({
       dataRoot,
@@ -158,7 +169,13 @@ async function fixture(imported = false, withServerWork = true) {
       caller: 'app-api' as const,
       query: marker,
     });
-    const save = (base: string, pageId: string, body: string, sourceReferences: string[] = []) => {
+    const save = async (
+      base: string,
+      pageId: string,
+      body: string,
+      sourceReferences: string[] = []
+    ) => {
+      await refreshUserDb();
       const content = serializeKnowledgePageFixture(
         {
           title: 'Personal preference',
@@ -169,19 +186,20 @@ async function fixture(imported = false, withServerWork = true) {
         },
         { kind: 'user', userId }
       );
-      return saveMemoryPage(writer, {
+      const saved = await saveMemoryPage(writer, {
         requestId: randomUUID(),
         baseRevision: base,
         pageId,
         content,
         summary: 'Save personal search evidence',
       });
+      await refreshUserDb();
+      return saved;
     };
-    users.push({ writer, access, query, save, timeline, baseRevision });
+    users.push({ writer, access, query, save, refreshUserDb, timeline, baseRevision });
   }
   onTestFinished(async () => {
     await closeRetrievalServices();
-    for (const user of users) user.writer.userDb.sqlite.close();
     workspaceDb.sqlite.close();
     coreDb.sqlite.close();
     await shutdownTestStoreWorker();
@@ -370,6 +388,7 @@ describe('governed current-self Memory search', () => {
       }),
       summary: 'Archive my preference',
     });
+    await f.alice.refreshUserDb();
     const limited = await retrieveUserMemory({
       ...f.alice.query(),
       limit: 1,
@@ -409,6 +428,7 @@ describe('governed current-self Memory search', () => {
       }),
       summary: 'Mark my preference stale',
     });
+    await f.alice.refreshUserDb();
     expect((await retrieveUserMemory(f.alice.query())).excluded).toContainEqual(
       expect.objectContaining({
         reference: { scopeId: memoryPageScope(f, aliceId), objectId: 'beta' },
@@ -432,6 +452,7 @@ describe('governed current-self Memory search', () => {
       title: 'Retained evidence',
       content: 'Exact raw evidence.',
     });
+    await f.alice.refreshUserDb();
     const refs = [`source:${source.id}@${source.contentDigest}`];
     const notebook = new KnowledgeNotebook({
       repositoryPath: join(f.dataRoot, 'users', aliceId, 'memory', 'notebook.git'),

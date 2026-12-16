@@ -25,6 +25,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { OpeningGeneration, ReaderGeneration } from '../storage/core-write-lifecycle.js';
+import { formatCloseOccurrenceKey } from '../storage/core-write-operation-table.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -414,7 +415,15 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
       code: 'nanohost_transport_admin_server_mode_required',
       ok: false,
     });
-    expect(await readConfiguredNanoHostRuntimeTargetStatusAsync({ mode: 'server' })).toMatchObject({
+    expect(
+      await readConfiguredNanoHostRuntimeTargetStatusAsync({
+        mode: 'server',
+        nanoHostConfig: {
+          deploymentId: testEntityId('dep', 'deployment-test'),
+          identityId: 'nanohost-test',
+        },
+      })
+    ).toMatchObject({
       code: 'nanohost_transport_storage_unavailable',
       ok: false,
     });
@@ -940,13 +949,24 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
         .get(nanoHostSandboxId(busy), busy);
     const liveStates = sandboxes.map(([, state]) => state);
     await expect(
-      transitionAdmittedNanoHostRuntimeTarget(owner, {
-        kind: 'close',
-        targetId: bootTarget.targetId,
-        authoritativeGeneration: null,
-        closedGeneration: bootTarget.connectionGeneration,
-        observedAt: now,
-      })
+      transitionAdmittedNanoHostRuntimeTarget(
+        owner,
+        {
+          kind: 'close',
+          targetId: bootTarget.targetId,
+          authoritativeGeneration: null,
+          closedGeneration: bootTarget.connectionGeneration,
+          observedAt: now,
+        },
+        {
+          occurrenceId: formatCloseOccurrenceKey({
+            form: 'session-close',
+            targetId: bootTarget.targetId,
+            generation: bootTarget.connectionGeneration,
+            id: 'host-loss-close',
+          }),
+        }
+      )
     ).resolves.toMatchObject({
       state: 'ready',
       value: { ready: false, physicalEpoch: physicalEpochA },

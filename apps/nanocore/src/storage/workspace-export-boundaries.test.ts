@@ -593,11 +593,14 @@ describe('workspace export route boundaries', () => {
 
     expect(response.status).toBe(500);
     expect(await response.text()).toBe('Worker Context Package coverage is incomplete.');
-    expect(
-      readdirSync(
-        join(dataRoot, 'server', 'exports', 'workspaces', 'ws_00000000-0000-7000-8000-000000000001')
-      )
-    ).toEqual([]);
+    const exportDir = join(
+      dataRoot,
+      'server',
+      'exports',
+      'workspaces',
+      'ws_00000000-0000-7000-8000-000000000001'
+    );
+    expect(existsSync(exportDir) ? readdirSync(exportDir) : []).toEqual([]);
   });
 });
 

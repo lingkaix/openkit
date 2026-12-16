@@ -1336,7 +1336,6 @@ describe('native no-Turn epoch fence', () => {
           });
           const appliedGen1 = observe((reader) =>
             readAppliedNanoHostPhysicalEpochFence(
-              {},
               { ...originSubject, minimumGeneration: 1 },
               null,
               reader
@@ -1349,7 +1348,6 @@ describe('native no-Turn epoch fence', () => {
           });
           const appliedGen2 = observe((reader) =>
             readAppliedNanoHostPhysicalEpochFence(
-              {},
               { ...originSubject, minimumGeneration: 2 },
               null,
               reader

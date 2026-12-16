@@ -2483,6 +2483,19 @@ describe('quick chat app API', () => {
         question
       );
     } finally {
+      await vi.waitFor(() =>
+        expect(
+          store
+            .listThreads('ws_00000000-0000-7000-8000-000000000001')
+            .flatMap((entry) =>
+              store.listThreadTurns('ws_00000000-0000-7000-8000-000000000001', entry.id)
+            )
+            .some(
+              (turn) =>
+                turn.agentId === 'goal-coordinator' && ['pending', 'running'].includes(turn.status)
+            )
+        ).toBe(false)
+      );
       db.sqlite.close();
     }
     await store.updateTurn(raisingTurn.id, { status: 'completed', completedAt: at });
@@ -2815,20 +2828,7 @@ describe('quick chat app API', () => {
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
-    onTestFinished(async () => {
-      await vi.waitFor(() =>
-        expect(
-          store
-            .listThreads('ws_00000000-0000-7000-8000-000000000001')
-            .flatMap((entry) =>
-              store.listThreadTurns('ws_00000000-0000-7000-8000-000000000001', entry.id)
-            )
-            .some(
-              (turn) =>
-                turn.agentId === 'goal-coordinator' && ['pending', 'running'].includes(turn.status)
-            )
-        ).toBe(false)
-      );
+    onTestFinished(() => {
       if (coreDb.sqlite.open) coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
     });
@@ -2969,6 +2969,19 @@ describe('quick chat app API', () => {
       ))
         expect(JSON.stringify(request.input)).not.toContain(marker);
     } finally {
+      await vi.waitFor(() =>
+        expect(
+          store
+            .listThreads('ws_00000000-0000-7000-8000-000000000001')
+            .flatMap((entry) =>
+              store.listThreadTurns('ws_00000000-0000-7000-8000-000000000001', entry.id)
+            )
+            .some(
+              (turn) =>
+                turn.agentId === 'goal-coordinator' && ['pending', 'running'].includes(turn.status)
+            )
+        ).toBe(false)
+      );
       db.sqlite.close();
     }
   });

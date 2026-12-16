@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { expect, it, onTestFinished } from 'vitest';
 import {
@@ -8,8 +13,9 @@ import {
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import { applyServerOwnerJournal } from './migrate.js';
-import { reserveSandboxDeleteRepeatInTransaction } from './sandbox-allocation-native.js';
 import { isSandboxReadyByBinding } from './sandbox-allocation-read.js';
+
+const require = createRequire(import.meta.url);
 
 const now = '2026-11-21T00:00:00.000Z';
 
@@ -38,7 +44,7 @@ it('H1/H2: ready requires Online, but Online can await reattachment', () => {
   expect(sqlite.prepare('UPDATE nanohost_runtime_targets SET ready = 0').run().changes).toBe(1);
 });
 
-it('S1/S4: validates the initial idle deadline and the closed Sandbox state sets', () => {
+it('S1/S4: validates the initial idle deadline and the closed Sandbox state sets', async () => {
   const { sqlite } = fixture();
   sqlite
     .prepare(`INSERT INTO sandbox_runtime_records (
@@ -65,15 +71,75 @@ it('S1/S4: validates the initial idle deadline and the closed Sandbox state sets
   ]) {
     expect(() => sqlite.exec(`UPDATE sandbox_runtime_records SET ${update}`)).toThrow('CHECK');
   }
-  sqlite.exec(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing', stop_request_id = 'original',
-    delete_repeat_count = 1, first_send_state = 'unsent'`);
-  expect(() =>
-    reserveSandboxDeleteRepeatInTransaction(sqlite, {
-      sandboxRuntimeId: 'sandbox',
-      now,
-      deleteRepeatSupported: true,
-    })
-  ).toThrow('contradicts the retained first send');
+  const dir = mkdtempSync(join(tmpdir(), 'openkit-nanohost-format-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'nanohost.sqlite');
+  const fileDb = new Database(dbPath);
+  try {
+    applyServerOwnerJournal(fileDb, 'nanohost', () => new Database(':memory:'));
+    fileDb
+      .prepare(`INSERT INTO nanohost_runtime_targets (
+      target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+      ready, fresh_empty, observed_at, slot_count, lifecycle_state
+    ) VALUES ('target', 'identity', 'deployment', 1, 1, 1, 1, ?, 1, 'Online')`)
+      .run(now);
+    fileDb
+      .prepare(`INSERT INTO sandbox_runtime_records (
+      sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+      sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
+      max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
+      drain_state, cleanup_state, created_at, updated_at, idle_expires_at,
+      stop_request_id, delete_repeat_count, first_send_state
+    ) VALUES ('sandbox', 'target', 'epoch', 'binding', 'integration', 'compat', 'image', 'shared-worker',
+      2, 2, 1, 'closing', 'ready', 'accepting', 'clean', ?, ?, '2026-11-21T00:05:00.000Z',
+      'original', 1, 'unsent')`)
+      .run(now, now);
+  } finally {
+    fileDb.close();
+  }
+  const worker = new Worker(
+    `const { workerData } = require('node:worker_threads');
+     const Database = require(workerData.sqlite);
+     (async () => {
+       const { reserveSandboxDeleteRepeatInTransaction } = await import(workerData.nativeModule);
+       const db = new Database(workerData.dbPath);
+       try {
+         reserveSandboxDeleteRepeatInTransaction(db, {
+           sandboxRuntimeId: 'sandbox',
+           now: workerData.now,
+           deleteRepeatSupported: true,
+         });
+       } finally {
+         db.close();
+       }
+     })().catch((error) => {
+       process.nextTick(() => {
+         throw error;
+       });
+     });`,
+    {
+      eval: true,
+      workerData: {
+        dbPath,
+        now,
+        sqlite: require.resolve('better-sqlite3'),
+        nativeModule: new URL('../../dist/storage/sandbox-allocation-native.js', import.meta.url)
+          .href,
+      },
+    }
+  );
+  try {
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        worker.once('error', reject);
+        worker.once('exit', (code) =>
+          code === 0 ? resolve() : reject(new Error(`Worker exited ${code}`))
+        );
+      })
+    ).rejects.toThrow('contradicts the retained first send');
+  } finally {
+    await worker.terminate();
+  }
 });
 
 it('V1/V2: a shared slot keeps the reservation contributor of only the attached generation', () => {

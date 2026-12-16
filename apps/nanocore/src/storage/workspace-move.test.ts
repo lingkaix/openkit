@@ -643,10 +643,10 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
   it('WM 434–435: mapping revocation before W1 refuses publication and commits W3 rollback', async () => {
     const f = await fixture();
     const client = getControlStoreWorkerClient();
-    const write = client.write.bind(client);
+    const bind = client.bindWorkspaceLifecycleWrite.bind(client);
     let revoked = false;
-    const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
-      if (!revoked && args[1].some(({ parameters }) => parameters?.includes(f.requestId))) {
+    const writes = vi.spyOn(client, 'bindWorkspaceLifecycleWrite').mockImplementation((...args) => {
+      if (!revoked && args[4]?.requestId === f.requestId) {
         revoked = true;
         const core = openCoreDb(f.dataRoot);
         try {
@@ -655,7 +655,7 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
           core.sqlite.close();
         }
       }
-      return write(...args);
+      return bind(...args);
     });
     try {
       await refuses(f, 'recovery-required');

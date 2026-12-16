@@ -289,9 +289,12 @@ describe('Vault revocation split commit crash and supply repair', () => {
         const initialReceipt = getVaultInjectionReceipt(coreDb, receiptId)!;
         expect(initialGrant).toMatchObject({ status: 'active' });
 
-        // Crash after committing the reference revocation on excludedWorkspaceId, before cascading the grant UPDATE.
+        // Crash after committing the excludedWorkspaceId revocation, before cascading downstream:
+        // same-origin ref+grant batch atomically (3b6659e0f), so readable-excluded-owner splits at Core plans (mode 2),
+        // while cross-origin excluded-reference-home splits at the grant workspace UPDATE (mode 3).
+        const sameOrigin = grantWorkspaceId === excludedWorkspaceId;
         Atomics.store(gate, 1, 0);
-        Atomics.store(gate, 0, 3);
+        Atomics.store(gate, 0, sameOrigin ? 2 : 3);
         const outcome = await revokeVaultReference(coreDb, {
           now: () => '2026-07-23T00:30:00.000Z',
           referenceId,
@@ -304,7 +307,10 @@ describe('Vault revocation split commit crash and supply repair', () => {
 
         coreDb = await restart(coreDb);
         expect(getVaultReference(coreDb, referenceId)?.status).toBe('revoked');
-        expect(getVaultGrant(coreDb, grantId)).toEqual(initialGrant);
+        const expectedGrantBeforeRepair = sameOrigin
+          ? { ...initialGrant, status: 'revoked' }
+          : initialGrant;
+        expect(getVaultGrant(coreDb, grantId)).toEqual(expectedGrantBeforeRepair);
         expect(getVaultInjectionPlan(coreDb, planId)).toEqual(initialPlan);
         expect(getVaultInjectionReceipt(coreDb, receiptId)).toEqual(initialReceipt);
 
@@ -313,7 +319,7 @@ describe('Vault revocation split commit crash and supply repair', () => {
           excludedWorkspaceIds: [excludedWorkspaceId],
         });
         expect(unavailable).toEqual([]);
-        expect(getVaultGrant(coreDb, grantId)).toEqual(initialGrant);
+        expect(getVaultGrant(coreDb, grantId)).toEqual(expectedGrantBeforeRepair);
         expect(getVaultInjectionPlan(coreDb, planId)).toEqual(initialPlan);
         expect(getVaultInjectionReceipt(coreDb, receiptId)).toEqual(initialReceipt);
 

@@ -4,10 +4,7 @@ import { join } from 'node:path';
 import { writeRetainedV1 } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { createTestStore } from '../test-support/store.js';
-import {
-  ControlStoreWorkerError,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 
 const partialWriteState = vi.hoisted(() => {
   const nativeWrites = new Int32Array(new SharedArrayBuffer(8));
@@ -64,7 +61,42 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-// Wrap the actual native entry so the fault reaches its immutable FileHandle writes.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    open: (async (...args: Parameters<typeof actual.open>) => {
+      const file = await actual.open(...args);
+      if (
+        partialWriteState.nativeRoot &&
+        typeof args[0] === 'string' &&
+        args[0].startsWith(partialWriteState.nativeRoot) &&
+        args[0].endsWith('.tmp')
+      ) {
+        const write = file.write.bind(file);
+        file.write = (async (...writeArgs: unknown[]) => {
+          const calls = Atomics.add(partialWriteState.nativeWrites, 0, 1) + 1;
+          if (Atomics.load(partialWriteState.nativeWrites, 1) && calls === 2)
+            throw new Error('injected immutable write failure');
+          const [buffer, offset, length, position] = writeArgs as [
+            Uint8Array,
+            number | undefined,
+            number | undefined,
+            number | null | undefined,
+          ];
+          const chunk =
+            typeof length === 'number'
+              ? Math.max(1, Math.ceil(length / 2))
+              : Math.max(1, Math.ceil(buffer.byteLength / 2));
+          return write(buffer, offset ?? 0, chunk, position);
+        }) as typeof file.write;
+      }
+      return file;
+    }) as typeof actual.open,
+  };
+});
+
+// Wrap the actual native entry so the fault also reaches worker-side immutable FileHandle writes.
 vi.mock('node:worker_threads', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:worker_threads')>();
   return {
@@ -250,13 +282,8 @@ describe('canonical append writes', () => {
     partialWriteState.failNativeWrite = true;
     try {
       const failed = store.createItem(item);
-      // The native protocol returns closed failure facts, never the injected exception text.
-      await expect(failed).rejects.toBeInstanceOf(ControlStoreWorkerError);
-      await expect(failed).rejects.toMatchObject({
-        code: 'sql-failed',
-        commit: 'not-committed',
-        message: 'Control database writer operation failed.',
-      });
+      // P3 externalizes >64 KiB item bodies before IPC, so the staging write fails before any worker commit.
+      await expect(failed).rejects.toThrow('injected immutable write failure');
       expect(partialWriteState.nativeCalls).toBe(2);
       expect(store.getTurnById(turn.id)).toEqual(before);
       expect(readNativeProductEntries(scope, turn.id, 'item')).toEqual(entriesBefore);

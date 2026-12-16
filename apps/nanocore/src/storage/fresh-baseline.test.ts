@@ -9,7 +9,13 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import type { ControlStoreProductReadHandle } from './control-store-product-records.js';
-import { type CoreDb, openCoreReadDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
+import {
+  type CoreDb,
+  openCoreReadDb,
+  openWorkspaceReadDb,
+  serverStoragePath,
+  type WorkspaceDb,
+} from './db.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { SECURITY_TRIGGER_OWNER } from './security-trigger-port.js';
 
@@ -231,14 +237,9 @@ describe('fresh Core and Workspace setup', () => {
     let serverReader: ControlStoreProductReadHandle | undefined;
     try {
       const setup = createTestCoreDb(dataRoot);
-      let serverOwner: Awaited<ReturnType<typeof openTestServerWork>>;
+      databases.push(setup);
       const userId = ensureLocalUser(setup);
-      try {
-        serverOwner = await openTestServerWork(setup);
-      } finally {
-        setup.sqlite.close();
-      }
-      serverReader = serverOwner.reader;
+      const serverOwner = await openTestServerWork(setup);
       const { store } = serverOwner;
       const workspace = await store.createWorkspace('Fresh baseline Workspace');
       const serverThread = await store.createServerThread(
@@ -263,7 +264,13 @@ describe('fresh Core and Workspace setup', () => {
       databases.push(core);
       const scoped = openWorkspaceReadDb(dataRoot, workspace.id);
       databases.push(scoped);
-      for (const sqlite of [core.sqlite, scoped.sqlite, serverReader.sqlite]) {
+      const serverReaderDb = new Database(serverStoragePath(dataRoot, 'server-work'), {
+        readonly: true,
+        fileMustExist: true,
+      });
+      serverReaderDb.pragma('query_only = ON');
+      serverReader = { sqlite: serverReaderDb, close: () => serverReaderDb.close() };
+      for (const sqlite of [core.sqlite, scoped.sqlite, serverReaderDb]) {
         expect(sqlite.readonly).toBe(true);
         expect(sqlite.pragma('query_only', { simple: true })).toBe(1);
         expect(sqlite.pragma('foreign_key_check')).toEqual([]);
@@ -272,11 +279,11 @@ describe('fresh Core and Workspace setup', () => {
       expect(
         core.sqlite.prepare("SELECT name FROM sqlite_schema WHERE name = 'control_threads'").get()
       ).toBeUndefined();
-      expect(serverReader.sqlite.prepare('SELECT id FROM control_threads').all()).toEqual([
+      expect(serverReaderDb.prepare('SELECT id FROM control_threads').all()).toEqual([
         { id: serverThread.id },
       ]);
       expect(
-        serverReader.sqlite.prepare('SELECT COUNT(*) FROM __drizzle_migrations').pluck().get()
+        serverReaderDb.prepare('SELECT COUNT(*) FROM __drizzle_migrations').pluck().get()
       ).toBe(1);
 
       const triggerTables = SECURITY_TRIGGER_OWNER.requiredTables;

@@ -54,7 +54,6 @@ const attempt = {
 async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'server-usage-'));
   const coreDb = openCoreDb(dataRoot);
-  let native: Awaited<ReturnType<typeof openTestServerWork>> | undefined;
   onTestFinished(async () => {
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
@@ -79,7 +78,6 @@ async function fixture() {
     },
   } satisfies Parameters<typeof openTestServerWork>[1];
   const opening = await openTestServerWork(coreDb, config);
-  native = opening;
   const run = <Value>(effect: () => Promise<Value>) =>
     withServerWorkProducer(opening.binding, effect);
   const readCalls = () => listServerCapabilityCalls(coreDb, opening.store.getServerWorkProducts());
@@ -503,10 +501,17 @@ it('never diagnoses a failure or retries a second Server measurement after an un
         return request?.operation === 'server-work-owner' && request.mutation.kind === 'settle';
       })
     ).toHaveLength(1);
-    expect(await f.readUsage()).toEqual([expect.objectContaining({ quantity: 4 })]);
-    expect(await f.readCalls()).toEqual([
-      expect.objectContaining({ status: 'running', errorCode: null }),
+    // Corrupting the worker frame marks the current owner host failed; reopen to inspect durable state.
+    received.mockRestore();
+    posted.mockRestore();
+    await shutdownControlStoreWorkerClient();
+    const reopened = await openTestServerWork(f.coreDb, f.config);
+    expect(await listServerUsageRecords(f.coreDb, reopened.store.getServerWorkProducts())).toEqual([
+      expect.objectContaining({ quantity: 4 }),
     ]);
+    expect(
+      await listServerCapabilityCalls(f.coreDb, reopened.store.getServerWorkProducts())
+    ).toEqual([expect.objectContaining({ status: 'running', errorCode: null })]);
     expect(f.readAudit('settle-call')).toEqual([]);
   } finally {
     received.mockRestore();
