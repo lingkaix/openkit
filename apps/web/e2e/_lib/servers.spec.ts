@@ -528,8 +528,8 @@ test('preserves Material delivery and delivers a durable simulator answer on the
   }
 });
 
-/** Resolves the authored fixture Agent through production digest-bound image admission. */
-async function readFixtureNativeEnvironment(dataRoot: string) {
+/** Reads the authored fixture Agent defaults and `target_local` through one admitted owner opening. */
+async function readFixtureNativeState(dataRoot: string) {
   const [{ AuthoredAgentConfigSchema }, { readImageEnvironment, resolvePublicNativeEnvironment }] =
     await Promise.all([
       import('../../../nanocore/dist/agents/manifest.js'),
@@ -539,8 +539,16 @@ async function readFixtureNativeEnvironment(dataRoot: string) {
     JSON.parse(readFileSync(join(dataRoot, 'config', 'agents', 'codex.agent.jsonc'), 'utf8'))
   );
   return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
-    const { defaults } = await readImageEnvironment(undefined, manifest, 'defaults', readSnapshot);
-    return resolvePublicNativeEnvironment(manifest, defaults);
+    const [{ defaults }, target] = await Promise.all([
+      readImageEnvironment(undefined, manifest, 'defaults', readSnapshot),
+      readSnapshot('nanohost.runtime-target', { targetId: 'target_local' }),
+    ]);
+    if (target.state !== 'ready')
+      throw new Error(`Web e2e NanoHost RuntimeTarget read: ${target.reason}.`);
+    return {
+      environment: resolvePublicNativeEnvironment(manifest, defaults),
+      target: target.value,
+    };
   });
 }
 
@@ -577,13 +585,13 @@ test('restarts Core on the same port and data root before final cleanup', async 
         { message: 'NanoCore did not publish a positive lock PID.' }
       )
       .toBeDefined();
-    const beforeEnvironment = await readFixtureNativeEnvironment(dataRoot);
+    const { environment: beforeEnvironment, target: beforeTarget } =
+      await readFixtureNativeState(dataRoot);
     expect(beforeEnvironment).toEqual({
       imageDigest: `sha256:${'a'.repeat(64)}`,
       defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
       values: {},
     });
-    const beforeTarget = await readFixtureLocalRuntimeTarget(dataRoot);
     expect(beforeTarget).toMatchObject({
       freshEmpty: true,
       physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
@@ -602,8 +610,9 @@ test('restarts Core on the same port and data root before final cleanup', async 
         { message: 'NanoCore did not publish a positive lock PID.' }
       )
       .toBeDefined();
-    const afterTarget = await readFixtureLocalRuntimeTarget(dataRoot);
-    expect(await readFixtureNativeEnvironment(dataRoot)).toEqual(beforeEnvironment);
+    const { environment: afterEnvironment, target: afterTarget } =
+      await readFixtureNativeState(dataRoot);
+    expect(afterEnvironment).toEqual(beforeEnvironment);
 
     expect(stack.coreUrl).toBe(coreUrl);
     expect(stack.dataRoot).toBe(dataRoot);

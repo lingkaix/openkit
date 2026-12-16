@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -21,11 +22,17 @@ export async function seedDemoWorkspaceDataRoot(
   dataRoot: string,
   providerBaseUrl?: string
 ): Promise<void> {
-  await seedSharedDemoWorkspaceDataRoot(dataRoot);
-  await seedCommunicationOwner(dataRoot);
+  await Promise.all([
+    seedSharedDemoWorkspaceDataRoot(dataRoot),
+    // Preload the post-seed modules while seedSharedDemoWorkspaceDataRoot awaits worker threads.
+    import('../../../nanocore/dist/agents/manifest.js'),
+    import('../../../nanocore/dist/test-support/native-environment.js'),
+    import('../../../nanocore/dist/test-support/admitted-nanohost.js'),
+    import('../../../nanocore/dist/storage/communication-owner.js'),
+  ]);
   await seedSimulatorInferenceConfig(dataRoot, providerBaseUrl);
   await seedDemoWorkspaceAuthority(dataRoot);
-  await seedSimulatorAgent(dataRoot);
+  await seedCommunicationAndSimulatorAgent(dataRoot);
 }
 
 /**
@@ -62,23 +69,40 @@ export async function confirmFixtureAssistantContext(dataRoot: string): Promise<
   }
 }
 
-/** Provisions Communication because the seeded Core is already an existing root at boot. */
-async function seedCommunicationOwner(dataRoot: string): Promise<void> {
-  const [
-    { communicationOwner },
-    { getControlStoreWorkerClient, shutdownControlStoreWorkerClient },
-  ] = await Promise.all([
+/** Provisions Communication inside an existing pre-boot fixture worker opening. */
+async function provisionCommunicationOwner(dataRoot: string): Promise<void> {
+  const [{ communicationOwner }, { getControlStoreWorkerClient }] = await Promise.all([
     import('../../../nanocore/dist/storage/communication-owner.js'),
     import('../../../nanocore/dist/storage/control-store-worker-client.js'),
   ]);
+  const status = await getControlStoreWorkerClient().provisionServerOwner(
+    dataRoot,
+    communicationOwner
+  );
+  if (status.state !== 'ready')
+    throw new Error(`Web e2e Communication storage is unavailable: ${status.reason}.`);
+}
+
+/** Releases every worker database opening for `dataRoot` while keeping the idle worker thread warm. */
+async function releaseFixtureDataRoot(dataRoot: string): Promise<void> {
+  const [
+    { coreDbPath },
+    { ControlStoreWorkerError, getControlStoreWorkerClient, shutdownControlStoreWorkerClient },
+  ] = await Promise.all([
+    import('../../../nanocore/dist/storage/fs-layout.js'),
+    import('../../../nanocore/dist/storage/control-store-worker-client.js'),
+  ]);
   try {
-    const status = await getControlStoreWorkerClient().provisionServerOwner(
-      dataRoot,
-      communicationOwner
-    );
-    if (status.state !== 'ready')
-      throw new Error(`Web e2e Communication storage is unavailable: ${status.reason}.`);
-  } finally {
+    const client = getControlStoreWorkerClient();
+    const root = realpathSync(dataRoot);
+    await client.closeServerOwner(root, 'nanohost');
+    await client.closeServerOwner(root, 'communication');
+    try {
+      await client.close(`core:${coreDbPath(root)}`);
+    } catch (error) {
+      if (!(error instanceof ControlStoreWorkerError && error.code === 'not-open')) throw error;
+    }
+  } catch {
     await shutdownControlStoreWorkerClient();
   }
 }
@@ -88,16 +112,13 @@ async function withFixtureCore<Value>(
   dataRoot: string,
   use: (coreDb: CoreDb) => Value | Promise<Value>
 ): Promise<Value> {
-  const [{ openCoreDb }, { shutdownControlStoreWorkerClient }] = await Promise.all([
-    import('../../../nanocore/dist/storage/db.js'),
-    import('../../../nanocore/dist/storage/control-store-worker-client.js'),
-  ]);
+  const { openCoreDb } = await import('../../../nanocore/dist/storage/db.js');
   const coreDb = openCoreDb(dataRoot);
   try {
     return await use(coreDb);
   } finally {
     coreDb.sqlite.close();
-    await shutdownControlStoreWorkerClient();
+    await releaseFixtureDataRoot(dataRoot);
   }
 }
 
@@ -204,7 +225,7 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
  * @returns Resolves after the manifest and confirmed synthetic image defaults are durable.
  * @throws When the manifest or production settlement/admission writes fail.
  */
-async function seedSimulatorAgent(dataRoot: string): Promise<void> {
+async function seedCommunicationAndSimulatorAgent(dataRoot: string): Promise<void> {
   const runtimeImage = {
     kind: 'reference',
     ref: 'openkit/worker-codex:dev',
@@ -252,7 +273,8 @@ async function seedSimulatorAgent(dataRoot: string): Promise<void> {
     import('../../../nanocore/dist/agents/manifest.js'),
     import('../../../nanocore/dist/test-support/native-environment.js'),
   ]);
-  await withFixtureCore(dataRoot, (coreDb) =>
-    admitTestNativeEnvironmentForRoot(coreDb, AuthoredAgentConfigSchema.parse(manifest))
-  );
+  await withFixtureCore(dataRoot, async (coreDb) => {
+    await provisionCommunicationOwner(dataRoot);
+    await admitTestNativeEnvironmentForRoot(coreDb, AuthoredAgentConfigSchema.parse(manifest));
+  });
 }
