@@ -631,7 +631,15 @@ it('UB8 R10: Native does not accept the correct acquisition digest for a differe
   const admitted = await a.send();
   await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(forwarded).toBe(true);
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
+  // The handoff lives in host_native_handoff_outbox, not in the desired-object metadata.
+  const handoff = () =>
+    f.core.sqlite
+      .prepare(
+        `SELECT handoff_kind AS handoffKind, state FROM host_native_handoff_outbox
+         WHERE object_id=?`
+      )
+      .all(objectId);
+  expect(handoff()).toEqual([{ handoffKind: 'image-prepared', state: 'pending' }]);
   await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
     databaseKey: `core:${f.core.sqlite.name}`,
     targetId,
@@ -639,7 +647,10 @@ it('UB8 R10: Native does not accept the correct acquisition digest for a differe
     handoffKind: 'image-prepared',
   });
   expect.soft((await f.receipt())?.requestId).toBeUndefined();
-  expect(!!f.object(objectId)?.settlementMeta?.completedNativeHandoff).toBe(false);
+  // Native refused the other execution, so the handoff did not complete.
+  expect(handoff()).toEqual([
+    { handoffKind: 'image-prepared', state: expect.not.stringMatching(/^completed$/) },
+  ]);
 });
 
 it('UB15 R10: stopped on another binding is not the receipt for this idle Delete', async () => {

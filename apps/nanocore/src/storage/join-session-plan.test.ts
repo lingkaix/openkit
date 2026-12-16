@@ -25,7 +25,7 @@ import * as harness from '../runtime/nanohost-harness.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import {
   currentAdmittedTestNanoHostStorage,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -183,9 +183,9 @@ async function fixture() {
     );
   const proof = () => read((db) => readThreadResumeProof(db.sqlite, workspaceId, threadId));
   const nativeRun = (attemptId: string) =>
-    readAdmittedTestNanoHost(coreDb, (db) => readParticipantRunReservation(db, attemptId));
+    readTestEvidence(coreDb, (db) => readParticipantRunReservation(db, attemptId));
   const live = (attemptId: string) =>
-    readAdmittedTestNanoHost(coreDb, (db) =>
+    readTestEvidence(coreDb, (db) =>
       db
         .prepare(
           "SELECT participant_id,state,turn_occupied FROM sandbox_participants WHERE attempt_id=? AND state IN ('claimed','closing')"
@@ -801,7 +801,8 @@ it('P6: control-loop p99 during queued JOIN, slow AEP and Vault and concurrent r
   const f = await fixture();
   const { r: first, h } = await f.first();
   await prepareSandboxFixtureWorker();
-  const proof = readAdmittedTestNanoHost(f.coreDb, (db) =>
+  // Test evidence feeds only the modeled peer's own report below.
+  const proof = readTestEvidence(f.coreDb, (db) =>
     readSandboxTurnSession(db, h.reservation, digest)
   )!;
   expect(proof).toBeDefined();

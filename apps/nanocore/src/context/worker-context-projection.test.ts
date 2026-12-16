@@ -324,9 +324,11 @@ describe('worker Context Package read projection', () => {
         stepAuthorities(authorities)
       );
       await expect(projectThreadMaterialContext(input)).resolves.toEqual(expected);
-      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith(
-        expect.objectContaining(input)
-      );
+      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith({
+        ...input,
+        // The only added authority input: the Native backend handoff reader.
+        readNativeBackendHandoff: expect.any(Function),
+      });
       const manifestPath = join(turnRoot, 'context-package/package.json');
       const originalBytes = readFileSync(manifestPath);
       chmodSync(manifestPath, 0o600);
@@ -662,22 +664,31 @@ describe('thread taskInputs projection', () => {
       expect(await projectThreadTaskInputs(input)).toEqual([
         { itemId: item.id, objective: 'Implement the bounded dashboard projection.' },
       ]);
-      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith(
-        expect.objectContaining(input)
-      );
-      expect(readPortableWorkerContextPackageTraceSteps).toHaveBeenCalledWith(
-        expect.objectContaining({
-          authorities,
-          threadId: thread.id,
-          turnId: turn.id,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          workspaceRoot: resolveDataRootPath(
-            dataRoot,
-            'workspaces',
-            'ws_00000000-0000-7000-8000-000000000001'
-          ),
-        })
-      );
+      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith({
+        ...input,
+        // Declared trace scope plus the Native backend handoff reader; nothing else.
+        readNativeBackendHandoff: expect.any(Function),
+        turnId: turn.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceRoot: resolveDataRootPath(
+          dataRoot,
+          'workspaces',
+          'ws_00000000-0000-7000-8000-000000000001'
+        ),
+      });
+      expect(readPortableWorkerContextPackageTraceSteps).toHaveBeenCalledWith({
+        // The declared owner inputs, the step authorities and the trace scope; nothing else.
+        ...input,
+        authorities,
+        threadId: thread.id,
+        turnId: turn.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceRoot: resolveDataRootPath(
+          dataRoot,
+          'workspaces',
+          'ws_00000000-0000-7000-8000-000000000001'
+        ),
+      });
       vi.mocked(readPortableWorkerContextPackageTraceSteps).mockImplementation(
         verified(`sha256:${createHash('sha256').update(otherText).digest('hex')}`)
       );
@@ -737,22 +748,31 @@ describe('thread taskInputs projection', () => {
       });
 
       expect(await projectThreadTaskInputs(input)).toEqual([]);
-      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith(
-        expect.objectContaining(input)
-      );
-      expect(readPortableWorkerContextPackageTraceSteps).toHaveBeenCalledWith(
-        expect.objectContaining({
-          authorities,
-          threadId: thread.id,
-          turnId: turn.id,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          workspaceRoot: resolveDataRootPath(
-            dataRoot,
-            'workspaces',
-            'ws_00000000-0000-7000-8000-000000000001'
-          ),
-        })
-      );
+      expect(createWorkerContextPackageAuthorityStepReader).toHaveBeenCalledWith({
+        ...input,
+        // Declared trace scope plus the Native backend handoff reader; nothing else.
+        readNativeBackendHandoff: expect.any(Function),
+        turnId: turn.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceRoot: resolveDataRootPath(
+          dataRoot,
+          'workspaces',
+          'ws_00000000-0000-7000-8000-000000000001'
+        ),
+      });
+      expect(readPortableWorkerContextPackageTraceSteps).toHaveBeenCalledWith({
+        // The declared owner inputs, the step authorities and the trace scope; nothing else.
+        ...input,
+        authorities,
+        threadId: thread.id,
+        turnId: turn.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceRoot: resolveDataRootPath(
+          dataRoot,
+          'workspaces',
+          'ws_00000000-0000-7000-8000-000000000001'
+        ),
+      });
       expect(store.listThreadItems('ws_00000000-0000-7000-8000-000000000001', thread.id)).toEqual([
         expect.objectContaining({
           id: 'it_00000000-0000-75e6-8332-7e496922d8d5',

@@ -22,10 +22,7 @@ import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispa
 import { waitForNanoHostTargetPublicationHelper } from '../runtime/turn-nanohost-target-read.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import {
-  mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { mutateAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
@@ -134,8 +131,9 @@ async function open(onBuildCommit?: () => Promise<void>) {
         )
       )
     );
+  // Test evidence only: the Native receipt row feeds expect().
   const receipt = () =>
-    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
+    readTestEvidence(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
   return { ...f, dispatch, peer, exchange, sync, receipt };
 }
 type Fx = Awaited<ReturnType<typeof open>>;

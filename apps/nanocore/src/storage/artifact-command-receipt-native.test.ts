@@ -231,6 +231,22 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 
+/**
+ * After a lost FULL ACK the only frames are the reattach OPENs after the real exit: each matches an
+ * original opening (create=false, next generation), at most one per file, and no read, mutation or
+ * Ready frame. The exact count is the original count plus one OPEN per reattached file.
+ */
+function expectOnlyReattachment(posts: readonly unknown[], since: number) {
+  expectOnlyReattachAndReads(posts, since);
+  const after = posts.slice(since).map((frame) => controlWorkerRequest(frame));
+  const opens = after.filter((request) => request?.operation === 'open');
+  expect(opens).toHaveLength(after.length);
+  expect(new Set(opens.map((request) => (request as { database: string }).database)).size).toBe(
+    opens.length
+  );
+  return opens.length;
+}
+
 type Kind = 'import' | 'version-commit' | 'version-file-commit' | 'introduce';
 const kinds = ['import', 'version-commit', 'version-file-commit', 'introduce'] as const;
 const hash = (bytes: Uint8Array) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -748,10 +764,10 @@ it.each(kinds.flatMap((kind) => ([1, 2] as const).map((stage) => ({ kind, stage 
     release();
     expect((await pending).status).toBeGreaterThanOrEqual(400);
     expect(f.retained()).toEqual(retained);
-    expectOnlyReattachAndReads(faults.posts, count);
+    expectOnlyReattachment(faults.posts, count);
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);
-    expectOnlyReattachAndReads(faults.posts, count);
+    expectOnlyReattachment(faults.posts, count);
     await f.cold();
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);

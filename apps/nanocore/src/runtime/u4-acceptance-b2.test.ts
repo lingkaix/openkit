@@ -526,6 +526,7 @@ it('D13 B05 S7 invalid Sandbox failure evidence cannot abort an authenticated in
       detail: { failureCode: 'effect_failed', outcomeDigest: imageDigest, storageEvidence: {} },
     })
   ).resolves.toHaveProperty('objects');
+  // 20:59Z ruling item 6 (bc5d759c4): a contradictory final leaves the object absent.
   expect(f.object(sandbox)).toMatchObject({
     want: 'absent',
     lastStatus: { phase: 'failed', cause: 'contradictory_final' },
@@ -730,6 +731,8 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
   );
   try {
     const sent = await f.sync(1, 0);
+    // The waiter does not finish before any report.
+    expect(await Promise.race([waiter, delay(100, 'waiting')])).toBe('waiting');
     // A malformed image success is a per-object contradictory final. The Sync commits.
     const accepted = await f.sync(2, sent.revision, success({}), {
       ...success({ digest: imageDigest }),
@@ -749,9 +752,12 @@ it('D20 B02 A9 invalid success cannot finish the image waiter before a corrected
         )
         .all()
     ).toEqual([{ phase: 'closing', state: 'failed' }]);
-    expect(await Promise.race([waiter, delay(1000, 'waiting')])).not.toMatchObject({
-      ok: true,
-      value: { digest: imageDigest },
+    // The durable contradictory final settles the waiter with the exact failed outcome, not a
+    // success, another error or a hung waiter.
+    const outcome = await within(waiter);
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: { name: 'NanoHostObjectExchangeError', status: 500, code: 'effect_failed' },
     });
     const before = f.renewals();
     await f.sync(3, accepted.revision, success({ digest: imageDigest }));
