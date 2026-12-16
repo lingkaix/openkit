@@ -808,7 +808,7 @@ describe('User-private bounded Memory maintenance', () => {
       const published = await publishScopedNotebook(
         {
           coreDb: f.coreDb,
-          userDb: f.userDb,
+          userDb: await readMemoryUser(f.coreDb.dataRoot, userId),
           actor: f.input.requestActor,
           target: { kind: 'user' },
           store: f.store,
@@ -821,17 +821,8 @@ describe('User-private bounded Memory maintenance', () => {
           summary: 'Human edit',
           changes: [
             {
-              path: 'human-edit.md',
-              content: serializeKnowledgePageFixture(
-                {
-                  title: 'Human edit',
-                  content: 'New human edit.',
-                  sourceReferences: [],
-                  createdAt: '2026-10-18T00:00:00.000Z',
-                  updatedAt: '2026-10-18T00:00:00.000Z',
-                },
-                { kind: 'user', userId }
-              ),
+              path: 'index.md',
+              content: '---\nokf_version: "0.2"\n---\n# New human edit\n',
             },
           ],
         }
