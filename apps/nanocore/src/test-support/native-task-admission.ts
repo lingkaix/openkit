@@ -151,13 +151,17 @@ export async function createNativeTaskAdmissionFixture(
   store: FsStore,
   options: Pick<
     NonNullable<Parameters<typeof createConfiguredWorkerLifecycleRuntime>[0]>,
-    | 'readRuntimeConfig'
     | 'releaseIdentity'
     | 'vaultBackend'
     | 'policyInterception'
     | 'goalTaskPolicy'
     | 'workerControlGateway'
   > & {
+    /**
+     * The complete runtime snapshot. The runtime reads its public network fields; the fixture
+     * publishes its runtime Policy through the RuntimeConfigManager.
+     */
+    readRuntimeConfig?: () => RuntimeConfigSnapshot;
     /**
      * Create and the stock Stop share this fixture's Core database and admitted target.
      * The modeled host does not discharge that row before the stock observer reads it.
