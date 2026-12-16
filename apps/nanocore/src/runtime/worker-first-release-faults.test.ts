@@ -55,7 +55,7 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -69,6 +69,7 @@ import {
   admitTestNativeEnvironmentForRoot,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
+import { publishNativeTaskFixturePolicy } from '../test-support/native-task-admission.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestHarnessOnReadySandbox,
@@ -224,7 +225,8 @@ function operationDouble(
   beforeEffect?: (
     kind: NanoHostSessionEffectRequest['kind'],
     request: NanoHostSessionEffectRequest
-  ) => Promise<void> | undefined
+  ) => Promise<void> | undefined,
+  sharedLifecycle?: Parameters<typeof createModeledNanoHostObjectExchange>[0]['sharedLifecycle']
 ): NanoHostSessionDispatch {
   const effect = async (
     requestOrConnection: object,
@@ -298,7 +300,10 @@ function operationDouble(
     }
   };
   return {
-    objectExchange: createModeledNanoHostObjectExchange({ effect: (request) => effect(request) }),
+    objectExchange: createModeledNanoHostObjectExchange({
+      effect: (request) => effect(request),
+      ...(sharedLifecycle ? { sharedLifecycle } : {}),
+    }),
     effect,
     async poll() {
       return null;
@@ -319,12 +324,12 @@ function operationDouble(
   };
 }
 
-/** Reads one Native record family through the acknowledged NanoHost reader; the Core handle has none of those tables. */
+/** Reads Native records as test evidence on a separate read-only handle; the Core handle has none of those tables. */
 function onNative<Value>(
   coreDb: CoreDb,
   read: (owner: { sqlite: Database.Database }) => Value
 ): Value {
-  return readAdmittedTestNanoHost(coreDb, (sqlite) => read({ sqlite }));
+  return readTestEvidence(coreDb, (sqlite) => read({ sqlite }));
 }
 
 /** Composes real scheduler, Core attempt, control routes, private poll/result routes and Turn closeout over the existing external-effect double. */
@@ -398,6 +403,8 @@ async function faultFixture({
   const setup = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] });
   // The fixture joins the admitted NanoHost owner of its root the way the App does (`app.ts`).
   const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  // Core decisions require the published runtime Policy of this opening, as the App publishes it.
+  await publishNativeTaskFixturePolicy(coreDb, loadRuntimeConfig(dataRoot));
   // A virtual-time case carries its clock to the owner as the caller-supplied `acceptedAt`; the real
   // acknowledged owner still validates and commits every heartbeat.
   const gatewayStorage: typeof nanoHostStorage =
@@ -430,7 +437,25 @@ async function faultFixture({
     ...(orderReleaseRefusalRecycle ? { orderReleaseRefusalRecycle: true } : {}),
     sessionAuthority: authority,
   });
-  const effectDouble = operationDouble(effects, transcript, dataRoot, beforeEffect);
+  const target = {
+    deploymentId: useLayoutDeploymentId
+      ? readDataRootLayoutMarker(dataRoot).deploymentId
+      : 'fault-deployment',
+    identityId: 'fault-host',
+  };
+  // The modeled Host is the fixture's one Host: its objects live in this Core and every
+  // exchange uses the original Ready connection that the readiness post below authenticates.
+  const effectDouble = operationDouble(effects, transcript, dataRoot, beforeEffect, {
+    readConnectionId: () => (physical && authority.connectionId?.(physical)) || '',
+    coreDb,
+    storage: nanoHostStorage.value,
+    targetId: target.identityId,
+    identityId: target.identityId,
+    deploymentId: target.deploymentId,
+    physicalEpoch: PHYSICAL_EPOCH,
+    connectionGeneration: 1,
+    receiptStoreId: receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
+  });
   const wireCreateAbort = new AbortController();
   const runtimeDispatch: NanoHostSessionDispatch = wireCreate
     ? {
@@ -500,12 +525,6 @@ async function faultFixture({
           }
         : recoveryJoins,
   });
-  const target = {
-    deploymentId: useLayoutDeploymentId
-      ? readDataRootLayoutMarker(dataRoot).deploymentId
-      : 'fault-deployment',
-    identityId: 'fault-host',
-  };
   await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
     ...target,
     targetId: target.identityId,
@@ -1382,7 +1401,7 @@ describe('Workspace execution journal producer boundaries', () => {
             if (response.status === 200)
               command = JSON.parse(response.body) as NanoHostHarnessCommand;
           }
-          const row = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          const row = readTestEvidence(f.coreDb, (sqlite) =>
             sqlite
               .prepare(`SELECT harness_instance_id AS harnessInstanceId
           FROM harness_instance_records WHERE operation_id = ?`)
@@ -1453,7 +1472,7 @@ describe('Workspace execution journal producer boundaries', () => {
             AND inspected_execution_id = ? AND inspected_step_id = ?`)
           .all(original.executionId, original.stepId);
       const readReceipt = () =>
-        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        readTestEvidence(f.coreDb, (sqlite) =>
           sqlite
             .prepare(`SELECT result_json AS bytes, result_fingerprint AS fingerprint
           FROM harness_instance_records WHERE harness_instance_id = ?`)
@@ -1962,7 +1981,7 @@ describe('first-release worker faults (real Core crossings)', () => {
             writableFinished: true,
             resetCode: constants.NGHTTP2_CANCEL,
           });
-        const beforeReplay = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        const beforeReplay = readTestEvidence(f.coreDb, (sqlite) =>
           sqlite.prepare('SELECT * FROM harness_instance_records').get()
         );
         await vi.advanceTimersByTimeAsync(250);
@@ -1977,7 +1996,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           'redelivery must retain every original wire byte'
         ).toBe(true);
         expect(
-          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          readTestEvidence(f.coreDb, (sqlite) =>
             sqlite.prepare('SELECT * FROM harness_instance_records').get()
           )
         ).toEqual(beforeReplay);
@@ -2079,7 +2098,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         ).toEqual([]);
         // Include accepted content chunks and other record kinds omitted by canonical-event readers.
         expect(
-          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          readTestEvidence(f.coreDb, (sqlite) =>
             sqlite
               .prepare(`SELECT count(*) AS count FROM worker_control_records
           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
@@ -2167,7 +2186,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         ).toEqual([]);
         // Include accepted content chunks and other record kinds omitted by canonical-event readers.
         expect(
-          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          readTestEvidence(f.coreDb, (sqlite) =>
             sqlite
               .prepare(`SELECT count(*) AS count FROM worker_control_records
           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
@@ -2235,7 +2254,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         accepted: getWorkerControlAcceptedFinalStatus({ sqlite }, lineage),
         session: getWorkerBackendSession({ sqlite }, lineage.attemptId),
       });
-      const nativeEvidence = readAdmittedTestNanoHost(f.coreDb, readNativeEvidence);
+      const nativeEvidence = readTestEvidence(f.coreDb, readNativeEvidence);
       expect(nativeEvidence.accepted).not.toBeNull();
       expect(nativeEvidence.session).not.toBeNull();
       const oldShim = await f.post('/worker-control/harness/poll', { schemaVersion: 2 });
