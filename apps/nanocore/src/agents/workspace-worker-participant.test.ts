@@ -1,9 +1,32 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ProviderRegistry } from '../providers/registry.js';
-import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
-import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { createS5LiveCoreFixture } from '../test-support/native-task-admission.js';
+import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt-records.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import {
+  createTestAgentSetup,
+  createTestGatewayConfig,
+} from '../test-support/agent-environment.js';
+import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
+import {
+  DEMO_THREAD_ID,
+  DEMO_WORKSPACE_ID,
+  seedDemoWorkspace,
+} from '../test-support/demo-store.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
+import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 it('projects the occupied Worker and removes it after physical deletion', async () => {
@@ -19,11 +42,59 @@ it('projects the occupied Worker and removes it after physical deletion', async 
         models: ['openai/gpt-5.2'],
       },
     ]);
-    const live = await createS5LiveCoreFixture((cleanup) => cleanups.push(cleanup), 'worker-list', {
-      registerMembership: (coreDb) =>
-        recordWorkspaceOwnerMembership({ coreDb, ownerUserId: FIXTURE_LOCAL_USER_ID, workspaceId }),
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s5-live-worker-list-'));
+    const coreDb = createTestCoreDb(dataRoot);
+    const store = createTestStore({ dataRoot });
+    ensureLocalUser(coreDb);
+    await seedDemoWorkspace(store, FIXTURE_LOCAL_USER_ID, []);
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId: FIXTURE_LOCAL_USER_ID, workspaceId });
+    const setup = createTestAgentSetup({ requiredCapabilities: [] });
+    await openAdmittedTestNanoHost(coreDb);
+    await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: 'target_local' });
+    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+    // Reuse the fixture's admitted NanoHost owner so the active TargetPublicationBarrier stays single-writer.
+    const nanoHostStorage = {
+      state: 'ready' as const,
+      value: currentAdmittedTestNanoHostStorage(coreDb)!,
+    };
+    const app = createApp({
+      coreDb,
+      dataRoot,
+      store,
+      turnExecutor: native.executor,
+      fileAdmission,
+      localUserId: FIXTURE_LOCAL_USER_ID,
+      nanoHostStorage,
+      agentManifests: [setup.manifest],
+      gatewayConfig: createTestGatewayConfig(),
       providerRegistry,
+      openKitConfig: { defaults: { defaultAgentId: setup.manifest.id } },
     });
+    cleanups.push(async () => {
+      await native.restore();
+      await disposeTestStore(dataRoot, coreDb);
+    });
+    const live = {
+      app,
+      setup,
+      native,
+      async startTask(requestId: string, input: string) {
+        const response = await app.request(
+          ...operationRequest(
+            'task.start',
+            { workspaceId, threadId: DEMO_THREAD_ID },
+            { body: JSON.stringify({ requestId, input }) }
+          )
+        );
+        if (response.status !== 202) {
+          throw new Error(`task.start returned ${response.status}: ${await response.text()}`);
+        }
+        return ((await response.json()) as { turn: { id: string } }).turn.id;
+      },
+      readOpenAttempts: () => listOpenSchedulerExecutionAttempts(coreDb),
+    };
     const workers = async () => {
       const response = await live.app.request(
         ...operationRequest('worker.list', { workspaceId }, { method: 'POST' })

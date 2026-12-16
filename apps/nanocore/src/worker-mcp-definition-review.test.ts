@@ -60,6 +60,7 @@ import {
 import type { CoreDb } from './storage/db.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations } from './storage/migrate.js';
+import { currentAdmittedTestNanoHostStorage } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
@@ -296,6 +297,8 @@ describe('MCP definition review through real Pending and native admission', () =
       store: FsStore,
       outside?: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>['outside']
     ) => {
+      await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+      if (reviewManager) await reviewManager.bindNativePolicyPublication(coreDb);
       const native = await createNativeTaskAdmissionFixture(
         coreDb,
         store,
@@ -304,7 +307,10 @@ describe('MCP definition review through real Pending and native admission', () =
         },
         outside
       );
-      const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+      const nanoHostStorage = {
+        state: 'ready' as const,
+        value: currentAdmittedTestNanoHostStorage(coreDb)!,
+      };
       const gateway = createDefaultWorkerMcpGateway(coreDb);
       const app = createApp({
         nanoHostStorage,
@@ -373,7 +379,7 @@ describe('MCP definition review through real Pending and native admission', () =
       preparation = ownPreparation(turn.id);
       await controller.native.waitForStartup(turn.id);
       capabilityToken = controller.native.executor.capabilityToken;
-      const pkg = controller.native.workerControlGateway.authenticatePackageToken(
+      const pkg = await controller.native.workerControlGateway.authenticatePackageToken(
         `Bearer ${capabilityToken}`,
         { tokenFamily: 'capability' }
       );
@@ -497,7 +503,7 @@ describe('MCP definition review through real Pending and native admission', () =
       preparation = ownPreparation(turnId);
       await controller.native.waitForStartup(turnId);
       capabilityToken = controller.native.executor.capabilityToken;
-      const pkg = controller.native.workerControlGateway.authenticatePackageToken(
+      const pkg = await controller.native.workerControlGateway.authenticatePackageToken(
         `Bearer ${capabilityToken}`,
         { tokenFamily: 'capability' }
       );
