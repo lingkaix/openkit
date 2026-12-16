@@ -14,6 +14,7 @@ import {
   createAppWithLocalIdentity,
   createAppWithWorkspaceAuthority,
 } from '../test-support/app.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -111,6 +112,10 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (typeof options?.workerData?.hostIndex !== 'number') {
+          super(filename, options);
+          return;
+        }
         const index = faults.workers.length;
         const prelude = `
         const {workerData} = require('node:worker_threads');
@@ -184,6 +189,38 @@ function release() {
   Atomics.store(gate, 1, 0);
   Atomics.store(gate, 2, 1);
   Atomics.notify(gate, 2);
+}
+function expectOnlyReattachAndReadsAfterLoss(posts: readonly unknown[], since: number): void {
+  const opened = new Map<string, Record<string, unknown>>();
+  for (const frame of posts.slice(0, since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') {
+      const { unscopedFile: _unscopedFile, ...base } = request as Record<string, unknown>;
+      opened.set(request.database, base);
+    }
+  }
+  for (const frame of posts.slice(since)) {
+    const request = controlWorkerRequest(frame);
+    if (request?.operation === 'open') {
+      const prior = opened.get(request.database);
+      if (typeof prior?.openingGeneration !== 'number')
+        throw new Error('Reattachment did not match an original opening.');
+      const { unscopedFile: _unscopedFile, ...actual } = request as Record<string, unknown>;
+      expect(actual).toEqual({
+        ...prior,
+        id: request.id,
+        create: false,
+        openingGeneration: prior.openingGeneration + 1,
+      });
+      opened.delete(request.database);
+    } else {
+      expect(frame).toMatchObject({
+        kind: expect.stringMatching(
+          /^(read-product-readback|read-register-opening|read-snapshot)$/
+        ),
+      });
+    }
+  }
 }
 const selectedWorkspace = 'ws_00000000-0000-7000-8000-000000000001';
 type Kind = 'create' | 'update';
@@ -466,7 +503,7 @@ it.each(['create', 'update'] as const)(
       expect(outcome.ok).toBe(true);
       if (!outcome.ok) throw outcome.error;
       expect(outcome.value.status).toBeGreaterThanOrEqual(400);
-      expect(faults.messages).toHaveLength(posts);
+      expectOnlyReattachAndReadsAfterLoss(faults.messages, posts);
       expect(product).toHaveBeenCalledTimes(1);
       expect(f.rows()).toEqual(prefix);
       release();
@@ -475,7 +512,7 @@ it.each(['create', 'update'] as const)(
       expect((await warmReplay.json()).id).toBe((prefix[0] as { response_id: string }).response_id);
       expect(f.rows()).toEqual(prefix);
       expect(product).toHaveBeenCalledTimes(1);
-      expect(faults.messages).toHaveLength(posts);
+      expectOnlyReattachAndReadsAfterLoss(faults.messages, posts);
       await shutdownControlStoreWorkerClient();
       const coldStore = new FsStore({ dataRoot: f.dataRoot });
       const coldProduct = vi.spyOn(

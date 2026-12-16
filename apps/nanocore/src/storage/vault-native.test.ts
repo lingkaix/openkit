@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,13 +27,16 @@ import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
-import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
 } from '../runtime/worker-credential-authority.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -72,7 +75,7 @@ import {
   controlWorkerInputBytes,
   isControlWorkerRequest,
 } from './control-store-worker-protocol.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
+import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
 import {
   moveVaultFixtureRow,
@@ -109,7 +112,9 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0] as { operation?: string; status?: string } | undefined;
+        const reply = controlWorkerReply(args[0]) as
+          | { operation?: string; status?: string }
+          | undefined;
         const gate = interception.gate && new Int32Array(interception.gate);
         if (
           event === 'message' &&
@@ -128,9 +133,9 @@ vi.mock('node:worker_threads', async (load) => {
       }
 
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (!interception.gate) {
+        if (!interception.gate || typeof options?.workerData?.hostIndex !== 'number') {
           super(filename, options);
-          interception.workers.push(this);
+          if (typeof options?.workerData?.hostIndex === 'number') interception.workers.push(this);
           return;
         }
         const require = createRequire(import.meta.url);
@@ -171,7 +176,11 @@ vi.mock('node:worker_threads', async (load) => {
               hold(2);
             }
             const result = originalExec.call(this, sql);
-            if (/^COMMIT$/i.test(sql)) {
+            if (
+              /^COMMIT$/i.test(sql) &&
+              !this.name.endsWith('/user.sqlite') &&
+              !this.name.includes('.gen_')
+            ) {
               Atomics.add(gate, 3, 1);
               hold(3);
             }
@@ -1587,7 +1596,9 @@ it.each([
         event: string | symbol,
         ...args: unknown[]
       ) {
-        const reply = args[0] as { status?: string; commit?: string } | undefined;
+        const reply = controlWorkerReply(args[0]) as
+          | { status?: string; commit?: string }
+          | undefined;
         if (event === 'message' && reply?.status === 'error' && reply.commit)
           nativeRefusals.push(reply.commit);
         return emit.call(this, event, ...args);
@@ -3114,9 +3125,7 @@ describe('User Login native receipt proof', () => {
       expect(requireSchedulerExecutionAttempt(f.db, attempt.attemptId)).toEqual(bound);
       expect(bound.launchId).toBe(launchId);
       expect(bound.inputRef).toBeNull();
-      expect(
-        observeResidentWorker(f.db, { workspaceId: f.workspaceId, threadId: thread.id })
-      ).toBeNull();
+      expect(existsSync(serverStoragePath(f.db.dataRoot, 'nanohost'))).toBe(false);
       const plan = await createVaultInjectionPlan(f.db, {
         planId: 'plan_native_user_login_without_proof',
         grantId: grant.grantId,
@@ -3158,15 +3167,17 @@ describe('User Login native receipt proof', () => {
         getControlStoreWorkerClient().vault(f.db, 'receipt-create', attemptedReceipt)
       );
       const outcome = await pending.result;
-      const targetFrames = posted.mock.calls.filter(
-        ([value]) =>
-          isControlWorkerRequest(value) &&
-          value.operation === 'vault' &&
-          value.input.kind === 'receipt-create' &&
-          value.input.record.receiptId === attemptedReceipt.receiptId
-      );
+      const targetFrames = posted.mock.calls
+        .map(([value]) => controlWorkerRequest(value))
+        .filter(
+          (value) =>
+            isControlWorkerRequest(value) &&
+            value.operation === 'vault' &&
+            value.input.kind === 'receipt-create' &&
+            value.input.record.receiptId === attemptedReceipt.receiptId
+        );
       expect(targetFrames).toHaveLength(1);
-      const target = targetFrames[0]![0];
+      const target = targetFrames[0];
       expect(isControlWorkerRequest(target)).toBe(true);
       if (
         !isControlWorkerRequest(target) ||

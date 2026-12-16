@@ -15,6 +15,10 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { FsStore } from '../lib/store.js';
 import { listServerPermissionDecisions } from '../policy/permission-decisions.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { ControlScalarTextSchema, readControlScalarText } from './control-store-input.js';
@@ -46,6 +50,10 @@ vi.mock('node:worker_threads', async (load) => {
       private selected: number | undefined;
       private permission: number | undefined;
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (typeof options?.workerData?.hostIndex !== 'number') {
+          super(filename, options);
+          return;
+        }
         // Keep the genuine native SQL and receiver. No successful durable row is fabricated.
         // String.raw is essential: SQL regex escapes must survive the generated prelude.
         const prelude = String.raw`
@@ -130,17 +138,19 @@ vi.mock('node:worker_threads', async (load) => {
           const target = JSON.parse(
             new TextDecoder().decode(observation.target).replace(/\0.*$/s, '')
           );
-          const value = args[0] as {
-            id?: number;
-            database?: string;
-            operation?: string;
-            content?: ArrayBuffer;
-            input?: {
-              kind?: string;
-              stage?: { decision?: { contextSummary?: { requestId?: string } } };
-            };
-          };
-          if (value.operation === 'standalone-audit') {
+          const value = controlWorkerRequest(args[0]) as
+            | {
+                id?: number;
+                database?: string;
+                operation?: string;
+                content?: ArrayBuffer;
+                input?: {
+                  kind?: string;
+                  stage?: { decision?: { contextSummary?: { requestId?: string } } };
+                };
+              }
+            | undefined;
+          if (value?.operation === 'standalone-audit') {
             const input = ControlStandaloneAuditInputSchema.parse(
               JSON.parse(
                 readControlScalarText(ControlScalarTextSchema.parse(value.input), value.content)
@@ -157,7 +167,7 @@ vi.mock('node:worker_threads', async (load) => {
             }
           }
           if (
-            value.operation === 'capability' &&
+            value?.operation === 'capability' &&
             value.input?.kind === 'server-permission' &&
             value.input.stage?.decision?.contextSummary?.requestId === target.requestId
           ) {
@@ -168,7 +178,9 @@ vi.mock('node:worker_threads', async (load) => {
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0] as { id?: number; status?: string; operation?: string } | undefined;
+        const value = controlWorkerReply(args[0]) as
+          | { id?: number; status?: string; operation?: string }
+          | undefined;
         const gate = new Int32Array(observation.gate);
         if (event === 'message' && value && Atomics.load(gate, 0) === 1) {
           if (

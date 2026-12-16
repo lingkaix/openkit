@@ -18,6 +18,10 @@ import {
   type WorkerMcpGatewayServerInput,
 } from '../runtime/worker-mcp-gateway.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -84,6 +88,10 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (typeof options?.workerData?.hostIndex !== 'number') {
+          super(filename, options);
+          return;
+        }
         const index = instrument.workers.length;
         const prelude = String.raw`
           const {workerData}=require('node:worker_threads');
@@ -152,7 +160,8 @@ vi.mock('node:worker_threads', async (load) => {
           },
         });
         instrument.workers.push(this);
-        this.on('message', (value: unknown) => {
+        this.on('message', (rawValue: unknown) => {
+          const value = controlWorkerReply(rawValue);
           if (
             typeof value === 'object' &&
             value !== null &&
@@ -163,7 +172,7 @@ vi.mock('node:worker_threads', async (load) => {
         });
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const value: unknown = args[0];
+        const value: unknown = controlWorkerRequest(args[0]);
         if (isControlWorkerRequest(value) && value.operation === 'standalone-audit') {
           // Keep the original wire header for correlation and decode before transfer detaches bytes.
           const input: unknown = JSON.parse(
@@ -1196,7 +1205,9 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   const { getWorkerControlAcceptedFinalStatus } = await import(
     '../runtime/worker-control-records.js'
   );
-  const { readAdmittedTestNanoHostSettled } = await import('../test-support/admitted-nanohost.js');
+  const { readAdmittedTestNanoHostSettled, readTestEvidence } = await import(
+    '../test-support/admitted-nanohost.js'
+  );
   const { listWorkspaceCapabilityCalls, listWorkspaceUsageRecords } = await import(
     '../capability/usage-ledger.js'
   );
@@ -1248,7 +1259,8 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
             expect(isCanonicalUserActive(coreDb, userId)).toBe(false);
             expect(revokedPublication.inventory()).toBe(beforeImport);
             const lineage = native.executor.nativeLineage!;
-            const final = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+            await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+            const final = readTestEvidence(coreDb, (sqlite) =>
               getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
             );
             expect(final).toMatchObject({ status: 'completed', stopReason: 'completed' });
@@ -1348,8 +1360,13 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
       { catalog, path: join(root, 'catalog.json'), workspaceId: workspace.id },
     ],
   });
+  const runtimeConfigManager = createRuntimeConfigManager({
+    dataRoot: root,
+    initialSnapshot: snapshot,
+  });
+  await runtimeConfigManager.bindNativePolicyPublication(coreDb);
   native = await createNativeTaskAdmissionFixture(coreDb, store, {
-    readRuntimeConfig: () => snapshot,
+    readRuntimeConfig: () => runtimeConfigManager.current(),
   });
   const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
   const app = createAppWithLocalIdentity({
@@ -1363,7 +1380,7 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
     fileAdmission: native.fileAdmission,
     turnExecutor: native.executor,
     workerControlGateway: native.workerControlGateway,
-    runtimeConfigManager: createRuntimeConfigManager({ dataRoot: null, initialSnapshot: snapshot }),
+    runtimeConfigManager,
   });
   const started = await app.request(
     ...operationRequest(
@@ -1379,7 +1396,7 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   const execution = native.executionFor(admitted.turn.id);
   await execution.launched.promise;
   await native.waitForStartup(admitted.turn.id);
-  const pkg = native.workerControlGateway.authenticatePackageToken(
+  const pkg = await native.workerControlGateway.authenticatePackageToken(
     `Bearer ${native.executor.capabilityToken}`,
     { tokenFamily: 'capability' }
   );
