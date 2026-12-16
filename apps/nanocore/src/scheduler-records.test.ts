@@ -724,6 +724,7 @@ describe('scheduler records', () => {
       const suffix = `terminal_corrupt_${name.replaceAll(' ', '_')}`;
 
       try {
+        await openAdmittedTestNanoHost(coreDb);
         const original = createPreparedAttempt(coreDb, `lease_${suffix}`);
         const correlation = attemptActionOwners.schedulerExecutionCorrelation(original);
         apply(coreDb, suffix);
@@ -741,6 +742,27 @@ describe('scheduler records', () => {
       }
     }
   );
+
+  it('inspects the exact Native attempt when admission and attempt agree', async () => {
+    const coreDb = createMigratedCoreDb();
+
+    try {
+      await openAdmittedTestNanoHost(coreDb);
+      const original = createPreparedAttempt(coreDb, 'lease_terminal_inspect_control');
+      const correlation = attemptActionOwners.schedulerExecutionCorrelation(original);
+
+      const backend = createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        env: {},
+      }).turnExecutor.executionBackend!;
+      await expect(backend.inspect(correlation)).resolves.toMatchObject({
+        attemptId: correlation.attemptId,
+      });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 
   it('blocks attempt closeout until the backend session is durably cleaned', async () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-scheduler-cleanup-')));
