@@ -214,6 +214,8 @@ async function createTransportWitnessFixture() {
   let listener: ReturnType<typeof getRequestListener>;
   let physical: object | undefined;
   let generation = 0;
+  let currentEpoch = HEPOCH_ONE;
+  let syncSeq = 0;
   let heldAck: Promise<void> | undefined;
   let releaseAck: (() => void) | undefined;
   let client: ReturnType<typeof connectHttp2>;
@@ -269,13 +271,15 @@ async function createTransportWitnessFixture() {
     physical = undefined;
   };
 
-  const deletePath = '/api/nanohost/transport/effects/sandbox.delete';
+  const exchangePath = '/api/nanohost/transport/objects/exchange';
   const boot = async (physicalEpoch = HEPOCH_ONE) => {
+    currentEpoch = physicalEpoch;
+    syncSeq = 0;
     await closeCurrentConnection();
     releaseAck?.();
     heldAck = undefined;
     const app = new Hono<{ Variables: AuthVariables }>();
-    app.use(`${deletePath}/result`, async (_context, next) => {
+    app.use(exchangePath, async (_context, next) => {
       await next();
       if (heldAck) await heldAck;
     });
@@ -396,8 +400,52 @@ async function createTransportWitnessFixture() {
     incarnationId,
     sandboxId,
   });
+  const createRequest = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.create', {
+    incarnationId,
+    sandboxId,
+  });
   const deleteInput = deleteRequest.input;
   const requestId = deleteRequest.requestId!;
+  const createRequestId = createRequest.requestId!;
+  const sandboxDigest = `sha256:${'a'.repeat(64)}`;
+  const sandboxStorage = {
+    attachmentGeneration: 1,
+    layoutDigest: sandboxDigest,
+    scopeDigest: sandboxDigest,
+    storageRef: 'wst_s6_w9',
+    targets: [{ target: '/openkit/threads', volumeRef: 'vol_s6_w9' }],
+  };
+  const sandboxSpec = {
+    incarnationId,
+    sandboxId,
+    attemptId: leaseId,
+    leaseId,
+    packageSnapshotId,
+    backendSessionId,
+    originPhysicalEpoch: HEPOCH_ONE,
+    createRequestId,
+    deleteRequestId: requestId,
+    imageDigest: sandboxDigest,
+    sandboxBindingRef: 'lease-binding:s6_w9',
+    sandboxIntegrationBindingRef: 'integration-binding:s6_w9',
+    policyIntent: {
+      additionalFilesystemGrants: [],
+      additionalNetworkEndpoints: [],
+    },
+    storage: sandboxStorage,
+  };
+  const syncInventory = (seq: number, appliedRevision: number, objects: readonly unknown[]) => ({
+    schemaVersion: 1,
+    session: {
+      physicalEpoch: currentEpoch,
+      connectionGeneration: generation,
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    },
+    seq,
+    appliedRevision,
+    health: { status: 'healthy', ownerReviewLagMs: 0 },
+    objects,
+  });
   const transition = async (
     toState: 'cleanup-pending' | 'cleanup-failed' | 'physical-cleaned' | 'cleaned'
   ) => {
@@ -416,12 +464,14 @@ async function createTransportWitnessFixture() {
     boot,
     coreDb,
     deleteInput,
-    deletePath,
+    exchangePath,
     leaseId,
     nativeStorage,
     post,
     requestId,
     sandboxId,
+    sandboxStorage,
+    syncInventory,
     target,
     transition,
     get client() {
@@ -430,13 +480,31 @@ async function createTransportWitnessFixture() {
     get generation() {
       return generation;
     },
-    queueDelete(originalRequestId = requestId) {
+    readDesiredSandbox() {
+      return dispatch.objectExchange.readDesiredObject(target.targetId, incarnationId);
+    },
+    async queueDelete(originalRequestId = requestId) {
       const owner = physical!;
-      return dispatch.effect({
-        ...deleteRequest,
-        beforeDelivery: () => () => expect(authority.mayCarryWork(owner)).toBe(true),
-        requestId: originalRequestId,
+      expect(authority.mayCarryWork(owner)).toBe(true);
+      await dispatch.objectExchange.admitSandboxObject({
+        spec: {
+          ...sandboxSpec,
+          originPhysicalEpoch: currentEpoch,
+          deleteRequestId: originalRequestId,
+        },
       });
+      // Contact the Host once so the Sandbox is observed (`ever_contacted = true`) and withdrawal requires exact_stop proof.
+      const contact = await post(exchangePath, syncInventory(++syncSeq, 0, []));
+      expect(contact.status).toBe(200);
+      return dispatch.objectExchange.stopSandboxObject({
+        incarnationId,
+        sandboxId,
+        deleteRequestId: originalRequestId,
+        originPhysicalEpoch: currentEpoch,
+      });
+    },
+    nextSync(appliedRevision: number, objects: readonly unknown[]) {
+      return syncInventory(++syncSeq, appliedRevision, objects);
     },
     async successor(physicalEpoch: string) {
       return boot(physicalEpoch);
@@ -447,7 +515,7 @@ async function createTransportWitnessFixture() {
       });
       const stream = client.request({
         ':method': 'POST',
-        ':path': `${deletePath}/result`,
+        ':path': exchangePath,
         'content-type': 'application/json',
       });
       const headers: unknown[] = [];
@@ -547,17 +615,22 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
   it('W9: authenticated transport refuses bare historical deleted without proof kind/scope, enforces lost-ACK discard, stale-generation fence, and single historical decision', async () => {
     const fixture = await createTransportWitnessFixture();
     const pending = fixture.queueDelete();
-    const polled = await fixture.post(fixture.deletePath, {});
+    await expect.poll(async () => (await fixture.readDesiredSandbox())?.want).toBe('absent');
+    const polled = await fixture.post(fixture.exchangePath, fixture.nextSync(0, []));
     expect(polled.status).toBe(200);
+    const desired = JSON.parse(polled.body) as { revision: number };
 
     // S6 Card C + W9: a bare historical `{state: "deleted"}` without proofKind (`exact` | `epoch-fenced`)
     // and canonical scope must NOT be accepted as a positive physical stop proof.
-    const bareDeletedReply = {
-      requestId: fixture.requestId,
-      sandboxId: fixture.sandboxId,
-      state: 'deleted',
-    };
-    const bareResult = await fixture.post(`${fixture.deletePath}/result`, bareDeletedReply);
+    const bareDeletedReply = fixture.nextSync(desired.revision, [
+      {
+        id: fixture.sandboxId,
+        kind: 'sandbox',
+        phase: 'absent',
+        state: 'deleted',
+      },
+    ]);
+    const bareResult = await fixture.post(fixture.exchangePath, bareDeletedReply);
     expect(
       bareResult.status,
       `S6 W9: bare {state: "deleted"} without proof kind/scope must be refused, got HTTP ${bareResult.status}`
@@ -645,18 +718,32 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
 
     // Deliver scoped exact stop proof on the SAME Epoch without changing physicalEpoch.
     const pending = fixture.queueDelete();
-    expect((await fixture.post(fixture.deletePath, {})).status).toBe(200);
-    const exactStop = {
-      requestId: fixture.requestId,
-      sandboxId: fixture.sandboxId,
-      incarnationId: VECTOR_SBXI,
-      originPhysicalEpoch: HEPOCH_ONE,
-      observingPhysicalEpoch: HEPOCH_ONE,
-      proofKind: 'exact',
-      state: 'deleted',
-    };
-    const delivered = await fixture.post(`${fixture.deletePath}/result`, exactStop);
-    expect(delivered.status).toBe(204);
+    await expect.poll(async () => (await fixture.readDesiredSandbox())?.want).toBe('absent');
+    const polled = await fixture.post(fixture.exchangePath, fixture.nextSync(0, []));
+    expect(polled.status).toBe(200);
+    const desired = JSON.parse(polled.body) as { revision: number };
+    const exactStop = fixture.nextSync(desired.revision, [
+      {
+        id: fixture.sandboxId,
+        kind: 'sandbox',
+        phase: 'absent',
+        proof: {
+          kind: 'exact_stop',
+          incarnationId: VECTOR_SBXI,
+          sandboxId: fixture.sandboxId,
+          originPhysicalEpoch: HEPOCH_ONE,
+          observingPhysicalEpoch: HEPOCH_ONE,
+          writerObservation: {
+            state: 'detached',
+            storageRef: fixture.sandboxStorage.storageRef,
+            scopeDigest: fixture.sandboxStorage.scopeDigest,
+            attachmentGeneration: fixture.sandboxStorage.attachmentGeneration,
+          },
+        },
+      },
+    ]);
+    const delivered = await fixture.post(fixture.exchangePath, exactStop);
+    expect(delivered.status).toBe(200);
     const settled = (await pending) as Record<string, unknown>;
     expect(settled.proofKind).toBe('exact');
     const targetAfter = readTestEvidence(fixture.coreDb, (sqlite) =>
