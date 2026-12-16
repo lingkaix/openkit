@@ -97,16 +97,21 @@ it('A3 a stale opening cannot consume the live backup pause token', async () => 
     owner.openingGeneration
   );
   frames.stop();
-  const current = await f.pause();
+  // A-3: a reopened Core opening starts with empty connection slots; register a fresh physical connection.
+  const reattached = journal(h, randomUUID());
+  h.storage.publicationBarrier?.registerActiveConnection(
+    reattached.admission('session').options.expectedTenure
+  );
+  const current = await reattached.pause();
   try {
     stale();
-    const blocked = await f.submit('stale-resume', undefined, 150);
+    const blocked = await reattached.submit('stale-resume', undefined, 150);
     expect(blocked.ok).toBe(false);
-    expect(f.object('stale-resume')).toBeNull();
+    expect(reattached.object('stale-resume')).toBeNull();
   } finally {
     current();
   }
-  expect((await f.submit('live-resume')).ok).toBe(true);
+  expect((await reattached.submit('live-resume')).ok).toBe(true);
 });
 
 it('A4 revoked policy close cannot publish after the database closes', async () => {
