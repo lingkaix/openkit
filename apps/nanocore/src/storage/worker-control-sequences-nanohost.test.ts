@@ -90,7 +90,13 @@ it('reopens NanoHost fingerprints and isolates exact replay, refusal and stream 
       )
       .pluck()
       .all()
-  ).toEqual([...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort());
+  ).toEqual(
+    [
+      ...nanoHostStoreDescriptor.requiredTables,
+      'lifecycle_original_commits',
+      'receipt_prune_horizon',
+    ].sort()
+  );
   expect(matchesAcceptedWorkerControlSequence({ sqlite }, equivalent)).toBe(true);
   expect(matchesAcceptedWorkerControlSequence({ sqlite }, conflicting)).toBe(false);
   expect(matchesAcceptedWorkerControlSequence({ sqlite }, older)).toBeNull();

@@ -45,10 +45,12 @@ const CORE_TABLES = [
   'control_executions',
   'host_desired_objects',
   'host_desired_revisions',
+  'host_native_handoff_outbox',
   'host_object_blobs',
   'idempotency_requests',
   'openkit_access_tokens',
   'permission_decisions',
+  'receipt_prune_horizon',
   'scheduler_admission_entries',
   'scheduler_execution_attempts',
   'server_settings',
@@ -91,6 +93,7 @@ const WORKSPACE_TABLES = [
   'mcp_tool_schema_snapshots',
   'pending_requests',
   'permission_decisions',
+  'receipt_prune_horizon',
   'recurring_occurrences',
   'recurring_schedules',
   'resolved_agent_setups',
@@ -366,6 +369,8 @@ describe('database setup', () => {
         'response_json',
         'created_at',
         'expires_at',
+        'acknowledged_at',
+        'receipt_seq',
         'schema_version',
       ]);
       expect(listColumnNames(coreDb, 'workspace_registry')).toEqual([
@@ -736,6 +741,7 @@ describe('database setup', () => {
         'audit_events',
         'idempotency_requests',
         'permission_decisions',
+        'receipt_prune_horizon',
         'thread_read_receipts',
         'vault_grants',
         'vault_references',
@@ -854,6 +860,8 @@ describe('database setup', () => {
         'response_json',
         'created_at',
         'expires_at',
+        'acknowledged_at',
+        'receipt_seq',
         'schema_version',
       ];
       expect(listColumnNames(userDb, 'idempotency_requests')).toEqual(idempotencyRequestColumns);
@@ -1221,6 +1229,18 @@ describe('database setup', () => {
       .filter((path) => !path.endsWith(`bootstrap${sep}scope-admission.test.ts`))
       .filter((path) => !path.endsWith(`runtime${sep}pending-requests.scope-admission.test.ts`))
       .filter((path) => !path.endsWith(`storage${sep}workspace-file-admission.test.ts`))
+      // W1 and acceptance fault-injection tests create/mutate disposable tables only in test databases.
+      .filter((path) => path !== join(sourceRoot, 'runtime', 'administrator-cleanup-view.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'core-write-c1-client.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'core-write-c2a.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'core-write-c2b.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'u4-acceptance-a.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-a-rules.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-b-verify2-repro.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-fix2-delta-a-acceptance.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-u3-acceptance-a.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-u3-delta-b-acceptance.test.ts'))
+      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-u3-delta-b-r2-acceptance.test.ts'))
       .filter((path) => {
         const source = readFileSync(path, 'utf8');
         // These two fault instruments use one exact statement in disposable test databases.

@@ -65,11 +65,14 @@ describe('Server work baseline', () => {
       'control_work_observations',
       'evidence_bundles',
       'lifecycle_original_commits',
+      'receipt_prune_horizon',
       'server_work_intents',
       'usage_records',
     ]);
     expect(serverWorkStorageDescriptor.owner).toBe('server-work');
-    expect([...serverWorkStorageDescriptor.requiredTables].sort()).toEqual(tables);
+    expect([...serverWorkStorageDescriptor.requiredTables, 'receipt_prune_horizon'].sort()).toEqual(
+      tables
+    );
     expect(sqlite.pragma('foreign_key_check')).toEqual([]);
   });
 

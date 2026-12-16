@@ -1828,6 +1828,10 @@ describe('workspace export verifier', () => {
           reason: 'short-lived request replay state is local to the source workspace',
         },
         {
+          table: 'receipt_prune_horizon',
+          reason: 'receipt pruning horizon is local to the source workspace',
+        },
+        {
           table: 'pending_requests',
           reason:
             'pending-request lifecycle stays in the workspace database and has no portable export family',
