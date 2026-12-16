@@ -168,6 +168,10 @@ export async function createNativeTaskAdmissionFixture(
      */
     shareDesiredLifecycle?: boolean;
     readIdlePeer?: Parameters<typeof withStockIdleDeleteReception>[2];
+    /** Wraps the fixture's object exchange to route selected object families through a real H2 dispatcher. */
+    wrapObjectExchange?: (
+      base: NonNullable<NanoHostSessionDispatch['objectExchange']>
+    ) => NonNullable<NanoHostSessionDispatch['objectExchange']>;
     /** Observe the real reservation after Native commits and before its caller receives the reply. */
     afterStorageReservation?: (createRequestId: string) => void;
     /** Routes Create through the supplied native dispatcher and the stock Host's real H2 posts. */
@@ -753,11 +757,17 @@ export async function createNativeTaskAdmissionFixture(
         objectExchange: peerDispatch.objectExchange,
       }
     : peerDispatch;
-  const sessionDispatch = withStockIdleDeleteReception(
+  const wiredDispatch = withStockIdleDeleteReception(
     coreDb,
     baseSessionDispatch,
     options.readIdlePeer
   );
+  const sessionDispatch: NanoHostSessionDispatch = options.wrapObjectExchange
+    ? {
+        ...wiredDispatch,
+        objectExchange: options.wrapObjectExchange(wiredDispatch.objectExchange),
+      }
+    : wiredDispatch;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
