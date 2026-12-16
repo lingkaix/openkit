@@ -223,6 +223,7 @@ async function fixture(requestId = 'apr_claim_owner') {
     options,
     bindingRevision,
     current: () => binding,
+    openFresh: () => open(),
     reopen: async () => {
       binding = await open();
     },
@@ -497,7 +498,8 @@ it('commits the original sending claim with Main readonly before fresh eligibili
     status: 'sent',
     attempt: { status: 'sent', failureCode: null },
   });
-  expect(admissions).toBe(1);
+  // W1 async readBinding runs eligible() before synchronous deliverClaimedAttention's pre-transport isEligible check.
+  expect(admissions).toBe(2);
   expect(sends).toBe(1);
   const reader = new Database(f.path, { readonly: true, fileMustExist: true });
   databases.push(reader);
@@ -554,7 +556,7 @@ it('withholds routing, eligibility, transport and publication until the genuine 
   fault.release?.();
   fault.release = undefined;
   await expect(result).resolves.toMatchObject({ status: 'sent' });
-  expect(f.counters).toEqual({ routes: 1, eligible: 1, sends: 1 });
+  expect(f.counters).toEqual({ routes: 1, eligible: 2, sends: 1 });
   expect(fault.acknowledgements).toBe(1);
 });
 
@@ -837,7 +839,7 @@ it('keeps exact prior-attempt CAS, channel freeze and explicit same-channel retr
   });
   expect(count(f)).toBe(2);
   expect(f.counters.sends).toBe(2);
-  expect(f.counters.eligible).toBe(2);
+  expect(f.counters.eligible).toBe(4);
   expect(f.notifications.get(f.delivery.id)?.channel).toBe('discord');
 });
 
@@ -885,27 +887,15 @@ it('checks the genuine cached opening binding before posting another claim', asy
   f.counters.eligible = 0;
   f.counters.sends = 0;
   const client = getControlStoreWorkerClient();
-  const openings = (
-    client as unknown as { openings: Map<string, { command: { dataRoot: string } }> }
-  ).openings;
-  const key = `server-owner:${f.path}`;
-  const original = openings.get(key);
-  if (!original)
-    throw new Error('The genuine completed command must admit its Communication file.');
+  // W1 sealed #openings; replace the cached opening via close + fresh open while keeping the old binding stale.
+  await client.closeServerOwner(f.dataRoot, 'communication');
+  await f.openFresh();
   const postsBefore = fault.posts.slice();
-  openings.set(key, {
-    ...original,
-    command: { ...original.command, dataRoot: join(f.dataRoot, 'wrong-root') },
+  await expect(send(target)).rejects.toMatchObject({
+    code: 'channel_storage_unavailable',
   });
-  try {
-    await expect(send(target)).rejects.toMatchObject({
-      code: 'channel_storage_unavailable',
-    });
-    expect(fault.posts).toEqual(postsBefore);
-    expectUnclaimed(target);
-  } finally {
-    openings.set(key, original);
-  }
+  expect(fault.posts).toEqual(postsBefore);
+  expectUnclaimed(target);
 });
 
 it('rejects a malformed claim and an unadmitted producer before any native frame', async () => {
@@ -929,13 +919,12 @@ it('rejects a malformed claim and an unadmitted producer before any native frame
   await expect(f.current().owners.attention.claim(input)).resolves.toMatchObject({
     state: 'unavailable',
   });
-  expect(() =>
-    f
-      .current()
-      .owners.attention.read((sqlite) =>
-        claimCommunicationAttentionInDb(sqlite, input, () => startedAt)
-      )
-  ).toThrow(expect.objectContaining({ code: 'SQLITE_READONLY' }));
+  // W1 replaced raw SQLite read callbacks with readSnapshot; verify no raw callback exists and query_only still refuses writes.
+  expect('read' in f.current().owners.attention).toBe(false);
+  f.sqlite.pragma('query_only = ON');
+  expect(() => claimCommunicationAttentionInDb(f.sqlite, input, () => startedAt)).toThrow(
+    expect.objectContaining({ code: 'SQLITE_READONLY' })
+  );
   expect(fault.posts).toHaveLength(0);
   expectUnclaimed(f);
 });

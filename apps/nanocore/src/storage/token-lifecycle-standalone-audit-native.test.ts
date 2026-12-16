@@ -14,6 +14,10 @@ import {
 } from '../auth/bootstrap-token.js';
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ControlScalarTextSchema, readControlScalarText } from './control-store-input.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { isControlWorkerRequest } from './control-store-worker-protocol.js';
@@ -37,7 +41,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message: unknown = args[0];
+        const message: unknown = controlWorkerRequest(args[0]);
         if (isControlWorkerRequest(message) && message.operation === 'standalone-audit') {
           // Decode the actual transferred bytes before super.postMessage detaches them.
           const input = ControlStandaloneAuditInputSchema.parse(
@@ -53,7 +57,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply = controlWorkerReply(args[0]);
         if (
           event === 'message' &&
           isRecord(reply) &&

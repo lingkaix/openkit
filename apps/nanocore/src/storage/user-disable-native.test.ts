@@ -20,6 +20,10 @@ import { createCredentialOperationImplementations } from '../auth/credential-ope
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
 import { commandRequestKey, FsStore } from '../lib/store.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import { getCommandRequestRecordFromDb } from './command-request-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -48,7 +52,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message: unknown = args[0];
+        const message: unknown = controlWorkerRequest(args[0]);
         if (isControlWorkerRequest(message) && message.operation === 'core-sharing') {
           fault.requests.push(message.id);
           fault.inputs.push(structuredClone(message.input));
@@ -62,7 +66,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply = controlWorkerReply(args[0]);
         // A separate wire-corruption case changes only the target in a real committed reply.
         if (
           fault.replyUserId &&

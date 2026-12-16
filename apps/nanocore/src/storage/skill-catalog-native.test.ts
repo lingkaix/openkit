@@ -22,6 +22,7 @@ import { recordWorkspaceEvidenceBundle } from '../evidence-bundles.js';
 import { FsStore } from '../lib/store.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import type { InflightIdempotentCommand } from '../runtime/idempotent-command.js';
+import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -608,7 +609,7 @@ it.each(kinds)(
       const posts = faults.posts.length;
       await faults.workers[Atomics.load(gate, 5)]!.terminate();
       expect((await pending).ok).toBe(false);
-      expect(faults.posts).toHaveLength(posts);
+      expectOnlyReattachAndReads(faults.posts, posts);
       expect(f.files()).toEqual(product);
       expect(f.audits()).toEqual(audits);
       expect(f.rows()).toEqual(receipts);

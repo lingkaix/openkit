@@ -14,6 +14,10 @@ import {
   listQueuedSchedulerAdmissionEntries,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -204,7 +208,7 @@ it('refuses frozen admission when an original member disappears at the native po
   const post = Worker.prototype.postMessage;
   let removed = 0;
   vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (this: Worker, ...args) {
-    const request: unknown = args[0];
+    const request: unknown = controlWorkerRequest(args[0]);
     if (
       isControlWorkerRequest(request) &&
       request.operation === 'transition' &&
@@ -301,7 +305,7 @@ it('keeps a lost native scheduler reply unknown without retry and inspects the o
   const post = Worker.prototype.postMessage;
   const emit = Worker.prototype.emit;
   vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (this: Worker, ...args) {
-    const request: unknown = args[0];
+    const request: unknown = controlWorkerRequest(args[0]);
     if (
       isControlWorkerRequest(request) &&
       request.operation === 'transition' &&
@@ -319,7 +323,7 @@ it('keeps a lost native scheduler reply unknown without retry and inspects the o
     event: string | symbol,
     ...args: unknown[]
   ) {
-    const reply = args[0];
+    const reply = controlWorkerReply(args[0]);
     if (
       termination === undefined &&
       event === 'message' &&

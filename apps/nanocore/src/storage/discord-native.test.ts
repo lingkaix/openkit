@@ -15,6 +15,10 @@ import {
   openCommunicationDiscordChannel,
 } from '../channels/discord-owner.js';
 import { SecurityTriggerStore } from '../security/trigger.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { requireChannelStorage } from './communication-inbound.js';
@@ -47,7 +51,7 @@ vi.mock('node:worker_threads', async (load) => {
     },
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const frame: unknown = args[0];
+        const frame: unknown = controlWorkerRequest(args[0]);
         if (
           isRecord(frame) &&
           frame.operation === 'communication-owner' &&
@@ -65,7 +69,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply = controlWorkerReply(args[0]);
         if (
           event === 'message' &&
           isRecord(reply) &&
@@ -363,12 +367,12 @@ describe('Discord native family', () => {
   it('rolls back unbinding when its original Audit insert fails', async () => {
     const f = await fixture();
     await f.pair();
-    const binding = f.channel.binding(actor);
+    const binding = await f.channel.binding(actor);
     f.fault(
       "CREATE TRIGGER reject_pairing_audit BEFORE INSERT ON communication_intents WHEN json_extract(NEW.event_json, '$.action') = 'channel.pairing.unbind' BEGIN SELECT RAISE(ABORT, 'Audit fixture failure'); END"
     );
     await expect(f.channel.revoke(actor)).rejects.toThrow();
-    expect(f.channel.binding(actor)).toEqual(binding);
+    expect(await f.channel.binding(actor)).toEqual(binding);
     expect(
       f.db.sqlite
         .prepare("SELECT COUNT(*) AS n FROM audit_events WHERE action = 'channel.pairing.unbind'")
@@ -390,7 +394,7 @@ describe('Discord native family', () => {
           f.db.sqlite.prepare('SELECT COUNT(*) AS n FROM openkit_access_tokens').get()
         ).toEqual({ n: 0 });
       await f.pair();
-      const revision = f.channel.binding(actor)!.revision;
+      const revision = (await f.channel.binding(actor))!.revision;
       await f.channel.revoke(actor);
       const readEvents = () =>
         f.db.sqlite
@@ -480,7 +484,7 @@ describe('Discord native family', () => {
       ]);
       expect(f.requestLink).not.toHaveBeenCalled();
       await f.channel.revoke(actor);
-      expect(f.channel.binding(actor)).toBeNull();
+      expect(await f.channel.binding(actor)).toBeNull();
       native.release!();
       native.release = undefined;
       const result = text(await pending);
@@ -507,7 +511,7 @@ describe('Discord native family', () => {
     const expired = f.sqlite.prepare('SELECT * FROM channel_pairing_challenges').all();
     expect(expired).toEqual([expect.objectContaining({ consumed_at: null })]);
     expect(text(await f.send('pair', { challenge: issued.challenge }))).toContain('unavailable');
-    expect(f.channel.binding(actor)).toBeNull();
+    expect(await f.channel.binding(actor)).toBeNull();
     expect(f.sqlite.prepare('SELECT * FROM channel_pairing_challenges').all()).toEqual(expired);
     expect([...native.requests.values()].filter((stage) => stage === 'pair')).toHaveLength(0);
     expect(
@@ -515,7 +519,7 @@ describe('Discord native family', () => {
     ).toHaveLength(1);
     expect(f.invoke).not.toHaveBeenCalled();
     await f.cold();
-    expect(f.channel.binding(actor)).toBeNull();
+    expect(await f.channel.binding(actor)).toBeNull();
     expect(f.sqlite.prepare('SELECT * FROM channel_pairing_challenges').all()).toEqual(expired);
   });
 
@@ -524,7 +528,7 @@ describe('Discord native family', () => {
     expect(f.db.sqlite.pragma('query_only', { simple: true })).toBe(1);
     const challenge = await f.pair();
     const disclosure = await f.disclose();
-    const binding = f.channel.binding(actor);
+    const binding = await f.channel.binding(actor);
     const body = f.signed(f.envelope('deny', { ...f.target, disclosure }));
     const simultaneous = await Promise.all([
       f.channel.handleSignedInteraction(body),
@@ -552,7 +556,7 @@ describe('Discord native family', () => {
     expect(f.invoke).toHaveBeenCalledTimes(2);
     await f.channel.beginPairing(actor);
     await f.channel.revoke(actor);
-    expect(f.channel.binding(actor)).toBeNull();
+    expect(await f.channel.binding(actor)).toBeNull();
     expect(binding?.externalAccountId).toBe(discordUserId);
     await f.cold();
     expect(text(await f.channel.handleSignedInteraction(body))).toContain('already handled');
@@ -639,7 +643,7 @@ describe('Discord native family', () => {
       expect(continued).toBe(false);
       // SQLite is committed while only the real post-COMMIT reply is withheld.
       if (stage === 'unbind') {
-        expect(f.channel.binding(actor)).toBeNull();
+        expect(await f.channel.binding(actor)).toBeNull();
         expect(
           f.sqlite
             .prepare(
@@ -652,7 +656,7 @@ describe('Discord native family', () => {
           f.sqlite.prepare('SELECT count(*) AS count FROM channel_pairing_challenges').get()
         ).toEqual({ count: 1 });
       } else if (stage === 'pair') {
-        expect(f.channel.binding(actor)?.externalAccountId).toBe(discordUserId);
+        expect((await f.channel.binding(actor))?.externalAccountId).toBe(discordUserId);
       } else if (stage === 'write-disclosure') {
         expect(f.sqlite.prepare('SELECT count(*) AS count FROM channel_disclosures').get()).toEqual(
           { count: 1 }

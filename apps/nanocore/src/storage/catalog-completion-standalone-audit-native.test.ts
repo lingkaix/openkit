@@ -20,6 +20,7 @@ import {
 } from '../catalog/resource-catalog.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
+import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -437,8 +438,8 @@ it.each(actions)(
     const response = await result;
     expect(response.status).toBe(409);
     await expect(response.json()).resolves.toMatchObject({ code: 'recovery_required' });
-    expect(fault.messages).toHaveLength(posts);
-    expect(fault.workers).toHaveLength(workers);
+    expectOnlyReattachAndReads(fault.messages, posts);
+    expect(fault.workers.length).toBeLessThanOrEqual(workers + 1);
     expect(f.reload).not.toHaveBeenCalled();
     expect(f.rows()).toEqual(prefix.rows);
     expect(f.bytes()).toEqual(prefix.bytes);

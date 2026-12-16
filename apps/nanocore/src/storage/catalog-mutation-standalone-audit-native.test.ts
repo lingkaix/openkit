@@ -22,6 +22,7 @@ import {
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -151,7 +152,8 @@ vi.mock('node:worker_threads', async (load) => {
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
         // Snapshot the actual header and material before the real post transfers its buffers.
-        fault.messages.push(structuredClone(args[0]));
+        const request = controlWorkerRequest(args[0]);
+        if (request) fault.messages.push(structuredClone(request));
         return super.postMessage(...args);
       }
     },

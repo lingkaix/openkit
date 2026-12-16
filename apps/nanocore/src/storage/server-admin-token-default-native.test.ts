@@ -19,6 +19,10 @@ import {
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import { FsStore } from '../lib/store.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { createWorkspaceOperationImplementations } from '../workspace-operation-implementations.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import {
@@ -49,7 +53,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message: unknown = args[0];
+        const message: unknown = controlWorkerRequest(args[0]);
         if (isControlWorkerRequest(message) && message.operation === 'server-admin-token-default') {
           fault.requests.push(message.id);
           fault.worker = this;
@@ -62,7 +66,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply = controlWorkerReply(args[0]);
         if (
           fault.mode === 'ack' &&
           event === 'message' &&

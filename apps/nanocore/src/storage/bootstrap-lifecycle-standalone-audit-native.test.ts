@@ -19,6 +19,10 @@ import {
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import { FsStore } from '../lib/store.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ControlScalarTextSchema, readControlScalarText } from './control-store-input.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { isControlWorkerRequest } from './control-store-worker-protocol.js';
@@ -151,7 +155,8 @@ vi.mock('node:worker_threads', async (load) => {
           },
         });
         fault.workers.push(this);
-        this.on('message', (reply: unknown) => {
+        this.on('message', (rawReply: unknown) => {
+          const reply = controlWorkerReply(rawReply);
           if (
             isRecord(reply) &&
             reply.operation === 'standalone-audit' &&
@@ -163,7 +168,7 @@ vi.mock('node:worker_threads', async (load) => {
         });
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const message: unknown = args[0];
+        const message: unknown = controlWorkerRequest(args[0]);
         if (isRecord(message) && typeof message.operation === 'string')
           fault.operations.push(message.operation);
         if (isControlWorkerRequest(message) && message.operation === 'standalone-audit') {

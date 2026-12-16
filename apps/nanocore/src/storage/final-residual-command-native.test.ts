@@ -33,6 +33,7 @@ import {
   denySchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
+import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -46,7 +47,7 @@ import { applyMigrations } from './migrate.js';
 const observation = vi.hoisted(() => ({
   readonly: false,
   workers: [] as NativeWorker[],
-  posts: [] as string[],
+  posts: [] as unknown[],
   // armed stage, reached stage, release, actual synchronous, worker index, SQL-cause bits.
   gate: new SharedArrayBuffer(6 * Int32Array.BYTES_PER_ELEMENT),
   target: new SharedArrayBuffer(65_536),
@@ -184,8 +185,7 @@ vi.mock('node:worker_threads', async (load) => {
         observation.workers.push(this);
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const value = args[0] as { operation?: string };
-        if (typeof value.operation === 'string') observation.posts.push(value.operation);
+        observation.posts.push(args[0]);
         return super.postMessage(...args);
       }
     },
@@ -916,10 +916,10 @@ it.each(receiptKinds.flatMap((kind) => [1, 2].map((stage) => ({ kind, stage })))
     release();
     expect(await pending.catch((error: unknown) => error)).toBeInstanceOf(Error);
     expect(f.snapshot()).toEqual(retained);
-    expect(observation.posts).toHaveLength(posts);
+    expectOnlyReattachAndReads(observation.posts, posts);
     success(f, await f.call());
     expect(f.snapshot()).toEqual(retained);
-    expect(observation.posts).toHaveLength(posts);
+    expectOnlyReattachAndReads(observation.posts, posts);
     await f.cold();
     expect(f.snapshot()).toEqual(retained);
     success(f, await f.call());
@@ -943,7 +943,7 @@ it.each(['retry', 'cancel'] as const)(
     release();
     expect(await pending.catch((error: unknown) => error)).toBeInstanceOf(Error);
     expect(f.snapshot()).toEqual(retained);
-    expect(observation.posts).toHaveLength(posts);
+    expectOnlyReattachAndReads(observation.posts, posts);
     await f.cold();
     expect(f.snapshot()).toEqual(retained);
     await expect(f.call()).rejects.toMatchObject({

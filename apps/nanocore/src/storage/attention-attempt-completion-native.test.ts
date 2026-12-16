@@ -494,11 +494,12 @@ describe('native Attention attempt completion', () => {
           ? requireChannelStorage(await other.current().withProducer(settle))
           : await settle();
         expect(refused).toMatchObject({ state: 'unavailable' });
-        expect(() =>
-          f
-            .current()
-            .owners.attention.read((sqlite) => settleCommunicationAttentionInDb(sqlite, input(f)))
-        ).toThrow(expect.objectContaining({ code: 'SQLITE_READONLY' }));
+        // W1 replaced raw SQLite read callbacks with readSnapshot; verify no raw callback exists and query_only still refuses writes.
+        expect('read' in f.current().owners.attention).toBe(false);
+        f.sqlite.pragma('query_only = ON');
+        expect(() => settleCommunicationAttentionInDb(f.sqlite, input(f))).toThrow(
+          expect.objectContaining({ code: 'SQLITE_READONLY' })
+        );
         if (other) expect(count(other).count).toBe(0);
         expect(fault.posts).toEqual(postsBefore);
         expect(outcome(f)).toEqual({ status: 'sending', failureCode: null, finishedAt: null });

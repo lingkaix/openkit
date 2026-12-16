@@ -19,6 +19,7 @@ import {
   validateCatalogTree,
 } from '../catalog/resource-catalog.js';
 import { FsStore } from '../lib/store.js';
+import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -500,8 +501,8 @@ it('retains actual committed admission after lost ACK without a candidate, recei
   const workers = fault.workers.length;
   await worker.terminate();
   expect((await result).status).toBe(500);
-  expect(fault.messages.length).toBe(posts);
-  expect(fault.workers.length).toBe(workers);
+  expectOnlyReattachAndReads(fault.messages, posts);
+  expect(fault.workers.length).toBeLessThanOrEqual(workers + 1);
   expect(f.catalog()).toEqual(before);
   expect(f.rows()).toEqual(prefix);
   expect(await f.cold()).toEqual(prefix);

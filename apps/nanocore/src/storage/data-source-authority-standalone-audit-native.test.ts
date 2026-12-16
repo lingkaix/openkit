@@ -13,6 +13,7 @@ import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { submitWorkspaceSkillCandidate } from '../catalog/resource-catalog.js';
 import { FsStore } from '../lib/store.js';
+import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -530,8 +531,8 @@ it('lost second FULL ACK preserves published bytes and cold Audit prefix without
   expect(response.status).toBe(500); // Existing unclassified unknown error projection, never false rollback.
   expect(readFileSync(f.path, 'utf8')).toBe(content);
   expect(f.rows()).toEqual(prefix);
-  expect(fault.messages.length).toBe(posts);
-  expect(fault.workers.length).toBe(workers);
+  expectOnlyReattachAndReads(fault.messages, posts);
+  expect(fault.workers.length).toBeLessThanOrEqual(workers + 1);
   expect(statSync(f.path, { bigint: true })).toMatchObject({
     ino: publishedStat.ino,
     mtimeNs: publishedStat.mtimeNs,

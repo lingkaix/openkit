@@ -540,7 +540,7 @@ it('commits exact NanoHost preparation without moving the first startup deadline
     ...preparation,
     now: () => '2026-11-01T00:01:00.000Z',
   });
-  const first = requireNanoHostExecutionAttempt(db, attempt.attemptId);
+  const first = await requireNanoHostExecutionAttempt(db, attempt.attemptId);
   // Worker Runtime Communication Model: startup is 25 minutes from acquisition.
   expect(first).toMatchObject({
     attemptId: preparation.attemptId,
@@ -557,7 +557,7 @@ it('commits exact NanoHost preparation without moving the first startup deadline
     ...preparation,
     now: () => '2026-11-01T00:02:00.000Z',
   });
-  expect(requireNanoHostExecutionAttempt(db, attempt.attemptId)).toEqual(first);
+  expect(await requireNanoHostExecutionAttempt(db, attempt.attemptId)).toEqual(first);
 });
 
 it('refuses conflicting NanoHost preparation without changing any retained attempt fact', async () => {
@@ -576,7 +576,7 @@ it('refuses conflicting NanoHost preparation without changing any retained attem
     sessionCompatibilityKey: 'compatibility-native-7',
   };
   await bindNanoHostAttemptPreparation(db, preparation);
-  const before = requireNanoHostExecutionAttempt(db, attempt.attemptId);
+  const before = await requireNanoHostExecutionAttempt(db, attempt.attemptId);
   for (const conflict of [
     { launchId: 'launch_00000000-0000-7000-8000-000000000008' },
     { inputRef: 'different-input' },
@@ -589,7 +589,7 @@ it('refuses conflicting NanoHost preparation without changing any retained attem
         sessionCompatibilityKey: 'must-not-be-written',
       })
     ).rejects.toThrow();
-    expect(requireNanoHostExecutionAttempt(db, attempt.attemptId)).toEqual(before);
+    expect(await requireNanoHostExecutionAttempt(db, attempt.attemptId)).toEqual(before);
   }
 });
 
@@ -606,11 +606,8 @@ it('projects an admitted NanoHost lease and its separate closing acknowledgement
   };
   let attemptId: string;
   try {
-    attemptId = await submitTestNanoHostWorkerLease(
-      originalCore,
-      entry,
-      'binding-native-8',
-      registration
+    attemptId = (
+      await submitTestNanoHostWorkerLease(originalCore, entry, 'binding-native-8', registration)
     ).attemptId;
   } finally {
     originalCore.sqlite.close();
