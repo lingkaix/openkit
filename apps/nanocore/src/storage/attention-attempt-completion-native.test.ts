@@ -77,7 +77,7 @@ vi.mock('node:worker_threads', async (load) => {
                       )
                       .run();
                   } catch (error) {
-                    if (String(error && error.code).startsWith('SQLITE_READONLY')) {
+                    if (error && error.code === 'SQLITE_READONLY') {
                       Atomics.store(probe, 4, 1);
                     }
                   }

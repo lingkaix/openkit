@@ -176,13 +176,11 @@ vi.mock('node:worker_threads', async (load) => {
               hold(2);
             }
             const result = originalExec.call(this, sql);
-            if (
-              /^COMMIT$/i.test(sql) &&
-              !this.name.endsWith('/user.sqlite') &&
-              !this.name.includes('.gen_')
-            ) {
-              Atomics.add(gate, 3, 1);
-              hold(3);
+            if (/^COMMIT$/i.test(sql)) {
+              const isTenant =
+                this.name.endsWith('/user.sqlite') || this.name.includes('.gen_');
+              Atomics.add(gate, isTenant ? 8 : 3, 1);
+              if (!isTenant) hold(3);
             }
             return result;
           };
@@ -219,7 +217,7 @@ const clock = '2026-08-08T00:00:00.000Z';
 async function fixture(workspace?: 'empty' | 'unbound') {
   const root = mkdtempSync(join(tmpdir(), 'vault-boundary-'));
   const db = openCoreDb(root);
-  const gateBuffer = new SharedArrayBuffer(32);
+  const gateBuffer = new SharedArrayBuffer(36);
   const gate = new Int32Array(gateBuffer);
   const pending = new Set<Promise<unknown>>();
   let mainWrites = 0;
@@ -280,7 +278,9 @@ async function fixture(workspace?: 'empty' | 'unbound') {
   return {
     db,
     gate,
-    commits: () => Atomics.load(gate, 3),
+    commits: () => Atomics.load(gate, 3) + Atomics.load(gate, 8),
+    coreCommits: () => Atomics.load(gate, 3),
+    tenantCommits: () => Atomics.load(gate, 8),
     submissions: () => Atomics.load(gate, 5),
     // Only the Storage-owned fixture changes the retained row while BEGIN has not executed.
     fixtureSql: (sql: string): Database.Statement => prepare(sql),
@@ -1724,6 +1724,8 @@ describe('native User reference owner withdrawal', () => {
       });
 
       const commits = f.commits();
+      const coreCommits = f.coreCommits();
+      const tenantCommits = f.tenantCommits();
       const success = scenario === 'full-ack-and-cold-read';
       arm(f, success ? 2 : 1, success);
       const pending = f.start(() =>
@@ -1753,7 +1755,9 @@ describe('native User reference owner withdrawal', () => {
         releaseNative(f.gate);
         if (success) {
           await reached(f, pending, 'reply');
-          expect(f.commits() - commits).toBe(1);
+          expect(f.coreCommits() - coreCommits).toBe(1);
+          expect(f.tenantCommits() - tenantCommits).toBe(1);
+          expect(f.commits() - commits).toBe(2);
           expect(getVaultGrant(f.db, grant.grantId)).toEqual({ ...grant, status: 'revoked' });
           expect(getVaultInjectionPlan(f.db, plan.planId)).toEqual({ ...plan, status: 'revoked' });
           expect(listVaultInjectionReceipts(f.db)).toEqual([
@@ -1926,6 +1930,8 @@ function interceptLoginVault(f: Fixture, point: 1 | 2 | 3, holdReply = false) {
   const original = client.vault;
   let calls = 0;
   let beforeCommit = -1;
+  let beforeCoreCommit = -1;
+  let beforeTenantCommit = -1;
   let beforeSubmissions = -1;
   vi.spyOn(client, 'vault').mockImplementation((async (
     ...args: Parameters<typeof client.vault>
@@ -1933,6 +1939,8 @@ function interceptLoginVault(f: Fixture, point: 1 | 2 | 3, holdReply = false) {
     calls++;
     if (calls === 1) {
       beforeCommit = f.commits();
+      beforeCoreCommit = f.coreCommits();
+      beforeTenantCommit = f.tenantCommits();
       beforeSubmissions = f.submissions();
       arm(f, point, holdReply);
     }
@@ -1941,6 +1949,8 @@ function interceptLoginVault(f: Fixture, point: 1 | 2 | 3, holdReply = false) {
   return {
     calls: () => calls,
     beforeCommit: () => beforeCommit,
+    beforeCoreCommit: () => beforeCoreCommit,
+    beforeTenantCommit: () => beforeTenantCommit,
     beforeSubmissions: () => beforeSubmissions,
   };
 }
@@ -1965,7 +1975,9 @@ describe('Login metadata native acknowledgement and currentness', () => {
         currentVersion: 1,
         status: 'active',
       });
-      expect(f.commits()).toBe(boundary.beforeCommit() + 1);
+      expect(f.coreCommits()).toBe(boundary.beforeCoreCommit() + 1);
+      expect(f.tenantCommits()).toBe(boundary.beforeTenantCommit() + 1);
+      expect(f.commits()).toBe(boundary.beforeCommit() + 2);
       expect(pending.settled()).toBe(false);
       deliverReplies();
       expect(await pending.result).toEqual({
@@ -2065,7 +2077,9 @@ describe('Login metadata native acknowledgement and currentness', () => {
       const committed = getVaultReference(f.db, f.login.referenceId);
       expect(committed).toMatchObject({ login: { quarantined: true }, currentVersion: 1 });
       expect(Atomics.load(f.gate, 4)).toBe(2);
-      expect(f.commits()).toBe(boundary.beforeCommit() + 1);
+      expect(f.coreCommits()).toBe(boundary.beforeCoreCommit() + 1);
+      expect(f.tenantCommits()).toBe(boundary.beforeTenantCommit() + 1);
+      expect(f.commits()).toBe(boundary.beforeCommit() + 2);
       const worker = f.vaultWorker();
       expect(worker).toBeDefined();
       await worker!.terminate();
@@ -2480,7 +2494,9 @@ describe('User Login share native publication', () => {
       });
       expect(getVaultReference(f.db, f.reference.referenceId)).toEqual(f.reference);
       expect(pending.settled()).toBe(false);
-      expect(f.commits()).toBe(boundary.beforeCommit() + 1);
+      expect(f.coreCommits()).toBe(boundary.beforeCoreCommit() + 1);
+      expect(f.tenantCommits()).toBe(boundary.beforeTenantCommit() + 1);
+      expect(f.commits()).toBe(boundary.beforeCommit() + 2);
       deliverReplies();
       expect(await pending.result).toMatchObject({
         ok: true,
