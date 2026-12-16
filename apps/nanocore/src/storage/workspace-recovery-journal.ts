@@ -632,46 +632,6 @@ function decodeRecoveryStage(
   };
 }
 
-/** Validates off-Main fetched recovery stages through the single recovery census decider. */
-export function assertNoCompetingWorkspaceRecovery(
-  dataRoot: string,
-  workspaceId: string,
-  captureId: string,
-  stages: readonly {
-    readonly id: string;
-    readonly executionId: string;
-    readonly stepId: string;
-    readonly spanJson: string;
-    readonly root: ReturnType<typeof readExecutionJournalRoot>;
-    readonly invocation: ReturnType<typeof readExecutionJournalInvocation>;
-  }[]
-): void {
-  for (const stage of stages) {
-    let decoded: ReturnType<typeof decodeRecoveryStage>;
-    try {
-      decoded = decodeRecoveryStage(
-        dataRoot,
-        stage.id,
-        {
-          execution: { owner: { kind: 'server' }, executionId: stage.executionId },
-          stepId: stage.stepId,
-        },
-        stage.invocation,
-        stage.root,
-        stage.spanJson
-      );
-    } catch {
-      refuseRecovery('recovery-required');
-    }
-    if (
-      decoded.snapshot.admission_id === captureId ||
-      decoded.snapshot.workspace_id !== workspaceId ||
-      isUnresolvedRecoveryExecution(decoded.snapshot)
-    )
-      refuseRecovery('recovery-required');
-  }
-}
-
 /** Reads one addressed stage; journal sequence and original admission revision are distinct. */
 function recoveryStage(core: CoreDb, id: string) {
   const row = core.sqlite

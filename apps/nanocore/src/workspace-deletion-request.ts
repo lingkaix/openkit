@@ -14,11 +14,6 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import {
-  lstat as lstatAsync,
-  readdir as readdirAsync,
-  readFile as readFileAsync,
-} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { WorkspaceBackupIdSchema, WorkspaceDeletionPhaseSchema } from '@openkit/app-api-schemas';
 import {
@@ -132,44 +127,6 @@ export function isTerminalWorkspaceDeletionRequest(
   record: WorkspaceDeletionRequestRecord
 ): boolean {
   return record.phase === 'blocked' || record.phase === 'cleaned';
-}
-
-/** Asynchronously checks whether any non-terminal Workspace deletion request exists without sync Main FS I/O. */
-export async function hasActiveWorkspaceDeletionRequestAsync(
-  dataRoot: string,
-  workspaceId: string
-): Promise<boolean> {
-  const workspaceRoot = workspaceDeletionWorkspaceRoot(dataRoot, workspaceId);
-  let entries: string[];
-  try {
-    const info = await lstatAsync(workspaceRoot);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new Error('Workspace deletion request directory is not canonical.');
-    }
-    entries = await readdirAsync(workspaceRoot);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
-  for (const requestId of entries.sort()) {
-    const requestPath = workspaceDeletionRequestPath(dataRoot, workspaceId, requestId);
-    const requestDir = await lstatAsync(dirname(requestPath));
-    if (requestDir.isSymbolicLink() || !requestDir.isDirectory()) {
-      throw new Error('Workspace deletion request entry directory is not canonical.');
-    }
-    const fileInfo = await lstatAsync(requestPath);
-    if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
-      throw new Error('Workspace deletion request record is not a regular file.');
-    }
-    const record = WorkspaceDeletionRequestRecordSchema.parse(
-      JSON.parse(await readFileAsync(requestPath, 'utf8'))
-    );
-    if (record.workspaceId !== workspaceId || record.requestId !== requestId) {
-      throw new Error('Workspace deletion request record does not match its durable path.');
-    }
-    if (!isTerminalWorkspaceDeletionRequest(record)) return true;
-  }
-  return false;
 }
 
 /** Reads every strict deletion request for one Workspace in request-id order. */
