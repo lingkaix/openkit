@@ -58,7 +58,6 @@ export interface WorkspaceMembershipReadContext {
   readonly snapshots: Map<string, WorkspaceMembershipSnapshot>;
   readonly parent: WorkspaceMembershipReadContext | undefined;
   active: boolean;
-  invalidated: boolean;
 }
 
 /** Worker-side synchronous reader registered only in the Storage Worker or offline test-support. */
@@ -171,74 +170,14 @@ export interface WorkspaceMembershipSyncWriter {
 }
 
 const requestMembershipStorage = new AsyncLocalStorage<WorkspaceMembershipReadContext>();
-const activeMembershipReads = new Set<WorkspaceMembershipReadContext>();
 let registeredReader: WorkspaceMembershipSyncReader | null = null;
 let registeredWriter: WorkspaceMembershipSyncWriter | null = null;
 
-/** Runs an HTTP or async operation inside Worker-fetched Workspace membership snapshots. */
-export async function runWithWorkspaceMembershipContext<T>(
-  dataRoot: string,
-  targetWorkspaceId: string | undefined,
-  load: () => Promise<WorkspaceMembershipSnapshot[]>,
-  fn: () => Promise<T> | T
-): Promise<T> {
-  const context: WorkspaceMembershipReadContext = {
-    dataRoot,
-    ...(targetWorkspaceId && { targetWorkspaceId }),
-    snapshots: new Map(),
-    parent: requestMembershipStorage.getStore(),
-    active: true,
-    invalidated: false,
-  };
-  activeMembershipReads.add(context);
-  try {
-    return await requestMembershipStorage.run(context, async () => {
-      const snapshots = await load();
-      if (!context.invalidated) {
-        for (
-          let current = context as WorkspaceMembershipReadContext | undefined;
-          current;
-          current = current.parent
-        ) {
-          if (!current.active || current.dataRoot !== dataRoot) continue;
-          if (targetWorkspaceId) current.snapshots.delete(targetWorkspaceId);
-          else current.snapshots.clear();
-          for (const snapshot of snapshots) {
-            if (
-              snapshot.dataRoot === dataRoot &&
-              (targetWorkspaceId === undefined || snapshot.workspaceId === targetWorkspaceId) &&
-              (current.targetWorkspaceId === undefined ||
-                snapshot.workspaceId === current.targetWorkspaceId)
-            ) {
-              current.snapshots.set(snapshot.workspaceId, snapshot);
-            }
-          }
-        }
-      }
-      return await fn();
-    });
-  } finally {
-    context.active = false;
-    context.snapshots.clear();
-    activeMembershipReads.delete(context);
-  }
-}
-
-/** Drops cached membership snapshots and closes any Worker read handle on generation switch or mutation. */
+/** Closes the registered Worker read handle on generation switch or mutation. */
 export function invalidateWorkspaceMembershipSnapshot(
   dataRoot: string,
   workspaceId?: string
 ): void {
-  for (const context of activeMembershipReads) {
-    if (
-      context.dataRoot !== dataRoot ||
-      (workspaceId && context.targetWorkspaceId && workspaceId !== context.targetWorkspaceId)
-    )
-      continue;
-    context.invalidated = true;
-    if (workspaceId) context.snapshots.delete(workspaceId);
-    else context.snapshots.clear();
-  }
   registeredReader?.closeHandle(dataRoot, workspaceId);
 }
 

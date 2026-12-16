@@ -30,7 +30,6 @@ import {
 import { z } from 'zod';
 import { recordServerAuditEvent } from './audit-events.js';
 import type { Actor } from './auth/identity.js';
-import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import {
   currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
@@ -210,10 +209,6 @@ async function executeCoreSharing<T>(
         client.coreSharing(database, prepared)
       )
     : await client.coreSharing(database, prepared);
-  invalidateWorkspaceMembershipSnapshot(
-    coreDb.dataRoot,
-    'workspaceId' in snapshot ? snapshot.workspaceId : undefined
-  );
   const expectedKind =
     snapshot.command === 'user.disable'
       ? 'user'
