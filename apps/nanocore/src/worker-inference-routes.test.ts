@@ -60,6 +60,7 @@ import { ProviderRegistry } from './providers/registry.js';
 import { recordAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import {
   acceptSchedulerExecutionObservation,
+  EXECUTION_ATTEMPT_BUDGET_MS,
   schedulerExecutionCorrelation,
 } from './runtime/execution-attempt-records.js';
 import { hashWorkerRouteToken, WorkerControlGateway } from './runtime/worker-control-gateway.js';
@@ -70,6 +71,7 @@ import { type CoreDb, openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { readWorkObservations } from './storage/work-observations.js';
 import {
+  currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
@@ -427,6 +429,7 @@ async function createWorkerInferenceRouteFixture(
     readonly persistedTurn?: boolean;
     /** Use the production credential/deadline consumer for the absolute-deadline regression. */
     readonly durableAuthority?: boolean;
+    readonly deadlineRemainingMs?: number;
     readonly adminBearer?: boolean;
     readonly autoFailover?: boolean;
     readonly reasoningEffort?: ReasoningEffort;
@@ -604,7 +607,16 @@ async function createWorkerInferenceRouteFixture(
             workerControlTokenHash: hashWorkerRouteToken(workerControlToken),
             workerInferenceTokenHash: hashWorkerRouteToken(workerInferenceToken),
           },
-          { attemptId: testEntityId('attempt', `lease_${turn.id}`) }
+          {
+            attemptId: testEntityId('attempt', `lease_${turn.id}`),
+            ...(options.deadlineRemainingMs !== undefined
+              ? {
+                  observedAt: new Date(
+                    Date.now() - EXECUTION_ATTEMPT_BUDGET_MS + options.deadlineRemainingMs
+                  ).toISOString(),
+                }
+              : {}),
+          }
         )
       : recordTestExecutionAttempt(appCoreDb, {
           entry,
@@ -645,6 +657,7 @@ async function createWorkerInferenceRouteFixture(
         resolveTokenBinding: () =>
           leaseLive ? { status: 'accepted' } : { reason: 'lease-not-live', status: 'rejected' },
       });
+  if (options.durableAuthority) await workerControlGateway.waitForRestore();
   const dispatcher = new FakeWorkerInferenceDispatcher();
 
   workerControlGateway.registerSession(environmentPackage, {
@@ -2450,6 +2463,7 @@ describe('worker inference routes', () => {
   it('enforces the persisted absolute attempt deadline at the mediated inference boundary', async () => {
     const f = await createWorkerInferenceRouteFixture(true, undefined, true, true, false, {
       durableAuthority: true,
+      deadlineRemainingMs: 2_500,
     });
     const db = f.coreDb!;
     const scope = f.environmentPackage.scope;
@@ -2482,28 +2496,26 @@ describe('worker inference routes', () => {
           attempt.attempt_id
         )
     );
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(Date.parse(deadline) - 1);
-      expect(
-        (await postWorkerResponses(f, { input: 'Before expiry', model: WORKER_LOGICAL_MODEL_ID }))
-          .status
-      ).toBe(200);
-      const calls = f.dispatcher.responseCalls.length;
-      vi.setSystemTime(Date.parse(deadline));
-      expect(
-        (await postWorkerResponses(f, { input: 'At expiry', model: WORKER_LOGICAL_MODEL_ID }))
-          .status
-      ).toBe(403);
-      expect(f.dispatcher.responseCalls).toHaveLength(calls);
-      expect(
-        db.sqlite
-          .prepare('SELECT deadline FROM scheduler_execution_attempts WHERE attempt_id = ?')
-          .get(attempt.attempt_id)
-      ).toEqual({ deadline });
-    } finally {
-      vi.useRealTimers();
+    expect(Date.now()).toBeLessThan(Date.parse(deadline));
+    expect(
+      (await postWorkerResponses(f, { input: 'Before expiry', model: WORKER_LOGICAL_MODEL_ID }))
+        .status
+    ).toBe(200);
+    const calls = f.dispatcher.responseCalls.length;
+    const remainingMs = Date.parse(deadline) - Date.now();
+    if (remainingMs >= 0) {
+      await new Promise((resolve) => setTimeout(resolve, remainingMs + 25));
     }
+    expect(Date.now()).toBeGreaterThanOrEqual(Date.parse(deadline));
+    expect(
+      (await postWorkerResponses(f, { input: 'At expiry', model: WORKER_LOGICAL_MODEL_ID })).status
+    ).toBe(403);
+    expect(f.dispatcher.responseCalls).toHaveLength(calls);
+    expect(
+      db.sqlite
+        .prepare('SELECT deadline FROM scheduler_execution_attempts WHERE attempt_id = ?')
+        .get(attempt.attempt_id)
+    ).toEqual({ deadline });
   });
 
   it('fails closed when the durable lease dies or a restored session has no AEP', async () => {
@@ -3924,14 +3936,18 @@ describe('Worker Turn admitted limits', () => {
       ownerUserId: FIXTURE_LOCAL_USER_ID,
       workspaceId: DEMO_WORKSPACE_ID,
     });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store);
     const setup = createTestAgentSetup({
       requiredCapabilities: ['trusted-worker-inference-relay'],
     });
     const { admitTestNativeEnvironmentForRoot } = await import(
       './test-support/native-environment.js'
     );
-    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const nanoHostStorage = {
+      state: 'ready' as const,
+      value: currentAdmittedTestNanoHostStorage(coreDb)!,
+    };
     const app = createApp({
       coreDb,
       dataRoot,
