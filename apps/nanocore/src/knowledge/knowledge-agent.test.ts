@@ -55,7 +55,7 @@ import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { askKnowledgeAgent, type KnowledgeAgentDependencies } from './knowledge-agent.js';
-import { saveMemoryPage } from './memory-lifecycle.js';
+import { readMemoryUser, saveMemoryPage } from './memory-lifecycle.js';
 import { appendMemorySuppression } from './memory-maintenance.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { publishWorkspaceNotebook } from './notebook-publication.js';
@@ -1346,29 +1346,35 @@ it('refuses a second unsearched absence after one bounded repair with retained w
 async function memoryFixture() {
   const f = await fixture(true);
   const userDb = openUserDb(f.dataRoot, f.userId);
-  applyScopedMigrations(userDb);
-  onTestFinished(() => userDb.sqlite.close());
   const requestActor = { kind: 'local' as const, userId: f.userId };
+  try {
+    applyScopedMigrations(userDb);
+    initializeScopedNotebook({
+      coreDb: f.coreDb,
+      userDb,
+      actor: requestActor,
+      target: { kind: 'user' },
+      initialization: { requestId: randomUUID(), instructionReference: 'test:private-km' },
+    });
+  } finally {
+    userDb.sqlite.close();
+  }
   const writer = {
     coreDb: f.coreDb,
-    userDb,
+    userDb: await readMemoryUser(f.dataRoot, f.userId),
     workspaceDb: f.workspaceDb,
     store: f.store,
     actor: requestActor,
     runtimeConfigManager: createRuntimeConfigManager({ dataRoot: f.dataRoot }),
     inflightCommands: new WeakMap(),
   };
-  initializeScopedNotebook({
-    ...writer,
-    target: { kind: 'user' },
-    initialization: { requestId: randomUUID(), instructionReference: 'test:private-km' },
-  });
   const source = await registerUserKnowledgeSource(writer, {
     requestId: randomUUID(),
     kind: 'document',
     title: 'Private User preference',
     content: 'I prefer the meridian violet tea. USER_PRIVATE_SOURCE',
   });
+  writer.userDb = await readMemoryUser(f.dataRoot, f.userId);
   const baseRevision = new KnowledgeNotebook({
     repositoryPath: join(f.dataRoot, 'users', f.userId, 'memory', 'notebook.git'),
   }).publishedRevision();
@@ -1389,6 +1395,7 @@ async function memoryFixture() {
       { kind: 'user', userId: f.userId }
     ),
   });
+  writer.userDb = await readMemoryUser(f.dataRoot, f.userId);
   const timeline = await openAssistantTimeline(
     f.store,
     f.workspace.id,
@@ -1399,7 +1406,7 @@ async function memoryFixture() {
   const turn = f.turn;
   const access = {
     ...f.access,
-    userDb,
+    userDb: writer.userDb,
     requestActor,
     outputThreadId: timeline.id,
     outputTurnId: turn.id,
