@@ -177,13 +177,15 @@ const workerRoots = [
   'storage/workspace-backup-worker.ts',
   'storage/control-store-pending-plan-worker.ts',
 ];
-// Separate message channels for configuration, TLS, backup and notebook editing.
+// Separate message channels for configuration, TLS, backup, notebook editing and notebook inventory.
 const unrelatedPosts = new Set([
   'config/runtime-config-files.ts',
   'native-listener-tls.ts',
   'storage/workspace-backup.ts',
   'knowledge/notebook-agent-editing.ts',
   'knowledge/notebook-agent-editing-worker.ts',
+  'knowledge/notebook-inventory.ts',
+  'knowledge/notebook-inventory-worker.ts',
 ]);
 const sqlOwners = new Map([
   ['idempotency_requests', [receipt, receiptWrites, 'storage/command-request-records.ts']],
