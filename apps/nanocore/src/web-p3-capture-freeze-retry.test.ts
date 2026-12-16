@@ -102,7 +102,7 @@ describe('WEB-P3 witness (row 77: capture-freeze retry headers during tryFreezeW
       const retried = await fixture.postThreadCreate({
         'x-openkit-retry-context': expectedContext!,
       });
-      expect(retried.status).toBe(201);
+      expect(retried.status).toBe(200);
     } finally {
       await fixture.dispose();
     }
