@@ -6,6 +6,7 @@ import { connect, constants, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker as NativeWorker } from 'node:worker_threads';
 import { getRequestListener } from '@hono/node-server';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
@@ -36,6 +37,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { CoreWriteEntry } from '../storage/core-write-entry.js';
+import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
 import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
 import {
   type CoreDb,
@@ -82,6 +84,7 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
+import { readT1CrashMember } from '../test-support/t1-crash-member.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import {
@@ -4533,3 +4536,81 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
 
 // Retained constant: still used by the reservation-pin test above (live-machinery leg).
 const S3_STORE_ID = 'e'.repeat(64);
+
+// This child never unwinds the real Core call at the selected point. The parent kills Core
+// and its SQLite writer together, then opens the same files under a new Boot owner.
+const crashChildRoot = process.env.OPENKIT_TEST_T1_CRASH_ROOT;
+const crashChildCut = process.env.OPENKIT_TEST_T1_CRASH_CUT;
+if (crashChildRoot && (crashChildCut === 'reserved' || crashChildCut === 'carried')) {
+  it('stages the T1 subprocess fault boundary', async () => {
+    const offered = Promise.withResolvers<void>();
+    const post = NativeWorker.prototype.postMessage;
+    const hold = vi.spyOn(NativeWorker.prototype, 'postMessage').mockImplementation(function (
+      this: NativeWorker,
+      ...args: Parameters<NativeWorker['postMessage']>
+    ) {
+      const raw = args[0];
+      const frame = (isCoreWriteWireCommandEnvelope(raw) ? raw.command : raw) as
+        | {
+            operation?: string;
+            input?: { kind?: string; reservation?: { turnId?: string } };
+          }
+        | undefined;
+      if (
+        crashChildCut === 'reserved' &&
+        frame?.operation === 'journal' &&
+        frame.input?.kind === 'admit-sandbox-turn' &&
+        frame.input.reservation?.turnId === testEntityId('tu', 'fault-turn')
+      ) {
+        offered.resolve();
+        return;
+      }
+      return Reflect.apply(post, this, args);
+    });
+    const f = await faultFixture({ crashRoot: crashChildRoot, useLayoutDeploymentId: true });
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const turnId = testEntityId('tu', 'fault-turn');
+    const readMember = () =>
+      readTestEvidence(f.coreDb, (sqlite) => readT1CrashMember(sqlite, attemptId));
+    if (crashChildCut === 'reserved') {
+      await Promise.race([
+        offered.promise,
+        f.running.then(() => {
+          throw new Error('No T1 submission followed the original Native reservation.');
+        }),
+      ]);
+    } else {
+      await vi.waitFor(() => expect(readMember()?.slot).toBe('queued'), {
+        timeout: 20_000,
+      });
+      await f.dispatch('session.open'); // Actual H2 response crosses the wire. Never post a result.
+    }
+    const member = readMember();
+    expect(member).toMatchObject({
+      state: 'claimed',
+      taskId: expect.any(String),
+      slot: crashChildCut === 'reserved' ? 'idle' : 'dispatched',
+    });
+    const { workspaceId, threadId } = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    const scope = openWorkspaceReadDb(crashChildRoot, workspaceId);
+    let t1: ReturnType<typeof readDurableOriginalCommitByRequestId>;
+    try {
+      t1 = readDurableOriginalCommitByRequestId(scope.sqlite, turnId);
+      if (crashChildCut === 'reserved') expect(t1).toBeNull();
+      else expect(t1).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
+    } finally {
+      scope.sqlite.close();
+    }
+    const marker = join(crashChildRoot, 't1-crash-cut.json');
+    writeFileSync(
+      `${marker}.tmp`,
+      JSON.stringify({ attemptId, turnId, threadId, workspaceId, member, t1 })
+    );
+    renameSync(`${marker}.tmp`, marker);
+    try {
+      await new Promise<never>(() => {});
+    } finally {
+      hold.mockRestore();
+    }
+  }, 100_000);
+}

@@ -13,25 +13,29 @@ const post = Worker.prototype.postMessage;
 const emit = Worker.prototype.emit;
 let captured = false;
 Worker.prototype.postMessage = function (request, ...rest) {
-  const mutation = request?.mutation;
+  const command = request?.kind === 'core-write-command' ? request.command : request;
+  const frameId = request?.kind === 'core-write-command' ? request.id : request?.id;
+  const mutation = command?.mutation;
   if (
     !captured &&
-    request?.operation === 'nanohost-owner' &&
+    command?.operation === 'nanohost-owner' &&
     mutation?.kind === 'harness-turn-lifecycle' &&
     mutation.input?.kind === 'sandbox.retire-unused-turn' &&
     mutation.input.attemptId === attemptId
   ) {
-    requests.set(this, request.id);
+    requests.set(this, frameId);
   }
   return Reflect.apply(post, this, [request, ...rest]);
 };
 Worker.prototype.emit = function (event, ...args) {
-  const reply = args[0];
+  const raw = args[0];
+  const reply = raw?.kind === 'core-write-reply' ? raw.reply : raw;
+  const replyId = raw?.kind === 'core-write-reply' ? (raw.id ?? reply?.id) : reply?.id;
   if (
     event === 'message' &&
     !captured &&
-    typeof reply?.id === 'number' &&
-    reply.id === requests.get(this)
+    typeof replyId === 'number' &&
+    replyId === requests.get(this)
   ) {
     captured = true;
     process.send({
