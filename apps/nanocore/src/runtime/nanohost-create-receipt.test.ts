@@ -2,8 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import {
+  readNanoHostCreateReceiptNative,
+  seedNanoHostCreateReceipt,
+} from '../storage/nanohost-create-receipt.fixture.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
-import { seedReceipt } from '../test-support/receipt-setup.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import * as attempts from './execution-attempts.js';
 import { bindCreateReceiptRecovery } from './nanohost-create-settlement.js';
@@ -22,7 +25,7 @@ it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading
     rmSync(root, { recursive: true, force: true });
   });
   const requestId = digestHex;
-  await seedReceipt(native.sqlite.name, {
+  await seedNanoHostCreateReceipt(native, {
     kind: 'original',
     input: {
       originalKey: `create-settle:${requestId}`,
@@ -45,7 +48,7 @@ it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading
     currentPhysicalEpoch: epoch,
     readNative: (read) => {
       nativeReads++;
-      return read(native.sqlite);
+      return readNanoHostCreateReceiptNative(native, read);
     },
     retained: [{ requestId, attemptId: 'settled-attempt' }],
     seen: new Set(),
