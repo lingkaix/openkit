@@ -4631,6 +4631,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         owedClose?: () => boolean
       ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> => {
         const original = freezeEntry(rawOriginal);
+        // During shutdown only the allocating producer may finish its owed close.
+        if (original.input.kind === 'close' && this.#stopping && !owedClose?.())
+          throw new ControlStoreWorkerError('unavailable', 'not-committed');
         if (!gate.enabled()) return disabled;
         if (this.#entry.hasRootBackupHold())
           return serverOwnerUnavailable(
