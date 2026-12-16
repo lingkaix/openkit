@@ -11,7 +11,7 @@ import {
   readPortableWorkerContextPackageTrace,
   readPortableWorkerContextPackageTraceSteps,
 } from './context/worker-context-package.js';
-import { NotebookError } from './knowledge/notebook.js';
+import { NotebookError } from './knowledge/notebook-error.js';
 import {
   currentWorkspaceNotebookRead,
   type WorkspaceNotebookRead,

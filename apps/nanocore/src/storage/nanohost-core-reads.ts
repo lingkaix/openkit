@@ -44,7 +44,7 @@ import {
   readNanoHostCreatorForSession,
 } from '../runtime/worker-backend-session-records.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
-import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
+import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
 import {
   getWorkerStorageBinding,
   listWorkerStorageBindings,

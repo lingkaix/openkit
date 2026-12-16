@@ -8,11 +8,11 @@ import { KnowledgePageValidationError } from './knowledge/okf.js';
 import type { projectOperationError } from './operation-error.js';
 import { IdempotencyKeyConflictError, TurnStartValidationError } from './operation-error.js';
 import { WorkspaceCaptureAdmissionError } from './operation-error-core.js';
+import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
-} from './runtime/aep-snapshot-ledger.js';
-import { PendingRequestCommandError } from './runtime/pending-request-error.js';
+} from './storage/workspace-file-records.js';
 
 /**
  * Creates a protocol-stamped API error response.

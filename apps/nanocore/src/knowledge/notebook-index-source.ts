@@ -1,6 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { type KnowledgeNotebook, NotebookError, type NotebookRevision } from './notebook.js';
+import type { KnowledgeNotebook, NotebookRevision } from './notebook.js';
+import { NotebookError } from './notebook-error.js';
 import type { WorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 import { parseSourcePointer, type SourcePointer, sourceNotebookRoot } from './source-pointers.js';
 

@@ -45,7 +45,6 @@ import {
   commandRequestExpiresAt,
   commandRequestKey,
   type FsStore,
-  quickChatWorkspaceIdForUser,
   StoreRecordNotFoundError,
 } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
@@ -72,6 +71,7 @@ import {
 import type { CoreDb } from './storage/db.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
+import { quickChatWorkspaceIdForUser } from './storage/workspace-owner-records.js';
 import {
   ControlCoreSharingSchema,
   type CoreSharingDraft,

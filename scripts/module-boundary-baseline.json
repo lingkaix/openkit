@@ -172,9 +172,7 @@
       "apps/nanocore/src/auth/capture-retry-context.ts|captureRetryHeaders": 1,
       "apps/nanocore/src/auth/identity.ts|Actor": 1,
       "apps/nanocore/src/generative-kernel/errors.ts|KernelCommandError": 1,
-      "apps/nanocore/src/knowledge/okf.ts|KnowledgePageValidationError": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentSnapshotPreparationError": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentSnapshotReadError": 1
+      "apps/nanocore/src/knowledge/okf.ts|KnowledgePageValidationError": 1
     },
     "apps/nanocore/src/app-dashboard.ts": {
       "apps/nanocore/src/artifact-catalog.ts|listOutputArtifacts": 1,
@@ -1124,8 +1122,7 @@
       "apps/nanocore/src/storage/migrate.ts|hasPendingAppMigrations": 1
     },
     "apps/nanocore/src/generative-kernel/snapshots.ts": {
-      "apps/nanocore/src/storage/app-db.ts|AppDb": 1,
-      "apps/nanocore/src/storage/app-db.ts|lightAppRoot": 1
+      "apps/nanocore/src/storage/app-db.ts|AppDb": 1
     },
     "apps/nanocore/src/generative-operations.ts": {
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
@@ -2721,9 +2718,6 @@
       "apps/nanocore/src/runtime/workspace-sync-records.ts|listBackendWorkspaceHandles": 1,
       "apps/nanocore/src/runtime/workspace-sync-records.ts|listWorkspaceMaterializationRecords": 1
     },
-    "apps/nanocore/src/runtime/nanohost-capture-anchors.ts": {
-      "apps/nanocore/src/runtime/nanohost-runtime-target.ts|requireStoredNanoHostPhysicalEpoch": 1
-    },
     "apps/nanocore/src/runtime/nanohost-compatibility.ts": {
       "apps/nanocore/src/runtime/nanohost-effect-identity.ts|stableNanoHostEffectJson": 1
     },
@@ -2882,7 +2876,6 @@
       "apps/nanocore/src/lib/store-errors.ts|StoreRecordNotFoundError": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|listSchedulerExecutionAttemptsForTurn": 1,
-      "apps/nanocore/src/runtime/orchestrator.ts|TurnStartValidationError": 1,
       "apps/nanocore/src/storage/command-request-records.ts|readCommandRequestRecordsFromSqlite": 1,
       "apps/nanocore/src/storage/control-store-admission-codecs.ts|ControlAdmission": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStorePublicationGuard": 1
@@ -7445,7 +7438,6 @@
       "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
-      "apps/nanocore/src/runtime/orchestrator.ts": 1,
       "apps/nanocore/src/storage/control-store-admission-codecs.ts": 1
     },
     "apps/nanocore/src/runtime/pending-requests.ts": {

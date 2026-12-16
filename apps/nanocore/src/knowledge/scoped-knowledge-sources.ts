@@ -20,7 +20,7 @@ import {
   readMemoryUser,
 } from './memory-lifecycle.js';
 import { readMemorySuppressions } from './memory-maintenance.js';
-import { NotebookError } from './notebook.js';
+import { NotebookError } from './notebook-error.js';
 import {
   parseOkfDocument,
   resolveRegisteredKnowledgeSourceReference,

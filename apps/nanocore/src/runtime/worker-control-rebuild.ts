@@ -22,6 +22,10 @@ import {
   readNanoHostWorkerRouteBinding,
 } from './worker-backend-session-records.js';
 import {
+  getWorkerControlAcceptedFinalStatus,
+  hasPendingWorkerCancellationFinal,
+} from './worker-control-final-receipt.js';
+import {
   assertWorkerControlRestoreRecords,
   type WorkerControlArtifactNotice,
   type WorkerControlGateway,
@@ -29,10 +33,6 @@ import {
   type WorkerControlSessionRestoreInput,
   type WorkerControlSupplyRefreshAck,
 } from './worker-control-gateway.js';
-import {
-  getWorkerControlAcceptedFinalStatus,
-  hasPendingWorkerCancellationFinal,
-} from './worker-control-records.js';
 
 interface WorkerControlRecordRow {
   readonly schemaVersion: unknown;

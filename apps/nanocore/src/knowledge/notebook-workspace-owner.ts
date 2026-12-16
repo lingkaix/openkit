@@ -18,7 +18,8 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
-import { type KnowledgeNotebook, NotebookError } from './notebook.js';
+import type { KnowledgeNotebook } from './notebook.js';
+import { NotebookError } from './notebook-error.js';
 import type { NotebookPublicationDependencies, NotebookUpdate } from './notebook-publication.js';
 import {
   type NotebookReferenceClosure,

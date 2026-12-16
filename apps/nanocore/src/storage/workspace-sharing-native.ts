@@ -23,7 +23,7 @@ import {
 
 registerWorkspaceMembershipNativeWorker();
 
-import { commandRequestKey, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import {
   acceptWorkspaceInvitation,
@@ -49,6 +49,7 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import type { CoreDb } from './db.js';
 import { openWorkspaceGenerationSqliteForWorker, readWorkspaceLifecycle } from './db.js';
 import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
+import { quickChatWorkspaceIdForUser } from './workspace-owner-records.js';
 import {
   type ControlCoreSharing,
   type ControlCoreSharingResult,

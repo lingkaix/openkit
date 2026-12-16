@@ -10,7 +10,7 @@ import {
 } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
-import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
+import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target-records.js';
 import {
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,

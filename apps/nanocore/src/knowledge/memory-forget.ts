@@ -37,7 +37,7 @@ import {
   recordMemorySuppression,
 } from './memory-lifecycle.js';
 import { MemorySourceFingerprintSchema, readMemorySuppressions } from './memory-maintenance.js';
-import { NotebookError } from './notebook.js';
+import { NotebookError } from './notebook-error.js';
 import type { NotebookPublication } from './notebook-publication.js';
 import { admitUserMemorySources } from './scoped-knowledge-sources.js';
 import { pinScopedNotebook, resolveScopedNotebookOwner } from './scoped-notebook-owner.js';

@@ -24,7 +24,8 @@ import {
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { type AppDb, lightAppRoot } from '../storage/app-db.js';
+import type { AppDb } from '../storage/app-db.js';
+import { lightAppRoot } from '../storage/fs-layout.js';
 
 import { KernelCommandError } from './errors.js';
 

@@ -17,7 +17,7 @@ import {
   resolveWorkerStorageWorkSlotRef,
   wipeDeletedWorkspaceVolumes,
   workerStorageDefaultWorkSlotRef,
-} from '../runtime/worker-storage-bindings.js';
+} from '../runtime/worker-storage-binding-records.js';
 
 import {
   listWorkspaceReconciliationRecords,

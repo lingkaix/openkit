@@ -18,7 +18,7 @@ import {
 import {
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
-} from './execution-attempts.js';
+} from './execution-attempt-records.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,

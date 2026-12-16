@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
-import { requireSchedulerExecutionAttempt } from './execution-attempts.js';
+import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { readJournalCreateSubject } from './nanohost-create-settlement.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import {

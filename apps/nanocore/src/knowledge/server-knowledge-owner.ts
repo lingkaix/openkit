@@ -14,7 +14,7 @@ import {
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
 import type { CoreDb } from '../storage/db.js';
-import { NotebookError } from './notebook.js';
+import { NotebookError } from './notebook-error.js';
 import type { SourceMetadataSchema, SourcePointer } from './source-pointers.js';
 import { publishCapturedSource, readPublishedSourcePointers } from './source-publication.js';
 import { readManagedSourceText } from './source-reading.js';

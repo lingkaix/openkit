@@ -41,10 +41,10 @@ import {
 } from './server-work-turn.js';
 import { storageReceipt } from './storage-owner.js';
 import { createWorkLifecycleOwner } from './work-lifecycle-native.js';
-import {
-  type ControlWorkObservationInput,
-  type ControlWorkObservationPreparation,
-  parseWorkObservationRecord,
+import { parseWorkObservationRecord } from './work-observation-codecs.js';
+import type {
+  ControlWorkObservationInput,
+  ControlWorkObservationPreparation,
 } from './work-observations.js';
 
 type PreparedServerWorkMutation =

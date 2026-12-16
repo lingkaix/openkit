@@ -22,7 +22,7 @@ import {
 } from '../bootstrap/boot-workspace-walk.js';
 import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import { readCommandRequestRecordsFromSqlite } from '../storage/command-request-records.js';
 import type { ControlAdmission } from '../storage/control-store-admission-codecs.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -40,7 +40,6 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
-import { TurnStartValidationError } from './orchestrator.js';
 import { ControlPendingCommandInputSchema } from './pending-request-codecs.js';
 import { prepareApprovalEvidence, projectApprovalEffect } from './pending-request-disclosure.js';
 import { PendingRequestCommandError } from './pending-request-error.js';

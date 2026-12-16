@@ -29,8 +29,8 @@ import { parseJsoncObject } from '../config/jsonc.js';
 import {
   prepareNativeExecutionEvidence,
   provesCancelledTaskBeforeAdmission,
-  type ReadCheckpointNativeEvidence,
-} from '../runtime/execution-attempts.js';
+} from '../runtime/execution-attempt-checkpoint-proof.js';
+import type { ReadCheckpointNativeEvidence } from '../runtime/execution-attempts.js';
 import {
   type ControlGoalCommandInput,
   ControlGoalCommandInputSchema,

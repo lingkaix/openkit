@@ -22,9 +22,9 @@ import {
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
 import { StoredWorkspaceReconciliationRecordV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
-import { listWorkspaceMaterializationRecords } from '../runtime/workspace-sync-records.js';
 import type { WorkspaceDb } from './db.js';
 import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
+import { listWorkspaceMaterializationRecords } from './workspace-handoff-read.js';
 
 interface WorkspaceReconciliationRecordRow {
   readonly schemaVersion: unknown;

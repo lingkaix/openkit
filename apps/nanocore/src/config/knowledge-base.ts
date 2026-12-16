@@ -17,7 +17,7 @@ import {
 } from '@openkit/protocol';
 import { readCanonicalTextFile } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
-import { NotebookError } from '../knowledge/notebook.js';
+import { NotebookError } from '../knowledge/notebook-error.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import { serverKnowledgeRoot, userMemoryRoot } from '../storage/fs-layout.js';
 
