@@ -420,6 +420,7 @@ import {
   readWorkspaceKnowledgePages,
   readWorkspaceTurnEvents,
   refuseWorkspaceIdentityConflicts,
+  revalidateRecoveredWorkspaceProjection,
   serializeKnowledgeProposalRecord,
   type ThreadTimelineSnapshot,
   TURN_STREAM_EVENT_WINDOW_SIZE,
@@ -924,6 +925,7 @@ function workspaceTerminalTurnRecord(
 export class FsStore {
   // A failed post-rename sync leaves visible bytes uncertain and caches stale until ordinary reopen.
   private readonly unacknowledgedWorkspaces = new Set<string>();
+  public readonly revalidateRecoveredWorkspaceProjection;
   private readonly installedWorkspaceDbPaths = new Map<string, string>();
   private workspaces = new Map<string, WorkspaceRecord>();
   private workspaceResources = new Map<string, WorkspaceResources>();
@@ -1055,6 +1057,17 @@ export class FsStore {
     this.dataRoot =
       options.dataRoot ?? (process.env.OPENKIT_DATA_ROOT ? resolveDataRoot(process.env) : null);
 
+    this.revalidateRecoveredWorkspaceProjection = revalidateRecoveredWorkspaceProjection.bind(
+      undefined,
+      {
+        dataRoot: this.dataRoot,
+        workspaces: this.workspaces,
+        workspaceResources: this.workspaceResources,
+        unacknowledgedWorkspaces: this.unacknowledgedWorkspaces,
+        installedWorkspaceDbPaths: this.installedWorkspaceDbPaths,
+        getClient: getControlStoreWorkerClient,
+      }
+    );
     this.suppliedScopeRefusals = options.scopeRefusals;
     if (options.serverWorkProducts && options.serverWorkProducts.dataRoot !== this.dataRoot)
       throw serverWorkUnavailable();
@@ -2809,42 +2822,6 @@ export class FsStore {
     this.evictWorkspaceProjection(workspaceId, root);
     this.installWorkspaceProjection(records, versions);
     for (const approval of approvals) this.approvals.set(approval.id, approval);
-  }
-
-  /**
-   * Revalidates an unchanged Workspace projection under its active recovery freeze without
-   * reloading Thread, Turn, Item, or Artifact history on the Main thread.
-   */
-  public revalidateRecoveredWorkspaceProjection(
-    workspaceId: string,
-    freeze: WorkspaceFrozenAdmission,
-    expected: {
-      readonly generation: number;
-      readonly workspace: { readonly id: string; readonly createdAt: string };
-    }
-  ): void {
-    WorkspaceIdSchema.parse(workspaceId);
-    if (
-      !this.dataRoot ||
-      !getControlStoreWorkerClient().ownsWorkspaceFreeze(this.dataRoot, workspaceId, freeze)
-    )
-      throw new Error('Workspace recovery freeze is not current.');
-    const installed = this.workspaces.get(workspaceId);
-    if (
-      !installed ||
-      !this.workspaceResources.has(workspaceId) ||
-      this.unacknowledgedWorkspaces.has(workspaceId)
-    )
-      throw new Error('Workspace projection is unavailable.');
-    const root = join(this.dataRoot, 'workspaces', workspaceId);
-    const expectedPath = workspaceGenerationPath(root, workspaceId, expected.generation);
-    if (
-      this.installedWorkspaceDbPaths.get(workspaceId) !== expectedPath ||
-      installed.id !== expected.workspace.id ||
-      installed.createdAt !== expected.workspace.createdAt
-    )
-      throw new Error('Workspace projection does not match current generation.');
-    closeWorkspaceProductReadHandles(root);
   }
 
   /** Settles this target's reopen-only marker after the recovery owner validates placement and all projections. */

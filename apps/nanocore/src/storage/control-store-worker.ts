@@ -485,6 +485,7 @@ import {
   makeMigrationRevokeWindowCloser,
   observeWorkerPressure,
   primarySqlStageFor,
+  reportUnclassifiedWorkerFailure,
   type StageDecisionPermit,
   StagePreCommitAbortedError,
   selectReadyPendingRequest,
@@ -1771,41 +1772,17 @@ function failureCode(
   }
   // Keep the statement owner and numeric Worker locations for operators. Native text can contain row data.
   try {
-    const locations: string[] = [];
-    if (error instanceof Error && typeof error.stack === 'string') {
-      for (const match of error.stack.matchAll(
-        /\/control-store-worker(?:\.bundle)?\.mjs:(\d{1,8}:\d{1,8})\)?$/gm
-      )) {
-        locations.push(match[1]!);
-        if (locations.length === 3) break;
-      }
-    }
-    console.error(
-      JSON.stringify({
-        event: 'openkit.control_store.unclassified',
-        operation: request.operation,
-        statement:
-          request.operation === 'nanohost-owner'
-            ? request.mutation.kind
-            : request.operation === 'core-journal'
-              ? request.input.kind
-              : undefined,
-        errorClass:
-          [
-            Database.SqliteError,
-            ZodError,
-            HarnessLifecycleRefusal,
-            NanoHostDesiredObjectsRefusal,
-            CoreJournalRefusal,
-            TypeError,
-            RangeError,
-            SyntaxError,
-            Error,
-          ].find((type) => error instanceof type)?.name ?? 'unknown',
-        driverCode: code && /^SQLITE_[A-Z0-9_]{1,48}$/.test(code) ? code : null,
-        locations,
-      })
-    );
+    reportUnclassifiedWorkerFailure(error, request, code, [
+      Database.SqliteError,
+      ZodError,
+      HarnessLifecycleRefusal,
+      NanoHostDesiredObjectsRefusal,
+      CoreJournalRefusal,
+      TypeError,
+      RangeError,
+      SyntaxError,
+      Error,
+    ]);
   } catch {
     // A diagnostic failure cannot change the original refusal.
   }

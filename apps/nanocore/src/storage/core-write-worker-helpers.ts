@@ -314,6 +314,39 @@ export function buildReplyNotRetainedOkReply(request: ControlWorkerRequest): Con
   } as ControlWorkerReply;
 }
 
+/** Emits only the statement owner, trusted error class, bounded driver code and numeric Worker locations. */
+export function reportUnclassifiedWorkerFailure(
+  error: unknown,
+  request: ControlWorkerRequest,
+  code: string | undefined,
+  errorClasses: readonly (abstract new (...args: never[]) => Error)[]
+): void {
+  const locations: string[] = [];
+  if (error instanceof Error && typeof error.stack === 'string') {
+    for (const match of error.stack.matchAll(
+      /\/control-store-worker(?:\.bundle)?\.mjs:(\d{1,8}:\d{1,8})\)?$/gm
+    )) {
+      locations.push(match[1]!);
+      if (locations.length === 3) break;
+    }
+  }
+  console.error(
+    JSON.stringify({
+      event: 'openkit.control_store.unclassified',
+      operation: request.operation,
+      statement:
+        request.operation === 'nanohost-owner'
+          ? request.mutation.kind
+          : request.operation === 'core-journal'
+            ? request.input.kind
+            : undefined,
+      errorClass: errorClasses.find((type) => error instanceof type)?.name ?? 'unknown',
+      driverCode: code && /^SQLITE_[A-Z0-9_]{1,48}$/.test(code) ? code : null,
+      locations,
+    })
+  );
+}
+
 /** Projects a worker error into a F258-strict `CoreWriteClassifiedOutcome` candidate (W9, D1-W9, A12). */
 export function buildCandidateClassifiedOutcome(input: {
   readonly v101: CoreWriteV101Context;

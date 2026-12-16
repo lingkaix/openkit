@@ -188,6 +188,7 @@ import {
   type ThreadItemPosition,
   type ThreadTurnWindow,
 } from './control-store-product-records.js';
+import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { WorkspaceDb } from './db.js';
 import {
   assertWorkspaceWorkOwner,
@@ -200,7 +201,10 @@ import {
   workspaceProductStatus,
 } from './fs-layout.js';
 import { isPendingPlanStageName, readImmutableProductJson } from './immutable-content.js';
-import { hasActiveWorkspaceMainReadHandle } from './main-read-handles.js';
+import {
+  closeWorkspaceProductReadHandles,
+  hasActiveWorkspaceMainReadHandle,
+} from './main-read-handles.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import {
   StoredArtifactSnapshotV1Schema,
@@ -819,6 +823,50 @@ export function nativeProductScope(
       knowledgeBaseId: null,
     },
   };
+}
+
+/**
+ * Revalidates an unchanged Workspace projection under its active recovery freeze without
+ * reloading Thread, Turn, Item, or Artifact history on the Main thread.
+ */
+export function revalidateRecoveredWorkspaceProjection(
+  projection: {
+    readonly dataRoot: string | null;
+    readonly workspaces: ReadonlyMap<string, Pick<WorkspaceRecord, 'id' | 'createdAt'>>;
+    readonly workspaceResources: ReadonlyMap<string, unknown>;
+    readonly unacknowledgedWorkspaces: ReadonlySet<string>;
+    readonly installedWorkspaceDbPaths: ReadonlyMap<string, string>;
+    readonly getClient: typeof getControlStoreWorkerClient;
+  },
+  workspaceId: string,
+  freeze: Parameters<ReturnType<typeof getControlStoreWorkerClient>['ownsWorkspaceFreeze']>[2],
+  expected: {
+    readonly generation: number;
+    readonly workspace: { readonly id: string; readonly createdAt: string };
+  }
+): void {
+  WorkspaceIdSchema.parse(workspaceId);
+  if (
+    !projection.dataRoot ||
+    !projection.getClient().ownsWorkspaceFreeze(projection.dataRoot, workspaceId, freeze)
+  )
+    throw new Error('Workspace recovery freeze is not current.');
+  const installed = projection.workspaces.get(workspaceId);
+  if (
+    !installed ||
+    !projection.workspaceResources.has(workspaceId) ||
+    projection.unacknowledgedWorkspaces.has(workspaceId)
+  )
+    throw new Error('Workspace projection is unavailable.');
+  const root = join(projection.dataRoot, 'workspaces', workspaceId);
+  const expectedPath = workspaceGenerationPath(root, workspaceId, expected.generation);
+  if (
+    projection.installedWorkspaceDbPaths.get(workspaceId) !== expectedPath ||
+    installed.id !== expected.workspace.id ||
+    installed.createdAt !== expected.workspace.createdAt
+  )
+    throw new Error('Workspace projection does not match current generation.');
+  closeWorkspaceProductReadHandles(root);
 }
 
 /** Verifies and synchronizes gen1 before the Core writer can select it. */
