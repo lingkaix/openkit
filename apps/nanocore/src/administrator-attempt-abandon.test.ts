@@ -303,7 +303,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       }
     );
   }
-  const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
+  const [materialize, terminal, release] = await prepareWorkerTurnJournalIntents(
     workspace,
     pkg,
     attempt,

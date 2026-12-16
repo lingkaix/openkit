@@ -50,7 +50,6 @@ import {
 } from './runtime/worker-backend-sessions.js';
 import * as checkpointOwners from './runtime/worker-checkpoints.js';
 import { getWorkerCheckpoint } from './runtime/worker-checkpoints.js';
-import { getWorkerControlAcceptedFinalStatus } from './runtime/worker-control-records.js';
 import { WorkerGovernanceCapacityUnavailableError } from './runtime/worker-governance-backend.js';
 import * as loopOwners from './runtime/worker-turn-loop.js';
 import { bindWorkerCheckpointToPreparedSession } from './runtime/worker-turn-loop.js';
@@ -69,7 +68,7 @@ import { applyMigrations } from './storage/migrate.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   testNanoHostRecoveryJoins,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
@@ -107,6 +106,13 @@ import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Models an accepted completed Worker over real Core preparation without physical Native effects. */
+/** Binds the Demo Workspace's loaded Policy snapshot to the Core opening before native storage admission. */
+async function bindDemoWorkspaceNativePolicy(coreDb: ReturnType<typeof openCoreDb>) {
+  const manager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
+  await manager.bindNativePolicyPublication(coreDb);
+  return manager;
+}
+
 class CompletingTurnExecutor extends SimulatedTurnExecutor {
   public readonly usesSandboxTurnAdmission = true;
   /** Uses the same Core authority as the application; pure refusal fixtures may omit it. */
@@ -212,7 +218,7 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
       coreDb,
       await this.submit({ ...schedulerExecutionCorrelation(attempt), deadline: attempt.deadline! })
     );
-    context.onSubmissionSettled?.();
+    await context.onSubmissionSettled?.();
   }
 
   /** Settles this explicit model's six barriers after its held product/closeout work; it owns no physical resident. */
@@ -678,7 +684,14 @@ describe('conversation.submit worker storage choice', () => {
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const workerSetup = createTestAgentSetup({
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    });
+    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, workerSetup.manifest);
+    const policyManager = await bindDemoWorkspaceNativePolicy(coreDb);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => policyManager.current(),
+    });
     const executor = native.executor;
     const itemPublications: {
       itemId: string;
@@ -701,10 +714,6 @@ describe('conversation.submit worker storage choice', () => {
       if (args.store === store) workerLoops.push(pending);
       return pending;
     });
-    const workerSetup = createTestAgentSetup({
-      requiredCapabilities: ['trusted-worker-inference-relay'],
-    });
-    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, workerSetup.manifest);
     const app = createAppWithWorkspaceAuthority({
       agentManifests: [workerSetup.manifest],
       coreDb,
@@ -1218,7 +1227,14 @@ describe('conversation.submit worker acceptance wait', () => {
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const workerSetup = createTestAgentSetup({
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    });
+    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, workerSetup.manifest);
+    const policyManager = await bindDemoWorkspaceNativePolicy(coreDb);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => policyManager.current(),
+    });
     const executor = native.executor;
     const itemPublications: {
       itemId: string;
@@ -1241,10 +1257,6 @@ describe('conversation.submit worker acceptance wait', () => {
       if (args.store === store) workerLoops.push(pending);
       return pending;
     });
-    const workerSetup = createTestAgentSetup({
-      requiredCapabilities: ['trusted-worker-inference-relay'],
-    });
-    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, workerSetup.manifest);
     const app = createAppWithWorkspaceAuthority({
       agentManifests: [workerSetup.manifest],
       coreDb,
@@ -1568,7 +1580,10 @@ describe('conversation.submit worker acceptance wait', () => {
       workspaceId: scope.workspaceId,
       ownerUserId,
     });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const policyManager = await bindDemoWorkspaceNativePolicy(coreDb);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => policyManager.current(),
+    });
     const executor = native.executor;
     const runWorkerTurnLoop = loopOwners.runWorkerTurnLoop;
     const workerLoops: ReturnType<typeof runWorkerTurnLoop>[] = [];
@@ -1685,7 +1700,7 @@ describe('conversation.submit worker acceptance wait', () => {
       const setup = createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay'],
       });
-      await recordTestNativeRuntimeTarget(coreDb);
+      const target = await recordTestNativeRuntimeTarget(coreDb);
       const nativeStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
       const effect = vi.fn(async (request: { kind: string; requestId?: string }) => {
         expect(request.kind).toBe('image.acquire');
@@ -1702,7 +1717,19 @@ describe('conversation.submit worker acceptance wait', () => {
         workerControlGateway: createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage),
         nanoHostRecovery: testNanoHostRecoveryJoins(nativeStorage),
         nanoHostSessionDispatch: {
-          objectExchange: createModeledNanoHostObjectExchange({ effect }),
+          objectExchange: createModeledNanoHostObjectExchange({
+            effect,
+            sharedLifecycle: {
+              coreDb,
+              storage: nativeStorage.value,
+              targetId: target.targetId,
+              identityId: target.identityId,
+              deploymentId: target.deploymentId,
+              physicalEpoch: target.physicalEpoch!,
+              connectionGeneration: target.connectionGeneration,
+              receiptStoreId: target.receiptStoreId!,
+            },
+          }),
           effect,
           async poll() {
             return null;
@@ -1727,10 +1754,10 @@ describe('conversation.submit worker acceptance wait', () => {
       const commitCleanup = cleanupOwner.commitCleanupOnly.bind(cleanupOwner);
       const cleanup = vi
         .spyOn(cleanupOwner, 'commitCleanupOnly')
-        .mockImplementation(async (input, authorize) =>
+        .mockImplementation(async (input) =>
           cleanupFails && input.classification.kind === 'image'
             ? { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' }
-            : commitCleanup(input, authorize)
+            : commitCleanup(input)
         );
       const taskObservation = vi.spyOn(productTurnOwners, 'observeTurnAdmission');
       const app = createAppWithWorkspaceAuthority({
@@ -1788,8 +1815,7 @@ describe('conversation.submit worker acceptance wait', () => {
         expect(cleanup).toHaveBeenCalledWith(
           expect.objectContaining({
             classification: { kind: 'image', decision: 'not-enqueued' },
-          }),
-          expect.any(Function)
+          })
         );
         const replay = await submit();
         expect(replay.status, await replay.clone().text()).toBe(cleanupFails ? 409 : 202);
@@ -1830,7 +1856,10 @@ describe('conversation.submit worker acceptance wait', () => {
       applyMigrations(coreDb);
       ensureLocalUser(coreDb);
       const store = await createDemoStore({ dataRoot });
-      const native = await createNativeTaskAdmissionFixture(coreDb, store);
+      const policyManager = await bindDemoWorkspaceNativePolicy(coreDb);
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => policyManager.current(),
+      });
       const executor = native.executor;
       const workerLoops: ReturnType<typeof loopOwners.runWorkerTurnLoop>[] = [];
       const originalLoop = loopOwners.runWorkerTurnLoop;
@@ -1957,9 +1986,9 @@ describe('conversation.submit worker acceptance wait', () => {
         executor.completion.resolve();
         await expect(executor.execution).rejects.toBeDefined();
         await Promise.allSettled(workerLoops);
-        const nativeFinal = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getWorkerControlAcceptedFinalStatus({ sqlite }, executor.nativeLineage!)
-        );
+        const nativeFinal = await readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-final', [
+          executor.nativeLineage!,
+        ]);
         const current = store.getTurnById(turnId);
         const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope);
         const workspaceDb = openWorkspaceDb(dataRoot, workerScope.workspaceId);
@@ -2066,7 +2095,10 @@ describe('conversation.submit worker acceptance wait', () => {
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const policyManager = await bindDemoWorkspaceNativePolicy(coreDb);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => policyManager.current(),
+    });
     const executor = native.executor;
     const workerSetup = createTestAgentSetup({
       requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -2126,9 +2158,9 @@ describe('conversation.submit worker acceptance wait', () => {
         },
         { timeout: 10_000 }
       );
-      const nativeFinal = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getWorkerControlAcceptedFinalStatus({ sqlite }, executor.nativeLineage!)
-      );
+      const nativeFinal = await readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-final', [
+        executor.nativeLineage!,
+      ]);
       const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope);
       expect(nativeFinal).toMatchObject({ status: 'failed', stopReason: 'error' });
       expect(attempts).toEqual([expect.objectContaining({ phase: 'closing', fenceRef: null })]);

@@ -15,12 +15,13 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
+import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
   seedAdmittedTestNanoHost,
   testWorkerExecutorNanoHostJoins,
@@ -67,10 +68,10 @@ function retainedFileBytes(dataRoot: string) {
     .map((path) => [path, readFileSync(join(dataRoot, path), 'base64')]);
 }
 
-/** The complete backend-session table has no named snapshot. The comparison stays red until it does. */
-function unreadBackendSessionRows(): never {
-  throw new Error(
-    'NanoHost fixture read requires named snapshot nanohost.backend-session-rows for SELECT * FROM worker_backend_sessions.'
+/** The complete backend-session table, read as test evidence only for the before/after comparison. */
+function backendSessionRows(coreDb: CoreDb) {
+  return readTestEvidence(coreDb, (sqlite) =>
+    sqlite.prepare('SELECT * FROM worker_backend_sessions ORDER BY rowid').all()
   );
 }
 
@@ -608,7 +609,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         });
         const owners = JSON.stringify({
           attempt: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
-          anchor: unreadBackendSessionRows(),
+          anchor: backendSessionRows(f.coreDb),
           package: readFileSync(
             join(
               dirname(dirname(f.workspaceDb.sqlite.name)),
@@ -649,7 +650,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         expect(
           JSON.stringify({
             attempt: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
-            anchor: unreadBackendSessionRows(),
+            anchor: backendSessionRows(f.coreDb),
             package: readFileSync(
               join(
                 dirname(dirname(f.workspaceDb.sqlite.name)),

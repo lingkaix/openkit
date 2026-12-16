@@ -11,22 +11,21 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { observeHostLeaseRenewals } from '../storage/core-write-witness-transport.fixture.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   ControlNanoHostDesiredObjectsResultSchema,
   NanoHostDesiredObjectsRefusal,
 } from '../storage/nanohost-desired-objects-codecs.js';
-import {
-  readNanoHostDesiredObject,
-  readNanoHostDesiredSet,
-  readNanoHostObjectBlob,
-} from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
-  mutateAdmittedTestNanoHost,
-  openAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+  countHostObjectBlobs,
+  readDesiredObjectSecretEvidenceRow,
+  readDesiredObjectSpecJson,
+  seedStoppedSandboxRuntimeRecord,
+} from '../storage/test-support/nanohost-object-exchange.fixture.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
   openImageSession,
@@ -88,6 +87,35 @@ async function openTestStorage() {
   });
   expect(ready.state).toBe('ready');
   return { coreDb, deploymentId, storage: nativeStorage.value };
+}
+
+async function readDesiredSetViaOwner(
+  storage: Awaited<ReturnType<typeof openTestStorage>>['storage'],
+  targetId: string
+) {
+  const observed = await storage.v2!.readCoreSnapshot(
+    'nanohost.desired-set',
+    { targetId },
+    deadlineFromTimeoutMs(10_000)
+  );
+  if (observed.state !== 'value') {
+    throw new Error(`Desired set snapshot unavailable (${observed.state}).`);
+  }
+  return observed.value;
+}
+
+async function readObjectBlobViaOwner(
+  storage: Awaited<ReturnType<typeof openTestStorage>>['storage'],
+  digest: string
+) {
+  const observed = await storage.v2!.readCoreSnapshot(
+    'nanohost.object-blob',
+    { digest },
+    deadlineFromTimeoutMs(10_000)
+  );
+  if (observed.state === 'proved-absent') return null;
+  if (observed.state === 'value') return observed.value;
+  throw new Error(`Object blob snapshot unavailable (${observed.state}).`);
 }
 
 /** Registers the live Ready connection the real session admission publishes before a transfer upsert. */
@@ -374,7 +402,7 @@ describe('nanohost desired objects store and exchange', () => {
         })
       ).rejects.toThrow(/exceeds/i);
 
-      const read = readNanoHostDesiredSet(coreDb.sqlite, targetId);
+      const read = await readDesiredSetViaOwner(storage, targetId);
       expect(read.objects).toHaveLength(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
     } finally {
       closeTestCoreDb(coreDb);
@@ -583,7 +611,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(desired3.objects).toEqual([]);
       expect(desired3.revision).toBeGreaterThan(desiredForget.revision);
 
-      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, buildId);
+      const stored = await exchange.readDesiredObject(targetId, buildId);
       expect(stored?.want).toBe('forget');
       expect(stored?.forgottenAt).not.toBeNull();
 
@@ -792,9 +820,7 @@ describe('nanohost desired objects store and exchange', () => {
           attachmentGeneration: 1,
         },
       };
-      expect(
-        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
-      ).toMatchObject({
+      expect(await exchange.readDesiredObject(readiness.targetId, incarnationId)).toMatchObject({
         want: 'forget',
         spec: { deleteRequestId: deleteReqId },
         lastStatus: { phase: 'absent', proof: { kind: 'exact_stop', ...exact } },
@@ -1110,7 +1136,7 @@ describe('nanohost desired objects store and exchange', () => {
           })
         )
       );
-      const afterPrune = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
+      const afterPrune = await readObjectBlobViaOwner(storage, dockerfileDigest);
       expect(afterPrune).toBeNull();
     } finally {
       closeTestCoreDb(coreDb);
@@ -1339,14 +1365,8 @@ describe('nanohost desired objects store and exchange', () => {
         .toBe('run');
 
       // Verify zero secrets, digests, or providerBinding entered SQLite desired objects or blobs (R6).
-      const row = coreDb.sqlite
-        .prepare(
-          'SELECT spec_json, settlement_meta_json FROM host_desired_objects WHERE object_id = ?'
-        )
-        .get(objectId) as { spec_json: string; settlement_meta_json: string | null } | undefined;
-      const blobCount = (
-        coreDb.sqlite.prepare('SELECT COUNT(*) AS c FROM host_object_blobs').get() as { c: number }
-      ).c;
+      const row = readDesiredObjectSecretEvidenceRow(coreDb, objectId);
+      const blobCount = countHostObjectBlobs(coreDb);
       expect(blobCount).toBe(0);
       const serialized = `${row?.spec_json ?? ''}${row?.settlement_meta_json ?? ''}`;
       expect(serialized).not.toContain(secretText);
@@ -1526,9 +1546,7 @@ describe('nanohost desired objects store and exchange', () => {
         .toBe('run');
 
       // Verify collectChecks never entered durable SQLite spec_json (R6).
-      const collectRow = coreDb.sqlite
-        .prepare('SELECT spec_json FROM host_desired_objects WHERE object_id = ?')
-        .get(collectId) as { spec_json: string } | undefined;
+      const collectRow = readDesiredObjectSpecJson(coreDb, collectId);
       expect(collectRow?.spec_json ?? '').not.toContain(secretEnvValue);
 
       // Host fetches ephemeral collect-checks, uploads export bytes and collect candidate archive.
@@ -2039,7 +2057,7 @@ describe('nanohost desired objects store and exchange', () => {
       ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
       expect(consumed).toBe(0);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -2104,7 +2122,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(await exchange.readDesiredObject(targetId, s1)).toBeNull();
       expect((await exchange.readDesiredSet(targetId)).revision).toBe(0);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -2221,7 +2239,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect((await exchange.readDesiredSet(targetId)).revision).toBe(2);
       expect(leaseRenewals).toBe(0);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -2380,27 +2398,13 @@ describe('nanohost desired objects store and exchange', () => {
       expect(leaseRenewals).toBe(0);
 
       const stoppedAt = '2026-12-13T00:00:00.000Z';
-      await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-        sqlite
-          .prepare(
-            `INSERT INTO sandbox_runtime_records (
-              sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-              sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
-              max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
-              drain_state, cleanup_state, created_at, updated_at, idle_expires_at, stop_request_id
-            ) VALUES (?, 'host-1', ?, ?, 'int-a9b', 'compat', ?, 'shared-worker',
-              2, 2, 1, 'stopped', 'ready', 'accepting', 'clean', ?, ?, ?, ?)`
-          )
-          .run(
-            s1,
-            TEST_EPOCH,
-            sandboxBindingRef,
-            TEST_DIGEST,
-            stoppedAt,
-            stoppedAt,
-            stoppedAt,
-            deleteReqId
-          );
+      await seedStoppedSandboxRuntimeRecord(coreDb, {
+        sandboxRuntimeId: s1,
+        originPhysicalEpoch: TEST_EPOCH,
+        sandboxBindingRef,
+        imageDigest: TEST_DIGEST,
+        stoppedAt,
+        stopRequestId: deleteReqId,
       });
 
       // A corrected resend with the same seq=2 and complete writerObservation must succeed.
@@ -2480,7 +2484,7 @@ describe('nanohost desired objects store and exchange', () => {
       );
       expect(forgotten.objects[0]?.want).toBe('forget');
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 });

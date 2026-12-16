@@ -20,11 +20,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::epoch_coordinator::{EpochCoordinator, WriterAbsenceProof};
-use crate::openshell_address::{BoundAddress, IncarnationRow, ProviderScope};
-use crate::openshell_client::tests::on_create_fixture_stack;
-use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
-use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::exec_core::WriterAbsenceProof;
+use crate::epoch_runtime::{EpochCoordinator };
+use crate::contract::{BoundAddress, IncarnationRow, ProviderScope};
+use crate::epoch_runtime::tests::on_create_fixture_stack;
+use crate::durable_store::tests::{stored_association, stored_layout, test_store};
+use crate::contract::{StorageAttachmentRequest, StorageTargetBinding};
 
 #[cfg(target_os = "linux")]
 #[path = "s6_physical_lab_tests.rs"]
@@ -76,17 +77,15 @@ async fn older_epoch_delete_on_a_successor_body() {
         outcome.is_ok(),
         "wrong-Epoch Delete must not fault the successor: {outcome:?}"
     );
-    assert_ne!(readiness[0]["physicalEpoch"], ORIGIN);
+    assert_ne!(readiness[0]["physicalEpoch"].as_str().unwrap(), ORIGIN);
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["phase"], "absent");
-    let proof = &results[0]["proof"];
-    assert_eq!(proof["kind"], "epoch_replacement");
-    assert_eq!(proof["originPhysicalEpoch"], ORIGIN);
-    assert_eq!(
-        proof["observingPhysicalEpoch"],
-        readiness[0]["physicalEpoch"]
-    );
-    assert!(!proof["fenceRef"].as_str().unwrap().is_empty());
+    // Core has not approved the predecessor's close and successor's Ready.
+    // Different Epoch IDs alone cannot prove absence.
+    let result = &results[0];
+    assert_eq!(result["phase"], "unknown");
+    assert_eq!(result["what"], "prior_epoch_absence_unproved");
+    assert_eq!(result["inspection"], "epoch_replacement_required");
+    assert!(result.get("proof").is_none(), "Host supplied a replacement proof");
     // Free-space counters are shared with other processes; compare only owned facts.
     let after = test_store(&root.0.join("volumes")).inspect("storage-one", 1);
     for field in [
@@ -817,7 +816,7 @@ fn standing(create: Value, epoch: &str) -> Value {
         "sandbox-binding-w2-1",
     );
     let close = close_bridge_command_for(&create);
-    let mut object = crate::create_receipt_witness_tests::sandbox_object(create, epoch);
+    let mut object = crate::boundary_tests::create_receipt_witness_tests::sandbox_object(create, epoch);
     let spec = &mut object["spec"];
     spec["bridgeOpenRequestId"] = open["requestId"].clone();
     spec["bridgeCloseRequestId"] = close["requestId"].clone();
@@ -837,7 +836,7 @@ async fn run_plan(
     plan: Vec<Step>,
     timeout: Duration,
 ) -> (Result<(), String>, Vec<Value>, Vec<Value>, bool) {
-    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
     let expected = plan.len();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut peer = CorePeer::start({
@@ -936,12 +935,12 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 // Seed one real verified OCI archive into the Host's ImageStore so real Core's
                 // `image.acquire` succeeds locally through `EpochCoordinator::acquire_image` and
                 // Core proceeds directly to `sandbox.create` over authenticated TLS HTTP/2.
-                let archive_bytes = crate::image_acquisition::test_oci_archive(b"s6-w1-worker");
+                let archive_bytes = crate::durable_store::test_oci_archive(b"s6-w1-worker");
                 let image_digest =
-                    crate::image_acquisition::oci_manifest_digest(&archive_bytes).unwrap();
+                    crate::durable_store::oci_manifest_digest(&archive_bytes).unwrap();
                 let archive_path = root.0.join("w1-image.tar");
                 fs::write(&archive_path, &archive_bytes).unwrap();
-                let image_store = crate::image_store::ImageStore::open(
+                let image_store = crate::durable_store::ImageStore::open(
                     root.0.join("images"),
                     root.0.join("epoch"),
                     &[],
@@ -1011,14 +1010,14 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 let host_epoch = coordinator.physical_epoch().to_owned();
 
                 let origin = format!("https://localhost:{}", startup["port"].as_u64().unwrap());
-                let transport = crate::nanocore_session::prepare_verified_session_transport(
+                let transport = crate::session::prepare_verified_session_transport(
                     &origin,
-                    &crate::nanocore_session::TlsTrustMaterial::ConfiguredRef {
+                    &crate::session::TlsTrustMaterial::ConfiguredRef {
                         reference: core_dir.join("ca.pem").to_str().unwrap().to_owned(),
                     },
                 )
                 .unwrap();
-                let slot_paths = crate::credential_slots::SlotPairPaths {
+                let slot_paths = crate::exec_core::SlotPairPaths {
                     slot_a_secret: core_dir.join("w1-token-a"),
                     slot_a_companion: core_dir.join("w1-token-a-meta"),
                     slot_b_secret: core_dir.join("w1-token-b"),
@@ -1347,7 +1346,9 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 );
             let a = standing(create_a, coordinator.physical_epoch());
             let mut stale = absent(a.clone());
-            stale["spec"]["incarnationId"] = json!(SECOND_SBXI);
+            // Exercise stale target rejection after object identity decoding.
+            assert_eq!(stale["id"], stale["spec"]["incarnationId"]);
+            stale["spec"]["sandboxId"] = json!(SECOND_SBXI);
             stale["spec"]["storage"]["attachmentGeneration"] = json!(1);
             let mut rejected = step(vec![stale], VECTOR_SBXI, "rejected");
             rejected.observed = Some(Box::new({
@@ -1419,7 +1420,7 @@ fn r7_h1_slow_pull_allows_independent_create_and_exact_stop() {
 
 #[cfg(target_os = "linux")]
 async fn slow_pull_overlap() {
-    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
     use tokio::time::Instant;
     let delay = match std::env::var("OPENKIT_SLOW_PULL") {
         Err(std::env::VarError::NotPresent) => Duration::ZERO,
@@ -1431,7 +1432,7 @@ async fn slow_pull_overlap() {
         physical_order_coordinator(&root, None, "pull-overlap").await;
     let (entered, mut manifest) = tokio::sync::oneshot::channel();
     let (digest, _registry_lock, _registry) =
-        crate::image_acquisition::session_registry(delay, entered).await;
+        crate::workers::session_registry(delay, entered).await;
     let image_probe = root.0.join("image-probe");
     fs::write(
         &image_probe,
@@ -1808,11 +1809,18 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                 let original = standing(create_a, &epoch_before);
                 let stopped = absent(original.clone());
                 let next = standing(create_b, &epoch_before);
+                let mut successor = step(vec![stopped.clone(), next], SECOND_SBXI, "standing");
+                // Observe before run_plan drops the driver: outer cancellation
+                // deliberately ends the Epoch, unlike a same-Epoch Stop.
+                let marker = root.0.join("fence-started");
+                successor.observed = Some(Box::new(move || {
+                    assert!(!marker.exists(), "exact stop must not fence the Epoch");
+                }));
                 let (outcome, readiness, captured, _) = run_plan(
                     &root, coordinator, vec![
                         step(vec![original], VECTOR_SBXI, "standing"),
-                        step(vec![stopped.clone()], VECTOR_SBXI, "stopped"),
-                        step(vec![stopped, next], SECOND_SBXI, "standing"),
+                        step(vec![stopped], VECTOR_SBXI, "stopped"),
+                        successor,
                     ], timeout,
                 ).await;
                 let stop_reply = captured.get(1);
@@ -1828,10 +1836,6 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     "same-Epoch serial stop must not rebuild or re-ready the Epoch"
                 );
                 assert_eq!(readiness[0]["physicalEpoch"], epoch_before);
-                assert!(
-                    !root.0.join("fence-started").exists(),
-                    "exact stop must not fence the Epoch"
-                );
                 assert_eq!(captured.len(), 3);
                 let gw_calls = gateway.calls();
                 assert!(

@@ -213,7 +213,12 @@ async function fixture(
     const ws = openWorkspaceDb(root, workspace.id);
     try {
       await recordAgentEnvironmentPackageSnapshot(ws, { environmentPackage, createdAt: instant });
-      const journalIntents = prepareWorkerTurnJournalIntents(ws, environmentPackage, attempt, null);
+      const journalIntents = await prepareWorkerTurnJournalIntents(
+        ws,
+        environmentPackage,
+        attempt,
+        null
+      );
       await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
       await startTestPollWorker(db, entry, {
         agentId: manifest.id,

@@ -5,20 +5,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
-import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { openCoreDb } from '../storage/db.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
 import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
 import {
-  readNanoHostDesiredObject,
-  readNanoHostDesiredSet,
-} from '../storage/nanohost-desired-objects-native.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+  type AdmittedNanoHostTransportStorage,
+  transitionAdmittedNanoHostRuntimeTarget,
+} from '../storage/nanohost-transport-owner.js';
+import {
+  countControlExecutionsById,
+  dropFailDesiredInsertTrigger,
+  inspectMigratedCoreAndExtensionSchemas,
+  installFailDesiredInsertTrigger,
+} from '../storage/test-support/host-desired-objects-u2.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { imageContext } from '../test-support/image-intent-context.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
@@ -36,55 +40,57 @@ afterEach(() => {
   }
 });
 
+async function readDesiredObjectViaOwner(
+  storage: AdmittedNanoHostTransportStorage,
+  targetId: string,
+  objectId: string
+) {
+  const observed = await storage.v2!.readCoreSnapshot(
+    'nanohost.desired-object',
+    { targetId, objectKey: objectId },
+    deadlineFromTimeoutMs(10_000)
+  );
+  if (observed.state === 'proved-absent') return null;
+  if (observed.state === 'value') return observed.value;
+  throw new Error(`Desired object snapshot unavailable (${observed.state}).`);
+}
+
+async function readDesiredSetViaOwner(storage: AdmittedNanoHostTransportStorage, targetId: string) {
+  const observed = await storage.v2!.readCoreSnapshot(
+    'nanohost.desired-set',
+    { targetId },
+    deadlineFromTimeoutMs(10_000)
+  );
+  if (observed.state !== 'value') {
+    throw new Error(`Desired set snapshot unavailable (${observed.state}).`);
+  }
+  return observed.value;
+}
+
 describe('W1-U2 deciding invariants: one store + one coverage path', () => {
   it('places backend-neutral host_desired_* tables in core.sqlite and keeps NanoHost transport tables in extension', () => {
-    const core = new Database(':memory:');
-    const ext = new Database(':memory:');
-    try {
-      applyNativeScopeMigrations(core, 'core');
-      applyNativeScopeMigrations(ext, 'extensions/nanohost');
+    const { coreTables, extTables, cols } = inspectMigratedCoreAndExtensionSchemas();
 
-      const coreTables = core
-        .prepare(
-          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name <> '__drizzle_migrations' ORDER BY name"
-        )
-        .pluck()
-        .all() as string[];
-      const extTables = ext
-        .prepare(
-          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name <> '__drizzle_migrations' ORDER BY name"
-        )
-        .pluck()
-        .all() as string[];
+    expect(coreTables).toContain('host_desired_revisions');
+    expect(coreTables).toContain('host_desired_objects');
+    expect(coreTables).toContain('host_object_blobs');
+    expect(coreTables).not.toContain('nanohost_transport_tokens');
+    expect(coreTables).not.toContain('nanohost_integration_identities');
 
-      expect(coreTables).toContain('host_desired_revisions');
-      expect(coreTables).toContain('host_desired_objects');
-      expect(coreTables).toContain('host_object_blobs');
-      expect(coreTables).not.toContain('nanohost_transport_tokens');
-      expect(coreTables).not.toContain('nanohost_integration_identities');
+    expect(extTables).not.toContain('nanohost_desired_revisions');
+    expect(extTables).not.toContain('nanohost_desired_objects');
+    expect(extTables).not.toContain('nanohost_object_blobs');
+    expect(extTables).toContain('nanohost_transport_tokens');
+    expect(extTables).toContain('nanohost_integration_identities');
 
-      expect(extTables).not.toContain('nanohost_desired_revisions');
-      expect(extTables).not.toContain('nanohost_desired_objects');
-      expect(extTables).not.toContain('nanohost_object_blobs');
-      expect(extTables).toContain('nanohost_transport_tokens');
-      expect(extTables).toContain('nanohost_integration_identities');
-
-      const cols = (core.pragma('table_info(host_desired_objects)') as Array<{ name: string }>).map(
-        (c) => c.name
-      );
-      expect(cols).toContain('ever_contacted');
-      expect(cols).toContain('origin_epoch_id');
-    } finally {
-      core.close();
-      ext.close();
-    }
+    expect(cols).toContain('ever_contacted');
+    expect(cols).toContain('origin_epoch_id');
   });
 
   it('commits image-intent and host_desired_objects in one core.sqlite transaction (crash between is impossible)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-atomic-'));
     tempDirs.push(dir);
-    const coreDb = openCoreDb(dir);
-    applyMigrations(coreDb);
+    const coreDb = createTestCoreDb(dir);
     const { deploymentId } = readDataRootLayoutMarker(dir);
     const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
@@ -152,24 +158,17 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         );
       // Inject an ABORT trigger on host_desired_objects to prove failure inside the worker tx
       // rolls back control_executions + control_execution_steps atomically.
-      coreDb.sqlite.exec(`
-        CREATE TRIGGER u2_fail_desired_insert BEFORE INSERT ON host_desired_objects
-        BEGIN
-          SELECT RAISE(ABORT, 'injected_desired_insert_failure');
-        END;
-      `);
+      installFailDesiredInsertTrigger(coreDb);
       const firstErr = await submit().catch((e) => e);
       expect(firstErr).toBeInstanceOf(Error);
 
       // Zero partial intent rows left in core.sqlite.
-      const intentCountAfterAbort = coreDb.sqlite
-        .prepare('SELECT COUNT(*) AS c FROM control_executions WHERE id = ?')
-        .get(executionId) as { c: number };
+      const intentCountAfterAbort = countControlExecutionsById(coreDb, executionId);
       expect(intentCountAfterAbort.c).toBe(0);
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId)).toBeNull();
+      expect(await readDesiredObjectViaOwner(admitted.value, targetId, objectId)).toBeNull();
 
       // Drop trigger and commit via the real control-store worker: BOTH tables commit in one tx.
-      coreDb.sqlite.exec('DROP TRIGGER u2_fail_desired_insert;');
+      dropFailDesiredInsertTrigger(coreDb);
       const admittedJson = await submit().catch((e) => {
         throw new Error(
           `second publishCoreJournal failed: first=${JSON.stringify({ name: firstErr?.name, code: firstErr?.code, commit: firstErr?.commit, domain: firstErr?.domain, message: firstErr?.message })} second=${JSON.stringify({ name: e?.name, code: e?.code, commit: e?.commit, domain: e?.domain, message: e?.message })}`
@@ -182,26 +181,23 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         invocationJson: expect.any(String),
       });
 
-      const intentCountAfterCommit = coreDb.sqlite
-        .prepare('SELECT COUNT(*) AS c FROM control_executions WHERE id = ?')
-        .get(executionId) as { c: number };
+      const intentCountAfterCommit = countControlExecutionsById(coreDb, executionId);
       expect(intentCountAfterCommit.c).toBe(1);
-      const desired = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+      const desired = await readDesiredObjectViaOwner(admitted.value, targetId, objectId);
       expect(desired).not.toBeNull();
       expect(desired?.kind).toBe('image');
       expect(desired?.want).toBe('run');
       expect(desired?.originEpochId).toBe(TEST_EPOCH);
       expect(desired?.everContacted).toBe(false);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
   it('bumps revision on forget AND on tombstone closure, and tracks monotonic ever_contacted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-rev-'));
     tempDirs.push(dir);
-    const coreDb = openCoreDb(dir);
-    applyMigrations(coreDb);
+    const coreDb = createTestCoreDb(dir);
     const { deploymentId } = readDataRootLayoutMarker(dir);
     const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
@@ -260,9 +256,9 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
       });
       expect(admittedObj.revision).toBe(1);
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, 'img-rev-1')?.everContacted).toBe(
-        false
-      );
+      expect(
+        (await readDesiredObjectViaOwner(admitted.value, targetId, 'img-rev-1'))?.everContacted
+      ).toBe(false);
 
       // Sync 1: Host reports succeeded -> internal discharge advances want to 'forget' and bumps revision.
       const sync1 = HostObjectInventorySchema.parse({
@@ -290,9 +286,9 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       expect(desired1.objects).toEqual([
         expect.objectContaining({ id: 'img-rev-1', want: 'forget' }),
       ]);
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, 'img-rev-1')?.everContacted).toBe(
-        true
-      );
+      expect(
+        (await readDesiredObjectViaOwner(admitted.value, targetId, 'img-rev-1'))?.everContacted
+      ).toBe(true);
 
       // Sync 2: Host applied revision 2 and omitted img-rev-1 -> tombstone closes, removing img-rev-1
       // from desired set; revision MUST bump again (2 -> 3) so Host never sees a different set at rev 2.
@@ -311,17 +307,16 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       const desired2 = await exchange.exchange(conn, Buffer.from(JSON.stringify(sync2), 'utf8'));
       expect(desired2.objects).toEqual([]);
       expect(desired2.revision).toBe(3);
-      expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(3);
+      expect((await readDesiredSetViaOwner(admitted.value, targetId)).revision).toBe(3);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
   it('refuses public forget and caller-supplied settledAt on external schemas and mutations', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-refuse-'));
     tempDirs.push(dir);
-    const coreDb = openCoreDb(dir);
-    applyMigrations(coreDb);
+    const coreDb = createTestCoreDb(dir);
     try {
       const targetId = 'host-u2-refuse';
       const { deploymentId } = readDataRootLayoutMarker(dir);
@@ -463,12 +458,14 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           } as never,
         })
       ).rejects.toThrow();
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, spec.incarnationId)).toMatchObject({
+      expect(
+        await readDesiredObjectViaOwner(admitted.value, targetId, spec.incarnationId)
+      ).toMatchObject({
         want: 'run',
         settledAt: null,
       });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -506,8 +503,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
   it('keeps /exchange p99 <= 20 ms with zero Main-thread table scans (ENG-HOST-OFF-LOOP-1212)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-p99-'));
     tempDirs.push(dir);
-    const coreDb = openCoreDb(dir);
-    applyMigrations(coreDb);
+    const coreDb = createTestCoreDb(dir);
     const { deploymentId } = readDataRootLayoutMarker(dir);
     const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
@@ -599,7 +595,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       const p99 = samplesMs[Math.min(samplesMs.length - 1, Math.floor(samplesMs.length * 0.99))]!;
       expect(p99).toBeLessThanOrEqual(20);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 });

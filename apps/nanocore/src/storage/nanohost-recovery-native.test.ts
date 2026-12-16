@@ -44,6 +44,7 @@ import {
   type WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
 import { listWorkspaceRuntimeEvidence } from '../runtime/runtime-evidence.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
@@ -84,6 +85,7 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -115,7 +117,9 @@ import {
   nanoHostTerminalReleaseWorkspaceStep,
   observeAcceptedNanoHostFinalInDb,
   releaseCoreNanoHostTerminalInDb,
+  verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
+import type { NanoHostSnapshotRead } from './core-write-reads.js';
 import { arm, observe, within } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openCoreReadDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
@@ -1519,6 +1523,36 @@ it('releases only the cleaned Sandbox attachment and exact revision on the admit
   });
 });
 
+/** Answers the component fixture's closeout snapshot. The fixture owner has no cleanup query. */
+function readFixtureCoreCloseout(
+  sqlite: Parameters<typeof readNanoHostRecoveryLease>[0],
+  core: Parameters<typeof readRetainedNanoHostSubmission>[0],
+  attemptId: string
+) {
+  const original = readRetainedNanoHostSubmission(core, attemptId);
+  if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
+    return null;
+  const { lease } = original;
+  const current = readNanoHostRecoveryLease(sqlite, lease);
+  const target = getNanoHostRuntimeTarget({ sqlite }, current.session.runtimeTargetId);
+  if (
+    !target?.ready ||
+    (target.physicalEpoch !== current.session.originPhysicalEpoch && !target.freshEmpty) ||
+    !target.predecessorFenced ||
+    target.deploymentId !== current.session.deploymentId
+  )
+    return null;
+  if (
+    ['physical-cleaned', 'cleaned'].includes(current.session.state)
+      ? !readNanoHostPhysicalCleanupReceipt(sqlite, lease, target, (session) =>
+          verifyNanoHostCleanupSubmitPlacement(core, sqlite, lease, session)
+        )
+      : target.physicalEpoch !== current.session.originPhysicalEpoch
+  )
+    return null;
+  return { ...current, lease, target };
+}
+
 it.each(['accepted', 'expired', 'unavailable'] as const)(
   'handles the exact Native completion observation within the original deadline (%s)',
   async (outcome) => {
@@ -1531,17 +1565,36 @@ it.each(['accepted', 'expired', 'unavailable'] as const)(
       const wait = waitForWorkerControlFinalStatus(
         core,
         { attemptId, lineage: { ...lineage, requestId: null } },
-        (query) => {
+        (async (queryName, params) => {
           observations += 1;
-          if (outcome === 'unavailable' || observations > 2)
+          if (
+            outcome === 'unavailable' ||
+            observations > 2 ||
+            queryName !== 'nanohost.core-completion'
+          )
             return { state: 'unavailable', owner: 'nanohost', reason: 'disabled' };
-          if (observations === 1 || outcome === 'expired') return { state: 'pending' };
-          return { state: 'ready', value: query(f.owner.sqlite) };
-        }
+          const completionLineage = params[1];
+          const lease = retained!.lease;
+          const accepted =
+            observations === 1 || outcome === 'expired'
+              ? null
+              : getWorkerControlAcceptedFinalStatus({ sqlite: f.owner.sqlite }, completionLineage);
+          return {
+            state: 'ready',
+            value: {
+              attempt: lease.attempt,
+              deadline: lease.grant.deadline,
+              requestId: retained!.requestId,
+              accepted,
+              native: readNanoHostRecoveryLease(f.owner.sqlite, lease).attempt,
+            },
+          };
+        }) as NanoHostSnapshotRead
       ).then(
         (value) => value,
         (error: unknown) => (error as Error).message
       );
+      await Promise.resolve();
       if (outcome === 'unavailable') {
         await expect(wait).resolves.toBe('NanoHost completion storage is unavailable.');
         expect(observations).toBe(1);
@@ -1745,7 +1798,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
       environmentPackage,
     });
     const session = f.read().session;
-    const intents = prepareWorkerTurnJournalIntents(
+    const intents = await prepareWorkerTurnJournalIntents(
       workspace,
       environmentPackage,
       requireSchedulerExecutionAttempt(core, attemptId),
@@ -1763,6 +1816,10 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
     });
     const retained = readRetainedNanoHostSubmission(core, attemptId)!;
     const target = getNanoHostRuntimeTarget(f.owner, targetId)!;
+    const readCleanupReceipt = () =>
+      readTestEvidence(core, (sqlite) =>
+        readNanoHostPhysicalCleanupReceipt(sqlite, retained.lease, target)
+      );
     let admitted = outcome === 'admitted-openings' ? await openAdmittedTestNanoHost(core) : null;
     if (admitted) {
       onTestFinished(shutdownControlStoreWorkerClient);
@@ -1826,11 +1883,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
               },
             })
           ).toMatchObject({ state: 'unavailable' });
-          expect(
-            owner.read((sqlite) =>
-              readNanoHostPhysicalCleanupReceipt(sqlite, retained.lease, target)
-            )
-          ).toEqual({ state: 'ready', value: null });
+          expect(readCleanupReceipt()).toBeNull();
           const path = workspace.sqlite.name;
           const original = `${path}.original-cleanup-proof`;
           let replaced = false;
@@ -1864,11 +1917,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
               renameSync(original, path);
             }
           }
-          expect(
-            owner.read((sqlite) =>
-              readNanoHostPhysicalCleanupReceipt(sqlite, retained.lease, target)
-            )
-          ).toEqual({ state: 'ready', value: null });
+          expect(readCleanupReceipt()).toBeNull();
           const ack = await owner.classifyRecovery(mutation);
           expect(ack.state).toBe('ready');
           return {
@@ -1894,10 +1943,24 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
     const executor = new WorkerGovernanceTurnExecutor({
       backend: { cleanupSession } as unknown as WorkerGovernanceBackend,
       coreDb: core,
-      readNanoHostEnvironment: (read) =>
-        admitted
-          ? admitted.value.owner.read(read)
-          : { state: 'ready', value: read(f.owner.sqlite) },
+      readNanoHostEnvironment: (async (queryName, params, signal) => {
+        if (admitted) return admitted.value.owner.readSnapshot(queryName, params, signal);
+        if (queryName === 'nanohost.backend-session') {
+          const query = params as { readonly attemptId: string };
+          return {
+            state: 'ready',
+            value: getWorkerBackendSession({ sqlite: f.owner.sqlite }, query.attemptId),
+          };
+        }
+        if (queryName === 'nanohost.core-closeout') {
+          const [closeoutAttemptId] = params as readonly [string];
+          return {
+            state: 'ready',
+            value: readFixtureCoreCloseout(f.owner.sqlite, core, closeoutAttemptId),
+          };
+        }
+        return f.owner.storage.owner.readSnapshot(queryName, params, signal);
+      }) as NanoHostEnvironmentRead,
       commitNanoHostCloseout: commit,
       now: () => classifiedAt,
     });
@@ -1925,13 +1988,9 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
         await expect(clean()).rejects.toThrow('cleanup requires recovery');
         await shutdownControlStoreWorkerClient();
         admitted = await openAdmittedTestNanoHost(core);
-        expect(
-          admitted.value.owner.read((sqlite) =>
-            readNanoHostPhysicalCleanupReceipt(sqlite, retained.lease, target)
-          )
-        ).toMatchObject({
-          state: 'ready',
-          value: { observedAt: classifiedAt, session: { state: 'physical-cleaned' } },
+        expect(readCleanupReceipt()).toMatchObject({
+          observedAt: classifiedAt,
+          session: { state: 'physical-cleaned' },
         });
       }
       await expect(clean()).resolves.toBeUndefined();
@@ -1943,12 +2002,8 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
       let receipt: ReturnType<typeof readNanoHostPhysicalCleanupReceipt>;
       if (admitted) {
         await shutdownControlStoreWorkerClient();
-        const reopened = await openAdmittedTestNanoHost(core);
-        const readback = reopened.value.owner.read((sqlite) =>
-          readNanoHostPhysicalCleanupReceipt(sqlite, retained.lease, target)
-        );
-        expect(readback.state).toBe('ready');
-        receipt = readback.state === 'ready' ? readback.value : null;
+        await openAdmittedTestNanoHost(core);
+        receipt = readCleanupReceipt();
       } else {
         await f.owner.reopen();
         receipt = readNanoHostPhysicalCleanupReceipt(f.owner.sqlite, retained.lease, target);
@@ -2494,7 +2549,7 @@ it.each([
     createdAt: pkg.createdAt,
     environmentPackage: pkg,
   });
-  const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
+  const [materialize, terminal, release] = await prepareWorkerTurnJournalIntents(
     workspace,
     pkg,
     retained!.lease.attempt,
@@ -2649,7 +2704,23 @@ it.each([
       cleanupSession: async () => {},
     } as unknown as WorkerGovernanceBackend,
     coreDb: core,
-    readNanoHostEnvironment: f.owner.storage.owner.read,
+    readNanoHostEnvironment: (async (queryName, params, signal) => {
+      if (queryName === 'nanohost.backend-session') {
+        const query = params as { readonly attemptId: string };
+        return {
+          state: 'ready',
+          value: getWorkerBackendSession({ sqlite: f.owner.sqlite }, query.attemptId),
+        };
+      }
+      if (queryName === 'nanohost.core-closeout') {
+        const [closeoutAttemptId] = params as readonly [string];
+        return {
+          state: 'ready',
+          value: readFixtureCoreCloseout(f.owner.sqlite, core, closeoutAttemptId),
+        };
+      }
+      return f.owner.storage.owner.readSnapshot(queryName, params, signal);
+    }) as NanoHostEnvironmentRead,
     releaseTerminalScopes,
     commitNanoHostCloseout: async (mutation) => ({
       state: 'ready',

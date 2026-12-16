@@ -47,14 +47,21 @@ import {
 } from '../test-support/mode-entry-fixture.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { readAdmittedBackendSession, readTestEvidence } from './admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  readAdmittedBackendSession,
+  readTestEvidence,
+} from './admitted-nanohost.js';
 import { confirmContextDefaults } from './context-defaults.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 /** Installs one deliberate checkpoint fault only after native writes drain, then resumes before replay. */
-export async function mutateQuiescentCheckpoint(mutate: () => { changes: number }): Promise<void> {
-  const resume = await getControlStoreWorkerClient().pauseForDataRootBackup();
+export async function mutateQuiescentCheckpoint(
+  mutate: () => { changes: number },
+  database?: string
+): Promise<void> {
+  const resume = await getControlStoreWorkerClient().pauseForDataRootBackup(database);
   try {
     if (mutate().changes !== 1) throw new Error('Checkpoint fault must mutate exactly one row.');
   } finally {
@@ -188,13 +195,16 @@ export async function assertTaskDurableAdmissionResponse({
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot });
-  const native = await createNativeTaskAdmissionFixture(coreDb, store);
-  const executor = native.executor;
-  executor.failCloseout = entry === 'closeout-failure';
   const setup = createTestAgentSetup({
     requiredCapabilities: ['trusted-worker-inference-relay'],
   });
-  const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  const native = await createNativeTaskAdmissionFixture(coreDb, store);
+  const admittedStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!admittedStorage) throw new Error('Admission fixture has no admitted NanoHost owner.');
+  const nanoHostStorage = { state: 'ready' as const, value: admittedStorage };
+  const executor = native.executor;
+  executor.failCloseout = entry === 'closeout-failure';
   const provider = taskProposalProvider(input, setup.manifest.id);
   const runtimeConfigManager =
     entry === 'assistant'
@@ -224,6 +234,7 @@ export async function assertTaskDurableAdmissionResponse({
           })
         )
       : undefined;
+  if (runtimeConfigManager) await native.refreshPolicy();
   const app = createAppWithWorkspaceAuthority({
     nanoHostStorage,
     fileAdmission: native.fileAdmission,
@@ -554,20 +565,26 @@ export async function assertTaskDurableAdmissionResponse({
           ['request_input_hash', checkpoint.requestInputHash],
           ['context_digest', checkpoint.contextDigest],
         ] as const) {
-          await mutateQuiescentCheckpoint(() =>
-            workspaceDb.sqlite
-              .prepare(`UPDATE worker_turn_checkpoints SET ${column} = ? WHERE checkpoint_id = ?`)
-              .run('sha256:contradiction', checkpoint.checkpointId)
+          await mutateQuiescentCheckpoint(
+            () =>
+              workspaceDb.sqlite
+                .prepare(`UPDATE worker_turn_checkpoints SET ${column} = ? WHERE checkpoint_id = ?`)
+                .run('sha256:contradiction', checkpoint.checkpointId),
+            `workspace:${workspaceDb.sqlite.name}`
           );
           try {
             const refused = await submit();
             expect(refused.status).toBe(409);
             await expect(refused.json()).resolves.toMatchObject({ code: 'recovery_required' });
           } finally {
-            await mutateQuiescentCheckpoint(() =>
-              workspaceDb.sqlite
-                .prepare(`UPDATE worker_turn_checkpoints SET ${column} = ? WHERE checkpoint_id = ?`)
-                .run(original, checkpoint.checkpointId)
+            await mutateQuiescentCheckpoint(
+              () =>
+                workspaceDb.sqlite
+                  .prepare(
+                    `UPDATE worker_turn_checkpoints SET ${column} = ? WHERE checkpoint_id = ?`
+                  )
+                  .run(original, checkpoint.checkpointId),
+              `workspace:${workspaceDb.sqlite.name}`
             );
           }
         }

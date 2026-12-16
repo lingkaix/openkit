@@ -12,6 +12,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import {
   readVerifiedThreadWorkerContextTraceSteps,
   type WorkerContextProjectionInput,
+  withWorkerContextHandoffs,
 } from '../context/worker-context-projection.js';
 import { resolveWorkspaceKnowledgeReferenceProofsSteps } from '../knowledge-source-authority.js';
 import type { FsStore } from '../lib/store.js';
@@ -53,7 +54,9 @@ interface WorkspaceSchemaPreviewInput extends Omit<ParametersShape, 'revalidate'
   readonly store: FsStore;
   readonly workspaceDb: WorkspaceDb;
   readonly access: KnowledgeRetrievalAccess;
-  readonly readNativeBackendHandoff?: WorkerContextProjectionInput['readNativeBackendHandoff'];
+  readonly readNativeBackendHandoff: NonNullable<
+    WorkerContextProjectionInput['readNativeBackendHandoff']
+  >;
   /** Admit both complete retained Proposal trees through the existing Notebook publication owner. */
   readonly admitProposal: (proposal: Proposal) => void | Generator<void, void, void>;
 }
@@ -64,13 +67,11 @@ type ParametersShape = Parameters<typeof previewNotebookSchema>[0];
  * Two matching scans detect observed changes, not a global atomic snapshot or migration readiness.
  */
 export function previewWorkspaceSchema(
-  input: WorkspaceSchemaPreviewInput
-): PreviewKnowledgeSchemaResponse {
-  const steps = previewWorkspaceSchemaSteps(input);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-  }
+  input: Omit<WorkspaceSchemaPreviewInput, 'readNativeBackendHandoff'>
+): Promise<PreviewKnowledgeSchemaResponse> {
+  return withWorkerContextHandoffs(input.dataRoot, (readNativeBackendHandoff) =>
+    previewWorkspaceSchemaSteps({ ...input, readNativeBackendHandoff })
+  );
 }
 
 /** Shares complete owner contributions with native preparation, with no SQL cut across a yield. */

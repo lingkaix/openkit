@@ -29,11 +29,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
-use crate::epoch_coordinator::EpochCoordinator;
-use crate::openshell_client::tests::{
+use crate::epoch_runtime::EpochCoordinator;
+use crate::epoch_runtime::tests::{
     CreateGatewayFixture, create_gateway_fixture_for, on_create_fixture_stack,
 };
-use crate::persistent_volume::tests::{stored_layout, test_store};
+use crate::durable_store::tests::{stored_layout, test_store};
+
+#[cfg(target_os = "linux")]
+#[path = "host_u3_session_tests.rs"]
+mod host_u3_session_tests;
 
 const ADMIT: &str = "/api/nanohost/transport/session/admit";
 const READINESS: &str = "/api/nanohost/transport/session/readiness";
@@ -85,6 +89,22 @@ async fn create_gateway_fixture(
     create_gateway_fixture_for(case, LOCATOR, Some((INCARNATION, EPOCH))).await
 }
 
+/// Real failed Create followed by a Stop with no earlier deletion receipt.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reconnect_fixture(
+    receipts: &Path,
+    root: &Path,
+) -> (EpochCoordinator, CreateGatewayFixture, Value) {
+    let (client, gateway) = create_gateway_fixture("invalid-argument").await;
+    let mut coordinator = witness_coordinator(receipts, root);
+    coordinator.fixture_empty_stop_daemon(root);
+    coordinator.fixture_image_probe("/usr/bin/true".into());
+    coordinator.fixture_gateway(client);
+    let (_, body) = command(&create_input(1, fixture_storage(&coordinator, 1)));
+    let object = sandbox_object(body, coordinator.physical_epoch());
+    (coordinator, gateway, object)
+}
+
 /// Starts the production outer-session loop for one witness Host run.
 ///
 /// Fixture contract for the builder: the Host of this run uses the receipt store at
@@ -93,7 +113,7 @@ async fn create_gateway_fixture(
 /// reaches Core.
 fn witness_host(receipts: &Path, root: &Path, url: &str, coordinator: EpochCoordinator) -> Host {
     let inputs = crate::tests::loopback_session_inputs(root, url);
-    let store = crate::receipt_store::ReceiptStore::open(
+    let store = crate::exec_core::ReceiptStore::open(
         receipts,
         &root.join("unused-receipt-volume-root"),
         &inputs.rebuild_marker,
@@ -103,12 +123,12 @@ fn witness_host(receipts: &Path, root: &Path, url: &str, coordinator: EpochCoord
     Host {
         future: Some(Box::pin(async move {
             let store = store.map_err(|_| "nanohost receipt store unavailable")?;
-            super::run_sessions(
+            crate::run_sessions(
                 inputs,
                 coordinator,
                 store,
                 None,
-                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+                tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
             )
             .await
         })),
@@ -264,6 +284,17 @@ fn policy_refused_storage(storage_ref: &str, generation: u64) -> Value {
     })
 }
 
+/// Pass policy and admission, then refuse a mismatched layout before storage mutation.
+fn layout_refused_storage(storage_ref: &str) -> Value {
+    json!({
+        "storageRef": storage_ref,
+        "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+        "attachmentGeneration": 1,
+        "layoutDigest": format!("sha256:{}", "d".repeat(64)),
+        "targets": [{"target": "/workspace", "volumeRef": format!("{storage_ref}-volume")}],
+    })
+}
+
 /// Valid secret-free `credentialBindings` intent that passes `parse_bindings` before
 /// `prepare_storage` and then fails `prepare_credentials` in the unprivileged fixture.
 fn valid_credential_bindings() -> Value {
@@ -313,7 +344,7 @@ fn assert_filesystem_capacity_positive(path: &Path) {
 fn preseed_32_escaped_max_targets(
     volumes: &Path,
     storage_ref: &str,
-) -> (crate::persistent_volume::ImageStorageLayout, Value) {
+) -> (crate::durable_store::ImageStorageLayout, Value) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let mut pairs = Vec::with_capacity(32);
@@ -434,6 +465,9 @@ pub(crate) enum Reply {
     /// Delay one exchange ACK without blocking other HTTP/2 streams.
     Held(tokio::sync::oneshot::Receiver<()>, Value),
 
+    /// Keep this stream open without replying. Other streams can still progress.
+    Pending,
+    Reset,
     /// Closes the physical connection without an answer: the response is lost.
     Close,
 }
@@ -447,6 +481,14 @@ pub(crate) struct CorePeer {
     seen: Arc<Mutex<Vec<Seen>>>,
     pub(crate) version: tokio::sync::watch::Receiver<usize>,
     accept: tokio::task::JoinHandle<()>,
+    first_connection: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
+    // Count physical dials, not just requests which got as far as admission.
+    dials: Arc<Mutex<Vec<AcceptedDial>>>,
+}
+
+struct AcceptedDial {
+    connection: tokio::task::AbortHandle,
+    commits_returned: usize,
 }
 
 impl CorePeer {
@@ -459,6 +501,29 @@ impl CorePeer {
     /// Reopens the peer without lowering the durable connection generation.
     async fn start_after(
         previous_generation: usize,
+        mut script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::start_scripted(previous_generation, move |request, prior| {
+            if request.path == READINESS {
+                Reply::Status(204)
+            } else {
+                script(request, prior)
+            }
+        })
+        .await
+    }
+
+    /// Keep real admission but let the test choose the readiness response too.
+    async fn start_scripted(
+        previous_generation: usize,
+        script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::listen(previous_generation, false, script).await
+    }
+
+    async fn listen(
+        previous_generation: usize,
+        single: bool,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -468,11 +533,16 @@ impl CorePeer {
         let changed = Arc::new(changed);
         let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Box::new(script)));
         let log = seen.clone();
+        let first_connection = Arc::new(std::sync::OnceLock::new());
+        let first = first_connection.clone();
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let accepted = dials.clone();
         let accept = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             let mut index = 0;
             while let Ok((socket, _)) = listener.accept().await {
-                connections.spawn(serve_connection(
+                let commits_returned = crate::exec_core::test_points::readiness_commit_return_count();
+                let task = connections.spawn(serve_connection(
                     socket,
                     index,
                     previous_generation + index + 1,
@@ -480,6 +550,17 @@ impl CorePeer {
                     changed.clone(),
                     script.clone(),
                 ));
+                accepted.lock().unwrap().push(AcceptedDial {
+                    connection: task.clone(),
+                    commits_returned,
+                });
+                if index == 0 {
+                    first.set(task).unwrap();
+                }
+                // Do not let a successor ACK overwrite the generation under test.
+                if single {
+                    std::future::pending::<()>().await;
+                }
                 index += 1;
             }
         });
@@ -488,6 +569,8 @@ impl CorePeer {
             seen,
             version,
             accept,
+            first_connection,
+            dials,
         }
     }
 
@@ -513,10 +596,10 @@ async fn serve_connection(
     let mut builder = h2::server::Builder::new();
     builder
         .initial_connection_window_size(
-            crate::sandbox_bridge::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
+            crate::contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
         )
-        .initial_window_size(crate::sandbox_bridge::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
-        .max_send_buffer_size(crate::sandbox_bridge::PER_STREAM_RECEIVE_WINDOW_BYTES);
+        .initial_window_size(crate::contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
+        .max_send_buffer_size(crate::contract::PER_STREAM_RECEIVE_WINDOW_BYTES);
     let Ok(mut connection) = builder.handshake(socket).await else {
         return;
     };
@@ -555,8 +638,6 @@ async fn serve_connection(
                             "mayCarryWork": true,
                             "role": "authoritative"
                         }))
-                    } else if path == READINESS {
-                        Reply::Status(204)
                     } else {
                         let previous = log.lock().unwrap().clone();
                         let mut script = script.lock().unwrap();
@@ -565,6 +646,11 @@ async fn serve_connection(
                     log.lock().unwrap().push(seen);
                     changed.send_modify(|version| *version += 1);
                 let (status, payload) = match reply {
+                    Reply::Pending => std::future::pending().await,
+                    Reply::Reset => {
+                        respond.send_reset(h2::Reason::CANCEL);
+                        return false;
+                    }
                     Reply::Close => return true,
                     Reply::Status(status) => (status, None),
                     Reply::Json(body) => (200, Some(body)),
@@ -578,8 +664,8 @@ async fn serve_connection(
                     let mut response = http::Response::builder().status(status);
                     if path == ADMIT {
                         response = response.header(
-                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                            crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                            crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
                         );
                     }
 
@@ -601,7 +687,173 @@ async fn serve_connection(
     }
 }
 
-type HostFuture = Pin<Box<dyn Future<Output = Result<(), super::NanoHostRunFailure>>>>;
+type HostFuture = Pin<Box<dyn Future<Output = Result<(), crate::NanoHostRunFailure>>>>;
+
+/// Hold the first connection's work after its first exchange. The next
+/// connection must keep both an in-flight route and a fresh route.
+#[tokio::test]
+async fn r2_delayed_route_bind_preserves_successor() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, root};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const ROUTE: &str = "/worker-control/heartbeat";
+    let dir = root("late-route");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let epoch = coordinator.physical_epoch().to_owned();
+    let projection = coordinator.outer_route_projection();
+    let (ack, first) = oneshot::channel();
+    let (respond, active) = oneshot::channel();
+    let mut first = Some(first);
+    let mut active = Some(active);
+    let mut peer = CorePeer::start(move |seen, _| {
+        if seen.path == ROUTE {
+            return match active.take() {
+                Some(gate) => Reply::Held(gate, json!({})),
+                None => Reply::Status(204),
+            };
+        }
+        let answer = exchange(seen, 1, &[]);
+        match (first.take(), answer) {
+            (Some(gate), Reply::Json(body)) => Reply::Held(gate, body),
+            (_, answer) => answer,
+        }
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let initial = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 0 && e.path == EXCHANGE)
+        })
+        .await;
+    assert!(matches!(initial, Waited::Met), "missing first exchange");
+
+    // Pause the worker that receives the next spawn. The live connection
+    // and the Host future continue to run on the original runtime.
+    let (ready, worker) = oneshot::channel();
+    let (resume, start) = oneshot::channel();
+    let delayed = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        ready.send(runtime.handle().clone()).unwrap();
+        if start.blocking_recv().is_ok() {
+            runtime.block_on(async {
+                timeout(LIMIT, async {
+                    while runtime.metrics().num_alive_tasks() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("first connection work did not end");
+            });
+        }
+    });
+    let worker = worker.await.unwrap();
+    ack.send(()).unwrap();
+    timeout(
+        LIMIT,
+        std::future::poll_fn(|cx| {
+            let _entered = worker.enter();
+            assert!(host.future.as_mut().unwrap().as_mut().poll(cx).is_pending());
+            if worker.metrics().num_alive_tasks() > 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("no work after first exchange");
+    peer.first_connection.get().unwrap().abort();
+    // The first exchange precedes the bind. The second proves that the
+    // successor is already serving before the delayed work resumes.
+    let successor = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter()
+                .filter(|e| e.connection == 1 && e.path == EXCHANGE)
+                .count() >= 2
+        })
+        .await;
+    assert!(matches!(successor, Waited::Met), "successor did not start serving");
+    let log = peer.seen();
+    for connection in 0..=1 {
+        let exchange = log
+            .iter()
+            .find(|e| e.connection == connection && e.path == EXCHANGE)
+            .unwrap();
+        assert_eq!(exchange.body["session"]["physicalEpoch"], epoch);
+        assert_eq!(
+            exchange.body["session"]["connectionGeneration"],
+            connection + 1
+        );
+    }
+
+    let (client, server) = tokio::io::duplex(65536);
+    let bridge = tokio::spawn(async move {
+        let mut h2 = h2::server::handshake(server).await.unwrap();
+        while let Some(Ok((request, reply))) = h2.accept().await {
+            let projection = projection.clone();
+            tokio::spawn(async move {
+                projection
+                    .forward(
+                        crate::contract::RouteFamily::WorkerControl,
+                        request,
+                        reply,
+                        "integration",
+                        "sandbox",
+                    )
+                    .await
+            });
+        }
+    });
+    let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let request = || {
+        http::Request::post(format!("http://nested{ROUTE}"))
+            .body(())
+            .unwrap()
+    };
+    let (pending, _) = client.send_request(request(), true).unwrap();
+    let in_flight = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 1 && e.path == ROUTE)
+        })
+        .await;
+    assert!(
+        matches!(in_flight, Waited::Met),
+        "first route did not reach the successor"
+    );
+    resume.send(()).unwrap();
+    delayed.await.unwrap();
+    let _ = respond.send(());
+    let (pending, fresh) = timeout(LIMIT, async {
+        let mut client = client.ready().await.unwrap();
+        let (fresh, _) = client.send_request(request(), true).unwrap();
+        tokio::join!(pending, fresh)
+    })
+    .await
+    .expect("heartbeat responses");
+    let routes: Vec<_> = peer
+        .seen()
+        .into_iter()
+        .filter(|e| e.path == ROUTE)
+        .map(|e| e.connection)
+        .collect();
+    connection.abort();
+    bridge.abort();
+    assert_eq!(
+        (
+            pending.map(|r| r.status().as_u16()).ok(),
+            fresh.map(|r| r.status().as_u16()).ok(),
+            routes,
+        ),
+        (Some(200), Some(204), vec![1, 1]),
+        "delayed first bind fenced or replaced the successor"
+    );
+}
 
 /// One running witness Host; `ended` holds its terminal outcome once observed.
 struct Host {
@@ -881,7 +1133,7 @@ fn shared<T>(value: T) -> Shared<T> {
 #[test]
 fn host_transport_revision_is_five() {
     assert_eq!(
-        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+        crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
         "5"
     );
 }
@@ -1141,10 +1393,10 @@ fn lost_create_desired_response_reconnects_before_any_effect() {
     });
 }
 
-/// W5 and closure item 4: every definite Create failure at a Rust producer site settles
-/// `effect_failed` with the `storageEvidence` that physical Volume inspection supports,
-/// and the Epoch stays up. Design Section 1 row 18 fixes `not_touched` for a pure
-/// pre-`prepare_storage` policy refusal; row 19 rules (a) to (d) decide every
+/// W5 and closure item 4: an admitted definite Create failure settles with the
+/// storage evidence that physical Volume inspection supports. The Epoch stays up.
+/// D6/B10: a pre-admission policy refusal reports not_touched without a receipt.
+/// Design Section 1 row 19 rules (a) to (d) decide every
 /// `prepare_storage` refusal and `CreateCleanupProved` by inspection. A lookup error other
 /// than ENOENT (EACCES here, for the whole "every other error" class) never reads as
 /// `missing` and keeps all bytes, while a genuinely absent G=1 association through the
@@ -1200,16 +1452,9 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             command(&create_input(1, policy_refused_storage("storage-fresh", 1)))
                         }
                         // A pre-mutation `prepare_storage` refusal (layout digest) for an absent G=1.
-                        "absent-control" => command(&create_input(
-                            1,
-                            json!({
-                                "storageRef": "storage-fresh",
-                                "scopeDigest": format!("sha256:{}", "b".repeat(64)),
-                                "attachmentGeneration": 1,
-                                "layoutDigest": format!("sha256:{}", "d".repeat(64)),
-                                "targets": [{"target": "/workspace", "volumeRef": "storage-fresh-volume"}],
-                            }),
-                        )),
+                        "absent-control" => {
+                            command(&create_input(1, layout_refused_storage("storage-fresh")))
+                        }
                         // Valid first attachments whose purge-marker or association lookups fail or find an incomplete association.
                         "lookup-error" | "missing-metadata-in-association" => {
                             command(&create_input(
@@ -1314,12 +1559,29 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         let mut active: Option<Value> = None;
                         let mut revision = 0;
                         move |seen, _| {
+                            // Only prior-available has a second Create. T10 retains the
+                            // writer: withdraw the first Sandbox (T17) and wait for T20.
                             if !commands.is_empty()
-                                && active.as_ref().is_none_or(|previous| {
-                                    settled(seen, previous["id"].as_str().unwrap()).is_some()
-                                })
+                                && let Some(prior) = active.as_mut()
                             {
-                                let body = commands.pop_front().unwrap();
+                                let observed = status(seen, prior["id"].as_str().unwrap());
+                                if prior["want"] == "run"
+                                    && observed.is_some_and(|s| s["phase"] == "failed")
+                                {
+                                    prior["want"] = json!("absent");
+                                    revision += 1;
+                                }
+                                if prior["want"] != "absent"
+                                    || !observed.is_some_and(|s| {
+                                        s["phase"] == "absent"
+                                            && s["proof"]["kind"] == "exact_stop"
+                                            && s["proof"]["incarnationId"] == prior["id"]
+                                    })
+                                {
+                                    return exchange(seen, revision, active.as_slice());
+                                }
+                            }
+                            if let Some(body) = commands.pop_front() {
                                 revision += 1;
                                 if commands.is_empty()
                                     && let Some((path, mode, _)) = &fault
@@ -1396,10 +1658,18 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         expected_creates,
                         "{case}: provider Create count"
                     );
-                    assert!(
-                        receipts.join(format!("{q}.json")).is_file(),
-                        "{case}: settled receipt retained until ACK"
-                    );
+                    let record = receipts.join(format!("{q}.json"));
+                    if case == "policy-refusal-fresh" {
+                        // D6 / Delta 1 D10: admission never committed, so there is no key to settle.
+                        let failed = seen.iter().find_map(|s| settled(s, INCARNATION)).unwrap();
+                        assert_eq!(failed["phase"], "failed");
+                        assert_eq!(failed["residue"], "none");
+                        assert_eq!(failed["detail"]["createRequestId"], q);
+                        assert!(!record.try_exists().unwrap(), "gate refusal wrote a receipt");
+                        assert!(!receipts.join(format!(".{q}.tmp")).try_exists().unwrap());
+                    } else {
+                        assert!(record.is_file(), "{case}: settled receipt retained until ACK");
+                    }
                     let store = test_store(&volumes);
                     match case {
                         "policy-refusal-fresh" | "absent-control" => {
@@ -1426,7 +1696,7 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             );
                             assert_eq!(
                                 result["outcomeDigest"],
-                                crate::receipt_store::outcome_digest(&json!({
+                                crate::exec_core::outcome_digest(&json!({
                                     "failureCode": "effect_failed",
                                     "storageEvidence": {
                                         "kind": "prior_available",
@@ -1482,8 +1752,8 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
 
 /// W8: an admitted Create whose provider outcome stays unproved leaves `outcome: null` on
 /// disk and exits the Epoch; after restart that Q reports `admitted` and never runs again.
-/// A staged `.<Q>.tmp` without `<Q>.json` and a corrupt `<Q>.json` report `unknown` and
-/// never authorize replay. A missing `.store-identity.json` on an existing Host fails
+/// A staged `.<Q>.tmp` without `<Q>.json` and a corrupt `<Q>.json` read as `unknown`.
+/// B1 keeps the Run queued. A missing `.store-identity.json` on an existing Host fails
 /// closed before readiness.
 #[test]
 fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
@@ -1562,6 +1832,14 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                         _ => {}
                     }
 
+                    let staged = receipts.join(format!(".{q}.tmp"));
+                    let uncertain = match case {
+                        "staged-tmp" => Some(&staged),
+                        "corrupt-receipt" => Some(&receipt),
+                        _ => None,
+                    };
+                    let retained = uncertain.map(|path| (path, std::fs::read(path).unwrap()));
+
                     // Restart: a fresh coordinator over the same retained receipts.
                     let second = root.run(2);
                     let (client, gateway) =
@@ -1569,14 +1847,21 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                     let mut coordinator = witness_coordinator(&receipts, &second);
                     coordinator.fixture_gateway(client);
                     coordinator.fixture_successor_epoch();
-                    let object = sandbox_object(body, &epoch);
+                    let successor = coordinator.physical_epoch().to_owned();
+                    let object = sandbox_object(body.clone(), &epoch);
                     let mut peer =
                         CorePeer::start(move |s, _| exchange(s, 1, std::slice::from_ref(&object)))
                             .await;
                     let mut host = witness_host(&receipts, &second, &peer.url, coordinator);
                     let waited = host
                         .wait(&mut peer, Duration::from_secs(20), |log| {
-                            log.iter().any(|s| settled(s, INCARNATION).is_some())
+                            log.iter().any(|s| {
+                                if retained.is_some() {
+                                    status(s, INCARNATION).is_some()
+                                } else {
+                                    settled(s, INCARNATION).is_some()
+                                }
+                            })
                         })
                         .await;
                     let seen = peer.seen();
@@ -1593,6 +1878,50 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                             "a missing store identity on an existing Host must fail closed before readiness: {}",
                             describe(&waited)
                         );
+                    } else if let Some((path, before)) = retained {
+                        assert!(matches!(waited, Waited::Met), "{case}: {}", describe(&waited));
+                        let queued = seen.iter().find_map(|s| status(s, INCARNATION)).unwrap();
+                        assert_eq!(queued["phase"], "queued", "{case}: {queued}");
+                        assert_eq!(queued["waitsFor"], json!(["receipt_index"]));
+                        assert_ne!(successor, epoch);
+                        assert_eq!(std::fs::read(path).unwrap(), before);
+                        assert_eq!(receipt.exists(), case == "corrupt-receipt");
+                        assert_eq!(staged.exists(), case == "staged-tmp");
+
+                        // No prior-Epoch worker runs for an uncertain name. Reopen the same
+                        // store after the Host releases its lock and check both read paths.
+                        host.kill();
+                        let inputs = crate::tests::loopback_session_inputs(&root.run(3), &peer.url);
+                        let store = tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                match ReceiptStore::open(
+                                    &receipts,
+                                    &second.join("unused-receipt-volume-root"),
+                                    &inputs.rebuild_marker,
+                                    &inputs.selection_context,
+                                    &successor,
+                                ) {
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        tokio::task::yield_now().await;
+                                    }
+                                    result => break result.unwrap(),
+                                }
+                            }
+                        })
+                        .await
+                        .expect("receipt writer did not release the store lock");
+                        let store = SharedReceiptStore::try_new(store).unwrap();
+                        let key = ReceiptStore::create_key(
+                            q.clone(),
+                            body["leaseId"].as_str().unwrap().into(),
+                            body["sandboxId"].as_str().unwrap().into(),
+                            body["incarnationId"].as_str().unwrap().into(),
+                            body["storage"]["storageRef"].as_str().unwrap().into(),
+                            body["storage"]["attachmentGeneration"].as_u64().unwrap(),
+                        );
+                        assert_eq!(store.lookup_receipt(&q).0, "unknown");
+                        assert!(store.snapshot().readback(&key).is_err());
+                        assert_eq!(std::fs::read(path).unwrap(), before);
                     } else {
                         let failed = seen
                             .iter()
@@ -1605,18 +1934,7 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                         assert_eq!(entry["createRequestId"], q);
                         assert_eq!(entry["originPhysicalEpoch"], epoch);
                         assert_ne!(entry["receiptPhysicalEpoch"], epoch);
-                        let expected = if case == "unproved-provider-fault" {
-                            "admitted"
-                        } else {
-                            "unknown"
-                        };
-                        assert_eq!(entry["receiptStatus"], expected, "{case}: {entry}");
-                        if case != "unproved-provider-fault" {
-                            assert!(
-                                !receipt.exists() || case == "corrupt-receipt",
-                                "{case}: a replay recreated `<Q>.json`"
-                            );
-                        }
+                        assert_eq!(entry["receiptStatus"], "admitted", "{case}: {entry}");
                     }
                     host.kill();
                     gateway.peer.abort();
@@ -1757,78 +2075,293 @@ fn assert_epoch_fenced(waited: &Waited, run: &Path) {
     assert!(run.join("fence-started").is_file());
 }
 
-// The kernel does not ask for another Stop after a definite residue-free
-// rejection. Drive the public executor action boundary for historical re-proof
-// and replay. Unlike a fabricated receipt, this runs both owners on real files.
-use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
-use crate::object_contract::HostObjectKind;
-use crate::object_executors::ObjectExecutorRuntime;
+// A residue-free rejection leaves no automatic Stop. For historical re-proof and replay,
+// drive a fresh control owner over the same real receipts, not a fabricated settlement.
+use crate::SessionControlLoop;
+use crate::exec_core::AttemptExitNotice;
+use crate::exec_core::{Clock, SystemClock};
+use crate::exec_core::{
+    AttemptGrant, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns, ControlAction,
+    ControlEvent, PublicationDecision, PublicationProposal, SandboxFacts, SandboxStorageTuple,
+};
+use crate::exec_core::ExecutorOutcome;
+use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
+use crate::contract::{
+    FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
+};
+use crate::exec_core::{ReceiptStore, SharedReceiptStore};
+use crate::workers::OwnerControlBridge;
 
-pub(crate) fn executors(
-    root: &Path,
-    receipts: &Path,
-    coordinator: EpochCoordinator,
-) -> ObjectExecutorRuntime {
-    let inputs = crate::tests::loopback_session_inputs(root, "http://127.0.0.1:1");
-    let epoch = coordinator.physical_epoch().to_owned();
-    let store = crate::receipt_store::ReceiptStore::open(
-        receipts,
-        &root.join("unused-receipt-volume-root"),
-        &inputs.rebuild_marker,
-        &inputs.selection_context,
-        &epoch,
-    )
-    .unwrap();
-    let staging = coordinator.file_staging_root().to_owned();
-    ObjectExecutorRuntime::new(
-        coordinator.image_executor_handle(),
-        Arc::new(tokio::sync::Mutex::new(coordinator)),
-        Arc::new(tokio::sync::Mutex::new(store)),
-        epoch,
-        staging,
-    )
+pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> SessionControlLoop {
+    let receipts = SharedReceiptStore::try_new(store).unwrap();
+    session_with_store(host, receipts)
 }
 
-async fn execute(
-    runtime: &mut ObjectExecutorRuntime,
-    object: &Value,
-    stop: bool,
-) -> ExecutorOutcome {
-    let id = object["id"].as_str().unwrap().to_owned();
-    let spec = object["spec"].clone();
-    let kind = HostObjectKind::Sandbox;
-    let action = if stop {
-        KernelAction::StopObject {
-            id: id.clone(),
-            kind,
-            spec,
-            attempt: 1,
-            deadline_ms: 120_000,
-        }
+pub(crate) fn session_with_store(host: &EpochCoordinator, receipts: SharedReceiptStore) -> SessionControlLoop {
+    let (bridge, rx) = OwnerControlBridge::channel();
+    let deps = crate::workers::build_sandbox_worker_deps(&host, receipts.clone(), bridge.clone(), crate::epoch_runtime::StandingResourceVault::new());
+    let mut session = SessionControlLoop::new(
+        2, bridge, rx, deps, crate::RootWorkerPorts::from_coordinator(host), receipts, Arc::new(SystemClock::new()),
+    );
+    session.control.step(ControlEvent::SessionConnected {
+        physical_epoch: host.physical_epoch().to_owned(),
+        connection_generation: 1,
+        receipt_store_id: session.shared_receipts.instance_id().unwrap(),
+    }, session.clock.now());
+    session.control.step(ControlEvent::ReadinessUpdated { ready: true }, session.clock.now());
+    session
+}
+
+pub(crate) fn open_session(
+    root: &Path, receipts: &Path, host: &EpochCoordinator,
+) -> SessionControlLoop {
+    let inputs = crate::tests::loopback_session_inputs(root, "http://127.0.0.1:1");
+    let store = ReceiptStore::open(
+        receipts, &root.join("unused-receipt-volume-root"), &inputs.rebuild_marker,
+        &inputs.selection_context, host.physical_epoch(),
+    ).unwrap();
+    test_session(host, store)
+}
+
+// Use the production scheduler to mint identities. The reducer witnesses also run a
+// separate Scenario with their own review times; no worker receives a forged key.
+pub(crate) fn desired(
+    session: &mut SessionControlLoop, object: HostDesiredObject, now: std::time::Instant,
+) -> Vec<ControlAction> {
+    let revision = session.control.snapshot_inventory(session.clock.now_ms()).unwrap().applied_revision + 1;
+    let desired = HostDesiredSet {
+        schema_version: 1,
+        session: HostSessionRef {
+            physical_epoch: session.worker_env.physical_epoch.clone(), connection_generation: 1,
+        },
+        revision,
+        objects: vec![object],
+    };
+    let canonical_bytes = crate::contract::canonical_json_string(&json!(desired));
+    session.control.step(ControlEvent::DesiredReceived {
+        desired, canonical_bytes, core_remaining_ms: BTreeMap::new(),
+    }, now)
+}
+
+pub(crate) fn admit(
+    session: &mut SessionControlLoop, object: HostDesiredObject,
+) -> (AttemptGrant, AttemptLoans) {
+    let id = object.id.clone();
+    let now = session.clock.now();
+    let actions = desired(session, object, now);
+    actions.into_iter().find_map(|a| match a {
+        ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => Some((grant, loans)),
+        _ => None,
+    }).unwrap_or_else(|| panic!("no admission for {id}"))
+}
+
+pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
+    SandboxFacts {
+        incarnation_id: INCARNATION.into(), sandbox_id: SANDBOX.into(),
+        sandbox_binding_ref: format!("binding-{SANDBOX}"),
+        sandbox_integration_binding_ref: INCARNATION.into(),
+        origin_physical_epoch: EPOCH.into(), native_id: Some(native_id),
+        storage: SandboxStorageTuple {
+            storage_ref: "storage-one".into(), attachment_generation: 1,
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            layout_digest: stored_layout().layout_digest(),
+        },
+        credential_view_custody: None, bridge_open: false, static_provider_names: Vec::new(),
+        standing_services: Vec::new(), cleanup_facts: None,
+    }
+}
+
+// Publish only the fixture's already admitted writer, never a production Create result.
+pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
+    let (grant, _) = admit(session, crate::boundary_tests::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run));
+    join_fixture_create(session, grant.key, json!({"state":"created"}), Some(collection_facts(native_id)));
+    assert!(session.control.has_live_sandbox_named(LOCATOR));
+}
+
+// These fixtures stand in for the worker. Deliver its facts and joined exit separately.
+pub(crate) fn join_fixture_create(
+    session: &mut SessionControlLoop, key: crate::exec_core::AttemptKey,
+    facts: Value, sandbox_facts: Option<SandboxFacts>,
+) {
+    let exec = session.control.kernel_exec_id_for(&key).unwrap();
+    if let Some(facts) = sandbox_facts {
+        let proposal = PublicationProposal::NewSandboxFacts {
+            sandbox_id: facts.sandbox_id.clone(), facts, carrier: None,
+        };
+        assert_eq!(session.control.publish(key.clone(), proposal, session.clock.now()),
+            PublicationDecision::Accepted);
+    }
+    let attached = session.control.publish(key.clone(),
+        PublicationProposal::TransitionRunning { facts }, session.clock.now());
+    assert_eq!(attached, PublicationDecision::Accepted, "facts must not schedule work");
+    assert_eq!(session.control.kernel_exec_id_for(&key), Some(exec));
+    assert_eq!(session.control.running_attempt_key(&key.object_id), None);
+    session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
+        AttemptReturns::default(), AttemptResidue::None, None)), session.clock.now());
+    assert_eq!(session.control.kernel_exec_id_for(&key), None);
+    assert_eq!(session.control.running_attempt_key(&key.object_id).as_ref(), Some(&key));
+}
+
+// Preserve only what the observer needs. The worker receives the one grant.
+pub(crate) struct DispatchedAttempt {
+    pub key: crate::exec_core::AttemptKey,
+    pub kind: HostObjectKind,
+    pub op: AttemptOp,
+    pub spec: Value,
+    pub deadline_at: std::time::Instant,
+    pub ctx: crate::exec_core::ExecCtx,
+    pub budget_ms: u64,
+}
+
+impl From<&AttemptGrant> for DispatchedAttempt {
+    fn from(grant: &AttemptGrant) -> Self {
+        Self {key: grant.key.clone(), kind: grant.kind, op: grant.op, spec: grant.spec.clone(),
+            deadline_at: grant.deadline_at, ctx: grant.ctx.clone(), budget_ms: grant.budget.effective_budget_ms()}
+    }
+}
+
+pub(crate) fn start(
+    session: &mut SessionControlLoop, action: Dispatch, authority: Option<&str>,
+    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+) -> DispatchedAttempt {
+    let Dispatch::StartObject { id, kind, spec, attempt, .. } = action else {
+        panic!("expected a start");
+    };
+    let (grant, loans) = admit(session, HostDesiredObject { id, kind, spec, want: HostObjectWant::Run });
+    assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    let observed = DispatchedAttempt::from(&grant);
+    let spawn = ControlAction::SpawnAttempt { grant, loans };
+    let sender = sender.cloned().map(crate::epoch_runtime::SessionSender::for_test);
+    assert!(session.apply_control_actions(vec![spawn], authority, sender.as_ref()).is_ok());
+    observed
+}
+
+// Standalone Stop witnesses start after an earlier physical Create. Recover through T17,
+// retaining the original release deadline even when the reducer has already spent part of it.
+pub(crate) fn grant_stop(session: &mut SessionControlLoop, action: Dispatch) -> (AttemptGrant, AttemptLoans) {
+    let Dispatch::StopObject { id, kind, spec, attempt, deadline_ms } = action else {
+        panic!("expected a Stop");
+    };
+    let mut object = HostDesiredObject { id: id.clone(), kind, spec, want: HostObjectWant::Run };
+    let status = session.control.snapshot_inventory(session.clock.now_ms()).unwrap();
+    if !status.objects.iter().any(|s| json!(s)["id"] == id) {
+        let (create, _) = admit(session, object.clone());
+        session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(create.key,
+            ExecutorOutcome::Failed { cause: "prior create".into(), residue: FailureResidue::Present, detail: None },
+            AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
+    }
+    object.want = HostObjectWant::Absent;
+    let spent = Duration::from_millis(120_000u64.saturating_sub(deadline_ms));
+    let now = session.clock.now() - spent;
+    let actions = desired(session, object, now);
+    let (grant, loans) = actions.into_iter().find_map(|action| match action {
+        ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => Some((grant, loans)),
+        _ => None,
+    }).unwrap_or_else(|| panic!("no Stop grant for {id}: {:?}", status.objects));
+    assert_eq!(grant.op, AttemptOp::StopObject);
+    assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    (grant, loans)
+}
+
+pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> DispatchedAttempt {
+    let (grant, loans) = grant_stop(session, action);
+    let observed = DispatchedAttempt::from(&grant);
+    let spawn = ControlAction::SpawnAttempt { grant, loans };
+    assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());
+    observed
+}
+
+pub(crate) fn withdraw(session: &mut SessionControlLoop, grant: &DispatchedAttempt, action: Dispatch) {
+    assert!(matches!(action, Dispatch::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind));
+    if grant.op == AttemptOp::StopObject {
+        session.control.step(ControlEvent::Tick, grant.deadline_at);
     } else {
-        KernelAction::StartObject {
-            id: id.clone(),
-            kind,
-            spec,
-            attempt: 1,
-            deadline_ms: 300_000,
+        let now = session.clock.now();
+        desired(session, HostDesiredObject {
+            id: grant.key.object_id.clone(), kind: grant.kind, want: HostObjectWant::Absent, spec: grant.spec.clone(),
+        }, now);
+    }
+    assert!(grant.ctx.check().is_err(), "cancellation missed the active attempt");
+}
+
+// Drive owner replies while awaiting real worker exit. Observe the worker outcome even
+// when the Epoch fence suppresses its submission to Core.
+pub(crate) async fn next_exit(session: &mut SessionControlLoop) -> AttemptExitNotice {
+    loop {
+        tokio::select! {
+            biased;
+            Some(msg) = session.owner_rx.recv() => {
+                let _ = session.handle_owner_msg(msg, None, None);
+            }
+            exit = session.attempt_done_rx.recv() => return exit.expect("attempt exit channel closed"),
         }
+    }
+}
+
+// A second reducer may observe ordinary results. Only the live owner receives a Stop proof.
+pub(crate) fn effect_result(outcome: &ExecutorOutcome) -> ExecutorOutcome {
+    match outcome {
+        ExecutorOutcome::Succeeded { result } => ExecutorOutcome::Succeeded { result: result.clone() },
+        ExecutorOutcome::Failed { cause, residue, detail } => ExecutorOutcome::Failed {
+            cause: cause.clone(), residue: *residue, detail: detail.clone(),
+        },
+        ExecutorOutcome::Unknown { what, inspection, detail } => ExecutorOutcome::Unknown {
+            what: what.clone(), inspection: inspection.clone(), detail: detail.clone(),
+        },
+        ExecutorOutcome::Absent { .. } => panic!("expected a non-Stop effect, got {outcome:?}"),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StopObservation {
+    Absent(crate::contract::HostObjectAbsenceProof),
+    Other(ExecutorOutcome),
+}
+
+// Feed the independent reducer only a completion that matches a real owner grant.
+pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation {
+    let exit = next_exit(session).await;
+    let attempt = session.control.kernel_exec_id_for(exit.key()).expect("stale worker exit");
+    let event = Observation::ExecutorFinished {
+        id: exit.key().object_id.clone(), attempt, outcome: effect_result(exit.outcome()),
     };
-    runtime.dispatch_action(action, None, None);
-    let event = tokio::time::timeout(Duration::from_secs(20), runtime.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let KernelEvent::ExecutorFinished {
-        id: returned,
-        attempt: 1,
-        outcome,
-    } = event
-    else {
-        panic!("unexpected executor event {event:?}");
+    let _ = session.handle_attempt_exit(exit, None, None);
+    event
+}
+
+pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &Value) -> StopObservation {
+    let id = object["id"].as_str().unwrap().to_owned();
+    let grant = start_stop(session, Dispatch::StopObject {
+        id: id.clone(), kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 2,
+        deadline_ms: 120_000,
+    });
+    let exit = next_exit(session).await;
+    assert_eq!(exit.key(), &grant.key);
+    let outcome = match exit.outcome() {
+        ExecutorOutcome::Absent { proof } => StopObservation::Absent(proof.as_wire_proof().clone()),
+        other => StopObservation::Other(effect_result(other)),
     };
-    assert_eq!(returned, id);
+    let _ = session.handle_attempt_exit(exit, None, None);
     outcome
+}
+
+async fn execute_stop(session: &mut SessionControlLoop, object: &Value) -> StopObservation {
+    tokio::time::timeout(Duration::from_secs(20), historical_stop(session, object))
+        .await.expect("worker did not join")
+}
+
+async fn execute(session: &mut SessionControlLoop, object: &Value) -> ExecutorOutcome {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let id = object["id"].as_str().unwrap().to_owned();
+        let grant = start(session, Dispatch::StartObject {
+            id, kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 1, deadline_ms: 300_000,
+        }, None, None);
+        let exit = next_exit(session).await;
+        assert_eq!(exit.key(), &grant.key);
+        let outcome = effect_result(exit.outcome());
+        let _ = session.handle_attempt_exit(exit, None, None);
+        outcome
+    }).await.expect("worker did not join")
 }
 
 /// B6 R7/T12: after cancellation exec:image stays occupied until Docker has
@@ -1836,7 +2369,7 @@ async fn execute(
 #[test]
 fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
     use std::fs;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::time::timeout;
 
     witness(|| {
@@ -1845,13 +2378,11 @@ fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
             let run = root.run(1);
             let receipts = receipt_root(&root.0);
             let mut coordinator = witness_coordinator(&receipts, &run);
-            let archive = crate::image_acquisition::test_oci_archive(b"join-import");
-            let digest = crate::image_acquisition::oci_manifest_digest(&archive).unwrap();
+            let archive = crate::durable_store::test_oci_archive(b"join-import");
+            let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
             let tar = run.join("image.tar");
             fs::write(&tar, archive).unwrap();
-            coordinator
-                .image_executor_handle()
-                .image_store
+            coordinator.image_store_handle()
                 .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
                 .unwrap();
 
@@ -1864,11 +2395,9 @@ import os, socket, sys
 if sys.argv[-2:] == ["image", "load"]:
     assert sys.stdin.buffer.read()
     with socket.socket(socket.AF_UNIX) as gate:
-        gate.settimeout(10)
         gate.connect(os.path.join(os.path.dirname(__file__), "gate"))
         gate.sendall(b"L")
-        assert gate.recv(1) == b"R"
-        gate.sendall(b"D")
+        gate.recv(1)  # No voluntary exit during the join window.
 elif "--format" in sys.argv:
     print(sys.argv[-1])
 else:
@@ -1878,11 +2407,11 @@ else:
             .unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
             coordinator.fixture_image_probe(program);
-            let mut runtime = executors(&run, &receipts, coordinator);
+            let mut runtime = open_session(&run, &receipts, &coordinator);
             let id = "b6".repeat(32);
             let kind = HostObjectKind::Image;
-            runtime.dispatch_action(
-                KernelAction::StartObject {
+            let grant = start(&mut runtime,
+                Dispatch::StartObject {
                     id: id.clone(),
                     kind,
                     attempt: 1,
@@ -1894,38 +2423,51 @@ else:
             );
 
             let (mut gate, _) = tokio::select! {
-                event = runtime.recv() => panic!("import never started: {event:?}"),
+                event = completion(&mut runtime) => panic!("import never started: {event:?}"),
                 accepted = timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
             };
             assert_eq!(gate.read_u8().await.unwrap(), b'L');
-            runtime.dispatch_action(
-                KernelAction::CancelAttempt {
+            let pid = gate.peer_cred().unwrap().pid().unwrap();
+            let child = PathBuf::from(format!("/proc/{pid}"));
+            assert!(child.try_exists().unwrap());
+            let grace = Duration::from_millis(crate::contract::CANCEL_JOIN_GRACE_MS);
+            let deadline = tokio::time::Instant::now() + grace;
+            withdraw(&mut runtime, &grant,
+                Dispatch::CancelAttempt {
                     id: id.clone(),
                     kind,
                 },
-                None,
-                None,
             );
-            let early = timeout(Duration::from_secs(1), runtime.recv()).await;
-            gate.write_all(b"R").await.unwrap();
-            assert_eq!(gate.read_u8().await.unwrap(), b'D');
-            assert!(
-                early.is_err(),
-                "B6: image load still owned the backend at {early:?}"
-            );
-            let event = timeout(Duration::from_secs(5), runtime.recv())
+            // G8: keep the peer open. An exited but uncollected child still has a proc entry.
+            let event = tokio::time::timeout_at(deadline, completion(&mut runtime))
                 .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(event, KernelEvent::ExecutorFinished {
-            id: returned, attempt: 1, outcome: ExecutorOutcome::Failed { .. },
-        } if returned == id));
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "B6: load did not join within cancelJoinGraceMs; child still present: {}",
+                        child.try_exists().unwrap()
+                    )
+                });
+            assert!(
+                !child.try_exists().unwrap(),
+                "B6: final event before child collection"
+            );
+            assert!(tokio::time::Instant::now() <= deadline);
+            assert!(runtime.attempt_done_rx.try_recv().is_err(), "B6: duplicate final event");
+            // Stopping the child does not prove that the backend made no change.
+            assert!(matches!(
+                event,
+                Observation::ExecutorFinished {
+                    id: returned,
+                    attempt: 1,
+                    outcome: ExecutorOutcome::Unknown { .. },
+                } if returned == id
+            ));
         })
     });
 }
 
-async fn rejected(runtime: &mut ObjectExecutorRuntime, object: &Value) {
-    let outcome = execute(runtime, object, false).await;
+async fn rejected(runtime: &mut SessionControlLoop, object: &Value) {
+    let outcome = execute(runtime, object).await;
     let ExecutorOutcome::Failed {
         detail: Some(detail),
         ..
@@ -1937,9 +2479,9 @@ async fn rejected(runtime: &mut ObjectExecutorRuntime, object: &Value) {
     assert_eq!(detail["storageEvidence"]["kind"], "detached_available");
 }
 
-async fn exact_stop(runtime: &mut ObjectExecutorRuntime, object: &Value) -> Value {
-    let outcome = execute(runtime, object, true).await;
-    let ExecutorOutcome::Absent { proof } = outcome else {
+async fn exact_stop(runtime: &mut SessionControlLoop, object: &Value) -> Value {
+    let outcome = execute_stop(runtime, object).await;
+    let StopObservation::Absent(proof) = outcome else {
         panic!("no exact Stop proof: {outcome:?}");
     };
     serde_json::to_value(proof).unwrap()
@@ -1962,7 +2504,7 @@ fn rejected_create_replays_the_settled_stop_without_physical_io() {
             coordinator.fixture_gateway(client);
             let input = create_input(1, fixture_storage(&coordinator, 1));
             let object = sandbox_object(command(&input).1, EPOCH);
-            let mut runtime = executors(&run, &receipts, coordinator);
+            let mut runtime = open_session(&run, &receipts, &coordinator);
             rejected(&mut runtime, &object).await;
             let first = exact_stop(&mut runtime, &object).await;
             let first_calls = gateway.calls.lock().unwrap().clone();
@@ -1973,7 +2515,33 @@ fn rejected_create_replays_the_settled_stop_without_physical_io() {
                     .any(|(method, _)| method == "ListSandboxes")
             );
             assert!(first_docker_reads > 0);
-            let replay = exact_stop(&mut runtime, &object).await;
+            let mut reconnected = session_with_store(&coordinator, runtime.shared_receipts.clone());
+            // A settled Stop can complete directly from the driver index, without a grant.
+            let id = object["id"].as_str().unwrap().to_owned();
+            let (prior, _) = admit(&mut reconnected, HostDesiredObject {
+                id: id.clone(), kind: HostObjectKind::Sandbox,
+                want: HostObjectWant::Run, spec: object["spec"].clone(),
+            });
+            reconnected.control.step(ControlEvent::AttemptExited(
+                crate::exec_core::AttemptExitNotice::for_unit_test(
+                    prior.key, ExecutorOutcome::Failed {
+                        cause: "prior create".into(), residue: FailureResidue::Present, detail: None,
+                    }, AttemptReturns::default(), AttemptResidue::Present, None,
+                ),
+            ), reconnected.clock.now());
+            let now = reconnected.clock.now();
+            reconnected.drain_receipt_index_updates();
+            let actions = desired(&mut reconnected, HostDesiredObject {
+                id: id.clone(), kind: HostObjectKind::Sandbox,
+                want: HostObjectWant::Absent, spec: object["spec"].clone(),
+            }, now);
+            reconnected.apply_control_actions(actions, None, None).unwrap();
+            let inventory = reconnected.control.snapshot_inventory(reconnected.clock.now_ms()).unwrap();
+            let replay = inventory.objects.into_iter().find_map(|status| match status {
+                crate::contract::HostObjectStatus::Absent { id: observed, proof, .. }
+                    if observed == id => Some(serde_json::to_value(proof).unwrap()),
+                _ => None,
+            }).expect("settled Stop must replay without physical work");
             assert_eq!(first, replay);
             assert_eq!(replay["kind"], "exact_stop");
             assert_eq!(replay["sandboxId"], SANDBOX);
@@ -2008,12 +2576,12 @@ fn terminal_rejected_create_stop_requires_epoch_replacement() {
             coordinator.fixture_gateway(client);
             let input = create_input(1, fixture_storage(&coordinator, 1));
             let object = sandbox_object(command(&input).1, EPOCH);
-            let mut runtime = executors(&run, &receipts, coordinator);
+            let mut runtime = open_session(&run, &receipts, &coordinator);
             rejected(&mut runtime, &object).await;
-            let outcome = execute(&mut runtime, &object, true).await;
-            let ExecutorOutcome::Unknown {
+            let outcome = execute_stop(&mut runtime, &object).await;
+            let StopObservation::Other(ExecutorOutcome::Unknown {
                 what, inspection, ..
-            } = outcome
+            }) = outcome
             else {
                 panic!("conflicting re-proof must fence Stop: {outcome:?}");
             };
@@ -2034,6 +2602,13 @@ fn terminal_rejected_create_stop_requires_epoch_replacement() {
 /// nor a stale origin on a successor may invoke the provider.
 #[test]
 fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
+    fn available_storage(volumes: &Path) -> Vec<u8> {
+        let state = test_store(volumes).inspect("storage-one", 1);
+        assert_eq!(state["state"], "available");
+        // Compare the persisted association. Host free space can change during the exchange.
+        std::fs::read(fixture_metadata_file(volumes)).unwrap()
+    }
+
     witness(|| {
         Box::pin(async {
             let root = WitnessRoot::new("retired");
@@ -2049,13 +2624,17 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             let (q, body) = command(&input);
             let receipt = receipts.join(format!("{q}.json"));
             let object = sandbox_object(body, &epoch);
+            let before_late = std::sync::Arc::new(std::sync::OnceLock::new());
             let mut peer = CorePeer::start({
+                let before_late = before_late.clone();
+                let volumes = run.join("volumes");
                 let (object, receipt) = (object.clone(), receipt.clone());
                 let mut revision = 1;
                 move |s, _| {
                     if revision == 1 && settled(s, INCARNATION).is_some() {
                         revision = 2;
                     } else if revision == 2 && s.body["appliedRevision"] == 2 && !receipt.exists() {
+                        before_late.set(available_storage(&volumes)).unwrap();
                         revision = 3;
                     }
                     let mut entry = object.clone();
@@ -2072,8 +2651,14 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             })
             .await;
             let blocked = settled(&late, INCARNATION).unwrap();
-            assert_eq!(blocked["phase"], "unknown");
-            assert_eq!(blocked["what"], "sandbox Create admission refused");
+            // D6/B10: the retired key is refused before another admission or provider call.
+            assert_eq!(blocked["phase"], "failed");
+            assert_eq!(blocked["residue"], "none");
+            assert_eq!(blocked["cause"], "receipt_request_id_conflict");
+            assert_eq!(blocked["detail"]["requestId"], q);
+            // T01 rejects before worker admission. Check storage on disk.
+            let after_late = available_storage(&run.join("volumes"));
+            assert_eq!(before_late.get(), Some(&after_late));
             let identity: Value = serde_json::from_slice(
                 &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
             )
@@ -2248,43 +2833,101 @@ fn bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_fa
 /// An exact forget must not remove any of the other 128 unacknowledged receipts.
 #[test]
 fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
-    witness(|| {
-        Box::pin(async {
+    check_retained_receipts(Recovery::SameEpoch);
+}
+
+/// A successor can read the retained result, but cannot infer local absence from it.
+#[test]
+fn successor_epoch_forget_keeps_all_129_retained_receipts() {
+    check_retained_receipts(Recovery::Successor);
+}
+
+/// After Core reconciles the old object, the next full snapshot needs both slots.
+#[test]
+fn successor_omission_returns_the_prior_slot_and_volume() {
+    check_retained_receipts(Recovery::Reconciled);
+}
+
+enum Recovery {
+    SameEpoch,
+    Successor,
+    Reconciled,
+}
+
+fn retained_command(attempt: u64, volume: u64) -> (String, Value) {
+    // D6 requires an admitted request, so let the layout check refuse the operation.
+    let mut input = create_input(
+        attempt,
+        layout_refused_storage(&format!("storage-bulk-{volume}")),
+    );
+    let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
+    for field in ["incarnationId", "sandboxId", "backendSessionId"] {
+        input[field] = json!(id);
+    }
+    command(&input)
+}
+
+fn check_retained_receipts(recovery: Recovery) {
+    let successor_epoch = !matches!(recovery, Recovery::SameEpoch);
+    let reconcile = matches!(recovery, Recovery::Reconciled);
+    witness(move || {
+        Box::pin(async move {
             let root = WitnessRoot::new("retained");
             let receipts = receipt_root(&root.0);
             let run = root.run(1);
-            let mut runtime = executors(&run, &receipts, witness_coordinator(&receipts, &run));
+            let coordinator = witness_coordinator(&receipts, &run);
+            // Retain one store across the 129 requests, not 129 concurrent Sandbox claims.
+            let store = open_session(&run, &receipts, &coordinator).shared_receipts;
             let mut qs = Vec::new();
             let mut object = Value::Null;
             for attempt in 1..=129 {
-                let mut input = create_input(
-                    attempt,
-                    policy_refused_storage(&format!("storage-bulk-{attempt}"), 1),
-                );
-                let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
-                for field in ["incarnationId", "sandboxId", "backendSessionId"] {
-                    input[field] = json!(id);
-                }
-                let (q, body) = command(&input);
+                let (q, body) = retained_command(attempt, attempt);
                 object = sandbox_object(body, EPOCH);
-                let outcome = execute(&mut runtime, &object, false).await;
+                let mut runtime = session_with_store(&coordinator, store.clone());
+                let outcome = execute(&mut runtime, &object).await;
                 assert!(
                     matches!(outcome, ExecutorOutcome::Failed { .. }),
                     "{outcome:?}"
                 );
                 assert!(receipts.join(format!("{q}.json")).is_file());
+                let (status, record) = store.lookup_receipt(&q);
+                assert_eq!(status, "settled", "seed {attempt}");
+                let settled = json!(record.unwrap());
+                assert_eq!(settled["outcome"]["kind"], "effect_failed");
+                assert_eq!(settled["outcome"]["storageEvidence"]["kind"], "not_touched");
                 qs.push(q);
             }
-            drop(runtime);
+            drop(store);
             let last = qs.last().unwrap();
             let id = object["id"].as_str().unwrap().to_owned();
             let second = root.run(2);
             let mut coordinator = witness_coordinator(&receipts, &second);
-            coordinator.fixture_successor_epoch();
+            let _gateway = if successor_epoch {
+                coordinator.fixture_successor_epoch();
+                None
+            } else {
+                // Same-Epoch Forget must obtain a real Stop observation before retirement.
+                let name = crate::contract::sandbox_name(&id).unwrap();
+                let (client, gateway) =
+                    create_gateway_fixture_for("invalid-argument", &name, Some((&id, EPOCH))).await;
+                coordinator.fixture_gateway(client);
+                coordinator.fixture_empty_stop_daemon(&second);
+                Some(gateway)
+            };
+            // One replacement reuses the exact storage reference held by object 129.
+            let replacements = [(130, 130), (131, 129)].map(|(attempt, volume)| {
+                sandbox_object(retained_command(attempt, volume).1, coordinator.physical_epoch())
+            });
+            let send_replacements = shared(false);
             let mut peer = CorePeer::start({
+                let send_replacements = send_replacements.clone();
                 let id = id.clone();
+                let replacements = replacements.clone();
                 let mut revision = 1;
                 move |s, _| {
+                    if *send_replacements.lock().unwrap() {
+                        return exchange(s, 3, &replacements);
+                    }
                     if settled(s, &id).is_some() {
                         object["want"] = json!("forget");
                         revision = 2;
@@ -2295,24 +2938,67 @@ fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
             .await;
             let mut host = witness_host(&receipts, &second, &peer.url, coordinator);
             let readback = drive(&mut host, &mut peer, |s| settled(s, &id).is_some()).await;
-            let detail = &settled(&readback, &id).unwrap()["detail"];
-            assert_eq!(detail["receiptStatus"], "settled");
-            assert_eq!(detail["receiptRecord"]["requestId"], last.as_str());
-            drive(&mut host, &mut peer, |s| {
-                s.body["appliedRevision"] == 2
-                    && status(s, &id).is_none()
-                    && !receipts.join(format!("{last}.json")).exists()
-            })
-            .await;
-            assert!(
-                !receipts.join(format!("{last}.json")).exists(),
-                "the ACK must unlink receipt 129"
-            );
+            let recovered = settled(&readback, &id).unwrap();
+            let detail = &recovered["detail"];
+            if successor_epoch {
+                assert_eq!(detail["receiptStatus"], "settled");
+                assert_eq!(detail["receiptRecord"]["requestId"], last.as_str());
+                let held = drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 2
+                        && status(s, &id).is_some_and(|entry| entry["phase"] == "unknown")
+                })
+                .await;
+                let entry = status(&held, &id).expect("prior object retired without a proof");
+                assert_eq!(entry["phase"], "unknown");
+                assert_eq!(entry["inspection"], "epoch_replacement_required");
+                assert!(receipts.join(format!("{last}.json")).is_file(), "receipt 129 lost");
+            } else {
+                assert_eq!(recovered["phase"], "failed", "{recovered}");
+                assert_eq!(detail["createRequestId"], last.as_str(), "{recovered}");
+                assert_eq!(detail["storageEvidence"]["kind"], "not_touched");
+                drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 2
+                        && status(s, &id).is_none()
+                        && !receipts.join(format!("{last}.json")).exists()
+                })
+                .await;
+                assert!(
+                    !receipts.join(format!("{last}.json")).exists(),
+                    "the ACK must unlink receipt 129"
+                );
+            }
             for q in &qs[..qs.len() - 1] {
                 assert!(
                     receipts.join(format!("{q}.json")).is_file(),
                     "an un-ACKed receipt was deleted"
                 );
+            }
+            if reconcile || !successor_epoch {
+                *send_replacements.lock().unwrap() = true;
+                // Each layout refusal occurs after admission and produces a distinct receipt.
+                let inventory = drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 3
+                        && replacements.iter().all(|next| {
+                            settled(s, next["id"].as_str().unwrap()).is_some()
+                        })
+                })
+                .await;
+                assert!(status(&inventory, &id).is_none(), "prior object still held");
+                if successor_epoch {
+                    for q in &qs {
+                        assert!(receipts.join(format!("{q}.json")).is_file(),
+                            "omission must not retire a prior receipt");
+                    }
+                }
+                for next in &replacements {
+                    let entry = status(&inventory, next["id"].as_str().unwrap()).unwrap();
+                    let q = next["spec"]["createRequestId"].as_str().unwrap();
+                    assert_eq!(entry["phase"], "failed");
+                    assert_eq!(entry["cause"], "effect_failed");
+                    assert_eq!(entry["detail"]["createRequestId"], q);
+                    assert_eq!(entry["detail"]["storageEvidence"]["kind"], "not_touched");
+                    assert!(receipts.join(format!("{q}.json")).is_file());
+                }
             }
             host.kill();
         })
@@ -2363,6 +3049,627 @@ fn lost_create_inventory_reply_reconnects_with_same_receipt_and_attempt() {
             assert_eq!(provider_creates(&gateway), 1);
             host.kill();
             gateway.peer.abort();
+        })
+    });
+}
+
+#[test]
+fn r1_h01_stop_ack_keeps_other_incarnation_create() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("h01-create");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let first: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            h::send(&mut s, 1, vec![first.clone()]).await;
+            h::join(&mut s).await;
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+            let mut other: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH))
+                    .unwrap();
+            other.spec["sandboxId"] = first.spec["sandboxId"].clone();
+            other.spec["deleteRequestId"] = json!(q);
+            other.want = crate::contract::HostObjectWant::Absent;
+            h::send(&mut s, 2, vec![first.clone(), other.clone()]).await;
+            assert_eq!(h::status(&mut s, &other.id)["phase"], "absent");
+            other.want = crate::contract::HostObjectWant::Forget;
+            h::send(&mut s, 3, vec![first.clone(), other]).await;
+            s.shared_receipts.check_identity().unwrap();
+            assert_eq!(h::status(&mut s, &first.id)["phase"], "failed");
+            assert_eq!(
+                s.shared_receipts.lookup_receipt(&q).0,
+                "settled",
+                "other T18 unlinked original Create via delete key"
+            );
+            assert!(receipts.join(format!("{q}.json")).is_file());
+        })
+    });
+}
+
+#[test]
+fn r1_h04_prior_epoch_does_not_report_unpublished_commit_absent() {
+    check_pending_receipt(crate::exec_core::test_points::arm_writer_before_index_publish);
+}
+
+#[test]
+fn r2_02_disk_commit_is_pending_until_publication() {
+    check_pending_receipt(crate::exec_core::test_points::arm_writer_after_disk_commit);
+}
+
+fn check_pending_receipt(
+    arm: fn() -> (
+        crate::exec_core::test_points::PauseGuard,
+        crate::exec_core::test_points::PauseController,
+    ),
+) {
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {
+        return;
+    }
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::exec_core::test_points as p;
+    witness(move || {
+        Box::pin(async move {
+            let root = WitnessRoot::new("h04-absent");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let first: crate::contract::HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            let (_guard, pause) = arm();
+            h::send(&mut s, 1, vec![first.clone()]).await;
+            tokio::time::timeout(h::LIMIT, pause.wait_arrived())
+                .await
+                .unwrap();
+            let on_disk = receipts.join(format!("{q}.json")).is_file();
+            let store = &s.shared_receipts;
+            let ahead = p::observe_writer_commit_version(store) > store.snapshot().version();
+            let observed = store.lookup_receipt(&q).0;
+            // Read this object's own request through the prior-Epoch path.
+            // The reader shares the writer's index but has a new session.
+            let mut prior = first;
+            prior.spec["originPhysicalEpoch"] =
+                json!("hepoch_019af583-ffff-7abc-8123-456789abcdef");
+            assert_eq!(prior.id, prior.spec["incarnationId"]);
+            assert_eq!(prior.spec["createRequestId"], q);
+            let mut reader = session_with_store(&host, store.clone());
+            let id = prior.id.clone();
+            let key = crate::exec_core::ReceiptStore::create_key(
+                q.clone(),
+                prior.spec["attemptId"].as_str().unwrap().into(),
+                prior.spec["sandboxId"].as_str().unwrap().into(),
+                id.clone(),
+                prior.spec["storage"]["storageRef"].as_str().unwrap().into(),
+                prior.spec["storage"]["attachmentGeneration"].as_u64().unwrap(),
+            );
+            // B1 keeps an unproven name queued even for a prior-Epoch reader.
+            let snapshot = store.snapshot();
+            let unknown = snapshot.readback(&key).is_err();
+            let event = h::frame(&mut reader, 1, vec![prior]).await;
+            let actions = reader.control.step(event, reader.clock.now());
+            let before = h::status(&mut reader, &id);
+            pause.release();
+            h::join(&mut s).await;
+            assert!(on_disk);
+            assert_eq!(observed, "unknown", "lookup during commit");
+            assert!(unknown, "readback gave a definite answer during commit");
+            assert_eq!(before["phase"], "queued", "prior Run during commit");
+            assert_eq!(before["waitsFor"], json!(["receipt_index"]));
+            assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+            assert!(matches!(
+                snapshot.readback(&key),
+                Ok(crate::exec_core::ReadbackEvidence::Settled(_))
+            ));
+            let actions = reader.control.step(ControlEvent::Tick, reader.clock.now());
+            reader.apply_control_actions(actions, None, None).unwrap();
+            h::join(&mut reader).await;
+            let after = h::status(&mut reader, &id);
+            assert_eq!(after["cause"], "prior_epoch_receipt");
+            assert_eq!(after["detail"]["receiptStatus"], "settled");
+            assert!(ahead, "writer version must precede the disk commit");
+        })
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn r2_06_inspection_reply_does_not_stall_restart() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, root, run_in_child};
+    use crate::exec_core::test_points as points;
+    if run_in_child() {
+        return;
+    }
+    let dir = root("reply-restart");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let mut monitor = tokio::process::Command::new("sleep")
+        .arg("20")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let inspection = crate::observe::InspectionState::new(
+        coordinator.physical_epoch().to_owned(),
+        monitor.id().unwrap(),
+    )
+    .unwrap();
+    coordinator.fixture_attach_inspection_state(inspection.clone());
+    // End the established session with a retryable Core response while
+    // the reply worker still holds its guard. Time from before the 503.
+    let (ready, measurement) = std::sync::mpsc::channel();
+    let mut peer = CorePeer::start(move |seen, previous| {
+        if seen.connection == 0 && previous.iter().any(|e| e.path == EXCHANGE) {
+            let (held, release) = inspection.fixture_hold_reply_guard();
+            held.recv_timeout(LIMIT).expect("inspection reply not ready");
+            ready
+                .send((std::time::Instant::now(), points::completed_ticks(), release))
+                .unwrap();
+            return Reply::Status(503);
+        }
+        exchange(seen, 1, &[])
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let initial = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter()
+                .filter(|e| e.connection == 0 && e.path == EXCHANGE)
+                .count()
+                >= 2
+        })
+        .await;
+    assert!(matches!(initial, Waited::Met), "missing established session");
+    let (start, before, release) = measurement.try_recv().unwrap();
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_millis(900)) => {}
+        _ = host.future.as_mut().unwrap().as_mut() => panic!("Host ended during restart"),
+    }
+    let elapsed = start.elapsed();
+    let ticks = points::completed_ticks() - before;
+    let held = release.send(()).is_ok();
+    assert!(
+        held && elapsed < Duration::from_secs(2) && ticks >= 2,
+        "inspection reply stalled the driver during restart: {elapsed:?}, {ticks} ticks"
+    );
+    let next = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 1 && e.path == EXCHANGE)
+        })
+        .await;
+    assert!(matches!(next, Waited::Met), "missing successor exchange");
+    monitor.kill().await.unwrap();
+}
+
+#[test]
+fn r2_01_forget_keeps_create_for_another_incarnation() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::contract::{HostDesiredObject, HostObjectWant};
+
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("same-create");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (request, body) = retained_command(129, 129);
+            let original: HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            h::send(&mut s, 1, vec![original.clone()]).await;
+            h::join(&mut s).await;
+            assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
+            let path = receipts.join(format!("{request}.json"));
+            let committed = std::fs::read(&path).unwrap();
+
+            // Match the original Create fields except for incarnation.
+            let mut other: HostDesiredObject =
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH)).unwrap();
+            for field in ["sandboxId", "createRequestId", "leaseId", "storage"] {
+                other.spec[field] = original.spec[field].clone();
+            }
+            assert_eq!(other.spec["createRequestId"], request);
+            assert_ne!(original.spec["incarnationId"], other.spec["incarnationId"]);
+            other.want = HostObjectWant::Absent;
+            h::send(&mut s, 2, vec![original.clone(), other.clone()]).await;
+            assert_eq!(h::status(&mut s, &other.id)["phase"], "absent");
+            other.want = HostObjectWant::Forget;
+            h::send(&mut s, 3, vec![original.clone(), other]).await;
+            s.shared_receipts.check_identity().unwrap();
+            assert_eq!(h::status(&mut s, &original.id)["phase"], "failed");
+            assert_eq!(
+                s.shared_receipts.lookup_receipt(&request).0,
+                "settled",
+                "Forget retired another incarnation's Create"
+            );
+            assert_eq!(std::fs::read(path).unwrap(), committed);
+            let record: Value = serde_json::from_slice(&committed).unwrap();
+            assert_eq!(record["incarnationId"], original.spec["incarnationId"]);
+        })
+    });
+}
+
+#[test]
+fn r2_01_second_run_conflicts_at_request_admission() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::contract::HostDesiredObject;
+
+    witness(|| {
+        Box::pin(async {
+            for field in ["createRequestId", "deleteRequestId"] {
+                let root = WitnessRoot::new(field);
+                let run = root.run(1);
+                let receipts = receipt_root(&root.0);
+                let host = witness_coordinator(&receipts, &run);
+                let mut s = open_session(&run, &receipts, &host);
+                let (request, body) = retained_command(129, 129);
+                let original: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+                h::send(&mut s, 1, vec![original.clone()]).await;
+                h::join(&mut s).await;
+                assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
+                let mut other: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH))
+                        .unwrap();
+                assert_ne!(original.spec["incarnationId"], other.spec["incarnationId"]);
+                assert_ne!(original.spec[field], other.spec[field]);
+                other.spec[field] = original.spec[field].clone();
+                h::send(&mut s, 2, vec![original.clone(), other.clone()]).await;
+                let report = h::status(&mut s, &other.id);
+                assert_eq!(report["cause"], "receipt_request_id_conflict", "{field}");
+                assert_eq!(report["phase"], "failed");
+                assert_eq!(report["detail"]["requestId"], original.spec[field]);
+                assert_eq!(report["detail"]["ownerObjectId"], original.id);
+                assert_eq!(
+                    report["detail"]["ownerIncarnationId"],
+                    original.spec["incarnationId"]
+                );
+                assert_eq!(s.attempt_runtime.active_attempt_count(), 0);
+                assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
+            }
+        })
+    });
+}
+
+async fn drive_first_session(
+    tag: &str,
+    observe: impl FnOnce(CorePeer) -> tokio::task::JoinHandle<()>,
+) {
+    use crate::boundary_tests::host_u3_cases_a_tests::root;
+    use crate::exec_core::test_points as points;
+
+    points::reset_outer_session_close_sent_count();
+    points::reset_outer_session_reconnect_decision_count();
+    points::clear_session_connected_generations();
+    let dir = root(tag);
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let observer = observe(peer);
+    tokio::select! {
+        _ = host.future.as_mut().unwrap().as_mut() => panic!("Host ended before restart"),
+        result = observer => result.unwrap(),
+    }
+}
+
+async fn wait_for_driver_event(count: fn() -> usize, label: &str) {
+    use crate::boundary_tests::host_u3_cases_a_tests::LIMIT;
+    tokio::time::timeout(LIMIT, async {
+        while count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect(label);
+}
+
+#[tokio::test]
+async fn r2_04_restart_observes_peer_end_during_readiness_commit() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, run_in_child};
+    use crate::exec_core::test_points as points;
+
+    if run_in_child() {
+        return;
+    }
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    crate::tests::install_readiness_commit_hook(move || {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(3 * LIMIT);
+    });
+    drive_first_session("commit-end", |peer| {
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, ready).await.unwrap().unwrap();
+            assert!(points::observed_session_connected_generations().is_empty());
+            drop(peer);
+            wait_for_driver_event(
+                points::outer_session_close_sent_count,
+                "H2 end during commit",
+            )
+            .await;
+            let initial = points::completed_ticks();
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            let ticks = points::completed_ticks() - initial;
+            let restarted = points::outer_session_reconnect_decision_count() > 0;
+            release.send(()).unwrap();
+            wait_for_driver_event(
+                points::outer_session_reconnect_decision_count,
+                "restart after commit",
+            )
+            .await;
+            assert!(
+                restarted && points::observed_session_connected_generations().is_empty(),
+                "peer ended during commit: ticks={ticks}, restart while held={restarted}, connected={:?}",
+                points::observed_session_connected_generations()
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_peer_end_during_event_drain_precludes_connected() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, run_in_child};
+    use crate::exec_core::test_points as points;
+
+    if run_in_child() {
+        return;
+    }
+    let (guard, pause) = points::arm_pre_connect_drain();
+    drive_first_session("drain-end", |peer| {
+        // The driver is paused on the test thread. End the real H2 session
+        // on a runtime worker and resume only once the end is observable.
+        tokio::spawn(async move {
+            let _guard = guard;
+            tokio::time::timeout(LIMIT, pause.wait_arrived())
+                .await
+                .expect("pre-connect event drain");
+            assert!(points::observed_session_connected_generations().is_empty());
+            drop(peer);
+            wait_for_driver_event(
+                points::outer_session_close_sent_count,
+                "H2 end during event drain",
+            )
+            .await;
+            // The H2 counter is recorded immediately before the close send.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pause.release();
+            wait_for_driver_event(
+                points::outer_session_reconnect_decision_count,
+                "restart after event drain",
+            )
+            .await;
+            assert!(
+                points::observed_session_connected_generations().is_empty(),
+                "SessionConnected issued after H2 ended"
+            );
+        })
+    })
+    .await;
+}
+
+#[test]
+fn r2_01_restart_preserves_both_receipt_names() {
+    check_durable_owner(false);
+}
+
+#[test]
+fn r2_01_successor_preserves_both_receipt_names() {
+    check_durable_owner(true);
+}
+
+fn check_durable_owner(successor: bool) {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+
+    witness(move || {
+        Box::pin(async move {
+            let mut missed = Vec::new();
+            for field in ["createRequestId", "deleteRequestId"] {
+                let root = WitnessRoot::new(field);
+                let receipts = receipt_root(&root.0);
+                let run = root.run(1);
+                let host = witness_coordinator(&receipts, &run);
+                let mut s = open_session(&run, &receipts, &host);
+                let (q, body) = retained_command(129, 129);
+                let original: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+                assert_eq!(original.id, original.spec["incarnationId"]);
+                h::send(&mut s, 1, vec![original.clone()]).await;
+                h::join(&mut s).await;
+                assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+                let path = receipts.join(format!("{q}.json"));
+                let committed = std::fs::read(&path).unwrap();
+                let store_id = s.shared_receipts.instance_id().unwrap();
+                drop(s);
+                drop(host);
+
+                let next = root.run(2);
+                let mut host = witness_coordinator(&receipts, &next);
+                if successor {
+                    host.fixture_successor_epoch();
+                }
+                let mut s = open_session(&next, &receipts, &host);
+                assert_eq!(s.shared_receipts.instance_id().unwrap(), store_id);
+                assert_eq!(s.worker_env.physical_epoch != EPOCH, successor);
+                assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+                let mut other: HostDesiredObject = serde_json::from_value(sandbox_object(
+                    retained_command(130, 130).1,
+                    &s.worker_env.physical_epoch,
+                ))
+                .unwrap();
+                assert_eq!(other.id, other.spec["incarnationId"]);
+                assert_ne!(other.id, original.id);
+                other.spec[field] = json!(q);
+                let event = h::frame(&mut s, 1, vec![other.clone()]).await;
+                let actions = s.control.step(event, s.clock.now());
+                let report = h::status(&mut s, &other.id);
+                if actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+                    || report["phase"] != "failed"
+                    || report["cause"] != "receipt_request_id_conflict"
+                {
+                    missed.push(field);
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), committed);
+            }
+            assert!(missed.is_empty(), "durable owner lost for {missed:?}");
+        })
+    });
+}
+
+#[test]
+fn r2_01_equal_create_and_delete_names_conflict_before_dispatch() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("equal-names");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let mut obj: HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            obj.spec["deleteRequestId"] = json!(q);
+            let event = h::frame(&mut s, 1, vec![obj.clone()]).await;
+            let actions = s.control.step(event, s.clock.now());
+            let report = h::status(&mut s, &obj.id);
+            assert_eq!(report["cause"], "receipt_request_id_conflict");
+            assert_eq!(report["phase"], "failed");
+            assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "absent");
+        })
+    });
+}
+
+#[test]
+fn r2_01_conflict_then_absent_never_starts_stop() {
+    check_conflict_withdrawal(crate::contract::HostObjectWant::Absent);
+}
+
+#[test]
+fn r2_01_conflict_then_forget_never_starts_stop() {
+    check_conflict_withdrawal(crate::contract::HostObjectWant::Forget);
+}
+
+fn check_conflict_withdrawal(want: crate::contract::HostObjectWant) {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+
+    witness(move || {
+        Box::pin(async move {
+            let root = WitnessRoot::new("conflict-withdraw");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let host = witness_coordinator(&receipts, &run);
+            let mut s = open_session(&run, &receipts, &host);
+            let (q, body) = retained_command(129, 129);
+            let owner: HostDesiredObject =
+                serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+            h::send(&mut s, 1, vec![owner.clone()]).await;
+            h::join(&mut s).await;
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+            let mut refused: HostDesiredObject =
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH)).unwrap();
+            refused.spec["deleteRequestId"] = owner.spec["deleteRequestId"].clone();
+            assert_ne!(owner.id, refused.id);
+            assert_ne!(owner.spec["createRequestId"], refused.spec["createRequestId"]);
+            h::send(&mut s, 2, vec![owner.clone(), refused.clone()]).await;
+            assert_eq!(
+                h::status(&mut s, &refused.id)["cause"],
+                "receipt_request_id_conflict"
+            );
+            refused.want = want;
+            let event = h::frame(&mut s, 3, vec![owner, refused.clone()]).await;
+            let actions = s.control.step(event, s.clock.now());
+            assert!(
+                !actions.iter().any(|a| matches!(
+                    a,
+                    ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == refused.id
+                )),
+                "withdrawal dispatched Stop for a refused object"
+            );
+            s.apply_control_actions(actions, None, None).unwrap();
+            s.shared_receipts.check_identity().unwrap();
+            assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
+        })
+    });
+}
+
+#[test]
+fn r2_01_current_epoch_waits_for_unpublished_names() {
+    check_unpublished_names(EPOCH);
+}
+
+#[test]
+fn r2_01_prior_epoch_waits_for_unpublished_names() {
+    check_unpublished_names("hepoch_019af583-ffff-7abc-8123-456789abcdef");
+}
+
+fn check_unpublished_names(epoch: &'static str) {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::exec_core::test_points as points;
+
+    if h::run_in_child() {
+        return;
+    }
+    witness(move || {
+        Box::pin(async move {
+            let mut premature = Vec::new();
+            for field in ["createRequestId", "deleteRequestId"] {
+                let root = WitnessRoot::new("pending-bind");
+                let run = root.run(1);
+                let receipts = receipt_root(&root.0);
+                let host = witness_coordinator(&receipts, &run);
+                let mut writer = open_session(&run, &receipts, &host);
+                let (q, body) = retained_command(129, 129);
+                let owner: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+                let mut other: HostDesiredObject = serde_json::from_value(sandbox_object(
+                    retained_command(130, 130).1, epoch,
+                ))
+                .unwrap();
+                assert_ne!(owner.id, other.id);
+                other.spec[field] = json!(q);
+
+                let (_guard, pause) = points::arm_writer_before_index_publish();
+                h::send(&mut writer, 1, vec![owner.clone()]).await;
+                tokio::time::timeout(h::LIMIT, pause.wait_arrived()).await.unwrap();
+                assert!(receipts.join(format!("{q}.json")).is_file());
+                let store = &writer.shared_receipts;
+                assert_eq!(store.lookup_receipt(&q).0, "unknown");
+                let mut reader = session_with_store(&host, store.clone());
+                let event = h::frame(&mut reader, 1, vec![other.clone()]).await;
+                let initial = reader.control.step(event, reader.clock.now());
+                let waiting = h::status(&mut reader, &other.id);
+                pause.release();
+                h::join(&mut writer).await;
+                assert_eq!(writer.shared_receipts.lookup_receipt(&q).0, "settled");
+
+                let event = h::frame(&mut reader, 2, vec![other.clone(), owner.clone()]).await;
+                let actions = reader.control.step(event, reader.clock.now());
+                let actual = h::status(&mut reader, &owner.id);
+                let refused = h::status(&mut reader, &other.id);
+                if initial.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+                    || waiting["phase"] != "queued"
+                    || waiting["waitsFor"] != json!(["receipt_index"])
+                    || actual["phase"] != "attempting"
+                {
+                    premature.push((field, waiting["phase"].clone(), actual["cause"].clone()));
+                    continue;
+                }
+                assert_eq!(refused["phase"], "failed");
+                assert_eq!(refused["cause"], "receipt_request_id_conflict");
+                assert_eq!(refused["detail"]["requestId"], q);
+                assert!(!actions.iter().any(|a| matches!(
+                    a, ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == other.id
+                )));
+            }
+            assert!(premature.is_empty(), "unpublished binding: {premature:?}");
         })
     });
 }

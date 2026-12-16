@@ -1033,6 +1033,33 @@ export function createCoreWriteEntry<
     return { database, opening };
   };
 
+  const footprintCovers = (footprint: CommandFootprint, database: string): boolean =>
+    footprint.databases.has(database) ||
+    (footprint.workspacePrefix !== undefined && database.startsWith(footprint.workspacePrefix));
+
+  const settlementOf = (entry: PendingEntry<TRecovery>): Promise<void> => {
+    entry.settlement ??= Promise.withResolvers<void>();
+    return entry.settlement.promise;
+  };
+
+  // The Read Worker does not share the writer FIFO. Only posted commands can hold a peer.
+  const activePeerHold = (keys: readonly string[]): Promise<void> | undefined => {
+    for (const entry of pending.values()) {
+      const { command } = entry;
+      if (
+        !entry.posted ||
+        !('database' in command) ||
+        (command.operation === 'schema-application' && !entry.physicalForecasted)
+      )
+        continue;
+      for (const key of keys) {
+        if (key !== command.database && key !== entry.lifecycleOnly && footprintCovers(entry, key))
+          return settlementOf(entry);
+      }
+    }
+    return undefined;
+  };
+
   const submitRead = (async (
     input:
       | {
@@ -1239,11 +1266,6 @@ export function createCoreWriteEntry<
       });
       const keys = [trackKey, ...bindings.map((b) => b.databaseKey)];
       if (cold) keys.push(cold.key);
-      for (;;) {
-        const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
-        if (!blocked) break;
-        await waitForDatabaseHoldReleased(blocked, options);
-      }
       // Product readback may be the recovery operation for a failed writer.
       const current = (
         owner: CoreWriteEntryOpening,
@@ -1263,13 +1285,23 @@ export function createCoreWriteEntry<
         (!cut?.workspace ||
           !deps.isWorkspaceGateClosed(input.opening!.dataRoot!, cut.workspace.workspaceId)) &&
         peers.every((peer, index) => current(peer, bindings[index]!));
-      assertAdmitted(options);
-      if (
-        !registeredSetCurrent() ||
-        ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
-        peers.some((peer) => peer.retirement || peer.closing)
-      )
-        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      for (;;) {
+        assertAdmitted(options);
+        if (
+          !registeredSetCurrent() ||
+          ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
+          peers.some((peer) => peer.retirement || peer.closing)
+        )
+          throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
+        if (blocked) {
+          await waitForDatabaseHoldReleased(blocked, options);
+          continue;
+        }
+        const hold = activePeerHold(keys);
+        if (!hold) break;
+        await awaitSupervised(hold, options);
+      }
 
       // Admission and registration are synchronous. A caller stop cannot release a physical flight.
       const reads =
@@ -2098,15 +2130,9 @@ export function createCoreWriteEntry<
         // posts wait for this slot. Another optimistic preparer owns no exclusion yet.
         const earlier = [...pending.values()].filter((other) => conflicts(entry, other));
         if (earlier.length) {
-          await awaitSupervised(
-            Promise.all(
-              earlier.map((other) => {
-                other.settlement ??= Promise.withResolvers<void>();
-                return other.settlement.promise;
-              })
-            ),
-            { deadline: entry.deadline }
-          );
+          await awaitSupervised(Promise.all(earlier.map(settlementOf)), {
+            deadline: entry.deadline,
+          });
           if (
             pending.get(forecast.id) !== entry ||
             deps.openings.get(forecast.database) !== opening ||
@@ -2766,10 +2792,7 @@ export function createCoreWriteEntry<
         writer.operation === 'recovery-target-preparation'
       );
     }
-    return (
-      reader.databases.has(writer.database) ||
-      (reader.workspacePrefix !== undefined && writer.database.startsWith(reader.workspacePrefix))
-    );
+    return footprintCovers(reader, writer.database);
   };
 
   const conflicts = (entry: PendingEntry<TRecovery>, other: PendingEntry<TRecovery>): boolean => {
@@ -5106,7 +5129,7 @@ export function createCoreWriteEntry<
     executeSqlWrite,
     executeWithOutcome,
     executeClassified,
-    coreJournalClassified: (database, rawInput, options, rawContext) => {
+    coreJournalClassified: async (database, rawInput, options, rawContext) => {
       const input = copyPublicInput(database, rawInput);
       if (input.kind !== 'host-desired-objects') {
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');

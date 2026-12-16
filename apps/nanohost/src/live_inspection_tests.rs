@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,10 +20,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::credential_slots::{CredentialSelectionContext, CredentialSlot};
-use crate::live_inspection::test_support::{Fixture, inspect_at};
-use crate::live_inspection::{Failure, InspectionServer, InspectionState};
-use crate::nanocore_session::{
+use crate::exec_core::{CredentialSelectionContext, CredentialSlot};
+use crate::observe::test_support::{Fixture, inspect_at};
+use crate::observe::{Failure, InspectionServer, InspectionState};
+use crate::session::{
     CredentialPresentationOutcome, OuterSessionFailure, run_outer_session,
 };
 
@@ -90,7 +91,7 @@ fn native_session(
                     "/api/nanohost/transport/session/admit" => {
                         assert_eq!(bytes, b"{}");
                         let admission = json!({"connectionGeneration":generation,"identityId":"host-fixture","deploymentId":"deployment-fixture","role":"authoritative","mayCarryWork":true});
-                        let mut response = respond.send_response(http::Response::builder().status(200).header(crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER, crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim()).body(()).unwrap(), false).unwrap();
+                        let mut response = respond.send_response(http::Response::builder().status(200).header(crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER, crate::contract::NANOHOST_TRANSPORT_REVISION.trim()).body(()).unwrap(), false).unwrap();
                         response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
                     }
                     "/api/nanohost/transport/session/readiness" => {
@@ -163,6 +164,79 @@ fn native_session(
         dispatch_seen,
         finish_ack: Some(finish_ack),
     }
+}
+
+// Round 2: read the same binding both directly and through the real local
+// inspection server while the physical end detector is still parked.
+async fn inspect_at_physical_end(step: Option<u8>) {
+    use crate::exec_core::test_points as points;
+    use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
+
+    if run_in_child() {
+        return;
+    }
+    let limit = Duration::from_secs(2);
+    let host = LocalHost::new();
+    let state = InspectionState::new(EPOCH.to_owned(), host.gateway.id()).unwrap();
+    let _entry = InspectionServer::start_fixture(state.clone(), host.fixture()).unwrap();
+    let mut first = native_session(state.clone(), 41, None);
+    tokio::time::timeout(limit, &mut first.readiness_seen).await.unwrap().unwrap();
+    unavailable(
+        &inspect_at(NONCE, &host.endpoint, uid()).await.unwrap(),
+        "connection-unavailable",
+    );
+    first.finish_ack.take().unwrap().send(()).unwrap();
+    let (generation, sender) = tokio::time::timeout(limit, &mut first.dispatch_seen)
+        .await.unwrap().unwrap();
+    assert_eq!(generation, 41);
+    let live = inspect_at(NONCE, &host.endpoint, uid()).await.unwrap();
+    assert_eq!(live["outcome"], "observed");
+    assert_eq!(live["connectionGeneration"], 41);
+    assert_eq!(state.observed_generation(), Some(41));
+    assert!(!first.client.is_finished());
+
+    let gate = step.map(points::arm_session_end_step);
+    first.server.abort();
+    let _ = (&mut first.server).await;
+    if let Some((_, pause)) = &gate {
+        tokio::time::timeout(limit, pause.wait_arrived()).await.expect("physical end step");
+    } else {
+        tokio::time::timeout(limit, async {
+            while points::first_session_end().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("first physical end");
+    }
+    let snapshot = state.observed_generation();
+    let reply = tokio::time::timeout(limit, inspect_at(NONCE, &host.endpoint, uid()))
+        .await.unwrap().unwrap();
+    if let Some((_, pause)) = &gate {
+        pause.release();
+    }
+    println!(
+        "U3 case=inspection-end step={step:?} snapshot={snapshot:?} outcome={} generation={}",
+        reply["outcome"], reply["connectionGeneration"]
+    );
+    tokio::time::timeout(limit, &mut first.client).await.unwrap().unwrap()
+        .expect_err("physical close cannot keep the session current");
+    drop(sender);
+    assert_eq!(snapshot, None);
+    unavailable(&reply, "connection-unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_cr2_round2_inspection_after_closed() {
+    inspect_at_physical_end(Some(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_cr2_round2_inspection_after_inactive() {
+    inspect_at_physical_end(Some(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_04_cr2_round2_inspection_unpaused() {
+    inspect_at_physical_end(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -318,9 +392,17 @@ impl LocalHost {
         .unwrap();
         std::fs::write(root.join("unit"), b"[Unit]\nDescription=fixture\n").unwrap();
         let image = root.join("gateway");
-        std::fs::copy("/bin/sleep", &image).unwrap();
+        // Copy `/bin/sh` rather than `/bin/sleep` because multicall coreutils (uutils) rejects
+        // an unknown binary basename ("gateway") via /proc/self/exe; `read line` keeps the
+        // copied shell process alive on its own PID until killed or dropped.
+        std::fs::copy("/bin/sh", &image).unwrap();
         let live_gateway_digest = digest(&std::fs::read(&image).unwrap());
-        let gateway = Command::new(&image).arg("60").spawn().unwrap();
+        let gateway = Command::new(&image)
+            .arg0("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         Self {
             root,
             gateway,
@@ -620,6 +702,7 @@ async fn live_inspection_invalidates_in_measurement_unit_process_and_connection_
                 }
             }
             "gateway-exec" => {
+                let expected_exec = std::fs::canonicalize("/bin/sleep").unwrap();
                 exec_input
                     .lock()
                     .unwrap()
@@ -630,17 +713,14 @@ async fn live_inspection_invalidates_in_measurement_unit_process_and_connection_
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while Instant::now() < deadline {
                     let path = std::fs::read_link(format!("/proc/{gateway_pid}/exe")).unwrap();
-                    if path.file_name().unwrap() == "sleep" {
+                    if path == expected_exec {
                         break;
                     }
                     std::thread::yield_now();
                 }
                 assert_eq!(
-                    std::fs::read_link(format!("/proc/{gateway_pid}/exe"))
-                        .unwrap()
-                        .file_name()
-                        .unwrap(),
-                    "sleep"
+                    std::fs::read_link(format!("/proc/{gateway_pid}/exe")).unwrap(),
+                    expected_exec
                 );
             }
             "unit-file" => std::fs::write(&unit_path, b"changed unit\n").unwrap(),

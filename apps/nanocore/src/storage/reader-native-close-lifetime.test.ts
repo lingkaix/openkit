@@ -65,6 +65,7 @@ vi.mock('node:worker_threads', async (load) => {
           const nativePrepare = Database.prototype.prepare;
           let selectedPath = workerData.selectedPath;
           const gate = workerData.gate;
+          let heldReader;
           Database.prototype.prepare = function(...args) {
             if (
               workerData.holdReads === true &&
@@ -74,7 +75,29 @@ vi.mock('node:worker_threads', async (load) => {
               Atomics.load(gate, 4) === 1 &&
               Atomics.compareExchange(gate, 5, 0, 1) === 0
             ) {
+              heldReader = this;
               while (Atomics.load(gate, 6) === 0) Atomics.wait(gate, 6, 0);
+            }
+            if (
+              this === heldReader &&
+              gate.length > 8 &&
+              Atomics.load(gate, 8) === 0 &&
+              !/^\\s*PRAGMA\\b/i.test(String(args[0]))
+            ) {
+              // assertReader on the held User reader at its first non-PRAGMA statement:
+              // [7] query_only, [8] 1 when an actual DELETE probe is rejected as readonly, else 2.
+              Atomics.store(gate, 7, Number(this.pragma('query_only', { simple: true })));
+              const table = nativePrepare
+                .call(this, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 1")
+                .pluck()
+                .get();
+              let rejected = 2;
+              try {
+                nativePrepare.call(this, 'DELETE FROM "' + String(table).replaceAll('"', '""') + '" WHERE 0').run();
+              } catch (error) {
+                if (typeof table === 'string' && /readonly/.test(String(error && error.message))) rejected = 1;
+              }
+              Atomics.store(gate, 8, rejected);
             }
             return nativePrepare.apply(this, args);
           };
@@ -182,7 +205,7 @@ vi.mock('node:worker_threads', async (load) => {
 
 /** Arms one fixed physical path and four scalar observations for this fixture lifetime. */
 function arm(path = ''): Int32Array {
-  observation.gate = new SharedArrayBuffer(8 * Int32Array.BYTES_PER_ELEMENT);
+  observation.gate = new SharedArrayBuffer(10 * Int32Array.BYTES_PER_ELEMENT);
   observation.selectedPath = path;
   observation.holdOpenAck = false;
   observation.openAckCaptured = undefined;
@@ -418,6 +441,9 @@ it('joins an accepted first User open ACK before physical close and serves the c
     Atomics.store(gate, 6, 1);
     Atomics.notify(gate, 6);
     expect(await reading).toEqual({ state: 'ready', value: true });
+    // The held User reader is readonly, query_only, and rejects an actual DELETE.
+    expect(Atomics.load(gate, 7), 'held User reader query_only').toBe(1);
+    expect(Atomics.load(gate, 8), 'held User reader rejects an actual DELETE').toBe(1);
   } finally {
     if (observation.holdOpenAck) worker.releaseOpenAck();
     Atomics.store(gate, 6, 1);

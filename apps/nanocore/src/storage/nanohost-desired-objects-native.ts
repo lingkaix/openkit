@@ -1855,24 +1855,9 @@ function reconcileNativeHandoffOutboxInner(
 
   const existing = state.subject;
   let receiverDecision: 'pending' | 'verified' | 'refused' = 'pending';
-  let stepTerminalVerified = false;
   let idleDeleteClosed = false;
 
-  if (outboxRow.projection.handoffKind === 'image-prepared') {
-    // Reload verified the prepared identity, Host status and bound terminal step together.
-    const nativeVerified = obligationHooks.verifyNativeHandoffReceipt({
-      targetId: input.targetId,
-      objectId: input.objectId,
-      handoffKind: input.handoffKind,
-      originalKey: outboxRow.originalKey,
-      resultDigest: outboxRow.resultDigest,
-      meta: { ...outboxRow.rawProjection },
-    });
-    if (nativeVerified === true) {
-      receiverDecision = 'verified';
-      stepTerminalVerified = true;
-    }
-  } else if (outboxRow.projection.handoffKind === 'sandbox-runtime') {
+  if (outboxRow.projection.handoffKind === 'sandbox-runtime') {
     const proj = outboxRow.projection;
     const subjectSpec = existing.spec as HostSandboxObjectSpec;
     const serializedMeta = serializeStoredSettlementMeta(existing.meta);
@@ -1900,16 +1885,15 @@ function reconcileNativeHandoffOutboxInner(
         });
         if (prepared.kind === 'write' || prepared.kind === 'replayed') {
           receiverDecision = 'verified';
-          stepTerminalVerified = true;
           idleDeleteClosed = true;
           if (prepared.kind === 'write') prep.receipts.set(handoffId, prepared.write);
         }
       } else {
         receiverDecision = 'verified';
-        stepTerminalVerified = true;
       }
     }
   } else {
+    // For images, reload already verified the prepared identity, Host status and bound terminal step.
     const nativeVerified =
       obligationHooks.verifyNativeHandoffReceipt({
         targetId: input.targetId,
@@ -1921,7 +1905,6 @@ function reconcileNativeHandoffOutboxInner(
       }) === true;
     if (nativeVerified) {
       receiverDecision = 'verified';
-      stepTerminalVerified = true;
     }
   }
 
@@ -1937,7 +1920,6 @@ function reconcileNativeHandoffOutboxInner(
       resultDigest: outboxRow.resultDigest,
       receiverDecision,
       refusalReason: null,
-      stepTerminalVerified,
       idleDeleteClosed,
       observedAt,
     },
