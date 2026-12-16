@@ -156,6 +156,10 @@ export interface RecordTestAgentEnvironmentPackageInput {
   readonly itemId?: string;
   /** Optional exact Thread id when a fixture exercises an identifier-owning boundary. */
   readonly threadId?: string;
+  /** Exact test-only package facts the resolver input cannot represent before snapshot retention. */
+  readonly configurePackage?: (
+    environmentPackage: AgentEnvironmentPackage
+  ) => AgentEnvironmentPackage;
 }
 
 /**
@@ -240,10 +244,11 @@ export async function recordTestAgentEnvironmentPackage(
         scope: { ...environmentPackage.scope, itemId: input.itemId },
       })
     : environmentPackage;
+  const configured = input.configurePackage?.(scoped) ?? scoped;
 
   await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
     createdAt: '2026-07-05T00:00:01.000Z',
-    environmentPackage: scoped,
+    environmentPackage: configured,
   });
-  return scoped;
+  return configured;
 }

@@ -81,6 +81,12 @@ export const harnessWrites = {
         { owner, participantOwner: testNanoHostParticipantOwner }
       )!;
       if (!command) throw new Error('Expected the queued Harness command');
+      const harness = sqlite
+        .prepare(
+          'SELECT max_active_turns AS maxActiveTurns FROM harness_instance_records WHERE harness_instance_id = ?'
+        )
+        .get(command.harnessInstanceId) as { readonly maxActiveTurns: number } | undefined;
+      if (!harness) throw new Error('Expected the queued Harness row');
       settleNanoHostHarnessOperation(
         coreDb,
         {
@@ -94,7 +100,7 @@ export const harnessWrites = {
             disposition: 'succeeded',
             body: {
               state: 'open',
-              maxActiveTurns: 1,
+              maxActiveTurns: harness.maxActiveTurns,
               nativeHandleState: 'ready',
               nativeHandleDigest: 'a'.repeat(64),
             },
