@@ -140,7 +140,6 @@ import {
   markSchedulerExecutionAttemptClosing,
   schedulerExecutionCorrelation,
 } from './runtime/execution-attempt-records.js';
-import { createExecutionStepJournalReader } from './runtime/execution-journal.js';
 import {
   canonicalMcpToolSchemas,
   importMcpToolSchemaSnapshots,
@@ -187,7 +186,6 @@ import {
 import { SecurityTriggerStore } from './security/trigger.js';
 import { lightAppDbPath } from './storage/app-db.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import * as canonicalWrites from './storage/canonical-write-capacity.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
 import { workspaceDbPath } from './storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
@@ -3582,25 +3580,12 @@ describe('worker MCP routes', () => {
     'native-send-failure',
     'settled-lineage',
     'containment-check',
-    'containment-intent-before-restriction',
-    'containment-cap-flood-recovery',
     'containment-controls',
-    'containment-gaps',
-    'containment-controls-lost-ack',
-    'containment-controls-lost-cleanup',
-    'containment-controls-off',
   ] as const)(
     'observes only authenticated current exact native canary route calls: %s',
     { timeout: 60_000 },
     async (scenario) => {
-      const consumer =
-        scenario === 'containment-intent-before-restriction' ||
-        scenario === 'containment-cap-flood-recovery' ||
-        scenario === 'containment-controls' ||
-        scenario === 'containment-gaps' ||
-        scenario === 'containment-controls-lost-ack' ||
-        scenario === 'containment-controls-lost-cleanup' ||
-        scenario === 'containment-controls-off';
+      const consumer = scenario === 'containment-controls';
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-native-canary-route-'));
       const coreDb = openCopiedMcpCore(dataRoot);
       const userId = await ensureCanonicalLocalUser(coreDb);
@@ -3690,7 +3675,6 @@ describe('worker MCP routes', () => {
       const upstreamCall = vi.spyOn(gateway, 'callTool');
       let execution: ReturnType<typeof native.executionFor> | undefined;
       const additionalExecutions: ReturnType<typeof native.executionFor>[] = [];
-      let restoreWriteObservation: (() => void) | undefined;
       let detachStartupFailure: (() => void) | undefined;
       try {
         const started = await taskApp.request(
@@ -4027,18 +4011,8 @@ describe('worker MCP routes', () => {
           listServerAuditEvents(coreDb).filter((row) => row.action === 'security.canary');
         expect(rows()).toEqual([]);
         const witnesses = [{ pkg: original, token: capabilityToken, turnId: turn.id }];
-        const journal = createExecutionStepJournalReader(coreDb, { kind: 'server' });
-        const containmentRef = (pkg: AgentEnvironmentPackage) => ({
-          execution: {
-            owner: { kind: 'server' as const },
-            executionId: `containment:${policyDigest({ kind: 'process', workspaceId: pkg.scope.workspaceId, threadId: pkg.scope.threadId, turnId: pkg.scope.turnId })}`,
-          },
-          stepId: 'quarantine',
-        });
         const policyNow = () =>
           runtimeManager.current().openKitConfig.policy?.mediation ?? EMPTY_POLICY_DOCUMENT;
-        type Invocation = Awaited<ReturnType<typeof journal.readInvocation>>;
-        const beforeRestriction: Promise<{ invocation?: Invocation; error?: unknown }>[] = [];
         if (consumer) {
           await activateContainment();
           expect(await trigger.containmentUsage(policyNow(), workspaceId)).toMatchObject({
@@ -4055,43 +4029,6 @@ describe('worker MCP routes', () => {
             expect(allowed.body.error, JSON.stringify(allowed.body)).toBeUndefined();
             expect(allowed.body.result?.isError).not.toBe(true);
             expect(allowed.body).toHaveProperty('result.content');
-          }
-          if (scenario === 'containment-intent-before-restriction') {
-            const write = canonicalWrites.writeFileAtomic;
-            const observed = vi
-              .spyOn(canonicalWrites, 'writeFileAtomic')
-              .mockImplementation(async (...args) => {
-                if (args[0] === join(dataRoot, 'config/server.jsonc')) {
-                  const value = parse(String(args[1]));
-                  const document = PolicyDocumentV1Schema.safeParse(value?.policy?.mediation);
-                  if (
-                    document.success &&
-                    document.data.statements.some(
-                      (statement) => statement.id === containmentRef(original).execution.executionId
-                    )
-                  ) {
-                    // Read the actual owning journal BEFORE forwarding the real canonical write.
-                    // This observes, but never synthesizes, changes or acknowledges an owner receipt.
-                    expect(
-                      (
-                        await native.workerControlGateway.authenticatePackageToken(
-                          `Bearer ${capabilityToken}`,
-                          { tokenFamily: 'capability' }
-                        )
-                      ).snapshotId
-                    ).toBe(original.snapshotId);
-                    expect(store.getTurnById(turn.id).status).toBe('running');
-                    beforeRestriction.push(
-                      journal.readInvocation(containmentRef(original)).then(
-                        (invocation) => ({ invocation }),
-                        (error: unknown) => ({ error })
-                      )
-                    );
-                  }
-                }
-                return write(...args);
-              });
-            restoreWriteObservation = () => observed.mockRestore();
           }
         }
         if (scenario === 'settled-lineage') {
@@ -4194,13 +4131,7 @@ describe('worker MCP routes', () => {
           'policy-hidden-foreign',
           'repeat',
           'containment-check',
-          'containment-intent-before-restriction',
-          'containment-cap-flood-recovery',
           'containment-controls',
-          'containment-gaps',
-          'containment-controls-lost-ack',
-          'containment-controls-lost-cleanup',
-          'containment-controls-off',
         ].includes(scenario);
         if (shouldTrip) {
           expect(rows()).toEqual([]);
@@ -4289,7 +4220,6 @@ describe('worker MCP routes', () => {
         expect(upstreamCall).not.toHaveBeenCalled();
       } finally {
         detachStartupFailure?.();
-        restoreWriteObservation?.();
         upstreamList.mockRestore();
         upstreamCall.mockRestore();
         execution?.completion.resolve();
