@@ -33,7 +33,6 @@ import type { FsStore } from './lib/store.js';
 import { StoreRecordNotFoundError } from './lib/store.js';
 import { OperationError } from './operation-error.js';
 import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
-import { readAuthorizedWorkspaceNotebookPages } from './retrieval-knowledge-adapter.js';
 import { listGoalsForThread, readGoalAttentionScope } from './runtime/goal-owner.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
@@ -362,6 +361,8 @@ function buildWorkspaceWorkSections(
 
 /** Reads the existing Workspace dashboard after primary admission; audience filtering includes current administrator eligibility. */
 export function readWorkspaceDashboard(input: {
+  knowledgeEntryCount: number;
+  resources: ReturnType<FsStore['getWorkspaceResources']>;
   store: FsStore;
   coreDb: CoreDb | undefined;
   runtimeConfigManager: RuntimeConfigManager;
@@ -385,7 +386,7 @@ export function readWorkspaceDashboard(input: {
           mutating: true,
           policyOperation: 'turn.run',
         }));
-    const resources = store.getWorkspaceResources(workspaceId);
+    const { resources } = input;
     const threads = store
       .listThreads(workspaceId)
       .filter((thread) => isThreadVisible(store, thread, actor.userId, administratorEligible))
@@ -401,18 +402,7 @@ export function readWorkspaceDashboard(input: {
       administratorEligible
     );
     const counts = {
-      knowledgeEntryCount: store.getDataRoot()
-        ? readAuthorizedWorkspaceNotebookPages({
-            dataRoot: store.getDataRoot()!,
-            workspaceId,
-            access: {
-              store,
-              coreDb,
-              actor: { kind: 'user', id: actor.userId },
-              requestActor: actor,
-            },
-          }).pages.length
-        : resources.knowledge.length,
+      knowledgeEntryCount: input.knowledgeEntryCount,
       threadCount: threads.length,
       artifactCount: workspaceArtifacts.length,
     };

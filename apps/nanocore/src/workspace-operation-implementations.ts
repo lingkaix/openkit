@@ -57,21 +57,11 @@ function projectWorkspace(
   coreDb: CoreDb | undefined,
   workspaceId: string,
   actor: Actor,
-  administratorEligible: boolean
+  administratorEligible: boolean,
+  knowledgeEntryCount: number
 ) {
   const counts = {
-    knowledgeEntryCount: store.getDataRoot()
-      ? readAuthorizedWorkspaceNotebookPages({
-          dataRoot: store.getDataRoot()!,
-          workspaceId,
-          access: {
-            store,
-            coreDb,
-            actor: { kind: 'user', id: actor.userId },
-            requestActor: actor,
-          },
-        }).pages.length
-      : store.getWorkspaceResources(workspaceId).knowledge.length,
+    knowledgeEntryCount,
     threadCount: store
       .listThreads(workspaceId)
       .filter((thread) => isThreadVisible(store, thread, actor.userId, administratorEligible))
@@ -85,21 +75,6 @@ function projectWorkspace(
     ).length,
   };
   return WorkspaceRecordSchema.parse(store.getWorkspace(workspaceId, counts));
-}
-
-/** Projects admitted viewer counts and keeps known missing-record refusals. */
-function readWorkspace(
-  store: FsStore,
-  coreDb: CoreDb | undefined,
-  workspaceId: string,
-  actor: Actor,
-  administratorEligible: boolean
-) {
-  try {
-    return projectWorkspace(store, coreDb, workspaceId, actor, administratorEligible);
-  } catch (error) {
-    workspaceCommandFailure(error, 'not_found');
-  }
 }
 
 /** Creates or replays the existing actor-owned Workspace command. */
