@@ -727,7 +727,16 @@ it('UB8 R10: Native does not accept the correct acquisition digest for a differe
       handoffKind: 'image-prepared',
     })
   );
-  expect.soft(pumped.ok).toBe(false);
+  expect(pumped).toMatchObject({
+    ok: false,
+    error: {
+      commit: 'not-committed',
+      domain: {
+        code: 'core_journal_refused',
+        reasonCode: 'nanohost_object_protocol_fault',
+      },
+    },
+  });
   expect.soft((await f.receipt())?.requestId).toBeUndefined();
   // Native refused the other execution, so the handoff did not complete.
   expect(handoff()).toEqual([
