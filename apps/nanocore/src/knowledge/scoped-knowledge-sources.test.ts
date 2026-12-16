@@ -28,6 +28,7 @@ import { FsStore } from '../lib/store.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openUserDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { readMemoryUser } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { parseOkfDocument, validateOpenKitKnowledgeProfile } from './okf.js';
 import {
@@ -40,7 +41,7 @@ const aliceId = 'usr_00000000-0000-7000-8000-000000000001';
 const bobId = 'usr_00000000-0000-7000-8000-000000000002';
 
 /** Real User authority, Notebook and raw files supply the oracle without model invocation. */
-function fixture() {
+async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'scoped-sources-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
@@ -55,13 +56,6 @@ function fixture() {
     return userDb;
   });
   const store = new FsStore({ dataRoot });
-  const contexts = databases.map((userDb) => ({
-    coreDb,
-    userDb,
-    actor: { kind: 'session' as const, userId: userDb.userId },
-    store,
-    inflightCommands: new WeakMap(),
-  }));
   onTestFinished(async () => {
     vi.restoreAllMocks();
     await shutdownControlStoreWorkerClient();
@@ -69,6 +63,23 @@ function fixture() {
     coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
+  const contexts = await Promise.all(
+    databases.map(async (userDb) => ({
+      coreDb,
+      userDb: await readMemoryUser(dataRoot, userDb.userId),
+      actor: { kind: 'session' as const, userId: userDb.userId },
+      store,
+      inflightCommands: new WeakMap(),
+    }))
+  );
+  const refresh = async (userId?: string) => {
+    if (!userId || userId === aliceId) {
+      contexts[0]!.userDb = await readMemoryUser(dataRoot, aliceId);
+    }
+    if (!userId || userId === bobId) {
+      contexts[1]!.userDb = await readMemoryUser(dataRoot, bobId);
+    }
+  };
   const request = () => ({
     requestId: randomUUID(),
     kind: 'document' as const,
@@ -107,9 +118,12 @@ function fixture() {
   return {
     alice: contexts[0]!,
     bob: contexts[1]!,
+    aliceDb: databases[0]!,
+    bobDb: databases[1]!,
     coreDb,
     databases,
     dataRoot,
+    refresh,
     request,
     root,
     notebook,
@@ -120,15 +134,17 @@ function fixture() {
 
 describe('explicit native User Source intake', () => {
   it('captures exact literal bytes outside Git with one canonical SourceSummary pointer', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const source = await registerUserKnowledgeSource(f.alice, request);
+    await f.refresh(aliceId);
     const knowledgeBaseId = readDefaultKnowledgeBaseId({
       dataRoot: f.dataRoot,
       scope: { kind: 'user', userId: aliceId },
     });
     expect(KnowledgeBaseIdSchema.safeParse(knowledgeBaseId).success).toBe(true);
     expect(await registerUserKnowledgeSource(f.alice, request)).toEqual(source);
+    await f.refresh(aliceId);
     expect(
       readDefaultKnowledgeBaseId({ dataRoot: f.dataRoot, scope: { kind: 'user', userId: aliceId } })
     ).toBe(knowledgeBaseId);
@@ -202,21 +218,22 @@ describe('explicit native User Source intake', () => {
   });
 
   it('replays the original Source through durable User receipts after reopen and conflicts on changed input', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const original = await registerUserKnowledgeSource(f.alice, request);
     const saved = f.retained(original.id);
     await shutdownControlStoreWorkerClient();
-    f.alice.userDb.sqlite.close();
+    f.aliceDb.sqlite.close();
     const reopenedDb = openUserDb(f.dataRoot, aliceId);
     f.databases.push(reopenedDb);
     const reopened = {
       ...f.alice,
-      userDb: reopenedDb,
+      userDb: await readMemoryUser(f.dataRoot, aliceId),
       store: new FsStore({ dataRoot: f.dataRoot }),
       inflightCommands: new WeakMap(),
     };
     expect(await registerUserKnowledgeSource(reopened, request)).toEqual(original);
+    reopened.userDb = await readMemoryUser(f.dataRoot, aliceId);
     expect(f.notebook().publishedRevision()).toBe(saved.revision);
     expect(readFileSync(saved.rawPath)).toEqual(Buffer.from(request.content));
     await expect(
@@ -252,7 +269,7 @@ describe('explicit native User Source intake', () => {
   });
 
   it('refuses unjoined kinds, provenance, owner selectors and invalid text before creating storage', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     for (const change of [
       { kind: 'transcript' },
@@ -276,8 +293,9 @@ describe('explicit native User Source intake', () => {
   });
 
   it('derives the current self and refuses foreign handles and Workers before metadata', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.alice, f.request());
+    await f.refresh(aliceId);
     const foreign = { ...f.alice, actor: { kind: 'session' as const, userId: bobId } };
     const worker = {
       ...f.alice,
@@ -301,7 +319,7 @@ describe('explicit native User Source intake', () => {
   });
 
   it('rechecks active User and current bearer authority for reads and replay', async () => {
-    const f = fixture();
+    const f = await fixture();
     const issued = createOpenKitAccessTokenRecord(f.coreDb, {
       ownerUserId: aliceId,
       scope: 'server-admin',
@@ -319,6 +337,8 @@ describe('explicit native User Source intake', () => {
     };
     const request = f.request();
     const source = await registerUserKnowledgeSource(bearer, request);
+    await f.refresh(aliceId);
+    bearer.userDb = f.alice.userDb;
     expect((await readUserKnowledgeSource(bearer, source.id))?.content).toBe(request.content);
     revokeOpenKitAccessTokenRecord(f.coreDb, issued.tokenId);
     expect(() => listUserKnowledgeSources(bearer)).toThrow('Scoped notebook access denied.');
@@ -338,11 +358,12 @@ describe('explicit native User Source intake', () => {
   });
 
   it('does not replace absent established Source storage or return an empty store', async () => {
-    const f = fixture();
+    const f = await fixture();
     expect(listUserKnowledgeSources(f.alice)).toEqual([]);
     expect(existsSync(f.root())).toBe(false);
     const request = f.request();
     const source = await registerUserKnowledgeSource(f.alice, request);
+    await f.refresh(aliceId);
     rmSync(f.root(), { recursive: true });
     await expect(readUserKnowledgeSource(f.alice, source.id)).rejects.toThrowError(
       expect.objectContaining({ code: 'recovery_required' })
@@ -360,9 +381,11 @@ describe('explicit native User Source intake', () => {
   });
 
   it('refuses an absent established pointer rather than returning an empty Source collection', async () => {
-    const f = fixture();
+    const f = await fixture();
     const source = await registerUserKnowledgeSource(f.alice, f.request());
+    await f.refresh(aliceId);
     f.publish(source.id, null);
+    await f.refresh(aliceId);
     expect
       .soft(() => listUserKnowledgeSources(f.alice))
       .toThrowError(expect.objectContaining({ code: 'recovery_required' }));
@@ -372,15 +395,17 @@ describe('explicit native User Source intake', () => {
   });
 
   it('keeps two User Source collections separate even for the same request identity', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const alice = await registerUserKnowledgeSource(f.alice, request);
+    await f.refresh(aliceId);
     const bobRequest = {
       ...request,
       title: 'Other personal source',
       content: 'Other exact source.',
     };
     const bob = await registerUserKnowledgeSource(f.bob, bobRequest);
+    await f.refresh(bobId);
     expect(bob.id).not.toBe(alice.id);
     expect(listUserKnowledgeSources(f.alice)).toEqual([alice]);
     expect(listUserKnowledgeSources(f.bob)).toEqual([bob]);
@@ -393,9 +418,10 @@ describe('explicit native User Source intake', () => {
   });
 
   it('refuses a redirected Source root without following it or replacing retained bytes', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const source = await registerUserKnowledgeSource(f.alice, request);
+    await f.refresh(aliceId);
     const saved = f.retained(source.id);
     const retainedRoot = `${f.root()}-retained`;
     renameSync(f.root(), retainedRoot);
@@ -421,13 +447,15 @@ describe('explicit native User Source intake', () => {
   });
 
   it('ignores descriptive additions but refuses unsupported semantics and corrupt captured bytes without repair', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     const source = await registerUserKnowledgeSource(f.alice, request);
+    await f.refresh(aliceId);
     const saved = f.retained(source.id);
     const original = saved.document.frontmatter;
     const annotated = `---\n${JSON.stringify({ ...original, description: 'Unknown annotation', contentRef: { ...saved.reference, description: 'Unknown reference annotation' }, descriptive: { note: 'Unknown nested annotation' } })}\n---\n`;
     f.publish(source.id, annotated);
+    await f.refresh(aliceId);
     writeFileSync(join(f.root(), 'notes.txt'), 'Descriptive file addition.');
     expect(await readUserKnowledgeSource(f.alice, source.id)).toEqual({
       source,
@@ -447,12 +475,14 @@ describe('explicit native User Source intake', () => {
     ]) {
       const retained = `---\n${JSON.stringify({ ...original, ...change })}\n---\n`;
       const revision = f.publish(source.id, retained);
+      await f.refresh(aliceId);
       expect
         .soft(() => listUserKnowledgeSources(f.alice), JSON.stringify(change))
         .toThrowError(expect.objectContaining({ code: 'recovery_required' }));
       expect(f.notebook().readSourcePointers(revision)[source.id]).toBe(retained);
     }
     f.publish(source.id, saved.content);
+    await f.refresh(aliceId);
     const material = saved.rawPath;
     writeFileSync(material, 'Changed retained source.');
     expect(await readUserKnowledgeSource(f.alice, source.id)).toBeNull();
@@ -465,10 +495,10 @@ describe('explicit native User Source intake', () => {
   });
 
   it('does not allocate another Source after a missing completion receipt', async () => {
-    const f = fixture();
+    const f = await fixture();
     const request = f.request();
     // Fault the actual User receipt owner; a Main writer spy cannot reach the native stage.
-    f.alice.userDb.sqlite.exec(
+    f.aliceDb.sqlite.exec(
       "CREATE TRIGGER refuse_source_receipt BEFORE INSERT ON idempotency_requests WHEN NEW.command_name = 'knowledge.source.register' BEGIN SELECT RAISE(ABORT, 'Receipt unavailable.'); END"
     );
     await expect.soft(registerUserKnowledgeSource(f.alice, request)).rejects.toMatchObject({
@@ -476,7 +506,8 @@ describe('explicit native User Source intake', () => {
     });
     const retained = Object.keys(f.notebook().readSourcePointers(f.notebook().publishedRevision()));
     expect(retained).toHaveLength(1);
-    f.alice.userDb.sqlite.exec('DROP TRIGGER refuse_source_receipt');
+    f.aliceDb.sqlite.exec('DROP TRIGGER refuse_source_receipt');
+    await f.refresh(aliceId);
     await expect.soft(registerUserKnowledgeSource(f.alice, request)).rejects.toMatchObject({
       code: 'recovery_required',
     });
