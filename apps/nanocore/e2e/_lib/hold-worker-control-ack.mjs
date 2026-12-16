@@ -22,7 +22,8 @@ if (isMainThread && directory) {
   }
   let held = 0;
   Worker.prototype.emit = function (event, ...args) {
-    const reply = args[0];
+    const envelope = args[0];
+    const reply = envelope?.kind === 'core-write-reply' ? envelope.reply : envelope;
     if (
       event === 'message' &&
       restartAdmission &&
