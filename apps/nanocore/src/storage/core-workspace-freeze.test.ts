@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { expect, it, vi } from 'vitest';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
 import { readOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
@@ -47,21 +51,23 @@ it('ORACLE S7 refuses logical Workspace effects in Core while sibling Core publi
         .get(sibling.id)
     ).toBe('active');
     const siblingPosts = posts.mock.calls
-      .map(([message]) => message)
+      .map(([message]) => controlWorkerRequest(message))
       .filter(
-        (message) =>
-          message.operation === 'private-workspace' && message.input.workspaceId === sibling.id
+        (message): message is NonNullable<typeof message> =>
+          message?.operation === 'private-workspace' && message.input.workspaceId === sibling.id
       );
     expect(siblingPosts.length).toBeGreaterThan(0);
     expect(
       siblingPosts.some((request) =>
-        replies.mock.calls.some(
-          ([event, reply]) =>
+        replies.mock.calls.some(([event, rawReply]) => {
+          const reply = controlWorkerReply(rawReply);
+          return (
             event === 'message' &&
             reply?.id === request.id &&
             reply?.operation === request.operation &&
             reply?.status === 'ok'
-        )
+          );
+        })
       )
     ).toBe(true);
     let refusal: unknown;
@@ -111,11 +117,14 @@ it('ORACLE S7 retains the logical Core target and its distinct original parent t
     const target = await store.createWorkspace('Logical target');
     const original = await store.createWorkspace('Original accepted scope');
     replies = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (event, ...args) {
-      const request = posts.mock.calls.find(
-        ([message]) =>
-          message.operation === 'private-workspace' && message.input.workspaceId === target.id
-      )?.[0];
-      if (event === 'message' && request && args[0]?.id === request.id && !forwardAck) {
+      const request = posts.mock.calls
+        .map(([message]) => controlWorkerRequest(message))
+        .find(
+          (message) =>
+            message?.operation === 'private-workspace' && message.input.workspaceId === target.id
+        );
+      const reply = controlWorkerReply(args[0]);
+      if (event === 'message' && request && reply?.id === request.id && !forwardAck) {
         forwardAck = () => {
           emit.call(this, event, ...args);
         };

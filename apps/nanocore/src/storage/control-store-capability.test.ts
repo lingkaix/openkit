@@ -15,6 +15,7 @@ import {
   prepareControlPermissionDecision,
 } from '../policy/permission-decisions.js';
 import { readWorkerRawOutput } from '../runtime/worker-raw-output.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -394,8 +395,8 @@ it('retains an exact binary Knowledge answer after reopen and refuses a corrupte
     this: Worker,
     ...args: Parameters<Worker['postMessage']>
   ) {
-    const message = args[0];
-    if (message.operation === 'capability' && message.content instanceof ArrayBuffer) {
+    const message = controlWorkerRequest(args[0]);
+    if (message?.operation === 'capability' && message.content instanceof ArrayBuffer) {
       const { content, ...metadata } = message;
       ++frames;
       expect(content.byteLength).toBe(expected.byteLength);

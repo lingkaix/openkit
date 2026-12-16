@@ -24,6 +24,16 @@ import {
   type ControlSqlStatement,
   type ControlWorkerReply,
 } from './control-store-worker-protocol.js';
+import {
+  createCommandDecisionCell,
+  createMultiStageDecisionPlan,
+} from './core-write-decision-word.js';
+import type {
+  CoreWriteWireCommandEnvelope,
+  CoreWriteWireReplyEnvelope,
+} from './core-write-ports.js';
+import { deadlineFromTimeoutMs } from './core-write-time.js';
+import type { CoreWriteOperationName } from './core-write-types.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyScopedMigrations } from './migrate.js';
 import { nativeProductScope } from './workspace-file-records.js';
@@ -71,6 +81,19 @@ function fixture() {
        }
        return result;
      };
+     const prepare = Database.prototype.prepare;
+     Database.prototype.prepare = function(source, ...rest) {
+       const stmt = Reflect.apply(prepare, this, [source, ...rest]);
+       if (/^PRAGMA\\s+synchronous\\s*=\\s*FULL$/i.test(String(source).trim())) {
+         const run = stmt.run.bind(stmt);
+         stmt.run = (...args) => {
+           const result = run(...args);
+           parentPort.postMessage({ fixture: 'full', value: pragma.call(this, 'synchronous', { simple: true }) });
+           return result;
+         };
+       }
+       return stmt;
+     };
      const exec = Database.prototype.exec;
      Database.prototype.exec = function(sql) {
        const publishing = /^COMMIT$/i.test(sql) && Atomics.compareExchange(workerData.gate, 0, 1, 2) === 1;
@@ -105,15 +128,19 @@ function fixture() {
   const held = new Promise<void>((resolve) => {
     markHeld = resolve;
   });
-  worker.on('message', (reply) => {
-    if (reply.fixture === 'full') {
-      full.push(reply.value);
+  worker.on('message', (raw) => {
+    if (raw.fixture === 'full') {
+      full.push(raw.value);
       return;
     }
-    if (reply.fixture === 'held') {
+    if (raw.fixture === 'held') {
       markHeld();
       return;
     }
+    const reply =
+      raw?.kind === 'core-write-reply'
+        ? ((raw as CoreWriteWireReplyEnvelope).reply as ControlWorkerReply)
+        : (raw as ControlWorkerReply);
     pending.get(reply.id)?.resolve(reply);
     pending.delete(reply.id);
   });
@@ -125,8 +152,30 @@ function fixture() {
   function send(body: Record<string, unknown>) {
     return new Promise<ControlWorkerReply>((resolve, reject) => {
       const id = nextId++;
+      const command = { database: 'workspace', ...body };
+      const operation = command.operation as CoreWriteOperationName;
+      const scope = typeof command.database === 'string' ? command.database : 'workspace';
+      const envelope: CoreWriteWireCommandEnvelope = {
+        kind: 'core-write-command',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        hostIncarnation: 'bundle-fixture',
+        id,
+        operation,
+        portKind: 'ordinary',
+        crossPortOrder: { causalLaneKey: 'bundle', barrierEpoch: 0 },
+        originalKey: { kind: 'business-key', scope, key: `req-${id}` },
+        inputDigest: `sha256:bundle-${id}`,
+        expectedTenure: null,
+        deadline: deadlineFromTimeoutMs(30_000),
+        decisionCell: createCommandDecisionCell(),
+        stagePlan:
+          operation === 'open' && 'initialize' in command && command.initialize !== undefined
+            ? createMultiStageDecisionPlan(['migration'])
+            : null,
+        command: { ...command, operation },
+      };
       pending.set(id, { resolve, reject });
-      worker.postMessage({ version: CONTROL_WORKER_VERSION, database: 'workspace', id, ...body });
+      worker.postMessage(envelope);
     });
   }
   const result = { worker, root, path, gate, held, full, send };

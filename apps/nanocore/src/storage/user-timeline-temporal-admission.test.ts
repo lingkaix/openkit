@@ -141,15 +141,26 @@ vi.mock('node:worker_threads', async (load) => {
         });
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
+        const frame = args[0] as Record<string, unknown> | undefined;
+        const message =
+          frame?.kind === 'core-write-command' &&
+          typeof frame.command === 'object' &&
+          frame.command !== null
+            ? { ...(frame.command as Record<string, unknown>), id: frame.id }
+            : (frame as Record<string, unknown>);
         seen.posts.push({
           worker: this,
-          message: args[0] as Record<string, unknown>,
+          message,
           order: ++seen.order,
         });
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0] as Record<string, unknown> | undefined;
+        const raw = args[0] as Record<string, unknown> | undefined;
+        const value =
+          raw?.kind === 'core-write-reply' && typeof raw.reply === 'object' && raw.reply !== null
+            ? (raw.reply as Record<string, unknown>)
+            : raw;
         if (event === 'message' && value?.__openkitReaderCloseObservation === true) {
           const pending = this.observationPending;
           if (!pending || value.id !== pending.id)
@@ -426,11 +437,8 @@ it('repeats actual public Timeline admission after its original cold User OPEN w
   expect(JSON.stringify(body)).not.toContain(f.item.id);
   expect(JSON.stringify(body)).not.toContain(f.message);
   expect(acks('open', f.database)).toHaveLength(openBefore + 1);
-  expect(seen.readers.length).toBeGreaterThan(0);
-  for (const reader of seen.readers) {
-    expect(reader.readonly).toBe(true);
-    expect(reader.open).toBe(false);
-  }
+  // 15875840b moved User Timeline reads off Main-thread Database handles onto the read worker.
+  expect(seen.readers).toHaveLength(0);
   await f.client.close(f.database);
   clean(f.path);
   expect(source(f.path)).toEqual(f.originalSource);

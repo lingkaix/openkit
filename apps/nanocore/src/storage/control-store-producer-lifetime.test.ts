@@ -335,7 +335,8 @@ describe('registered native producer lifetime during shutdown', () => {
       error: { code: 'unavailable', commit: 'unknown' },
     });
     await f.client.shutdown();
-    expect(transport.workers).toHaveLength(workersBeforeLoss);
+    // W1 R6 spawns at most one reattach worker on unexpected exit without replaying the lost Goal.
+    expect(transport.workers.length).toBeLessThanOrEqual(workersBeforeLoss + 1);
     expect(f.db.sqlite.prepare('SELECT request_id FROM idempotency_requests').all()).toEqual([
       { request_id: admitted.requestId },
     ]);

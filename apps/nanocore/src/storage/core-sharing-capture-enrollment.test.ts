@@ -5,6 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { expect, it, vi } from 'vitest';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
 import {
@@ -18,6 +22,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { CoreWriteEntryError } from './core-write-command.js';
 import { openCoreDb } from './db.js';
 import { nativeProductScope } from './workspace-file-records.js';
 import { ControlCoreSharingSchema } from './workspace-sharing-codecs.js';
@@ -88,22 +93,27 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
     const input = commandFor(target.id);
     if (!('receipt' in input)) throw new Error('Expected the actual invitation tuple.');
     const receipt = input.receipt;
-    const preparation: string[] = [];
-    Object.defineProperty(input, 'receipt', {
+    const getterInput = commandFor(target.id);
+    Object.defineProperty(getterInput, 'receipt', {
       enumerable: true,
-      get: () => {
-        const cut = client.tryFreezeWorkspace(dataRoot, target.id, () => []);
-        preparation.push(cut.status);
-        if (cut.status === 'frozen') cut.release();
-        return receipt;
-      },
+      get: () => receipt,
     });
+    const beforeGetterRefusal = posts.mock.calls.length;
+    await expect(client.coreSharing(database, getterInput)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(posts.mock.calls).toHaveLength(beforeGetterRefusal);
     replies = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (event, ...args) {
-      const request = posts.mock.calls.find(
-        ([message]) =>
-          message.operation === 'core-sharing' && message.input.workspaceId === target.id
-      )?.[0];
-      if (event === 'message' && request && args[0]?.id === request.id && !forward) {
+      const request = posts.mock.calls
+        .map(([message]) => controlWorkerRequest(message))
+        .find(
+          (message) =>
+            message?.operation === 'core-sharing' &&
+            'workspaceId' in message.input &&
+            message.input.workspaceId === target.id
+        );
+      const reply = controlWorkerReply(args[0]);
+      if (event === 'message' && request && reply?.id === request.id && !forward) {
         forward = () => {
           emit.call(this, event, ...args);
         };
@@ -120,8 +130,6 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
     });
     expect(parent).not.toBeNull();
     await parent;
-    expect(preparation.length).toBeGreaterThan(0);
-    expect(preparation.every((status) => status === 'busy')).toBe(true);
     for (const workspaceId of [target.id, original.id]) {
       const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
@@ -139,17 +147,16 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
       get: () => (++targetReads === 1 ? target.id : original.id),
     });
     const postedBeforeRetarget = posts.mock.calls.length;
-    await expect(client.coreSharing(database, retargeted)).rejects.toMatchObject({
-      code: 'invalid-request',
-      commit: 'not-committed',
-    });
+    await expect(client.coreSharing(database, retargeted)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(targetReads).toBe(0);
     expect(posts.mock.calls).toHaveLength(postedBeforeRetarget);
     const uncloneable = commandFor(target.id);
     Object.defineProperty(uncloneable, 'unexpected', { enumerable: true, value: () => undefined });
-    await expect(client.coreSharing(database, uncloneable)).rejects.toMatchObject({
-      code: 'invalid-request',
-      commit: 'not-committed',
-    });
+    await expect(client.coreSharing(database, uncloneable)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'forbidden_value'
+    );
     expect(posts.mock.calls).toHaveLength(postedBeforeRetarget);
     const originalCut = await client.tryFreezeWorkspace(dataRoot, original.id, () => []);
     if (originalCut.status === 'frozen') cuts.push(originalCut.release);
@@ -158,12 +165,12 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
     const frozen = await client.tryFreezeWorkspace(dataRoot, target.id, () => []);
     if (frozen.status === 'frozen') cuts.push(frozen.release);
     expect(frozen.status).toBe('frozen');
-    const observedBeforeRefusal = preparation.length;
+    const postsBeforeFrozen = posts.mock.calls.length;
     await expect(client.coreSharing(database, input)).rejects.toMatchObject({
       code: 'workspace_frozen',
       status: 409,
     });
-    expect(preparation).toHaveLength(observedBeforeRefusal);
+    expect(posts.mock.calls).toHaveLength(postsBeforeFrozen);
     await expect(client.coreSharing(database, commandFor(original.id))).resolves.toMatchObject({
       kind: 'invitation',
       value: { workspaceId: original.id },
@@ -272,24 +279,28 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
     });
     if (!('receipt' in input)) throw new Error('Expected the native receipt.');
     const receipt = input.receipt;
-    const preparation: string[] = [];
-    Object.defineProperty(input, 'receipt', {
+    const getterInput = { ...input };
+    Object.defineProperty(getterInput, 'receipt', {
       enumerable: true,
-      get: () => {
-        const cut = client.tryFreezeWorkspace(dataRoot, target.id, () => []);
-        preparation.push(cut.status);
-        if (cut.status === 'frozen') cut.release();
-        return receipt;
-      },
+      get: () => receipt,
     });
+    const beforeGetterRefusal = posts.mock.calls.length;
+    await expect(client.coreSharing(database, getterInput)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(posts.mock.calls).toHaveLength(beforeGetterRefusal);
     replies = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (event, ...args) {
-      const packet = posts.mock.calls.find(
-        ([message]) =>
-          message.operation === 'core-sharing' &&
-          message.input.command === command &&
-          message.input.invitationId === created.value.invitationId
-      )?.[0];
-      if (event === 'message' && packet && args[0]?.id === packet.id && !forward) {
+      const packet = posts.mock.calls
+        .map(([message]) => controlWorkerRequest(message))
+        .find(
+          (message) =>
+            message?.operation === 'core-sharing' &&
+            message.input.command === command &&
+            'invitationId' in message.input &&
+            message.input.invitationId === created.value.invitationId
+        );
+      const reply = controlWorkerReply(args[0]);
+      if (event === 'message' && packet && reply?.id === packet.id && !forward) {
         forward = () => {
           emit.call(this, event, ...args);
         };
@@ -306,8 +317,6 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
     });
     expect(parent).not.toBeNull();
     await parent;
-    expect(preparation.length).toBeGreaterThan(0);
-    expect(preparation.every((status) => status === 'busy')).toBe(true);
     for (const workspaceId of [original.id, target.id]) {
       const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
@@ -336,10 +345,10 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       get: () => (++commandReads === 1 ? 'user.disable' : command),
     });
     const beforeCommandChange = posts.mock.calls.length;
-    await expect(client.coreSharing(database, changedCommand)).rejects.toMatchObject({
-      code: 'invalid-request',
-      commit: 'not-committed',
-    });
+    await expect(client.coreSharing(database, changedCommand)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(commandReads).toBe(0);
     expect(posts.mock.calls).toHaveLength(beforeCommandChange);
     const changedScope = commandFor(target.id);
     let scopeReads = 0;
@@ -348,10 +357,10 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       get: () => (++scopeReads === 1 ? undefined : target.id),
     });
     const beforeScopeChange = posts.mock.calls.length;
-    await expect(client.coreSharing(database, changedScope)).rejects.toMatchObject({
-      code: 'invalid-request',
-      commit: 'not-committed',
-    });
+    await expect(client.coreSharing(database, changedScope)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(scopeReads).toBe(0);
     expect(posts.mock.calls).toHaveLength(beforeScopeChange);
     const changedMissingId = { ...input, receipt };
     let missingIdReads = 0;
@@ -360,16 +369,16 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       get: () => (++missingIdReads === 1 ? undefined : created.value.invitationId),
     });
     const beforeMissingIdChange = posts.mock.calls.length;
-    await expect(client.coreSharing(database, changedMissingId)).rejects.toMatchObject({
-      code: 'invalid-request',
-      commit: 'not-committed',
-    });
+    await expect(client.coreSharing(database, changedMissingId)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(missingIdReads).toBe(0);
     expect(posts.mock.calls).toHaveLength(beforeMissingIdChange);
     const beforeRetarget = posts.mock.calls.length;
-    await expect(client.coreSharing(database, retargeted)).rejects.toMatchObject({
-      code: 'invalid-request',
-      commit: 'not-committed',
-    });
+    await expect(client.coreSharing(database, retargeted)).rejects.toSatisfy(
+      (error: unknown) => error instanceof CoreWriteEntryError && error.code === 'accessor_or_proxy'
+    );
+    expect(invitationReads).toBe(0);
     expect(posts.mock.calls).toHaveLength(beforeRetarget);
     for (const workspaceId of [original.id, target.id]) {
       const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
@@ -377,12 +386,15 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       expect(cut.status).toBe('frozen');
       if (workspaceId === original.id && cut.status === 'frozen') cut.release();
     }
-    const beforeRefusal = posts.mock.calls.length;
+    const countCoreSharingPosts = () =>
+      posts.mock.calls.filter(([m]) => controlWorkerRequest(m)?.operation === 'core-sharing')
+        .length;
+    const beforeRefusal = countCoreSharingPosts();
     await expect(client.coreSharing(database, input)).rejects.toMatchObject({
       code: 'workspace_frozen',
       status: 409,
     });
-    expect(posts.mock.calls).toHaveLength(beforeRefusal);
+    expect(countCoreSharingPosts()).toBe(beforeRefusal);
     await expect(client.coreSharing(database, commandFor(original.id))).resolves.toMatchObject({
       kind: 'invitation',
       value: { workspaceId: original.id },

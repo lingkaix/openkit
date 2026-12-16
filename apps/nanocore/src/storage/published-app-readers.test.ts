@@ -16,6 +16,10 @@ import { ProviderRegistry } from '../providers/registry.js';
 import * as goalOwner from '../runtime/goal-coordinator.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, createTestUserDb, disposeTestStore } from '../test-support/store.js';
@@ -221,8 +225,9 @@ it.each(['established', 'absent'] as const)(
     ) {
       if (!requests.has(this)) {
         requests.set(this, new Map());
-        const listener = (reply: unknown) => {
-          if (typeof reply !== 'object' || reply === null) return;
+        const listener = (rawReply: unknown) => {
+          const reply = controlWorkerReply(rawReply);
+          if (!reply) return;
           const value = reply as { id?: number; status?: string };
           if (value.id === undefined || (value.status !== 'ok' && value.status !== 'error')) return;
           const request = requests.get(this)?.get(value.id);
@@ -235,9 +240,9 @@ it.each(['established', 'absent'] as const)(
         this.on('message', listener);
         listeners.push({ worker: this, listener });
       }
-      if (typeof args[0] !== 'object' || args[0] === null)
-        return Reflect.apply(postMessage, this, args);
-      const request = args[0] as {
+      const rawRequest = controlWorkerRequest(args[0]);
+      if (!rawRequest) return Reflect.apply(postMessage, this, args);
+      const request = rawRequest as {
         id?: number;
         database?: string;
         operation?: string;

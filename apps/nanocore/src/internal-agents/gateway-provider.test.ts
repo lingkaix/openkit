@@ -31,6 +31,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { readWorkObservations } from '../storage/work-observations.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
@@ -3247,7 +3248,7 @@ function holdInternalVaultUseReply() {
     event: string | symbol,
     ...args: unknown[]
   ) {
-    const reply = args[0] as
+    const reply = controlWorkerReply(args[0]) as
       | { operation?: string; status?: string; result?: { kind?: string } }
       | undefined;
     if (

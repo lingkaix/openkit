@@ -23,6 +23,10 @@ import { FsStore } from '../lib/store.js';
 import { recurringTurnPublicationIssue } from '../runtime/recurring-turn-publication.js';
 import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
 import { createApp } from '../test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { createDemoWorkspaceForUser, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
@@ -841,7 +845,9 @@ describe('Workspace JSON transfer cutover', () => {
       this: Worker,
       ...args: Parameters<Worker['postMessage']>
     ) {
-      const message = args[0] as { id?: number; operation?: string; database?: string } | null;
+      const message = controlWorkerRequest(args[0]) as
+        | { id?: number; operation?: string; database?: string }
+        | undefined;
       if (
         message &&
         typeof message.id === 'number' &&
@@ -851,7 +857,7 @@ describe('Workspace JSON transfer cutover', () => {
         if (!pending.has(this)) {
           pending.set(this, new Map());
           const listener = (reply: unknown) => {
-            const row = reply as { id?: number; status?: string } | null;
+            const row = controlWorkerReply(reply) as { id?: number; status?: string } | undefined;
             if (!row || typeof row.id !== 'number') return;
             const operation = pending.get(this)?.get(row.id);
             if (!operation) return;
