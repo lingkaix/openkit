@@ -2,6 +2,8 @@
 
 [Thread binding](../../docs/decisions/20261212-launch_evidence.md) selects the original session report by run. Workspace archive drains the Agent scopes on each main Thread.
 
+NanoCore publishes a Sandbox to the [NanoHost object exchange](src/runtime/README.md) only after it reserves storage and checks the Create intent and placement under [lifecycle protocol P2](../../docs/core/lifecycle-contract.json). The Host can act on the first snapshot that contains the Sandbox.
+
 NanoHost reserves a fresh Sandbox for a credential-dependent run and does not reuse it. Uncertain credential exposure does not permit warm reuse; see [Vault](../../docs/core/vault.md).
 
 A Goal loses authority to use its domain, Tools and human replies when it enters Stopping. A stopping or cancelled card cannot authorize its Task. Policy withdrawal and terminal disposition may follow later. The Goal owner retains committed results and records a grant invalidated before claim as denied and not executed.

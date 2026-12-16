@@ -111,6 +111,7 @@ export async function executeTurnSandboxObject(
     readonly identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
     readonly originPhysicalEpoch: string;
+    readonly targetId?: string;
     readonly requestId: string;
     readonly carriage: Readonly<Record<string, unknown>>;
     readonly createBinding?: TurnSandboxCreateBinding | undefined;
@@ -140,6 +141,7 @@ export async function executeTurnSandboxObject(
     });
     return objectExchange.startSandboxObject({
       spec,
+      ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
       ...(input.consumeResult ? { consumeResult: input.consumeResult } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });

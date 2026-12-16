@@ -209,7 +209,6 @@ import {
   requireStoredNanoHostPhysicalEpoch,
 } from './nanohost-runtime-target.js';
 import {
-  buildTurnSandboxObjectSpec,
   executeTurnSandboxObject,
   isTurnSandboxObjectOperation,
   recoverTurnSandboxCleanup,
@@ -6304,7 +6303,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       let storageBinding: WorkerStorageBinding;
       let attachment: AdmittedWorkerStorageAttachment | undefined;
-      let submittedAllocationSpec: ReturnType<typeof buildTurnSandboxObjectSpec> | undefined;
+      const sandboxIdentity = createHash('sha256')
+        .update(`${incarnationId}\0${attemptId}`)
+        .digest('hex')
+        .slice(0, 24);
+      const sandboxIntegrationBindingRef = `integration-binding-${sandboxIdentity}`;
+      let reservationSubmitted = false;
       try {
         attachment = await this.storageAttachmentAdmission(
           identity,
@@ -6335,16 +6339,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (recorded.state !== 'intent' || !recorded.control.authorityRefs.includes(requested))
           throw new Error('NanoHost Create reservation request is unavailable.');
         outbox = requestIntent;
-        // A-1 (ENG-EPOCH-THREAD-1212, r15): Sandbox identity is per instance, never compatibility key.
-        const allocSandboxIdentity = createHash('sha256')
-          .update(`${incarnationId}\0${attemptId}`)
-          .digest('hex')
-          .slice(0, 24);
         await yieldToMain();
         const sandboxAllocation = {
           sandboxRuntimeId: incarnationId,
           sandboxBindingRef,
-          sandboxIntegrationBindingRef: `integration-binding-${allocSandboxIdentity}`,
+          sandboxIntegrationBindingRef,
           sandboxCompatibilityKey,
           originPhysicalEpoch,
           imageDigest,
@@ -6355,31 +6354,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               : new Date(Date.now() + 300_000).toISOString(),
           maxActiveTurns: this.configuredActiveTurnCapacity(),
         };
-        // W1-U2 A1 + S10 (R1): Core commits the allocation decision and desired Run together FIRST
-        // in one core.sqlite transaction; a lost reply is unknown and resolved by original key
-        // through W8 readback — never inferred from a local boolean flag.
-        const allocationSpec = buildTurnSandboxObjectSpec({
-          identity,
-          attemptId,
-          originPhysicalEpoch,
-          createRequestId: requestId,
-          carriage: createRequest.input,
-          binding: {
-            sandboxBindingRef,
-            sandboxIntegrationBindingRef: sandboxAllocation.sandboxIntegrationBindingRef,
-          },
-        });
-        submittedAllocationSpec = allocationSpec;
-        const admitSandbox =
-          this.sessionDispatch?.admitSandboxAllocation ??
-          this.sessionDispatch?.objectExchange.admitSandboxObject;
-        if (!admitSandbox) {
+        if (!this.sessionDispatch)
           throw new Error('NanoHost object exchange is unavailable for Sandbox allocation.');
-        }
-        await admitSandbox({
-          targetId: target.targetId,
-          spec: allocationSpec,
-        });
+        reservationSubmitted = true;
         storageBinding = selectedChoice
           ? await reserveWorkerStorageAttachment(
               this.coreDb,
@@ -6428,23 +6405,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               attachment
             );
       } catch (error) {
-        // S3 / R6 / 15:28Z + 15:34Z SUP-ANSWER: Entry owns original-key readback before throwing.
-        // Turn acts ONLY on the final error classification; unknown withdraw stays visible.
-        const provedNotCommitted =
-          !submittedAllocationSpec ||
+        // The reservation owner resolves lost replies by original key. Keep unknowns fenced.
+        if (
+          !reservationSubmitted ||
           error instanceof WorkerStorageBindingError ||
-          (error instanceof ControlStoreWorkerError && error.commit === 'not-committed');
-        if (!provedNotCommitted && submittedAllocationSpec) {
-          await publishCoreJournal(this.coreDb, {
-            kind: 'host-desired-objects',
-            mutation: {
-              kind: 'withdraw-core-sandbox-allocation',
-              targetId: target.targetId,
-              createRequestId: submittedAllocationSpec.createRequestId,
-            },
-          });
-        }
-        if (provedNotCommitted) {
+          (error instanceof ControlStoreWorkerError && error.commit === 'not-committed')
+        ) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
         }
         throw error;
@@ -6471,29 +6437,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         }
       } catch (error) {
+        // S2 keeps the Volume locked on revocation. A prior Run still needs its own cleanup.
+        const prior = await this.sessionDispatch.objectExchange.readDesiredObject(
+          target.targetId,
+          incarnationId
+        );
+        if (prior !== null) throw error;
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
-        let cleanupProved = false;
-        try {
-          const withdrawnJson = await publishCoreJournal(this.coreDb, {
-            kind: 'host-desired-objects',
-            mutation: {
-              kind: 'withdraw-core-sandbox-allocation',
-              targetId: target.targetId,
-              createRequestId: submittedAllocationSpec.createRequestId,
-            },
-          });
-          if (withdrawnJson) {
-            const parsed = JSON.parse(withdrawnJson) as { readonly want?: unknown };
-            cleanupProved = parsed.want === 'forget';
-          }
-        } catch {
-          cleanupProved = false;
-        }
         await releaseWorkerStorageAttachment(
           this.coreDb,
           {
             attachmentGeneration: storageBinding.attachmentGeneration,
-            cleanupProved,
+            cleanupProved: true,
             createOriginPhysicalEpoch: originPhysicalEpoch,
             expectedRevision: storageBinding.revision,
             sandboxBindingRef: storageBinding.currentSandboxBindingRef,
@@ -6506,15 +6461,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       }
       let sandboxResult: Record<string, unknown>;
       try {
+        // Lifecycle P2: startSandboxObject publishes Run once, after the reservation,
+        // journal and final authority checks. A Host may settle it on the very next Sync.
         sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', createInput, {
           journal: outbox,
-          createBinding: {
-            sandboxBindingRef,
-            sandboxIntegrationBindingRef: `integration-binding-${createHash('sha256')
-              .update(`${incarnationId}\0${attemptId}`)
-              .digest('hex')
-              .slice(0, 24)}`,
-          },
+          createBinding: { sandboxBindingRef, sandboxIntegrationBindingRef },
           attachment: () =>
             this.storageAttachmentAdmission(identity, attemptId, originPhysicalEpoch),
         });
@@ -6523,10 +6474,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           error instanceof NanoHostEffectNotEnqueuedError &&
           error.operation === 'sandbox.create' &&
           error.requestId === requestId &&
-          !(await this.sessionDispatch?.objectExchange.readDesiredObject(
+          (await this.sessionDispatch.objectExchange.readDesiredObject(
             target.targetId,
             incarnationId
-          ))
+          )) === null
         ) {
           this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
           await releaseWorkerStorageAttachment(
@@ -6566,10 +6517,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         storageRef: storageBinding.storageRef,
       });
       await this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
-      const sandboxIdentity = createHash('sha256')
-        .update(`${incarnationId}\0${attemptId}`)
-        .digest('hex')
-        .slice(0, 24);
       sharedSandbox = {
         bridgeOpen: false,
         oneShotCredentials,
@@ -6598,7 +6545,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sandboxBindingRef,
         sandboxId,
         sandboxCompatibilityKey,
-        sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
+        sandboxIntegrationBindingRef,
         sandboxRuntimeId: incarnationId,
         workerStorageBinding: attachedStorage,
       };
@@ -9991,6 +9938,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             ? requireNanoHostResultObject(
                 await executeTurnSandboxObject(this.sessionDispatch.objectExchange, operation, {
                   identity,
+                  targetId: identity.runtimeTargetId,
                   attemptId,
                   originPhysicalEpoch,
                   requestId: request.requestId,
