@@ -772,16 +772,14 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
   const f = fixture();
   try {
     const source = await prepare(f);
-    // This is non-secret credential-scope metadata, not model-authored request input.
+    // Stay under the W1 4096-element Core write cap while exceeding APPROVAL_DETAIL_BYTES (512 KiB).
     const requester = createOpenKitAccessTokenRecord(f.coreDb, {
       ownerUserId: FIXTURE_LOCAL_USER_ID,
       scope: 'workspace',
-      workspaceIds: [
-        source.workspaceId,
-        ...Array.from({ length: 16_000 }, () => allocateEntityId('ws')),
-      ],
+      workspaceIds: [source.workspaceId],
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
+    const oversizedTerms = { ...source.terms, targetAgentId: 'a'.repeat(524_288) };
     const admin = createOpenKitAccessTokenRecord(f.coreDb, {
       ownerUserId: FIXTURE_LOCAL_USER_ID,
       scope: 'server-admin',
@@ -790,7 +788,7 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
     });
     const raised = await f.serverSend(
       'vault.grant-request',
-      { ...source, requestId: randomUUID() },
+      { ...source, terms: oversizedTerms, requestId: randomUUID() },
       requester.secret
     );
     expect(raised.status).toBe(200);
@@ -809,7 +807,7 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
     const another = await (
       await f.serverSend(
         'vault.grant-request',
-        { ...source, requestId: randomUUID() },
+        { ...source, terms: oversizedTerms, requestId: randomUUID() },
         requester.secret
       )
     ).json();
