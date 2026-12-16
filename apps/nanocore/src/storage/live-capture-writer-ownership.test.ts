@@ -56,6 +56,7 @@ vi.mock('node:worker_threads', async (load) => {
   return {
     ...actual,
     Worker: class extends actual.Worker {
+      readonly #workerOrdinal?: number;
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
         const selected = probe.facts;
         if (!selected) {
@@ -184,6 +185,7 @@ vi.mock('node:worker_threads', async (load) => {
             __q06: { ...selected, role, workerOrdinal, sqliteModule: modulePath },
           },
         });
+        this.#workerOrdinal = workerOrdinal;
         const sha = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
         const originalBytes = options?.eval
           ? Buffer.from(String(filename))
@@ -226,16 +228,23 @@ vi.mock('node:worker_threads', async (load) => {
         }
         const post = this.postMessage.bind(this);
         this.postMessage = (message, ...args) => {
-          if (message?.operation && 'id' in message)
+          const command =
+            message?.kind === 'core-write-command' &&
+            message.command !== null &&
+            typeof message.command === 'object'
+              ? (message.command as Record<string, unknown>)
+              : undefined;
+          const operation = command?.operation ?? message?.operation;
+          const database = message?.database ?? command?.database;
+          if (operation && message !== null && typeof message === 'object' && 'id' in message)
             record('native-post', {
               role,
               workerOrdinal,
               id: message.id,
-              operation: message.operation,
-              database: message.database,
+              operation,
+              database,
             });
-          if (message?.operation === 'open' && message.database === 'generic')
-            probe.onGenericOpenPost?.();
+          if (operation === 'open' && database === 'generic') probe.onGenericOpenPost?.();
           return post(message, ...args);
         };
       }
@@ -262,11 +271,20 @@ vi.mock('node:worker_threads', async (load) => {
               return true;
             }
           }
-          if (value.status === 'ok' || value.status === 'error')
+          // core-write-worker-helpers.ts:651-662,715 emits CoreWriteWireReplyEnvelope
+          // ({ kind: 'core-write-reply', id, operation, reply: { id, operation, status } }).
+          const reply =
+            value.kind === 'core-write-reply' &&
+            value.reply !== null &&
+            typeof value.reply === 'object'
+              ? (value.reply as Record<string, unknown>)
+              : value;
+          if (reply.status === 'ok' || reply.status === 'error')
             record('native-reply', {
-              id: value.id,
-              operation: value.operation,
-              status: value.status,
+              workerOrdinal: this.#workerOrdinal,
+              id: reply.id ?? value.id,
+              operation: reply.operation ?? value.operation,
+              status: reply.status,
             });
         }
         return super.emit(event, ...args);
@@ -643,11 +661,15 @@ describe('Q06 live capture finishing-write ownership', () => {
         );
         expect(posts.length).toBeGreaterThan(0);
         expect(
-          posts.every((post) =>
-            progress.some(
-              (event) =>
-                event.kind === 'native-reply' && event.id === post.id && event.status === 'ok'
-            )
+          posts.every(
+            (post) =>
+              progress.filter(
+                (event) =>
+                  event.kind === 'native-reply' &&
+                  event.workerOrdinal === post.workerOrdinal &&
+                  event.id === post.id &&
+                  event.status === 'ok'
+              ).length === 1
           )
         ).toBe(true);
         expect(
