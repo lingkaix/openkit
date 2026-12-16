@@ -236,7 +236,9 @@ export function createNanoHostOperationImplementations({
     const storage = administratorTransport.storage.value;
     if ((await storage.owner.readSnapshot('nanohost.available', [])).state !== 'ready')
       return unavailableNanoHostTransportStorage();
-    return { storage, writer: administratorTransport };
+    // Only the submit method belongs in the frozen rotation input. Storage holds live owner handles.
+    const writer = { submit: administratorTransport.submit.bind(administratorTransport) };
+    return { storage, writer };
   }
 
   async function readToken(storage: AdmittedNanoHostTransportStorage, tokenId: string) {
