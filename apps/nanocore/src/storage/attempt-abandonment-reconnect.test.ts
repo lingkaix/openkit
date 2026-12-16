@@ -21,10 +21,7 @@ import {
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { prepareWorkerTurnJournalIntents } from '../runtime/worker-governance-turn-executor.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import {
-  openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -36,11 +33,14 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { applyCoreNanoHostAttemptAbandonmentInDb } from './core-journal-native.js';
-import { openAdmittedWorkspaceReadDb, serverStoragePath } from './db.js';
+import { serverStoragePath } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import {
+  decideAttemptAbandonmentWithReadEvidence,
+  readAttemptRecoveryLeaseEvidence,
+} from './test-support/attempt-abandonment-reconnect.fixture.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 it('replays the original committed abandonment while the next Host generation is not ready', async () => {
@@ -177,7 +177,7 @@ it('replays the original committed abandonment while the next Host generation is
         sequence: consumeKey.sequence,
       },
     };
-    const session = storage.recoveryLease(lease).session;
+    const session = readAttemptRecoveryLeaseEvidence(coreDb, lease).session;
     const cleanupDraft = occurrence('cleanup', 'inspect-cleanup', 'worker.inspect-cleanup');
     const cleanup = {
       ...cleanupDraft,
@@ -273,7 +273,7 @@ it('replays the original committed abandonment while the next Host generation is
       },
       { kind: 'finish-cleanup' as const },
     ]) {
-      const current = storage.recoveryLease(closingLease);
+      const current = readAttemptRecoveryLeaseEvidence(coreDb, closingLease);
       expect(
         (
           await native.value.owner.classifyRecovery({
@@ -301,23 +301,8 @@ it('replays the original committed abandonment while the next Host generation is
         })),
     };
     // Exercise the public Core command with the same admitted peer readers used by its worker adapter.
-    const decide = (command = request) => {
-      const reader = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
-      try {
-        return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          coreDb.sqlite
-            .transaction(() =>
-              applyCoreNanoHostAttemptAbandonmentInDb(coreDb, command, {
-                native: sqlite,
-                workspace: reader,
-              })
-            )
-            .immediate()
-        );
-      } finally {
-        reader.sqlite.close();
-      }
-    };
+    const decide = (command = request) =>
+      decideAttemptAbandonmentWithReadEvidence(coreDb, workspaceId, command);
     const first = decide();
     expect(first.state).toBe('settled');
     const snapshot = async () => ({
@@ -505,7 +490,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
         sequence: consumeKey.sequence,
       },
     };
-    const session = storage.recoveryLease(lease).session;
+    const session = readAttemptRecoveryLeaseEvidence(coreDb, lease).session;
     const cleanupDraft = occurrence('cleanup', 'inspect-cleanup', 'worker.inspect-cleanup');
     const cleanup = {
       ...cleanupDraft,
@@ -601,7 +586,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
       },
       { kind: 'finish-cleanup' as const },
     ]) {
-      const current = storage.recoveryLease(closingLease);
+      const current = readAttemptRecoveryLeaseEvidence(coreDb, closingLease);
       expect(
         (
           await native.value.owner.classifyRecovery({

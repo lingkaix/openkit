@@ -9,12 +9,11 @@ import {
 import { ProviderRegistry } from '../providers/registry.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import * as nativeResumeSelection from '../runtime/native-resume-selection.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import {
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -35,6 +34,10 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { applyMigrations } from './migrate.js';
+import {
+  hasHarnessHandleForLaunchEvidence,
+  readSandboxHarnessDrainEvidence,
+} from './test-support/nanohost-resident-replacement.fixture.js';
 import { readOriginalTurnRun } from './turn-launch-records.js';
 
 it.each([
@@ -125,9 +128,7 @@ it.each([
         })
       ).complete();
       const resident = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readResidentWorker(sqlite, { workspaceId, threadId })
-        );
+        readAdmittedNanoHostNamed(coreDb, 'nanohost.resident-worker', [{ workspaceId, threadId }]);
       const originalRun = (run: typeof first) => {
         const scoped = openWorkspaceReadDb(root, workspaceId);
         try {
@@ -142,7 +143,7 @@ it.each([
           scoped.sqlite.close();
         }
       };
-      const original = resident()!;
+      const original = (await resident())!;
       const admissionHistory = originalRun(first);
       expect(admissionHistory.launch).toMatchObject({
         launchId: first.launchId,
@@ -238,13 +239,7 @@ it.each([
             expect(opened).toBeGreaterThan(closed);
             expect(commands[closed]?.launchId).toBe(first.launchId);
             expect(commands[opened]).toMatchObject({ launchId, hasResume: false });
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                sqlite
-                  .prepare('SELECT 1 FROM harness_handles WHERE launch_id=?')
-                  .get(first.launchId)
-              )
-            ).toBeUndefined();
+            expect(hasHarnessHandleForLaunchEvidence(coreDb, first.launchId)).toBe(false);
           }
         } else {
           await expect(admission).rejects.toMatchObject({ code: 'recovery_required' });
@@ -258,22 +253,15 @@ it.each([
               },
             ]);
             expect(commands.some(({ operation }) => operation === 'session.open')).toBe(false);
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                sqlite
-                  .prepare(`SELECT s.drain_state AS drain, h.operation_state AS operation
-                FROM sandbox_runtime_records s JOIN harness_instance_records h
-                  ON h.sandbox_runtime_id=s.sandbox_runtime_id
-                JOIN harness_handles b ON b.harness_instance_id=h.harness_instance_id
-                WHERE b.launch_id=?`)
-                  .get(first.launchId)
-              )
-            ).toEqual({ drain: 'draining', operation: 'unknown' });
+            expect(readSandboxHarnessDrainEvidence(coreDb, first.launchId)).toEqual({
+              drain: 'draining',
+              operation: 'unknown',
+            });
           } else {
             expect(commands).toEqual([]);
             expect(retiredEffects()).toEqual([]);
           }
-          expect(resident()).toMatchObject({
+          expect(await resident()).toMatchObject({
             id: original.id,
             runId: original.runId,
             participantId: original.participantId,
@@ -284,7 +272,9 @@ it.each([
         expect(store.getTurnEvents(first.entry.turnId)).toEqual(history);
         expect(requireSchedulerExecutionAttempt(coreDb, first.attemptId)).toEqual(originalAttempt);
         expect(originalRun(first)).toEqual(admissionHistory);
-        expect(resident()?.id).toBe(scenario === 'switch agent' ? second.launchId : first.launchId);
+        expect((await resident())?.id).toBe(
+          scenario === 'switch agent' ? second.launchId : first.launchId
+        );
       } finally {
         predecessorSpy.mockRestore();
         commandSpy.mockRestore();

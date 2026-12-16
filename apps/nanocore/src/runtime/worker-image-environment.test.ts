@@ -15,16 +15,16 @@ import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import {
+  readAdmittedImageEnvironmentEvidence,
+  readWorkerImageEnvironmentJsonEvidence,
+} from '../storage/test-support/worker-image-environment.fixture.js';
+import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { disposeTestStore } from '../test-support/store.js';
-import {
-  readAdmittedTestNanoHostRefusing,
-  requireTestNanoHostOwner,
-} from '../test-support/tail-port-a.js';
+import { requireTestNanoHostOwner } from '../test-support/tail-port-a.js';
 import {
   readAdmittedWorkerImageEnvironment,
   WorkerImageSettlementConflict,
@@ -72,9 +72,7 @@ const admitWorkerImageEnvironment = (
 
 /** The Core-frame reader is retired; admitted image defaults are read from the NanoHost file. */
 const readAdmitted = (db: CoreDb, digest: string) =>
-  readAdmittedTestNanoHostRefusing(db, (sqlite) =>
-    readAdmittedWorkerImageEnvironment({ sqlite }, digest)
-  );
+  readAdmittedImageEnvironmentEvidence(db, digest);
 
 describe('confirmed image environment settlement', () => {
   it('withholds defaults until exact confirmation and carries admission across restart', async () => {
@@ -146,15 +144,7 @@ describe('confirmed image environment settlement', () => {
           .run(extended, '1'.repeat(64))
       );
       await admitWorkerImageEnvironment(db, candidate, { imageDigest, defaultsDigest, values: {} });
-      expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
-          sqlite
-            .prepare(
-              'SELECT native_environment_json AS bytes FROM worker_image_settlements WHERE request_id = ?'
-            )
-            .get('1'.repeat(64))
-        )
-      ).toEqual({ bytes: extended });
+      expect(readWorkerImageEnvironmentJsonEvidence(db, '1'.repeat(64))).toBe(extended);
     } finally {
       await disposeTestStore(root, db);
     }
@@ -192,15 +182,7 @@ describe('confirmed image environment settlement', () => {
             values,
           })
       ).rejects.toThrow();
-      expect(
-        readAdmittedTestNanoHost(db, (sqlite) =>
-          sqlite
-            .prepare(
-              'SELECT native_environment_json AS environment FROM worker_image_settlements WHERE request_id = ?'
-            )
-            .get('2'.repeat(64))
-        )
-      ).toEqual({ environment: null });
+      expect(readWorkerImageEnvironmentJsonEvidence(db, '2'.repeat(64))).toBeNull();
       await mutateAdmittedTestNanoHost(db, (sqlite) =>
         sqlite
           .prepare(
@@ -288,7 +270,13 @@ it('reopens exact NanoHost image records and refuses changed replays and default
       )
       .pluck()
       .all()
-  ).toEqual([...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort());
+  ).toEqual(
+    [
+      ...nanoHostStoreDescriptor.requiredTables,
+      'lifecycle_original_commits',
+      'receipt_prune_horizon',
+    ].sort()
+  );
   expect(readWorkerImageSettlement({ sqlite }, acquisition.requestId)).toEqual(acquisition);
   expect(readWorkerImageSettlement({ sqlite }, failedBuild.requestId)).toEqual(failedBuild);
   expect(readAdmittedWorkerImageEnvironment({ sqlite }, imageDigest)).toEqual(canonical);

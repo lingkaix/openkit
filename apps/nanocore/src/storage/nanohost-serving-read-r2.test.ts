@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
@@ -23,6 +22,10 @@ import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import {
+  readHarnessOperationStateEvidence,
+  readNonClosedSandboxAttemptsEvidence,
+} from './test-support/nanohost-serving-read-r2.fixture.js';
 
 it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget as available capacity', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-k7-native-observation-'));
@@ -54,30 +57,26 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     ),
   });
   const context = { actor: { kind: 'local' as const, userId }, workspaceId };
-  expect(() => operations.list(context, { limit: 10 })).toThrow(
+  await expect(operations.list(context, { limit: 10 })).rejects.toThrow(
     expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
   );
   const native = await openAdmittedTestNanoHost(coreDb);
-  expect(operations.list(context, { limit: 10 })).toEqual({ items: [], nextCursor: null });
-  const empty = native.value.owner.read((sqlite) =>
-    nonClosedSandboxAttempts(
-      coreDb,
-      'nanohost',
-      {
-        scope: {
-          workspaceId,
-          threadId: testEntityId('th', 'empty-target'),
-          turnId: testEntityId('tu', 'empty-target'),
-        },
-        snapshotId: 'empty-target-package',
+  expect(await operations.list(context, { limit: 10 })).toEqual({ items: [], nextCursor: null });
+  const empty = readNonClosedSandboxAttemptsEvidence(
+    coreDb,
+    {
+      scope: {
+        workspaceId,
+        threadId: testEntityId('th', 'empty-target'),
+        turnId: testEntityId('tu', 'empty-target'),
       },
-      'empty-target',
-      'a'.repeat(64),
-      'empty-sandbox',
-      { sqlite }
-    )
+      snapshotId: 'empty-target-package',
+    },
+    'empty-target',
+    'a'.repeat(64),
+    'empty-sandbox'
   );
-  expect(empty).toEqual({ state: 'ready', value: [] });
+  expect(empty).toEqual([]);
   const placement = {
     deploymentId: readDataRootLayoutMarker(root).deploymentId,
     identityId: 'empty-target',
@@ -169,11 +168,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     corePrepare.mockRestore();
   }
   expect(recordNativeHandleDigest).not.toHaveBeenCalled();
-  expect(
-    native.value.owner.read((sqlite) =>
-      sqlite.prepare('SELECT operation_state FROM harness_instance_records').pluck().get()
-    )
-  ).toEqual({ state: 'ready', value: 'idle' });
+  expect(readHarnessOperationStateEvidence(coreDb)).toBe('idle');
 
   const recheckAuthority = vi.fn(async () => {});
   const lineage = {

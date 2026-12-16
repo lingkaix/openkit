@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { FsStore } from '../lib/store.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   ControlStoreWorkerError,
@@ -24,7 +27,7 @@ import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedBackendSession,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
@@ -60,11 +63,15 @@ import {
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
 import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
-import { createAndReserveWorkerStorageAttachment } from './worker-storage-bindings.js';
+import {
+  createAndReserveWorkerStorageAttachment,
+  type WorkerStorageAudienceSelection,
+} from './worker-storage-bindings.js';
 
 /** Stock canonical physical Epochs. Same vectors as the native environment and S6 witnesses. */
 const EPOCH_A = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const EPOCH_B = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
+const EMPTY_POLICY_DOCUMENT = { schemaVersion: 1, statements: [] } as const;
 
 const nativeFixtures = new WeakMap<CoreDb, Database.Database>();
 
@@ -79,7 +86,7 @@ function fixtureTarget(coreDb: CoreDb, input: ControlRuntimeTargetInput) {
 }
 
 /** Creates one dispatched lease in an isolated Core database. */
-async function createFixture() {
+async function createFixture(options?: { readonly seedWorkspaceThread?: boolean }) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-backend-session-'));
   const coreDb = openCoreDb(dataRoot);
   onTestFinished(async () => {
@@ -89,17 +96,59 @@ async function createFixture() {
     rmSync(dataRoot, { force: true, recursive: true });
   });
   applyMigrations(coreDb);
-  await openAdmittedTestNanoHost(coreDb);
-  nativeFixtures.set(
-    coreDb,
-    new Database(serverStoragePath(dataRoot, 'nanohost'), { fileMustExist: true })
-  );
   ensureLocalUser(coreDb);
+  if (options?.seedWorkspaceThread) {
+    const bootstrapStore = new FsStore({ dataRoot });
+    await bootstrapStore.importWorkspaceSnapshot({
+      workspace: {
+        id: 'ws_00000000-0000-7000-8000-000000000001',
+        name: 'Backend pin fixture',
+        kind: 'code',
+        status: 'active',
+        counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+        createdAt: '2026-07-15T00:00:00.000Z',
+        updatedAt: '2026-07-15T00:00:00.000Z',
+      },
+      threads: [
+        {
+          id: testEntityId('th', 'thread_backend_session'),
+          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          name: 'Backend pin thread',
+          preview: 'Backend pin fixture thread.',
+          status: 'active',
+          entryPath: 'conversation',
+          visibility: 'workspace',
+          createdAt: '2026-07-15T00:00:00.000Z',
+          updatedAt: '2026-07-15T00:00:00.000Z',
+        },
+      ],
+      knowledge: [],
+      turns: [],
+      itemRevisions: [],
+      artifacts: [],
+      turnEvents: [],
+      notebookInitialization: {
+        requestId: randomUUID(),
+        producer: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        instructionReference: 'test-fixture:worker-backend-sessions',
+      },
+      initialNotebookFiles: {},
+    });
+    await shutdownControlStoreWorkerClient();
+  }
   recordWorkspaceOwnerMembership({
     coreDb,
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
   });
+  if (options?.seedWorkspaceThread) {
+    await shutdownControlStoreWorkerClient();
+  }
+  await openAdmittedTestNanoHost(coreDb);
+  nativeFixtures.set(
+    coreDb,
+    new Database(serverStoragePath(dataRoot, 'nanohost'), { fileMustExist: true })
+  );
   const entry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
@@ -116,6 +165,9 @@ async function createFixture() {
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     now: () => '2026-07-15T00:00:01.000Z',
   });
+  const attemptCreatedAt = options?.seedWorkspaceThread
+    ? new Date().toISOString()
+    : '2026-07-15T00:00:02.000Z';
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'lease_backend_session'),
@@ -123,7 +175,7 @@ async function createFixture() {
     inputRef: 'aepsnap_backend_session',
     bindingRef: 'lease-binding:lease_backend_session',
     sessionCompatibilityKey: 'fixture-compatibility',
-    now: () => '2026-07-15T00:00:02.000Z',
+    now: () => attemptCreatedAt,
   });
   const target = fixtureTarget(coreDb, {
     kind: 'allocate',
@@ -263,7 +315,7 @@ it('pins an explicit compute-only original before Workspace Create', async () =>
 });
 
 it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second atomic pin', async () => {
-  const coreDb = await createFixture();
+  const coreDb = await createFixture({ seedWorkspaceThread: true });
   const base = materializingInput();
   const incarnationId = 'sbxi_019af584-1234-7abc-8123-456789abcdef';
   const session = await recordWorkerBackendSessionMaterializing(coreDb, {
@@ -282,14 +334,52 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
   } finally {
     workspace.sqlite.close();
   }
+  const workspaceConfigRoot = join(coreDb.dataRoot, 'workspaces', session.workspaceId, 'config');
+  mkdirSync(workspaceConfigRoot, { recursive: true });
+  writeFileSync(
+    join(workspaceConfigRoot, 'workspace.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workspace: {
+        name: 'Backend pin fixture',
+        policy: { mediation: EMPTY_POLICY_DOCUMENT },
+      },
+    })
+  );
+  const configManager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
+  await configManager.bindNativePolicyPublication(coreDb);
   const { value } = await reopenAdmittedTestNanoHost(coreDb);
+  const authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors'] = async (
+    listed
+  ) => {
+    const result = await value.owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+      session.workspaceId,
+      {
+        workspaceId: session.workspaceId,
+        threadId: session.threadId,
+        turnId: session.turnId,
+        launchId: session.launchId,
+        packageSnapshotId: session.packageSnapshotId,
+        agentId: 'agent_codex_host',
+        triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+      },
+      EMPTY_POLICY_DOCUMENT,
+      listed.map(({ workspaceId, threadId, contributorRef }) => ({
+        workspaceId,
+        threadId,
+        contributorRef,
+      })),
+    ]);
+    if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+    return result.value;
+  };
   const storageRef = testEntityId('wst', 'atomic-original-reserve');
   const reserve = (selectedStorageRef = storageRef, selectedIncarnation = incarnationId) =>
     createAndReserveWorkerStorageAttachment(
       coreDb,
       {
         launchId: session.launchId,
-        authorizeContributor: () => true,
+        authorizeContributors,
         deploymentId: session.deploymentId,
         storageRef: selectedStorageRef,
         sandboxBindingRef: `binding-${selectedIncarnation}`,
@@ -328,7 +418,6 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
         target,
         readSnapshot: value.owner.readSnapshot,
         write: value.owner.writeStorageAttachment,
-        authorizeContributor: () => true,
         expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
       }
     );
@@ -528,9 +617,7 @@ async function prepareBackendLaunch(
     });
     if (command?.operation !== 'turn.start')
       throw new Error('Backend launch fixture has no dispatched Turn start.');
-    return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, attemptId)
-    );
+    return await readAdmittedBackendSession(coreDb, attemptId);
   };
 }
 
