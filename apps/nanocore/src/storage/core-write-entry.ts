@@ -3322,8 +3322,15 @@ export function createCoreWriteEntry<
           : opening !== undefined
             ? hosts[opening.hostIndex]
             : undefined;
+      // Receipt readback can finish before the replacement writer reopens this database.
+      // Keep new SQL writes in the bounded opening wait. The post still requires isolation to end.
+      const reattaching =
+        command.operation === 'write' && !recovery && opening?.acknowledged && !opening.retirement
+          ? targetHost?.reattachPromise
+          : undefined;
       const ready =
-        command.operation !== 'open' &&
+        reattaching ??
+        (command.operation !== 'open' &&
         opening &&
         (!opening.acknowledged ||
           [...pending.values()].some(
@@ -3331,13 +3338,14 @@ export function createCoreWriteEntry<
               !item.ready && 'database' in item.command && item.command.database === database
           ))
           ? opening.promise
-          : undefined;
+          : undefined);
       if (
         !targetHost ||
         targetHost.failed ||
         (!internalReattachOpen &&
           command.operation !== 'shutdown' &&
           command.operation !== 'shutdown-readers' &&
+          !reattaching &&
           reconciler.isHostIsolated(targetHost.index))
       ) {
         return Promise.reject(
@@ -3889,8 +3897,22 @@ export function createCoreWriteEntry<
         worker.ref();
         if (ready !== undefined) {
           void ready.then(
-            () => {
+            (reopened) => {
               if (pending.get(id) !== entry) return;
+              if (
+                reattaching &&
+                (!reopened ||
+                  !opening?.acknowledged ||
+                  opening.retirement ||
+                  deps.openings.get(opening.command.database) !== opening)
+              ) {
+                complete(
+                  id,
+                  undefined,
+                  new ControlStoreWorkerError('unavailable', 'not-committed')
+                );
+                return;
+              }
               entry.ready = true;
               post(entry);
             },
