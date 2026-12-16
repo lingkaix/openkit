@@ -250,6 +250,8 @@ it('X4 D1-W5 the admitted H2 exchange cannot write a stale first Sync during Rea
         revisions: f.core.sqlite.prepare('SELECT * FROM host_desired_revisions').all(),
         objects: f.core.sqlite.prepare('SELECT * FROM host_desired_objects').all(),
         handoffs: f.core.sqlite.prepare('SELECT * FROM host_native_handoff_outbox').all(),
+        // A stale Sync must not commit its own Core replay receipt either.
+        coreReceipts: f.core.sqlite.prepare('SELECT * FROM idempotency_requests').all(),
         receipts: readTestEvidence(f.core, (sqlite) =>
           sqlite.prepare('SELECT * FROM worker_image_settlements').all()
         ),

@@ -711,6 +711,122 @@ it('rechecks the inference binding after the first streamed chunk before deliver
   expect(f.onRawOutputStop).not.toHaveBeenCalled();
 });
 
+it.each(['provider admission', 'stream delivery'] as const)(
+  'holds inference %s until the pending current binding resolves',
+  async (phase) => {
+    // The pending-authority barrier: the current binding read stays unresolved, so any delivery
+    // before it resolves is observable.
+    const authority = Promise.withResolvers<void>();
+    const joined = Promise.withResolvers<void>();
+    let held = false;
+    let waiting = false;
+    const refusedRead = vi.fn();
+    const f = await fixture(true, undefined, true, 'complete', {
+      async resolveTokenBinding() {
+        if (held) {
+          // A second binding read during the hold would not be joined to this barrier.
+          if (waiting) refusedRead();
+          waiting = true;
+          joined.resolve();
+          await authority.promise;
+          waiting = false;
+        }
+        return { status: 'accepted' };
+      },
+    });
+    const release = () => {
+      held = false;
+      authority.resolve();
+    };
+    const encoder = new TextEncoder();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    let admitted = false;
+    const emit = (content: string) =>
+      source.enqueue(
+        encoder.encode(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { content }, finish_reason: null }],
+          })}\n\n`
+        )
+      );
+    const finish = () => {
+      source.enqueue(
+        encoder.encode(
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        )
+      );
+      source.close();
+    };
+    f.dispatch.mockImplementation(
+      async (_provider, _request, context: LLMGatewayDispatchContext) => {
+        if (phase === 'provider admission') held = true;
+        await context.transport!.finalRequestAdmission!({
+          payload: { messages: [{ role: 'user', content: 'hello' }] },
+          contextWindowTokens: 400_000,
+          outputReserveTokens: 4_096,
+        });
+        admitted = true;
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            source = controller;
+            emit('hello');
+            if (phase === 'provider admission') finish();
+          },
+        });
+      }
+    );
+    const joinedFirst = (completion: Promise<unknown>) =>
+      Promise.race([joined.promise.then(() => true), completion.then(() => false)]);
+    try {
+      const responsePromise = f.post(true, 'chat/completions');
+      if (phase === 'provider admission') {
+        expect(await joinedFirst(responsePromise)).toBe(true);
+        // A sibling macrotask proves progress while the provider admission stays held.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(admitted).toBe(false);
+        release();
+      }
+      const response = await responsePromise;
+      expect(response.status).toBe(200);
+      expect(admitted).toBe(true);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let result = '';
+      if (phase === 'stream delivery') {
+        result += decoder.decode((await reader.read()).value, { stream: true });
+        expect(result).toContain('hello');
+        held = true;
+        emit(' world');
+        finish();
+        let delivered = false;
+        const next = reader.read().then((chunk) => {
+          delivered = true;
+          return chunk;
+        });
+        expect(await joinedFirst(next)).toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(delivered).toBe(false);
+        release();
+        const chunk = await next;
+        if (!chunk.done) result += decoder.decode(chunk.value, { stream: true });
+      }
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        result += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(result).toContain('hello');
+      expect(result).toContain('data: [DONE]');
+      expect(result).not.toContain('worker_inference_stream_failed');
+      if (phase === 'stream delivery') expect(result).toContain(' world');
+      expect(refusedRead).not.toHaveBeenCalled();
+      expect(f.onRawOutputStop).not.toHaveBeenCalled();
+    } finally {
+      release();
+    }
+  }
+);
+
 it('preserves a pre-provider storage refusal after stream preparation normalizes it', async () => {
   let providerAdmission = false;
   const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});

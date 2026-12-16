@@ -977,7 +977,8 @@ describe('private NanoHost Harness records', () => {
         loopbackCredential: () => credentials.shift()!.toString('base64url'),
       });
       await queueNanoHostHarnessOperation(coreDb, { ...input, prepared });
-      // v0.2.0 baseline bytes, contract-evolution.md:97-99. Captured from the session.open writer.
+      // v0.2.0 baseline field names, contract-evolution.md:97-99. The nativeEnvironment keys keep the
+      // mixed order of the 4a8a9d649 producer, so a canonical re-encoding cannot reproduce these bytes.
       const historical = {
         bytes:
           '{"adapterId":"codex",' +
@@ -987,13 +988,24 @@ describe('private NanoHost Harness records', () => {
           '"harnessHandleId":"agent-session-binding-1",' +
           '"inferenceLoopbackCredentialHash":"56d5fa7333f6d747db42c239407e5da4c32f4c79f35d092b134fd35a402d9c5c",' +
           '"launchId":"launch_01a17954-0338-78b0-9e29-db2975371867",' +
-          '"nativeEnvironment":{"Z":"\u00e9","a":"e\u0301"},"resume":null,' +
+          '"nativeEnvironment":{"a":"e\u0301","Z":"\u00e9"},"resume":null,' +
           '"threadId":"th_01a17954-0338-7ad5-a6c8-bef8d9e81e8a",' +
           '"workspaceId":"ws_01a17954-0338-79ca-9b0a-47bc7cb51cdc"}',
-        fingerprint: '79f083465338dff7cf96bbffe534365ccc65ff3dc14b78604501fd32a1133972',
+        fingerprint: '5d302e3f931cf2907167a22b0462621a281466fd39d939c5661ec01e94e52d4e',
         operationId: 'bfead33285296334e86b8aec83b46b6660358074d2f31cafd7a53a4d29169ca9',
         sequence: 0,
       };
+      // The current writer encodes the same body canonically; the historical bytes must differ from it.
+      const written = readTestEvidence(coreDb, (sqlite) =>
+        sqlite
+          .prepare(
+            `SELECT command_body_json AS bytes FROM harness_instance_records
+             WHERE harness_instance_id = 'harness-1'`
+          )
+          .get()
+      ) as { bytes: string };
+      expect(JSON.parse(written.bytes)).toEqual(JSON.parse(historical.bytes));
+      expect(written.bytes).not.toBe(historical.bytes);
       // Owner-module retained-state injection follows valid owner setup; new producers may use a new encoding.
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite

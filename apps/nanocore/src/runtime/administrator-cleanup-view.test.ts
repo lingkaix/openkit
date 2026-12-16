@@ -59,7 +59,9 @@ import {
 // then signals only after its actual SQLite COMMIT returns.
 const snapshotNativeInterception = vi.hoisted(() => ({
   gate: undefined as SharedArrayBuffer | undefined,
-  count: undefined as { buffer: SharedArrayBuffer; sentinel: string } | undefined,
+  count: undefined as
+    | { buffer: SharedArrayBuffer; sentinel: string; tables: readonly string[] }
+    | undefined,
 }));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -128,20 +130,48 @@ vi.mock('node:worker_threads', async (load) => {
               };
             }
             if (counts) {
+              // counts: [0] rows consumed from any cleanup source table while armed,
+              // [1] the bounded attempt prefix was prepared, [2] armed, [3] bit mask of
+              // cleanup source tables prepared or read while armed.
+              const tables = workerData.cleanupTables;
               const originalPrepare = Database.prototype.prepare;
               Database.prototype.prepare = function(sql) {
                 const statement = originalPrepare.apply(this, arguments);
                 const text = String(sql);
-                if (!/FROM\\s+scheduler_execution_attempts\\b[\\s\\S]*ORDER BY attempt\\.attempt_id LIMIT/i.test(text)) {
-                  return statement;
+                let mask = 0;
+                tables.forEach((table, index) => {
+                  if (new RegExp('\\\\b(?:FROM|JOIN)\\\\s+' + table + '\\\\b', 'i').test(text)) mask |= 1 << index;
+                });
+                if (mask === 0) return statement;
+                const armed = () => Atomics.load(counts, 2) === 1;
+                const select = () => { if (armed()) Atomics.or(counts, 3, mask); };
+                const consume = (n) => { if (armed()) Atomics.add(counts, 0, n); };
+                select();
+                if (/FROM\\s+scheduler_execution_attempts\\b[\\s\\S]*ORDER BY attempt\\.attempt_id LIMIT/i.test(text)) {
+                  Atomics.store(counts, 1, 1);
                 }
-                Atomics.store(counts, 1, 1);
                 const iterate = statement.iterate;
                 statement.iterate = function*() {
+                  select();
                   for (const row of iterate.apply(statement, arguments)) {
-                    Atomics.add(counts, 0, 1);
+                    consume(1);
+                    // The count sentinel proves omission. An invalid preparation on it must stay unread.
                     yield row && row.attemptId === sentinel ? { ...row, claim: null } : row;
                   }
+                };
+                const all = statement.all;
+                statement.all = function() {
+                  select();
+                  const rows = all.apply(statement, arguments);
+                  consume(rows.length);
+                  return rows;
+                };
+                const get = statement.get;
+                statement.get = function() {
+                  select();
+                  const row = get.apply(statement, arguments);
+                  if (row !== undefined) consume(1);
+                  return row;
                 };
                 return statement;
               };
@@ -161,6 +191,7 @@ vi.mock('node:worker_threads', async (load) => {
                 ? {
                     cleanupCount: new Int32Array(count.buffer),
                     cleanupSentinel: count.sentinel,
+                    cleanupTables: [...count.tables],
                   }
                 : {}),
             },
@@ -1116,21 +1147,27 @@ describe('administrator runtime cleanup view', () => {
     const sentinel = Array.from({ length: 25 }, (_, index) =>
       testEntityId('attempt', `attempt_${String(index + 1).padStart(3, '0')}`)
     ).sort()[2]!;
-    const counts = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
-    snapshotNativeInterception.count = { buffer: counts.buffer, sentinel };
+    const counts = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 4));
+    snapshotNativeInterception.count = { buffer: counts.buffer, sentinel, tables: TABLES };
     const input = await fixture();
     await populate(input.coreDb);
     for (let index = 2; index <= 25; index += 1)
       attempt(input.coreDb, `attempt_${String(index).padStart(3, '0')}`);
-    const result = await read(input, 2);
+    Atomics.store(counts, 2, 1);
+    const result = await read(input, 2).finally(() => Atomics.store(counts, 2, 0));
     expect(result.items).toHaveLength(2);
     expect(result.sources[0]).toMatchObject({
       availability: 'available',
       incomplete: true,
       reasons: ['count_limit'],
     });
+    // Total rows read from every cleanup source table stay within the count budget plus its sentinel.
     expect(Atomics.load(counts, 0)).toBeLessThanOrEqual(3);
     expect(Atomics.load(counts, 1)).toBe(1);
+    // After proved truncation no other cleanup source table is selected.
+    expect(TABLES.filter((_, index) => (Atomics.load(counts, 3) & (1 << index)) !== 0)).toEqual([
+      'scheduler_execution_attempts',
+    ]);
     expect(
       result.sources
         .slice(1)
