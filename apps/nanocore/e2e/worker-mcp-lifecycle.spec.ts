@@ -42,6 +42,13 @@ import {
   ThreadSchema,
   TurnReadProjectionSchema,
 } from '@openkit/protocol';
+import {
+  type HostDesiredObject,
+  type HostDesiredSet,
+  type HostObjectStatus,
+  NANOHOST_OBJECT_BYTE_PATHS,
+  NANOHOST_OBJECT_EXCHANGE_PATH,
+} from '@openkit/worker-protocol';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
 import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
 import { testNanoHostReadiness } from '../dist/test-support/nanohost-readiness.js';
@@ -571,6 +578,18 @@ async function connectWorkerPeer(input: {
       { 'content-type': 'application/json' }
     );
     assert.equal(readiness.status, 204, responseFailure('NanoHost readiness', readiness));
+    peerExchanges.set(h2, {
+      physicalEpoch: input.physicalEpoch,
+      connectionGeneration: Number(connectionGeneration),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      seq: 0,
+      appliedRevision: 0,
+      desired: [],
+      statuses: new Map(),
+      deliveredOps: new Set(),
+      requestToObject: new Map(),
+      sandboxCreateFacts: new Map(),
+    });
     return { h2, closed: h2Closed };
   } catch (error) {
     h2.destroy();
@@ -825,18 +844,11 @@ async function runPublicWorkerMcpTurn(input: {
       } else {
         assert.fail(`Unexpected Worker MCP smoke import slot: ${metadata.slot}`);
       }
-      const settled = await requestHttp2(
-        h2,
-        'POST',
-        '/api/nanohost/transport/effects/reference.import/result',
-        JSON.stringify({
-          byteLength: imported.bodyBytes.byteLength,
-          reference: `sandbox://${sandboxId}/${metadata.slot}/${metadata.relativePath}`,
-          requestId: metadata.requestId,
-        }),
-        { 'content-type': 'application/json' }
-      );
-      assert.equal(settled.status, 204, responseFailure('reference.import result', settled));
+      await settleJsonEffect(h2, 'reference.import', {
+        byteLength: imported.bodyBytes.byteLength,
+        reference: `sandbox://${sandboxId}/${metadata.slot}/${metadata.relativePath}`,
+        requestId: metadata.requestId,
+      });
       continue;
     }
     assert.equal(imported.status, 204, responseFailure('reference.import poll', imported));
@@ -1915,40 +1927,210 @@ function verifyImportedFile(response: Http2Response) {
   return { relativePath, requestId, slot };
 }
 
-/** Posts one JSON result to a fixed effect endpoint. */
-async function settleJsonEffect(client: ClientHttp2Session, operation: string, result: object) {
-  const response = await requestHttp2(
-    client,
-    'POST',
-    `/api/nanohost/transport/effects/${operation}/result`,
-    JSON.stringify(result),
-    { 'content-type': 'application/json' }
-  );
-  assert.equal(response.status, 204, responseFailure(`${operation} result`, response));
+interface PeerExchangeState {
+  readonly physicalEpoch: string;
+  readonly connectionGeneration: number;
+  readonly receiptStoreId: string;
+  seq: number;
+  appliedRevision: number;
+  desired: HostDesiredObject[];
+  readonly statuses: Map<string, HostObjectStatus>;
+  readonly deliveredOps: Set<string>;
+  readonly requestToObject: Map<string, string>;
+  readonly sandboxCreateFacts: Map<string, Record<string, unknown>>;
 }
 
-/** Posts one byte-exact required file result. */
-async function settleFileExport(client: ClientHttp2Session, command: EffectCommand, bytes: Buffer) {
-  const relativePath = requireString(command.relativePath, 'Export relative path');
+const peerExchanges = new WeakMap<ClientHttp2Session, PeerExchangeState>();
+const noContentResponse: Http2Response = {
+  body: '',
+  bodyBytes: Buffer.alloc(0),
+  headers: {},
+  status: 204,
+};
+
+function requirePeerExchange(client: ClientHttp2Session): PeerExchangeState {
+  const state = peerExchanges.get(client);
+  assert.ok(state, 'NanoHost peer object-exchange state was not registered for HTTP/2 session.');
+  return state;
+}
+
+function syntheticJsonResponse(body: object): Http2Response {
+  const text = JSON.stringify(body);
+  return {
+    body: text,
+    bodyBytes: Buffer.from(text, 'utf8'),
+    headers: { 'content-type': 'application/json' },
+    status: 200,
+  };
+}
+
+/** Exchanges the fixture peer's current object inventory with Core and refreshes its desired set. */
+async function syncPeerExchange(client: ClientHttp2Session): Promise<PeerExchangeState> {
+  const state = requirePeerExchange(client);
+  state.seq += 1;
   const response = await requestHttp2(
     client,
     'POST',
-    '/api/nanohost/transport/effects/file.export/result',
+    NANOHOST_OBJECT_EXCHANGE_PATH,
+    JSON.stringify({
+      schemaVersion: 1,
+      session: {
+        physicalEpoch: state.physicalEpoch,
+        connectionGeneration: state.connectionGeneration,
+        receiptStoreId: state.receiptStoreId,
+      },
+      seq: state.seq,
+      appliedRevision: state.appliedRevision,
+      health: { status: 'healthy', ownerReviewLagMs: 0 },
+      objects: [...state.statuses.values()],
+    }),
+    { 'content-type': 'application/json' }
+  );
+  assert.equal(response.status, 200, responseFailure('NanoHost object exchange', response));
+  const desiredSet = parseJson(response, 'NanoHost desired set') as unknown as HostDesiredSet;
+  state.appliedRevision = desiredSet.revision;
+  state.desired = [...desiredSet.objects];
+  const activeIds = new Set(
+    state.desired.filter((item) => item.want !== 'forget').map((item) => item.id)
+  );
+  for (const id of [...state.statuses.keys()]) {
+    if (!activeIds.has(id)) state.statuses.delete(id);
+  }
+  return state;
+}
+
+/** Reports one settled JSON effect through the NanoHost object-exchange inventory. */
+async function settleJsonEffect(client: ClientHttp2Session, operation: string, result: object) {
+  const state = requirePeerExchange(client);
+  const payload = result as Record<string, unknown>;
+  const requestId = requireString(payload.requestId, `${operation} request id`);
+  const objectId = state.requestToObject.get(`${operation}:${requestId}`);
+  assert.ok(objectId, `No desired object recorded for ${operation}:${requestId}.`);
+  switch (operation) {
+    case 'image.acquire':
+    case 'image.inspect':
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { ...payload },
+      });
+      break;
+    case 'storage.inspect':
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'storage',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { ...payload },
+      });
+      break;
+    case 'sandbox.create': {
+      const facts = { ...payload };
+      state.sandboxCreateFacts.set(objectId, facts);
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'sandbox',
+        phase: 'attempting',
+        attempt: 1,
+        step: 'bridge.open',
+        startedAtMs: 0,
+        deadlineMs: 0,
+        facts,
+      });
+      break;
+    }
+    case 'bridge.open':
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'sandbox',
+        phase: 'running',
+        attempt: 1,
+        facts: { ...(state.sandboxCreateFacts.get(objectId) ?? {}), bridgeOpen: true },
+      });
+      break;
+    case 'bridge.close':
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'sandbox',
+        phase: 'releasing',
+        attempt: 1,
+        step: 'bridge.close',
+        startedAtMs: 0,
+        deadlineMs: 0,
+      });
+      break;
+    case 'sandbox.delete':
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'sandbox',
+        phase: 'absent',
+        proof: {
+          kind: 'exact_stop',
+          incarnationId: requireString(payload.incarnationId, 'Delete incarnation id'),
+          sandboxId: requireString(payload.sandboxId, 'Delete sandbox id'),
+          originPhysicalEpoch: requireString(
+            payload.originPhysicalEpoch,
+            'Delete origin physical Epoch'
+          ),
+          observingPhysicalEpoch: requireString(
+            payload.observingPhysicalEpoch,
+            'Delete observing physical Epoch'
+          ),
+          writerObservation:
+            (payload.writerObservation as Record<string, unknown> | undefined) ?? {},
+        },
+      });
+      break;
+    case 'reference.import':
+    case 'file.export':
+    case 'workspace.collect':
+      state.statuses.set(objectId, {
+        id: objectId,
+        kind: 'transfer',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { ...payload },
+      });
+      break;
+    default:
+      throw new Error(`Unsupported NanoHost object-exchange settlement: ${operation}`);
+  }
+  await syncPeerExchange(client);
+}
+
+/** Uploads one byte-exact required file export and reports transfer completion through object exchange. */
+async function settleFileExport(client: ClientHttp2Session, command: EffectCommand, bytes: Buffer) {
+  const objectId = requireString(command.requestId, 'Export request id');
+  const relativePath = requireString(command.relativePath, 'Export relative path');
+  const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const response = await requestHttp2(
+    client,
+    'POST',
+    NANOHOST_OBJECT_BYTE_PATHS.exportUpload,
     bytes,
     {
       'content-length': String(bytes.byteLength),
       'content-type': 'application/octet-stream',
       'x-openkit-byte-length': String(bytes.byteLength),
+      'x-openkit-object-id': objectId,
       'x-openkit-relative-path': relativePath,
-      'x-openkit-request-id': requireString(command.requestId, 'Export request id'),
-      'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      'x-openkit-request-id': objectId,
+      'x-openkit-sha256': sha256,
       'x-openkit-slot': requireString(command.slot, 'Export slot'),
     }
   );
   assert.equal(response.status, 204, responseFailure('file.export result', response));
+  await settleJsonEffect(client, 'file.export', {
+    byteLength: bytes.byteLength,
+    requestId: objectId,
+    sha256,
+    state: 'exported',
+  });
 }
 
-/** Waits for one named fixed-effect command. */
+/** Waits for one named object-exchange operation. */
 async function waitForEffect(
   client: ClientHttp2Session,
   operation: string,
@@ -1966,19 +2148,137 @@ async function waitForEffect(
   throw new Error(`Timed out waiting for ${operation}.`);
 }
 
-/** Polls one fixed NanoHost effect on the admitted HTTP/2 connection. */
-async function pollEffect(client: ClientHttp2Session, operation: string) {
-  const response = await requestHttp2(
-    client,
-    'POST',
-    `/api/nanohost/transport/effects/${operation}`,
-    '{}',
-    {
-      'content-type': 'application/json',
+/** Observes one pending NanoHost operation from the current object-exchange desired set. */
+async function pollEffect(client: ClientHttp2Session, operation: string): Promise<Http2Response> {
+  const state = await syncPeerExchange(client);
+  for (const desired of state.desired) {
+    const key = `${desired.id}:${operation}`;
+    if (state.deliveredOps.has(key)) continue;
+    let command: Record<string, unknown> | null = null;
+    if (
+      operation === 'image.acquire' &&
+      desired.kind === 'image' &&
+      desired.want === 'run' &&
+      desired.spec.operation === 'acquire'
+    ) {
+      command = { requestId: desired.id, imageReference: desired.spec.imageReference };
+    } else if (
+      operation === 'image.inspect' &&
+      desired.kind === 'image' &&
+      desired.want === 'run' &&
+      desired.spec.operation === 'inspect'
+    ) {
+      command = { requestId: desired.id, imageDigest: desired.spec.imageDigest };
+    } else if (
+      operation === 'storage.inspect' &&
+      desired.kind === 'storage' &&
+      desired.want === 'run' &&
+      desired.spec.operation === 'inspect'
+    ) {
+      command = {
+        requestId: desired.id,
+        storageRef: desired.spec.storageRef,
+        attachmentGeneration: desired.spec.attachmentGeneration,
+      };
+    } else if (
+      operation === 'sandbox.create' &&
+      desired.kind === 'sandbox' &&
+      desired.want === 'run'
+    ) {
+      command = {
+        ...(desired.spec.createInput ?? {}),
+        attemptId: desired.spec.attemptId,
+        backendSessionId: desired.spec.backendSessionId,
+        imageDigest: desired.spec.imageDigest,
+        incarnationId: desired.spec.incarnationId,
+        leaseId: desired.spec.leaseId,
+        originPhysicalEpoch: desired.spec.originPhysicalEpoch,
+        packageSnapshotId: desired.spec.packageSnapshotId,
+        policyIntent: desired.spec.policyIntent,
+        requestId: desired.spec.createRequestId,
+        sandboxBindingRef: desired.spec.sandboxBindingRef,
+        sandboxId: desired.spec.sandboxId,
+        sandboxIntegrationBindingRef: desired.spec.sandboxIntegrationBindingRef,
+        storage: desired.spec.storage,
+      };
+    } else if (
+      operation === 'bridge.open' &&
+      desired.kind === 'sandbox' &&
+      desired.want === 'run' &&
+      state.sandboxCreateFacts.has(desired.id)
+    ) {
+      command = {
+        incarnationId: desired.spec.incarnationId,
+        requestId: desired.spec.bridgeOpenRequestId ?? desired.spec.createRequestId,
+        sandboxBindingRef: desired.spec.sandboxBindingRef,
+        sandboxId: desired.spec.sandboxId,
+        sandboxIntegrationBindingRef: desired.spec.sandboxIntegrationBindingRef,
+      };
+    } else if (
+      operation === 'bridge.close' &&
+      desired.kind === 'sandbox' &&
+      desired.want === 'absent'
+    ) {
+      command = {
+        incarnationId: desired.spec.incarnationId,
+        requestId: desired.spec.bridgeCloseRequestId ?? desired.spec.deleteRequestId,
+        sandboxId: desired.spec.sandboxId,
+      };
+    } else if (
+      operation === 'sandbox.delete' &&
+      desired.kind === 'sandbox' &&
+      desired.want === 'absent'
+    ) {
+      command = {
+        incarnationId: desired.spec.incarnationId,
+        requestId: desired.spec.deleteRequestId,
+        sandboxId: desired.spec.sandboxId,
+      };
+    } else if (
+      operation === 'reference.import' &&
+      desired.kind === 'transfer' &&
+      desired.want === 'run' &&
+      desired.spec.operation === 'import'
+    ) {
+      const response = await requestHttp2(
+        client,
+        'POST',
+        NANOHOST_OBJECT_BYTE_PATHS.importSource,
+        JSON.stringify({ objectId: desired.id }),
+        { 'content-type': 'application/json' }
+      );
+      if (response.status === 200) {
+        state.deliveredOps.add(key);
+        state.requestToObject.set(`${operation}:${desired.id}`, desired.id);
+        recordLifecycleStage(`effect.${operation}`);
+      }
+      return response;
+    } else if (
+      operation === 'file.export' &&
+      desired.kind === 'transfer' &&
+      desired.want === 'run' &&
+      desired.spec.operation === 'export'
+    ) {
+      command = { ...desired.spec, requestId: desired.id };
+    } else if (
+      operation === 'workspace.collect' &&
+      desired.kind === 'transfer' &&
+      desired.want === 'run' &&
+      desired.spec.operation === 'collect'
+    ) {
+      command = { ...desired.spec, requestId: desired.id };
     }
-  );
-  if (response.status === 200) recordLifecycleStage(`effect.${operation}`);
-  return response;
+    if (command) {
+      state.deliveredOps.add(key);
+      state.requestToObject.set(
+        `${operation}:${requireString(command.requestId, `${operation} request id`)}`,
+        desired.id
+      );
+      recordLifecycleStage(`effect.${operation}`);
+      return syntheticJsonResponse(command);
+    }
+  }
+  return noContentResponse;
 }
 
 /** Waits for one exact private Harness operation. */
