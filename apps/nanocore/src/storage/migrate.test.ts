@@ -1229,30 +1229,98 @@ describe('database setup', () => {
       .filter((path) => !path.endsWith(`bootstrap${sep}scope-admission.test.ts`))
       .filter((path) => !path.endsWith(`runtime${sep}pending-requests.scope-admission.test.ts`))
       .filter((path) => !path.endsWith(`storage${sep}workspace-file-admission.test.ts`))
-      // W1 and acceptance fault-injection tests create/mutate disposable tables only in test databases.
-      .filter((path) => path !== join(sourceRoot, 'runtime', 'administrator-cleanup-view.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'core-write-c1-client.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'core-write-c2a.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'core-write-c2b.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'u4-acceptance-a.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-a-rules.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-b-verify2-repro.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-fix2-delta-a-acceptance.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-u3-acceptance-a.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-u3-delta-b-acceptance.test.ts'))
-      .filter((path) => path !== join(sourceRoot, 'storage', 'w1-u3-delta-b-r2-acceptance.test.ts'))
       .filter((path) => {
-        const source = readFileSync(path, 'utf8');
-        // These two fault instruments use one exact statement in disposable test databases.
-        // Any other schema mutation in either source still fails this check.
-        if (path === join(sourceRoot, 'runtime', 'worker-first-release-faults.test.ts'))
-          return schemaMutationPattern.test(
-            source.replace('CREATE TABLE test_successor_drains (binding TEXT);', '')
-          );
-        if (path === join(sourceRoot, 'test-support', 'boot-walk-evidence.ts'))
-          return schemaMutationPattern.test(
-            source.replace('ALTER TABLE ${from} RENAME TO ${to}', '')
-          );
+        let source = readFileSync(path, 'utf8');
+        // These fault instruments use only exact disposable statements in test databases.
+        // Any other schema mutation in any of these files still fails this check.
+        const exactDisposableStatements = new Map<string, readonly string[]>([
+          [
+            join(sourceRoot, 'runtime', 'worker-first-release-faults.test.ts'),
+            ['CREATE TABLE test_successor_drains (binding TEXT);'],
+          ],
+          [
+            join(sourceRoot, 'test-support', 'boot-walk-evidence.ts'),
+            [`ALTER TABLE \${from} RENAME TO \${to}`],
+          ],
+          [
+            join(sourceRoot, 'runtime', 'administrator-cleanup-view.test.ts'),
+            [`ALTER TABLE \${table} RENAME TO \${table}_held`],
+          ],
+          [
+            join(sourceRoot, 'storage', 'core-write-c1-client.test.ts'),
+            ['CREATE TABLE t (id INTEGER PRIMARY KEY)'],
+          ],
+          [
+            join(sourceRoot, 'storage', 'core-write-c2a.test.ts'),
+            [
+              'CREATE TABLE items (id TEXT PRIMARY KEY)',
+              'CREATE TABLE rows (id TEXT PRIMARY KEY)',
+              'CREATE TABLE t (id TEXT PRIMARY KEY)',
+              'CREATE TABLE IF NOT EXISTS p (id TEXT)',
+              'CREATE TABLE IF NOT EXISTS peer (id TEXT)',
+            ],
+          ],
+          [
+            join(sourceRoot, 'storage', 'core-write-c2b.test.ts'),
+            ['CREATE TABLE items (id TEXT PRIMARY KEY)'],
+          ],
+          [
+            join(sourceRoot, 'storage', 'u4-acceptance-a.test.ts'),
+            [
+              'CREATE TABLE missing_reply (id TEXT PRIMARY KEY)',
+              'CREATE TABLE accessor_check (id INTEGER)',
+            ],
+          ],
+          [
+            join(sourceRoot, 'storage', 'w1-a-rules.test.ts'),
+            ['CREATE TABLE receipt_effect(n INTEGER)', 'CREATE TABLE ack_effect(n INTEGER)'],
+          ],
+          [
+            join(sourceRoot, 'storage', 'w1-b-verify2-repro.test.ts'),
+            [
+              'CREATE TABLE host_native_handoff_outbox_bogus (',
+              'DROP TABLE host_native_handoff_outbox;',
+              'ALTER TABLE host_native_handoff_outbox_bogus RENAME TO host_native_handoff_outbox;',
+            ],
+          ],
+          [
+            join(sourceRoot, 'storage', 'w1-fix2-delta-a-acceptance.test.ts'),
+            [
+              'CREATE TABLE replay_check (n INTEGER)',
+              'CREATE TABLE first_table (n INTEGER)',
+              'CREATE TABLE second_table (n INTEGER)',
+              'CREATE TABLE draining (n INTEGER)',
+              'CREATE TABLE one_scope (n INTEGER)',
+              'CREATE TABLE prune_probe (n INTEGER)',
+            ],
+          ],
+          [
+            join(sourceRoot, 'storage', 'w1-u3-acceptance-a.test.ts'),
+            [
+              'CREATE TABLE replay_probe (n INTEGER)',
+              'CREATE TABLE race_probe(ready INTEGER);',
+              'CREATE TABLE IF NOT EXISTS cross_entry (n INTEGER)',
+              'CREATE TABLE stale_owner(n INTEGER)',
+              'CREATE TABLE model_abort (n INTEGER)',
+              'CREATE TABLE model_exit (n INTEGER)',
+            ],
+          ],
+          [
+            join(sourceRoot, 'storage', 'w1-u3-delta-b-acceptance.test.ts'),
+            ['CREATE TABLE u3_probe(n INTEGER)', 'CREATE TABLE retry_probe(n INTEGER UNIQUE)'],
+          ],
+          [
+            join(sourceRoot, 'storage', 'w1-u3-delta-b-r2-acceptance.test.ts'),
+            [
+              'CREATE TABLE retry_probe(n INTEGER UNIQUE)',
+              'CREATE TABLE drain_probe(n INTEGER)',
+              'CREATE TABLE ack_probe(v TEXT)',
+            ],
+          ],
+        ]);
+        for (const allowed of exactDisposableStatements.get(path) ?? []) {
+          source = source.replaceAll(allowed, '');
+        }
         return schemaMutationPattern.test(source);
       })
       .map((path) => relative(process.cwd(), path));

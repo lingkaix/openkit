@@ -60,6 +60,7 @@ import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
 import type { AdmittedNanoHostTransportStorage } from './nanohost-transport-owner.js';
+import { readExecutionDiscoveryResident } from './test-support/execution-discovery.fixture.js';
 
 /** Supplies journal primitive inputs only; no resident, receiver result or physical authority. */
 function discoveryIntent(index: number): ExecutionJournalIntent {
@@ -628,32 +629,7 @@ describe('Core execution candidate discovery', () => {
         state: 'ready',
         value: { ...identity, attemptId, originPhysicalEpoch },
       });
-      expect(
-        read((sqlite) => {
-          const row = sqlite
-            .prepare(
-              `SELECT sandbox_binding_ref AS binding, origin_physical_epoch AS origin,
-                 runtime_target_id AS target, drain_state AS drain,
-                 lifecycle_state = 'open' AND health_state = 'ready' AND cleanup_state = 'clean'
-                 AND drain_state = 'draining' AND NOT EXISTS (
-                   SELECT 1 FROM harness_instance_records h
-                   WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND
-                     (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
-                 ) AS refusalDrained
-               FROM sandbox_runtime_records s WHERE sandbox_binding_ref = ?`
-            )
-            .get(sandboxBindingRef) as
-            | {
-                binding: string;
-                origin: string;
-                target: string;
-                drain: string;
-                refusalDrained: number;
-              }
-            | undefined;
-          return row ? { ...row, refusalDrained: Boolean(row.refusalDrained) } : null;
-        })
-      ).toEqual({
+      expect(await readExecutionDiscoveryResident(db, sandboxBindingRef)).toEqual({
         state: 'ready',
         value: {
           binding: sandboxBindingRef,

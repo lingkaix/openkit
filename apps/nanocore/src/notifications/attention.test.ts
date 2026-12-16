@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { WorkerOptions } from 'node:worker_threads';
 import { isRecord } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -30,19 +33,65 @@ import {
   type AttentionTransport,
 } from './attention.js';
 
-// Hold only a genuine native post-commit ACK. SQLite and its Worker stay real.
+// Hold only a genuine native post-commit ACK and observe real off-Main read-worker query_only state.
 const reconciliationAck = vi.hoisted(() => ({
   hold: false,
   arrived: undefined as (() => void) | undefined,
   release: undefined as (() => void) | undefined,
+  readerObservations: [] as Array<{ path: string; readonly: boolean; queryOnly: number }>,
 }));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   return {
     ...actual,
     Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: WorkerOptions) {
+        const name = String(filename);
+        if (name.includes('core-write-c2a-read-worker')) {
+          const require = createRequire(import.meta.url);
+          const entry = name.startsWith('file:') ? name : pathToFileURL(name).href;
+          const prelude = `
+            const { parentPort, workerData } = require('node:worker_threads');
+            const Database = require(workerData.databaseModule);
+            const nativePrepare = Database.prototype.prepare;
+            Database.prototype.prepare = function(...args) {
+              if (this.name && this.name !== ':memory:') {
+                let queryOnly = -1;
+                try { queryOnly = Number(this.pragma('query_only', { simple: true })); } catch {}
+                parentPort.postMessage({
+                  __attentionReadWorkerObserved: true,
+                  path: this.name,
+                  readonly: this.readonly === true,
+                  queryOnly,
+                });
+              }
+              return nativePrepare.apply(this, args);
+            };
+            import(workerData.entry);
+          `;
+          super(prelude, {
+            ...options,
+            eval: true,
+            workerData: {
+              databaseModule: require.resolve('better-sqlite3'),
+              entry,
+            },
+          });
+          return;
+        }
+        super(filename, options);
+      }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply: unknown = controlWorkerReply(args[0]);
+        const raw = args[0];
+        if (event === 'message' && isRecord(raw) && raw.__attentionReadWorkerObserved === true) {
+          reconciliationAck.readerObservations.push({
+            path: String(raw.path),
+            readonly: raw.readonly === true,
+            queryOnly: Number(raw.queryOnly),
+          });
+          return true;
+        }
+        const reply: unknown = controlWorkerReply(raw);
         if (
           reconciliationAck.hold &&
           event === 'message' &&
@@ -262,7 +311,7 @@ describe('attention delivery owner', () => {
   });
 
   it('natively enqueues and replays the exact large tuple on Communication across reopen', async () => {
-    const { sqlite, open, close } = await nativeCommunicationFixture();
+    const { sqlite, path, open, close } = await nativeCommunicationFixture();
     const { owners } = requireChannelStorage(await open());
     const { attention, communication } = owners;
     const requestId = `apr_${'"\\\n\u0000\uFEFF😀'.repeat(110_000)}`;
@@ -327,6 +376,7 @@ describe('attention delivery owner', () => {
     expect(compactDelivery(await enqueue())).toEqual(compactDelivery(sent));
     expect(send).toHaveBeenCalledTimes(1);
     expect('read' in attention).toBe(false);
+    reconciliationAck.readerObservations.length = 0;
     expect(
       compactDelivery(
         requireChannelStorage(
@@ -334,6 +384,11 @@ describe('attention delivery owner', () => {
         )!
       )
     ).toEqual(compactDelivery(sent));
+    const firstReaderChecks = reconciliationAck.readerObservations.filter(
+      (row) => row.path === path
+    );
+    expect(firstReaderChecks.length).toBeGreaterThan(0);
+    expect(firstReaderChecks.every((row) => row.readonly && row.queryOnly === 1)).toBe(true);
 
     await close();
     const restarted = requireChannelStorage(await open()).owners.attention;
@@ -898,9 +953,15 @@ describe('attention delivery owner', () => {
       reconciliationAck.release = undefined;
       const reopened = requireChannelStorage(await reopening).owners.attention;
       expect('read' in reopened).toBe(false);
+      reconciliationAck.readerObservations.length = 0;
       await expect(
         reopened.readSnapshot('communication.recipient-page', [aliceId, {}])
       ).resolves.toMatchObject({ state: 'ready', value: { items: expect.any(Array) } });
+      const reopenedReaderChecks = reconciliationAck.readerObservations.filter(
+        (row) => row.path === path
+      );
+      expect(reopenedReaderChecks.length).toBeGreaterThan(0);
+      expect(reopenedReaderChecks.every((row) => row.readonly && row.queryOnly === 1)).toBe(true);
       await expect(reopened.reconcile()).resolves.toEqual({ state: 'ready', value: 0 });
     } finally {
       reconciliationAck.hold = false;

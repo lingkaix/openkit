@@ -32,7 +32,15 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
   const store = createTestStore({ dataRoot });
   const coreDb = openCoreDb(dataRoot);
   const client = getControlStoreWorkerClient();
-  const posts = vi.spyOn(Worker.prototype, 'postMessage');
+  const originalPostMessage = Worker.prototype.postMessage;
+  let probePrePost: ((message: unknown) => void) | undefined;
+  const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+    this: Worker,
+    ...args: Parameters<Worker['postMessage']>
+  ) {
+    probePrePost?.(args[0]);
+    return originalPostMessage.apply(this, args);
+  });
   const emit = Worker.prototype.emit;
   const reached = Promise.withResolvers<void>();
   const cuts: (() => void)[] = [];
@@ -122,6 +130,18 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
       }
       return emit.call(this, event, ...args);
     });
+    const preparation: Array<ReturnType<typeof client.tryFreezeWorkspace>> = [];
+    probePrePost = (message: unknown) => {
+      const request = controlWorkerRequest(message);
+      if (
+        request?.operation === 'core-sharing' &&
+        'workspaceId' in request.input &&
+        request.input.workspaceId === target.id &&
+        preparation.length === 0
+      ) {
+        preparation.push(client.tryFreezeWorkspace(dataRoot, target.id, () => []));
+      }
+    };
     coreDb.sqlite.pragma('query_only = ON');
     const parent = client.runWorkerCloseout(dataRoot, original.id, async () => {
       publication = client.coreSharing(database, input);
@@ -130,6 +150,13 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
     });
     expect(parent).not.toBeNull();
     await parent;
+    probePrePost = undefined;
+    const preparedCuts = await Promise.all(preparation);
+    for (const cut of preparedCuts) {
+      if (cut.status === 'frozen') cuts.push(cut.release);
+    }
+    expect(preparedCuts.length).toBeGreaterThan(0);
+    expect(preparedCuts.every((cut) => cut.status === 'busy')).toBe(true);
     for (const workspaceId of [target.id, original.id]) {
       const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
@@ -193,7 +220,15 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
   const store = createTestStore({ dataRoot });
   const coreDb = openCoreDb(dataRoot);
   const client = getControlStoreWorkerClient();
-  const posts = vi.spyOn(Worker.prototype, 'postMessage');
+  const originalPostMessage = Worker.prototype.postMessage;
+  let probePrePost: ((message: unknown) => void) | undefined;
+  const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+    this: Worker,
+    ...args: Parameters<Worker['postMessage']>
+  ) {
+    probePrePost?.(args[0]);
+    return originalPostMessage.apply(this, args);
+  });
   const emit = Worker.prototype.emit;
   const reached = Promise.withResolvers<void>();
   const cuts: (() => void)[] = [];
@@ -309,6 +344,19 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       }
       return emit.call(this, event, ...args);
     });
+    const preparation: Array<ReturnType<typeof client.tryFreezeWorkspace>> = [];
+    probePrePost = (message: unknown) => {
+      const request = controlWorkerRequest(message);
+      if (
+        request?.operation === 'core-sharing' &&
+        request.input.command === command &&
+        'invitationId' in request.input &&
+        request.input.invitationId === created.value.invitationId &&
+        preparation.length === 0
+      ) {
+        preparation.push(client.tryFreezeWorkspace(dataRoot, target.id, () => []));
+      }
+    };
     coreDb.sqlite.pragma('query_only = ON');
     const parent = client.runWorkerCloseout(dataRoot, original.id, async () => {
       publication = client.coreSharing(database, input);
@@ -317,6 +365,13 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
     });
     expect(parent).not.toBeNull();
     await parent;
+    probePrePost = undefined;
+    const preparedCuts = await Promise.all(preparation);
+    for (const cut of preparedCuts) {
+      if (cut.status === 'frozen') cuts.push(cut.release);
+    }
+    expect(preparedCuts.length).toBeGreaterThan(0);
+    expect(preparedCuts.every((cut) => cut.status === 'busy')).toBe(true);
     for (const workspaceId of [original.id, target.id]) {
       const cut = await client.tryFreezeWorkspace(dataRoot, workspaceId, () => []);
       if (cut.status === 'frozen') cuts.push(cut.release);
@@ -386,15 +441,21 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       expect(cut.status).toBe('frozen');
       if (workspaceId === original.id && cut.status === 'frozen') cut.release();
     }
-    const countCoreSharingPosts = () =>
-      posts.mock.calls.filter(([m]) => controlWorkerRequest(m)?.operation === 'core-sharing')
-        .length;
-    const beforeRefusal = countCoreSharingPosts();
+    const beforeRefusal = posts.mock.calls.length;
     await expect(client.coreSharing(database, input)).rejects.toMatchObject({
       code: 'workspace_frozen',
       status: 409,
     });
-    expect(countCoreSharingPosts()).toBe(beforeRefusal);
+    expect(posts.mock.calls.slice(beforeRefusal).map(([message]) => message)).toEqual([
+      expect.objectContaining({
+        kind: 'read-snapshot',
+        request: expect.objectContaining({
+          databaseKey: database,
+          queryName: 'core.workspace-invitation-scope',
+          params: { invitationId: created.value.invitationId },
+        }),
+      }),
+    ]);
     await expect(client.coreSharing(database, commandFor(original.id))).resolves.toMatchObject({
       kind: 'invitation',
       value: { workspaceId: original.id },
