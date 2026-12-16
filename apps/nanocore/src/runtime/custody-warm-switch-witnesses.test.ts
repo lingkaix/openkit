@@ -30,7 +30,10 @@ import {
   type createSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
 import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
 import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
@@ -420,11 +423,12 @@ async function createWarmSwitchFixture(
   };
   let configuration = await snapshot(A);
   const interception = new PolicyInterception();
-  const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+  const nativeOptions = {
     readRuntimeConfig: () => configuration,
     policyInterception: () => interception,
     vaultBackend: () => vault.backend(),
-  });
+  };
+  let native = await createNativeTaskAdmissionFixture(coreDb, store, nativeOptions);
   let ordinal = 0;
   const joins: Array<() => Promise<void>> = [];
   /** Publishes one admission so a refusal can be inspected even when admission does not start. */
@@ -524,6 +528,15 @@ async function createWarmSwitchFixture(
       );
     },
     /** Joins every admitted participant before the stores close. */
+    /** Stops the live native generation and reopens a fresh executor over the same stores. */
+    async restartNative() {
+      await native.restore();
+      native = await createNativeTaskAdmissionFixture(coreDb, store, nativeOptions);
+      return native;
+    },
+    get nativeGeneration() {
+      return native;
+    },
     async dispose() {
       for (const join of joins.reverse()) await join();
       await native.restore();
