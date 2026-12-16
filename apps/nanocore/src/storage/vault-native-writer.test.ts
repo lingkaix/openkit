@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,7 @@ import {
   createNanoHostHarnessRuntime,
   openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { openAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { vaultEpochMayAuthorizeWriter } from './command-request-records.js';
@@ -15,6 +16,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { formatCloseOccurrenceKey } from './core-write-ports.js';
 import { type CoreDb, openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
@@ -207,11 +209,29 @@ describe('Vault credential writer native transitions', () => {
   });
 
   it.each(['close', 'restart', 'allocate'] as const)(
-    'fences the holder in the exact physical Epoch on RuntimeTarget %s',
+    'denies old transport-generation writer authority while keeping the active same-Epoch holder on RuntimeTarget %s (H1/P1, lifecycle-contract.json:64,407,411)',
     async (kind) => {
       const { value: admitted } = await openAdmittedTestNanoHost(db);
       const transition = async (input: ControlRuntimeTargetInput) => {
-        const result = await transitionAdmittedNanoHostRuntimeTarget(admitted, input);
+        const result = await transitionAdmittedNanoHostRuntimeTarget(
+          admitted,
+          input,
+          input.kind === 'close'
+            ? {
+                closeIdentity: {
+                  originalOccurrenceKey: formatCloseOccurrenceKey({
+                    form: 'session-close',
+                    targetId: input.targetId,
+                    generation: input.closedGeneration,
+                    id: randomUUID(),
+                  }),
+                  closedGeneration: input.closedGeneration,
+                  observedAuthorityGeneration: input.authoritativeGeneration,
+                  entry: 'session-close',
+                },
+              }
+            : undefined
+        );
         if (result.state !== 'ready') throw new Error(`RuntimeTarget held: ${result.reason}`);
         return result.value;
       };
@@ -270,16 +290,35 @@ describe('Vault credential writer native transitions', () => {
         injectedAt: clock,
         revocationStatus: 'active',
       });
+      const siblingReferenceId = allocateEntityId('vault');
+      await client().vault(db, 'reference-create', {
+        referenceId: siblingReferenceId,
+        ownerScope: 'server',
+        displayName: 'Writer authority probe',
+        secretKind: 'provider-api-key',
+        backendKind: 'encrypted-file',
+      });
       const placement = {
         deploymentId: target.deploymentId,
         runtimeTargetId: target.targetId,
         physicalEpoch,
         generation: String(target.connectionGeneration),
       };
+      const mayAuthorizeOldPlacement = () =>
+        readTestEvidence(db, (native) => vaultEpochMayAuthorizeWriter(db, placement, native));
+      const attemptOldPlacementWrite = () =>
+        client().vault(db, 'reference-writer', {
+          action: 'delegate',
+          referenceId: siblingReferenceId,
+          receiptId: 'receipt_old_placement',
+          expectedVersion: 1,
+          expectedGeneration: 0,
+          placement,
+        });
       await delegate(holder, 0, 1, placement);
       await activate();
       const observedAt = new Date().toISOString();
-      // A late predecessor close cannot fence a still-current holder.
+      // A late predecessor close cannot fence or deny a still-current holder.
       await transition({
         kind: 'close',
         targetId: target.targetId,
@@ -287,8 +326,14 @@ describe('Vault credential writer native transitions', () => {
         authoritativeGeneration: target.connectionGeneration,
         observedAt,
       });
-      expect(writer()).toMatchObject({ generation: 1, state: 'active' });
-      expect(vaultEpochMayAuthorizeWriter(db, placement)).toBe(true);
+      expect(writer()).toEqual({
+        generation: 1,
+        mode: 'gateway',
+        holder,
+        state: 'active',
+        placement,
+      });
+      expect(mayAuthorizeOldPlacement()).toBe(true);
       if (kind === 'close')
         await transition({
           kind,
@@ -310,10 +355,29 @@ describe('Vault credential writer native transitions', () => {
           deploymentId: target.deploymentId,
           observedAt,
         });
+      // H1/P1 (lifecycle-contract.json:64,407,411; fault-tolerance.md:127): same-Epoch
+      // close/restart/allocate immediately denies old transport-generation authority at
+      // command-request-records.ts:203-225 without retiring the physical Epoch or fencing
+      // the active holder.
+      expect(mayAuthorizeOldPlacement()).toBe(false);
+      await expect(attemptOldPlacementWrite()).rejects.toMatchObject({
+        code: 'credential_family_busy',
+        status: 409,
+      });
+      expect(vaultCredentialWriterOf(requireVaultReference(db, siblingReferenceId))).toEqual({
+        generation: 0,
+        mode: 'core',
+        holder: null,
+        state: 'active',
+      });
+      expect(writer()).toEqual({
+        generation: 1,
+        mode: 'gateway',
+        holder,
+        state: 'active',
+        placement,
+      });
       if (kind !== 'allocate') {
-        // A Host close denies old authority immediately. The holder protocol follows on its own pass.
-        expect(writer()).toMatchObject({ generation: 1, state: 'active' });
-        expect(vaultEpochMayAuthorizeWriter(db, placement)).toBe(false);
         await transition({
           kind: 'allocate',
           targetId: target.targetId,
@@ -321,15 +385,20 @@ describe('Vault credential writer native transitions', () => {
           deploymentId: target.deploymentId,
           observedAt,
         });
+        expect(mayAuthorizeOldPlacement()).toBe(false);
+        await expect(attemptOldPlacementWrite()).rejects.toMatchObject({
+          code: 'credential_family_busy',
+          status: 409,
+        });
       }
       expect(writer()).toEqual({
-        generation: 2,
+        generation: 1,
         mode: 'gateway',
         holder,
-        state: 'fenced',
+        state: 'active',
         placement,
       });
-      expect(getVaultInjectionReceipt(db, holder)?.revocationStatus).toBe('stale-session');
+      expect(getVaultInjectionReceipt(db, holder)?.revocationStatus).toBe('active');
       expect(getVaultInjectionReceipt(db, 'receipt_static_history')?.revocationStatus).toBe(
         'active'
       );
@@ -337,7 +406,18 @@ describe('Vault credential writer native transitions', () => {
         kind: 'restart',
         observedAt,
       });
-      expect(writer().generation).toBe(2);
+      expect(mayAuthorizeOldPlacement()).toBe(false);
+      await expect(attemptOldPlacementWrite()).rejects.toMatchObject({
+        code: 'credential_family_busy',
+        status: 409,
+      });
+      expect(writer()).toEqual({
+        generation: 1,
+        mode: 'gateway',
+        holder,
+        state: 'active',
+        placement,
+      });
     }
   );
 
