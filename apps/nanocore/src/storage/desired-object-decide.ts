@@ -227,6 +227,7 @@ export type DesiredObjectDecideEvent =
         readonly receiptStoreId: string;
       } | null;
       readonly reportFactsByObjectId: Readonly<Record<string, DesiredSyncReportFact>>;
+      readonly priorEpochStops?: ReadonlySet<string>;
       readonly observedAt: string;
     }
   | {
@@ -2567,7 +2568,37 @@ function decideApplySync(
     );
   }
 
-  // 6. Close omitted previously-sent `Forget` rows (`forgottenAt = observedAt`) and bump revision when membership changes.
+  // T26: the successor releases its receipt-lookup claims on omission, never
+  // on a Delete for the old Epoch. Keep the original evidence and all open duties.
+  for (const id of event.priorEpochStops ?? []) {
+    const row = workingById.get(id);
+    if (
+      !row ||
+      row.kind !== 'sandbox' ||
+      !row.originEpochId ||
+      row.originEpochId === ready.physicalEpoch
+    )
+      continue;
+    const reported = reportedById.get(id);
+    if (
+      reported &&
+      reported.phase !== 'queued' &&
+      reported.phase !== 'failed' &&
+      !(reported.phase === 'unknown' && reported.inspection !== 'release_cleanup_failed')
+    )
+      continue;
+    const withdrawn = { ...row, want: 'absent' as const };
+    if (!canDischargeToForget(withdrawn, row.handoff.state === 'pending', true)) continue;
+    workingById.set(id, {
+      ...row,
+      want: 'forget',
+      desiredRevision: bumpRevisionOnce(),
+      settledAt: row.settledAt ?? observedAt,
+    });
+    closableOmittedIds.add(id);
+  }
+
+  // 6. Retain closed rows and bump the revision once for the membership change.
   const closedBuildDigests = new Set<string>();
   for (const objectId of closableOmittedIds) {
     const row = workingById.get(objectId);

@@ -4982,31 +4982,54 @@ const transactionHandlers: {
       verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
         .verifyNativeHandoffReceipt,
       verifyPhysicalEpochReplacementFence(
-        dataRoot: string,
+        _dataRoot: string,
         input: Parameters<
           import('./core-journal-codecs.js').CoreJournalWorkerHooks['verifyPhysicalEpochReplacementFence']
         >[1]
       ) {
-        const verify = (sqlite: Database.Database) => {
-          const history = readNanoHostPhysicalEpochHistory(sqlite, {
-            deploymentId: input.deploymentId,
-            runtimeTargetId: input.targetId,
-            physicalEpoch: input.originPhysicalEpoch,
-          });
+        if (!native) return false;
+        const history = readNanoHostPhysicalEpochHistory(native, {
+          deploymentId: input.deploymentId,
+          runtimeTargetId: input.targetId,
+          physicalEpoch: input.originPhysicalEpoch,
+        });
+        if ('fenceRef' in input) {
           return (
             history?.fencedByEpoch === input.observingPhysicalEpoch &&
             history.fenceProofRef === input.fenceRef
           );
-        };
-        if (native) return verify(native);
-        const path = serverStoragePath(dataRoot, 'nanohost');
-        const peer = databases.get('server-owner:' + path);
+        }
+        // T26 uses the retained qualification even after a later successor. The
+        // original S12/S13 commit records the fenced incarnation independently of any Delete ACK.
+        if (
+          !history?.fencedByEpoch ||
+          !history.fenceProofRef ||
+          history.closedUpToGeneration < 1 ||
+          history.closedUpToGeneration >= input.observingGeneration
+        )
+          return false;
+        const stop = createNanoHostCoreReads(native).readOriginalStop(input.incarnationId);
+        if (
+          stop.state !== 'ready' ||
+          stop.value?.ownerModule !== 'Execution' ||
+          stop.value.objectName !== 'Sandbox' ||
+          stop.value.committedState !== 'Stopped' ||
+          stop.value.requestId !== null ||
+          (stop.value.edgeId !== 'S12' && stop.value.edgeId !== 'S13')
+        )
+          return false;
+        let intent: Record<string, unknown> | null;
+        try {
+          intent = JSON.parse(stop.value.intentJson);
+        } catch {
+          // An unreadable original cannot authorize omission of this Sandbox.
+          return false;
+        }
         return (
-          !!peer?.identity &&
-          peer.serverOwner === 'nanohost' &&
-          !peer.closing &&
-          !peer.poisoned &&
-          withCurrentPeerRead(path, peer.identity, verify)
+          intent?.sandboxRuntimeId === input.incarnationId &&
+          intent.sandboxBindingRef === input.sandboxBindingRef &&
+          intent.originPhysicalEpoch === input.originPhysicalEpoch &&
+          intent.proofKind === 'host_fence_or_watermark'
         );
       },
       readAuthoritativeReadyFacts: createHostReadyFactsReader(
@@ -5121,10 +5144,19 @@ const transactionHandlers: {
       },
     });
     const journalInput = request.input;
-    const nativeIdentity =
+    let nativeIdentity =
       journalInput.kind === 'read-original-allocation'
         ? journalInput.ownerIdentity
         : request.context?.nanoHostOwnerIdentity;
+    // Borrow the current Native peer once for Ready and all prior-Epoch proofs in this Sync.
+    const applyingSync =
+      journalInput.kind === 'host-desired-objects' && journalInput.mutation.kind === 'apply-sync';
+    if (applyingSync && !nativeIdentity) {
+      const path = serverStoragePath(db.dataRoot, 'nanohost');
+      const peer = databases.get('server-owner:' + path);
+      if (peer?.serverOwner === 'nanohost' && !peer.closing && !peer.poisoned)
+        nativeIdentity = peer.identity;
+    }
     const result =
       journalInput.kind === 'read-original-stop-workspace' ||
       journalInput.kind === 'read-original-create-workspace'
@@ -5182,7 +5214,7 @@ const transactionHandlers: {
                     }
                   );
                 }
-                if (input.kind === 'idle-intent') {
+                if (input.kind === 'idle-intent' || applyingSync) {
                   return sqlite
                     .transaction(() =>
                       applyControlCoreJournal(

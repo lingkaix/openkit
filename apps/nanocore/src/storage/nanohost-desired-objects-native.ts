@@ -83,13 +83,21 @@ export interface HostDesiredSyncObserver {
 /** Synchronous in-transaction Core fact resolver, report preparation and write-only journal port. */
 export interface HostDesiredSyncObligationHooks {
   readAuthoritativeReadyFacts(targetId: string): DesiredAuthoritativeReadyContext | null;
-  verifyPhysicalEpochReplacementFence(input: {
-    readonly deploymentId: string;
-    readonly targetId: string;
-    readonly originPhysicalEpoch: string;
-    readonly observingPhysicalEpoch: string;
-    readonly fenceRef: string;
-  }): boolean;
+  verifyPhysicalEpochReplacementFence(
+    input: {
+      readonly deploymentId: string;
+      readonly targetId: string;
+      readonly originPhysicalEpoch: string;
+      readonly observingPhysicalEpoch: string;
+    } & (
+      | { readonly fenceRef: string }
+      | {
+          readonly incarnationId: string;
+          readonly sandboxBindingRef: string;
+          readonly observingGeneration: number;
+        }
+    )
+  ): boolean;
   verifyOperatorFenceAttestation(input: {
     readonly deploymentId: string;
     readonly targetId: string;
@@ -1789,11 +1797,36 @@ function applyNanoHostDesiredObjectsMutationInner(
     };
   }
 
+  // The Host cannot prove an older Epoch stopped. Include retained Native proof
+  // even on the first inventory of a successor, before it sees the old Run.
+  const priorEpochStops = new Set<string>();
+  if (authoritativeReady) {
+    for (const row of state.activeObjects) {
+      if (
+        row.kind === 'sandbox' &&
+        row.originEpochId !== null &&
+        row.originEpochId !== authoritativeReady.physicalEpoch &&
+        typeof row.spec.sandboxBindingRef === 'string' &&
+        obligationHooks.verifyPhysicalEpochReplacementFence({
+          deploymentId: authoritativeReady.deploymentId,
+          targetId: row.targetId,
+          originPhysicalEpoch: row.originEpochId,
+          observingPhysicalEpoch: authoritativeReady.physicalEpoch,
+          observingGeneration: authoritativeReady.connectionGeneration,
+          incarnationId: row.objectId,
+          sandboxBindingRef: row.spec.sandboxBindingRef,
+        })
+      )
+        priorEpochStops.add(row.objectId);
+    }
+  }
+
   const reply = runDesiredTransaction(
     sqlite,
     state,
     {
       kind: 'apply-sync',
+      priorEpochStops,
       pinnedReady,
       inventory,
       inventoryDigest: sha256CanonicalJson(inventory),

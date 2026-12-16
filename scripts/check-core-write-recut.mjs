@@ -613,6 +613,46 @@ function guardedForget(node) {
   );
 }
 
+// T26 has no sent Forget. Only the verified incarnation may enter the same
+// closure set, after quiescence and the ordinary duty and handoff check.
+function guardedPriorEpochOmission(loop) {
+  if (
+    !ts.isForOfStatement(loop) ||
+    loop.initializer.getText() !== 'const id' ||
+    loop.expression.getText() !== 'event.priorEpochStops ?? []' ||
+    !ts.isBlock(loop.statement) ||
+    !withinFunction(loop, 'decideApplySync')
+  )
+    return false;
+  const statements = loop.statement.statements;
+  const rejects = (node, condition) =>
+    ts.isIfStatement(node) &&
+    !node.elseStatement &&
+    ts.isContinueStatement(node.thenStatement) &&
+    node.expression.getText().replace(/\s+/g, ' ') === condition;
+  return (
+    statements.length === 8 &&
+    statements[0].getText() === 'const row = workingById.get(id);' &&
+    rejects(
+      statements[1],
+      "!row || row.kind !== 'sandbox' || !row.originEpochId || row.originEpochId === ready.physicalEpoch"
+    ) &&
+    statements[2].getText() === 'const reported = reportedById.get(id);' &&
+    rejects(
+      statements[3],
+      "reported && reported.phase !== 'queued' && reported.phase !== 'failed' && !(reported.phase === 'unknown' && reported.inspection !== 'release_cleanup_failed')"
+    ) &&
+    statements[4].getText() === "const withdrawn = { ...row, want: 'absent' as const };" &&
+    rejects(
+      statements[5],
+      "!canDischargeToForget(withdrawn, row.handoff.state === 'pending', true)"
+    ) &&
+    statements[6].getText().replace(/\s+/g, ' ') ===
+      "workingById.set(id, { ...row, want: 'forget', desiredRevision: bumpRevisionOnce(), settledAt: row.settledAt ?? observedAt, });" &&
+    statements[7].getText() === 'closableOmittedIds.add(id);'
+  );
+}
+
 function checkedOmission(node) {
   if (withinFunction(node, 'toStoredRecord'))
     return node.initializer.getText() === 'rec.forgottenAt';
@@ -634,7 +674,12 @@ function checkedOmission(node) {
     prefix.includes(
       "continue; } const forgetWasSent = row.want === 'forget' && row.meta.forgetSentRevision !== null && row.meta.forgetSentRevision >= row.desiredRevision && row.meta.forgetSentRevision <= inventory.appliedRevision; if (forgetWasSent) { closableOmittedIds.add(row.objectId);"
     ) &&
-    prefix.split('closableOmittedIds.add(').length === 2
+    prefix.split('closableOmittedIds.add(').length ===
+      (fn.body?.statements?.some(
+        (statement) => statement.end < node.pos && guardedPriorEpochOmission(statement)
+      )
+        ? 3
+        : 2)
   );
 }
 // The client accepts data plus live capabilities. A capability is checked by its
@@ -830,6 +875,21 @@ function checkAuthority(path, node, report) {
     const method = memberName(expr);
     const receiver = expr.expression;
     const object = receiver && memberName(receiver);
+    if (path === desired && method === 'add' && object === 'priorEpochStops') {
+      const guard = node.parent.parent;
+      if (
+        !ts.isIfStatement(guard) ||
+        guard.thenStatement !== node.parent ||
+        node.getText() !== 'priorEpochStops.add(row.objectId)' ||
+        guard.expression.getText().replace(/\s+/g, ' ') !==
+          "row.kind === 'sandbox' && row.originEpochId !== null && row.originEpochId !== authoritativeReady.physicalEpoch && typeof row.spec.sandboxBindingRef === 'string' && obligationHooks.verifyPhysicalEpochReplacementFence({ deploymentId: authoritativeReady.deploymentId, targetId: row.targetId, originPhysicalEpoch: row.originEpochId, observingPhysicalEpoch: authoritativeReady.physicalEpoch, observingGeneration: authoritativeReady.connectionGeneration, incarnationId: row.objectId, sandboxBindingRef: row.spec.sandboxBindingRef, })"
+      )
+        report(
+          'B-2',
+          node,
+          'prior Epoch omission requires Native Stop verification for that incarnation'
+        );
+    }
     if (method === 'set' && object === 'hostSyncCursorByTarget') {
       const guarded = inside(
         node,
@@ -1108,6 +1168,7 @@ function checkAuthority(path, node, report) {
     if (
       path !== decide ||
       !(
+        inside(node, guardedPriorEpochOmission) ||
         (withinFunction(node, 'decideWithdrawRecord') &&
           inside(
             node,
