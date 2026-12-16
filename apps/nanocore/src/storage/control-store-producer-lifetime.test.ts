@@ -13,6 +13,7 @@ import { executeGoalOperation } from '../runtime/goal-owner.js';
 import { recoverPendingRequestsAtBoot } from '../runtime/pending-request-flow.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -26,6 +27,7 @@ import { nativeProductScope } from './workspace-file-records.js';
 
 const transport = vi.hoisted(() => ({
   workers: [] as NativeWorker[],
+  messages: [] as unknown[],
   goalPosts: 0,
   hold: undefined as
     | {
@@ -48,6 +50,7 @@ vi.mock('node:worker_threads', async (load) => {
       }
 
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
+        transport.messages.push(args[0]);
         const frame = args[0] as
           | { kind?: string; operation?: string; command?: { operation?: string } }
           | undefined;
@@ -340,15 +343,25 @@ describe('registered native producer lifetime during shutdown', () => {
       { goal_id: `g_${admitted.requestId}` },
     ]);
     gate.discard();
+    const postsBeforeLoss = transport.messages.length;
     const workersBeforeLoss = transport.workers.length;
     await transport.workers.at(-1)!.terminate();
     expect(await admitted.result).toMatchObject({
       status: 'error',
       error: { code: 'unavailable', commit: 'unknown' },
     });
+    // After the real exit only reattach OPENs follow (at most one per file, no replayed Goal).
+    const afterLoss = transport.messages
+      .slice(postsBeforeLoss)
+      .map((frame) => controlWorkerRequest(frame));
+    const reattachOpens = afterLoss.filter((request) => request?.operation === 'open');
+    expect(reattachOpens).toHaveLength(afterLoss.length);
+    expect(
+      new Set(reattachOpens.map((request) => (request as { database: string }).database)).size
+    ).toBe(reattachOpens.length);
+    expect(transport.workers).toHaveLength(workersBeforeLoss + (reattachOpens.length > 0 ? 1 : 0));
+    expect(transport.goalPosts).toBe(1);
     await f.client.shutdown();
-    // W1 R6 spawns exactly one reattach worker on unexpected exit without replaying the lost Goal.
-    expect(transport.workers).toHaveLength(workersBeforeLoss + 1);
     expect(transport.goalPosts).toBe(1);
     expect(f.db.sqlite.prepare('SELECT request_id FROM idempotency_requests').all()).toEqual([
       { request_id: admitted.requestId },

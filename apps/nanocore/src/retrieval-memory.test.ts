@@ -36,6 +36,7 @@ import { FsStore } from './lib/store.js';
 import { createPendingRequestOperationImplementations } from './pending-request-operations.js';
 import {
   collectUserMemoryInventory,
+  prepareAuthorizedMemoryUser,
   readAuthorizedUserMemoryPages,
 } from './retrieval-knowledge-adapter.js';
 import { closeRetrievalServices } from './retrieval-service.js';
@@ -319,10 +320,17 @@ describe('governed current-self Memory search', () => {
         retrievalTraceRef: result.retrievalTraceRef!,
       })
     ).toEqual(trace);
+    const coldTarget = {
+      ...f.alice.query(),
+      access: { ...f.alice.access, userDb: undefined },
+    };
     expect(
       assertKnowledgeRetrievalTraceReadable({
-        ...f.alice.query(),
-        access: { ...f.alice.access, userDb: undefined },
+        ...coldTarget,
+        access: {
+          ...coldTarget.access,
+          userDb: await prepareAuthorizedMemoryUser(coldTarget),
+        },
         retrievalTraceRef: result.retrievalTraceRef!,
       })
     ).toEqual(trace);
@@ -481,8 +489,8 @@ describe('governed current-self Memory search', () => {
       store: f.store,
       inflightCommands: f.alice.writer.inflightCommands,
       repositoryWorkspaceDb: openWorkspace,
-      checkCommandIntent: (sqlite, record, actor) =>
-        checkMemoryForgetIntent(sqlite, record, actor, f.coreDb, f.store),
+      checkCommandIntent: (sqlite, record, actor, memoryUser) =>
+        checkMemoryForgetIntent(sqlite, record, actor, f.coreDb, f.store, memoryUser),
     });
     await handlers['approval.respond'](
       {

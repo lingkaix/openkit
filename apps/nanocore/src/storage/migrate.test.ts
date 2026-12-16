@@ -1278,7 +1278,19 @@ describe('database setup', () => {
           [
             join(sourceRoot, 'storage', 'w1-b-verify2-repro.test.ts'),
             [
-              'CREATE TABLE host_native_handoff_outbox_bogus (',
+              `    CREATE TABLE host_native_handoff_outbox_bogus (
+      handoff_id text PRIMARY KEY NOT NULL,
+      target_id text NOT NULL,
+      object_id text NOT NULL,
+      handoff_kind text NOT NULL,
+      original_key text NOT NULL,
+      result_digest text NOT NULL,
+      projection_json text NOT NULL,
+      state text NOT NULL,
+      created_at text NOT NULL,
+      completed_at text,
+      schema_version integer NOT NULL
+    );`,
               'DROP TABLE host_native_handoff_outbox;',
               'ALTER TABLE host_native_handoff_outbox_bogus RENAME TO host_native_handoff_outbox;',
             ],
