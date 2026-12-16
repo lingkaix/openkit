@@ -73,10 +73,16 @@ import {
   readWorkObservations,
   readWorkObservationTurnBinding,
 } from './storage/work-observations.js';
+import {
+  armWorkerBackendSessionAwaitingReconnect,
+  readWorkerControlHeartbeatSequences,
+  readWorkerControlRetainedJournalJson,
+} from './storage/worker-control-routes.fixture.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
@@ -1152,8 +1158,9 @@ describe('worker control routes', () => {
         // The submitted lease already holds its launched Native anchor with the Workspace handoff complete.
         const attemptId = testEntityId('attempt', 'lease_process_key_reconnect');
         const absoluteDeadline = absoluteAttemptDeadline(coreDb, fixture.lineage.turnId);
-        const makeApp = () => {
+        const makeApp = async () => {
           const gateway = durableWorkerControlGateway(coreDb);
+          await gateway.waitForRestore();
           registerDurableWorkerControlSession(gateway, fixture.environmentPackage, binding);
           return createApp({
             coreDb,
@@ -1163,7 +1170,7 @@ describe('worker control routes', () => {
           });
         };
         const postHeartbeat = (
-          app: ReturnType<typeof makeApp>,
+          app: Awaited<ReturnType<typeof makeApp>>,
           sequence: number,
           key?: string,
           message = 'Worker survived NanoCore restart.'
@@ -1187,18 +1194,10 @@ describe('worker control routes', () => {
           });
         const restart = async () => {
           // Restart classification arms reconnect on the Native recovery proof, bounded by the grant.
-          await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite
-              .prepare(
-                `UPDATE worker_backend_sessions SET worker_recovery_json = json_set(worker_recovery_json,
-                   '$.recoveryState', 'awaiting-reconnect', '$.recoveryDeadline', ?)
-                 WHERE attempt_id = ?`
-              )
-              .run(absoluteDeadline, attemptId)
-          );
-          return makeApp();
+          await armWorkerBackendSessionAwaitingReconnect(coreDb, attemptId, absoluteDeadline);
+          return await makeApp();
         };
-        const firstApp = makeApp();
+        const firstApp = await makeApp();
         expect((await postHeartbeat(firstApp, 0)).status).toBe(200);
         if (committedBeforeRestart) {
           // Core retains this exact record even though the Worker never receives the ACK.
@@ -1235,7 +1234,7 @@ describe('worker control routes', () => {
               })
             ).resolves.toEqual({ failedAttemptIds: [] });
             expect(restoreBackendSession).toHaveBeenCalledOnce();
-            expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
+            expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
               lastWorkerSequence: sequence,
               workerProcessKeyHash: processKeyHash,
               recoveryState: 'awaiting-reconnect',
@@ -1243,32 +1242,32 @@ describe('worker control routes', () => {
                 Math.min(Date.parse(absoluteDeadline), Date.parse(classifiedAt) + 300_000)
               ).toISOString(),
             });
-            return makeApp();
+            return await makeApp();
           };
           const restarted = await boot(1);
-          const beforeKey = requireNanoHostExecutionAttempt(coreDb, attemptId);
+          const beforeKey = await requireNanoHostExecutionAttempt(coreDb, attemptId);
           const missingKey = await postHeartbeat(restarted, 2);
           expect(missingKey.status).toBe(expectedStatus);
           const missingKeyBody = await missingKey.text();
           expect(JSON.parse(missingKeyBody)).toMatchObject({ code: expectedErrorCode });
           expect(missingKeyBody).not.toContain(originalKey);
           expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, fixture.lineage.workspaceId)
-            )
+            await readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [
+              fixture.lineage.workspaceId,
+            ])
           ).toEqual([]);
-          expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeKey);
+          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeKey);
           const wrongKey = createHash('sha256')
             .update('wrong-route-process-key')
             .digest('base64url');
           const refused = await postHeartbeat(restarted, 2, wrongKey);
           expect(refused.status).not.toBe(200);
           expect(await refused.text()).not.toContain(wrongKey);
-          expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeKey);
+          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeKey);
           const adopted = await postHeartbeat(restarted, 2, originalKey);
           expect(adopted.status).toBe(200);
           expect(await adopted.text()).not.toContain(originalKey);
-          expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
+          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
             lastWorkerSequence: 2,
             recoveryState: null,
             recoveryDeadline: null,
@@ -1281,34 +1280,27 @@ describe('worker control routes', () => {
             targetId: target.targetId,
           });
           expect(notReady.ready).toBe(false);
-          const beforeRefused = requireNanoHostExecutionAttempt(coreDb, attemptId);
+          const beforeRefused = await requireNanoHostExecutionAttempt(coreDb, attemptId);
           const unavailable = await postHeartbeat(unreadyApp, 3, originalKey);
           expect(unavailable.status).toBe(403);
           const refusedBody = await unavailable.text();
           expect(JSON.parse(refusedBody)).toMatchObject({ code: 'worker_control_lease_not_live' });
           expect(refusedBody).not.toContain(originalKey);
-          expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeRefused);
+          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(beforeRefused);
           expect(absoluteAttemptDeadline(coreDb, fixture.lineage.turnId)).toBe(absoluteDeadline);
-          expect(
-            workerControlJournal(coreDb)
-              .prepare(
-                "SELECT sequence FROM worker_control_sequence_fingerprints WHERE operation='heartbeat' ORDER BY sequence"
-              )
-              .all()
-          ).toEqual([{ sequence: 0 }, { sequence: 1 }, { sequence: 2 }]);
-          const retained = JSON.stringify(
-            workerControlJournal(coreDb)
-              .prepare(`SELECT record_json FROM worker_control_records
-                UNION ALL SELECT fingerprint AS record_json FROM worker_control_sequence_fingerprints`)
-              .all()
-          );
+          expect(readWorkerControlHeartbeatSequences(coreDb)).toEqual([
+            { sequence: 0 },
+            { sequence: 1 },
+            { sequence: 2 },
+          ]);
+          const retained = JSON.stringify(readWorkerControlRetainedJournalJson(coreDb));
           expect(retained).not.toContain(originalKey);
           expect(retained).not.toContain(wrongKey);
           return;
         }
-        const restartedApp = restart();
+        const restartedApp = await restart();
         if (beginBackendCleanup) {
-          const { value: native } = await openAdmittedTestNanoHost(coreDb);
+          const { value: native } = await admittedRouteNanoHost(coreDb);
           await native.owner.backendSession({
             kind: 'transition',
             fromState: 'launching',
@@ -1318,18 +1310,10 @@ describe('worker control routes', () => {
         }
 
         const readLease = () => requireNanoHostExecutionAttempt(coreDb, attemptId);
-        const awaiting = readLease();
+        const awaiting = await readLease();
         const reconnect = await postHeartbeat(restartedApp, 1, reconnectKey);
-        const lease = readLease();
-        const durableWorkerControl = JSON.stringify(
-          workerControlJournal(coreDb)
-            .prepare(
-              `SELECT record_json FROM worker_control_records
-             UNION ALL
-             SELECT fingerprint AS record_json FROM worker_control_sequence_fingerprints`
-            )
-            .all()
-        );
+        const lease = await readLease();
+        const durableWorkerControl = JSON.stringify(readWorkerControlRetainedJournalJson(coreDb));
 
         expect(reconnect.status === 200).toBe(accepted);
         expect(absoluteAttemptDeadline(coreDb, fixture.lineage.turnId)).toBe(absoluteDeadline);
@@ -1339,9 +1323,9 @@ describe('worker control routes', () => {
         }
         if (expectedErrorCode === 'worker_control_reconnect_required') {
           expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, fixture.lineage.workspaceId)
-            )
+            await readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [
+              fixture.lineage.workspaceId,
+            ])
           ).toEqual([]);
         }
         expect(lease).toMatchObject(
@@ -1371,19 +1355,19 @@ describe('worker control routes', () => {
           const gap = await postHeartbeat(restartedApp, 3, reconnectKey);
           expect(gap.status).toBe(409);
           expect(await gap.json()).toMatchObject({ code: 'worker_control_sequence_stale' });
-          expect(readLease()).toEqual(awaiting);
+          expect(await readLease()).toEqual(awaiting);
 
           expect((await postHeartbeat(restartedApp, 2, reconnectKey)).status).toBe(200);
-          expect(readLease()).toMatchObject({ lastWorkerSequence: 2, recoveryState: null });
+          expect(await readLease()).toMatchObject({ lastWorkerSequence: 2, recoveryState: null });
 
-          const secondRestart = restart();
-          const awaitingAgain = readLease();
+          const secondRestart = await restart();
+          const awaitingAgain = await readLease();
           const replay = await postHeartbeat(secondRestart, 2, reconnectKey);
           expect(replay.status).toBe(409);
           expect(await replay.json()).toMatchObject({
             code: 'worker_control_heartbeat_already_accepted',
           });
-          expect(readLease()).toEqual(awaitingAgain);
+          expect(await readLease()).toEqual(awaitingAgain);
           expect((await postHeartbeat(secondRestart, 3)).status).toBe(503);
         }
       } finally {
