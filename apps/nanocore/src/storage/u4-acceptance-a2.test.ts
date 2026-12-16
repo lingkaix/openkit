@@ -366,12 +366,24 @@ it('D10 an unframed open cannot commit Core migrations', async () => {
 }, 10000);
 
 it('D11 the admitted owner capture read remains independent of a pending Core write', async () => {
-  const { h, f } = await setup();
+  const { client, h, f } = await setup();
   const read = () =>
     h.storage.owner.verifyCaptureAtGate({ sandboxBindingRef: 'no-resident-or-hint' });
   expect(await within(read())).toEqual([]);
-  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('hold')));
-  const write = f.submit('hold', undefined, 10000);
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: 'hold' };
+  const pause = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', {
+      databaseKey: f.database,
+      operation: 'write',
+      originalKey,
+    })
+  );
+  const write = client.write(
+    f.database,
+    [{ mode: 'get', sql: 'SELECT 1 AS n', parameters: [] }],
+    undefined,
+    { originalKey, deadline: deadlineFromTimeoutMs(10000) }
+  );
   try {
     await within(pause.reached);
     const pending = read();
@@ -380,6 +392,7 @@ it('D11 the admitted owner capture read remains independent of a pending Core wr
     expect(await within(pending)).toEqual([]);
     expect(observed).toEqual([]);
   } finally {
+    pause.release();
     pause.disarm();
     await within(write);
   }
