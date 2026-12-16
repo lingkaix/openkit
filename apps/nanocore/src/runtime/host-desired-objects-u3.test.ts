@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalJsonText } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -15,7 +15,10 @@ import { serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import {
+  type AdmittedNanoHostTransportStorage,
+  transitionAdmittedNanoHostRuntimeTarget,
+} from '../storage/nanohost-transport-owner.js';
 import {
   armU3DesiredInsertFault,
   disarmU3DesiredInsertFault,
@@ -23,6 +26,7 @@ import {
   readU3DesiredSet,
   readU3ExecutionRootPresence,
   readU3ExecutionStepState,
+  seedU3StoppedSandboxRuntimeRecord,
   writeU3RetirementInspectionStep,
 } from '../storage/test-support/host-desired-objects-u3.fixture.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -90,6 +94,86 @@ afterEach(async () => {
   }
 });
 
+function admitReadyConnection(
+  storage: AdmittedNanoHostTransportStorage,
+  readiness: {
+    readonly connectionId: string;
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+    readonly receiptStoreId: string;
+  }
+) {
+  const barrier = storage.publicationBarrier;
+  if (!barrier) throw new Error('Ready Host admission has no publication barrier.');
+  barrier.registerActiveConnection({
+    connectionId: readiness.connectionId,
+    targetId: readiness.targetId,
+    identityId: readiness.identityId,
+    deploymentId: readiness.deploymentId,
+    connectionGeneration: readiness.connectionGeneration,
+    physicalEpoch: readiness.physicalEpoch,
+    receiptStoreId: readiness.receiptStoreId,
+  });
+}
+
+async function openSandboxAttempt(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  binding: { readonly packageSnapshotId: string; readonly sandboxBindingRef: string }
+) {
+  const store = createTestStore({ dataRoot: coreDb.dataRoot });
+  const ownerUserId = ensureLocalUser(coreDb);
+  const { id: workspaceId } = await store.createWorkspace('U3 sandbox attempt');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'U3 sandbox thread');
+  const admission = createSchedulerAdmissionEntry(coreDb, {
+    workspaceId,
+    threadId,
+    turnId: allocateEntityId('tu'),
+    queueEntryId: `queue-${workspaceId}-${randomUUID().slice(0, 8)}`,
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: 'in_u3_witness',
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+    entry: admission,
+    preparationInput: {},
+  });
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: binding.packageSnapshotId,
+    bindingRef: binding.sandboxBindingRef,
+  });
+  return { attemptId };
+}
+
+function finishSandboxAttempt(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  attemptId: string,
+  binding: { readonly packageSnapshotId: string; readonly sandboxBindingRef: string }
+) {
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: binding.packageSnapshotId,
+    bindingRef: binding.sandboxBindingRef,
+  });
+}
+
 function makeSandboxSpec(
   incarnationId: string,
   deleteRequestId: string,
@@ -147,6 +231,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -163,10 +248,14 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
       const s1 = 'sbxi_01950000-0000-7000-8000-000000000301';
       const delId = 'a'.repeat(64);
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId) });
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${s1}`,
+      });
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId, attemptId) });
 
-      // Sync 1: Sandbox is running -> ever_contacted becomes true.
-      const sync1 = HostObjectInventorySchema.parse({
+      // Sync 1: Emit rev 1 (Run) to Host so appliedRevision=1 is within Core's Epoch sent bound (B-R3).
+      const emitRun = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -174,6 +263,22 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(emitRun), 'utf8'));
+      expect(leaseRenewals).toBe(1);
+
+      // Sync 2: Sandbox is running -> ever_contacted becomes true (contactLevel 2).
+      const sync1 = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: 1,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -188,14 +293,42 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       });
       await exchange.exchange(conn, Buffer.from(JSON.stringify(sync1), 'utf8'));
       expect(readU3DesiredObject(coreDb, targetId, s1)?.everContacted).toBe(true);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
       await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
       const before = readU3DesiredObject(coreDb, targetId, s1);
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
       expect(before?.want).toBe('absent');
 
-      // Sync 2: never_started after the Host already reported this object is a per-object non-proof.
+      // Sync 3: Core emits revBefore (want=absent) so Host can claim appliedRevision=revBefore.
+      const emitAbsent = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 3,
+        appliedRevision: 1,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      const sentAbsent = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(emitAbsent), 'utf8')
+      );
+      expect(sentAbsent.revision).toBe(revBefore);
+      expect(leaseRenewals).toBe(3);
+
+      // Sync 4: never_started after the Host already reported this object is a per-object non-proof.
       const forgedSync2 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -203,7 +336,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 2,
+        seq: 4,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [{ id: s1, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
@@ -217,14 +350,14 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // B-P2 records the non-proof once and preserves the last accepted status.
       const afterRefusal = readU3DesiredObject(coreDb, targetId, s1);
       expect(afterRefusal?.settlementMeta?.refusedEvidence).toMatchObject([
-        { seq: 2, reason: expect.any(String) },
+        { seq: 4, reason: expect.any(String) },
       ]);
       expect(afterRefusal?.lastStatus).toEqual(before?.lastStatus);
       expect(afterRefusal?.want).toBe('absent');
       expect(afterRefusal?.settledAt).toBeNull();
       expect(afterRefusal?.forgottenAt).toBeNull();
       expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore);
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(4);
 
       // The next sequence's exact_stop still discharges want->forget and bumps rev once.
       const validSync2 = HostObjectInventorySchema.parse({
@@ -234,7 +367,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 3,
+        seq: 5,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -259,8 +392,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       expect(desired.revision).toBe(revBefore + 1);
       expect(desired.objects[0]).toMatchObject({ id: s1, want: 'forget' });
-      expect(leaseRenewals).toBe(3);
+      expect(leaseRenewals).toBe(5);
     } finally {
+      await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
     }
   });
@@ -439,6 +573,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -457,9 +592,22 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const delId = 'c'.repeat(64);
       const attemptId = 'attempt_01950000-0000-7000-8000-000000000304';
       const spec = makeSandboxSpec(s1, delId, attemptId);
+      await writeOpenCoreIdleDeleteIntent(coreDb, {
+        physicalEpoch: TEST_EPOCH,
+        targetId,
+        deploymentId,
+        incarnationId: s1,
+        deleteRequestId: delId,
+        attemptId,
+        sandboxBindingRef: spec.sandboxBindingRef,
+      });
+      finishSandboxAttempt(coreDb, attemptId, {
+        packageSnapshotId: spec.packageSnapshotId,
+        sandboxBindingRef: spec.sandboxBindingRef,
+      });
       await exchange.admitSandboxObject({ spec });
       const listedRevision = readU3DesiredSet(coreDb, targetId).revision;
-      const listed = HostObjectInventorySchema.parse({
+      const emitRun = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -467,6 +615,19 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(emitRun), 'utf8'));
+      const listed = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: listedRevision,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -481,17 +642,8 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       });
       await exchange.exchange(conn, Buffer.from(JSON.stringify(listed), 'utf8'));
       expect(readU3DesiredObject(coreDb, targetId, s1)?.everContacted).toBe(true);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
-      await writeOpenCoreIdleDeleteIntent(coreDb, {
-        physicalEpoch: TEST_EPOCH,
-        targetId,
-        deploymentId,
-        incarnationId: s1,
-        deleteRequestId: delId,
-        attemptId,
-        sandboxBindingRef: spec.sandboxBindingRef,
-      });
       await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
       const withdrawn = readU3DesiredObject(coreDb, targetId, s1);
@@ -500,6 +652,44 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(readU3ExecutionStepState(coreDb, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
         'intent'
       );
+
+      // Emit revBefore (want=absent) so Host can claim appliedRevision=revBefore (B-R3).
+      const emitAbsent = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 3,
+        appliedRevision: listedRevision,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      const sentAbsent = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(emitAbsent), 'utf8')
+      );
+      expect(sentAbsent.revision).toBe(revBefore);
+
+      // SUP-W1-A-IDLE-RELEASE-AUTH-1215: Core completes the original Delete after verifying the Native stop receipt.
+      await seedU3StoppedSandboxRuntimeRecord(coreDb, {
+        targetId,
+        sandboxRuntimeId: s1,
+        originPhysicalEpoch: TEST_EPOCH,
+        sandboxBindingRef: spec.sandboxBindingRef,
+        imageDigest: TEST_DIGEST,
+        stoppedAt: '2026-12-14T00:00:00.000Z',
+        stopRequestId: delId,
+      });
 
       const workerClient = getControlStoreWorkerClient();
       const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
@@ -510,7 +700,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 2,
+        seq: 4,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -529,14 +719,19 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           },
         ],
       });
-      const desired = await exchange.exchange(conn, Buffer.from(JSON.stringify(exactStop), 'utf8'));
+      const syncReply = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(exactStop), 'utf8')
+      );
       const txCalls = journalSpy.mock.calls.filter(
         ([, input]) => input.kind === 'host-desired-objects'
       );
       journalSpy.mockRestore();
-      expect(desired.revision).toBe(revBefore + 1);
-      expect(desired.objects[0]).toMatchObject({ id: s1, want: 'forget' });
-      expect(leaseRenewals).toBe(2);
+      // SUP-W1-SYNC-REPLY-RULING-1215: Sync reply is verbatim apply-sync; outbox pump settles receipt+forget.
+      expect(syncReply.objects[0]).toMatchObject({ id: s1, want: 'absent' });
+      expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore + 1);
+      expect(readU3DesiredObject(coreDb, targetId, s1)?.want).toBe('forget');
+      expect(leaseRenewals).toBe(4);
       expect(txCalls).toHaveLength(1);
       const originalStep = readExecutionJournalInvocation(coreDb, {
         execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${delId}` },
@@ -550,6 +745,17 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         proofKind: 'exact',
         incarnationId: s1,
       });
+
+      // Next Sync delivers the committed want=forget at revBefore+1.
+      const followUp = HostObjectInventorySchema.parse({
+        ...exactStop,
+        seq: 5,
+        appliedRevision: syncReply.revision,
+      });
+      const desired = await exchange.exchange(conn, Buffer.from(JSON.stringify(followUp), 'utf8'));
+      expect(desired.revision).toBe(revBefore + 1);
+      expect(desired.objects[0]).toMatchObject({ id: s1, want: 'forget' });
+      expect(leaseRenewals).toBe(5);
     } finally {
       await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
@@ -775,6 +981,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -792,9 +999,13 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const s1 = 'sbxi_01950000-0000-7000-8000-000000000303';
       const delId = 'd'.repeat(64);
       const t1 = 'e'.repeat(64);
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId) });
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${s1}`,
+      });
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId, attemptId) });
       const listedRevision = readU3DesiredSet(coreDb, targetId).revision;
-      const listed = HostObjectInventorySchema.parse({
+      const emitRun = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -802,6 +1013,19 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(emitRun), 'utf8'));
+      const listed = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: listedRevision,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -847,6 +1071,30 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
 
+      // Emit revBefore (s1=absent, t1=run) so Host receives both before reporting (B-R3).
+      const emitBoth = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 3,
+        appliedRevision: listedRevision,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      const sentBoth = await exchange.exchange(conn, Buffer.from(JSON.stringify(emitBoth), 'utf8'));
+      expect(sentBoth.revision).toBe(revBefore);
+
       // A mismatched export digest is a per-object contradictory final (S4, S7).
       // The exchange stands, the sibling exact_stop still forgets, and the transfer goes to absent.
       const mixedBadSync = HostObjectInventorySchema.parse({
@@ -856,7 +1104,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 2,
+        seq: 4,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -900,8 +1148,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(readU3DesiredObject(coreDb, targetId, t1)?.want).toBe('absent');
       expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore + 1);
       expect(txCalls).toHaveLength(1);
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(4);
     } finally {
+      await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
     }
   });
@@ -933,6 +1182,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -949,9 +1199,13 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const s1 = 'sbxi_01950000-0000-7000-8000-000000000306';
       const delId = '6'.repeat(64);
       const t1 = '7'.repeat(64);
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId) });
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${s1}`,
+      });
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, delId, attemptId) });
       const listedRevision = readU3DesiredSet(coreDb, targetId).revision;
-      const listed = HostObjectInventorySchema.parse({
+      const emitRun = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -959,6 +1213,19 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(emitRun), 'utf8'));
+      const listed = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: listedRevision,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -1003,6 +1270,30 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         }
       );
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
+      // Emit revBefore (s1=absent, t1=run) so Host receives both before reporting (B-R3).
+      const emitBoth = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 3,
+        appliedRevision: listedRevision,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: s1,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: { bridgeOpen: true, outcomeDigest: TEST_DIGEST },
+          },
+        ],
+      });
+      const sentBoth = await exchange.exchange(conn, Buffer.from(JSON.stringify(emitBoth), 'utf8'));
+      expect(sentBoth.revision).toBe(revBefore);
+
       const workerClient = getControlStoreWorkerClient();
       const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
       const validBatchSync = HostObjectInventorySchema.parse({
@@ -1012,7 +1303,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 2,
+        seq: 4,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -1055,8 +1346,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(wants.get(t1)).toBe('forget');
       expect(wants.get(s1)).toBe('forget');
       expect(txCalls).toHaveLength(1);
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(4);
     } finally {
+      await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
     }
   });
@@ -1200,6 +1492,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1222,7 +1515,8 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       });
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
 
-      const sync1 = HostObjectInventorySchema.parse({
+      // Emit revBefore (Run) to Host so appliedRevision=revBefore is within Core's Epoch sent bound (B-R3).
+      const emitRun = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -1230,6 +1524,21 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      await exchange.exchange(conn, Buffer.from(JSON.stringify(emitRun), 'utf8'));
+      expect(leaseRenewals).toBe(1);
+
+      const sync1 = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -1244,9 +1553,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       });
       const first = await exchange.exchange(conn, Buffer.from(JSON.stringify(sync1), 'utf8'));
       expect(first.revision).toBe(revBefore + 1);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
-      // Conflicting-content replay at seq=1 MUST fail 409 without renewing H1 or altering rows.
+      // Conflicting-content replay at seq=2 MUST fail 409 (W1 A-F2 deciding receipt input-conflict) without renewing H1 or altering rows.
       const conflictingSync1 = HostObjectInventorySchema.parse({
         ...sync1,
         objects: [
@@ -1262,11 +1571,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       });
       await expect(
         exchange.exchange(conn, Buffer.from(JSON.stringify(conflictingSync1), 'utf8'))
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_sync_rejected' });
+      ).rejects.toMatchObject({ status: 409, code: 'input-conflict' });
       expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore + 1);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
-      // Identical-content replay at seq=1 succeeds idempotently with zero extra revision bump.
+      // Identical-content replay at seq=2 succeeds idempotently with zero extra revision bump.
       const replay = await exchange.exchange(conn, Buffer.from(JSON.stringify(sync1), 'utf8'));
       expect(replay.revision).toBe(revBefore + 1);
       expect(replay.objects).toEqual(first.objects);
@@ -1300,6 +1609,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1314,7 +1624,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
       const s1 = 'sbxi_01950000-0000-7000-8000-000000000311';
       const s2 = 'sbxi_01950000-0000-7000-8000-000000000312';
-      const specS2 = makeSandboxSpec(s2, 'a'.repeat(64));
+      const { attemptId: attemptS2 } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${s2}`,
+      });
+      const specS2 = makeSandboxSpec(s2, 'a'.repeat(64), attemptS2);
       await exchange.admitSandboxObject({ spec: specS2 });
       expect(readU3DesiredObject(coreDb, targetId, s2)?.want).toBe('run');
 
@@ -1352,16 +1666,44 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
 
       // Immutable originalExecutionRef cannot be rewritten via advanceDesiredWant.
-      const imgId = 'img-u3-immut';
-      await exchange.upsertDesiredObject(
-        targetId,
+      // W1 resolves image originalExecutionRef against its real Core image-intent step (host-desired-obligations.ts:610).
+      const imgId = '3a'.repeat(32);
+      await publishCoreJournal(
+        coreDb,
         {
-          id: imgId,
-          kind: 'image',
-          want: 'run',
-          spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/w@${TEST_DIGEST}` },
+          kind: 'image-intent',
+          objectId: imgId,
+          imageReference: `ghcr.io/openkit/w@${TEST_DIGEST}`,
+          workId: 'work-u3-a3-immut',
+          actor: { kind: 'user', id: ensureLocalUser(coreDb) },
+          target: {
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: runtimeTarget.connectionGeneration,
+            physicalEpoch: TEST_EPOCH,
+          },
+          settlementMeta: {
+            operation: 'image.acquire',
+            authoredArtifactId: 'ar_01950000-0000-7000-8000-000000000311',
+            authoredArtifactVersion: 1,
+            authoredContentDigest: TEST_DIGEST,
+            inputDigest: TEST_DIGEST,
+          },
         },
-        { originalExecutionRef: { executionId: 'orig-exec', stepId: 'orig-step' } }
+        {
+          expectedTenure: {
+            targetId: readiness.targetId,
+            identityId: readiness.identityId,
+            deploymentId: readiness.deploymentId,
+            connectionGeneration: readiness.connectionGeneration,
+            physicalEpoch: readiness.physicalEpoch,
+            receiptStoreId: readiness.receiptStoreId,
+            connectionId: readiness.connectionId,
+          },
+          originalKey: { kind: 'host-desired-object', scope: targetId, key: imgId },
+        },
+        imageContext('orig-exec', 'orig-step', 'inv-u3-a3-immut')
       );
       await expect(
         exchange.advanceDesiredWant(targetId, imgId, 'run', {
@@ -1372,6 +1714,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         readU3DesiredObject(coreDb, targetId, imgId)?.settlementMeta?.originalExecutionRef
       ).toEqual({ executionId: 'orig-exec', stepId: 'orig-step' });
     } finally {
+      await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
     }
   });
@@ -1403,6 +1746,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1478,12 +1822,19 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // B-P2 / D10. Invalid capacity fails this inspection. Only the accepted healthy Sync renews H1.
       const inspectId = 'stor-a9-1';
       await admitInspect(inspectId);
-      const rev1 = revision();
       // The reply exposes this Sandbox before the live withdrawal in counterexample 2.
       const sShort = 'sbxi_01950000-0000-7000-8000-000000000321';
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(sShort, 'short') });
+      const { attemptId: attemptShort } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${sShort}`,
+      });
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(sShort, 'short', attemptShort) });
+      const rev1 = revision();
+      // Emit inspectId + sShort first so both are within Core's Epoch sent bound (B-R3).
+      await sync(1, 0, []);
+      expect(leaseRenewals).toBe(1);
       const listed = { id: sShort, kind: 'sandbox', phase: 'queued', waitsFor: [] };
-      const first = await sync(1, rev1, [inspect(inspectId, 21)]);
+      const first = await sync(2, rev1, [inspect(inspectId, 21), listed]);
       expect(first.objects).toContainEqual(
         expect.objectContaining({ id: inspectId, want: 'absent' })
       );
@@ -1491,24 +1842,27 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(failedInspect).toMatchObject({
         want: 'absent',
         lastStatus: { phase: 'failed' },
-        settlementMeta: { refusedEvidence: [{ seq: 1, reason: expect.any(String) }] },
+        settlementMeta: { refusedEvidence: [{ seq: 2, reason: expect.any(String) }] },
       });
-      expect(leaseRenewals).toBe(1);
-      await expect(sync(1, rev1, [inspect(inspectId, 22)])).rejects.toMatchObject({
+      expect(leaseRenewals).toBe(2);
+      await expect(sync(2, rev1, [inspect(inspectId, 22), listed])).rejects.toMatchObject({
         status: 409,
-        code: 'nanohost_object_sync_rejected',
+        code: 'input-conflict',
       });
       expect(read(inspectId)).toEqual(failedInspect);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
       // Counterexample 2. A live Stop with a short deleteRequestId still rejects the whole exchange.
       await exchange.withdrawSandboxObject({ incarnationId: sShort, stopMode: 'live' });
       const rev2 = revision();
-      const withdrawn = read(sShort);
-      expect(withdrawn).toMatchObject({ want: 'absent', lastStatus: null });
+      // Emit rev2 (sShort=absent) so Host can claim appliedRevision=rev2.
       const waitingInspect = { id: inspectId, kind: 'storage', phase: 'queued', waitsFor: [] };
+      await sync(3, first.revision, [waitingInspect, listed]);
+      expect(leaseRenewals).toBe(3);
+      const withdrawn = read(sShort);
+      expect(withdrawn).toMatchObject({ want: 'absent', lastStatus: listed });
       await expect(
-        sync(2, rev2, [
+        sync(4, rev2, [
           waitingInspect,
           {
             id: sShort,
@@ -1528,36 +1882,64 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(read(sShort)).toEqual(withdrawn);
       expect(read(inspectId)).toEqual(failedInspect);
       expect(revision()).toBe(rev2);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(3);
 
-      // B-P2 / D13. The refused exchange did not consume sequence 2. Bad Create evidence is local.
+      // B-P2 / D13. The refused exchange did not consume sequence 4. Bad Create evidence is local.
       const sEv = 'sbxi_01950000-0000-7000-8000-000000000322';
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(sEv, 'c'.repeat(64)) });
+      const { attemptId: attemptEv } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${sEv}`,
+      });
+      await exchange.admitSandboxObject({
+        spec: {
+          ...makeSandboxSpec(sEv, 'c'.repeat(64), attemptEv),
+          createRequestId: '2'.repeat(64),
+        },
+      });
       const rev3 = revision();
+      // Emit sEv at seq 4 (proving the refused exchange did NOT consume seq 4!).
+      await sync(4, rev2, [waitingInspect, listed]);
+      expect(leaseRenewals).toBe(4);
       const invalidCreate = createFailure(sEv, 'invalid');
-      const second = await sync(2, rev3, [waitingInspect, listed, invalidCreate]);
+      const second = await sync(5, rev3, [waitingInspect, listed, invalidCreate]);
       expect(second.objects).toContainEqual(expect.objectContaining({ id: sEv, want: 'absent' }));
       const failedCreate = read(sEv);
       expect(failedCreate).toMatchObject({
         want: 'absent',
         lastStatus: { phase: 'failed' },
-        settlementMeta: { refusedEvidence: [{ seq: 2, reason: expect.any(String) }] },
+        settlementMeta: { refusedEvidence: [{ seq: 5, reason: expect.any(String) }] },
       });
       expect(failedCreate?.lastStatus).not.toMatchObject(invalidCreate);
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(5);
       await expect(
-        sync(2, rev3, [waitingInspect, listed, createFailure(sEv, 'invalid_replay')])
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_sync_rejected' });
+        sync(5, rev3, [waitingInspect, listed, createFailure(sEv, 'invalid_replay')])
+      ).rejects.toMatchObject({ status: 409, code: 'input-conflict' });
       expect(read(sEv)).toEqual(failedCreate);
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(5);
 
       // Use fresh objects for the valid controls. Neither earlier failure may return to Run.
       const validInspectId = 'stor-a9-2';
       const validSandboxId = 'sbxi_01950000-0000-7000-8000-000000000323';
       await admitInspect(validInspectId);
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(validSandboxId, 'd'.repeat(64)) });
+      const { attemptId: attemptValid } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${validSandboxId}`,
+      });
+      await exchange.admitSandboxObject({
+        spec: {
+          ...makeSandboxSpec(validSandboxId, 'd'.repeat(64), attemptValid),
+          createRequestId: '3'.repeat(64),
+        },
+      });
       const rev4 = revision();
-      const accepted = await sync(3, rev4, [
+      // Emit validInspectId + validSandboxId first (B-R3).
+      await sync(6, second.revision, [
+        waitingInspect,
+        listed,
+        { id: sEv, kind: 'sandbox', phase: 'queued', waitsFor: [] },
+      ]);
+      expect(leaseRenewals).toBe(6);
+      const accepted = await sync(7, rev4, [
         waitingInspect,
         listed,
         { id: sEv, kind: 'sandbox', phase: 'queued', waitsFor: [] },
@@ -1574,48 +1956,80 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         lastStatus: failedInspect?.lastStatus,
       });
       expect(read(sEv)).toMatchObject({ want: 'absent', lastStatus: failedCreate?.lastStatus });
-      expect(leaseRenewals).toBe(3);
+      expect(leaseRenewals).toBe(7);
     } finally {
+      await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
     }
   });
 
   it('Part TS A10: modeled exchange preserves active target and bridge.open binding when another target allocation fails', async () => {
-    const bridgeInputs: Array<Record<string, unknown>> = [];
-    const exchange = createModeledNanoHostObjectExchange({
-      effect: async (request) => {
-        if (request.kind === 'bridge.open') {
-          bridgeInputs.push({ ...request.input });
-          return { accepted: true, integrationReady: true, state: 'open' };
-        }
-        return { state: 'ok' };
-      },
-    });
-    const incarnationId = 'sbxi_01950000-0000-7000-8000-000000000330';
-    const specB1 = makeSandboxSpec(incarnationId, 'a'.repeat(64));
-    await exchange.admitSandboxObject({ targetId: 'host-1', spec: specB1 });
-    await exchange.awaitSandboxBridgeOpen({ incarnationId, sandboxId: incarnationId } as never);
-    expect(bridgeInputs).toHaveLength(1);
-    expect(bridgeInputs[0]).toMatchObject({
-      incarnationId,
-      sandboxBindingRef: specB1.sandboxBindingRef,
-      sandboxIntegrationBindingRef: specB1.sandboxIntegrationBindingRef,
-      attachmentGeneration: 1,
-    });
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-part-ts-a10-'));
+    rememberTemp(dir);
+    const coreDb = createTestCoreDb(dir);
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    try {
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, 'host-1', {
+        deploymentId,
+        identityId: 'host-1',
+        physicalEpoch: TEST_EPOCH,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error('NanoHost admission missing for host-1');
+      const bridgeInputs: Array<Record<string, unknown>> = [];
+      const exchange = createModeledNanoHostObjectExchange({
+        effect: async (request) => {
+          if (request.kind === 'bridge.open') {
+            bridgeInputs.push({ ...request.input });
+            return { accepted: true, integrationReady: true, state: 'open' };
+          }
+          return { state: 'ok' };
+        },
+        sharedLifecycle: {
+          coreDb,
+          storage: nativeStorage,
+          targetId: runtimeTarget.targetId,
+          identityId: runtimeTarget.identityId,
+          deploymentId: runtimeTarget.deploymentId,
+          physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        },
+      });
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-000000000330';
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${incarnationId}`,
+      });
+      const specB1 = makeSandboxSpec(incarnationId, 'a'.repeat(64), attemptId);
+      await exchange.admitSandboxObject({ targetId: 'host-1', spec: specB1 });
+      await exchange.awaitSandboxBridgeOpen({ incarnationId, sandboxId: incarnationId } as never);
+      expect(bridgeInputs).toHaveLength(1);
+      expect(bridgeInputs[0]).toMatchObject({
+        incarnationId,
+        sandboxBindingRef: specB1.sandboxBindingRef,
+        sandboxIntegrationBindingRef: specB1.sandboxIntegrationBindingRef,
+        attachmentGeneration: 1,
+      });
 
-    // Second target fails runtime target allocation -> must NOT overwrite activeTargetId!
-    const specB2 = {
-      ...makeSandboxSpec(incarnationId, 'b'.repeat(64)),
-      sandboxBindingRef: 'bind-host-2',
-      sandboxIntegrationBindingRef: 'int-host-2',
-    };
-    await expect(exchange.admitSandboxObject({ targetId: 'host-2', spec: specB2 })).rejects.toThrow(
-      /Modeled NanoHost target allocation failed/
-    );
+      // Second target fails runtime target allocation -> must NOT overwrite activeTargetId!
+      const specB2 = {
+        ...makeSandboxSpec(incarnationId, 'b'.repeat(64), attemptId),
+        sandboxBindingRef: 'bind-host-2',
+        sandboxIntegrationBindingRef: 'int-host-2',
+      };
+      await expect(
+        exchange.admitSandboxObject({ targetId: 'host-2', spec: specB2 })
+      ).rejects.toThrow(/Modeled NanoHost target allocation failed/);
 
-    await exchange.awaitSandboxBridgeOpen({ incarnationId, sandboxId: incarnationId } as never);
-    expect(bridgeInputs).toHaveLength(2);
-    expect(bridgeInputs[1]).toEqual(bridgeInputs[0]);
+      await exchange.awaitSandboxBridgeOpen({ incarnationId, sandboxId: incarnationId } as never);
+      expect(bridgeInputs).toHaveLength(2);
+      expect(bridgeInputs[1]).toEqual(bridgeInputs[0]);
+    } finally {
+      await disposeTestStore(dir);
+      closeTestCoreDb(coreDb);
+    }
   });
 
   it('U2 A1: Core Sandbox allocation decision and desired Run commit atomically in core.sqlite and refuse closed authority', async () => {
@@ -1687,6 +2101,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1796,6 +2211,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: TEST_STORE,
         connectionId: randomUUID(),
       };
+      admitReadyConnection(admitted.value, expectedTenure);
 
       const requestId = 'a4'.repeat(32);
       const executionId = 'exec-u3-a4-1';
@@ -1826,7 +2242,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
             },
             settlementMeta: {
               operation: 'image.acquire',
-              authoredArtifactId: 'art-a4',
+              authoredArtifactId: 'ar_01950000-0000-7000-8000-0000000000a4',
               authoredArtifactVersion: 1,
               authoredContentDigest: TEST_DIGEST,
               inputDigest: TEST_DIGEST,
@@ -1869,6 +2285,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const stepId2 = 'step-u3-a4-2';
       await acquire(requestId2, executionId2, stepId2, 'work-u3-a4-2', 'inv-u3-a4-2');
       const revBeforeSync = readU3DesiredSet(coreDb, targetId).revision;
+      // Emit revBeforeSync first so appliedRevision=revBeforeSync is within Core's Epoch sent bound (B-R3).
       await publishCoreJournal(
         coreDb,
         {
@@ -1884,6 +2301,29 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
                 receiptStoreId: TEST_STORE,
               },
               seq: 1,
+              appliedRevision: 0,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [],
+            }),
+          },
+        },
+        { expectedTenure }
+      );
+      await publishCoreJournal(
+        coreDb,
+        {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'apply-sync',
+            targetId,
+            inventory: HostObjectInventorySchema.parse({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 2,
               appliedRevision: revBeforeSync,
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [
@@ -1971,7 +2411,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
           settlementMeta: {
             operation: 'image.acquire',
-            authoredArtifactId: 'art-a3',
+            authoredArtifactId: 'ar_01950000-0000-7000-8000-0000000000a3',
             authoredArtifactVersion: 1,
             authoredContentDigest: TEST_DIGEST,
             inputDigest: TEST_DIGEST,

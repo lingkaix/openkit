@@ -4,6 +4,7 @@
  * Values feed only expect() or fixture setup.
  */
 import { writeRetirementInspectionStep } from '../../runtime/execution-journal.js';
+import { mutateAdmittedTestNanoHost } from '../../test-support/admitted-nanohost.js';
 import type { CoreDb } from '../db.js';
 import {
   readNanoHostDesiredObject,
@@ -56,4 +57,42 @@ export function armU3DesiredInsertFault(coreDb: CoreDb): void {
 /** Removes the A1 fault. */
 export function disarmU3DesiredInsertFault(coreDb: CoreDb): void {
   coreDb.sqlite.exec('DROP TRIGGER u3_fail_a1_desired;');
+}
+
+/** Seeds a committed stopped Native sandbox runtime record for idle-delete outbox verification. */
+export function seedU3StoppedSandboxRuntimeRecord(
+  coreDb: CoreDb,
+  input: {
+    readonly targetId: string;
+    readonly sandboxRuntimeId: string;
+    readonly originPhysicalEpoch: string;
+    readonly sandboxBindingRef: string;
+    readonly imageDigest: string;
+    readonly stoppedAt: string;
+    readonly stopRequestId: string;
+  }
+) {
+  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    sqlite
+      .prepare(
+        `INSERT INTO sandbox_runtime_records (
+          sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+          sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
+          max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
+          drain_state, cleanup_state, created_at, updated_at, idle_expires_at, stop_request_id
+        ) VALUES (?, ?, ?, ?, 'int-u3', 'compat', ?, 'shared-worker',
+          2, 2, 1, 'stopped', 'ready', 'accepting', 'clean', ?, ?, ?, ?)`
+      )
+      .run(
+        input.sandboxRuntimeId,
+        input.targetId,
+        input.originPhysicalEpoch,
+        input.sandboxBindingRef,
+        input.imageDigest,
+        input.stoppedAt,
+        input.stoppedAt,
+        input.stoppedAt,
+        input.stopRequestId
+      );
+  });
 }

@@ -40,6 +40,31 @@ afterEach(() => {
   }
 });
 
+function admitReadyConnection(
+  storage: AdmittedNanoHostTransportStorage,
+  readiness: {
+    readonly connectionId: string;
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+    readonly receiptStoreId: string;
+  }
+) {
+  const barrier = storage.publicationBarrier;
+  if (!barrier) throw new Error('Ready Host admission has no publication barrier.');
+  barrier.registerActiveConnection({
+    connectionId: readiness.connectionId,
+    targetId: readiness.targetId,
+    identityId: readiness.identityId,
+    deploymentId: readiness.deploymentId,
+    connectionGeneration: readiness.connectionGeneration,
+    physicalEpoch: readiness.physicalEpoch,
+    receiptStoreId: readiness.receiptStoreId,
+  });
+}
+
 async function readDesiredObjectViaOwner(
   storage: AdmittedNanoHostTransportStorage,
   targetId: string,
@@ -140,18 +165,24 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         target,
         settlementMeta: {
           operation: 'image.acquire' as const,
-          authoredArtifactId: 'art-1',
+          authoredArtifactId: 'ar_01950000-0000-7000-8000-000000000001',
           authoredArtifactVersion: 1 as const,
           authoredContentDigest: TEST_DIGEST,
           inputDigest: TEST_DIGEST,
         },
       };
+      const expectedTenure = {
+        ...target,
+        receiptStoreId: TEST_STORE,
+        connectionId: randomUUID(),
+      };
+      admitReadyConnection(admitted.value, expectedTenure);
       const submit = () =>
         publishCoreJournal(
           coreDb,
           imageIntentInput,
           {
-            expectedTenure: { ...target, receiptStoreId: TEST_STORE, connectionId: randomUUID() },
+            expectedTenure,
             originalKey: { kind: 'host-desired-object', scope: targetId, key: objectId },
           },
           imageContext(executionId, stepId, 'inv-u2-1')
@@ -238,6 +269,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: admitted.value,
       };
+      admitReadyConnection(admitted.value, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -260,8 +292,8 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         (await readDesiredObjectViaOwner(admitted.value, targetId, 'img-rev-1'))?.everContacted
       ).toBe(false);
 
-      // Sync 1: Host reports succeeded -> internal discharge advances want to 'forget' and bumps revision.
-      const sync1 = HostObjectInventorySchema.parse({
+      // Sync 1: Host polls at appliedRevision=0 so Core emits revision 1 (Epoch sent bound, B-R3).
+      const emitSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -269,6 +301,23 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      const emitted = await exchange.exchange(conn, Buffer.from(JSON.stringify(emitSync), 'utf8'));
+      expect(emitted.revision).toBe(1);
+      expect(emitted.objects).toEqual([expect.objectContaining({ id: 'img-rev-1', want: 'run' })]);
+
+      // Sync 2: Host reports succeeded -> internal discharge advances want to 'forget' and bumps revision.
+      const sync1 = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: 1,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -290,7 +339,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         (await readDesiredObjectViaOwner(admitted.value, targetId, 'img-rev-1'))?.everContacted
       ).toBe(true);
 
-      // Sync 2: Host applied revision 2 and omitted img-rev-1 -> tombstone closes, removing img-rev-1
+      // Sync 3: Host applied revision 2 and omitted img-rev-1 -> tombstone closes, removing img-rev-1
       // from desired set; revision MUST bump again (2 -> 3) so Host never sees a different set at rev 2.
       const sync2 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
@@ -299,7 +348,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           connectionGeneration: 1,
           receiptStoreId: TEST_STORE,
         },
-        seq: 2,
+        seq: 3,
         appliedRevision: 2,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [],
@@ -355,6 +404,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         receiptStoreId: TEST_STORE,
         connectionId: randomUUID(),
       };
+      admitReadyConnection(admitted.value, expectedTenure);
       const post = (input: Parameters<typeof publishCoreJournal>[1]) =>
         publishCoreJournal(coreDb, input, { expectedTenure });
       const now = '2026-12-14T00:00:00.000Z';
@@ -544,6 +594,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         receiptStoreId: TEST_STORE,
         nativeStorage: admitted.value,
       };
+      admitReadyConnection(admitted.value, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -562,8 +613,30 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
       });
 
+      // Emit revision 1 to the Host first so appliedRevision=1 is within Core's Epoch sent bound (B-R3).
+      await exchange.exchange(
+        conn,
+        Buffer.from(
+          JSON.stringify(
+            HostObjectInventorySchema.parse({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 1,
+              appliedRevision: 0,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [],
+            })
+          ),
+          'utf8'
+        )
+      );
+
       const samplesMs: number[] = [];
-      for (let seq = 1; seq <= 30; seq += 1) {
+      for (let seq = 2; seq <= 31; seq += 1) {
         const inventory = HostObjectInventorySchema.parse({
           schemaVersion: 1,
           session: {
