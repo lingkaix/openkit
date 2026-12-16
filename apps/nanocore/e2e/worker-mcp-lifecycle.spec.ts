@@ -1990,6 +1990,16 @@ async function syncPeerExchange(client: ClientHttp2Session): Promise<PeerExchang
   const desiredSet = parseJson(response, 'NanoHost desired set') as unknown as HostDesiredSet;
   state.appliedRevision = desiredSet.revision;
   state.desired = [...desiredSet.objects];
+  for (const desired of state.desired) {
+    if (desired.want === 'run' && !state.statuses.has(desired.id)) {
+      state.statuses.set(desired.id, {
+        id: desired.id,
+        kind: desired.kind,
+        phase: 'queued',
+        waitsFor: [],
+      });
+    }
+  }
   const activeIds = new Set(
     state.desired.filter((item) => item.want !== 'forget').map((item) => item.id)
   );
