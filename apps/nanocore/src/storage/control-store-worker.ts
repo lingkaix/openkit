@@ -2718,7 +2718,8 @@ function applyNanoHostOwnerMutation(
               sqlite,
               bindWorkspaceSqlite(workspace, core.dataRoot, workspaceId),
               mutation.input,
-              mutation.attachment
+              mutation.attachment,
+              PARTICIPANT_OWNER
             );
             return { kind: mutation.kind, value: null };
           }
@@ -5161,7 +5162,10 @@ const transactionHandlers: {
                         db,
                         sqlite,
                         bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId),
-                        input
+                        input,
+                        desiredBridge,
+                        buildJournalHooks(sqlite),
+                        nanoHostReads
                       );
                       return null;
                     }
