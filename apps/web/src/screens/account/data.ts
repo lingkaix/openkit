@@ -304,10 +304,12 @@ export function useWorkspaceMemberManagement() {
         throw safeSharingFailure(error);
       }
     },
-    onSuccess: ({ member }, variables) => {
+    onSuccess: async ({ member }, variables) => {
+      const queryKey = memberManagementKeys.members(variables.workspaceId);
+      await queryClient.cancelQueries({ queryKey, exact: true });
       queryClient.setQueryData<
         Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>
-      >(memberManagementKeys.members(variables.workspaceId), (current) =>
+      >(queryKey, (current) =>
         current
           ? {
               items: current.items.map((item) => (item.userId === member.userId ? member : item)),
