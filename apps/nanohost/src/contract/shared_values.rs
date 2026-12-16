@@ -15,8 +15,7 @@ pub const NANOHOST_TRANSPORT_REVISION: &str =
     include_str!("../../../nanocore/src/auth/nanohost-transport-revision.json");
 
 /// Exact revision carriage on the single native admission exchange.
-pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str =
-    "x-openkit-nanohost-transport-revision";
+pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str = "x-openkit-nanohost-transport-revision";
 
 /// Delay between failed successor connection attempts.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -145,11 +144,7 @@ pub fn validate_digest(value: &str) -> Result<(), &'static str> {
 }
 
 /// Validates the collection identity triple (`storageRef`, `scopeDigest`, `sandboxId`).
-pub fn valid_collection_identity(
-    storage_ref: &str,
-    scope_digest: &str,
-    sandbox_id: &str,
-) -> bool {
+pub fn valid_collection_identity(storage_ref: &str, scope_digest: &str, sandbox_id: &str) -> bool {
     validate_opaque_ref(storage_ref).is_ok()
         && validate_digest(scope_digest).is_ok()
         && !sandbox_id.is_empty()
@@ -400,7 +395,6 @@ pub struct CollectHeader {
     pub value: String,
 }
 
-
 // --- Epoch member failure & effect kind pure enums ---
 
 /// Role or watched task that the member monitor names as the first failure.
@@ -470,10 +464,7 @@ pub struct MemberFailure {
 }
 
 impl MemberFailure {
-    pub const fn new(
-        subject: MemberFailureSubject,
-        observation: MemberObservation,
-    ) -> Self {
+    pub const fn new(subject: MemberFailureSubject, observation: MemberObservation) -> Self {
         Self {
             subject,
             observation,

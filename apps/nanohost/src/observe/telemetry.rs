@@ -1,9 +1,9 @@
 //! Optional, content-free local observations and W3C native effect carriage.
 
-use opentelemetry::trace::{Link, SpanContext, Status, TraceContextExt, Tracer};
-use opentelemetry::{Context, KeyValue, global};
 #[cfg(test)]
 use super::fixtures::extract;
+use opentelemetry::trace::{Link, SpanContext, Status, TraceContextExt, Tracer};
+use opentelemetry::{Context, KeyValue, global};
 
 /// One bounded local operation; early returns close it with a safe failure status.
 pub struct Observation {
@@ -216,9 +216,12 @@ pub(super) fn provider_for_endpoint(
 /// Starts a bounded best-effort flush without extending any product shutdown bound.
 pub fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
     if let Some(provider) = provider {
-        let _ = crate::exec_core::ExecCtx::spawn_epoch_thread("nanohost-telemetry-shutdown", move || {
-            let _ = provider.shutdown_with_timeout(std::time::Duration::from_secs(1));
-        });
+        let _ = crate::exec_core::ExecCtx::spawn_epoch_thread(
+            "nanohost-telemetry-shutdown",
+            move || {
+                let _ = provider.shutdown_with_timeout(std::time::Duration::from_secs(1));
+            },
+        );
     }
 }
 

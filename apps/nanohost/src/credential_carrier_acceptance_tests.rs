@@ -18,10 +18,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::contract::{CredentialBinding, parse_bindings};
-use crate::epoch_runtime::CredentialCarrier;
-use crate::exec_core::{FileStage, VerifiedFile};
 use crate::durable_store::PersistentVolumeStore;
+use crate::epoch_runtime::CredentialCarrier;
 use crate::epoch_runtime::StorageMount;
+use crate::exec_core::{FileStage, VerifiedFile};
 
 /// Runtime-only synthetic material; never format it in an assertion or diagnostic.
 fn synthetic() -> Vec<u8> {
@@ -90,7 +90,10 @@ impl Fixture {
         let vol_mounts: Vec<crate::contract::VolumeMount> = self
             .mounts()
             .into_iter()
-            .map(|m| crate::contract::VolumeMount { source: m.source, target: m.target })
+            .map(|m| crate::contract::VolumeMount {
+                source: m.source,
+                target: m.target,
+            })
             .collect();
         self.store.prepare_credential_targets(
             &vol_mounts,

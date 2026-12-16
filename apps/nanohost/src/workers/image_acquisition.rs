@@ -2,7 +2,6 @@
 
 // Owner of image build/acquisition staging writes and deadline clocks.
 #![allow(clippy::disallowed_methods)]
-
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,18 +28,8 @@ use oci_client::{Client, Reference, RegistryOperation};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
-use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline};
-use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
-use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
-use crate::exec_core::ExecutorOutcome;
 #[cfg(test)]
 use crate::contract::IMAGE_ARCHIVE_MAX_BYTES;
-use crate::durable_store::{ImageStore, StoreError, StoreLineage};
-use crate::durable_store::{
-    AcquisitionError, DeadlineReader, ImageBackendImportError, ImageBackendOps, ImageIoStage,
-    OciArchive,
-};
 #[cfg(test)]
 use crate::durable_store::{
     ARCHIVE_CHUNK_BYTES, OCI_DOCUMENT_MAX_BYTES, host_oci_platform, next_tar_header,
@@ -48,11 +37,21 @@ use crate::durable_store::{
     select_host_platform_manifest, verify_oci_archive, verify_oci_archive_before,
     verify_raw_import_names_before,
 };
+use crate::durable_store::{
+    AcquisitionError, DeadlineReader, ImageBackendImportError, ImageBackendOps, ImageIoStage,
+    OciArchive,
+};
 #[cfg(test)]
 use crate::durable_store::{
     ImageBackendImportOutcome, ResolvedImport, oci_manifest_digest, read_bounded_tar_member,
     resolve_import_archive, test_oci_archive, verify_raw_import_names,
 };
+use crate::durable_store::{ImageStore, StoreError, StoreLineage};
+use crate::exec_core::ExecutorOutcome;
+use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
+use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline};
 
 use crate::contract::{FailureResidue, HostImageObjectSpec};
 use crate::durable_store::PersistentVolumeStore;
@@ -192,7 +191,8 @@ impl ImageEffectRequest {
                 if parsed.tag().is_some() {
                     return Err(AcquisitionError::InvalidRegistryReference);
                 }
-                OciArchive::validate_digest(digest).map_err(|_| AcquisitionError::InvalidRegistryReference)
+                OciArchive::validate_digest(digest)
+                    .map_err(|_| AcquisitionError::InvalidRegistryReference)
             }
             ImageEffectInput::Build {
                 context_digest,
@@ -465,14 +465,16 @@ impl RegistryAcquisition {
         }
         match store.read_verified(&selected.digest) {
             Ok(mut retained) => {
-                let verified = match OciArchive::verify_oci_archive(&mut retained, Some(&selected.digest)) {
-                    Ok(verified) => verified,
-                    Err(error @ AcquisitionError::Io(_)) => {
-                        return Err(error.at_io_stage(ImageIoStage::StoreRead));
-                    }
-                    Err(_) => return Err(AcquisitionError::InvalidOciResult),
-                };
-                let manifest_name = format!("blobs/sha256/{}", OciArchive::digest_hex(&selected.digest)?);
+                let verified =
+                    match OciArchive::verify_oci_archive(&mut retained, Some(&selected.digest)) {
+                        Ok(verified) => verified,
+                        Err(error @ AcquisitionError::Io(_)) => {
+                            return Err(error.at_io_stage(ImageIoStage::StoreRead));
+                        }
+                        Err(_) => return Err(AcquisitionError::InvalidOciResult),
+                    };
+                let manifest_name =
+                    format!("blobs/sha256/{}", OciArchive::digest_hex(&selected.digest)?);
                 let retained_size = verified
                     .members
                     .get(&manifest_name)
@@ -491,7 +493,11 @@ impl RegistryAcquisition {
         let child_manifest = child
             .fetch_verified_manifest(deadline, bearer_token)
             .await?;
-        OciArchive::manifest_matches_descriptor(&child_manifest, &selected.media_type, selected.size)?;
+        OciArchive::manifest_matches_descriptor(
+            &child_manifest,
+            &selected.media_type,
+            selected.size,
+        )?;
         if pulled_document_kind(&child_manifest)? != DocumentKind::Image {
             return Err(AcquisitionError::InvalidOciResult);
         }
@@ -526,8 +532,7 @@ impl RegistryAcquisition {
             self.verify_content(&raw_manifest)?;
             return Ok(raw_manifest);
         }
-        let raw_manifest =
-            pull_manifest_bounded(deadline, &self.reference, bearer_token).await?;
+        let raw_manifest = pull_manifest_bounded(deadline, &self.reference, bearer_token).await?;
         self.verify_content(&raw_manifest)?;
         Ok(raw_manifest)
     }
@@ -766,7 +771,9 @@ pub fn stage_registry_layout(
                 return Err(AcquisitionError::InvalidOciResult);
             }
             write_new_private_file(
-                &staging_root.join("blobs/sha256").join(OciArchive::digest_hex(&digest)?),
+                &staging_root
+                    .join("blobs/sha256")
+                    .join(OciArchive::digest_hex(&digest)?),
                 bytes,
             )?;
         }
@@ -826,7 +833,8 @@ fn prepare_registry_layout(
     staging_root: &Path,
 ) -> Result<BTreeMap<String, u64>, AcquisitionError> {
     acquisition.verify_content(raw_manifest)?;
-    let descriptor_sizes = OciArchive::validated_descriptor_sizes(manifest, raw_manifest.len() as u64)?;
+    let descriptor_sizes =
+        OciArchive::validated_descriptor_sizes(manifest, raw_manifest.len() as u64)?;
     if descriptor_sizes.contains_key(&acquisition.digest) {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -1965,7 +1973,8 @@ fn verify_oci_result_with_deadline(
     let metadata = read_bounded_regular_utf8(metadata_path, OciArchive::DOCUMENT_MAX_BYTES)?;
     let metadata_digest = json_string(&metadata, "containerimage.digest")
         .ok_or(AcquisitionError::InvalidOciResult)?;
-    OciArchive::validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
+    OciArchive::validate_digest(&metadata_digest)
+        .map_err(|_| AcquisitionError::InvalidOciResult)?;
     deadline.check().map_err(|_| AcquisitionError::Backend)?;
     let mut archive = OpenOptions::new()
         .read(true)
@@ -1974,8 +1983,11 @@ fn verify_oci_result_with_deadline(
     if !archive.metadata()?.is_file() {
         return Err(AcquisitionError::InvalidOciResult);
     }
-    let verified =
-        OciArchive::verify_oci_archive_with_deadline(&mut archive, Some(&metadata_digest), deadline)?;
+    let verified = OciArchive::verify_oci_archive_with_deadline(
+        &mut archive,
+        Some(&metadata_digest),
+        deadline,
+    )?;
     let digest = verified.digest;
     if digest != metadata_digest {
         return Err(AcquisitionError::InvalidOciResult);
@@ -2010,7 +2022,8 @@ fn verify_oci_result(
         read_bounded_regular_utf8_before(metadata_path, OciArchive::DOCUMENT_MAX_BYTES, deadline)?;
     let metadata_digest = json_string(&metadata, "containerimage.digest")
         .ok_or(AcquisitionError::InvalidOciResult)?;
-    OciArchive::validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
+    OciArchive::validate_digest(&metadata_digest)
+        .map_err(|_| AcquisitionError::InvalidOciResult)?;
     let mut archive = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -2018,7 +2031,8 @@ fn verify_oci_result(
     if !archive.metadata()?.is_file() {
         return Err(AcquisitionError::InvalidOciResult);
     }
-    let verified = OciArchive::verify_oci_archive_before(&mut archive, Some(&metadata_digest), deadline)?;
+    let verified =
+        OciArchive::verify_oci_archive_before(&mut archive, Some(&metadata_digest), deadline)?;
     let digest = verified.digest;
     if digest != metadata_digest {
         return Err(AcquisitionError::InvalidOciResult);
@@ -2062,7 +2076,10 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     let layout_bytes = b"{\"imageLayoutVersion\":\"1.0.0\"}\n";
     let manifest = verified
         .members
-        .get(&format!("blobs/sha256/{}", OciArchive::digest_hex(&verified.digest)?))
+        .get(&format!(
+            "blobs/sha256/{}",
+            OciArchive::digest_hex(&verified.digest)?
+        ))
         .ok_or(AcquisitionError::InvalidOciResult)?;
     let index = format!(
         "{{\"schemaVersion\":2,\"manifests\":[{{\"mediaType\":{},\"digest\":{},\"size\":{}}}]}}\n",
@@ -2133,14 +2150,18 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
         } else {
             match header.name.as_str() {
                 "oci-layout" => {
-                    if layout_seen || !header.regular || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
+                    if layout_seen
+                        || !header.regular
+                        || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
                     {
                         return Err(AcquisitionError::InvalidOciResult);
                     }
                     layout_seen = true;
                 }
                 "index.json" => {
-                    if index_seen || !header.regular || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
+                    if index_seen
+                        || !header.regular
+                        || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
                     {
                         return Err(AcquisitionError::InvalidOciResult);
                     }
@@ -2185,7 +2206,8 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     )?;
     output.sync_all()?;
     output.seek(SeekFrom::Start(0))?;
-    let normalized = OciArchive::verify_oci_archive_before(&mut output, Some(expected_digest), deadline)?;
+    let normalized =
+        OciArchive::verify_oci_archive_before(&mut output, Some(expected_digest), deadline)?;
     if normalized.manifest_media_type != verified.manifest_media_type
         || normalized.config_digest != verified.config_digest
         || normalized.members != verified.members
@@ -2398,9 +2420,7 @@ fn image_abort_result(
             ("image.acquire", ExecAbortReason::EpochFailed) => {
                 "image.acquire epoch failed after backend contact"
             }
-            ("image.build", ExecAbortReason::Cancelled) => {
-                "image.build cancelled during execution"
-            }
+            ("image.build", ExecAbortReason::Cancelled) => "image.build cancelled during execution",
             ("image.build", ExecAbortReason::DeadlineExceeded) => {
                 "image.build deadline exceeded during execution"
             }
@@ -2757,7 +2777,11 @@ pub async fn run_image_acquire_attempt(
             residue: AttemptResidue::Unknown,
             proof: None,
         },
-        DispositionKind::PartialWork { cause, cleanup_facts, .. } => AttemptWorkResult {
+        DispositionKind::PartialWork {
+            cause,
+            cleanup_facts,
+            ..
+        } => AttemptWorkResult {
             outcome: ExecutorOutcome::Failed {
                 cause,
                 residue: FailureResidue::Present,
@@ -3251,7 +3275,11 @@ pub async fn run_image_build_attempt(
             residue: AttemptResidue::Unknown,
             proof: None,
         },
-        DispositionKind::PartialWork { cause, cleanup_facts, .. } => AttemptWorkResult {
+        DispositionKind::PartialWork {
+            cause,
+            cleanup_facts,
+            ..
+        } => AttemptWorkResult {
             outcome: ExecutorOutcome::Failed {
                 cause,
                 residue: FailureResidue::Present,
@@ -3404,7 +3432,10 @@ fn archive_registry_layout(
     descriptor_sizes: &BTreeMap<String, u64>,
 ) -> Result<File, AcquisitionError> {
     let mut members = vec!["oci-layout".to_string(), "index.json".to_string()];
-    members.push(format!("blobs/sha256/{}", OciArchive::digest_hex(manifest_digest)?));
+    members.push(format!(
+        "blobs/sha256/{}",
+        OciArchive::digest_hex(manifest_digest)?
+    ));
     members.extend(
         descriptor_sizes
             .keys()
@@ -4538,7 +4569,11 @@ mod tests {
         archive.truncate(archive.len() - 1024);
         crate::durable_store::append_test_tar_directory(&mut archive, "blobs/");
         crate::durable_store::append_test_tar_directory(&mut archive, "blobs/sha256/");
-        crate::durable_store::append_test_tar_member(&mut archive, "manifest.json", b"compatibility-only");
+        crate::durable_store::append_test_tar_member(
+            &mut archive,
+            "manifest.json",
+            b"compatibility-only",
+        );
         archive.extend_from_slice(&[0_u8; 1024]);
         let retained_digest = admit_archive(&store, &root, &archive, "retained-parent");
         let missing_digest = digest(b"definitely missing parent");
@@ -4998,7 +5033,11 @@ mod tests {
         ] {
             let mut malformed_archive = super::test_oci_archive(b"malformed-naming");
             malformed_archive.truncate(malformed_archive.len() - 1024);
-            crate::durable_store::append_test_tar_member(&mut malformed_archive, "manifest.json", malformed);
+            crate::durable_store::append_test_tar_member(
+                &mut malformed_archive,
+                "manifest.json",
+                malformed,
+            );
             malformed_archive.extend_from_slice(&[0_u8; 1024]);
             assert_eq!(
                 super::verify_raw_import_names(&mut Cursor::new(malformed_archive)),
@@ -5124,7 +5163,8 @@ mod tests {
         let output = root.join("capability-output");
         let mut command = std::process::Command::new("/usr/bin/touch");
         command.arg(&canary);
-        let expired = super::ExecDeadline::from_std_deadline(Instant::now() - Duration::from_millis(1));
+        let expired =
+            super::ExecDeadline::from_std_deadline(Instant::now() - Duration::from_millis(1));
         assert_eq!(
             super::bounded_command_output_with_deadline(&mut command, &output, &expired),
             Err(AcquisitionError::UnsupportedBuildCapability)
@@ -5695,8 +5735,9 @@ mod tests {
         fs::set_permissions(&image_probe, fs::Permissions::from_mode(0o700)).unwrap();
         coordinator.fixture_image_probe(image_probe);
         let reference = format!("ghcr.io/openkit/worker@{manifest_digest}");
-        let acquired = acquire_image_for_test(&coordinator, "controlled-tmpfs-reference", &reference)
-            .expect("cold Reference under constrained runtime tmpfs");
+        let acquired =
+            acquire_image_for_test(&coordinator, "controlled-tmpfs-reference", &reference)
+                .expect("cold Reference under constrained runtime tmpfs");
         assert_eq!(acquired.resulting_digest(), manifest_digest);
 
         let store = ImageStore::open(root.join("images"), run_root.clone(), &[]).unwrap();
@@ -6206,11 +6247,11 @@ mod tests {
 
     #[tokio::test]
     async fn l2_registry_acquire_with_ctx_honors_cancel_epoch_and_manual_deadline() {
-        use std::sync::Arc;
+        use crate::exec_core::AttemptId;
         use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
         };
-        use crate::exec_core::AttemptId;
+        use std::sync::Arc;
 
         let _guard = REGISTRY_TEST_LOCK.lock().await;
         let _clear = clear_fixture_on_drop();
@@ -6269,7 +6310,10 @@ mod tests {
         adv.await.unwrap();
         assert_eq!(err, AcquisitionError::Backend);
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!staging_1.exists(), "staging root must be cleaned after abort");
+        assert!(
+            !staging_1.exists(),
+            "staging root must be cleaned after abort"
+        );
         assert!(store.read_verified(&bytes.selected_digest).is_err());
 
         // Case 2: Epoch invalidation aborts slow manifest fetch immediately.
@@ -6306,11 +6350,11 @@ mod tests {
 
     #[test]
     fn l2_bounded_command_output_with_ctx_kills_and_reaps_process_group() {
-        use std::sync::Arc;
+        use crate::exec_core::AttemptId;
         use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock,
         };
-        use crate::exec_core::AttemptId;
+        use std::sync::Arc;
 
         let root = test_root("l2-build-pgid");
         let _cleanup = remove_test_root(root.clone());
@@ -6365,16 +6409,19 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(dead, "grandchild pid {grandchild_pid} survived process-group kill");
+        assert!(
+            dead,
+            "grandchild pid {grandchild_pid} survived process-group kill"
+        );
     }
 
     #[test]
     fn l2_build_plan_execute_with_ctx_honors_caller_deadline_not_definition_time_limit() {
-        use std::sync::Arc;
+        use crate::exec_core::AttemptId;
         use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
         };
-        use crate::exec_core::AttemptId;
+        use std::sync::Arc;
 
         let root = test_root("l2-build-deadline");
         let _cleanup = remove_test_root(root.clone());
@@ -6433,13 +6480,13 @@ mod tests {
         fn new(
             socket: PathBuf,
             import_fn: impl FnMut(
-                    &super::ExecCtx,
-                    &std::sync::atomic::AtomicBool,
-                ) -> Result<
-                    super::ImageBackendImportOutcome,
-                    super::ImageBackendImportError,
-                > + Send
-                + 'static,
+                &super::ExecCtx,
+                &std::sync::atomic::AtomicBool,
+            ) -> Result<
+                super::ImageBackendImportOutcome,
+                super::ImageBackendImportError,
+            > + Send
+            + 'static,
         ) -> Self {
             Self {
                 socket,
@@ -6484,7 +6531,9 @@ mod tests {
             _object_id: &'a str,
             _dockerfile_digest: &'a str,
             _dockerfile_byte_length: u64,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, &'static str>> + Send + 'a>> {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, &'static str>> + Send + 'a>,
+        > {
             let res = self.0.clone();
             Box::pin(async move { res })
         }
@@ -6498,10 +6547,10 @@ mod tests {
         crate::exec_core::AttemptGrant,
         crate::exec_core::AttemptCancelHandle,
     ) {
-        use std::sync::Arc;
-        use crate::exec_core::{EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
-        use crate::exec_core::{AttemptGrant, AttemptId, AttemptKey, AttemptOp};
         use crate::contract::HostObjectKind;
+        use crate::exec_core::{AttemptGrant, AttemptId, AttemptKey, AttemptOp};
+        use crate::exec_core::{EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
+        use std::sync::Arc;
 
         let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
@@ -6527,12 +6576,12 @@ mod tests {
 
     #[tokio::test]
     async fn l4b_image_acquire_worker_local_hit_and_post_contact_unknown() {
-        use std::sync::Arc;
-        use std::sync::atomic::Ordering;
-        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::durable_store::PersistentVolumeStore;
         use crate::exec_core::AttemptResidue;
         use crate::exec_core::ExecutorOutcome;
-        use crate::durable_store::PersistentVolumeStore;
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
 
         let root = test_root("l4b-image-acquire-worker");
         let _cleanup = remove_test_root(root.clone());
@@ -6567,9 +6616,11 @@ mod tests {
             }),
         );
         assert!(matches!(
-            runtime.spawn(grant_ok, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                super::run_image_acquire_attempt(deps_ok, g, l, h)
-            }),
+            runtime.spawn(
+                grant_ok,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { super::run_image_acquire_attempt(deps_ok, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -6606,9 +6657,11 @@ mod tests {
             }),
         );
         assert!(matches!(
-            runtime.spawn(grant_unk, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                super::run_image_acquire_attempt(deps_unknown, g, l, h)
-            }),
+            runtime.spawn(
+                grant_unk,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { super::run_image_acquire_attempt(deps_unknown, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice_unk = exit_rx.recv().await.expect("exit notice");
@@ -6621,12 +6674,12 @@ mod tests {
 
     #[tokio::test]
     async fn l4b_image_build_and_inspect_workers_refuse_pre_contact_without_residue() {
-        use std::sync::Arc;
-        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::exec_core::AttemptResidue;
-        use crate::exec_core::ExecutorOutcome;
         use crate::contract::FailureResidue;
         use crate::durable_store::PersistentVolumeStore;
+        use crate::exec_core::AttemptResidue;
+        use crate::exec_core::ExecutorOutcome;
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use std::sync::Arc;
 
         let root = test_root("l4b-image-build-inspect");
         let _cleanup = remove_test_root(root.clone());
@@ -6667,9 +6720,11 @@ mod tests {
             }),
         );
         assert!(matches!(
-            runtime.spawn(grant_build, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                super::run_image_build_attempt(deps_build, g, l, h)
-            }),
+            runtime.spawn(
+                grant_build,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { super::run_image_build_attempt(deps_build, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -6708,9 +6763,11 @@ mod tests {
         );
         cancel_inspect.cancel();
         assert!(matches!(
-            runtime.spawn(grant_inspect, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                super::run_image_inspect_attempt(deps_inspect, g, l, h)
-            }),
+            runtime.spawn(
+                grant_inspect,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { super::run_image_inspect_attempt(deps_inspect, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice_inspect = exit_rx.recv().await.expect("exit notice");

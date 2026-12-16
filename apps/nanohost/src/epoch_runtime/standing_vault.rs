@@ -85,11 +85,7 @@ impl StandingResourceVault {
     }
 
     /// Restores a lent `CredentialCarrier` back under its existing custody handle.
-    pub fn restore_carrier(
-        &self,
-        handle: &StandingCustodyHandle,
-        carrier: CredentialCarrier,
-    ) {
+    pub fn restore_carrier(&self, handle: &StandingCustodyHandle, carrier: CredentialCarrier) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.carriers.insert(handle.id(), carrier);
     }
@@ -200,11 +196,11 @@ impl StandingResourceVault {
                 exec_monitor,
             } => {
                 if !bridge.harness_ready() || !exec_monitor.is_live() {
-                    let deadline = crate::exec_core::Clock::now(
-                        &crate::exec_core::SystemClock::new(),
-                    ) + std::time::Duration::from_millis(
-                        crate::contract::Contract::CANCEL_JOIN_GRACE_MS,
-                    );
+                    let deadline =
+                        crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+                            + std::time::Duration::from_millis(
+                                crate::contract::Contract::CANCEL_JOIN_GRACE_MS,
+                            );
                     let _ = exec_monitor.stop_and_join(deadline).await;
                     let _ = bridge.abort_and_join(deadline).await;
                     return Err("bridge result unavailable");

@@ -70,7 +70,9 @@ async fn inspect() {
     )
     .unwrap();
     let nonce = request["nonce"].as_str().unwrap();
-    let reply = test_support::inspect_at(nonce, &endpoint, uid).await.unwrap();
+    let reply = test_support::inspect_at(nonce, &endpoint, uid)
+        .await
+        .unwrap();
     // Keep libtest's own status output out of the operator response.
     std::fs::write(root.join("reply.json"), serde_json::to_vec(&reply).unwrap()).unwrap();
 }

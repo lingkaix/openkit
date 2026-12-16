@@ -1,8 +1,8 @@
 //! Cross-layer Core fixture contract verification (moved to crate root per U10 R6).
 
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
 use http::Response;
+use sha2::{Digest, Sha256};
 
 use crate::contract::RuntimeEffectKind;
 use crate::session::{RawImportEntry, fetch_transfer_import_bytes};
@@ -226,8 +226,7 @@ async fn core_produced_inputs_reject_unknown_object_authority_fields() {
             }
             _ => panic!("unexpected fixture operation {operation}"),
         };
-        let standalone =
-            !matches!(operation, "sandbox.delete" | "bridge.open" | "bridge.close");
+        let standalone = !matches!(operation, "sandbox.delete" | "bridge.open" | "bridge.close");
         assert_eq!(
             parse(&spec),
             standalone,
@@ -239,9 +238,8 @@ async fn core_produced_inputs_reject_unknown_object_authority_fields() {
         let text = |key: &str| input[key].as_str().unwrap();
         match kind {
             RuntimeEffectKind::CreateSandbox => {
-                let policy =
-                    crate::contract::render_sandbox_policy(&input["policyIntent"])
-                        .expect("Core-produced sandbox policy must parse for execution");
+                let policy = crate::contract::render_sandbox_policy(&input["policyIntent"])
+                    .expect("Core-produced sandbox policy must parse for execution");
                 let endpoint = &policy.network_policies["scoped_package_read"].endpoints[0];
                 assert!(endpoint.allow_encoded_slash);
                 assert_eq!(
@@ -306,12 +304,9 @@ async fn core_produced_inputs_reject_unknown_object_authority_fields() {
                 .unwrap();
             }
             RuntimeEffectKind::AcquireImage => {
-                crate::workers::ImageEffectRequest::reference(
-                    &request_id,
-                    text("imageReference"),
-                )
-                .validate()
-                .unwrap();
+                crate::workers::ImageEffectRequest::reference(&request_id, text("imageReference"))
+                    .validate()
+                    .unwrap();
             }
             RuntimeEffectKind::BuildImage => {
                 crate::workers::ImageEffectRequest::build(
@@ -408,12 +403,8 @@ async fn core_produced_inputs_reject_unknown_object_authority_fields() {
                             String::new(),
                             input["maxByteLength"].as_u64().unwrap(),
                             match text("presence") {
-                                "required" => {
-                                    crate::epoch_runtime::FileEffectPresence::Required
-                                }
-                                "optional" => {
-                                    crate::epoch_runtime::FileEffectPresence::Optional
-                                }
+                                "required" => crate::epoch_runtime::FileEffectPresence::Required,
+                                "optional" => crate::epoch_runtime::FileEffectPresence::Optional,
                                 _ => panic!("invalid file presence"),
                             },
                             crate::epoch_runtime::FileEffectKind::ExportFile,
@@ -434,12 +425,9 @@ async fn core_produced_inputs_reject_unknown_object_authority_fields() {
                 .unwrap();
             }
             RuntimeEffectKind::CollectWorkspace => {
-                crate::durable_store::validate_collect_command(
-                    &serde_json::to_vec(input).unwrap(),
-                )
-                .unwrap();
+                crate::durable_store::validate_collect_command(&serde_json::to_vec(input).unwrap())
+                    .unwrap();
             }
         }
     }
 }
-

@@ -3,18 +3,18 @@
 // Owner of source projection filesystem writes, locks, and clocks.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::sync::Mutex;
-use std::time::Instant;
 use super::credential_carrier::in_mount_namespace;
 use super::docker_ingress::container_id;
 use super::mount_ops::mount_rows;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -53,11 +53,7 @@ impl SourceProjection {
     }
 
     /// Mounts only NanoHost-owned sources at deterministic ordinal paths below the original name.
-    pub fn prepare(
-        &self,
-        name: &str,
-        mounts: &[StorageMount],
-    ) -> Result<PathBuf, &'static str> {
+    pub fn prepare(&self, name: &str, mounts: &[StorageMount]) -> Result<PathBuf, &'static str> {
         let parent = self.root.join(name);
         in_mount_namespace(Some(&self.namespace), || {
             self.with_writable_parent(|| {
@@ -149,11 +145,7 @@ impl SourceProjection {
     }
 
     /// Checks the deterministically named carrier in the same retained daemon namespace.
-    pub fn require_carrier_absent(
-        &self,
-        run_root: &Path,
-        name: &str,
-    ) -> Result<(), &'static str> {
+    pub fn require_carrier_absent(&self, run_root: &Path, name: &str) -> Result<(), &'static str> {
         let path = run_root.join(format!("credentials-{:x}", Sha256::digest(name.as_bytes())));
         in_mount_namespace(Some(&self.namespace), || {
             require_no_mounts(&path)?;
@@ -265,7 +257,9 @@ pub(super) fn daemon_client(socket: &Path) -> Result<reqwest::Client, &'static s
         .map_err(|_| "Sandbox Docker census unavailable")
 }
 
-pub(super) async fn daemon_inventory(client: &reqwest::Client) -> Result<Vec<Container>, &'static str> {
+pub(super) async fn daemon_inventory(
+    client: &reqwest::Client,
+) -> Result<Vec<Container>, &'static str> {
     let response = client
         .get("http://localhost/containers/json?all=1")
         .send()
@@ -274,7 +268,10 @@ pub(super) async fn daemon_inventory(client: &reqwest::Client) -> Result<Vec<Con
         .map_err(|_| "Sandbox Docker census unavailable")?;
     let all: Vec<Container> = decode_census(response).await?;
     let mut seen = BTreeSet::new();
-    if all.iter().any(|item| !container_id(&item.id) || !seen.insert(item.id.clone())) {
+    if all
+        .iter()
+        .any(|item| !container_id(&item.id) || !seen.insert(item.id.clone()))
+    {
         return Err("Sandbox Docker census contains invalid IDs");
     }
     Ok(all)
@@ -311,38 +308,51 @@ pub async fn observe_readiness_containers(
 ) -> Result<Vec<ReadinessContainer>, &'static str> {
     crate::exec_core::ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(20))
         .run_cancellable(async {
-        let client = daemon_client(socket)?;
-        let listed = daemon_inventory(&client).await?;
-        let mut census = Vec::with_capacity(listed.len());
-        for item in listed {
-            let observed = inspect_container(&client, &item.id)
-                .await?
-                .ok_or("Sandbox Docker census changed during observation")?;
-            let labels = observed.config.labels.as_ref()
-                .filter(|labels| Some(*labels) == item.labels.as_ref())
-                .ok_or("Sandbox Docker census cannot attribute a container")?;
-            let text = |key: &str| labels.get(key).map(String::as_str);
-            let role = text("openshell.ai/isolation-role");
-            if text("openshell.ai/managed-by") != Some("openshell")
-                || text("openshell.ai/sandbox-namespace") != Some(crate::contract::Contract::GATEWAY_WORKSPACE)
-                || !matches!(role, Some("identity" | "staging" | "sandbox" | "supervisor"))
-            {
-                return Err("Sandbox Docker census cannot attribute a container");
+            let client = daemon_client(socket)?;
+            let listed = daemon_inventory(&client).await?;
+            let mut census = Vec::with_capacity(listed.len());
+            for item in listed {
+                let observed = inspect_container(&client, &item.id)
+                    .await?
+                    .ok_or("Sandbox Docker census changed during observation")?;
+                let labels = observed
+                    .config
+                    .labels
+                    .as_ref()
+                    .filter(|labels| Some(*labels) == item.labels.as_ref())
+                    .ok_or("Sandbox Docker census cannot attribute a container")?;
+                let text = |key: &str| labels.get(key).map(String::as_str);
+                let role = text("openshell.ai/isolation-role");
+                if text("openshell.ai/managed-by") != Some("openshell")
+                    || text("openshell.ai/sandbox-namespace")
+                        != Some(crate::contract::Contract::GATEWAY_WORKSPACE)
+                    || !matches!(
+                        role,
+                        Some("identity" | "staging" | "sandbox" | "supervisor")
+                    )
+                {
+                    return Err("Sandbox Docker census cannot attribute a container");
+                }
+                let mounts = observed
+                    .mounts
+                    .filter(serde_json::Value::is_array)
+                    .ok_or("Sandbox Docker mount inventory unavailable")?;
+                census.push(ReadinessContainer {
+                    name: text("openshell.ai/sandbox-name")
+                        .ok_or("Sandbox Docker name unavailable")?
+                        .to_owned(),
+                    native_id: text("openshell.ai/sandbox-id")
+                        .ok_or("Sandbox Docker original unavailable")?
+                        .to_owned(),
+                    workload: role == Some("sandbox"),
+                    ready: observed.state.status == "running" && observed.state.pid > 0,
+                    mounts,
+                });
             }
-            let mounts = observed.mounts.filter(serde_json::Value::is_array)
-                .ok_or("Sandbox Docker mount inventory unavailable")?;
-            census.push(ReadinessContainer {
-                name: text("openshell.ai/sandbox-name")
-                    .ok_or("Sandbox Docker name unavailable")?.to_owned(),
-                native_id: text("openshell.ai/sandbox-id")
-                    .ok_or("Sandbox Docker original unavailable")?.to_owned(),
-                workload: role == Some("sandbox"),
-                ready: observed.state.status == "running" && observed.state.pid > 0,
-                mounts,
-            });
-        }
-        Ok(census)
-    }).await.map_err(|_| "Sandbox Docker readiness census timed out")?
+            Ok(census)
+        })
+        .await
+        .map_err(|_| "Sandbox Docker readiness census timed out")?
 }
 
 /// One complete Docker census and the original cgroups proved for its stop operation.
@@ -362,4 +372,3 @@ pub(super) async fn decode_census<T: serde::de::DeserializeOwned>(
     }
     serde_json::from_slice(&data).map_err(|_| "Sandbox Docker census invalid")
 }
-

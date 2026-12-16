@@ -323,7 +323,9 @@ impl GuardedMutation {
     {
         let prepared = match validate(ctx).await {
             ValidateDecision::Proceed(p) => p,
-            ValidateDecision::Refused { cause } => return MutationDisposition::no_issue(cause, None),
+            ValidateDecision::Refused { cause } => {
+                return MutationDisposition::no_issue(cause, None);
+            }
             ValidateDecision::PartialWork {
                 cause,
                 cleanup_facts,
@@ -355,7 +357,9 @@ impl GuardedMutation {
     {
         let prepared = match validate(ctx).await {
             ValidateDecision::Proceed(p) => p,
-            ValidateDecision::Refused { cause } => return MutationDisposition::no_issue(cause, None),
+            ValidateDecision::Refused { cause } => {
+                return MutationDisposition::no_issue(cause, None);
+            }
             ValidateDecision::PartialWork {
                 cause,
                 cleanup_facts,
@@ -499,8 +503,13 @@ impl GuardedMutation {
             );
         }
         let result = recover_issue(ctx).await;
-        Self::finish_with_permit_async(ctx, receipts, ActivePermit::Recovery(recovery_permit), result)
-            .await
+        Self::finish_with_permit_async(
+            ctx,
+            receipts,
+            ActivePermit::Recovery(recovery_permit),
+            result,
+        )
+        .await
     }
 
     fn finish_without_receipt<T>(ctx: &ExecCtx, result: IssueResult<T>) -> MutationDisposition<T> {
@@ -526,7 +535,8 @@ impl GuardedMutation {
     fn map_replay<T>(evidence: SettledReceiptEvidence) -> MutationDisposition<T> {
         match evidence {
             SettledReceiptEvidence::Create(CreateOutcome::EffectFailed {
-                storage_evidence, ..
+                storage_evidence,
+                ..
             }) => MutationDisposition::no_issue(
                 format!("replayed pre-dispatch create failure ({storage_evidence:?})"),
                 None,
@@ -731,7 +741,6 @@ impl GuardedMutation {
         }
     }
 }
-
 
 impl ReceiptStoreAccess for SharedReceiptStore {
     fn write_admitted_async<'a>(

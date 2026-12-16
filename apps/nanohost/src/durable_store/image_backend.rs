@@ -4,9 +4,9 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use crate::exec_core::ExecCtx;
 use super::image_store::ImageStore;
 use super::oci_archive::AcquisitionError;
+use crate::exec_core::ExecCtx;
 
 /// Outcome of importing one verified attempt image into the private Docker backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,4 +52,3 @@ pub trait ImageBackendOps: Send + Sync {
         mutated: &AtomicBool,
     ) -> Result<(), AcquisitionError>;
 }
-

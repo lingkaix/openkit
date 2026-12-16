@@ -51,7 +51,9 @@ enum Fault {
 fn request(key: &ReceiptKey) -> &str {
     match key {
         ReceiptKey::Create { request_id, .. } => request_id,
-        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+        ReceiptKey::Stop {
+            delete_request_id, ..
+        } => delete_request_id,
     }
 }
 
@@ -136,7 +138,9 @@ async fn retirement(s: &mut SessionControlLoop, stop: bool) -> ReceiptRetirePerm
     store
         .seed_settled_for_test(
             &original(),
-            GuardedReceiptSettlement::CreateCreated { outcome_digest: digest() },
+            GuardedReceiptSettlement::CreateCreated {
+                outcome_digest: digest(),
+            },
         )
         .unwrap();
     resident(s, "native-id".into());
@@ -164,11 +168,7 @@ fn pending() -> IssueResult<()> {
     }
 }
 
-async fn exercise(
-    cmd: Command,
-    key: &ReceiptKey,
-    faults: &[(usize, Fault)],
-) -> Vec<Call> {
+async fn exercise(cmd: Command, key: &ReceiptKey, faults: &[(usize, Fault)]) -> Vec<Call> {
     run_command(cmd, key, faults, None).await.0
 }
 
@@ -294,7 +294,10 @@ async fn run_command(
     assert_eq!(handle.call_count(), calls.len());
     assert!(!calls.is_empty(), "{cmd:?} made no disk calls");
     assert_eq!(handle.fault_hits(), faults.len());
-    assert!(!exposed.load(SeqCst), "{cmd:?} exposed a definite answer during I/O");
+    assert!(
+        !exposed.load(SeqCst),
+        "{cmd:?} exposed a definite answer during I/O"
+    );
     for call in &mut calls {
         call.path = call.path.strip_prefix(&files).unwrap().to_owned();
     }
@@ -304,12 +307,16 @@ async fn run_command(
         assert_eq!(calls.len(), seq);
         assert!(store.check_identity().is_err());
         assert_eq!(callbacks, 0);
-        assert!(!matches!(result, Some(DispositionKind::ProvedOutcome { .. })));
+        assert!(!matches!(
+            result,
+            Some(DispositionKind::ProvedOutcome { .. })
+        ));
         let ended = uncertain(&reader, key) && uncertain(&reader, &other);
-        let successor = lifetime::successor_admits(
-            &dir.0, &s.worker_env.physical_epoch, &reader, &other,
-        ).await;
-        let closed = ended && successor && uncertain(&reader, key)
+        let successor =
+            lifetime::successor_admits(&dir.0, &s.worker_env.physical_epoch, &reader, &other).await;
+        let closed = ended
+            && successor
+            && uncertain(&reader, key)
             && receipt_answers(&store, &other) == ("unknown", "unknown");
         return (calls, closed);
     }
@@ -318,7 +325,10 @@ async fn run_command(
         let call = &calls[seq - 1];
         let context = format!("{cmd:?} {key:?} {faults:?} {call:?}");
         assert_eq!(callbacks, 0, "{context}");
-        assert!(!matches!(result, Some(DispositionKind::ProvedOutcome { .. })), "{context}");
+        assert!(
+            !matches!(result, Some(DispositionKind::ProvedOutcome { .. })),
+            "{context}"
+        );
         assert!(uncertain(&reader, key), "{context}: {answers:?}");
         assert_eq!(answers, ("unknown", "unknown"), "{context}");
         if identity_step(&calls, seq) && !uncertain(&reader, &other) {
@@ -326,15 +336,27 @@ async fn run_command(
             // same command can preserve the unrelated key's earlier answer.
             assert_eq!(fault, Fault::Eio, "{context}");
             assert!(rechecked(&calls[seq..]), "{context}: no identity recheck");
-            assert!(!files.join(".store-identity.tmp").try_exists().unwrap(), "{context}");
+            assert!(
+                !files.join(".store-identity.tmp").try_exists().unwrap(),
+                "{context}"
+            );
             assert_eq!(fs::read(identity).unwrap(), initial_identity, "{context}");
-            assert_eq!(receipt_answers(&store, &other), ("absent", "absent"), "{context}");
+            assert_eq!(
+                receipt_answers(&store, &other),
+                ("absent", "absent"),
+                "{context}"
+            );
         }
         let retry = no_issue(&ctx, &store, key.clone()).await;
-        assert!(!matches!(retry.kind(), DispositionKind::ProvedOutcome { .. }), "{context}");
+        assert!(
+            !matches!(retry.kind(), DispositionKind::ProvedOutcome { .. }),
+            "{context}"
+        );
         if let Some(bytes) = changed.get() {
             assert!(
-                !calls[seq..].iter().any(|next| next.op == Op::RemoveFile && next.path == call.path),
+                !calls[seq..]
+                    .iter()
+                    .any(|next| next.op == Op::RemoveFile && next.path == call.path),
                 "{context}: attempted to unlink a changed receipt"
             );
             assert!(path.is_file(), "{context}: changed receipt removed");
@@ -345,19 +367,28 @@ async fn run_command(
         match cmd {
             Command::Admit | Command::Recover => {
                 assert_eq!(callbacks, 1);
-                assert!(matches!(result, Some(DispositionKind::PendingRecovery { .. })));
+                assert!(matches!(
+                    result,
+                    Some(DispositionKind::PendingRecovery { .. })
+                ));
                 assert_eq!(answers, ("admitted", "admitted"));
             }
             Command::Settle | Command::RecoveredSettle => {
                 assert!(matches!(
                     result,
-                    Some(DispositionKind::ProvedOutcome { value: Some(()), replayed: None })
+                    Some(DispositionKind::ProvedOutcome {
+                        value: Some(()),
+                        replayed: None
+                    })
                 ));
                 assert_eq!(answers, ("settled", "settled"));
                 let retry = no_issue(&ctx, &store, key.clone()).await;
                 assert!(matches!(
                     retry.kind(),
-                    DispositionKind::ProvedOutcome { replayed: Some(_), .. }
+                    DispositionKind::ProvedOutcome {
+                        replayed: Some(_),
+                        ..
+                    }
                 ));
             }
             Command::Retire => {
@@ -390,7 +421,13 @@ fn mutations(call: &Call) -> &'static [Fault] {
     match call.op {
         Op::IsMissing if call.path.extension().is_some_and(|ext| ext == "tmp") => &[Fault::Staging],
         Op::ReadFile if call.path.ends_with(".store-identity.json") => &[Fault::Identity],
-        Op::ReadFile => &[Fault::State, Fault::Owner, Fault::Kind, Fault::Scope, Fault::Digest],
+        Op::ReadFile => &[
+            Fault::State,
+            Fault::Owner,
+            Fault::Kind,
+            Fault::Scope,
+            Fault::Digest,
+        ],
         _ => &[],
     }
 }
@@ -409,14 +446,18 @@ async fn sweep(cmd: Command) {
                 let first = (call.seq, fault);
                 let observed = exercise(cmd, &key, &[first]).await;
                 assert_eq!(
-                    observed[..call.seq], trace[..call.seq],
+                    observed[..call.seq],
+                    trace[..call.seq],
                     "{cmd:?} {role} {fault:?} did not reach the same disk call"
                 );
                 // Only a failed operation starts an error path. A changed
                 // first record can still be followed by the normal second read.
                 if fault == Fault::Eio {
                     for extra in &observed[call.seq..] {
-                        assert!(identity_step(&observed, extra.seq), "unexpected I/O: {extra:?}");
+                        assert!(
+                            identity_step(&observed, extra.seq),
+                            "unexpected I/O: {extra:?}"
+                        );
                         let plan = [first, (extra.seq, Fault::Eio)];
                         let retry = exercise(cmd, &key, &plan).await;
                         assert_eq!(retry[..extra.seq], observed[..extra.seq]);

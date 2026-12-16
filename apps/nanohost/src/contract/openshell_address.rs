@@ -190,8 +190,12 @@ pub fn is_incarnation(value: &str) -> bool {
 pub fn command_address(input: &serde_json::Value) -> Option<(&str, String)> {
     let id = input["backendSessionId"].as_str()?;
     if input["sandboxId"].as_str() != Some(id)
-        || input.get("incarnationId").is_some_and(|value| value.as_str() != Some(id))
-        || input["packageSnapshotId"].as_str().is_none_or(str::is_empty)
+        || input
+            .get("incarnationId")
+            .is_some_and(|value| value.as_str() != Some(id))
+        || input["packageSnapshotId"]
+            .as_str()
+            .is_none_or(str::is_empty)
     {
         return None;
     }

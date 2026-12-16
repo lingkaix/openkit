@@ -3,7 +3,9 @@ use super::*;
 // The material unit must be scrubbed and all worker references released by join.
 #[test]
 fn r5_withdraw_scrubs_before_proof_worker_is_available() {
-    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {
+        return;
+    }
     r5::single_worker(async {
         let root = root("r5-proof");
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
@@ -97,16 +99,25 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         ));
         let mut session = runtime(&root, &host);
         let (create, _) = admit(&mut session, sandbox(ORIGINAL, Run));
-        let facts = crate::boundary_tests::create_receipt_witness_tests::collection_facts("native-id".into());
+        let facts = crate::boundary_tests::create_receipt_witness_tests::collection_facts(
+            "native-id".into(),
+        );
         let env = session.worker_env.clone();
         let proof_ctx = create.ctx.clone();
         let proof_facts = facts.clone();
         let proof = tokio::spawn(async move {
             crate::workers::prove_sandbox_with_ctx(
-                &env.client, &env.physical_epoch, &proof_facts, &proof_ctx,
-            ).await
+                &env.client,
+                &env.physical_epoch,
+                &proof_facts,
+                &proof_ctx,
+            )
+            .await
         });
-        let mut reply = timeout(Duration::from_secs(3), proved).await.unwrap().unwrap();
+        let mut reply = timeout(Duration::from_secs(3), proved)
+            .await
+            .unwrap()
+            .unwrap();
         let headers = http::Response::builder()
             .header("content-type", "application/grpc")
             .body(())
@@ -116,27 +127,56 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
         body.send_trailers(trailers).unwrap();
-        let observed = timeout(Duration::from_secs(3), proof).await.unwrap().unwrap().unwrap();
+        let observed = timeout(Duration::from_secs(3), proof)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(observed.id, "native-id");
         let bridge = crate::epoch_runtime::OpenSandboxBridge::new(
-            tokio::spawn(std::future::pending()), "fixture-only".into(), "binding".into(), true,
+            tokio::spawn(std::future::pending()),
+            "fixture-only".into(),
+            "binding".into(),
+            true,
         );
         let bootstrap = crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(
-            tokio::spawn(std::future::pending()), bridge.task_handle(),
+            tokio::spawn(std::future::pending()),
+            bridge.task_handle(),
         );
         use crate::exec_core::{PublicationProposal, StandingServiceKind, StandingServiceRecord};
-        session.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
-            sandbox_id: ORIGINAL.into(), facts, carrier: None,
-        }, session.clock.now());
-        session.control.publish(create.key.clone(), PublicationProposal::AdoptStandingService {
-            sandbox_id: ORIGINAL.into(), bridge: Some(session.sandbox_deps.vault.store_bridge(bridge)),
-            service: StandingServiceRecord {
-                kind: StandingServiceKind::Bridge, incarnation_id: ORIGINAL.into(), service_id: "bridge".into(),
+        session.control.publish(
+            create.key.clone(),
+            PublicationProposal::NewSandboxFacts {
+                sandbox_id: ORIGINAL.into(),
+                facts,
+                carrier: None,
             },
-        }, session.clock.now());
-        session.control.attach_standing_bootstrap(&create.key, ORIGINAL, session.sandbox_deps.vault.store_bootstrap(bootstrap), session.clock.now());
+            session.clock.now(),
+        );
+        session.control.publish(
+            create.key.clone(),
+            PublicationProposal::AdoptStandingService {
+                sandbox_id: ORIGINAL.into(),
+                bridge: Some(session.sandbox_deps.vault.store_bridge(bridge)),
+                service: StandingServiceRecord {
+                    kind: StandingServiceKind::Bridge,
+                    incarnation_id: ORIGINAL.into(),
+                    service_id: "bridge".into(),
+                },
+            },
+            session.clock.now(),
+        );
+        session.control.attach_standing_bootstrap(
+            &create.key,
+            ORIGINAL,
+            session.sandbox_deps.vault.store_bootstrap(bootstrap),
+            session.clock.now(),
+        );
         crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(
-            &mut session, create.key, json!({"bridgeOpen":true}), None,
+            &mut session,
+            create.key,
+            json!({"bridgeOpen":true}),
+            None,
         );
         assert!(session.control.sandbox_facts(ORIGINAL).unwrap().bridge_open);
         assert!(session.control.poll_standing_health_losses().is_empty());
@@ -146,11 +186,19 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         let (mut kernel, _, stop) = release(false);
         let grant = start_stop(&mut session, stop);
         let key = grant.spec["deleteRequestId"].as_str().unwrap();
-        assert!(timeout(Duration::from_millis(100), completion(&mut session)).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(100), completion(&mut session))
+                .await
+                .is_err()
+        );
         assert!(requests.try_recv().is_err());
         expire(&mut session, &grant, t22(&mut kernel));
-        let exit = timeout(Duration::from_secs(3), crate::boundary_tests::create_receipt_witness_tests::next_exit(&mut session))
-            .await.expect("T22 did not return the bridge while the writer was busy");
+        let exit = timeout(
+            Duration::from_secs(3),
+            crate::boundary_tests::create_receipt_witness_tests::next_exit(&mut session),
+        )
+        .await
+        .expect("T22 did not return the bridge while the writer was busy");
         held.resume(&session).await;
         assert_eq!(session.shared_receipts.lookup_receipt(key).0, "absent");
         let extra = requests.try_recv().ok();
@@ -158,7 +206,11 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         assert_eq!(exit.key(), &grant.key);
         assert!(extra.is_none(), "new bridge contact after T22: {extra:?}");
         assert!(exit.returned_bridge_ready_for_test());
-        let event = finished(ORIGINAL, session.control.kernel_exec_id_for(exit.key()).unwrap(), crate::boundary_tests::create_receipt_witness_tests::effect_result(exit.outcome()));
+        let event = finished(
+            ORIGINAL,
+            session.control.kernel_exec_id_for(exit.key()).unwrap(),
+            crate::boundary_tests::create_receipt_witness_tests::effect_result(exit.outcome()),
+        );
         let _ = session.handle_attempt_exit(exit, None, None);
         assert!(matches!(
             event,

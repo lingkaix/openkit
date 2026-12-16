@@ -40,9 +40,7 @@ fn namespace(value: &[u8]) -> String {
 }
 
 /// Validates all Core authority fields before the stock SDK receives an effect.
-pub fn prepare_static_binding(
-    value: &Value,
-) -> Result<StaticProviderBinding, ProviderRefusal> {
+pub fn prepare_static_binding(value: &Value) -> Result<StaticProviderBinding, ProviderRefusal> {
     let invalid = ProviderRefusal::InvalidProjection;
     let object = value.as_object().ok_or(invalid)?;
     const REQUIRED: &[&str] = &[
@@ -247,9 +245,7 @@ mod tests {
             expected.network_policies.len(),
             binding.base_policy.network_policies.len() + 1
         );
-        let digest =
-            super::verify_effective_policy(&expected, &expected)
-                .unwrap();
+        let digest = super::verify_effective_policy(&expected, &expected).unwrap();
         let proof = static_protection_proof(&binding, &digest, "0.1.10").unwrap();
         assert_eq!(proof["receiptId"], "receipt");
         assert_eq!(proof["materialVersion"], 1);
@@ -263,9 +259,7 @@ mod tests {
             .unwrap()
             .endpoints[0]
             .host = "other.example.com".into();
-        assert!(
-            super::verify_effective_policy(&expected, &widened).is_err()
-        );
+        assert!(super::verify_effective_policy(&expected, &widened).is_err());
         let mut nonuniform = intent();
         nonuniform["accessShape"]["endpoints"].as_array_mut().unwrap().push(json!({"name":"other_api","host":"other.example.com","port":443,"binaries":["/usr/bin/python3"]}));
         assert!(prepare_static_binding(&nonuniform).is_err());

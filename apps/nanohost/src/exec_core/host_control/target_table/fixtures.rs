@@ -109,10 +109,7 @@ impl TargetTable {
         }
     }
 
-    pub fn test_static_provider_bindings(
-        &self,
-        sandbox_id: &str,
-    ) -> Vec<StaticProviderBinding> {
+    pub fn test_static_provider_bindings(&self, sandbox_id: &str) -> Vec<StaticProviderBinding> {
         self.provider_material
             .get(sandbox_id)
             .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())

@@ -1,17 +1,19 @@
 //! R6 / T09: Core supplies incarnation IDs, not provider names. Only the
 //! proved native Sandbox may supply the bytes for a retained transfer.
 
+use crate::boundary_tests::create_receipt_witness_tests::{
+    completion, resident, start, test_session,
+};
+use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
+use crate::contract::HostObjectKind;
+use crate::contract::sandbox_name;
 use crate::epoch_runtime::EpochCoordinator;
+use crate::epoch_runtime::FILE_EFFECT_MAX_BYTES;
+use crate::epoch_runtime::tests::create_gateway_fixture_for;
 use crate::exec_core::CredentialSelectionContext;
 use crate::exec_core::ExecutorOutcome;
-use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
-use crate::contract::HostObjectKind;
-use crate::boundary_tests::create_receipt_witness_tests::{completion, resident, start, test_session};
-use crate::contract::sandbox_name;
-use crate::epoch_runtime::tests::create_gateway_fixture_for;
 use crate::exec_core::ReceiptStore;
-use crate::epoch_runtime::FILE_EFFECT_MAX_BYTES;
-use crate::boundary_tests::session_test_peer::FixtureRoot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -39,7 +41,11 @@ async fn export(purpose: &str) {
     let epoch = host.physical_epoch().to_owned();
     let (client, gateway) =
         create_gateway_fixture_for("ready-export", &name, Some((id, &epoch))).await;
-    let native = client.workspace("default").get_sandbox(&name).await.unwrap();
+    let native = client
+        .workspace("default")
+        .get_sandbox(&name)
+        .await
+        .unwrap();
     host.fixture_gateway(client);
     assert_ne!(name, id);
     let receipts = ReceiptStore::open(
@@ -58,7 +64,14 @@ async fn export(purpose: &str) {
     let original = host.fixture_native_id(id);
     assert_eq!(native.id, original);
     resident(&mut runtime, original);
-    assert_eq!(runtime.control.incarnation_by_sandbox_name().get(&name).map(String::as_str), Some(id));
+    assert_eq!(
+        runtime
+            .control
+            .incarnation_by_sandbox_name()
+            .get(&name)
+            .map(String::as_str),
+        Some(id)
+    );
 
     let mut spec = json!({
         "operation":"export", "purpose":purpose, "incarnationId":id, "sandboxId":id,
@@ -80,7 +93,8 @@ async fn export(purpose: &str) {
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     tokio::spawn(connection);
     let upload = tokio::spawn(receive_upload(server));
-    start(&mut runtime,
+    start(
+        &mut runtime,
         Dispatch::StartObject {
             id: object_id.clone(),
             kind: HostObjectKind::Transfer,

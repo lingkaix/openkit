@@ -1,32 +1,31 @@
 //! Host execution re-cut D10, including Delta 1. Exercise the owner, runtime, and mutation seams together.
 //! Manual time controls execution deadlines. Wall time bounds the driver and measures owner service and wipe latency.
 
-use crate::exec_core::{
-    AttemptExitNotice, AttemptWorkResult, ChildResource, LaneConfig, SpawnOutcome,
+use crate::boundary_tests::witness_harness::{
+    BarrierPoint, Harness, ReceiptTraceEntry, WitnessBackend, WitnessReceiptIo,
 };
-use crate::exec_core::{Clock, ExecAbortReason, ExecCtx, ManualClock};
-use crate::exec_core::{
-    DispositionKind, GuardedMutation, GuardedReceiptAdmission, GuardedReceiptSettlement, IssueResult,
-    ReadbackEvidence, ReceiptKey, SettledReceiptEvidence, ValidateDecision,
-};
-use crate::exec_core::{
-    AttemptGrant, AttemptKey, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns,
-    ControlAction, ControlEvent, EpochHealth, PublicationDecision, PublicationProposal, SandboxFacts,
-    SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
-};
-use crate::exec_core::ExecutorOutcome;
+use crate::contract::StaticProviderBinding;
 use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectStatus as Status, HostObjectWant, HostSessionRef, canonical_json_string,
     parse_sandbox_spec, parse_transfer_spec,
 };
-use crate::contract::StaticProviderBinding;
-use crate::exec_core::{CreateOutcome, StorageEvidence};
-use crate::exec_core::{SecretBuf, StagedTempDir};
-use crate::boundary_tests::witness_harness::{
-    BarrierPoint, Harness, ReceiptTraceEntry, WitnessBackend,
-    WitnessReceiptIo,
+use crate::exec_core::ExecutorOutcome;
+use crate::exec_core::{
+    AttemptExitNotice, AttemptWorkResult, ChildResource, LaneConfig, SpawnOutcome,
 };
+use crate::exec_core::{
+    AttemptGrant, AttemptKey, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns,
+    ControlAction, ControlEvent, EpochHealth, PublicationDecision, PublicationProposal,
+    SandboxFacts, SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
+};
+use crate::exec_core::{Clock, ExecAbortReason, ExecCtx, ManualClock};
+use crate::exec_core::{CreateOutcome, StorageEvidence};
+use crate::exec_core::{
+    DispositionKind, GuardedMutation, GuardedReceiptAdmission, GuardedReceiptSettlement,
+    IssueResult, ReadbackEvidence, ReceiptKey, SettledReceiptEvidence, ValidateDecision,
+};
+use crate::exec_core::{SecretBuf, StagedTempDir};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,7 +38,12 @@ const WATCHDOG: Duration = Duration::from_secs(5);
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn object(id: &str, kind: HostObjectKind, spec: Value) -> HostDesiredObject {
-    HostDesiredObject { id: id.into(), kind, want: HostObjectWant::Run, spec }
+    HostDesiredObject {
+        id: id.into(),
+        kind,
+        want: HostObjectWant::Run,
+        spec,
+    }
 }
 
 fn sandbox(id: &str) -> HostDesiredObject {
@@ -75,20 +79,28 @@ fn import(id: &str, target: &str) -> HostDesiredObject {
 }
 
 fn success() -> ExecutorOutcome {
-    ExecutorOutcome::Succeeded { result: json!({"ok": true}) }
+    ExecutorOutcome::Succeeded {
+        result: json!({"ok": true}),
+    }
 }
 
 fn failed(cause: String, residue: FailureResidue) -> AttemptWorkResult {
     assert_eq!(residue, FailureResidue::None);
     AttemptWorkResult::simple(
-        ExecutorOutcome::Failed { cause, residue, detail: None },
+        ExecutorOutcome::Failed {
+            cause,
+            residue,
+            detail: None,
+        },
         AttemptResidue::None,
     )
 }
 
 fn absence(id: &str) -> HostObjectAbsenceProof {
     HostObjectAbsenceProof::ExactStop {
-        incarnation_id: id.into(), sandbox_id: id.into(), origin_physical_epoch: EPOCH.into(),
+        incarnation_id: id.into(),
+        sandbox_id: id.into(),
+        origin_physical_epoch: EPOCH.into(),
         observing_physical_epoch: EPOCH.into(),
         writer_observation: json!({
             "state": "detached",
@@ -103,9 +115,9 @@ fn absence(id: &str) -> HostObjectAbsenceProof {
 fn stop_proof(id: &str) -> crate::exec_core::ExactStopProof {
     let spec = parse_sandbox_spec(&sandbox(id).spec).unwrap();
     let writer = crate::workers::stopped_writer_projection(&format!("storage-{id}"), DIGEST, 1);
-    let proof = crate::epoch_runtime::StopContainers::mint_exact_stop_proof(
-        &spec, EPOCH, writer, None,
-    ).unwrap();
+    let proof =
+        crate::epoch_runtime::StopContainers::mint_exact_stop_proof(&spec, EPOCH, writer, None)
+            .unwrap();
     assert_eq!(proof.as_wire_proof(), &absence(id));
     proof
 }
@@ -113,8 +125,10 @@ fn stop_proof(id: &str) -> crate::exec_core::ExactStopProof {
 fn stopped(id: &str) -> AttemptWorkResult {
     let proof = stop_proof(id);
     AttemptWorkResult {
-        outcome: ExecutorOutcome::Absent { proof }, returns: AttemptReturns::default(),
-        residue: AttemptResidue::None, proof: None,
+        outcome: ExecutorOutcome::Absent { proof },
+        returns: AttemptReturns::default(),
+        residue: AttemptResidue::None,
+        proof: None,
     }
 }
 
@@ -135,14 +149,21 @@ impl Stall {
         let mut state = self.state.lock().unwrap();
         state.1 += 1;
         self.arrived.notify_one();
-        let (_state, timed) = self.release.wait_timeout_while(state, WATCHDOG * 2, |s| s.0).unwrap();
+        let (_state, timed) = self
+            .release
+            .wait_timeout_while(state, WATCHDOG * 2, |s| s.0)
+            .unwrap();
         assert!(!timed.timed_out(), "driver failed to release effect");
     }
 
     async fn reached(&self, count: usize) {
         timeout(WATCHDOG, async {
-            while self.state.lock().unwrap().1 < count { self.arrived.notified().await; }
-        }).await.expect("effect not reached");
+            while self.state.lock().unwrap().1 < count {
+                self.arrived.notified().await;
+            }
+        })
+        .await
+        .expect("effect not reached");
     }
 
     fn resume(&self) {
@@ -159,8 +180,8 @@ impl WitnessBackend for Stall {
     }
 }
 
-use crate::exec_core::{SharedReceiptStore, test_points as points};
 use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
+use crate::exec_core::{SharedReceiptStore, test_points as points};
 
 struct Receipts {
     store: SharedReceiptStore,
@@ -170,18 +191,27 @@ struct Receipts {
 impl Default for Receipts {
     fn default() -> Self {
         let dir = crate::boundary_tests::host_u3_cases_a_tests::root("owner-receipts");
-        let disk = crate::boundary_tests::host_u3_cases_a_tests::open(&dir.0, "hepoch_019af584-0000-7abc-8123-456789abcdef");
-        Self { store: SharedReceiptStore::try_new(disk).unwrap(), _dir: dir }
+        let disk = crate::boundary_tests::host_u3_cases_a_tests::open(
+            &dir.0,
+            "hepoch_019af584-0000-7abc-8123-456789abcdef",
+        );
+        Self {
+            store: SharedReceiptStore::try_new(disk).unwrap(),
+            _dir: dir,
+        }
     }
 }
 
 impl WitnessReceiptIo for Receipts {
     fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry> {
-        ["a", "seed"].into_iter().filter_map(|id| {
-            let key = receipt_key(id);
-            let state = GuardedMutation::readback(&self.store, &key).unwrap();
-            (state != ReadbackEvidence::Absent).then_some(ReceiptTraceEntry { key, state })
-        }).collect()
+        ["a", "seed"]
+            .into_iter()
+            .filter_map(|id| {
+                let key = receipt_key(id);
+                let state = GuardedMutation::readback(&self.store, &key).unwrap();
+                (state != ReadbackEvidence::Absent).then_some(ReceiptTraceEntry { key, state })
+            })
+            .collect()
     }
 }
 
@@ -205,11 +235,15 @@ impl Driver {
             ),
             desired: HostDesiredSet {
                 schema_version: 1,
-                session: HostSessionRef { physical_epoch: EPOCH.into(), connection_generation: 1 },
+                session: HostSessionRef {
+                    physical_epoch: EPOCH.into(),
+                    connection_generation: 1,
+                },
                 revision: 0,
                 objects: vec![],
             },
-            work: vec![], exchange_requested: false,
+            work: vec![],
+            exchange_requested: false,
         };
         d.step(ControlEvent::SessionConnected {
             physical_epoch: EPOCH.into(),
@@ -235,7 +269,8 @@ impl Driver {
         self.desired.revision += 1;
         ControlEvent::DesiredReceived {
             desired: self.desired.clone(),
-                canonical_bytes: canonical_json_string(&serde_json::to_value(&self.desired).unwrap()), core_remaining_ms,
+            canonical_bytes: canonical_json_string(&serde_json::to_value(&self.desired).unwrap()),
+            core_remaining_ms,
         }
     }
 
@@ -245,36 +280,58 @@ impl Driver {
     }
 
     fn add(&mut self, obj: HostDesiredObject) {
-        self.desired.objects.push(obj); self.send();
+        self.desired.objects.push(obj);
+        self.send();
     }
 
     fn want(&mut self, id: &str, want: HostObjectWant) {
-        self.desired.objects.iter_mut().find(|o| o.id == id).unwrap().want = want;
+        self.desired
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .unwrap()
+            .want = want;
         self.send();
-        if want == HostObjectWant::Forget { self.desired.objects.retain(|o| o.id != id); }
+        if want == HostObjectWant::Forget {
+            self.desired.objects.retain(|o| o.id != id);
+        }
     }
 
     fn advance(&mut self, ms: u64) {
-        self.h.clock().advance_ms(ms); self.step(ControlEvent::Tick);
+        self.h.clock().advance_ms(ms);
+        self.step(ControlEvent::Tick);
     }
 
     fn status(&mut self, id: &str) -> Option<Status> {
         let now = self.h.clock().now_ms();
-        self.h.control_mut().snapshot_inventory(now).unwrap()
-            .objects.into_iter().find(|s| serde_json::to_value(s).unwrap()["id"] == id)
+        self.h
+            .control_mut()
+            .snapshot_inventory(now)
+            .unwrap()
+            .objects
+            .into_iter()
+            .find(|s| serde_json::to_value(s).unwrap()["id"] == id)
     }
 
     fn take(&mut self, id: &str) -> Work {
-        let index = self.work.iter().position(|(g, _)| g.key.object_id == id)
+        let index = self
+            .work
+            .iter()
+            .position(|(g, _)| g.key.object_id == id)
             .unwrap_or_else(|| panic!("no grant for {id}: {:?}", self.status(id)));
         self.work.remove(index)
     }
 
     fn waiting(&mut self, id: &str, pool: &str) {
         let status = self.status(id);
-        assert!(matches!(&status, Some(Status::Queued { waits_for, .. }) if waits_for.iter().any(|p| p == pool)),
-            "{id} should wait for {pool}: {status:?}");
-        assert!(!self.work.iter().any(|(g, _)| g.key.object_id == id), "premature grant for {id}");
+        assert!(
+            matches!(&status, Some(Status::Queued { waits_for, .. }) if waits_for.iter().any(|p| p == pool)),
+            "{id} should wait for {pool}: {status:?}"
+        );
+        assert!(
+            !self.work.iter().any(|(g, _)| g.key.object_id == id),
+            "premature grant for {id}"
+        );
     }
 
     fn apply(&mut self, exit: AttemptExitNotice) {
@@ -292,26 +349,38 @@ impl Driver {
     }
 
     fn succeed(&mut self, key: AttemptKey) {
-        self.finish(key, AttemptWorkResult::simple(success(), AttemptResidue::None));
+        self.finish(
+            key,
+            AttemptWorkResult::simple(success(), AttemptResidue::None),
+        );
     }
 
     async fn exit(&mut self) -> AttemptExitNotice {
-        timeout(WATCHDOG, self.h.done_rx_mut().recv()).await.expect("attempt never joined").unwrap()
+        timeout(WATCHDOG, self.h.done_rx_mut().recv())
+            .await
+            .expect("attempt never joined")
+            .unwrap()
     }
 
     fn attach_running_facts(&mut self, key: &AttemptKey) {
         let id = key.object_id.clone();
         let facts = SandboxFacts {
-            incarnation_id: id.clone(), sandbox_id: id.clone(),
-                sandbox_binding_ref: "binding".into(), sandbox_integration_binding_ref: "integration".into(),
-            origin_physical_epoch: EPOCH.into(), native_id: Some(format!("native-{id}")),
+            incarnation_id: id.clone(),
+            sandbox_id: id.clone(),
+            sandbox_binding_ref: "binding".into(),
+            sandbox_integration_binding_ref: "integration".into(),
+            origin_physical_epoch: EPOCH.into(),
+            native_id: Some(format!("native-{id}")),
             storage: SandboxStorageTuple {
                 storage_ref: format!("storage-{id}"),
                 attachment_generation: 1,
                 scope_digest: DIGEST.into(),
                 layout_digest: DIGEST.into(),
             },
-            credential_view_custody: None, bridge_open: true, static_provider_names: vec![], cleanup_facts: None,
+            credential_view_custody: None,
+            bridge_open: true,
+            static_provider_names: vec![],
+            cleanup_facts: None,
             standing_services: vec![StandingServiceRecord {
                 kind: StandingServiceKind::Bridge,
                 incarnation_id: id.clone(),
@@ -322,12 +391,28 @@ impl Driver {
         assert!(matches!(before, Some(Status::Attempting { .. })));
         let exec = self.h.control_mut().kernel_exec_id_for(key).unwrap();
         let now = self.h.clock().now();
-        assert_eq!(self.h.control_mut().publish(key.clone(), PublicationProposal::NewSandboxFacts {
-            sandbox_id: id.clone(), facts, carrier: None,
-        }, now), PublicationDecision::Accepted);
-        assert_eq!(self.h.control_mut().publish(key.clone(), PublicationProposal::TransitionRunning {
-            facts: json!({"bridgeOpen": true}),
-        }, now), PublicationDecision::Accepted);
+        assert_eq!(
+            self.h.control_mut().publish(
+                key.clone(),
+                PublicationProposal::NewSandboxFacts {
+                    sandbox_id: id.clone(),
+                    facts,
+                    carrier: None,
+                },
+                now
+            ),
+            PublicationDecision::Accepted
+        );
+        assert_eq!(
+            self.h.control_mut().publish(
+                key.clone(),
+                PublicationProposal::TransitionRunning {
+                    facts: json!({"bridgeOpen": true}),
+                },
+                now
+            ),
+            PublicationDecision::Accepted
+        );
         assert_eq!(self.status(&id), before, "facts alone triggered T08");
         assert_eq!(self.h.control_mut().kernel_exec_id_for(key), Some(exec));
         assert_eq!(self.h.control_mut().running_attempt_key(&id), None);
@@ -344,7 +429,9 @@ impl Driver {
 }
 
 fn registered(spawn: SpawnOutcome) {
-    if let SpawnOutcome::Failed { reason, .. } = spawn { panic!("runtime refused work: {reason}"); }
+    if let SpawnOutcome::Failed { reason, .. } = spawn {
+        panic!("runtime refused work: {reason}");
+    }
 }
 
 fn receipt_key(id: &str) -> ReceiptKey {
@@ -355,7 +442,10 @@ fn receipt_key(id: &str) -> ReceiptKey {
         _ => panic!("unknown receipt fixture"),
     };
     ReceiptKey::Create {
-        request_id: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())),
+        request_id: format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())
+        ),
         attempt_id: format!("attempt-{id}"),
         sandbox_id: identity.into(),
         incarnation_id: identity.into(),
@@ -371,27 +461,62 @@ fn start_create(d: &mut Driver, validation: Arc<Stall>) -> AttemptKey {
     let key = grant.key.clone();
     let store = d.h.receipt_io().clone();
     let backend = d.h.backend().clone();
-    registered(d.h.runtime().spawn(grant, loans, move |g, _, _| async move {
-        let result = GuardedMutation::guarded_with_receipt(&g.ctx, &store.store, receipt_key("a"),
-            |_| async { validation.enter(); ValidateDecision::Proceed(()) },
-            |_, ()| async { match backend.execute_attempt(&g, &g.ctx) {
-                Ok(value) => IssueResult::Proved { value,
-                    settlement: Some(GuardedReceiptSettlement::CreateCreated { outcome_digest: DIGEST.into() }) },
-                Err(what) => IssueResult::Uncertain { what, inspection: "inspect".into() },
-            }}).await;
-        match result.into_kind() {
-            DispositionKind::NoIssue { cause, residue, .. } => failed(cause, residue),
-            DispositionKind::PendingRecovery { key, what, inspection, .. } => {
-                assert_eq!(key, Some(receipt_key("a")));
-                AttemptWorkResult::simple(ExecutorOutcome::Unknown { what, inspection, detail: None },
-                    AttemptResidue::Unknown)
-            }
-            DispositionKind::ProvedOutcome { value: Some(result), .. } => {
-                AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result }, AttemptResidue::None)
-            }
-            other => panic!("unexpected Create disposition: {other:?}"),
-        }
-    }));
+    registered(
+        d.h.runtime()
+            .spawn(grant, loans, move |g, _, _| async move {
+                let result = GuardedMutation::guarded_with_receipt(
+                    &g.ctx,
+                    &store.store,
+                    receipt_key("a"),
+                    |_| async {
+                        validation.enter();
+                        ValidateDecision::Proceed(())
+                    },
+                    |_, ()| async {
+                        match backend.execute_attempt(&g, &g.ctx) {
+                            Ok(value) => IssueResult::Proved {
+                                value,
+                                settlement: Some(GuardedReceiptSettlement::CreateCreated {
+                                    outcome_digest: DIGEST.into(),
+                                }),
+                            },
+                            Err(what) => IssueResult::Uncertain {
+                                what,
+                                inspection: "inspect".into(),
+                            },
+                        }
+                    },
+                )
+                .await;
+                match result.into_kind() {
+                    DispositionKind::NoIssue { cause, residue, .. } => failed(cause, residue),
+                    DispositionKind::PendingRecovery {
+                        key,
+                        what,
+                        inspection,
+                        ..
+                    } => {
+                        assert_eq!(key, Some(receipt_key("a")));
+                        AttemptWorkResult::simple(
+                            ExecutorOutcome::Unknown {
+                                what,
+                                inspection,
+                                detail: None,
+                            },
+                            AttemptResidue::Unknown,
+                        )
+                    }
+                    DispositionKind::ProvedOutcome {
+                        value: Some(result),
+                        ..
+                    } => AttemptWorkResult::simple(
+                        ExecutorOutcome::Succeeded { result },
+                        AttemptResidue::None,
+                    ),
+                    other => panic!("unexpected Create disposition: {other:?}"),
+                }
+            }),
+    );
     key
 }
 
@@ -419,16 +544,21 @@ async fn sibling_lifecycle(d: &mut Driver) {
     let key = create.key.clone();
     let (attached, ready) = tokio::sync::oneshot::channel();
     let (finish, wait) = tokio::sync::oneshot::channel();
-    registered(d.h.runtime().spawn(create, loans, move |_, _, handle| async move {
-        handle.adopt_standing(StandingServiceRecord {
-            kind: StandingServiceKind::Bridge,
-            incarnation_id: "b".into(),
-            service_id: "bridge-b".into(),
-        }).unwrap();
-        attached.send(()).unwrap();
-        wait.await.unwrap();
-        AttemptWorkResult::simple(success(), AttemptResidue::None)
-    }));
+    registered(
+        d.h.runtime()
+            .spawn(create, loans, move |_, _, handle| async move {
+                handle
+                    .adopt_standing(StandingServiceRecord {
+                        kind: StandingServiceKind::Bridge,
+                        incarnation_id: "b".into(),
+                        service_id: "bridge-b".into(),
+                    })
+                    .unwrap();
+                attached.send(()).unwrap();
+                wait.await.unwrap();
+                AttemptWorkResult::simple(success(), AttemptResidue::None)
+            }),
+    );
     timeout(WATCHDOG, ready).await.unwrap().unwrap();
     d.attach_running_facts(&key);
     assert!(d.h.done_rx_mut().try_recv().is_err());
@@ -440,10 +570,19 @@ async fn sibling_lifecycle(d: &mut Driver) {
     d.want("b", HostObjectWant::Absent);
     let (stop, loans) = d.take("b");
     assert_eq!(stop.op, AttemptOp::StopObject);
-    registered(d.h.runtime().spawn(stop, loans, |_, _, _| async { stopped("b") }));
+    registered(
+        d.h.runtime()
+            .spawn(stop, loans, |_, _, _| async { stopped("b") }),
+    );
     let exit = d.exit().await;
     d.apply(exit);
-    assert!(matches!(d.status("b"), Some(Status::Absent { proof: HostObjectAbsenceProof::ExactStop { .. }, .. })));
+    assert!(matches!(
+        d.status("b"),
+        Some(Status::Absent {
+            proof: HostObjectAbsenceProof::ExactStop { .. },
+            ..
+        })
+    ));
     d.want("b", HostObjectWant::Forget);
     assert_eq!(d.status("b"), None);
 }
@@ -452,14 +591,19 @@ fn check_latency(d: &Driver) {
     let trace = d.h.observe();
     assert_eq!(trace.loop_delays_us.len(), 50);
     let p99 = trace.p99_loop_delay_ms();
-    eprintln!("{}: n=50 owner p99={p99} ms", std::thread::current().name().unwrap_or("witness"));
+    eprintln!(
+        "{}: n=50 owner p99={p99} ms",
+        std::thread::current().name().unwrap_or("witness")
+    );
     assert!(p99 <= 20.0, "D10: owner p99 {p99} ms");
 }
 
 // L1: W1, D1/O1 — neither receipt sync nor a blocked syscall owns the control loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn w1_owner_service_during_receipt_sync_and_wedged_create() {
-    if run_in_child() { return; }
+    if run_in_child() {
+        return;
+    }
     let mut d = Driver::new(2);
     let (_guard, sync) = points::arm_writer_before_index_publish();
     d.h.backend().pause();
@@ -476,7 +620,10 @@ async fn w1_owner_service_during_receipt_sync_and_wedged_create() {
     d.h.backend().resume();
     let joined = d.exit().await;
     assert_eq!(joined.key(), &a);
-    assert!(matches!(joined.outcome(), ExecutorOutcome::Succeeded { .. }));
+    assert!(matches!(
+        joined.outcome(),
+        ExecutorOutcome::Succeeded { .. }
+    ));
     d.attach_running_facts(&a);
     d.apply(joined);
     assert!(matches!(d.status("a"), Some(Status::Running { .. })));
@@ -501,14 +648,21 @@ async fn two_sandbox_wedge_keeps_claims_through_grace_and_releases_once() {
     // Contenders make custody observable without inspecting the kernel's pool counters.
     d.add(sandbox("c"));
     d.add(sandbox("next"));
-    d.add(object("purge", HostObjectKind::Storage,
-        json!({"operation": "purge", "storageRef": "storage-a", "attachmentGeneration": 1})));
+    d.add(object(
+        "purge",
+        HostObjectKind::Storage,
+        json!({"operation": "purge", "storageRef": "storage-a", "attachmentGeneration": 1}),
+    ));
     d.add(collect("io", "a"));
     d.waiting("next", "slot:sandbox");
     d.waiting("purge", "vol:storage-a");
     d.waiting("io", "sandbox-io:a");
     for id in ["read1", "read2", "read3"] {
-        d.add(object(id, HostObjectKind::Image, json!({"operation": "inspect", "imageDigest": DIGEST})));
+        d.add(object(
+            id,
+            HostObjectKind::Image,
+            json!({"operation": "inspect", "imageDigest": DIGEST}),
+        ));
     }
     d.waiting("read3", "exec:aggregate");
     d.h.backend().resume();
@@ -545,14 +699,21 @@ async fn two_sandbox_wedge_keeps_claims_through_grace_and_releases_once() {
     check_latency(&d);
 }
 
-
 fn intact(d: &Driver) {
-    let facts = d.h.control().sandbox_facts("s").expect("Sandbox facts lost");
+    let facts =
+        d.h.control()
+            .sandbox_facts("s")
+            .expect("Sandbox facts lost");
     assert_eq!(facts.native_id.as_deref(), Some("native-s"));
     assert_eq!(facts.storage.storage_ref, "storage-s");
     assert_eq!(facts.storage.attachment_generation, 1);
     assert!(facts.bridge_open);
-    assert!(facts.standing_services.iter().any(|s| s.service_id == "bridge-s"));
+    assert!(
+        facts
+            .standing_services
+            .iter()
+            .any(|s| s.service_id == "bridge-s")
+    );
 }
 
 // L1: W2, D2/D3 — before first poll, during a call, and on late unwind after T14.
@@ -571,19 +732,32 @@ async fn w2_panic_is_not_exit_and_cannot_lose_sandbox_custody() {
         reader.pause();
         let blocked = reader.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        registered(d.h.runtime().spawn(grant, loans, move |_, _, handle| async move {
-            if phase != "before-poll" {
-                let ticket = handle
-                    .register_child(ChildResource::Reader { label: "blocked reader".into() }).unwrap();
-                let task = tokio::task::spawn_blocking(move || blocked.enter());
-                assert!(tx.send((ticket, task)).is_ok());
-                barriers.checkpoint(BarrierPoint::Issue).await;
-            }
-            panic!("injected worker panic at {phase}");
-        }));
+        registered(
+            d.h.runtime()
+                .spawn(grant, loans, move |_, _, handle| async move {
+                    if phase != "before-poll" {
+                        let ticket = handle
+                            .register_child(ChildResource::Reader {
+                                label: "blocked reader".into(),
+                            })
+                            .unwrap();
+                        let task = tokio::task::spawn_blocking(move || blocked.enter());
+                        assert!(tx.send((ticket, task)).is_ok());
+                        barriers.checkpoint(BarrierPoint::Issue).await;
+                    }
+                    panic!("injected worker panic at {phase}");
+                }),
+        );
         // The current-thread runtime cannot poll the new worker before the first await.
-        let child = if phase == "before-poll" { None } else {
-            timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Issue, 1)).await.unwrap();
+        let child = if phase == "before-poll" {
+            None
+        } else {
+            timeout(
+                WATCHDOG,
+                d.h.barriers().wait_reached(BarrierPoint::Issue, 1),
+            )
+            .await
+            .unwrap();
             reader.reached(1).await;
             Some(timeout(WATCHDOG, rx).await.unwrap().unwrap())
         };
@@ -598,21 +772,35 @@ async fn w2_panic_is_not_exit_and_cannot_lose_sandbox_custody() {
         d.add(collect("new", "s"));
         d.waiting("new", "sandbox-io:s");
         d.h.resume(BarrierPoint::Issue);
-        let signal = timeout(WATCHDOG, d.h.reaper_rx_mut().recv()).await.unwrap().unwrap();
+        let signal = timeout(WATCHDOG, d.h.reaper_rx_mut().recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(signal.key, key);
         intact(&d);
-        assert!(d.h.done_rx_mut().try_recv().is_err(), "unwind was treated as join");
+        assert!(
+            d.h.done_rx_mut().try_recv().is_err(),
+            "unwind was treated as join"
+        );
         assert_eq!(d.h.observe().active_attempts, 1);
-        d.h.runtime().confirm_reaped_after_panic(&key, signal.ticket_id);
+        d.h.runtime()
+            .confirm_reaped_after_panic(&key, signal.ticket_id);
         if let Some((ticket, task)) = child {
-            assert!(d.h.done_rx_mut().try_recv().is_err(), "reader still owns a claim");
+            assert!(
+                d.h.done_rx_mut().try_recv().is_err(),
+                "reader still owns a claim"
+            );
             reader.resume();
             timeout(WATCHDOG, task).await.unwrap().unwrap();
             let child_id = ticket.ticket_id();
             drop(ticket);
-            let child_signal = timeout(WATCHDOG,d.h.reaper_rx_mut().recv()).await.unwrap().unwrap();
+            let child_signal = timeout(WATCHDOG, d.h.reaper_rx_mut().recv())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(child_signal.ticket_id, Some(child_id));
-            d.h.runtime().confirm_reaped_after_panic(&key, Some(child_id));
+            d.h.runtime()
+                .confirm_reaped_after_panic(&key, Some(child_id));
         }
         let exit = d.exit().await;
         assert_eq!(exit.key(), &key);
@@ -624,7 +812,10 @@ async fn w2_panic_is_not_exit_and_cannot_lose_sandbox_custody() {
         assert!(matches!(d.status("new"), Some(Status::Succeeded { .. })));
         d.want("s", HostObjectWant::Absent);
         let (stop, _) = d.take("s");
-        assert_eq!(stop.sandbox_facts.as_ref().unwrap().native_id.as_deref(), Some("native-s"));
+        assert_eq!(
+            stop.sandbox_facts.as_ref().unwrap().native_id.as_deref(),
+            Some("native-s")
+        );
         d.finish(stop.key, stopped("s"));
         assert!(matches!(d.status("s"), Some(Status::Absent { .. })));
         d.resident("replacement");
@@ -648,11 +839,16 @@ async fn w3_serial_transfers_ignore_stale_attempt_evidence() {
     let a = first.key.clone();
     let barriers = d.h.barriers();
     d.h.pause(BarrierPoint::Exit);
-    registered(d.h.runtime().spawn(first, loans, move |_, _, _| async move {
-        barriers.checkpoint(BarrierPoint::Exit).await;
-        AttemptWorkResult::simple(success(), AttemptResidue::None)
-    }));
-    timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Exit, 1)).await.unwrap();
+    registered(
+        d.h.runtime()
+            .spawn(first, loans, move |_, _, _| async move {
+                barriers.checkpoint(BarrierPoint::Exit).await;
+                AttemptWorkResult::simple(success(), AttemptResidue::None)
+            }),
+    );
+    timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Exit, 1))
+        .await
+        .unwrap();
     d.add(collect("b", "s"));
     d.waiting("b", "sandbox-io:s");
     d.h.resume(BarrierPoint::Exit);
@@ -672,10 +868,16 @@ async fn w3_serial_transfers_ignore_stale_attempt_evidence() {
             facts: None,
         });
         let now = d.h.clock().now();
-        let decision = d.h.control_mut().publish(stale.clone(), PublicationProposal::LatePhysicalEvidence {
-            sandbox_id: "s".into(), native_id: Some("stale".into()),
-                cleanup_facts: None, release_proof: Some(stop_proof("s")),
-        }, now);
+        let decision = d.h.control_mut().publish(
+            stale.clone(),
+            PublicationProposal::LatePhysicalEvidence {
+                sandbox_id: "s".into(),
+                native_id: Some("stale".into()),
+                cleanup_facts: None,
+                release_proof: Some(stop_proof("s")),
+            },
+            now,
+        );
         assert!(matches!(decision, PublicationDecision::Revoked(_)));
         let mut duplicate = AttemptWorkResult::simple(success(), AttemptResidue::None);
         duplicate.returns.sandbox_id = Some("s".into());
@@ -693,9 +895,15 @@ async fn w3_serial_transfers_ignore_stale_attempt_evidence() {
 
 fn binding() -> StaticProviderBinding {
     StaticProviderBinding {
-        metadata: json!({}), profile: Default::default(), provider_name: "fixture".into(),
-        deployment: "deployment".into(), workspace: "workspace".into(), grant: "grant".into(),
-        base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],
+        metadata: json!({}),
+        profile: Default::default(),
+        provider_name: "fixture".into(),
+        deployment: "deployment".into(),
+        workspace: "workspace".into(),
+        grant: "grant".into(),
+        base_policy: Default::default(),
+        expires_at_ms: None,
+        comparison_values: vec![],
     }
 }
 
@@ -708,7 +916,9 @@ fn w4_withdrawal_and_deadline_revoke_queued_credential_publication() {
         d.add(import("import", "s"));
         let (grant, _) = d.take("import");
         let key = grant.key;
-        d.h.control().check_publication_gate(&key, d.h.clock().now()).unwrap();
+        d.h.control()
+            .check_publication_gate(&key, d.h.clock().now())
+            .unwrap();
         let material = SecretBuf::new(vec![1, 2, 3, 4]);
         let view = material.revocable_view();
         d.h.track_secret_wipe(key.clone(), material.wipe_observer());
@@ -742,7 +952,13 @@ fn w4_withdrawal_and_deadline_revoke_queued_credential_publication() {
         let (after, _) = d.take("after");
         assert!(after.ctx.is_live());
         let target = after.spec["sandboxId"].as_str().unwrap();
-        assert!(d.h.control().sandbox_facts(target).unwrap().static_provider_names.is_empty());
+        assert!(
+            d.h.control()
+                .sandbox_facts(target)
+                .unwrap()
+                .static_provider_names
+                .is_empty()
+        );
         assert_eq!(d.h.control().provider_material_count(target), 0);
         if let Some(snapshot) = after.sandbox_facts {
             assert!(snapshot.static_provider_names.is_empty());
@@ -752,13 +968,15 @@ fn w4_withdrawal_and_deadline_revoke_queued_credential_publication() {
     }
 }
 
-
 // L1: W5, D5/T24 — an admission budget can expire without any worker ever starting.
 #[test]
 fn w5_queued_build_fails_before_the_image_slot_frees() {
     let mut d = Driver::new(1);
-    d.add(object("busy", HostObjectKind::Image,
-        json!({"operation": "acquire", "imageReference": "example.invalid/busy"})));
+    d.add(object(
+        "busy",
+        HostObjectKind::Image,
+        json!({"operation": "acquire", "imageReference": "example.invalid/busy"}),
+    ));
     let (busy, _) = d.take("busy");
     d.add(object("build", HostObjectKind::Image, json!({
         "operation": "build", "contextRef": "empty", "contextDigest": DIGEST, "dockerfileDigest": DIGEST,
@@ -772,8 +990,11 @@ fn w5_queued_build_fails_before_the_image_slot_frees() {
     d.h.clock().advance_ms(500);
     d.succeed(busy.key);
     assert!(d.work.is_empty(), "a freed slot promoted an expired build");
-    assert!(matches!(&at_deadline, Some(Status::Failed { cause, residue: FailureResidue::None, .. })
-        if cause == "deadline_exceeded_before_start"), "T24 at 1 s: {at_deadline:?}");
+    assert!(
+        matches!(&at_deadline, Some(Status::Failed { cause, residue: FailureResidue::None, .. })
+        if cause == "deadline_exceeded_before_start"),
+        "T24 at 1 s: {at_deadline:?}"
+    );
     assert_eq!(d.status("build"), at_deadline);
 }
 
@@ -790,7 +1011,9 @@ async fn w5_collect_stream_uses_only_the_remaining_owner_budget() {
         let event = d.exchange(BTreeMap::from([("stream".into(), 200_000)]));
         d.step(event);
         d.waiting("stream", "sandbox-io:s");
-        if !long { d.h.clock().advance_ms(199_800); }
+        if !long {
+            d.h.clock().advance_ms(199_800);
+        }
         d.succeed(prior.key);
         let (stream, _) = d.take("stream");
         let (mut writer, mut reader) = tokio::io::duplex(8);
@@ -839,18 +1062,36 @@ async fn w6_invalid_intent_and_empty_material_reach_absent() {
         let material = if id == "invalid" {
             intent["attachmentGeneration"] = json!(0);
             SecretBuf::new(vec![1, 2, 3, 4])
-        } else { SecretBuf::new(vec![]) };
-        let result = GuardedMutation::guarded_without_receipt::<_, (), _, _, _, _>(&grant.ctx,
-            |_| async { match parse_transfer_spec(&intent) {
-                Err(cause) => ValidateDecision::Refused { cause: cause.into() },
-                Ok(_) if material.is_empty() => ValidateDecision::Refused { cause: "empty material".into() },
-                Ok(parsed) => ValidateDecision::Proceed(parsed),
-            }},
-            |_, _| async { panic!("issued a refused transfer") }).await;
-        let DispositionKind::NoIssue { cause, residue, .. } = result.into_kind()
-            else { panic!("refusal was not a no-issue failure") };
+        } else {
+            SecretBuf::new(vec![])
+        };
+        let result = GuardedMutation::guarded_without_receipt::<_, (), _, _, _, _>(
+            &grant.ctx,
+            |_| async {
+                match parse_transfer_spec(&intent) {
+                    Err(cause) => ValidateDecision::Refused {
+                        cause: cause.into(),
+                    },
+                    Ok(_) if material.is_empty() => ValidateDecision::Refused {
+                        cause: "empty material".into(),
+                    },
+                    Ok(parsed) => ValidateDecision::Proceed(parsed),
+                }
+            },
+            |_, _| async { panic!("issued a refused transfer") },
+        )
+        .await;
+        let DispositionKind::NoIssue { cause, residue, .. } = result.into_kind() else {
+            panic!("refusal was not a no-issue failure")
+        };
         d.finish(grant.key, failed(cause, residue));
-        assert!(matches!(d.status(id), Some(Status::Failed { residue: FailureResidue::None, .. })));
+        assert!(matches!(
+            d.status(id),
+            Some(Status::Failed {
+                residue: FailureResidue::None,
+                ..
+            })
+        ));
         d.want(id, HostObjectWant::Absent);
         assert!(matches!(d.status(id), Some(Status::Absent { .. })));
         assert!(d.h.observe().receipts.is_empty());
@@ -861,18 +1102,26 @@ async fn w6_invalid_intent_and_empty_material_reach_absent() {
 // L3: W6, Delta 1 D6/D10 — cancellation before admission, inside the first sync, and after issue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
-    if run_in_child() { return; }
+    if run_in_child() {
+        return;
+    }
     for point in ["before", "sync", "admitted", "issued"] {
         let mut d = Driver::new(1);
         let validation = Arc::new(Stall::default());
         let writer = match point {
-            "before" => { validation.pause(); None }
+            "before" => {
+                validation.pause();
+                None
+            }
             "sync" => Some(points::arm_writer_before_index_publish()),
             "admitted" => Some(points::arm_writer_index_before_driver_copy()),
-            _ => { d.h.backend().pause(); None }
+            _ => {
+                d.h.backend().pause();
+                None
+            }
         };
         let key = start_create(&mut d, validation.clone());
-        if let Some((_,pause)) = &writer {
+        if let Some((_, pause)) = &writer {
             timeout(WATCHDOG, pause.wait_arrived()).await.unwrap();
         } else if point == "before" {
             validation.reached(1).await;
@@ -887,7 +1136,9 @@ async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
             "sync" => {
                 // U8/U9. The disk commit is ahead of the published receipt index.
                 assert!(points::observe_writer_commit_version(store) > store.snapshot().version());
-                let ReceiptKey::Create { request_id, .. } = &original else { unreachable!() };
+                let ReceiptKey::Create { request_id, .. } = &original else {
+                    unreachable!()
+                };
                 assert_eq!(store.lookup_receipt(request_id).0, "unknown");
                 assert!(at_cancel.is_err(), "unconfirmed readback: {at_cancel:?}");
             }
@@ -900,19 +1151,30 @@ async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
             assert!(matches!(d.status("a"), Some(Status::Unknown { .. })));
         }
         validation.resume();
-        if let Some((_,pause)) = &writer { pause.release(); }
+        if let Some((_, pause)) = &writer {
+            pause.release();
+        }
         d.h.backend().resume();
         let exit = d.exit().await;
         assert_eq!(&key, exit.key());
         d.apply(exit);
         let trace = d.h.observe();
         let evidence = GuardedMutation::readback(&d.h.receipt_io().store, &original).unwrap();
-        assert_eq!(d.h.backend().state.lock().unwrap().1, usize::from(point == "issued"));
+        assert_eq!(
+            d.h.backend().state.lock().unwrap().1,
+            usize::from(point == "issued")
+        );
         if point == "issued" {
             assert_eq!(evidence, ReadbackEvidence::PendingAdmitted);
             assert!(matches!(d.status("a"), Some(Status::Unknown { .. })));
         } else {
-            assert!(matches!(d.status("a"), Some(Status::Failed { residue: FailureResidue::None, .. })));
+            assert!(matches!(
+                d.status("a"),
+                Some(Status::Failed {
+                    residue: FailureResidue::None,
+                    ..
+                })
+            ));
             if point == "before" {
                 assert_eq!(evidence, ReadbackEvidence::Absent);
                 assert!(trace.receipts.is_empty());
@@ -920,15 +1182,23 @@ async fn w6_admission_boundary_and_dispatch_uncertainty_use_the_original_key() {
             }
             assert!(matches!(
                 evidence,
-                ReadbackEvidence::Settled(SettledReceiptEvidence::Create(CreateOutcome::EffectFailed {
-                    storage_evidence: StorageEvidence::NotTouched, ..
-                }))
+                ReadbackEvidence::Settled(SettledReceiptEvidence::Create(
+                    CreateOutcome::EffectFailed {
+                        storage_evidence: StorageEvidence::NotTouched,
+                        ..
+                    }
+                ))
             ));
         }
-        assert_eq!(trace.receipts, vec![ReceiptTraceEntry { key: original, state: evidence }]);
+        assert_eq!(
+            trace.receipts,
+            vec![ReceiptTraceEntry {
+                key: original,
+                state: evidence
+            }]
+        );
     }
 }
-
 
 // L3: W7, D3/D8 — withdrawal must not need a free execution lane to wipe or remove staging.
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
@@ -939,19 +1209,31 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     // A Sandbox has a standing slot cap below exec: aggregate. Fill the remaining lanes with its backend storage reads.
     for obj in [
         sandbox("peer"),
-        object("read-s", HostObjectKind::Storage,
-            json!({"operation": "inspect", "storageRef": "storage-s", "attachmentGeneration": 1})),
-        object("read-peer", HostObjectKind::Storage,
-            json!({"operation": "inspect", "storageRef": "storage-peer", "attachmentGeneration": 1})),
+        object(
+            "read-s",
+            HostObjectKind::Storage,
+            json!({"operation": "inspect", "storageRef": "storage-s", "attachmentGeneration": 1}),
+        ),
+        object(
+            "read-peer",
+            HostObjectKind::Storage,
+            json!({"operation": "inspect", "storageRef": "storage-peer", "attachmentGeneration": 1}),
+        ),
     ] {
         let id = obj.id.clone();
         d.add(obj);
         let (grant, loans) = d.take(&id);
         let backend = d.h.backend().clone();
-        registered(d.h.runtime().spawn(grant, loans, move |g, _, _| async move {
-            let result = backend.execute_attempt(&g, &g.ctx).unwrap();
-            AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result }, AttemptResidue::None)
-        }));
+        registered(
+            d.h.runtime()
+                .spawn(grant, loans, move |g, _, _| async move {
+                    let result = backend.execute_attempt(&g, &g.ctx).unwrap();
+                    AttemptWorkResult::simple(
+                        ExecutorOutcome::Succeeded { result },
+                        AttemptResidue::None,
+                    )
+                }),
+        );
     }
     d.h.backend().reached(3).await;
     d.add(import("withdraw", "s"));
@@ -965,38 +1247,59 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     stage.stage_file("payload", b"non-secret").unwrap();
     let barriers = d.h.barriers();
     d.h.pause(BarrierPoint::Exit);
-    registered(d.h.runtime().spawn(grant, loans, move |g, _, handle| async move {
-        g.ctx.wait_until_aborted().await;
-        barriers.checkpoint(BarrierPoint::Exit).await;
-        drop(secret);
-        let watcher = handle.cleanup(stage).expect("cleanup was refused");
-        drop(watcher);
-        failed("withdrawn".into(), FailureResidue::None)
-    }));
+    registered(
+        d.h.runtime()
+            .spawn(grant, loans, move |g, _, handle| async move {
+                g.ctx.wait_until_aborted().await;
+                barriers.checkpoint(BarrierPoint::Exit).await;
+                drop(secret);
+                let watcher = handle.cleanup(stage).expect("cleanup was refused");
+                drop(watcher);
+                failed("withdrawn".into(), FailureResidue::None)
+            }),
+    );
     let before = d.h.observe();
     assert_eq!(before.active_attempts, 4);
     assert!(!before.secret_wipes[0].1);
-    d.desired.objects.iter_mut().find(|o| o.id == "withdraw").unwrap().want = HostObjectWant::Absent;
+    d.desired
+        .objects
+        .iter_mut()
+        .find(|o| o.id == "withdraw")
+        .unwrap()
+        .want = HostObjectWant::Absent;
     let event = d.exchange(BTreeMap::new());
     let start = Instant::now();
     d.step(event);
     let revoked = view.is_revoked() && view.byte_len().is_err();
     let wipe_time = start.elapsed();
-    timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Exit, 1)).await.unwrap();
+    timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Exit, 1))
+        .await
+        .unwrap();
     assert!(path.join("payload").is_file());
-    assert!(matches!(d.status("withdraw"), Some(Status::Releasing { .. })));
+    assert!(matches!(
+        d.status("withdraw"),
+        Some(Status::Releasing { .. })
+    ));
     assert!(d.h.done_rx_mut().try_recv().is_err());
     d.h.resume(BarrierPoint::Exit);
     let exit = d.exit().await;
     assert_eq!(exit.key(), &key);
-    assert!(!path.try_exists().unwrap(), "AttemptExited preceded staging removal");
+    assert!(
+        !path.try_exists().unwrap(),
+        "AttemptExited preceded staging removal"
+    );
     d.apply(exit);
     assert!(matches!(d.status("withdraw"), Some(Status::Absent { .. })));
     let cleanup_time = start.elapsed();
     d.h.backend().resume();
-    for _ in 0..3 { d.exit().await; }
+    for _ in 0..3 {
+        d.exit().await;
+    }
     assert!(revoked && view.is_scrubbed() && d.h.observe().secret_wipes[0].1);
-    assert!(wipe_time < Duration::from_millis(1), "withdrawal to revoke: {wipe_time:?}");
+    assert!(
+        wipe_time < Duration::from_millis(1),
+        "withdrawal to revoke: {wipe_time:?}"
+    );
     assert!(cleanup_time < WATCHDOG, "cleanup took {cleanup_time:?}");
 }
 
@@ -1004,8 +1307,16 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
 #[tokio::test]
 async fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
     for outcome in [
-        ExecutorOutcome::Unknown { what: "unproved".into(), inspection: "required".into(), detail: None },
-        ExecutorOutcome::Failed { cause: "unproved".into(), residue: FailureResidue::Unknown, detail: None },
+        ExecutorOutcome::Unknown {
+            what: "unproved".into(),
+            inspection: "required".into(),
+            detail: None,
+        },
+        ExecutorOutcome::Failed {
+            cause: "unproved".into(),
+            residue: FailureResidue::Unknown,
+            detail: None,
+        },
     ] {
         // Keep a slot free so only the Epoch fence can refuse the next Sandbox.
         let mut d = Driver::new(4);
@@ -1015,32 +1326,56 @@ async fn w8_epoch_failure_suppresses_unproved_stop_but_preserves_prior_proof() {
         d.want("two", HostObjectWant::Absent);
         let (one, _) = d.take("one");
         let (two, _) = d.take("two");
-        assert_eq!((one.op, two.op), (AttemptOp::StopObject, AttemptOp::StopObject));
+        assert_eq!(
+            (one.op, two.op),
+            (AttemptOp::StopObject, AttemptOp::StopObject)
+        );
         let proved = stopped("two");
         assert!(matches!(d.status("one"), Some(Status::Releasing { .. })));
         d.add(sandbox("seed"));
         let (seed, _) = d.take("seed");
         let fault = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
-            &seed.ctx, &d.h.receipt_io().store, receipt_key("seed"),
+            &seed.ctx,
+            &d.h.receipt_io().store,
+            receipt_key("seed"),
             |_| async { ValidateDecision::Proceed(()) },
-            |_, _| async { IssueResult::EpochFault { reason: "unproved volume seed helper cleanup".into() }},
-        ).await;
-        let DispositionKind::EpochFault { reason } = fault.into_kind()
-            else { panic!("uncertain cleanup did not fence the Epoch") };
+            |_, _| async {
+                IssueResult::EpochFault {
+                    reason: "unproved volume seed helper cleanup".into(),
+                }
+            },
+        )
+        .await;
+        let DispositionKind::EpochFault { reason } = fault.into_kind() else {
+            panic!("uncertain cleanup did not fence the Epoch")
+        };
         let _ = d.h.control_mut().close_epoch(reason);
-        assert!(matches!(d.h.control().epoch_health(), EpochHealth::Invalidated { .. }));
-        for ctx in [&one.ctx, &two.ctx, &seed.ctx] { assert_eq!(ctx.check(), Err(ExecAbortReason::EpochFailed)); }
+        assert!(matches!(
+            d.h.control().epoch_health(),
+            EpochHealth::Invalidated { .. }
+        ));
+        for ctx in [&one.ctx, &two.ctx, &seed.ctx] {
+            assert_eq!(ctx.check(), Err(ExecAbortReason::EpochFailed));
+        }
         d.add(sandbox("new"));
         assert!(d.work.is_empty(), "invalidated Epoch started new work");
-        d.finish(one.key, AttemptWorkResult::simple(outcome, AttemptResidue::Unknown));
+        d.finish(
+            one.key,
+            AttemptWorkResult::simple(outcome, AttemptResidue::Unknown),
+        );
         d.exchange_requested = false;
         d.finish(two.key, proved);
-        assert!(d.exchange_requested, "no submission for the established proof");
+        assert!(
+            d.exchange_requested,
+            "no submission for the established proof"
+        );
         let submitted = d.status("two");
         assert!(matches!(submitted, Some(Status::Absent { proof, .. }) if proof == absence("two")));
         let unproved = d.status("one");
-        assert!(matches!(unproved, None | Some(Status::Releasing { .. })),
-            "unproved Stop result escaped after Epoch failure: {unproved:?}");
+        assert!(
+            matches!(unproved, None | Some(Status::Releasing { .. })),
+            "unproved Stop result escaped after Epoch failure: {unproved:?}"
+        );
         assert!(d.work.is_empty());
     }
 }

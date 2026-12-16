@@ -1,5 +1,7 @@
 //! Epoch scenarios that combine Core exchanges and worker observations.
-use crate::epoch_runtime::{CreateCertaintyLossPoint, EpochFault, LifecycleEffectKind, LifecycleEffectRequest};
+use crate::epoch_runtime::{
+    CreateCertaintyLossPoint, EpochFault, LifecycleEffectKind, LifecycleEffectRequest,
+};
 use std::{fs, time::Duration};
 
 #[tokio::test]
@@ -337,8 +339,7 @@ async fn provider_capture_missing_raw_evidence_and_unproved_epoch_refuse_before_
         "checkValues": {"runtimeEnv": [], "loopbackDigests": ["c".repeat(64), "d".repeat(64)]}
     });
     let command =
-        crate::durable_store::validate_collect_command(&serde_json::to_vec(&raw).unwrap())
-            .unwrap();
+        crate::durable_store::validate_collect_command(&serde_json::to_vec(&raw).unwrap()).unwrap();
     assert!(coordinator.resolve_collection(&command).is_ok());
     assert_eq!(
         coordinator.provider_capture_check_values(&command),
@@ -358,9 +359,9 @@ async fn provider_capture_missing_raw_evidence_and_unproved_epoch_refuse_before_
         Err("Provider check material unavailable")
     );
     let mut raw = raw;
-    raw["sandboxId"] = serde_json::json!(crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID);
-    let delivery =
-        crate::workers::execute_collect(&coordinator, &command.request_id, &raw);
+    raw["sandboxId"] =
+        serde_json::json!(crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID);
+    let delivery = crate::workers::execute_collect(&coordinator, &command.request_id, &raw);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&delivery.body()).unwrap(),
         serde_json::json!({"requestId": command.request_id, "outcome": "effect_failed"})
@@ -391,8 +392,7 @@ async fn provider_capture_missing_raw_evidence_and_unproved_epoch_refuse_before_
             .comparison_values
             .is_empty()
     );
-    let late =
-        crate::workers::execute_collect(&coordinator, &command.request_id, &raw);
+    let late = crate::workers::execute_collect(&coordinator, &command.request_id, &raw);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&late.body()).unwrap(),
         serde_json::json!({"requestId": command.request_id, "outcome": "effect_failed"})
@@ -408,8 +408,7 @@ async fn provider_capture_missing_raw_evidence_and_unproved_epoch_refuse_before_
         coordinator.provider_capture_check_values(&command),
         Err("Provider check Sandbox unproved")
     );
-    let missing =
-        crate::workers::execute_collect(&coordinator, &command.request_id, &raw);
+    let missing = crate::workers::execute_collect(&coordinator, &command.request_id, &raw);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&missing.body()).unwrap(),
         serde_json::json!({"requestId": command.request_id, "outcome": "effect_failed"})

@@ -7,7 +7,6 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-
 pub(super) fn remount(path: &Path, writable: bool) -> Result<(), &'static str> {
     let mut flags = libc::MS_BIND | libc::MS_REMOUNT;
     if !writable {
@@ -16,7 +15,11 @@ pub(super) fn remount(path: &Path, writable: bool) -> Result<(), &'static str> {
     mount(None, path, flags)
 }
 
-pub(super) fn mount(source: Option<&Path>, target: &Path, flags: libc::c_ulong) -> Result<(), &'static str> {
+pub(super) fn mount(
+    source: Option<&Path>,
+    target: &Path,
+    flags: libc::c_ulong,
+) -> Result<(), &'static str> {
     let source = source.map(c_path).transpose()?;
     let target = c_path(target)?;
     // SAFETY: fixed mount flags and paths beneath the Epoch-owned mount or verified backing paths.
@@ -100,4 +103,3 @@ pub(super) fn require_read_only(path: &Path) -> Result<(), &'static str> {
     }
     Ok(())
 }
-

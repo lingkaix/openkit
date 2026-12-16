@@ -1,17 +1,19 @@
 //! NanoHost object contract. Use the real receipt writer, scheduler and
 //! Docker HTTP ingress. The daemon is a local Unix socket under the fixture.
 use crate::boundary_tests::create_receipt_witness_tests as fixture;
+use crate::boundary_tests::host_u3_cases_a_tests::{
+    ID, LIMIT, OTHER, frame, open, root, session, status,
+};
+use crate::boundary_tests::release_recut_tests::sandbox;
+use crate::contract::{
+    HostDesiredObject, HostObjectKind,
+    HostObjectWant::{Absent, Run},
+};
 use crate::epoch_runtime::DockerIngress;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlAction;
 use crate::exec_core::SharedReceiptStore;
 use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
-use crate::boundary_tests::host_u3_cases_a_tests::{ID, LIMIT, OTHER, frame, open, root, session, status};
-use crate::contract::{
-    HostDesiredObject, HostObjectKind,
-    HostObjectWant::{Absent, Run},
-};
-use crate::boundary_tests::release_recut_tests::sandbox;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -246,8 +248,7 @@ fn config_response(attached: bool) -> Bytes {
     .concat();
     if attached {
         // The fixture declares one HTTPS endpoint and one binary in intent().
-        let binding =
-            crate::contract::prepare_static_binding(&intent()).unwrap();
+        let binding = crate::contract::prepare_static_binding(&intent()).unwrap();
         let name = format!("_provider_{}", binding.provider_name.replace('-', "_"));
         let ep = &binding.profile.endpoints[0];
         assert_eq!(ep.port, 443);
@@ -402,10 +403,7 @@ async fn gateway_mode(
 
 const DATA: &[u8] = b"test";
 
-pub(super) fn import(
-    want: crate::contract::HostObjectWant,
-    provider: bool,
-) -> HostDesiredObject {
+pub(super) fn import(want: crate::contract::HostObjectWant, provider: bool) -> HostDesiredObject {
     let mut spec = json!({
         "operation":"import","incarnationId":ID,"sandboxId":ID,
         "attachmentGeneration":1,"slot":"runtime-credential","relativePath":"private/input",
@@ -564,8 +562,8 @@ async fn withdrawal_does_no_file_writes_on_driver() {
     assert_eq!(delta, 0, "driver wrote staged bytes while stopping import");
 }
 
-use crate::exec_core::test_points as points;
 use crate::boundary_tests::host_u3_cases_a_tests::{join, record_hits, run_in_child, send};
+use crate::exec_core::test_points as points;
 
 async fn with_live_driver<T>(check: impl AsyncFnOnce(&mut fixture::CorePeer) -> T) -> T {
     let dir = root("driver");
@@ -686,7 +684,10 @@ async fn held_vault_allows_ticks_and_core_exchange() {
                 "Core exchange stalled for {:?} while worker held vault",
                 now.duration_since(last_exchange)
             );
-            assert!(!guard.released(), "worker fallback released the vault before progress");
+            assert!(
+                !guard.released(),
+                "worker fallback released the vault before progress"
+            );
             if completed > ticks {
                 last_tick = now;
                 ticks = completed;
@@ -748,7 +749,10 @@ pub(super) async fn check_material_stop(partial: bool) {
     for unit in live {
         let at_stop = stopped.iter().rev().find(|u| u.id == unit.id).unwrap();
         let at_end = ended.iter().rev().find(|u| u.id == unit.id).unwrap();
-        assert!(at_stop.revoked && at_stop.read_denied, "material unit still available at stop");
+        assert!(
+            at_stop.revoked && at_stop.read_denied,
+            "material unit still available at stop"
+        );
         assert!(at_end.scrubbed, "cleanup incomplete at join");
     }
 }
@@ -853,8 +857,8 @@ async fn queued_stop_closes_epoch_before_notification() {
         .expect("conversion");
     send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, false)]).await;
     assert_eq!(status(&mut s, ID)["phase"], "releasing");
-    let due = s.clock.now()
-        + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let due =
+        s.clock.now() + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
     let actions = s.control.step(crate::exec_core::ControlEvent::Tick, due);
     assert!(
         actions
@@ -936,7 +940,9 @@ async fn withdrawal_does_not_wait_for_registration() {
     let units = points::observe_material_units();
     assert!(!units.is_empty());
     assert!(
-        units.iter().all(|unit| unit.revoked && unit.read_denied && unit.scrubbed),
+        units
+            .iter()
+            .all(|unit| unit.revoked && unit.read_denied && unit.scrubbed),
         "{units:?}"
     );
 }
@@ -989,7 +995,8 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     let crate::workers::ControlPublicationMsg::Publish {
         proposal: crate::exec_core::PublicationProposal::NewProviderMaterial { material, .. },
         ..
-    } = &message else {
+    } = &message
+    else {
         panic!("expected a provider publication");
     };
     let observed = material.wipe_observer();
@@ -1000,13 +1007,15 @@ pub(super) async fn queued_publication(end_epoch: bool) {
         .iter()
         .find(|u| {
             u.kind == points::MaterialUnitKind::QueuedPublication
-                && !u.revoked && !u.scrubbed && !u.read_denied
+                && !u.revoked
+                && !u.scrubbed
+                && !u.read_denied
         })
         .expect("publication unit");
     if end_epoch {
         send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
-        let due = s.clock.now()
-            + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+        let due =
+            s.clock.now() + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
         let actions = s.control.step(crate::exec_core::ControlEvent::Tick, due);
         assert!(
             actions
@@ -1021,7 +1030,10 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     let revoked = points::observe_material_units()
         .iter()
         .any(|u| u.id == live.id && u.revoked && u.read_denied);
-    assert!(observed.is_read_denied(), "queued material remained readable");
+    assert!(
+        observed.is_read_denied(),
+        "queued material remained readable"
+    );
     assert!(!observed.is_wiped());
     s.handle_owner_msg(message, None, None).unwrap();
     // No worker can run during this synchronous decision on the current-thread runtime.
@@ -1133,7 +1145,10 @@ async fn r2_07_settled_stop_uses_keyed_verification() {
     assert_eq!(status(&mut s, ID)["phase"], "absent");
     let (constructed, keyed_verified) = points::exact_stop_proof_counts();
     assert_eq!(constructed, 1);
-    assert_eq!(keyed_verified, constructed, "settled Stop skipped verification");
+    assert_eq!(
+        keyed_verified, constructed,
+        "settled Stop skipped verification"
+    );
 }
 
 async fn held_monitor() -> (
@@ -1278,7 +1293,10 @@ async fn r2_05_session_end_does_not_lock_queued_publication_on_driver() {
         .into_iter()
         .find(|unit| unit.id == queued_id)
         .unwrap();
-    assert!(ended.scrubbed && ended.read_denied, "queued cleanup missing");
+    assert!(
+        ended.scrubbed && ended.read_denied,
+        "queued cleanup missing"
+    );
 }
 
 #[tokio::test]
@@ -1327,7 +1345,8 @@ async fn r2_05_cleanup_failure_keeps_sandbox_slot() {
     let mut message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
     let crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
         object_id, outcome, ..
-    } = &mut message else {
+    } = &mut message
+    else {
         panic!("expected release cleanup completion");
     };
     assert_eq!(object_id, ID);
@@ -1376,11 +1395,12 @@ async fn r2_05_pending_cleanup_reports_cancel_unjoined_after_grace() {
     assert!(matches!(
         &message,
         crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
-            outcome: Ok(()), ..
+            outcome: Ok(()),
+            ..
         }
     ));
-    let due = s.clock.now()
-        + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let due =
+        s.clock.now() + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
     let actions = s.control.step(ControlEvent::Tick, due);
     s.apply_control_actions(actions, None, None).unwrap();
     assert_ne!(status(&mut s, ID)["step"], "cancel_unjoined");
@@ -1451,7 +1471,11 @@ async fn r2_05_shutdown_leaves_no_cleanup_completion_queued() {
     // Its completion must not enter the queue once shutdown starts.
     s.shutdown_and_drain("outer_session_terminal").await;
     assert!(observed.is_wiped() && s.cleanup_tasks.is_empty());
-    assert_eq!(s.owner_rx.len(), 0, "owner message left after cleanup joined");
+    assert_eq!(
+        s.owner_rx.len(),
+        0,
+        "owner message left after cleanup joined"
+    );
     assert!(s.owner_rx.is_closed());
 }
 
@@ -1474,10 +1498,18 @@ async fn r2_05_shutdown_refuses_late_provider_publication() {
     // Take the real proposal before the owner handles it. Forward it through
     // the same session's provider publisher on its first poll during shutdown.
     let message = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
-    let crate::workers::ControlPublicationMsg::Publish { key, proposal, reply } = message else {
+    let crate::workers::ControlPublicationMsg::Publish {
+        key,
+        proposal,
+        reply,
+    } = message
+    else {
         panic!("expected provider publication");
     };
-    assert!(matches!(&proposal, crate::exec_core::PublicationProposal::NewProviderMaterial { .. }));
+    assert!(matches!(
+        &proposal,
+        crate::exec_core::PublicationProposal::NewProviderMaterial { .. }
+    ));
     let publisher = crate::workers::TransferImportWorkerDeps::for_session(
         s.worker_env.client.clone(),
         s.worker_env.physical_epoch.clone(),
@@ -1506,9 +1538,12 @@ async fn r2_05_shutdown_refuses_late_provider_publication() {
         })
         .await;
         assert!(!probe.is_finished());
-        let result = std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
+        let result =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
         end.send(()).expect("monitor hold expired");
-        timeout(LIMIT, drain).await.expect("shutdown did not finish");
+        timeout(LIMIT, drain)
+            .await
+            .expect("shutdown did not finish");
         result
     };
     assert!(probe.is_finished() && s.cleanup_tasks.is_empty());
@@ -1517,11 +1552,16 @@ async fn r2_05_shutdown_refuses_late_provider_publication() {
         .find(|unit| unit.id == id)
         .expect("late publication at shutdown return");
     assert_eq!(
-        s.owner_rx.len(), 0,
+        s.owner_rx.len(),
+        0,
         "late publication queued after shutdown: wiped={}, refs={}",
-        unit.scrubbed, unit.live_worker_refs
+        unit.scrubbed,
+        unit.live_worker_refs
     );
-    assert!(unit.scrubbed, "late publication still live at shutdown return");
+    assert!(
+        unit.scrubbed,
+        "late publication still live at shutdown return"
+    );
     assert!(s.owner_rx.is_closed());
     let std::task::Poll::Ready(decision) = sent else {
         panic!("late publication waiting for a reply after shutdown");

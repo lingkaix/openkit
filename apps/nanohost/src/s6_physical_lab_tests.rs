@@ -33,15 +33,13 @@ use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::{S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, v1_address_for};
-use crate::epoch_runtime::EpochCoordinator;
-use crate::exec_core::ExecutorOutcome;
 use crate::boundary_tests::create_receipt_witness_tests::StopObservation;
-use crate::epoch_runtime::{
-    LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
-};
-use crate::durable_store::tests::{stored_association, stored_layout, test_store};
 use crate::contract::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::durable_store::tests::{stored_association, stored_layout, test_store};
+use crate::epoch_runtime::EpochCoordinator;
 use crate::epoch_runtime::StorageMount;
+use crate::epoch_runtime::{LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient};
+use crate::exec_core::ExecutorOutcome;
 
 const LAB_OPT_IN_ENV: &str = "OPENKIT_S6_PHYSICAL_LAB";
 const STOCK_GATEWAY_DOCKER_SOCKET: &str = "/run/s6-gateway-docker.sock";
@@ -933,9 +931,9 @@ enabled = false
         let mut store = test_store(Path::new(crate::contract::PERSISTENT_VOLUME_ROOT));
         stored_association(&store, "storage-one", "sandbox-one", 1);
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-one"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-one",
+            )))
             .expect("initialize the unused retained Volume fixture");
         (coordinator, sources, sdk)
     }
@@ -1445,50 +1443,95 @@ impl LabStop {
 
     async fn stop(&mut self, seconds: u64) -> StopObservation {
         let mut session = crate::boundary_tests::create_receipt_witness_tests::session_with_store(
-            &self.host, self.receipts.clone(),
+            &self.host,
+            self.receipts.clone(),
         );
         // The stock Create may still be pending. Publish its exact physical identity for
         // recovery without claiming a Running bridge or using the provider name as an id.
+        use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
         use crate::exec_core::Clock;
         use crate::exec_core::{
             AttemptResidue, AttemptReturns, PublicationProposal, SandboxFacts, SandboxStorageTuple,
         };
-        use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
         let spec = crate::contract::parse_sandbox_spec(&self.object["spec"]).unwrap();
-        let (create, _) = crate::boundary_tests::create_receipt_witness_tests::admit(&mut session, HostDesiredObject {
-            id: self.object["id"].as_str().unwrap().into(), kind: HostObjectKind::Sandbox,
-            want: HostObjectWant::Run, spec: self.object["spec"].clone(),
-        });
+        let (create, _) = crate::boundary_tests::create_receipt_witness_tests::admit(
+            &mut session,
+            HostDesiredObject {
+                id: self.object["id"].as_str().unwrap().into(),
+                kind: HostObjectKind::Sandbox,
+                want: HostObjectWant::Run,
+                spec: self.object["spec"].clone(),
+            },
+        );
         let native = self.host.fixture_native_id(&spec.incarnation_id);
         let facts = SandboxFacts {
-            incarnation_id: spec.incarnation_id, sandbox_id: spec.sandbox_id.clone(),
+            incarnation_id: spec.incarnation_id,
+            sandbox_id: spec.sandbox_id.clone(),
             sandbox_binding_ref: spec.sandbox_binding_ref,
             sandbox_integration_binding_ref: spec.sandbox_integration_binding_ref,
-            origin_physical_epoch: spec.origin_physical_epoch, native_id: Some(native.clone()),
+            origin_physical_epoch: spec.origin_physical_epoch,
+            native_id: Some(native.clone()),
             storage: SandboxStorageTuple {
-                storage_ref: spec.storage.storage_ref, scope_digest: spec.storage.scope_digest,
+                storage_ref: spec.storage.storage_ref,
+                scope_digest: spec.storage.scope_digest,
                 attachment_generation: spec.storage.attachment_generation,
                 layout_digest: spec.storage.layout_digest,
             },
-            credential_view_custody: None, bridge_open: false, static_provider_names: Vec::new(),
-            standing_services: Vec::new(), cleanup_facts: None,
+            credential_view_custody: None,
+            bridge_open: false,
+            static_provider_names: Vec::new(),
+            standing_services: Vec::new(),
+            cleanup_facts: None,
         };
-        session.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
-            sandbox_id: spec.sandbox_id.clone(), facts, carrier: None,
-        }, session.clock.now());
-        assert_eq!(session.control.sandbox_facts(&spec.sandbox_id).unwrap().native_id, Some(native));
-        session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(create.key, ExecutorOutcome::Unknown {
-                what: "historical Create".into(), inspection: "required".into(), detail: None,
-            }, AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
+        session.control.publish(
+            create.key.clone(),
+            PublicationProposal::NewSandboxFacts {
+                sandbox_id: spec.sandbox_id.clone(),
+                facts,
+                carrier: None,
+            },
+            session.clock.now(),
+        );
+        assert_eq!(
+            session
+                .control
+                .sandbox_facts(&spec.sandbox_id)
+                .unwrap()
+                .native_id,
+            Some(native)
+        );
+        session.control.step(
+            crate::exec_core::ControlEvent::AttemptExited(
+                crate::exec_core::AttemptExitNotice::for_unit_test(
+                    create.key,
+                    ExecutorOutcome::Unknown {
+                        what: "historical Create".into(),
+                        inspection: "required".into(),
+                        detail: None,
+                    },
+                    AttemptReturns::default(),
+                    AttemptResidue::Present,
+                    None,
+                ),
+            ),
+            session.clock.now(),
+        );
         tokio::time::timeout(
             Duration::from_secs(seconds),
-            crate::boundary_tests::create_receipt_witness_tests::historical_stop(&mut session, &self.object),
-        ).await.expect("physical Stop deadline")
+            crate::boundary_tests::create_receipt_witness_tests::historical_stop(
+                &mut session,
+                &self.object,
+            ),
+        )
+        .await
+        .expect("physical Stop deadline")
     }
 }
 
 fn exact(outcome: &StopObservation) -> bool {
-    let StopObservation::Absent(proof) = outcome else { return false };
+    let StopObservation::Absent(proof) = outcome else {
+        return false;
+    };
     matches!(proof, crate::contract::HostObjectAbsenceProof::ExactStop {
         incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
     } if incarnation_id == VECTOR_SBXI && origin_physical_epoch == observing_physical_epoch)

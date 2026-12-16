@@ -1,17 +1,17 @@
 //! Real Node native HTTPS/HTTP2 admission and durable readiness regression.
 
+use crate::contract::{NANOHOST_TRANSPORT_REVISION, NANOHOST_TRANSPORT_REVISION_HEADER};
+use crate::exec_core::{CredentialSelectionContext, CredentialSlot};
 use crate::session::*;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
 use bytes::Bytes;
 use http::Response;
 use rustls::ClientConnection;
 use rustls::pki_types::ServerName;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use crate::contract::{NANOHOST_TRANSPORT_REVISION, NANOHOST_TRANSPORT_REVISION_HEADER};
-use crate::exec_core::{CredentialSelectionContext, CredentialSlot};
 
 fn test_startup_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + std::time::Duration::from_secs(120)

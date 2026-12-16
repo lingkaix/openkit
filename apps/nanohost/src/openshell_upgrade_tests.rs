@@ -29,11 +29,10 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-use crate::contract::{supervisor_image, version};
 use crate::contract::SANDBOX_INTEGRATION_TARGET;
+use crate::contract::{supervisor_image, version};
 use crate::epoch_runtime::{
-    FORWARD_FRAME_CHANNEL_CAPACITY, TcpForwardByteStream,
-    serve_sandbox_http2,
+    FORWARD_FRAME_CHANNEL_CAPACITY, TcpForwardByteStream, serve_sandbox_http2,
 };
 
 const LIVE_FLAG: &str = "OPENKIT_OPENSHELL_UPGRADE_LIVE";

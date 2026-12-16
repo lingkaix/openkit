@@ -23,9 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::exec_core::{CredentialSelectionContext, CredentialSlot};
 use crate::observe::test_support::{Fixture, inspect_at};
 use crate::observe::{Failure, InspectionServer, InspectionState};
-use crate::session::{
-    CredentialPresentationOutcome, OuterSessionFailure, run_outer_session,
-};
+use crate::session::{CredentialPresentationOutcome, OuterSessionFailure, run_outer_session};
 
 const NONCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EPOCH: &str = "hepoch_019af584-0001-7abc-8123-456789abcdef";
@@ -169,8 +167,8 @@ fn native_session(
 // Round 2: read the same binding both directly and through the real local
 // inspection server while the physical end detector is still parked.
 async fn inspect_at_physical_end(step: Option<u8>) {
-    use crate::exec_core::test_points as points;
     use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
+    use crate::exec_core::test_points as points;
 
     if run_in_child() {
         return;
@@ -180,14 +178,19 @@ async fn inspect_at_physical_end(step: Option<u8>) {
     let state = InspectionState::new(EPOCH.to_owned(), host.gateway.id()).unwrap();
     let _entry = InspectionServer::start_fixture(state.clone(), host.fixture()).unwrap();
     let mut first = native_session(state.clone(), 41, None);
-    tokio::time::timeout(limit, &mut first.readiness_seen).await.unwrap().unwrap();
+    tokio::time::timeout(limit, &mut first.readiness_seen)
+        .await
+        .unwrap()
+        .unwrap();
     unavailable(
         &inspect_at(NONCE, &host.endpoint, uid()).await.unwrap(),
         "connection-unavailable",
     );
     first.finish_ack.take().unwrap().send(()).unwrap();
     let (generation, sender) = tokio::time::timeout(limit, &mut first.dispatch_seen)
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(generation, 41);
     let live = inspect_at(NONCE, &host.endpoint, uid()).await.unwrap();
     assert_eq!(live["outcome"], "observed");
@@ -199,17 +202,23 @@ async fn inspect_at_physical_end(step: Option<u8>) {
     first.server.abort();
     let _ = (&mut first.server).await;
     if let Some((_, pause)) = &gate {
-        tokio::time::timeout(limit, pause.wait_arrived()).await.expect("physical end step");
+        tokio::time::timeout(limit, pause.wait_arrived())
+            .await
+            .expect("physical end step");
     } else {
         tokio::time::timeout(limit, async {
             while points::first_session_end().is_none() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-        }).await.expect("first physical end");
+        })
+        .await
+        .expect("first physical end");
     }
     let snapshot = state.observed_generation();
     let reply = tokio::time::timeout(limit, inspect_at(NONCE, &host.endpoint, uid()))
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     if let Some((_, pause)) = &gate {
         pause.release();
     }
@@ -217,7 +226,10 @@ async fn inspect_at_physical_end(step: Option<u8>) {
         "U3 case=inspection-end step={step:?} snapshot={snapshot:?} outcome={} generation={}",
         reply["outcome"], reply["connectionGeneration"]
     );
-    tokio::time::timeout(limit, &mut first.client).await.unwrap().unwrap()
+    tokio::time::timeout(limit, &mut first.client)
+        .await
+        .unwrap()
+        .unwrap()
         .expect_err("physical close cannot keep the session current");
     drop(sender);
     assert_eq!(snapshot, None);

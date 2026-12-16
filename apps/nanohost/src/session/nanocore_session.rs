@@ -13,7 +13,6 @@
 
 // Owner of NanoCore outer-session network transport, state locks, and clocks.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-
 #![allow(dead_code, clippy::assertions_on_constants)]
 
 use std::future::Future;
@@ -23,9 +22,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::epoch_runtime::MemberFailureSignal;
 #[cfg(test)]
 use crate::exec_core::test_points as cr2;
-use crate::epoch_runtime::MemberFailureSignal;
 use crate::exec_core::{EpochCancelToken, ExecCtx, ExecDeadline};
 #[cfg(test)]
 use crate::exec_core::{OwnerBudget, SystemClock};
@@ -35,10 +34,7 @@ tokio::task_local! {
 }
 
 /// Runs `future` where outer-session admission can observe member fencing.
-pub async fn scope_member_failure<F: Future>(
-    signal: MemberFailureSignal,
-    future: F,
-) -> F::Output {
+pub async fn scope_member_failure<F: Future>(signal: MemberFailureSignal, future: F) -> F::Output {
     MEMBER_FAILURE_WATCH.scope(signal, future).await
 }
 
@@ -61,24 +57,24 @@ async fn member_failure_cancelled() {
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, Method, Request, StatusCode};
 #[cfg(test)]
 use http::Response;
+use http::{HeaderMap, Method, Request, StatusCode};
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::exec_core::{CredentialSelectionContext, CredentialSlot, SlotPairPaths};
-#[cfg(test)]
-use crate::exec_core::SelectedCredential;
-use crate::contract::{MemberFailure, RuntimeEffectKind};
 #[cfg(test)]
 use crate::contract::RouteFamily;
-use crate::epoch_runtime::{OuterRouteProjection, RetainedExportResult};
+use crate::contract::{MemberFailure, RuntimeEffectKind};
 #[cfg(test)]
 use crate::epoch_runtime::send_h2_bytes;
+use crate::epoch_runtime::{OuterRouteProjection, RetainedExportResult};
+#[cfg(test)]
+use crate::exec_core::SelectedCredential;
+use crate::exec_core::{CredentialSelectionContext, CredentialSlot, SlotPairPaths};
 
 /// Per-request capability collection bound, independent of the aggregate DATA reservation.
 const CAPABILITY_BODY_MAX_BYTES: usize = 512 * 1024;
@@ -101,7 +97,6 @@ const SANDBOX_BINDING_HEADER: &str = "x-openkit-sandbox-binding";
 const SANDBOX_INTEGRATION_BINDING_HEADER: &str = "x-openkit-integration-binding";
 const HARNESS_POLL_PATH: &str = "/worker-control/harness/poll";
 const HARNESS_RESULT_PATH: &str = "/worker-control/harness/result";
-
 
 pub struct PolledEffectCommand {
     /// Closed local owner selected by the request path, never by the body.
@@ -1284,7 +1279,6 @@ impl std::fmt::Display for OuterSessionFailure {
     }
 }
 
-
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
 pub fn format_tls_processing_failure(error: &rustls::Error) -> String {
     let cause = match error {
@@ -1395,14 +1389,15 @@ fn diagnostic_queue() -> &'static DiagnosticQueue {
         #[cfg(not(test))]
         let capacity = 64_usize;
         let (tx, rx) = std::sync::mpsc::sync_channel::<String>(capacity);
-        let writer = crate::exec_core::ExecCtx::spawn_epoch_thread("nanohost-diag-writer", move || {
-            for line in rx {
-                #[cfg(test)]
-                crate::exec_core::test_points::record_diagnostic_writer_entry();
-                let _ = writeln!(std::io::stderr().lock(), "{line}");
-            }
-        })
-        .ok();
+        let writer =
+            crate::exec_core::ExecCtx::spawn_epoch_thread("nanohost-diag-writer", move || {
+                for line in rx {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_diagnostic_writer_entry();
+                    let _ = writeln!(std::io::stderr().lock(), "{line}");
+                }
+            })
+            .ok();
         DiagnosticQueue {
             tx,
             dropped: AtomicUsize::new(0),
@@ -1967,10 +1962,8 @@ impl SessionAttempt {
         register_readiness_write: impl FnOnce(readiness_ack::ReadinessWriteSlot) + Send + 'static,
     ) -> Self {
         let attempt_id = NEXT_SESSION_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
-        let liveness = SessionLiveness::new_for_attempt(
-            attempt_id,
-            member_failure.epoch_cancel_token(),
-        );
+        let liveness =
+            SessionLiveness::new_for_attempt(attempt_id, member_failure.epoch_cancel_token());
         let readiness_recorder = readiness_ack::ReadinessAckRecorder::new(
             shared_receipts.clone(),
             liveness.clone(),
@@ -2664,7 +2657,9 @@ where
                 )
             }
         };
-    if !crate::contract::Contract::is_physical_epoch(physical_epoch) || !crate::contract::Contract::hex_id(receipt_store_id) {
+    if !crate::contract::Contract::is_physical_epoch(physical_epoch)
+        || !crate::contract::Contract::hex_id(receipt_store_id)
+    {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
             OuterSessionOperation::None,
@@ -2673,7 +2668,9 @@ where
         )
         .with_reconnect_after(reconnect_after));
     }
-    let inventory = inspection.as_ref().and_then(|state| state.readiness_inventory());
+    let inventory = inspection
+        .as_ref()
+        .and_then(|state| state.readiness_inventory());
     #[cfg(test)]
     let inventory = inventory.or_else(|| {
         Some(crate::observe::ReadinessInventory {
@@ -2743,7 +2740,9 @@ where
     debug_assert_eq!(file_data + control_readiness, 2);
     // The client setting limits remote-initiated streams; OuterRouteTarget's shared permits enforce the outgoing route partition, leaving the two existing serialized effect reservations.
     builder
-        .initial_connection_window_size(crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32)
+        .initial_connection_window_size(
+            crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
+        )
         .initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
         .max_send_buffer_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES)
         .max_concurrent_streams(crate::contract::Contract::OUTER_MAX_CONCURRENT_STREAMS);
@@ -2906,7 +2905,11 @@ where
                 };
                 return Err(failure);
             }
-            if required_header(response.headers(), crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER).ok()
+            if required_header(
+                response.headers(),
+                crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+            )
+            .ok()
                 != Some(crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim())
             {
                 return Err(OuterSessionFailure::terminal(
@@ -3281,22 +3284,17 @@ where
             ))
         }
     };
-    let (
-        generation,
-        sender,
-        admission_request,
-        admission_response,
-        inspection_lifetime,
-    ) = match outcome {
-        Ok(parts) => {
-            scope_guard.completed = true;
-            parts
-        }
-        Err(err) => {
-            scope_guard.fail_with(err.clone());
-            return Err(err);
-        }
-    };
+    let (generation, sender, admission_request, admission_response, inspection_lifetime) =
+        match outcome {
+            Ok(parts) => {
+                scope_guard.completed = true;
+                parts
+            }
+            Err(err) => {
+                scope_guard.fail_with(err.clone());
+                return Err(err);
+            }
+        };
     Ok(EstablishedOuterSession {
         generation,
         sender,
@@ -3341,9 +3339,15 @@ where
     D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
     F: Future<Output = Result<(), OuterSessionFailure>>,
 {
-    let established =
-        establish_outer_session(io, authority, context, presentation, reconnect_after, readiness)
-            .await?;
+    let established = establish_outer_session(
+        io,
+        authority,
+        context,
+        presentation,
+        reconnect_after,
+        readiness,
+    )
+    .await?;
     let generation = established.generation;
     let sender = established.sender.clone();
     let dispatch_fut = dispatch(generation, sender);
@@ -3395,7 +3399,8 @@ async fn poll_effect_command(
     *cursor = index + 1;
     // Keep retries on this generation inside one existing outer recovery interval.
     // The window starts before the original request, and a retry keeps its first-poll fences.
-    let deadline = tokio::time::Instant::now() + crate::contract::Contract::OUTER_SESSION_RECONNECT_DELAY;
+    let deadline =
+        tokio::time::Instant::now() + crate::contract::Contract::OUTER_SESSION_RECONNECT_DELAY;
     let retry_ctx = ExecDeadline::from_std_deadline(deadline.into_std());
     let mut polled = poll_effect_command_once(
         authority,
@@ -3636,15 +3641,18 @@ pub(super) async fn exchange_objects_inner(
             )
         })?;
     let (response, mut request_body) =
-        sender.send_request_if_live(request, false).await.map_err(|_| {
-            OuterSessionFailure::reconnect(
-                OuterSessionStage::Poll,
-                OuterSessionOperation::None,
-                None,
-                "object exchange connection closed",
-                None,
-            )
-        })?;
+        sender
+            .send_request_if_live(request, false)
+            .await
+            .map_err(|_| {
+                OuterSessionFailure::reconnect(
+                    OuterSessionStage::Poll,
+                    OuterSessionOperation::None,
+                    None,
+                    "object exchange connection closed",
+                    None,
+                )
+            })?;
     #[cfg(test)]
     let cr2_key = cr2::cr2_id(&sender.liveness_state);
     #[cfg(test)]
@@ -4384,14 +4392,8 @@ pub async fn upload_transfer_collect_candidate_with_ctx(
     object_id: &str,
     result: &crate::durable_store::WorkspaceCollectDelivery,
 ) -> Result<(), &'static str> {
-    upload_transfer_collect_candidate_inner(
-        ctx.as_deadline(),
-        authority,
-        sender,
-        object_id,
-        result,
-    )
-    .await
+    upload_transfer_collect_candidate_inner(ctx.as_deadline(), authority, sender, object_id, result)
+        .await
 }
 
 /// Streams a workspace collection candidate archive under `POST /api/nanohost/transport/objects/bytes/collect`.
@@ -4508,7 +4510,9 @@ async fn fetch_image_build_input(
     _expected_digest: &str,
     _expected_byte_length: u64,
 ) -> Result<String, &'static str> {
-    panic!("obsolete route /api/nanohost/transport/effects/image.build/input deleted; replaced by /api/nanohost/transport/objects/bytes/build-input")
+    panic!(
+        "obsolete route /api/nanohost/transport/effects/image.build/input deleted; replaced by /api/nanohost/transport/objects/bytes/build-input"
+    )
 }
 
 /// Polls and completely verifies the one raw `reference.import` response.
@@ -5505,8 +5509,6 @@ impl OuterSessionState {
     }
 }
 
-
-
 #[cfg(test)]
 mod fixtures;
 
@@ -5515,13 +5517,13 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-    use crate::exec_core::{CredentialSlot, SelectedCredential};
     use crate::contract::{
         CAPABILITY_IN_FLIGHT_BYTES, CONNECTION_RECEIVE_WINDOW_BYTES, INFERENCE_IN_FLIGHT_BYTES,
         NANOHOST_CONTROL_IN_FLIGHT_BYTES, NANOHOST_TRANSPORT_REVISION,
         NANOHOST_TRANSPORT_REVISION_HEADER, OUTER_MAX_CONCURRENT_STREAMS,
         PER_STREAM_RECEIVE_WINDOW_BYTES, WORKER_CONTROL_IN_FLIGHT_BYTES,
     };
+    use crate::exec_core::{CredentialSlot, SelectedCredential};
 
     const TEST_IMPORT_INCARNATION: &str = "sbxi_018f1234-5678-7abc-8123-456789abcdef";
 
@@ -5804,14 +5806,10 @@ mod tests {
                 format!("sha256:{:x}", Sha256::digest(bytes))
             );
             let mut body = request.into_body();
-            let payload = read_session_fixture_body(
-                &mut connection,
-                &mut body,
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let payload = read_session_fixture_body(&mut connection, &mut body, false)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(payload, bytes);
             if let Some(status) = status {
                 respond
@@ -6194,7 +6192,9 @@ mod tests {
             "NanoHost must own the outer HTTP/2 client runner"
         );
         assert!(source.contains("initial_connection_window_size(crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES"));
-        assert!(source.contains("initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES"));
+        assert!(source.contains(
+            "initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES"
+        ));
         assert!(source.contains("/api/nanohost/transport/session/admit"));
         assert!(source.contains("authorization"));
         assert!(source.contains("send_request"));
@@ -6718,7 +6718,12 @@ mod tests {
             .await
             .expect("outer client handshake");
         tokio::spawn(outer_connection);
-        bind_projection_for_test(&projection, 1, "http://predecessor.test", outer_sender.clone());
+        bind_projection_for_test(
+            &projection,
+            1,
+            "http://predecessor.test",
+            outer_sender.clone(),
+        );
 
         let (nested_client_io, nested_server_io) = tokio::io::duplex(4096);
         let projection_for_route = projection.clone();
@@ -6992,14 +6997,10 @@ mod tests {
                 "/api/nanohost/transport/objects/bytes/import"
             );
             let mut body = request.into_body();
-            let bytes = read_session_fixture_body(
-                &mut connection,
-                &mut body,
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let bytes = read_session_fixture_body(&mut connection, &mut body, false)
+                .await
+                .unwrap()
+                .unwrap();
             let id = "a".repeat(64);
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
@@ -7229,13 +7230,12 @@ mod tests {
                 assert_eq!(admitted, generation);
                 for seq in 1..=count {
                     let snapshot = inventory(admitted, seq as u64, objects.clone());
-                    let (desired, canonical) =
-                        exchange_objects_inner(
-                            "http://nanocore.test",
-                            &SessionSender::for_test(sender.clone()),
-                            &snapshot,
-                        )
-                        .await?;
+                    let (desired, canonical) = exchange_objects_inner(
+                        "http://nanocore.test",
+                        &SessionSender::for_test(sender.clone()),
+                        &snapshot,
+                    )
+                    .await?;
                     assert_eq!(desired.session.connection_generation, generation);
                     assert_eq!(desired.session.physical_epoch, TEST_PHYSICAL_EPOCH);
                     assert_eq!(desired.revision, 1);
@@ -7396,14 +7396,10 @@ mod tests {
                 );
                 assert_eq!(request.headers()["content-type"], "application/json");
                 let mut body = request.into_body();
-                let bytes = read_session_fixture_body(
-                    &mut connection,
-                    &mut body,
-                    false,
-                )
-                .await
-                .unwrap()
-                .expect("complete inventory");
+                let bytes = read_session_fixture_body(&mut connection, &mut body, false)
+                    .await
+                    .unwrap()
+                    .expect("complete inventory");
                 let observed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(
                     observed["session"],
@@ -8159,14 +8155,10 @@ mod tests {
             assert_eq!(request.method(), Method::POST);
             if request.uri().path() == "/api/nanohost/transport/objects/bytes/collect-checks" {
                 let mut body = request.into_body();
-                let bytes = read_session_fixture_body(
-                    &mut connection,
-                    &mut body,
-                    false,
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                let bytes = read_session_fixture_body(&mut connection, &mut body, false)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let request_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 let id = request_body["objectId"].as_str().unwrap();
                 assert_eq!(request_body, serde_json::json!({"objectId":id}));
@@ -8944,14 +8936,10 @@ mod tests {
                 "/api/nanohost/transport/objects/bytes/collect-checks"
             );
             let mut body = request.into_body();
-            let request_bytes = read_session_fixture_body(
-                &mut connection,
-                &mut body,
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let request_bytes = read_session_fixture_body(&mut connection, &mut body, false)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
                 serde_json::json!({"objectId":collect_request_id()})
@@ -9014,9 +9002,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn l2_upload_transfer_collect_candidate_with_ctx_honors_caller_deadline_beyond_120s_cancel_and_epoch() {
-        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
+    async fn l2_upload_transfer_collect_candidate_with_ctx_honors_caller_deadline_beyond_120s_cancel_and_epoch()
+     {
         use crate::exec_core::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
 
         // Case 1: Caller deadline of 180s is NOT clamped to any hidden 120s client timer.
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -9111,8 +9100,8 @@ mod tests {
 
     #[tokio::test]
     async fn l2_connect_verified_session_transport_with_ctx_honors_cancel_and_epoch() {
-        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
         use crate::exec_core::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
 
         let transport = prepare_verified_session_transport(
             "http://127.0.0.1:41999",
@@ -9131,14 +9120,11 @@ mod tests {
             epoch.clone(),
         );
         epoch.invalidate("epoch invalidated");
-        let err = connect_verified_session_transport_with_ctx(
-            "http://127.0.0.1:41999",
-            &transport,
-            &ctx,
-        )
-        .await
-        .err()
-        .expect("epoch-invalidated ExecCtx must fail connect before touching TCP");
+        let err =
+            connect_verified_session_transport_with_ctx("http://127.0.0.1:41999", &transport, &ctx)
+                .await
+                .err()
+                .expect("epoch-invalidated ExecCtx must fail connect before touching TCP");
         assert_eq!(err, "nanohost NanoCore rendezvous timed out");
     }
 }

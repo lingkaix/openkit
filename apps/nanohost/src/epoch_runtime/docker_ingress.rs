@@ -24,9 +24,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::{net::UnixStream, task::JoinHandle};
 
-use crate::exec_core::{Clock, EpochCancelToken, ExecCtx, ExecDeadline};
 #[cfg(test)]
 use crate::exec_core::OwnerBudget;
+use crate::exec_core::{Clock, EpochCancelToken, ExecCtx, ExecDeadline};
 const STARTUP_OWNER: &str = "gateway-bootstrap";
 const OBSERVATION_BOUND: Duration = Duration::from_secs(100);
 const CREATE_BOUND: usize = 2 * 1024 * 1024;
@@ -171,10 +171,7 @@ impl DockerIngressHandle {
     }
 
     /// Reads the original closed gate without changing any live admission.
-    pub fn closed_mutations(
-        &self,
-        name: &str,
-    ) -> Result<Option<BTreeSet<String>>, &'static str> {
+    pub fn closed_mutations(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
         let state = self
             .state
             .lock()
@@ -499,7 +496,11 @@ impl Mutation {
                     if !shared.active.contains(STARTUP_OWNER) || shared.owners.contains_key(name) {
                         return None;
                     }
-                    if shared.observation_deadline(Some(STARTUP_OWNER)).check().is_err() {
+                    if shared
+                        .observation_deadline(Some(STARTUP_OWNER))
+                        .check()
+                        .is_err()
+                    {
                         return None;
                     }
                     shared.owners.insert(
@@ -619,9 +620,7 @@ impl Mutation {
                         shared.volume_owners.remove(&name);
                     }
                 }
-                if reserved_native
-                    && let Some(entry) = shared.entries.get_mut(&owner)
-                {
+                if reserved_native && let Some(entry) = shared.entries.get_mut(&owner) {
                     entry.native_pending.remove(&token);
                     if !entry.native_committed
                         && !entry.native_uncertain
@@ -780,9 +779,7 @@ async fn relay_inner(
         }
     };
     let observation_deadline = {
-        let guard = state
-            .lock()
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let guard = state.lock().map_err(|_| StatusCode::BAD_GATEWAY)?;
         guard.observation_deadline(mutation.as_ref().map(|m| m.owner.as_str()))
     };
     if observation_deadline.check().is_err() {
@@ -807,7 +804,10 @@ async fn relay_inner(
         let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("docker_ingress_http1", connection);
+        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+            "docker_ingress_http1",
+            connection,
+        );
         // H-P4: forward boundary is the first possible send; recheck immediately before send_request.
         if deadline_for_dispatch.check().is_err() {
             return Err(StatusCode::GATEWAY_TIMEOUT);
@@ -854,9 +854,9 @@ async fn relay_inner(
         "docker_ingress_dispatch",
         async move { observation_deadline.run_cancellable(dispatch).await },
     )
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    .await
+    .map_err(|_| StatusCode::BAD_GATEWAY)?
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
 }
 
 fn labeled_native(input: &Value) -> Option<&str> {
@@ -1127,8 +1127,8 @@ mod tests {
 
     #[tokio::test]
     async fn l2_docker_ingress_exec_ctx_aborts_on_deadline_and_epoch_invalidation() {
-        use crate::exec_core::{AttemptCancelHandle, ManualClock};
         use crate::exec_core::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, ManualClock};
 
         let suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

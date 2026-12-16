@@ -63,4 +63,3 @@ pub trait EnvironmentProvider {
 
     async fn report_inventory(&self) -> Result<ProviderInventory<Self::Sandbox>, EpochFault>;
 }
-

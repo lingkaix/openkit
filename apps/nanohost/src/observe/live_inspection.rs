@@ -388,28 +388,29 @@ impl InspectionServer {
         let task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
             "live-inspection-server",
             async move {
-            let slots = Arc::new(Semaphore::new(4));
-            let mut exchanges = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let Ok((stream,_)) = accepted else { break; };
-                        let state = Arc::clone(&observed);
-                        let sources = sources.clone();
-                        let slots = Arc::clone(&slots);
-                        crate::exec_core::AttemptRuntime::spawn_in_join_set(&mut exchanges, async move {
-                            let deadline = Instant::now() + SERVER_LIMIT;
-                            let _ = crate::exec_core::ExecDeadline::from_std_deadline(deadline)
-                                .run_cancellable(
-                                    exchange(stream, state, sources, slots, uid, deadline),
-                                )
-                                .await;
-                        });
+                let slots = Arc::new(Semaphore::new(4));
+                let mut exchanges = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let Ok((stream,_)) = accepted else { break; };
+                            let state = Arc::clone(&observed);
+                            let sources = sources.clone();
+                            let slots = Arc::clone(&slots);
+                            crate::exec_core::AttemptRuntime::spawn_in_join_set(&mut exchanges, async move {
+                                let deadline = Instant::now() + SERVER_LIMIT;
+                                let _ = crate::exec_core::ExecDeadline::from_std_deadline(deadline)
+                                    .run_cancellable(
+                                        exchange(stream, state, sources, slots, uid, deadline),
+                                    )
+                                    .await;
+                            });
+                        }
+                        _ = exchanges.join_next(), if !exchanges.is_empty() => {}
                     }
-                    _ = exchanges.join_next(), if !exchanges.is_empty() => {}
                 }
-            }
-        });
+            },
+        );
         Ok(Self {
             state,
             task: task.abort_handle(),
@@ -450,10 +451,13 @@ async fn exchange(
     };
     let producer = Arc::clone(&state);
     let requested = nonce.clone();
-    let measured = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("live-inspection-measure", move || {
-        let _occupied = slot;
-        measure(&producer, &sources, &requested, deadline)
-    })
+    let measured = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+        "live-inspection-measure",
+        move || {
+            let _occupied = slot;
+            measure(&producer, &sources, &requested, deadline)
+        },
+    )
     .await
     .map_err(|_| Failure::MeasurementUnavailable)?;
     match measured {

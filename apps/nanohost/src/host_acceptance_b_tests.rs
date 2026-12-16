@@ -1,18 +1,18 @@
 //! Host re-cut, half B. D2–D8 and Delta 1 O2. Synthetic input, local peers and real workers.
 #![cfg(target_os = "linux")]
 
+use crate::SessionControlLoop;
 use crate::boundary_tests::create_receipt_witness_tests::{
     admit, next_exit, open_session, resident, sandbox_object, withdraw,
 };
+use crate::boundary_tests::release_recut_tests::Dispatch;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
+use crate::contract::{FailureResidue, HostDesiredObject, HostObjectKind, HostObjectWant};
+use crate::durable_store::{PersistentVolumeStore, tests::stored_layout};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlAction;
 use crate::exec_core::ExecutorOutcome;
-use crate::boundary_tests::release_recut_tests::Dispatch;
-use crate::contract::{FailureResidue, HostDesiredObject, HostObjectKind, HostObjectWant};
-use crate::durable_store::{PersistentVolumeStore, tests::stored_layout};
-use crate::boundary_tests::session_test_peer::FixtureRoot;
-use crate::SessionControlLoop;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -31,13 +31,23 @@ fn root(name: &str) -> FixtureRoot {
 fn create_case(
     name: &str,
     matching_layout: bool,
-) -> (FixtureRoot, EpochCoordinator, SessionControlLoop, HostDesiredObject) {
+) -> (
+    FixtureRoot,
+    EpochCoordinator,
+    SessionControlLoop,
+    HostDesiredObject,
+) {
     let dir = root(name);
     let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
     let mut session = open_session(&dir.0, &dir.0.join("receipts"), &host);
     let layout = stored_layout();
-    let fixtures: Vec<Value> = serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
-    let mut input = fixtures.iter().find(|f| f["kind"] == "sandbox.create").unwrap()["command"].clone();
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+    let mut input = fixtures
+        .iter()
+        .find(|f| f["kind"] == "sandbox.create")
+        .unwrap()["command"]
+        .clone();
     input.as_object_mut().unwrap().remove("requestId");
     input["storage"] = json!({
         "storageRef":"volume-new", "attachmentGeneration":1,
@@ -51,12 +61,20 @@ fn create_case(
     (dir, host, session, object)
 }
 
-fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt {
+fn launch(
+    session: &mut SessionControlLoop,
+    object: HostDesiredObject,
+) -> crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt {
     let (grant, loans) = admit(session, object);
-    let observed = crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt::from(&grant);
-    session.apply_control_actions(
-        vec![ControlAction::SpawnAttempt { grant, loans }], None, None,
-    ).unwrap();
+    let observed =
+        crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt::from(&grant);
+    session
+        .apply_control_actions(
+            vec![ControlAction::SpawnAttempt { grant, loans }],
+            None,
+            None,
+        )
+        .unwrap();
     observed
 }
 
@@ -68,14 +86,27 @@ async fn create_refuses_wrong_storage_target_before_admission() {
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let before = fs::read_dir(dir.0.join("volumes")).unwrap().count();
     let now = session.clock.now();
-    let actions = crate::boundary_tests::create_receipt_witness_tests::desired(&mut session, object, now);
-    if actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })) {
+    let actions =
+        crate::boundary_tests::create_receipt_witness_tests::desired(&mut session, object, now);
+    if actions
+        .iter()
+        .any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+    {
         session.apply_control_actions(actions, None, None).unwrap();
         let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
         let after = fs::read_dir(dir.0.join("volumes")).unwrap().count();
-        assert_eq!((dir.0.join(format!("receipts/{q}.json")).exists(), after), (false, before),
-            "wrong target created a receipt or changed storage");
-        assert!(matches!(exit.outcome(), ExecutorOutcome::Failed { residue: FailureResidue::None, .. }));
+        assert_eq!(
+            (dir.0.join(format!("receipts/{q}.json")).exists(), after),
+            (false, before),
+            "wrong target created a receipt or changed storage"
+        );
+        assert!(matches!(
+            exit.outcome(),
+            ExecutorOutcome::Failed {
+                residue: FailureResidue::None,
+                ..
+            }
+        ));
     }
 }
 
@@ -111,26 +142,36 @@ async fn withdrawal_during_pre_dispatch_readback_still_settles_create() {
     let (_guard, pause) = crate::exec_core::test_points::arm_after_layout_refusal();
     let event = frame(&mut session, 1, vec![object.clone()]).await;
     let actions = session.control.step(event, session.clock.now());
-    let grant = actions.iter().find_map(|action| match action {
-        ControlAction::SpawnAttempt { grant, .. } => {
-            Some(crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt::from(grant))
-        }
-        _ => None,
-    }).expect("Create grant");
+    let grant = actions
+        .iter()
+        .find_map(|action| match action {
+            ControlAction::SpawnAttempt { grant, .. } => Some(
+                crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt::from(grant),
+            ),
+            _ => None,
+        })
+        .expect("Create grant");
     session.apply_control_actions(actions, None, None).unwrap();
-    timeout(LIMIT, pause.wait_arrived()).await.expect("layout refusal before readback");
+    timeout(LIMIT, pause.wait_arrived())
+        .await
+        .expect("layout refusal before readback");
     assert_eq!(pause.arrived_count(), 1);
     let initial: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
     assert!(initial["outcome"].is_null());
     object.want = HostObjectWant::Absent;
     send(&mut session, 2, vec![object]).await;
-    assert!(grant.ctx.check().is_err(), "cancellation missed the active attempt");
+    assert!(
+        grant.ctx.check().is_err(),
+        "cancellation missed the active attempt"
+    );
     pause.release();
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
     assert_eq!(exit.key(), &grant.key);
     let record: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
-    assert_eq!(record["outcome"]["storageEvidence"]["kind"], "not_touched",
-        "proved layout refusal must settle the original key");
+    assert_eq!(
+        record["outcome"]["storageEvidence"]["kind"], "not_touched",
+        "proved layout refusal must settle the original key"
+    );
     assert_eq!(record["outcome"]["kind"], "effect_failed");
 }
 
@@ -143,10 +184,14 @@ async fn image_exit_waits_for_the_load_process_group() {
     let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
     let tar = dir.0.join("image.tar");
     fs::write(&tar, archive).unwrap();
-    host.image_store_handle().admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1).unwrap();
+    host.image_store_handle()
+        .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
+        .unwrap();
     let gate = tokio::net::UnixListener::bind(dir.0.join("gate")).unwrap();
     let program = dir.0.join("backend");
-    fs::write(&program, r#"#!/usr/bin/python3
+    fs::write(
+        &program,
+        r#"#!/usr/bin/python3
 import os, socket, sys
 if sys.argv[-2:] != ["image", "load"]:
     sys.exit(1)
@@ -160,20 +205,30 @@ with socket.socket(socket.AF_UNIX) as conn:
             pass
         os._exit(0)
 sys.exit(1)
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     host.fixture_image_probe(program);
     let mut session = open_session(&dir.0, &dir.0.join("receipts"), &host);
-    let grant = launch(&mut session, HostDesiredObject {
-        id: "b6".repeat(32), kind: HostObjectKind::Image, want: HostObjectWant::Run,
-        spec: json!({"operation":"acquire", "imageReference":digest}),
-    });
+    let grant = launch(
+        &mut session,
+        HostDesiredObject {
+            id: "b6".repeat(32),
+            kind: HostObjectKind::Image,
+            want: HostObjectWant::Run,
+            spec: json!({"operation":"acquire", "imageReference":digest}),
+        },
+    );
     let (mut conn, _) = timeout(LIMIT, gate.accept()).await.unwrap().unwrap();
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
     assert_eq!(exit.key(), &grant.key);
     let eof = timeout(Duration::from_millis(200), conn.read(&mut [0])).await;
     drop(conn);
-    assert!(matches!(eof, Ok(Ok(0))), "load descendant still holds the socket after AttemptExited");
+    assert!(
+        matches!(eof, Ok(Ok(0))),
+        "load descendant still holds the socket after AttemptExited"
+    );
 }
 
 // Same Gateway wire format as the T12 transfer witnesses.
@@ -244,11 +299,14 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
                 "GetSandboxConfig" => config_response(),
                 "ListSandboxProviders" => grpc_frame(Vec::new()),
                 _ => {
-                    let _ = reply.send_response(headers.header("grpc-status", "14").body(()).unwrap(), true);
+                    let _ = reply
+                        .send_response(headers.header("grpc-status", "14").body(()).unwrap(), true);
                     continue;
                 }
             };
-            let mut send = reply.send_response(headers.body(()).unwrap(), false).unwrap();
+            let mut send = reply
+                .send_response(headers.body(()).unwrap(), false)
+                .unwrap();
             send.send_data(frame, false).unwrap();
             let mut trailers = http::HeaderMap::new();
             trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
@@ -256,14 +314,22 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
         }
     });
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-        .unwrap().connect().await.unwrap();
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
     host.fixture_gateway(openshell_sdk::OpenShellClient::from_parts(
-        channel, openshell_sdk::EdgeAuthInterceptor::noop(),
+        channel,
+        openshell_sdk::EdgeAuthInterceptor::noop(),
     ));
     let mut session = open_session(&dir.0, &dir.0.join("receipts"), &host);
     resident(&mut session, "native-id".into());
     let data = b"synthetic-import";
-    let slot = if provider { "runtime-credential" } else { "turn-inputs" };
+    let slot = if provider {
+        "runtime-credential"
+    } else {
+        "turn-inputs"
+    };
     let digest = format!("sha256:{:x}", Sha256::digest(data));
     let mut spec = json!({
         "operation":"import","incarnationId":ID,"sandboxId":ID,
@@ -287,15 +353,31 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
     let driver = tokio::spawn(connection);
     let sender = crate::epoch_runtime::SessionSender::for_test(sender);
     let (grant, loans) = admit(&mut session, object.clone());
-    session.apply_control_actions(vec![ControlAction::SpawnAttempt { grant, loans }],
-        Some("http://core:80"), Some(&sender)).unwrap();
+    session
+        .apply_control_actions(
+            vec![ControlAction::SpawnAttempt { grant, loans }],
+            Some("http://core:80"),
+            Some(&sender),
+        )
+        .unwrap();
     let mut server = h2::server::handshake(server).await.unwrap();
     let (request, mut respond) = server.accept().await.unwrap().unwrap();
-    let core = tokio::spawn(async move { let _ = server.accept().await; });
-    assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/import");
+    let core = tokio::spawn(async move {
+        let _ = server.accept().await;
+    });
+    assert_eq!(
+        request.uri().path(),
+        "/api/nanohost/transport/objects/bytes/import"
+    );
     let mut request = request.into_body();
-    while let Some(chunk) = request.data().await { chunk.unwrap(); }
-    let mut body = if provider { serde_json::to_vec(&intent()).unwrap() } else { Vec::new() };
+    while let Some(chunk) = request.data().await {
+        chunk.unwrap();
+    }
+    let mut body = if provider {
+        serde_json::to_vec(&intent()).unwrap()
+    } else {
+        Vec::new()
+    };
     let mut headers = http::Response::builder();
     if provider {
         headers = headers.header("x-openkit-provider-binding-bytes", body.len());
@@ -314,17 +396,30 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
         .header("x-openkit-executable", "false")
         .header("x-openkit-sha256", digest)
         .header("x-openkit-byte-length", data.len())
-        .body(()).unwrap();
-    respond.send_response(headers, false).unwrap().send_data(Bytes::from(body), true).unwrap();
+        .body(())
+        .unwrap();
+    respond
+        .send_response(headers, false)
+        .unwrap()
+        .send_data(Bytes::from(body), true)
+        .unwrap();
     let exit = next_exit(&mut session).await;
-    let outcome = crate::boundary_tests::create_receipt_witness_tests::effect_result(exit.outcome());
+    let outcome =
+        crate::boundary_tests::create_receipt_witness_tests::effect_result(exit.outcome());
     let _ = session.handle_attempt_exit(exit, None, None);
     let mut calls = Vec::new();
-    while let Ok(method) = rx.try_recv() { calls.push(method); }
+    while let Ok(method) = rx.try_recv() {
+        calls.push(method);
+    }
     gateway.abort();
     driver.abort();
     core.abort();
-    (calls, outcome, session.control.provider_material_count(ID), session.control.is_epoch_healthy())
+    (
+        calls,
+        outcome,
+        session.control.provider_material_count(ID),
+        session.control.is_epoch_healthy(),
+    )
 }
 
 fn grpc_frame(payload: Vec<u8>) -> Bytes {
@@ -346,19 +441,37 @@ fn intent() -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_refuses_bytes_that_disagree_with_the_admitted_digest() {
-    let (calls, outcome, _, _) = timeout(LIMIT, import_case(ImportCase::WrongDigest)).await.unwrap();
-    assert!(!calls.iter().any(|m| m == "ExecSandboxInteractive"),
-        "body matched its own stream headers but not the admitted digest, calls = {calls:?}");
-    assert!(matches!(outcome, ExecutorOutcome::Failed { residue: FailureResidue::None, .. }));
+    let (calls, outcome, _, _) = timeout(LIMIT, import_case(ImportCase::WrongDigest))
+        .await
+        .unwrap();
+    assert!(
+        !calls.iter().any(|m| m == "ExecSandboxInteractive"),
+        "body matched its own stream headers but not the admitted digest, calls = {calls:?}"
+    );
+    assert!(matches!(
+        outcome,
+        ExecutorOutcome::Failed {
+            residue: FailureResidue::None,
+            ..
+        }
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_policy_refusal_keeps_no_material() {
-    let (calls, outcome, retained, healthy) = timeout(LIMIT, import_case(ImportCase::Refused)).await.unwrap();
+    let (calls, outcome, retained, healthy) = timeout(LIMIT, import_case(ImportCase::Refused))
+        .await
+        .unwrap();
     assert_eq!(calls, ["GetSandbox", "Health", "GetSandboxConfig"]);
     assert_eq!(retained, 0, "preflight refused before any provider write");
     assert!(healthy);
-    assert!(matches!(outcome, ExecutorOutcome::Failed { residue: FailureResidue::None, .. }));
+    assert!(matches!(
+        outcome,
+        ExecutorOutcome::Failed {
+            residue: FailureResidue::None,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -368,45 +481,79 @@ async fn stop_receives_native_id_when_withdrawal_wins_publication() {
     let (dir, _host, mut session, object) = create_case("late", true);
     let name = crate::contract::sandbox_name(ID).unwrap();
     crate::durable_store::tests::stored_association(
-        &session.sandbox_deps.persistent_volumes, "volume-new", &name, 1,
+        &session.sandbox_deps.persistent_volumes,
+        "volume-new",
+        &name,
+        1,
     );
     let (client, gateway) = crate::epoch_runtime::tests::create_gateway_fixture_for(
-        "ready-collection", &name, Some((ID, EPOCH)),
-    ).await;
+        "ready-collection",
+        &name,
+        Some((ID, EPOCH)),
+    )
+    .await;
     session.sandbox_deps.client.fixture_client(client);
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let grant = launch(&mut session, object);
-    let msg = timeout(LIMIT, session.owner_rx.recv()).await.unwrap().unwrap();
+    let msg = timeout(LIMIT, session.owner_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(&msg, ControlPublicationMsg::Publish {
         proposal: PublicationProposal::NewSandboxFacts { facts, .. }, ..
     } if facts.native_id.as_deref() == Some("native-id")));
-    let record: Value = serde_json::from_slice(&fs::read(dir.0.join(format!("receipts/{q}.json"))).unwrap()).unwrap();
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.0.join(format!("receipts/{q}.json"))).unwrap())
+            .unwrap();
     assert_eq!(record["outcome"]["kind"], "created");
-    withdraw(&mut session, &grant, Dispatch::CancelAttempt {
-        id: grant.key.object_id.clone(), kind: grant.kind,
-    });
+    withdraw(
+        &mut session,
+        &grant,
+        Dispatch::CancelAttempt {
+            id: grant.key.object_id.clone(),
+            kind: grant.kind,
+        },
+    );
     let _ = session.handle_owner_msg(msg, None, None);
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
     assert_eq!(exit.key(), &grant.key);
-    let actions = session.control.step(crate::exec_core::ControlEvent::AttemptExited(exit), session.clock.now());
+    let actions = session.control.step(
+        crate::exec_core::ControlEvent::AttemptExited(exit),
+        session.clock.now(),
+    );
     gateway.peer.abort();
-    let stop = actions.into_iter().find_map(|action| match action {
-        ControlAction::SpawnAttempt { grant, .. } if grant.op == crate::exec_core::AttemptOp::StopObject => Some(grant),
-        _ => None,
-    }).expect("withdrawn Create must enter Stop");
-    assert_eq!(stop.sandbox_facts.and_then(|f| f.native_id).as_deref(), Some("native-id"),
-        "late Create evidence was lost before Stop");
+    let stop = actions
+        .into_iter()
+        .find_map(|action| match action {
+            ControlAction::SpawnAttempt { grant, .. }
+                if grant.op == crate::exec_core::AttemptOp::StopObject =>
+            {
+                Some(grant)
+            }
+            _ => None,
+        })
+        .expect("withdrawn Create must enter Stop");
+    assert_eq!(
+        stop.sandbox_facts.and_then(|f| f.native_id).as_deref(),
+        Some("native-id"),
+        "late Create evidence was lost before Stop"
+    );
 }
 
 #[test]
 fn settled_stop_readback_does_not_queue_behind_attempt_work() {
     use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
-    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
-        .build().unwrap().block_on(async {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
             let (_dir, _host, mut session, object) = create_case("replay", true);
             let key = ReceiptKey::Stop {
                 delete_request_id: object.spec["deleteRequestId"].as_str().unwrap().into(),
-                sandbox_id: ID.into(), incarnation_id: ID.into(),
+                sandbox_id: ID.into(),
+                incarnation_id: ID.into(),
             };
             let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -415,17 +562,39 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 let _ = wait.recv_timeout(LIMIT);
             });
             ready.await.unwrap();
-            let (grant, loans) = crate::boundary_tests::create_receipt_witness_tests::grant_stop(&mut session, Dispatch::StopObject {
-                id: object.id, kind: object.kind, spec: object.spec, attempt: 2, deadline_ms: 120_000,
-            });
+            let (grant, loans) = crate::boundary_tests::create_receipt_witness_tests::grant_stop(
+                &mut session,
+                Dispatch::StopObject {
+                    id: object.id,
+                    kind: object.kind,
+                    spec: object.spec,
+                    attempt: 2,
+                    deadline_ms: 120_000,
+                },
+            );
             // Make the proof visible only after the loop has granted Stop.
-            session.shared_receipts.seed_admitted_for_test(&key).unwrap();
-            session.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::StopDeleted {
-                storage_ref: "volume-new".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
-                attachment_generation: 1, outcome_digest: format!("sha256:{}", "c".repeat(64)),
-            }).unwrap();
+            session
+                .shared_receipts
+                .seed_admitted_for_test(&key)
+                .unwrap();
+            session
+                .shared_receipts
+                .seed_settled_for_test(
+                    &key,
+                    GuardedReceiptSettlement::StopDeleted {
+                        storage_ref: "volume-new".into(),
+                        scope_digest: format!("sha256:{}", "b".repeat(64)),
+                        attachment_generation: 1,
+                        outcome_digest: format!("sha256:{}", "c".repeat(64)),
+                    },
+                )
+                .unwrap();
             let spawn = ControlAction::SpawnAttempt { grant, loans };
-            assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());
+            assert!(
+                session
+                    .apply_control_actions(vec![spawn], None, None)
+                    .is_ok()
+            );
             let read = timeout(Duration::from_secs(1), next_exit(&mut session)).await;
             drop(release);
             worker.await.unwrap();
@@ -435,37 +604,60 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 Err(_) => timeout(LIMIT, next_exit(&mut session)).await.unwrap(),
             };
             assert!(matches!(exit.outcome(), ExecutorOutcome::Absent { .. }));
-            assert!(independent, "settled Stop replay waited for the attempt pool");
+            assert!(
+                independent,
+                "settled Stop replay waited for the attempt pool"
+            );
         });
 }
 
 // Encode GetSandboxConfigResponse for this fixture's empty network policy.
 fn config_response() -> Bytes {
-    let base = crate::contract::prepare_static_binding(&intent()).unwrap().base_policy;
+    let base = crate::contract::prepare_static_binding(&intent())
+        .unwrap()
+        .base_policy;
     assert!(base.network_policies.is_empty());
     let fs = base.filesystem.unwrap();
     let mut paths = Vec::new();
-    for path in fs.read_only { paths.extend(field(0x12, path.as_bytes())); }
-    for path in fs.read_write { paths.extend(field(0x1a, path.as_bytes())); }
+    for path in fs.read_only {
+        paths.extend(field(0x12, path.as_bytes()));
+    }
+    for path in fs.read_write {
+        paths.extend(field(0x1a, path.as_bytes()));
+    }
     let process = [field(0x0a, b"sandbox"), field(0x12, b"sandbox")].concat();
     let policy = [
-        vec![8, 1], field(0x12, &paths), field(0x1a, &field(0x0a, b"best_effort")),
+        vec![8, 1],
+        field(0x12, &paths),
+        field(0x1a, &field(0x0a, b"best_effort")),
         field(0x22, &process),
-    ].concat();
+    ]
+    .concat();
     grpc_frame([field(0x0a, &policy), vec![0x30, 1]].concat())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unproved_provider_write_fences_epoch() {
-    let (calls, outcome, _, healthy) = timeout(LIMIT, import_case(ImportCase::Unproved)).await.unwrap();
-    assert_eq!(calls.last().map(String::as_str), Some("ImportProviderProfiles"), "{calls:?}");
-    assert!(!healthy, "provider write reached Gateway but its result was not proved");
+    let (calls, outcome, _, healthy) = timeout(LIMIT, import_case(ImportCase::Unproved))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some("ImportProviderProfiles"),
+        "{calls:?}"
+    );
+    assert!(
+        !healthy,
+        "provider write reached Gateway but its result was not proved"
+    );
     assert!(matches!(outcome, ExecutorOutcome::Unknown { .. }));
 }
 
 #[tokio::test]
 async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
-    use crate::exec_core::{AttemptCancelHandle, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
+    use crate::exec_core::{
+        AttemptCancelHandle, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock,
+    };
     use std::sync::Arc;
     let dir = root("ingress");
     let gate = dir.0.join("gateway.sock");
@@ -475,13 +667,24 @@ async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
     let clock = Arc::new(SystemClock::new());
     let epoch = EpochCancelToken::new();
     let ingress = crate::epoch_runtime::DockerIngress::start_with_ctx(
-        &gate, &path, clock.clone(), epoch.clone(), None,
-    ).unwrap();
+        &gate,
+        &path,
+        clock.clone(),
+        epoch.clone(),
+        None,
+    )
+    .unwrap();
     ingress.finish_startup().unwrap();
     let handle = ingress.handle();
     let cancel = AttemptCancelHandle::new();
-    let ctx = ExecCtx::bind(crate::exec_core::AttemptId::for_test(101),
-        OwnerBudget::new(30000, None, None), clock.now(), clock, cancel.clone(), epoch);
+    let ctx = ExecCtx::bind(
+        crate::exec_core::AttemptId::for_test(101),
+        OwnerBudget::new(30000, None, None),
+        clock.now(),
+        clock,
+        cancel.clone(),
+        epoch,
+    );
     handle.admit_with_ctx("nh-test", &ctx).unwrap();
     cancel.cancel();
     let body = json!({
@@ -489,13 +692,30 @@ async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
         "Labels":{"openshell.ai/managed-by":"openshell","openshell.ai/sandbox-id":"native-test",
             "openshell.ai/sandbox-name":"nh-test","openshell.ai/isolation-role":"sandbox"}
     });
-    let client = reqwest::Client::builder().unix_socket(gate).build().unwrap();
-    let result = timeout(LIMIT, client.post("http://localhost/containers/create?name=sbx-test")
-        .body(body.to_string()).send()).await.unwrap().unwrap();
+    let client = reqwest::Client::builder()
+        .unix_socket(gate)
+        .build()
+        .unwrap();
+    let result = timeout(
+        LIMIT,
+        client
+            .post("http://localhost/containers/create?name=sbx-test")
+            .body(body.to_string())
+            .send(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!result.status().is_success());
-    assert_eq!(daemon.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    assert_eq!(handle.close("nh-test").unwrap(), Some(Default::default()),
-        "Stop must not wait for a refused operation that never reached Docker");
+    assert_eq!(
+        daemon.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        handle.close("nh-test").unwrap(),
+        Some(Default::default()),
+        "Stop must not wait for a refused operation that never reached Docker"
+    );
 }
 
 #[tokio::test]

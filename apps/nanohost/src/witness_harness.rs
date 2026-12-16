@@ -6,18 +6,16 @@
 //! and owner step-queue loop delays.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::{Notify, mpsc};
 
-use crate::exec_core::{AttemptExitNotice, AttemptRuntime, LaneConfig, ReapSignal};
-use crate::exec_core::{EpochCancelToken, ExecCtx, ManualClock};
-use crate::exec_core::{
-    ReadbackEvidence, ReceiptKey,
-};
-use crate::exec_core::{AttemptGrant, AttemptKey, HostControl};
 use crate::exec_core::SecretWipeObserver;
+use crate::exec_core::{AttemptExitNotice, AttemptRuntime, LaneConfig, ReapSignal};
+use crate::exec_core::{AttemptGrant, AttemptKey, HostControl};
+use crate::exec_core::{EpochCancelToken, ExecCtx, ManualClock};
+use crate::exec_core::{ReadbackEvidence, ReceiptKey};
 
 /// Synchronized witness pause/resume points mandated by Delta 1.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -131,7 +129,11 @@ impl Default for BarrierController {
 /// Pluggable backend seam for W1..W8 and wedge-probe witnesses.
 pub(crate) trait WitnessBackend: Send + Sync {
     /// Executes one backend operation bounded by `&ExecCtx` under the given `AttemptGrant`.
-    fn execute_attempt(&self, grant: &AttemptGrant, ctx: &ExecCtx) -> Result<serde_json::Value, String>;
+    fn execute_attempt(
+        &self,
+        grant: &AttemptGrant,
+        ctx: &ExecCtx,
+    ) -> Result<serde_json::Value, String>;
 }
 
 /// Read-only observation of records from the production writer.
@@ -332,18 +334,15 @@ mod tests {
 
     struct EmptyRecords;
     impl WitnessReceiptIo for EmptyRecords {
-        fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry> {Vec::new()}
+        fn snapshot_receipts(&self) -> Vec<ReceiptTraceEntry> {
+            Vec::new()
+        }
     }
 
     #[tokio::test]
     async fn harness_pause_resume_barriers_and_independent_observations_work() {
         let clock = Arc::new(ManualClock::new(0));
-        let mut harness = Harness::new(
-            clock,
-            NoopBackend,
-            EmptyRecords,
-            LaneConfig::new(2, 1),
-        );
+        let mut harness = Harness::new(clock, NoopBackend, EmptyRecords, LaneConfig::new(2, 1));
         harness.pause(BarrierPoint::FirstReceiptSync);
         let barriers = harness.barriers();
         let worker = tokio::spawn(async move {
@@ -358,7 +357,10 @@ mod tests {
         harness.record_loop_delay_us(1_500);
         harness.record_loop_delay_us(3_200);
         let obs = harness.observe();
-        assert_eq!(obs.barrier_hits.get(&BarrierPoint::FirstReceiptSync), Some(&1));
+        assert_eq!(
+            obs.barrier_hits.get(&BarrierPoint::FirstReceiptSync),
+            Some(&1)
+        );
         assert!(obs.p99_loop_delay_ms() < 20.0);
 
         harness.resume(BarrierPoint::FirstReceiptSync);

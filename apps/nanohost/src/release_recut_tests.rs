@@ -5,23 +5,23 @@
 #[path = "effect_gate_witness_tests.rs"]
 mod effect_gate_witness_tests;
 
-use crate::exec_core::CredentialSelectionContext;
-use crate::epoch_runtime::EpochCoordinator;
-use crate::exec_core::ExecutorOutcome;
+use crate::SessionControlLoop;
+use crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt;
+use crate::boundary_tests::create_receipt_witness_tests::{
+    admit, completion, resident, start, start_stop, test_session, withdraw as cancel_attempt,
+};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
-use crate::SessionControlLoop;
-use crate::boundary_tests::create_receipt_witness_tests::{
-    admit, completion, resident, start, start_stop, test_session, withdraw as cancel_attempt,
-};
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
-use crate::exec_core::{AttemptGrant, ControlEvent, PublicationDecision, PublicationProposal};
-use crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt;
+use crate::exec_core::CredentialSelectionContext;
+use crate::exec_core::ExecutorOutcome;
 use crate::exec_core::ReceiptStore;
-use crate::boundary_tests::session_test_peer::FixtureRoot;
+use crate::exec_core::{AttemptGrant, ControlEvent, PublicationDecision, PublicationProposal};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,17 +39,49 @@ use crate::exec_core::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Dispatch {
-    StartObject { id: String, kind: HostObjectKind, spec: Value, attempt: u64, deadline_ms: u64 },
-    StopObject { id: String, kind: HostObjectKind, spec: Value, attempt: u64, deadline_ms: u64 },
-    CancelAttempt { id: String, kind: HostObjectKind },
+    StartObject {
+        id: String,
+        kind: HostObjectKind,
+        spec: Value,
+        attempt: u64,
+        deadline_ms: u64,
+    },
+    StopObject {
+        id: String,
+        kind: HostObjectKind,
+        spec: Value,
+        attempt: u64,
+        deadline_ms: u64,
+    },
+    CancelAttempt {
+        id: String,
+        kind: HostObjectKind,
+    },
 }
 
 #[derive(Debug)]
 pub(crate) enum Observation {
-    DesiredReceived { desired: HostDesiredSet, canonical_bytes: String },
-    ExecutorFinished { id: String, attempt: u64, outcome: ExecutorOutcome },
-    ExecutorRunning { id: String, attempt: u64, facts: Value },
-    StandingHealthLost { id: String, attempt: u64, what: String, inspection: String, detail: Option<Value> },
+    DesiredReceived {
+        desired: HostDesiredSet,
+        canonical_bytes: String,
+    },
+    ExecutorFinished {
+        id: String,
+        attempt: u64,
+        outcome: ExecutorOutcome,
+    },
+    ExecutorRunning {
+        id: String,
+        attempt: u64,
+        facts: Value,
+    },
+    StandingHealthLost {
+        id: String,
+        attempt: u64,
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    },
     Tick,
 }
 
@@ -62,57 +94,114 @@ struct Scenario {
 fn connected() -> Scenario {
     let clock = Arc::new(ManualClock::new(0));
     let mut control = HostControl::new(1, clock.clone(), EpochCancelToken::new());
-    control.step(ControlEvent::SessionConnected {
-        physical_epoch: EPOCH.into(), connection_generation: 1, receipt_store_id: "ab".repeat(32),
-    }, clock.now());
+    control.step(
+        ControlEvent::SessionConnected {
+            physical_epoch: EPOCH.into(),
+            connection_generation: 1,
+            receipt_store_id: "ab".repeat(32),
+        },
+        clock.now(),
+    );
     control.step(ControlEvent::ReadinessUpdated { ready: true }, clock.now());
     control.note_exchange_sent(0);
-    Scenario { control, clock, grants: Vec::new() }
+    Scenario {
+        control,
+        clock,
+        grants: Vec::new(),
+    }
 }
 
 fn work(s: &mut Scenario, event: Observation, at: u64) -> Vec<Dispatch> {
-    s.clock.advance_ms(at.checked_sub(s.clock.now_ms()).unwrap());
+    s.clock
+        .advance_ms(at.checked_sub(s.clock.now_ms()).unwrap());
     let key = |id: &str, attempt: u64| {
-        s.grants.iter().find(|(exec, grant, _)| *exec == attempt && grant.key.object_id == id)
-            .expect("missing dispatch").1.key.clone()
+        s.grants
+            .iter()
+            .find(|(exec, grant, _)| *exec == attempt && grant.key.object_id == id)
+            .expect("missing dispatch")
+            .1
+            .key
+            .clone()
     };
     let event = match event {
-        Observation::DesiredReceived { desired, canonical_bytes } =>
-            ControlEvent::DesiredReceived { desired, canonical_bytes, core_remaining_ms: Default::default() },
-        Observation::ExecutorFinished { id, attempt, outcome } => {
+        Observation::DesiredReceived {
+            desired,
+            canonical_bytes,
+        } => ControlEvent::DesiredReceived {
+            desired,
+            canonical_bytes,
+            core_remaining_ms: Default::default(),
+        },
+        Observation::ExecutorFinished {
+            id,
+            attempt,
+            outcome,
+        } => {
             let residue = match &outcome {
-                ExecutorOutcome::Failed { residue, .. } => crate::exec_core::attempt_residue_from_failure(*residue),
+                ExecutorOutcome::Failed { residue, .. } => {
+                    crate::exec_core::attempt_residue_from_failure(*residue)
+                }
                 ExecutorOutcome::Unknown { .. } => AttemptResidue::Unknown,
                 _ => AttemptResidue::None,
             };
             ControlEvent::AttemptExited(AttemptExitNotice::for_unit_test(
-                key(&id,attempt), outcome, Default::default(), residue, None,
+                key(&id, attempt),
+                outcome,
+                Default::default(),
+                residue,
+                None,
             ))
         }
         Observation::ExecutorRunning { id, attempt, facts } => {
             let key = key(&id, attempt);
-            let attached = s.control.publish(key.clone(),
-                PublicationProposal::TransitionRunning { facts }, s.clock.now());
+            let attached = s.control.publish(
+                key.clone(),
+                PublicationProposal::TransitionRunning { facts },
+                s.clock.now(),
+            );
             assert_eq!(attached, PublicationDecision::Accepted);
             assert!(s.control.running_attempt_key(&key.object_id).is_none());
             assert_eq!(s.control.kernel_exec_id_for(&key), Some(attempt));
             ControlEvent::AttemptExited(AttemptExitNotice::for_unit_test(
-                key, ExecutorOutcome::Succeeded { result: Value::Null },
-                Default::default(), AttemptResidue::None, None,
+                key,
+                ExecutorOutcome::Succeeded {
+                    result: Value::Null,
+                },
+                Default::default(),
+                AttemptResidue::None,
+                None,
             ))
         }
-        Observation::StandingHealthLost { id, attempt, what, inspection, detail } =>
-            ControlEvent::StandingHealthLost { key: key(&id,attempt), what, inspection, detail },
+        Observation::StandingHealthLost {
+            id,
+            attempt,
+            what,
+            inspection,
+            detail,
+        } => ControlEvent::StandingHealthLost {
+            key: key(&id, attempt),
+            what,
+            inspection,
+            detail,
+        },
         Observation::Tick => ControlEvent::Tick,
     };
     let actions = s.control.step(event, s.clock.now());
     let mut observations = Vec::new();
     for (_, grant, observed) in &mut s.grants {
         // Joining an attempt also clears its material. Only live grants can receive cancellation.
-        if !*observed && s.control.kernel_exec_id_for(&grant.key).is_some()
-            && grant.ctx.attempt_material_revoked_flag().load(std::sync::atomic::Ordering::Acquire) {
+        if !*observed
+            && s.control.kernel_exec_id_for(&grant.key).is_some()
+            && grant
+                .ctx
+                .attempt_material_revoked_flag()
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             *observed = true;
-            observations.push(Dispatch::CancelAttempt {id: grant.key.object_id.clone(), kind: grant.kind});
+            observations.push(Dispatch::CancelAttempt {
+                id: grant.key.object_id.clone(),
+                kind: grant.kind,
+            });
         }
     }
     for action in actions {
@@ -123,10 +212,23 @@ fn work(s: &mut Scenario, event: Observation, at: u64) -> Vec<Dispatch> {
                 let id = grant.key.object_id.clone();
                 let kind = grant.kind;
                 let spec = grant.spec.clone();
-                let deadline_ms = at + grant.deadline_at.duration_since(s.clock.now()).as_millis() as u64;
+                let deadline_ms =
+                    at + grant.deadline_at.duration_since(s.clock.now()).as_millis() as u64;
                 observations.push(match grant.op {
-                    AttemptOp::StartObject => Dispatch::StartObject {id, kind, spec, attempt, deadline_ms},
-                    AttemptOp::StopObject => Dispatch::StopObject {id, kind, spec, attempt, deadline_ms},
+                    AttemptOp::StartObject => Dispatch::StartObject {
+                        id,
+                        kind,
+                        spec,
+                        attempt,
+                        deadline_ms,
+                    },
+                    AttemptOp::StopObject => Dispatch::StopObject {
+                        id,
+                        kind,
+                        spec,
+                        attempt,
+                        deadline_ms,
+                    },
                 });
                 s.grants.push((attempt, grant, false));
             }
@@ -143,7 +245,12 @@ fn sync(kernel: &mut Scenario, at: u64, objects: Vec<HostDesiredObject>) -> Vec<
             physical_epoch: EPOCH.into(),
             connection_generation: 1,
         },
-        revision: kernel.control.snapshot_inventory(at).unwrap().applied_revision + 1,
+        revision: kernel
+            .control
+            .snapshot_inventory(at)
+            .unwrap()
+            .applied_revision
+            + 1,
         objects,
     };
     let canonical_bytes = canonical_json_string(&serde_json::to_value(&desired).unwrap());
@@ -364,7 +471,8 @@ fn runtime(root: &FixtureRoot, host: &EpochCoordinator) -> SessionControlLoop {
 
 // Waiting for an external effect must also service the worker's owner messages.
 async fn peer_while_serving<T>(
-    session: &mut SessionControlLoop, peer: impl std::future::Future<Output = T>,
+    session: &mut SessionControlLoop,
+    peer: impl std::future::Future<Output = T>,
 ) -> T {
     tokio::pin!(peer);
     loop {
@@ -386,7 +494,11 @@ fn expire(session: &mut SessionControlLoop, grant: &DispatchedAttempt, cancel: D
     // deadlines, without changing the worker's real remaining I/O allowance.
     let tick = session.clock.now() + Duration::from_millis(grant.budget_ms + 1);
     session.control.step(ControlEvent::Tick, tick);
-    assert!(grant.ctx.check().is_err(), "cancel did not reach {:?}", grant.key);
+    assert!(
+        grant.ctx.check().is_err(),
+        "cancel did not reach {:?}",
+        grant.key
+    );
 }
 
 // One schedule point per side. Neither side supplies the verdict: the peer
@@ -562,7 +674,12 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
     let driver = tokio::spawn(connection);
     let mut launch = sync(&mut kernel, 0, vec![object(Run)]);
     let exec = dispatched(&launch, &id);
-    let grant = start(&mut runtime, launch.remove(0), Some("http://core:80"), Some(&sender));
+    let grant = start(
+        &mut runtime,
+        launch.remove(0),
+        Some("http://core:80"),
+        Some(&sender),
+    );
     let mut server = h2::server::handshake(server).await.unwrap();
     let (request, mut respond) = timeout(Duration::from_secs(2), server.accept())
         .await
@@ -641,8 +758,8 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn review_r3_a8_cancel_after_image_load_is_not_a_proved_clean_failure() {
-    use crate::durable_store::{oci_manifest_digest, test_oci_archive};
     use crate::durable_store::StoreLineage;
+    use crate::durable_store::{oci_manifest_digest, test_oci_archive};
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
 
@@ -698,11 +815,11 @@ sys.exit(1)
         .unwrap();
     review_until(&mut kernel, 0, 900_000);
     let mut actions = work(&mut kernel, Observation::Tick, 900_000);
-    assert!(
-        matches!(actions.as_slice(), [Dispatch::CancelAttempt { id, .. }] if id == "acquire")
-    );
+    assert!(matches!(actions.as_slice(), [Dispatch::CancelAttempt { id, .. }] if id == "acquire"));
     expire(&mut runtime, &grant, actions.remove(0));
-    load.write_all(b"x").await.unwrap_or_else(|e| assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe));
+    load.write_all(b"x")
+        .await
+        .unwrap_or_else(|e| assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe));
     let joined = tokio::time::timeout(Duration::from_secs(3), completion(&mut runtime))
         .await
         .unwrap();
@@ -777,10 +894,13 @@ async fn as14_cancel_reaches_the_running_stop_retry_loop() {
     // Repeated contact shows the live Stop retrying. Closing the connection
     // without a response leaves it pending, never a positive absence proof.
     for _ in 0..2 {
-        let (stream, _) = timeout(Duration::from_secs(5), peer_while_serving(&mut runtime, unavailable.accept()))
-            .await
-            .unwrap()
-            .unwrap();
+        let (stream, _) = timeout(
+            Duration::from_secs(5),
+            peer_while_serving(&mut runtime, unavailable.accept()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         drop(stream);
     }
     drop(unavailable);

@@ -19,20 +19,39 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
 use tokio::runtime::Handle;
 
-use super::environment_provider::EnvironmentProvider;
-use super::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
-use crate::durable_store::ImageStore;
-use super::route_projection::OuterRouteProjection;
+use super::docker_image::DockerImageBackend;
+#[cfg(test)]
+use super::docker_image::{
+    AttemptImportOutcome, ImageBackend, ImageImportError, import_attempt_image,
+};
+#[cfg(test)]
+use super::docker_image::{
+    IMAGE_METADATA_TIMEOUT, MID_EPOCH_IMPORT_TIMEOUT, is_canonical_local_digest,
+    run_image_metadata_command,
+};
 #[cfg(test)]
 use super::docker_ingress::DockerIngress;
+use super::docker_ingress::DockerIngressHandle;
+use super::environment_provider::EnvironmentProvider;
+use super::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
+#[cfg(test)]
+use super::fault::{
+    CreateCertaintyLossPoint, CreateUncertainty, EpochAction,
+    REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT, WatchedTask,
+    member_failure_from_child_wait,
+};
+use super::fault::{
+    EpochFault, EpochIncarnationBindings, FenceCompletionLatch, MemberFailureSignal,
+    OPENKIT_NANOHOST_SLICE, SandboxIncarnation,
+};
 #[cfg(test)]
 use super::fixtures::tests::{
     create_gateway_fixture as openshell_create_gateway_fixture,
@@ -44,39 +63,19 @@ use super::fixtures::{
     INCARNATION_STOP_ALLOWANCE, IncarnationResources, LifecycleEffectError, LifecycleEffectOutput,
     ReservedCreate, StopIncarnationError, race_cancel_deadline,
 };
-use crate::contract::{
-    MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind,
-};
+use super::route_projection::OuterRouteProjection;
+use super::source_projection::SourceProjection;
+use crate::contract::{MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind};
 #[cfg(test)]
 use crate::contract::{RuntimeEffectKind, StorageAttachmentRequest};
+use crate::durable_store::ImageStore;
 use crate::exec_core::{SystemClock, WriterAbsenceProof};
-#[cfg(test)]
-use super::docker_image::{IMAGE_METADATA_TIMEOUT, MID_EPOCH_IMPORT_TIMEOUT, is_canonical_local_digest, run_image_metadata_command};
-use super::docker_image::DockerImageBackend;
-#[cfg(test)]
-use super::docker_image::{
-    AttemptImportOutcome, ImageBackend, ImageImportError, import_attempt_image,
-};
-use super::docker_ingress::DockerIngressHandle;
-use super::source_projection::SourceProjection;
-use super::fault::{
-    EpochFault, EpochIncarnationBindings, FenceCompletionLatch, MemberFailureSignal,
-    OPENKIT_NANOHOST_SLICE, SandboxIncarnation,
-};
-#[cfg(test)]
-use super::fault::{
-    CreateCertaintyLossPoint, CreateUncertainty, EpochAction,
-    REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT, WatchedTask,
-    member_failure_from_child_wait,
-};
 
 use super::openshell_client::{HarnessTaskHandles, NanoHostOpenShellClient};
 use crate::durable_store::PersistentVolumeStore;
 
 #[cfg(test)]
-use openshell_sdk::raw::proto::SandboxPolicy;
-#[cfg(test)]
-use openshell_sdk::{SandboxRef, SandboxSpec};
+use super::credential_carrier::StorageMount;
 #[cfg(test)]
 use super::openshell_client::{
     IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind, LifecycleEffectRequest,
@@ -84,12 +83,14 @@ use super::openshell_client::{
     WorkerBootstrapRequest,
 };
 #[cfg(test)]
-use super::credential_carrier::StorageMount;
-#[cfg(test)]
 use super::sandbox_bridge::{
     EffectCarriage, FileEffectKind, FileEffectPresence, FileEffectRequest, OpenSandboxBridge,
     RetainedExportResult, read_import_staging, stage_export,
 };
+#[cfg(test)]
+use openshell_sdk::raw::proto::SandboxPolicy;
+#[cfg(test)]
+use openshell_sdk::{SandboxRef, SandboxSpec};
 
 /// Fixed loopback port for the closed V1 epoch-local Gateway.
 const GATEWAY_PORT: &str = "17670";
@@ -143,7 +144,10 @@ unsafe fn unshare_network() -> i32 {
 
 /// Reads one fresh 128-bit discriminator from the execution host's OS random device.
 fn fresh_epoch_discriminator() -> io::Result<[u8; 16]> {
-    if fs::symlink_metadata("/dev/urandom")?.file_type().is_symlink() {
+    if fs::symlink_metadata("/dev/urandom")?
+        .file_type()
+        .is_symlink()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "epoch randomness source must not be a symlink",
@@ -861,7 +865,9 @@ impl EpochMemberMonitor {
                 return Some(EpochFault::MemberExited(Some(failure)));
             }
             for (index, child) in children.iter_mut().enumerate() {
-                if let Some(failure) = super::fault::member_failure_from_child_wait(index, child.try_wait()) {
+                if let Some(failure) =
+                    super::fault::member_failure_from_child_wait(index, child.try_wait())
+                {
                     return Some(EpochFault::MemberExited(Some(failure)));
                 }
             }
@@ -1302,8 +1308,10 @@ impl EpochCoordinator {
                                     break Err(EpochFault::IdentityMismatch);
                                 }
                                 Err(EpochFault::PartialStart | EpochFault::MemberExited(_)) => {
-                                    crate::exec_core::ExecCtx::sleep_async_step(Duration::from_millis(50))
-                                        .await;
+                                    crate::exec_core::ExecCtx::sleep_async_step(
+                                        Duration::from_millis(50),
+                                    )
+                                    .await;
                                 }
                                 Err(fault) => break Err(fault),
                             }
@@ -1348,9 +1356,9 @@ impl EpochCoordinator {
         let inspection = children.last().and_then(|gateway| {
             crate::observe::InspectionState::new(physical_epoch.clone(), gateway.id()).ok()
         });
-        let inspection_server = inspection.as_ref().and_then(|state| {
-            crate::observe::InspectionServer::start(Arc::clone(state)).ok()
-        });
+        let inspection_server = inspection
+            .as_ref()
+            .and_then(|state| crate::observe::InspectionServer::start(Arc::clone(state)).ok());
 
         let startup_context = startup.context().span().span_context().clone();
         // Local Gateway health ends startup; later Core acknowledgement owns readiness.
@@ -1416,7 +1424,6 @@ impl EpochCoordinator {
             bindings.max_slots = slots.max(1);
         }
     }
-
 }
 
 /// Narrow off-loop probe checking watched Harness tasks without borrowing `EpochCoordinator` (H10/U8).
@@ -1441,7 +1448,13 @@ impl HarnessLivenessProbe {
 pub struct ReadinessCheckInput {
     docker_socket: PathBuf,
     slot_count: usize,
-    known: BTreeMap<String, (SandboxIncarnation, Option<crate::exec_core::StandingCustodyId>)>,
+    known: BTreeMap<
+        String,
+        (
+            SandboxIncarnation,
+            Option<crate::exec_core::StandingCustodyId>,
+        ),
+    >,
     vault: super::standing_vault::StandingResourceVault,
     projection: super::source_projection::SourceProjection,
     persistent_volumes: PersistentVolumeStore,
@@ -1458,7 +1471,8 @@ pub struct ReadinessCheckOutput {
 impl EpochCoordinator {
     #[cfg(test)]
     fn test_observe_ctx(&self, budget: Duration) -> crate::exec_core::ExecCtx {
-        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(crate::exec_core::SystemClock::new());
+        let clock: Arc<dyn crate::exec_core::Clock> =
+            Arc::new(crate::exec_core::SystemClock::new());
         let deadline_at = clock.now() + budget;
         crate::exec_core::ExecCtx::bind_deadline(
             crate::exec_core::AttemptId::for_test(0),
@@ -1486,7 +1500,6 @@ impl EpochCoordinator {
         self.monitor.member_failure_signal.epoch_cancel_token()
     }
 
-
     /// Narrow port getters used by `workers::sandbox_worker` to build `SandboxWorkerDeps`
     /// without passing the coordinator bundle across groups (U10 Ruling 7).
     pub fn mount_namespace(&self) -> Option<Arc<OwnedFd>> {
@@ -1494,9 +1507,7 @@ impl EpochCoordinator {
     }
 
     pub fn docker_ingress_handle(&self) -> Option<DockerIngressHandle> {
-        self.docker_ingress
-            .as_ref()
-            .map(|ingress| ingress.handle())
+        self.docker_ingress.as_ref().map(|ingress| ingress.handle())
     }
 
     pub fn source_projection(&self) -> Option<SourceProjection> {
@@ -1505,10 +1516,7 @@ impl EpochCoordinator {
 
     pub fn epoch_fence_pair(
         &self,
-    ) -> Option<(
-        mpsc::SyncSender<Option<EpochFault>>,
-        FenceCompletionLatch,
-    )> {
+    ) -> Option<(mpsc::SyncSender<Option<EpochFault>>, FenceCompletionLatch)> {
         Some((
             self.monitor.fence.clone(),
             self.monitor.fence_completed_signal.clone(),
@@ -1602,20 +1610,24 @@ impl EpochCoordinator {
         }
         // Run async Docker census before blocking-pool checks so reconnect census never waits
         // behind a saturated blocking worker queued on receipt I/O (R5).
-        let containers = super::source_projection::observe_readiness_containers(&input.docker_socket)
-            .await
-            .map_err(|reason| (reason, Vec::new()))?;
+        let containers =
+            super::source_projection::observe_readiness_containers(&input.docker_socket)
+                .await
+                .map_err(|reason| (reason, Vec::new()))?;
         if cancel.load(Ordering::Acquire) {
             return Err(("Sandbox readiness check cancelled", Vec::new()));
         }
         let receipts_id = receipts.clone();
         let cancel_id = Arc::clone(&cancel);
-        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-receipt-identity", move || {
-            if cancel_id.load(Ordering::Acquire) {
-                return Err(std::io::Error::other("readiness cancelled"));
-            }
-            receipts_id.check_identity()
-        })
+        crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+            "readiness-receipt-identity",
+            move || {
+                if cancel_id.load(Ordering::Acquire) {
+                    return Err(std::io::Error::other("readiness cancelled"));
+                }
+                receipts_id.check_identity()
+            },
+        )
         .await
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?;
@@ -1628,154 +1640,160 @@ impl EpochCoordinator {
         let projection = input.projection;
         let persistent_volumes = input.persistent_volumes;
         let cancel_probe = Arc::clone(&cancel);
-        let computed = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-probe", move || {
-            if cancel_probe.load(Ordering::Acquire) {
-                return Err(("Sandbox readiness check cancelled", Vec::new()));
-            }
-            let (root, mounted) = projection
-                .readiness_mounts()
-                .map_err(|reason| (reason, Vec::new()))?;
-            if mounted.iter().any(|path| {
-                path.strip_prefix(&root)
-                    .ok()
-                    .and_then(|relative| relative.components().next())
-                    .and_then(|name| name.as_os_str().to_str())
-                    .is_none_or(|name| !known.contains_key(name))
-            }) {
-                return Err(("Sandbox readiness cannot attribute a mounted source", Vec::new()));
-            }
-            let untracked: Vec<(String, String)> = containers
-                .iter()
-                .filter(|item| !known.contains_key(&item.name))
-                .map(|item| (item.name.clone(), item.native_id.clone()))
-                .collect();
-            if !untracked.is_empty() {
-                return Err(("Sandbox readiness cannot attribute a container", untracked));
-            }
-            let mut workloads = BTreeMap::new();
-            let mut suspect = BTreeSet::new();
-            for item in &containers {
-                let (entry, _) = known
-                    .get(&item.name)
-                    .ok_or(("Sandbox readiness cannot attribute a container", Vec::new()))?;
-                if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
-                    suspect.insert(&entry.id);
-                    continue;
+        let computed =
+            crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-probe", move || {
+                if cancel_probe.load(Ordering::Acquire) {
+                    return Err(("Sandbox readiness check cancelled", Vec::new()));
                 }
-                let home = root.join(&item.name);
-                let mounts = item
-                    .mounts
-                    .as_array()
-                    .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
-                if mounts.iter().any(|row| {
-                    row["Source"].as_str().is_none_or(|source| {
-                        let path = Path::new(source);
-                        path.starts_with(&root) && !path.starts_with(&home)
-                    })
+                let (root, mounted) = projection
+                    .readiness_mounts()
+                    .map_err(|reason| (reason, Vec::new()))?;
+                if mounted.iter().any(|path| {
+                    path.strip_prefix(&root)
+                        .ok()
+                        .and_then(|relative| relative.components().next())
+                        .and_then(|name| name.as_os_str().to_str())
+                        .is_none_or(|name| !known.contains_key(name))
                 }) {
                     return Err((
-                        "Sandbox readiness mount source has no original owner",
+                        "Sandbox readiness cannot attribute a mounted source",
                         Vec::new(),
                     ));
                 }
-                if item.workload && workloads.insert(&entry.id, item).is_some() {
-                    suspect.insert(&entry.id);
+                let untracked: Vec<(String, String)> = containers
+                    .iter()
+                    .filter(|item| !known.contains_key(&item.name))
+                    .map(|item| (item.name.clone(), item.native_id.clone()))
+                    .collect();
+                if !untracked.is_empty() {
+                    return Err(("Sandbox readiness cannot attribute a container", untracked));
                 }
-            }
-            let mut candidates = Vec::new();
-            let mut live_mounts = BTreeSet::new();
-            for (name, (entry, credential_view_id)) in &known {
-                if suspect.contains(&entry.id) {
-                    continue;
-                }
-                let Some(item) = workloads.get(&entry.id) else {
-                    continue;
-                };
-                let home = root.join(name);
-                let rows = item
-                    .mounts
-                    .as_array()
-                    .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
-                let volume = persistent_volumes.inspect(
-                    &entry.storage.storage_ref,
-                    entry.storage.attachment_generation,
-                );
-                let ledger_matches = volume["state"] == "attached"
-                    && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
-                    && volume["scopeDigest"].as_str() == Some(entry.storage.scope_digest.as_str())
-                    && volume["layoutDigest"].as_str() == Some(entry.storage.layout_digest.as_str());
-                let mut volumes = 0;
-                for (index, target) in entry.storage.targets.iter().enumerate() {
-                    let source = home.join(index.to_string());
-                    let retained = volume["targets"].as_array().is_some_and(|targets| {
-                        targets.iter().any(|row| {
-                            row["target"].as_str() == Some(target.target.as_str())
-                                && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
-                                && row["initialized"] == true
+                let mut workloads = BTreeMap::new();
+                let mut suspect = BTreeSet::new();
+                for item in &containers {
+                    let (entry, _) = known
+                        .get(&item.name)
+                        .ok_or(("Sandbox readiness cannot attribute a container", Vec::new()))?;
+                    if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
+                        suspect.insert(&entry.id);
+                        continue;
+                    }
+                    let home = root.join(&item.name);
+                    let mounts = item
+                        .mounts
+                        .as_array()
+                        .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
+                    if mounts.iter().any(|row| {
+                        row["Source"].as_str().is_none_or(|source| {
+                            let path = Path::new(source);
+                            path.starts_with(&root) && !path.starts_with(&home)
                         })
-                    });
-                    if retained
-                        && mounted.contains(&source)
-                        && rows
-                            .iter()
-                            .filter(|row| {
-                                row["Destination"].as_str() == Some(target.target.as_str())
-                                    && row["Type"] == "bind"
-                                    && row["RW"] == true
-                                    && row["Source"].as_str().map(Path::new)
-                                        == Some(source.as_path())
-                            })
-                            .count()
-                            == 1
-                    {
-                        volumes += 1;
+                    }) {
+                        return Err((
+                            "Sandbox readiness mount source has no original owner",
+                            Vec::new(),
+                        ));
+                    }
+                    if item.workload && workloads.insert(&entry.id, item).is_some() {
+                        suspect.insert(&entry.id);
                     }
                 }
-                if ledger_matches && volumes > 0 {
-                    live_mounts.insert(entry.storage.storage_ref.clone());
+                let mut candidates = Vec::new();
+                let mut live_mounts = BTreeSet::new();
+                for (name, (entry, credential_view_id)) in &known {
+                    if suspect.contains(&entry.id) {
+                        continue;
+                    }
+                    let Some(item) = workloads.get(&entry.id) else {
+                        continue;
+                    };
+                    let home = root.join(name);
+                    let rows = item
+                        .mounts
+                        .as_array()
+                        .ok_or(("Sandbox readiness mount inventory invalid", Vec::new()))?;
+                    let volume = persistent_volumes.inspect(
+                        &entry.storage.storage_ref,
+                        entry.storage.attachment_generation,
+                    );
+                    let ledger_matches = volume["state"] == "attached"
+                        && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
+                        && volume["scopeDigest"].as_str()
+                            == Some(entry.storage.scope_digest.as_str())
+                        && volume["layoutDigest"].as_str()
+                            == Some(entry.storage.layout_digest.as_str());
+                    let mut volumes = 0;
+                    for (index, target) in entry.storage.targets.iter().enumerate() {
+                        let source = home.join(index.to_string());
+                        let retained = volume["targets"].as_array().is_some_and(|targets| {
+                            targets.iter().any(|row| {
+                                row["target"].as_str() == Some(target.target.as_str())
+                                    && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
+                                    && row["initialized"] == true
+                            })
+                        });
+                        if retained
+                            && mounted.contains(&source)
+                            && rows
+                                .iter()
+                                .filter(|row| {
+                                    row["Destination"].as_str() == Some(target.target.as_str())
+                                        && row["Type"] == "bind"
+                                        && row["RW"] == true
+                                        && row["Source"].as_str().map(Path::new)
+                                            == Some(source.as_path())
+                                })
+                                .count()
+                                == 1
+                        {
+                            volumes += 1;
+                        }
+                    }
+                    if ledger_matches && volumes > 0 {
+                        live_mounts.insert(entry.storage.storage_ref.clone());
+                    }
+                    let credential_view =
+                        credential_view_id.and_then(|id| vault.credential_view(id));
+                    let (carrier_mounts_len, carrier_mounts_ok) = match credential_view {
+                        Some(view) => (view.len(), view.verify_mounts(&item.mounts).is_ok()),
+                        None => (0, true),
+                    };
+                    let expected_mounts = entry.storage.targets.len() + carrier_mounts_len;
+                    let reported_mounts = rows
+                        .iter()
+                        .filter_map(|row| row["Source"].as_str())
+                        .map(Path::new)
+                        .filter(|source| source.starts_with(&home))
+                        .collect::<BTreeSet<_>>();
+                    let actual_mounts = mounted
+                        .iter()
+                        .filter(|source| source.starts_with(&home))
+                        .map(PathBuf::as_path)
+                        .collect::<BTreeSet<_>>();
+                    if item.ready
+                        && ledger_matches
+                        && entry.stop_deadline.is_none()
+                        && volumes == entry.storage.targets.len()
+                        && actual_mounts.len() == expected_mounts
+                        && actual_mounts == reported_mounts
+                        && carrier_mounts_ok
+                    {
+                        candidates.push(crate::exec_core::ReceiptStore::live_create_candidate(
+                            entry.id.clone(),
+                            entry.original_request.clone(),
+                            entry.attempt.clone(),
+                            entry.storage.clone(),
+                        ));
+                    }
                 }
-                let credential_view =
-                    credential_view_id.and_then(|id| vault.credential_view(id));
-                let (carrier_mounts_len, carrier_mounts_ok) = match credential_view {
-                    Some(view) => (view.len(), view.verify_mounts(&item.mounts).is_ok()),
-                    None => (0, true),
-                };
-                let expected_mounts = entry.storage.targets.len() + carrier_mounts_len;
-                let reported_mounts = rows
-                    .iter()
-                    .filter_map(|row| row["Source"].as_str())
-                    .map(Path::new)
-                    .filter(|source| source.starts_with(&home))
-                    .collect::<BTreeSet<_>>();
-                let actual_mounts = mounted
-                    .iter()
-                    .filter(|source| source.starts_with(&home))
-                    .map(PathBuf::as_path)
-                    .collect::<BTreeSet<_>>();
-                if item.ready
-                    && ledger_matches
-                    && entry.stop_deadline.is_none()
-                    && volumes == entry.storage.targets.len()
-                    && actual_mounts.len() == expected_mounts
-                    && actual_mounts == reported_mounts
-                    && carrier_mounts_ok
-                {
-                    candidates.push(crate::exec_core::ReceiptStore::live_create_candidate(
-                        entry.id.clone(),
-                        entry.original_request.clone(),
-                        entry.attempt.clone(),
-                        entry.storage.clone(),
-                    ));
-                }
-            }
-            Ok((
-                live_mounts,
-                candidates,
-                !containers.is_empty() || !mounted.is_empty(),
-            ))
-        })
-        .await
-        .map_err(|_| ("Sandbox readiness mount owner unavailable", Vec::new()))??;
+                Ok((
+                    live_mounts,
+                    candidates,
+                    !containers.is_empty() || !mounted.is_empty(),
+                ))
+            })
+            .await
+            .map_err(|_| ("Sandbox readiness mount owner unavailable", Vec::new()))??;
         let (live_mounts, candidates, has_containers_or_mounts) = computed;
         if cancel.load(Ordering::Acquire) {
             return Err(("Sandbox readiness check cancelled", Vec::new()));
@@ -1785,12 +1803,15 @@ impl EpochCoordinator {
         } else {
             let receipts_confirm = receipts.clone();
             let cancel_confirm = Arc::clone(&cancel);
-            crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-confirm-creates", move || {
-                if cancel_confirm.load(Ordering::Acquire) {
-                    return Err("readiness cancelled".to_owned());
-                }
-                receipts_confirm.confirm_live_creates(&candidates)
-            })
+            crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                "readiness-confirm-creates",
+                move || {
+                    if cancel_confirm.load(Ordering::Acquire) {
+                        return Err("readiness cancelled".to_owned());
+                    }
+                    receipts_confirm.confirm_live_creates(&candidates)
+                },
+            )
             .await
             .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?
             .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?
@@ -1941,7 +1962,10 @@ impl EpochCoordinator {
 
     /// Returns an unconsumed proof to `Pending(proof)` after a normal commit error so a successor
     /// session can safely retry (R2-4 C6: no attach was possible before `Done`).
-    pub fn finish_readiness_enable_failed_with_proof(&mut self, proof: WriterAbsenceProof<'static>) {
+    pub fn finish_readiness_enable_failed_with_proof(
+        &mut self,
+        proof: WriterAbsenceProof<'static>,
+    ) {
         if matches!(self.enable_state, EpochEnableState::InFlight) {
             self.enable_state = EpochEnableState::Pending(proof);
         }
@@ -1994,10 +2018,13 @@ impl EpochCoordinator {
 
     #[cfg(test)]
     fn incarnation_id_for_name(&self, name: &str) -> Option<&str> {
-        self.incarnation_bindings()?.admitted_slots.values().find_map(|entry| {
-            (crate::contract::Contract::sandbox_name(&entry.id).as_deref() == Ok(name))
-                .then_some(entry.id.as_str())
-        })
+        self.incarnation_bindings()?
+            .admitted_slots
+            .values()
+            .find_map(|entry| {
+                (crate::contract::Contract::sandbox_name(&entry.id).as_deref() == Ok(name))
+                    .then_some(entry.id.as_str())
+            })
     }
 
     /// Returns a cloned handle to the persistent volume store.
@@ -2039,8 +2066,12 @@ impl EpochCoordinator {
             return Err(AddressError::Conflict);
         }
         let scope = self.incarnation_scope();
-        let mut rows: Vec<_> = bindings.admitted_slots.values().chain(bindings.stopped.values())
-            .map(|entry| self.incarnation_row(entry)).collect();
+        let mut rows: Vec<_> = bindings
+            .admitted_slots
+            .values()
+            .chain(bindings.stopped.values())
+            .map(|entry| self.incarnation_row(entry))
+            .collect();
         rows.push(IncarnationRow {
             scope,
             incarnation: id,
@@ -2066,7 +2097,8 @@ impl EpochCoordinator {
             .incarnation_bindings_mut()
             .ok_or(AddressError::Unknown)?;
         bindings.admitted_slots.insert(id.to_owned(), incarnation);
-        self.live_sandboxes.insert(id.to_owned(), IncarnationResources::default());
+        self.live_sandboxes
+            .insert(id.to_owned(), IncarnationResources::default());
         Ok(())
     }
 
@@ -2131,7 +2163,10 @@ impl EpochCoordinator {
     #[cfg(test)]
     fn has_create_sibling(&self, incarnation_id: &str) -> bool {
         self.incarnation_bindings().is_some_and(|bindings| {
-            bindings.admitted_slots.keys().any(|candidate| candidate != incarnation_id)
+            bindings
+                .admitted_slots
+                .keys()
+                .any(|candidate| candidate != incarnation_id)
         })
     }
 
@@ -2169,14 +2204,18 @@ impl EpochCoordinator {
     ) -> Result<ReservedCreate, &'static str> {
         use crate::contract::BoundAddress;
 
-        let id = self.incarnation_id_for_name(request.sandbox_id())
-            .ok_or("sandbox Create has no original reservation")?.to_owned();
-        let incarnation = self.incarnation_bindings()
+        let id = self
+            .incarnation_id_for_name(request.sandbox_id())
+            .ok_or("sandbox Create has no original reservation")?
+            .to_owned();
+        let incarnation = self
+            .incarnation_bindings()
             .and_then(|bindings| bindings.admitted_slots.get(&id))
             .ok_or("sandbox Create has no original reservation")?;
         if incarnation.original_request != request.request_id()
             || incarnation.attempt != request.attempt_lineage()
-            || incarnation.native_id.is_some() || incarnation.stop_deadline.is_some()
+            || incarnation.native_id.is_some()
+            || incarnation.stop_deadline.is_some()
         {
             return Err("sandbox Create original reservation conflicts");
         }
@@ -2203,7 +2242,8 @@ impl EpochCoordinator {
         let started = Instant::now();
         let create_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
         let result = {
-            let incarnation = self.incarnation_bindings()
+            let incarnation = self
+                .incarnation_bindings()
                 .and_then(|bindings| bindings.admitted_slots.get(&id))
                 .ok_or("sandbox Create lost its original reservation")?;
             let scope = self.incarnation_scope();
@@ -2283,26 +2323,33 @@ impl EpochCoordinator {
             .and_then(|bindings| bindings.admitted_slots.get_mut(&id))
             .ok_or("sandbox Create lost its original reservation")?
             .native_id = Some(sandbox.id.clone());
-        let credential_mismatch = self.live_sandboxes.get(&id)
-            .and_then(|row| row.credentials.as_ref()).is_some_and(|carrier| {
-            let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
-            tokio::task::block_in_place(|| {
-                self.runtime
-                    .block_on(crate::observe::observe_credential_mounts(
-                        &obs_ctx,
-                        self.image_backend.docker_socket(),
-                        &sandbox.id,
-                        &sandbox.name,
-                    ))
-            })
-            .ok_or("credential mount proof unavailable")
-            .and_then(|rows| carrier.verify_mounts(&rows))
-            .is_err()
-        });
+        let credential_mismatch = self
+            .live_sandboxes
+            .get(&id)
+            .and_then(|row| row.credentials.as_ref())
+            .is_some_and(|carrier| {
+                let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
+                tokio::task::block_in_place(|| {
+                    self.runtime
+                        .block_on(crate::observe::observe_credential_mounts(
+                            &obs_ctx,
+                            self.image_backend.docker_socket(),
+                            &sandbox.id,
+                            &sandbox.name,
+                        ))
+                })
+                .ok_or("credential mount proof unavailable")
+                .and_then(|rows| carrier.verify_mounts(&rows))
+                .is_err()
+            });
         #[cfg(test)]
-        { self.current_sandbox = Some(sandbox.clone()); }
-        self.live_sandboxes.get_mut(&id)
-            .ok_or("sandbox Create lost its original resources")?.sandbox = Some(sandbox);
+        {
+            self.current_sandbox = Some(sandbox.clone());
+        }
+        self.live_sandboxes
+            .get_mut(&id)
+            .ok_or("sandbox Create lost its original resources")?
+            .sandbox = Some(sandbox);
         if credential_mismatch {
             return Err("sandbox Create credential mounts unproved");
         }
@@ -2346,7 +2393,10 @@ impl EpochCoordinator {
             .admitted_slots
             .get(id)
             .ok_or(AddressError::Conflict)?;
-        let observed = self.live_sandboxes.get(id).and_then(|row| row.sandbox.as_ref());
+        let observed = self
+            .live_sandboxes
+            .get(id)
+            .and_then(|row| row.sandbox.as_ref());
         #[cfg(test)]
         let observed = observed.or(self.current_sandbox.as_ref().filter(|sandbox| {
             crate::contract::Contract::sandbox_name(id).as_deref() == Ok(sandbox.name.as_str())
@@ -2365,13 +2415,9 @@ impl EpochCoordinator {
         let effective = deadline.min(Instant::now() + Duration::from_secs(5));
         let observed = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                race_cancel_deadline(
-                    self.client.inspect_incarnation(&address),
-                    effective,
-                    cancel,
-                )
-                .await
-                .map_err(|_| AddressError::Unknown)?
+                race_cancel_deadline(self.client.inspect_incarnation(&address), effective, cancel)
+                    .await
+                    .map_err(|_| AddressError::Unknown)?
             })
         })?;
         let observed = observed.ok_or(AddressError::Unknown)?;
@@ -2414,19 +2460,12 @@ impl EpochCoordinator {
 
     /// Projects the original storage tuple for an admitted incarnation before stop (r07, G5).
     #[cfg(test)]
-    fn admitted_storage(
-        &self,
-        id: &str,
-        origin: &str,
-    ) -> Option<&StorageAttachmentRequest> {
+    fn admitted_storage(&self, id: &str, origin: &str) -> Option<&StorageAttachmentRequest> {
         if origin != self.physical_epoch {
             return None;
         }
         let bindings = self.incarnation_bindings()?;
-        bindings
-            .admitted_slots
-            .get(id)
-            .map(|entry| &entry.storage)
+        bindings.admitted_slots.get(id).map(|entry| &entry.storage)
     }
 
     #[cfg(test)]
@@ -2451,7 +2490,9 @@ impl EpochCoordinator {
 
         self.check_member_liveness()
             .map_err(StopIncarnationError::Epoch)?;
-        if origin != self.physical_epoch || crate::contract::Contract::sandbox_name(id).as_deref() != Ok(name) {
+        if origin != self.physical_epoch
+            || crate::contract::Contract::sandbox_name(id).as_deref() != Ok(name)
+        {
             return Err(StopIncarnationError::Refused);
         }
         let bindings = self
@@ -2497,28 +2538,28 @@ impl EpochCoordinator {
         let original = original.clone();
         let resource_summary =
             match self.stop_original(&original, name, rejected_create_absent, cancel) {
-            Ok(summary) => summary,
-            Err(stage) => {
-                eprintln!("nanohost Sandbox stop pending: {stage}");
-                let shared_host_dead = self
-                    .docker_ingress
-                    .as_ref()
-                    .is_none_or(|ingress| !ingress.is_live())
-                    || self
-                        .source_projection
+                Ok(summary) => summary,
+                Err(stage) => {
+                    eprintln!("nanohost Sandbox stop pending: {stage}");
+                    let shared_host_dead = self
+                        .docker_ingress
                         .as_ref()
-                        .is_none_or(|sources| sources.require_closed_gate().is_err());
-                if shared_host_dead {
-                    // Shared runtime member or gate failed: whole-Host Epoch fault.
-                    return Err(self.fence_unproved_stop());
+                        .is_none_or(|ingress| !ingress.is_live())
+                        || self
+                            .source_projection
+                            .as_ref()
+                            .is_none_or(|sources| sources.require_closed_gate().is_err());
+                    if shared_host_dead {
+                        // Shared runtime member or gate failed: whole-Host Epoch fault.
+                        return Err(self.fence_unproved_stop());
+                    }
+                    // Keep only this instance's Docker ingress closed; Host keeps its Epoch (r02, S10).
+                    if let Some(ingress) = self.docker_ingress.as_ref() {
+                        let _ = ingress.close(name);
+                    }
+                    return pending(self);
                 }
-                // Keep only this instance's Docker ingress closed; Host keeps its Epoch (r02, S10).
-                if let Some(ingress) = self.docker_ingress.as_ref() {
-                    let _ = ingress.close(name);
-                }
-                return pending(self);
-            }
-        };
+            };
         let bindings = self
             .incarnation_bindings_mut()
             .ok_or(StopIncarnationError::Refused)?;
@@ -2526,7 +2567,11 @@ impl EpochCoordinator {
         bindings.stopped.insert(id.to_owned(), original);
         self.live_sandboxes.remove(id);
         #[cfg(test)]
-        if self.current_sandbox.as_ref().is_some_and(|sandbox| sandbox.name == name) {
+        if self
+            .current_sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.name == name)
+        {
             self.current_sandbox = None;
         }
         Ok(LifecycleEffectOutput {
@@ -2555,8 +2600,7 @@ impl EpochCoordinator {
         let deadline = original
             .stop_deadline
             .ok_or("original Sandbox stop allowance unavailable")?;
-        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
-            || Instant::now() >= deadline
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
         {
             return Err("original Sandbox stop allowance ended".into());
         }
@@ -2681,19 +2725,24 @@ impl EpochCoordinator {
         if Instant::now() >= deadline {
             return Err("original Sandbox stop allowance ended".into());
         }
-        self.persistent_volumes.detach_stopped_writer(name, &original.storage)?;
+        self.persistent_volumes
+            .detach_stopped_writer(name, &original.storage)?;
         // Provider names are bound to the original incarnation as well.
-        if let Some(row) = self.live_sandboxes.get_mut(&original.id) && !row.providers.is_empty() {
-            tokio::task::block_in_place(|| self.runtime.block_on(async {
-                race_cancel_deadline(
-                    self.client.remove_static_providers(&row.providers),
-                    deadline,
-                    cancel,
-                )
-                .await
-                .map_err(|_| "Sandbox Provider cleanup unproved")?
-                .map_err(|_| "Sandbox Provider cleanup unproved")
-            }))?;
+        if let Some(row) = self.live_sandboxes.get_mut(&original.id)
+            && !row.providers.is_empty()
+        {
+            tokio::task::block_in_place(|| {
+                self.runtime.block_on(async {
+                    race_cancel_deadline(
+                        self.client.remove_static_providers(&row.providers),
+                        deadline,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|_| "Sandbox Provider cleanup unproved")?
+                    .map_err(|_| "Sandbox Provider cleanup unproved")
+                })
+            })?;
             row.providers.clear();
         }
         if Instant::now() >= deadline {
@@ -2814,9 +2863,11 @@ impl EpochCoordinator {
         &self,
         command: &crate::durable_store::CollectCommand,
     ) -> Result<(), &'static str> {
-        let id = self.incarnation_id_for_name(&command.sandbox_id)
+        let id = self
+            .incarnation_id_for_name(&command.sandbox_id)
             .ok_or("collection Sandbox unproved")?;
-        let incarnation = self.incarnation_bindings()
+        let incarnation = self
+            .incarnation_bindings()
             .and_then(|bindings| bindings.admitted_slots.get(id))
             .ok_or("collection Sandbox unproved")?;
         if command.storage_ref != incarnation.storage.storage_ref
@@ -2848,11 +2899,14 @@ impl EpochCoordinator {
         command: &crate::durable_store::CollectCommand,
     ) -> Result<Vec<String>, &'static str> {
         let id = self.incarnation_id_for_name(&command.sandbox_id);
-        let bindings = id.and_then(|id| self.live_sandboxes.get(id))
-            .filter(|row| row.sandbox.is_some()).map(|row| &row.providers);
+        let bindings = id
+            .and_then(|id| self.live_sandboxes.get(id))
+            .filter(|row| row.sandbox.is_some())
+            .map(|row| &row.providers);
         #[cfg(test)]
         let bindings = bindings.or_else(|| {
-            self.current_sandbox_name().is_ok_and(|name| name == command.sandbox_id.as_str())
+            self.current_sandbox_name()
+                .is_ok_and(|name| name == command.sandbox_id.as_str())
                 .then_some(&self.static_provider_bindings)
         });
         let bindings = bindings.ok_or("Provider check Sandbox unproved")?;
@@ -2956,9 +3010,9 @@ impl EpochCoordinator {
 
     #[cfg(test)]
     fn has_live_incarnation_bridge(&self, id: &str) -> bool {
-        self.live_sandboxes.get(id).is_some_and(|row| {
-            harness_bridge_is_live(row.bridge.as_ref(), row.bootstrap.as_ref())
-        })
+        self.live_sandboxes
+            .get(id)
+            .is_some_and(|row| harness_bridge_is_live(row.bridge.as_ref(), row.bootstrap.as_ref()))
     }
 
     /// Reports only whether a bridge exists for poll routing, not authority for an operation.
@@ -2968,7 +3022,9 @@ impl EpochCoordinator {
         if harness_bridge_is_live(self.bridge.as_ref(), self.worker_bootstrap_monitor.as_ref()) {
             return true;
         }
-        self.live_sandboxes.keys().any(|id| self.has_live_incarnation_bridge(id))
+        self.live_sandboxes
+            .keys()
+            .any(|id| self.has_live_incarnation_bridge(id))
     }
 
     /// Settles one definite native Sandbox deletion before releasing retained state.
@@ -3281,7 +3337,8 @@ impl EpochCoordinator {
     /// Test-only synchronous image-acquisition helper for untouched unit tests (V-5).
     #[cfg(test)]
     fn stop_after_file_failure(&mut self, sandbox: &SandboxRef) -> bool {
-        let Some(original) = self.incarnation_id_for_name(&sandbox.name)
+        let Some(original) = self
+            .incarnation_id_for_name(&sandbox.name)
             .and_then(|id| self.incarnation_bindings()?.admitted_slots.get(id))
             .filter(|original| original.native_id.as_deref() == Some(sandbox.id.as_str()))
         else {
@@ -3333,9 +3390,7 @@ impl EpochCoordinator {
                     executable: *executable,
                 },
             ),
-            crate::exec_core::ImportEntry::Directory => {
-                ("", 0, FileEffectKind::ImportDirectory)
-            }
+            crate::exec_core::ImportEntry::Directory => ("", 0, FileEffectKind::ImportDirectory),
         };
         let request = FileEffectRequest {
             artifact_submission: false,
@@ -3395,7 +3450,8 @@ impl EpochCoordinator {
                     &request.request_id,
                     &format!(
                         "sandbox://{}/{}/{}",
-                        self.incarnation_id_for_name(&sandbox.name).ok_or("import subject unproved")?,
+                        self.incarnation_id_for_name(&sandbox.name)
+                            .ok_or("import subject unproved")?,
                         request.slot,
                         request.relative_path.display()
                     ),
@@ -3429,7 +3485,9 @@ impl EpochCoordinator {
         else {
             return Err("credential import requires a non-executable file");
         };
-        let id = self.incarnation_id_for_name(&sandbox.name).map(str::to_owned)
+        let id = self
+            .incarnation_id_for_name(&sandbox.name)
+            .map(str::to_owned)
             .ok_or("credential incarnation unavailable")?;
         let mount = {
             let row = self
@@ -3520,7 +3578,8 @@ impl EpochCoordinator {
             request_id,
             &format!(
                 "sandbox://{}/{}/{}",
-                self.incarnation_id_for_name(&sandbox.name).ok_or("import subject unproved")?,
+                self.incarnation_id_for_name(&sandbox.name)
+                    .ok_or("import subject unproved")?,
                 slot,
                 relative_path.display()
             ),
@@ -3543,7 +3602,8 @@ impl EpochCoordinator {
         terminal_barrier_proved: bool,
         final_status: bool,
     ) -> Result<Option<RetainedExportResult>, &'static str> {
-        let sandbox = self.incarnation_id_for_name(&request.sandbox_id)
+        let sandbox = self
+            .incarnation_id_for_name(&request.sandbox_id)
             .and_then(|id| self.live_sandboxes.get(id))
             .and_then(|row| row.sandbox.clone())
             .ok_or("file.export current sandbox unavailable")?;
@@ -3559,12 +3619,9 @@ impl EpochCoordinator {
             .validate()
             .map_err(|_| "file.export request rejected")?;
         let command = request.helper_command()?;
-        let mut stage = crate::exec_core::FileStage::create(
-            &self.file_staging_root,
-            request.byte_length,
-            0,
-        )
-        .map_err(|_| "file.export capacity unavailable")?;
+        let mut stage =
+            crate::exec_core::FileStage::create(&self.file_staging_root, request.byte_length, 0)
+                .map_err(|_| "file.export capacity unavailable")?;
         let mut empty = std::io::empty();
         let result = tokio::task::block_in_place(|| {
             self.runtime.block_on(self.client.exec_sandbox_interactive(
@@ -3702,9 +3759,8 @@ fn fence_initiated(children: &mut [Child], fault: &EpochFault, fence_started_pat
 /// Writes one diagnostic line on a detached thread, so a blocked stderr never
 /// delays a fence or the fault return that follows it. A failed spawn drops the line.
 fn log_detached(line: String) {
-    let _ = crate::exec_core::ExecCtx::spawn_epoch_thread("log-detached", move || {
-        eprintln!("{line}")
-    });
+    let _ =
+        crate::exec_core::ExecCtx::spawn_epoch_thread("log-detached", move || eprintln!("{line}"));
 }
 
 /// Names the epoch fault in the invalidation log line.
@@ -3718,7 +3774,6 @@ fn invalidation_trigger(fault: &EpochFault) -> &'static str {
         EpochFault::DeleteOutcomeUncertain => "uncertain-delete",
     }
 }
-
 
 /// Names the first finished watched task, response before route, independently of diagnostics.
 pub(super) fn finished_watched_task(tasks: &HarnessTaskHandles) -> Option<MemberFailure> {
@@ -4246,7 +4301,6 @@ fn terminate_children(children: &mut [Child]) {
     }
 }
 
-
 #[cfg(test)]
 mod fixtures;
 
@@ -4268,10 +4322,16 @@ mod tests {
         let a_request = "a".repeat(64);
         let b_request = "b".repeat(64);
         let create_a = LifecycleEffectRequest::new(
-            &a_request, "a-attempt", &a_name, LifecycleEffectKind::CreateSandbox,
+            &a_request,
+            "a-attempt",
+            &a_name,
+            LifecycleEffectKind::CreateSandbox,
         );
         let create_b = LifecycleEffectRequest::new(
-            &b_request, "b-attempt", &b_name, LifecycleEffectKind::CreateSandbox,
+            &b_request,
+            "b-attempt",
+            &b_name,
+            LifecycleEffectKind::CreateSandbox,
         );
         let storage = |name: &str| StorageAttachmentRequest {
             storage_ref: name.to_owned(),
@@ -4280,16 +4340,26 @@ mod tests {
             layout_digest: "layout".to_owned(),
             targets: Vec::new(),
         };
-        host.reserve_incarnation(a, &create_a, &storage("volume-a")).unwrap();
-        host.reserve_incarnation(b, &create_b, &storage("volume-b")).unwrap();
+        host.reserve_incarnation(a, &create_a, &storage("volume-a"))
+            .unwrap();
+        host.reserve_incarnation(b, &create_b, &storage("volume-b"))
+            .unwrap();
         let (client, _gateway) = super::openshell_create_gateway_fixture_for(
             "ready-collection",
             &b_name,
             Some((b, host.physical_epoch())),
         )
         .await;
-        let stale = client.workspace("default").get_sandbox(&b_name).await.unwrap();
-        host.incarnation_bindings_mut().unwrap().admitted_slots.get_mut(b).unwrap()
+        let stale = client
+            .workspace("default")
+            .get_sandbox(&b_name)
+            .await
+            .unwrap();
+        host.incarnation_bindings_mut()
+            .unwrap()
+            .admitted_slots
+            .get_mut(b)
+            .unwrap()
             .native_id = Some(format!("original-{}", stale.id));
         let (bridge, route) = liveness_test_bridge();
         let (bootstrap, _) = liveness_test_bootstrap(route);
@@ -4306,7 +4376,10 @@ mod tests {
         let original = host.admitted_storage(b, host.physical_epoch()).unwrap();
         assert_eq!(original.storage_ref, "volume-b");
         let sibling = &host.live_sandboxes[b];
-        assert!(super::harness_bridge_is_live(sibling.bridge.as_ref(), sibling.bootstrap.as_ref()));
+        assert!(super::harness_bridge_is_live(
+            sibling.bridge.as_ref(),
+            sibling.bootstrap.as_ref()
+        ));
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4345,8 +4418,8 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use super::{EpochMemberSpec, spawn_member, wait_for_child_success};
-    use crate::durable_store::{ImageStore, StoreLineage};
     use super::{LifecycleEffectKind, LifecycleEffectRequest};
+    use crate::durable_store::{ImageStore, StoreLineage};
 
     /// Keeps a real bridge route task pending until its ordinary Drop cleanup.
     fn liveness_test_bridge() -> (
@@ -4367,10 +4440,7 @@ mod tests {
     /// Creates a real pending bootstrap response task whose completion is controllable.
     fn liveness_test_bootstrap(
         route: super::WatchedTask<Result<(), h2::Error>>,
-    ) -> (
-        super::WorkerBootstrapMonitor,
-        tokio::task::AbortHandle,
-    ) {
+    ) -> (super::WorkerBootstrapMonitor, tokio::task::AbortHandle) {
         let response = tokio::spawn(std::future::pending());
         let abort = response.abort_handle();
         (
@@ -4380,9 +4450,7 @@ mod tests {
     }
 
     /// Requires task completion as fixture setup, rather than mistaking a setup race for red.
-    async fn wait_for_liveness_test_bootstrap(
-        monitor: &super::WorkerBootstrapMonitor,
-    ) {
+    async fn wait_for_liveness_test_bootstrap(monitor: &super::WorkerBootstrapMonitor) {
         tokio::time::timeout(Duration::from_secs(1), async {
             while monitor.is_live() {
                 tokio::task::yield_now().await;
@@ -4941,7 +5009,8 @@ mod tests {
             )
         );
         assert_eq!(
-            super::member_failure_from_child_wait(3, Ok(Some(ExitStatus::from_raw(9)))).expect("signal"),
+            super::member_failure_from_child_wait(3, Ok(Some(ExitStatus::from_raw(9))))
+                .expect("signal"),
             MemberFailure::new(
                 MemberFailureSubject::OpenShellGateway,
                 MemberObservation::Signal(9),
@@ -5535,8 +5604,8 @@ mod tests {
             std::process::id()
         ));
         let archive = crate::durable_store::test_oci_archive(content);
-        let digest = crate::durable_store::oci_manifest_digest(&archive)
-            .expect("fixture manifest digest");
+        let digest =
+            crate::durable_store::oci_manifest_digest(&archive).expect("fixture manifest digest");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("fixture root");
         let archive_path = root.join("fixture.oci.tar");
@@ -6088,9 +6157,7 @@ mod tests {
             .and_then(std::ffi::OsStr::to_str)
             .expect("ASCII epoch name");
         assert_eq!(first.run_root().file_name(), first.epoch_root().file_name());
-        assert!(crate::contract::is_physical_epoch(
-            &first_physical_epoch
-        ));
+        assert!(crate::contract::is_physical_epoch(&first_physical_epoch));
         assert_eq!(first_physical_epoch, physical_epoch_for_plan(&first));
         assert_eq!(
             first_physical_epoch
@@ -7181,10 +7248,19 @@ mod tests {
             .unwrap()
             .0;
         let stop = exact_settlement.find("self.stop_original(").unwrap();
-        let release = exact_settlement.find("bindings.admitted_slots.remove(id)").unwrap();
-        let remove = exact_settlement.find("self.live_sandboxes.remove(id)").unwrap();
+        let release = exact_settlement
+            .find("bindings.admitted_slots.remove(id)")
+            .unwrap();
+        let remove = exact_settlement
+            .find("self.live_sandboxes.remove(id)")
+            .unwrap();
         assert!(stop < release && release < remove);
-        assert!(remove < exact_settlement.find("self.current_sandbox = None").unwrap());
+        assert!(
+            remove
+                < exact_settlement
+                    .find("self.current_sandbox = None")
+                    .unwrap()
+        );
 
         let legacy = source
             .split_once("fn settle_definite_sandbox_deletion(")
@@ -7613,18 +7689,18 @@ mod tests {
 
     #[test]
     fn c6_cas_commits_refuse_mismatched_exec_id_generation_or_native_id() {
-        use crate::exec_core::{Clock, EpochCancelToken, ManualClock};
+        use crate::contract::{
+            HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
+            canonical_json_string,
+        };
+        use crate::exec_core::ExecutorOutcome;
+        use crate::exec_core::SecretBuf;
         use crate::exec_core::{
             AttemptId, AttemptKey, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
             HostControl, PublicationDecision, PublicationProposal, SandboxFacts,
             SandboxStorageTuple,
         };
-        use crate::exec_core::ExecutorOutcome;
-        use crate::contract::{
-            HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
-            canonical_json_string,
-        };
-        use crate::exec_core::SecretBuf;
+        use crate::exec_core::{Clock, EpochCancelToken, ManualClock};
 
         let epoch = "hepoch_019af584-0000-7abc-8123-456789abcdef";
         let id = super::EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -7755,7 +7831,9 @@ mod tests {
             PublicationDecision::Accepted
         );
         assert_eq!(
-            control.sandbox_facts(id).and_then(|f| f.native_id.as_deref()),
+            control
+                .sandbox_facts(id)
+                .and_then(|f| f.native_id.as_deref()),
             Some("native-1")
         );
 
@@ -7820,7 +7898,9 @@ mod tests {
         );
         assert!(stale_actions.is_empty());
         assert_eq!(
-            control.sandbox_facts(id).and_then(|f| f.native_id.as_deref()),
+            control
+                .sandbox_facts(id)
+                .and_then(|f| f.native_id.as_deref()),
             Some("native-1")
         );
         assert!(control.is_epoch_healthy());

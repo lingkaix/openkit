@@ -11,11 +11,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
+use oci_client::Reference;
 use oci_client::manifest::{
     IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
     OCI_IMAGE_MEDIA_TYPE, OciImageManifest, OciManifest,
 };
-use oci_client::Reference;
 use sha2::{Digest, Sha256};
 
 use crate::exec_core::ExecDeadline;
@@ -61,7 +61,9 @@ impl OciArchive {
         manifest_matches_descriptor(manifest_bytes, media_type, declared_size)
     }
 
-    pub fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHeader>, AcquisitionError> {
+    pub fn next_tar_header<R: Read>(
+        archive: &mut R,
+    ) -> Result<Option<TarHeader>, AcquisitionError> {
         next_tar_header(archive)
     }
 
@@ -626,9 +628,7 @@ pub fn verify_oci_archive_before<R: Read + Seek>(
 ///
 /// Rejects malformed or ambiguous naming metadata and any normalized name in the
 /// fixed private retained-parent repository. The reader is rewound on success.
-pub fn verify_raw_import_names<R: Read + Seek>(
-    archive: &mut R,
-) -> Result<(), AcquisitionError> {
+pub fn verify_raw_import_names<R: Read + Seek>(archive: &mut R) -> Result<(), AcquisitionError> {
     let index_bytes = read_bounded_tar_member(archive, "index.json", OCI_DOCUMENT_MAX_BYTES)?
         .ok_or(AcquisitionError::InvalidOciResult)?;
     let index: serde_json::Value =
@@ -808,7 +808,6 @@ pub fn verify_descriptor_members<R: Read + Seek>(
     }
 }
 
-
 pub struct TarHeader {
     pub name: String,
     pub size: u64,
@@ -933,7 +932,10 @@ pub fn read_member_stream<R: Read>(
     Ok(())
 }
 
-pub fn read_archive_exact<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<(), AcquisitionError> {
+pub fn read_archive_exact<R: Read>(
+    reader: &mut R,
+    buffer: &mut [u8],
+) -> Result<(), AcquisitionError> {
     reader.read_exact(buffer).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             AcquisitionError::InvalidOciResult
@@ -992,7 +994,6 @@ pub enum ResolvedImport {
         descriptor_sizes: BTreeMap<String, u64>,
     },
 }
-
 
 /// One host-platform image manifest named by an index descriptor.
 #[derive(Debug)]
@@ -1130,7 +1131,6 @@ pub fn select_host_platform_manifest(
         _ => Err(AcquisitionError::AmbiguousHostPlatform),
     }
 }
-
 
 /// the existing digest or OCI errors for a malformed archive.
 pub fn resolve_import_archive<R: Read + Seek>(
@@ -1421,10 +1421,11 @@ pub fn write_import_projection<R: Read + Seek>(
     Ok(())
 }
 
-
-
 /// Encodes one deterministic regular-file ustar header.
-pub(super) fn regular_tar_header(name: &str, contents_len: u64) -> Result<[u8; 512], AcquisitionError> {
+pub(super) fn regular_tar_header(
+    name: &str,
+    contents_len: u64,
+) -> Result<[u8; 512], AcquisitionError> {
     if !name.is_ascii() || name.len() > 100 {
         return Err(AcquisitionError::InvalidOciResult);
     }

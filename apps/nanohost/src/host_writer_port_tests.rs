@@ -1,4 +1,7 @@
 //! GuardedMutation ports from u3_pending_port_tests. Use the real writer in all cases.
+use crate::boundary_tests::host_u3_cases_a_tests::{ID, LIMIT, open, root, run_in_child};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
+use crate::contract::FailureResidue;
 use crate::exec_core::{
     AttemptCancelHandle, AttemptId, Clock, CreateOutcome, DispositionKind, EpochCancelToken,
     ExecAbortReason, ExecCtx, GuardedMutation, GuardedReceiptAdmission, GuardedReceiptSettlement,
@@ -6,9 +9,6 @@ use crate::exec_core::{
     SettledReceiptEvidence, SharedReceiptStore, StorageEvidence, ValidateDecision, outcome_digest,
     test_points as points,
 };
-use crate::boundary_tests::host_u3_cases_a_tests::{ID, LIMIT, open, root, run_in_child};
-use crate::contract::FailureResidue;
-use crate::boundary_tests::session_test_peer::FixtureRoot;
 use std::sync::Arc;
 use tokio::time::timeout;
 
@@ -444,7 +444,9 @@ fn real_receipt_store_key_mismatch_and_retired_key_fail_closed() {
     };
     settle("a").unwrap();
     assert!(settle("b").is_err());
-    store.ack_verified_for_test(&create(), "hepoch_019af584-0000-7abc-8123-456789abcdef").unwrap();
+    store
+        .ack_verified_for_test(&create(), "hepoch_019af584-0000-7abc-8123-456789abcdef")
+        .unwrap();
     assert!(GuardedMutation::readback(&store, &create()).is_err());
     assert!(store.seed_admitted_for_test(&create()).is_err());
 }
@@ -452,7 +454,9 @@ fn real_receipt_store_key_mismatch_and_retired_key_fail_closed() {
 fn receipt_answers(store: &SharedReceiptStore, key: &ReceiptKey) -> (&'static str, &'static str) {
     let request = match key {
         ReceiptKey::Create { request_id, .. } => request_id,
-        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+        ReceiptKey::Stop {
+            delete_request_id, ..
+        } => delete_request_id,
     };
     let state = store.lookup_receipt(request).0;
     let evidence = match GuardedMutation::readback(store, key) {
@@ -497,7 +501,11 @@ async fn r2_02_untouched_key_stays_definite_during_write() {
     );
     assert_eq!(receipt_answers(&store, &active), ("admitted", "admitted"));
     assert_eq!(receipt_answers(&store, &untouched), ("absent", "absent"));
-    assert_eq!(during, ("absent", "absent"), "an unrelated write hid a quiet key");
+    assert_eq!(
+        during,
+        ("absent", "absent"),
+        "an unrelated write hid a quiet key"
+    );
 }
 
 async fn admit_without_settlement(ctx: &ExecCtx, store: &SharedReceiptStore, key: ReceiptKey) {
@@ -513,7 +521,9 @@ async fn admit_without_settlement(ctx: &ExecCtx, store: &SharedReceiptStore, key
             }
         },
     );
-    let _ = timeout(LIMIT, issue).await.expect("admission did not finish");
+    let _ = timeout(LIMIT, issue)
+        .await
+        .expect("admission did not finish");
 }
 
 #[tokio::test]
@@ -537,7 +547,11 @@ async fn r2_02_settled_on_disk_is_unknown_until_publication() {
         |_| async { ValidateDecision::Proceed(()) },
         |_, _| async move {
             // Admission is published before issue. Pause only the settlement.
-            assert!(armed.send(points::arm_writer_before_index_publish()).is_ok());
+            assert!(
+                armed
+                    .send(points::arm_writer_before_index_publish())
+                    .is_ok()
+            );
             IssueResult::proved_create_settled((), format!("sha256:{}", "e".repeat(64)))
         },
     );
@@ -603,7 +617,10 @@ async fn r2_02_failed_ack_sync_after_unlink_is_unknown() {
     resident(&mut s, "native-id".into());
     send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
     assert_eq!(status(&mut s, ID)["phase"], "absent");
-    assert_eq!(receipt_answers(&s.shared_receipts, &key), ("settled", "settled"));
+    assert_eq!(
+        receipt_answers(&s.shared_receipts, &key),
+        ("settled", "settled")
+    );
     let (_guard, fault) = points::arm_fail_ack_dir_sync_once();
     send(&mut s, 3, vec![sandbox(ID, Forget)]).await;
     s.shared_receipts.check_identity().unwrap();
@@ -636,7 +653,12 @@ async fn r2_02_stopped_writer_never_publishes_absence() {
     let (_guard, fault) = points::arm_stop_writer_after_admit_once();
     admit_without_settlement(&ctx, &store, key.clone()).await;
     assert_eq!(fault.hits(), 1);
-    assert!(dir.0.join("receipts").join(format!("{request_id}.json")).is_file());
+    assert!(
+        dir.0
+            .join("receipts")
+            .join(format!("{request_id}.json"))
+            .is_file()
+    );
     assert!(store.check_identity().is_err());
     for reader in [before, store.snapshot()] {
         assert_eq!(reader.lookup(request_id).0, "unknown");
@@ -664,7 +686,10 @@ async fn r2_01_changed_stop_outcome_is_quarantined_at_retirement() {
     resident(&mut s, "native-id".into());
     send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
     assert_eq!(status(&mut s, ID)["phase"], "absent");
-    assert_eq!(receipt_answers(&s.shared_receipts, &key), ("settled", "settled"));
+    assert_eq!(
+        receipt_answers(&s.shared_receipts, &key),
+        ("settled", "settled")
+    );
 
     // Keep the owner, request and valid Stop shape. Change only the digest
     // between the accepted proof and the writer's reread at Forget.
@@ -707,7 +732,10 @@ async fn r2_02_identity_read_error_cannot_prove_absence() {
     )
     .await;
     assert!(store.check_identity().is_err());
-    assert!(!matches!(result.kind(), DispositionKind::ProvedOutcome { .. }));
+    assert!(!matches!(
+        result.kind(),
+        DispositionKind::ProvedOutcome { .. }
+    ));
     assert!(!files.join(format!("{request_id}.json")).exists());
     for reader in [before, store.snapshot()] {
         let state = reader.lookup(request_id).0;
@@ -743,7 +771,10 @@ async fn r2_02_quarantined_settlement_cannot_replay_on_retry() {
     let path = dir.0.join("receipts").join(format!("{request_id}.json"));
     let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert!(!disk["outcome"].is_null());
-    assert!(!matches!(first.kind(), DispositionKind::ProvedOutcome { .. }));
+    assert!(!matches!(
+        first.kind(),
+        DispositionKind::ProvedOutcome { .. }
+    ));
     assert_eq!(receipt_answers(&store, &key), ("unknown", "unknown"));
 
     let retry = GuardedMutation::guarded_with_receipt::<(), (), _, _, _, _>(
@@ -786,14 +817,15 @@ async fn check_recovery_identity(key: ReceiptKey, fail_from: usize) {
 
     let entered = AtomicBool::new(false);
     let (guard, fault) = points::arm_fail_identity_read_from(&dir.0.join("receipts"), fail_from);
-    let result = GuardedMutation::recover_pending_async::<(), _, _>(&ctx, &store, key.clone(), |_| async {
-        entered.store(true, SeqCst);
-        IssueResult::Uncertain {
-            what: "pending".into(),
-            inspection: "check receipt".into(),
-        }
-    })
-    .await;
+    let result =
+        GuardedMutation::recover_pending_async::<(), _, _>(&ctx, &store, key.clone(), |_| async {
+            entered.store(true, SeqCst);
+            IssueResult::Uncertain {
+                what: "pending".into(),
+                inspection: "check receipt".into(),
+            }
+        })
+        .await;
     let hits = fault.hits();
     drop(guard);
     assert!(matches!(
@@ -807,7 +839,9 @@ async fn check_recovery_identity(key: ReceiptKey, fail_from: usize) {
     assert_eq!(fault.triggered(), !clean, "identity reads: {hits}");
     let request = match &key {
         ReceiptKey::Create { request_id, .. } => request_id,
-        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+        ReceiptKey::Stop {
+            delete_request_id, ..
+        } => delete_request_id,
     };
     let called = entered.load(SeqCst);
     for reader in [before, store.snapshot()] {
@@ -815,7 +849,10 @@ async fn check_recovery_identity(key: ReceiptKey, fail_from: usize) {
         let readback = reader.readback(&missing);
         if clean {
             assert_eq!(reader.lookup(request).0, "admitted");
-            assert_eq!(reader.readback(&key).unwrap(), ReadbackEvidence::PendingAdmitted);
+            assert_eq!(
+                reader.readback(&key).unwrap(),
+                ReadbackEvidence::PendingAdmitted
+            );
             assert_eq!(fault.failures(), 0);
             assert!(called);
             assert_eq!(lookup, "absent");
@@ -916,23 +953,31 @@ async fn check_recovery_reread(key: ReceiptKey, change: RecoveryReread) {
     store.check_identity().unwrap();
     let request = match &key {
         ReceiptKey::Create { request_id, .. } => request_id,
-        ReceiptKey::Stop { delete_request_id, .. } => delete_request_id,
+        ReceiptKey::Stop {
+            delete_request_id, ..
+        } => delete_request_id,
     };
     let reader = store.snapshot();
     assert_eq!(reader.lookup(request).0, "admitted");
-    assert_eq!(reader.readback(&key).unwrap(), ReadbackEvidence::PendingAdmitted);
+    assert_eq!(
+        reader.readback(&key).unwrap(),
+        ReadbackEvidence::PendingAdmitted
+    );
     let path = dir.0.join("receipts").join(format!("{request}.json"));
     let entered = AtomicBool::new(false);
     let (_guard, pause) = points::arm_pause_before_second_record_read(&path);
-    let recover = GuardedMutation::recover_pending_async::<(), _, _>(&ctx, &store, key.clone(), |_| async {
-        entered.store(true, SeqCst);
-        IssueResult::Uncertain {
-            what: "pending".into(),
-            inspection: "check receipt".into(),
-        }
-    });
+    let recover =
+        GuardedMutation::recover_pending_async::<(), _, _>(&ctx, &store, key.clone(), |_| async {
+            entered.store(true, SeqCst);
+            IssueResult::Uncertain {
+                what: "pending".into(),
+                inspection: "check receipt".into(),
+            }
+        });
     let change_on_disk = async {
-        timeout(LIMIT, pause.wait_arrived()).await.expect("second receipt read");
+        timeout(LIMIT, pause.wait_arrived())
+            .await
+            .expect("second receipt read");
         assert_eq!(pause.hits(), 2);
         let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(record["outcome"].is_null());
@@ -946,7 +991,8 @@ async fn check_recovery_reread(key: ReceiptKey, change: RecoveryReread) {
                 });
                 if matches!(key, ReceiptKey::Stop { .. }) {
                     record["storageRef"] = json!("storage-one");
-                    record["extensions"]["scopeDigest"] = json!(format!("sha256:{}", "b".repeat(64)));
+                    record["extensions"]["scopeDigest"] =
+                        json!(format!("sha256:{}", "b".repeat(64)));
                 }
             }
             RecoveryReread::OtherOwner => {
@@ -972,7 +1018,10 @@ async fn check_recovery_reread(key: ReceiptKey, change: RecoveryReread) {
     if matches!(change, RecoveryReread::Unchanged) {
         assert_eq!(state, "admitted");
         assert_eq!(read.unwrap(), ReadbackEvidence::PendingAdmitted);
-        assert!(matches!(result.kind(), DispositionKind::PendingRecovery { .. }));
+        assert!(matches!(
+            result.kind(),
+            DispositionKind::PendingRecovery { .. }
+        ));
     }
 }
 

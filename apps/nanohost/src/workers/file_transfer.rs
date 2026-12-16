@@ -1,39 +1,42 @@
 //! Request-private file carriage with bounded buffers and occupied-disk admission.
 
-use std::future::Future;
 #[cfg(test)]
 use std::fs;
-use std::io::{self, Read};
+use std::future::Future;
 #[cfg(test)]
 use std::io::Write;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
-use crate::exec_core::{ExecAbortReason, ExecCtx};
-use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::contract::ProviderRefusal;
+use crate::contract::StaticProviderBinding;
+use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+#[cfg(test)]
+use crate::contract::{CHUNK_BYTES, FILE_BYTES};
+use crate::contract::{
+    FailureResidue, HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
+};
+use crate::epoch_runtime::NanoHostOpenShellClient;
+use crate::epoch_runtime::StandingResourceVault;
+use crate::epoch_runtime::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
+use crate::exec_core::ExecutorOutcome;
 use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptLoans, AttemptResidue, AttemptReturns, PublicationDecision,
     PublicationProposal, SandboxFacts,
 };
-use crate::exec_core::ExecutorOutcome;
-#[cfg(test)]
-use crate::contract::{CHUNK_BYTES, FILE_BYTES};
-use crate::epoch_runtime::StandingResourceVault;
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
+use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::exec_core::{ExecAbortReason, ExecCtx};
 use crate::exec_core::{FileStage, ImportEntry, VerifiedFile};
+use crate::exec_core::{
+    MaterialRevocationScope, MaterialUnit, RevocableView, SealedSecret, SecretBuf, StagedTempDir,
+};
 use crate::session::RawImportEntry;
-use crate::contract::{FailureResidue, HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec};
-use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
-use crate::epoch_runtime::NanoHostOpenShellClient;
-use crate::contract::ProviderRefusal;
-use crate::contract::StaticProviderBinding;
-use crate::epoch_runtime::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
-use crate::exec_core::{MaterialRevocationScope, MaterialUnit, RevocableView, SealedSecret, SecretBuf, StagedTempDir};
-
 
 /// Scrubs all string bytes inside a JSON value in place before drop (D8).
 #[allow(dead_code)]
@@ -126,7 +129,9 @@ pub trait TransferImportFetcher: Send + Sync {
         ctx: &'a ExecCtx,
         object_id: &'a str,
         staging_root: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>>;
+    ) -> Pin<
+        Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>,
+    >;
 }
 
 /// Production H2 implementation of `TransferImportFetcher`.
@@ -144,7 +149,9 @@ impl TransferImportFetcher for H2TransferImportFetcher {
         ctx: &'a ExecCtx,
         object_id: &'a str,
         staging_root: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>> {
+    ) -> Pin<
+        Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>,
+    > {
         let authority = self.authority.clone();
         let sender = self.sender.clone();
         Box::pin(async move {
@@ -398,10 +405,12 @@ impl SandboxTransferClient for OpenShellTransferClient {
     ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>> {
         Box::pin(async move {
             let mut source_file = match entry {
-                ImportEntry::File { file, .. } => match OpenSandboxBridge::read_import_staging(file, request) {
-                    Ok(source) => Some(source),
-                    Err(_) => return Err(TransferExecError::LocalPreSendRefusal),
-                },
+                ImportEntry::File { file, .. } => {
+                    match OpenSandboxBridge::read_import_staging(file, request) {
+                        Ok(source) => Some(source),
+                        Err(_) => return Err(TransferExecError::LocalPreSendRefusal),
+                    }
+                }
                 ImportEntry::Directory => None,
             };
             let mut empty_source = io::empty();
@@ -627,7 +636,9 @@ fn read_verified_file_into_secret(
         usize::try_from(file.length()).map_err(|_| "reference.import carriage invalid")?;
     // U7: allocate lock-free revocable MaterialUnit BEFORE reading the first byte.
     let unit = MaterialUnit::new(scope, expected_len, "transfer-import-conversion");
-    let mut reader = file.reader().map_err(|_| "reference.import sealed body invalid")?;
+    let mut reader = file
+        .reader()
+        .map_err(|_| "reference.import sealed body invalid")?;
     let mut chunk = [0_u8; crate::contract::Contract::CHUNK_BYTES];
     let mut read_total = 0usize;
     while read_total < expected_len {
@@ -700,31 +711,31 @@ pub async fn run_transfer_import_attempt(
             sha256,
             has_provider_binding,
         ),
-            Ok(_) => {
-                return AttemptWorkResult {
-                    outcome: ExecutorOutcome::Failed {
-                        cause: "transfer.import worker received non-import spec".to_string(),
-                        residue: FailureResidue::None,
-                        detail: Some(json!({ "failureCode": "effect_failed" })),
-                    },
-                    returns: transfer_returns(loans),
-                    residue: AttemptResidue::None,
-                    proof: None,
-                };
-            }
-            Err(reason) => {
-                return AttemptWorkResult {
-                    outcome: ExecutorOutcome::Failed {
-                        cause: reason.to_string(),
-                        residue: FailureResidue::None,
-                        detail: Some(json!({ "failureCode": "effect_failed" })),
-                    },
-                    returns: transfer_returns(loans),
-                    residue: AttemptResidue::None,
-                    proof: None,
-                };
-            }
-        };
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "transfer.import worker received non-import spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns: transfer_returns(loans),
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns: transfer_returns(loans),
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
 
     if let Err(reason) = grant.ctx.check() {
         return transfer_abort_result(false, true, reason, transfer_returns(loans));
@@ -1163,10 +1174,12 @@ pub async fn run_transfer_import_attempt(
                     .await;
                     secret_view.zero_now();
                     match disposition.into_kind() {
-                        DispositionKind::ProvedOutcome { value: Some(out), .. } => out,
-                        DispositionKind::NoIssue { abort: Some(abort), .. } => {
-                            ImportWorkOutcome::PreContactAborted(abort)
-                        }
+                        DispositionKind::ProvedOutcome {
+                            value: Some(out), ..
+                        } => out,
+                        DispositionKind::NoIssue {
+                            abort: Some(abort), ..
+                        } => ImportWorkOutcome::PreContactAborted(abort),
                         DispositionKind::NoIssue { .. } => {
                             ImportWorkOutcome::PreContactFailed("reference.import Provider refused")
                         }
@@ -1184,7 +1197,9 @@ pub async fn run_transfer_import_attempt(
                         }
                     }
                 } else {
-                    ImportWorkOutcome::PreContactFailed("reference.import Provider publisher unavailable")
+                    ImportWorkOutcome::PreContactFailed(
+                        "reference.import Provider publisher unavailable",
+                    )
                 }
             }
         }
@@ -1193,36 +1208,39 @@ pub async fn run_transfer_import_attempt(
         "runtime-credential" | "runtime-credential-replace"
     ) {
         // Sub-path B: Runtime credential delivery into lent `loans.carrier` via D8 `SecretBuf` / `RevocableView`.
-        let extracted: Result<(SecretBuf, SecretBuf, String, u64), &'static str> = match file_data.entry {
-            ImportEntry::File {
-                executable: false,
-                file,
-            } => {
-                let digest = file.digest().to_string();
-                let len = file.length();
-                let deliver_res = match file.into_secret_buf() {
-                    Ok(secret) => {
-                        #[cfg(test)]
-                        crate::exec_core::test_points::register_live_material_unit(
-                            "credential-import-conversion".to_owned(),
-                            crate::exec_core::test_points::MaterialUnitKind::ConversionOutput,
-                            secret.wipe_observer(),
-                        );
-                        Ok(secret)
-                    }
-                    Err(file) => {
-                        read_verified_file_into_secret(&file, crate::contract::Contract::FILE_BYTES, grant.material_scope.clone())
-                    }
-                };
-                deliver_res.and_then(|deliver_buf| {
-                    let verify_buf = deliver_buf
-                        .try_duplicate_revocable()
-                        .map_err(|_| "reference.import secret revoked")?;
-                    Ok((deliver_buf, verify_buf, digest, len))
-                })
-            }
-            _ => Err("reference.import credential carriage invalid"),
-        };
+        let extracted: Result<(SecretBuf, SecretBuf, String, u64), &'static str> =
+            match file_data.entry {
+                ImportEntry::File {
+                    executable: false,
+                    file,
+                } => {
+                    let digest = file.digest().to_string();
+                    let len = file.length();
+                    let deliver_res = match file.into_secret_buf() {
+                        Ok(secret) => {
+                            #[cfg(test)]
+                            crate::exec_core::test_points::register_live_material_unit(
+                                "credential-import-conversion".to_owned(),
+                                crate::exec_core::test_points::MaterialUnitKind::ConversionOutput,
+                                secret.wipe_observer(),
+                            );
+                            Ok(secret)
+                        }
+                        Err(file) => read_verified_file_into_secret(
+                            &file,
+                            crate::contract::Contract::FILE_BYTES,
+                            grant.material_scope.clone(),
+                        ),
+                    };
+                    deliver_res.and_then(|deliver_buf| {
+                        let verify_buf = deliver_buf
+                            .try_duplicate_revocable()
+                            .map_err(|_| "reference.import secret revoked")?;
+                        Ok((deliver_buf, verify_buf, digest, len))
+                    })
+                }
+                _ => Err("reference.import credential carriage invalid"),
+            };
 
         match extracted {
             Err(reason) => {
@@ -1331,16 +1349,15 @@ pub async fn run_transfer_import_attempt(
                                                 "transfer.import.credential",
                                                 carrier,
                                                 move |carrier| match replace_parts {
-                                                    Some((addr, expected_rcpt, rcpt)) => {
-                                                        carrier.replace_secret(
+                                                    Some((addr, expected_rcpt, rcpt)) => carrier
+                                                        .replace_secret(
                                                             &sandbox_name_for_deliver,
                                                             Path::new(&addr),
                                                             &expected_rcpt,
                                                             &rcpt,
                                                             &view_for_deliver,
                                                             &digest_for_deliver,
-                                                        )
-                                                    }
+                                                        ),
                                                     None => carrier.import_secret(
                                                         &sandbox_name_for_deliver,
                                                         &rel_path_for_deliver,
@@ -1366,14 +1383,12 @@ pub async fn run_transfer_import_attempt(
                                                     inspection: "inspect_sandbox_state".to_owned(),
                                                 }
                                             }
-                                            Ok(Err(err)) => {
-                                                IssueResult::ProvedPreDispatchFailure {
-                                                    cause: err.message().to_owned(),
-                                                    storage_evidence:
-                                                        crate::exec_core::StorageEvidence::NotTouched,
-                                                    outcome_digest: String::new(),
-                                                }
-                                            }
+                                            Ok(Err(err)) => IssueResult::ProvedPreDispatchFailure {
+                                                cause: err.message().to_owned(),
+                                                storage_evidence:
+                                                    crate::exec_core::StorageEvidence::NotTouched,
+                                                outcome_digest: String::new(),
+                                            },
                                             Err(BlockingError::Aborted(abort)) => {
                                                 IssueResult::Proved {
                                                     value: Err(abort),
@@ -1383,8 +1398,9 @@ pub async fn run_transfer_import_attempt(
                                             Err(BlockingError::Failed(_)) => {
                                                 started_for_deliver.store(true, Ordering::SeqCst);
                                                 IssueResult::Uncertain {
-                                                    what: "transfer.import credential worker panicked"
-                                                        .to_owned(),
+                                                    what:
+                                                        "transfer.import credential worker panicked"
+                                                            .to_owned(),
                                                     inspection: "inspect_sandbox_state".to_owned(),
                                                 }
                                             }
@@ -1443,9 +1459,11 @@ pub async fn run_transfer_import_attempt(
                                             .await
                                         {
                                             Ok(Some(rows)) => Ok(rows),
-                                            Ok(None) => Err(ImportWorkOutcome::PostContactPresentResidue(
-                                                "reference.import failed or unknown",
-                                            )),
+                                            Ok(None) => {
+                                                Err(ImportWorkOutcome::PostContactPresentResidue(
+                                                    "reference.import failed or unknown",
+                                                ))
+                                            }
                                             Err(_) => Err(ImportWorkOutcome::PostContactUnproved(
                                                 "reference.import failed or unknown",
                                             )),
@@ -1456,10 +1474,12 @@ pub async fn run_transfer_import_attempt(
                                                 out
                                             }
                                             Ok(rows) => {
-                                                let verified_mounts = loans
-                                                    .carrier
-                                                    .as_ref()
-                                                    .is_some_and(|c| deps.vault.verify_carrier_mounts(c, &rows).is_ok());
+                                                let verified_mounts =
+                                                    loans.carrier.as_ref().is_some_and(|c| {
+                                                        deps.vault
+                                                            .verify_carrier_mounts(c, &rows)
+                                                            .is_ok()
+                                                    });
                                                 if !verified_mounts {
                                                     verify_view.zero_now();
                                                     ImportWorkOutcome::PostContactPresentResidue(
@@ -1684,10 +1704,12 @@ pub async fn run_transfer_import_attempt(
             )
             .await;
             match disposition.into_kind() {
-                DispositionKind::ProvedOutcome { value: Some(out), .. } => out,
-                DispositionKind::NoIssue { abort: Some(abort), .. } => {
-                    ImportWorkOutcome::PreContactAborted(abort)
-                }
+                DispositionKind::ProvedOutcome {
+                    value: Some(out), ..
+                } => out,
+                DispositionKind::NoIssue {
+                    abort: Some(abort), ..
+                } => ImportWorkOutcome::PreContactAborted(abort),
                 DispositionKind::NoIssue { .. } => {
                     ImportWorkOutcome::PreContactFailed("reference.import request rejected")
                 }
@@ -1722,9 +1744,7 @@ pub async fn run_transfer_import_attempt(
             proof: None,
         },
         ImportWorkOutcome::PostContactUnproved(reason) => {
-            if !did_start
-                && let Err(abort) = grant.ctx.check()
-            {
+            if !did_start && let Err(abort) = grant.ctx.check() {
                 return transfer_abort_result(false, true, abort, returns);
             }
             AttemptWorkResult {
@@ -2086,12 +2106,7 @@ pub async fn run_transfer_export_attempt(
                     };
                 };
                 let uploaded = uploader
-                    .upload_export(
-                        &grant.ctx,
-                        &grant.key.object_id,
-                        max_byte_length,
-                        &retained,
-                    )
+                    .upload_export(&grant.ctx, &grant.key.object_id, max_byte_length, &retained)
                     .await;
                 let byte_length = retained.byte_length();
                 let sha256 = retained.sha256().to_string();
@@ -2271,7 +2286,11 @@ mod tests {
         stage.write_all(b"abc").unwrap();
         let file = stage.complete(None).unwrap();
         let path = file.stage_directory_for_test().unwrap().join("payload");
-        fs::hard_link(&path, file.stage_directory_for_test().unwrap().join("alias")).unwrap();
+        fs::hard_link(
+            &path,
+            file.stage_directory_for_test().unwrap().join("alias"),
+        )
+        .unwrap();
         assert!(file.reader().is_err());
         fs::remove_file(file.stage_directory_for_test().unwrap().join("alias")).unwrap();
         fs::write(path, b"xyz").unwrap();
@@ -2338,7 +2357,8 @@ mod tests {
             &'a self,
             facts: &'a SandboxFacts,
             _ctx: &'a ExecCtx,
-        ) -> Pin<Box<dyn Future<Output = Result<ProvedSandbox, AddressError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<ProvedSandbox, AddressError>> + Send + 'a>>
+        {
             let ok = self.prove_ok;
             let name = crate::contract::sandbox_name(&facts.incarnation_id)
                 .unwrap_or_else(|_| "nh-test".to_string());
@@ -2369,18 +2389,16 @@ mod tests {
         ) -> Pin<
             Box<
                 dyn Future<
-                        Output = Result<
-                            Value,
-                            crate::epoch_runtime::StaticProviderActivationError,
-                        >,
+                        Output = Result<Value, crate::epoch_runtime::StaticProviderActivationError>,
                     > + Send
                     + 'a,
             >,
         > {
             self.activate_calls.fetch_add(1, Ordering::SeqCst);
-            let res = self.activate_result.clone().map_err(
-                crate::epoch_runtime::StaticProviderActivationError::PostWriteUnproved,
-            );
+            let res = self
+                .activate_result
+                .clone()
+                .map_err(crate::epoch_runtime::StaticProviderActivationError::PostWriteUnproved);
             Box::pin(async move { res })
         }
 
@@ -2390,24 +2408,26 @@ mod tests {
             _ctx: &'a ExecCtx,
             _sandbox_id: &'a str,
             _sandbox_name: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>>
+        {
             Box::pin(async move { Ok(Some(json!([]))) })
         }
 
         #[allow(clippy::type_complexity)]
-    fn exec_credential_verify<'a>(
+        fn exec_credential_verify<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
             _command: &'a [String],
             _sealed: SealedSecret,
             _expected_len: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>>
+        {
             Box::pin(async move { Ok((0, b"OPENKIT_CREDENTIAL_MOUNT_V1\n".to_vec())) })
         }
 
         #[allow(clippy::type_complexity)]
-    fn exec_import_entry<'a>(
+        fn exec_import_entry<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
@@ -2415,20 +2435,22 @@ mod tests {
             _entry: &'a ImportEntry,
             _request: &'a FileEffectRequest,
             _expected_len: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>>
+        {
             let res = self.import_exec_result.clone();
             Box::pin(async move { res })
         }
 
         #[allow(clippy::type_complexity)]
-    fn exec_export_file<'a>(
+        fn exec_export_file<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
             _command: &'a [String],
             stage: &'a mut FileStage,
             _output_limit: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<(i32, usize), TransferExecError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(i32, usize), TransferExecError>> + Send + 'a>>
+        {
             let exit = self.export_exit;
             let bytes = self.export_bytes.clone();
             Box::pin(async move {
@@ -2467,12 +2489,18 @@ mod tests {
 
     impl TransferImportFetcher for FakeImportFetcher {
         #[allow(clippy::type_complexity)]
-    fn fetch_import<'a>(
+        fn fetch_import<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _object_id: &'a str,
             staging_root: &'a Path,
-        ) -> Pin<Box<dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>> + Send + 'a>> {
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<(RawImportEntry, Option<Value>), &'static str>>
+                    + Send
+                    + 'a,
+            >,
+        > {
             let inc = self.incarnation_id.clone();
             let slot = self.slot.clone();
             let rel = self.relative_path.clone();
@@ -2527,9 +2555,9 @@ mod tests {
         spec: Value,
         facts: Option<SandboxFacts>,
     ) -> (AttemptGrant, crate::exec_core::AttemptCancelHandle) {
-        use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
-        use crate::exec_core::{AttemptId, AttemptOp};
         use crate::contract::HostObjectKind;
+        use crate::exec_core::{AttemptId, AttemptOp};
+        use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 
         let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(SystemClock::new());
         let epoch = EpochCancelToken::new();
@@ -2565,8 +2593,12 @@ mod tests {
             storage: SandboxStorageTuple {
                 storage_ref: "storage-1".to_string(),
                 attachment_generation: 1,
-                scope_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                layout_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                scope_digest:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                layout_digest:
+                    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        .to_string(),
             },
             credential_view_custody: None,
             bridge_open: true,
@@ -2614,9 +2646,11 @@ mod tests {
         );
         let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_transfer_import_attempt(deps, g, l, h)
-            }),
+            runtime.spawn(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_transfer_import_attempt(deps, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -2629,7 +2663,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn l4b_transfer_export_streams_verifies_and_uploads_then_handles_absent_and_not_regular() {
+    async fn l4b_transfer_export_streams_verifies_and_uploads_then_handles_absent_and_not_regular()
+    {
         use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
 
         let root = Fixture::new();
@@ -2671,9 +2706,11 @@ mod tests {
         );
         let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_transfer_export_attempt(deps, g, l, h)
-            }),
+            runtime.spawn(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_transfer_export_attempt(deps, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -2717,9 +2754,11 @@ mod tests {
             Some(test_sandbox_facts(inc_id)),
         );
         assert!(matches!(
-            runtime.spawn(grant_nr, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_transfer_export_attempt(deps_nr, g, l, h)
-            }),
+            runtime.spawn(
+                grant_nr,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_transfer_export_attempt(deps_nr, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice_nr = exit_rx.recv().await.expect("exit notice");

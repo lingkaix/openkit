@@ -23,30 +23,30 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
-use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
-#[cfg(test)]
-use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 use super::file_transfer::SandboxTransferClient;
 #[cfg(test)]
 use super::file_transfer::{ProvedSandbox, TransferExecError};
-use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
-use crate::exec_core::ExecutorOutcome;
-use crate::contract::{FailureResidue, HostTransferCollectMode, HostTransferObjectSpec};
-use crate::durable_store::PersistentVolumeStore;
-use crate::exec_core::RevocableView;
-use crate::contract::{CollectMode, SnapshotPair};
 #[cfg(test)]
 use crate::contract::COLLECT_CANDIDATE_MAX_BYTES;
 #[cfg(test)]
 use crate::contract::collect_result_is_admissible;
-use crate::durable_store::{CollectCommand, WorkspaceCollectDelivery};
+use crate::contract::{CollectMode, SnapshotPair};
+use crate::contract::{FailureResidue, HostTransferCollectMode, HostTransferObjectSpec};
+use crate::durable_store::PersistentVolumeStore;
+#[cfg(test)]
+use crate::durable_store::delivery_headers;
 #[cfg(test)]
 use crate::durable_store::{
     CandidateBody, WorkspaceCandidate, validate_collect_command, validate_collect_value,
 };
+use crate::durable_store::{CollectCommand, WorkspaceCollectDelivery};
+use crate::exec_core::ExecutorOutcome;
+use crate::exec_core::RevocableView;
+use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 #[cfg(test)]
-use crate::durable_store::delivery_headers;
+use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
 
 const OBJECT_ID_LEN: usize = 40;
 const LOOPBACK_WINDOW_BYTES: usize = 43;
@@ -61,7 +61,6 @@ const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_IGNORE_BYTES: usize = 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 4096;
 const REF_PROTECTION: &str = "refs/openkit/protection";
-
 
 /// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
 /// without `CollectPlan` or `ExecutionContext` (D2, D5, D8).
@@ -93,10 +92,7 @@ pub fn execute_collect_direct_with_ctx(
         return effect_failed(request_id);
     }
     for view in native_provider_views {
-        if !matches!(
-            view.is_valid_utf8(),
-            Ok(true)
-        ) {
+        if !matches!(view.is_valid_utf8(), Ok(true)) {
             return effect_failed(request_id);
         }
     }
@@ -161,10 +157,7 @@ impl CollectChecksFetcher for H2CollectChecksFetcher {
         let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::fetch_transfer_collect_checks(
-                ctx,
-                &authority,
-                &sender,
-                object_id,
+                ctx, &authority, &sender, object_id,
             )
             .await
         })
@@ -201,11 +194,7 @@ impl CollectCandidateUploader for H2CollectCandidateUploader {
         let sender = self.sender.clone();
         Box::pin(async move {
             crate::session::EstablishedOuterSession::upload_transfer_collect_candidate(
-                ctx,
-                &authority,
-                &sender,
-                object_id,
-                delivery,
+                ctx, &authority, &sender, object_id, delivery,
             )
             .await
         })
@@ -702,7 +691,8 @@ fn verify_git_capability_with_deadline(
 ) -> Result<(), &'static str> {
     const REJECTED: &str = "nanohost git prerequisite rejected";
     let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../deploy/host-manifest.json")).map_err(|_| REJECTED)?;
+        serde_json::from_str(include_str!("../../deploy/host-manifest.json"))
+            .map_err(|_| REJECTED)?;
     let requirement = profile["requirements"]
         .as_array()
         .ok_or(REJECTED)?
@@ -1770,7 +1760,9 @@ impl WorkspaceCollector {
             &decode_manifest(&self.read_blob(&base.manifest)?)?,
             &decode_manifest(&self.read_blob(&head.manifest)?)?,
         )?;
-        if length.saturating_add(modes.len() as u64) > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES {
+        if length.saturating_add(modes.len() as u64)
+            > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES
+        {
             let _ = fs::remove_file(&path);
             return Err(ScanFault::Failed);
         }
@@ -2635,9 +2627,9 @@ impl ManagedChild {
         _ctx: Option<&CollectCancelCtx>,
     ) -> Result<ExitStatus, ScanFault> {
         match self {
-            Self::Registered(registered) => registered
-                .wait_blocking()
-                .map_err(|_| ScanFault::Failed),
+            Self::Registered(registered) => {
+                registered.wait_blocking().map_err(|_| ScanFault::Failed)
+            }
         }
     }
 }
@@ -3508,9 +3500,7 @@ impl SecretChecker {
             }
         }
         for view in &self.revocable_needles {
-            let matched = view
-                .contains_in_haystack(&window)
-                .unwrap_or(true);
+            let matched = view.contains_in_haystack(&window).unwrap_or(true);
             if matched {
                 self.hit = true;
                 return;
@@ -3944,12 +3934,8 @@ mod tests {
             _ctx: &'a ExecCtx,
         ) -> Pin<
             Box<
-                dyn Future<
-                        Output = Result<
-                            super::ProvedSandbox,
-                            crate::contract::AddressError,
-                        >,
-                    > + Send
+                dyn Future<Output = Result<super::ProvedSandbox, crate::contract::AddressError>>
+                    + Send
                     + 'a,
             >,
         > {
@@ -3979,10 +3965,7 @@ mod tests {
         ) -> Pin<
             Box<
                 dyn Future<
-                        Output = Result<
-                            Value,
-                            crate::epoch_runtime::StaticProviderActivationError,
-                        >,
+                        Output = Result<Value, crate::epoch_runtime::StaticProviderActivationError>,
                     > + Send
                     + 'a,
             >,
@@ -4015,11 +3998,7 @@ mod tests {
             _sealed: crate::exec_core::SealedSecret,
             _expected_len: usize,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<(i32, Vec<u8>), super::TransferExecError>>
-                    + Send
-                    + 'a,
-            >,
+            Box<dyn Future<Output = Result<(i32, Vec<u8>), super::TransferExecError>> + Send + 'a>,
         > {
             Box::pin(async move { Err(super::TransferExecError::BackendFailed) })
         }
@@ -4033,11 +4012,7 @@ mod tests {
             _request: &'a crate::epoch_runtime::FileEffectRequest,
             _expected_len: usize,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<(i32, Vec<u8>), super::TransferExecError>>
-                    + Send
-                    + 'a,
-            >,
+            Box<dyn Future<Output = Result<(i32, Vec<u8>), super::TransferExecError>> + Send + 'a>,
         > {
             Box::pin(async move { Err(super::TransferExecError::BackendFailed) })
         }
@@ -4049,24 +4024,19 @@ mod tests {
             _command: &'a [String],
             _stage: &'a mut crate::exec_core::FileStage,
             _output_limit: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<(i32, usize), super::TransferExecError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
+        ) -> Pin<Box<dyn Future<Output = Result<(i32, usize), super::TransferExecError>> + Send + 'a>>
+        {
             Box::pin(async move { Err(super::TransferExecError::BackendFailed) })
         }
     }
 
     #[tokio::test]
     async fn l4b_transfer_collect_worker_handles_pre_cancel_and_storage_tuple_mismatch() {
-        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::contract::HostObjectKind;
         use crate::exec_core::{
             AttemptId, AttemptKey, AttemptOp, SandboxFacts, SandboxStorageTuple,
         };
-        use crate::contract::HostObjectKind;
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
 
         let inc_id = "sbxi_019af584-1234-7abc-8123-456789abcdec";
         let req_id_1 = "5555555555555555555555555555555555555555555555555555555555555555";
@@ -4113,7 +4083,8 @@ mod tests {
                 &'a self,
                 _ctx: &'a ExecCtx,
                 _object_id: &'a str,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send + 'a>> {
+            ) -> Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send + 'a>>
+            {
                 Box::pin(async move {
                     Ok(json!({
                         "runtimeEnv": [],
@@ -4144,10 +4115,8 @@ mod tests {
             ctx,
             Some(facts.clone()),
         );
-        let root = std::env::temp_dir().join(format!(
-            "openkit-l4b-collect-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("openkit-l4b-collect-test-{}", std::process::id()));
         let deps = TransferCollectWorkerDeps {
             sandbox_client: Arc::new(FakeCollectSandboxClient(true)),
             persistent_volumes: PersistentVolumeStore::open_for_test(
@@ -4160,9 +4129,11 @@ mod tests {
         };
         let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_transfer_collect_attempt(deps, g, l, h)
-            }),
+            runtime.spawn(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_transfer_collect_attempt(deps, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -4204,9 +4175,11 @@ mod tests {
             candidate_uploader: None,
         };
         assert!(matches!(
-            runtime.spawn(grant2, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_transfer_collect_attempt(deps2, g, l, h)
-            }),
+            runtime.spawn(
+                grant2,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_transfer_collect_attempt(deps2, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice2 = exit_rx.recv().await.expect("exit notice");
@@ -4241,10 +4214,8 @@ mod tests {
             "openkit-l4b-collect-revoked-{}",
             std::process::id()
         ));
-        let store = PersistentVolumeStore::open_for_test(
-            root.join("vols"),
-            root.join("docker.sock"),
-        );
+        let store =
+            PersistentVolumeStore::open_for_test(root.join("vols"), root.join("docker.sock"));
         let input = json!({
             "requestId": "req-revoked",
             "storageRef": "storage-1",
@@ -4277,8 +4248,8 @@ mod tests {
 
     #[test]
     fn l2_capture_with_exec_ctx_kills_process_group_and_streams_stdin_without_spawn() {
-        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
         use crate::exec_core::AttemptId;
+        use crate::exec_core::{AttemptCancelHandle, Clock, ManualClock};
 
         // Case 1: Large stdin (> 64 KiB pipe buffer) streams cleanly via multiplexed poll.
         let clock = Arc::new(SystemClock::new());
@@ -4308,10 +4279,8 @@ mod tests {
         assert_eq!(out.stdout, payload);
 
         // Case 2: Process-group kill and reap on cancel kills grandchild too.
-        let pid_file = std::env::temp_dir().join(format!(
-            "openkit-collect-pgid-{}.pid",
-            std::process::id()
-        ));
+        let pid_file =
+            std::env::temp_dir().join(format!("openkit-collect-pgid-{}.pid", std::process::id()));
         let _ = fs::remove_file(&pid_file);
         let mut sh = Command::new("/bin/sh");
         sh.arg("-c")
@@ -4345,7 +4314,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(dead, "grandchild pid {grandchild_pid} survived process-group kill");
+        assert!(
+            dead,
+            "grandchild pid {grandchild_pid} survived process-group kill"
+        );
 
         // Case 3: ManualClock deadline expiry aborts capture immediately.
         let mclock = Arc::new(ManualClock::new(1_000));
@@ -4436,7 +4408,7 @@ mod tests {
             runtime_env: Vec::new(),
             loopback_digests: dummy_digests(),
             native_provider_values: Vec::new(),
-        native_provider_views: Vec::new(),
+            native_provider_views: Vec::new(),
         }
     }
 
@@ -5929,7 +5901,10 @@ mod tests {
         let unit = include_str!("../../deploy/openkit-nanohost.service");
         assert!(unit.contains("ExecStart=/usr/lib/openkit/nanohost"));
         assert!(!unit.contains("ExecStart=/bin/sh"));
-        assert!(!include_str!("../durable_store/persistent_volume.rs").contains("establish_accepted_base"));
+        assert!(
+            !include_str!("../durable_store/persistent_volume.rs")
+                .contains("establish_accepted_base")
+        );
     }
 
     #[test]
@@ -6576,7 +6551,8 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&delivery.body()).unwrap();
         assert_eq!(result["outcome"], "baseline");
         assert_eq!(result.as_object().unwrap().len(), 3);
-        let head = crate::durable_store::required_pair(result.as_object().unwrap(), "head").unwrap();
+        let head =
+            crate::durable_store::required_pair(result.as_object().unwrap(), "head").unwrap();
         assert!(manifest_paths(&collector, &head.manifest).contains(&b"ignored".to_vec()));
         assert!(collector.state.is_none());
         drop(collector);
@@ -7116,7 +7092,8 @@ mod tests {
         let first: serde_json::Value =
             serde_json::from_slice(&collector.collect(&command).body()).unwrap();
         assert_eq!(first["outcome"], "baseline");
-        let original = crate::durable_store::required_pair(first.as_object().unwrap(), "head").unwrap();
+        let original =
+            crate::durable_store::required_pair(first.as_object().unwrap(), "head").unwrap();
         drop(collector);
 
         let mut reopened = fixture.open();

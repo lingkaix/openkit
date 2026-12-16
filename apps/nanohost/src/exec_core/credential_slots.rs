@@ -452,7 +452,10 @@ pub fn write_credential_slot_secret(
             message: "credential slot write requires a positive issuance generation".to_string(),
         });
     }
-    match material.secret.with_unsealed_for_slot_check(usable_okt_secret_bytes) {
+    match material
+        .secret
+        .with_unsealed_for_slot_check(usable_okt_secret_bytes)
+    {
         Ok(true) => {}
         Ok(false) => {
             return Err(SlotWriteError {
@@ -1704,5 +1707,4 @@ mod tests {
             SelectedSecretCredential::Empty
         ));
     }
-
 }

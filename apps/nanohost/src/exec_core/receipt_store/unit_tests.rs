@@ -115,11 +115,14 @@ fn incarnation_receipt_replays_the_original_host_binding() {
     let report = store.report(&[q]);
     let record = &report["reports"][0]["record"];
     assert_eq!(record["sandboxId"], id);
-    assert_eq!(record["extensions"]["hostBinding"], json!({
-        "mappingVersion": 1,
-        "locator": "nh-keplbp5c6sa3ohuf",
-        "backendSessionId": format!("{id}-4ee8b09a747f9257")
-    }));
+    assert_eq!(
+        record["extensions"]["hostBinding"],
+        json!({
+            "mappingVersion": 1,
+            "locator": "nh-keplbp5c6sa3ohuf",
+            "backendSessionId": format!("{id}-4ee8b09a747f9257")
+        })
+    );
 }
 
 #[test]
@@ -260,7 +263,8 @@ fn compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires
             })
         })
         .collect();
-    let complete = json!({"sandboxId": input["sandboxId"], "state": "created", "storage": {"targets": paths}});
+    let complete =
+        json!({"sandboxId": input["sandboxId"], "state": "created", "storage": {"targets": paths}});
     assert!(serde_json::to_vec(&complete).unwrap().len() > MAX_RECEIPT_BYTES);
     let outcome = CreateOutcome::Created {
         outcome_digest: outcome_digest(&complete).unwrap(),
@@ -281,10 +285,7 @@ fn compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires
         attempt_id: input["leaseId"].as_str().unwrap().to_owned(),
         sandbox_id: input["sandboxId"].as_str().unwrap().to_owned(),
         incarnation_id: input["incarnationId"].as_str().unwrap().to_owned(),
-        storage_ref: input["storage"]["storageRef"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
+        storage_ref: input["storage"]["storageRef"].as_str().unwrap().to_owned(),
         attachment_generation: input["storage"]["attachmentGeneration"].as_u64().unwrap(),
     };
     reopened.ack_verified(&create_key, epoch).unwrap();
@@ -646,7 +647,8 @@ fn interrupted_stop_settlement_from_pending_storage_recovers_pending_admission()
 #[test]
 fn shared_receipt_store_exposes_identity_readiness_and_unmaterialized_create_checks() {
     let fixture = Fixture::new();
-    let store = SharedReceiptStore::try_new(fixture.open(EPOCH_1).unwrap()).expect("open shared store");
+    let store =
+        SharedReceiptStore::try_new(fixture.open(EPOCH_1).unwrap()).expect("open shared store");
     assert_eq!(store.instance_id().unwrap().len(), 64);
     store.check_identity().unwrap();
     store.record_readiness(2).unwrap();

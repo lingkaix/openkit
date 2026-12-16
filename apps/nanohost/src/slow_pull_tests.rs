@@ -1,7 +1,7 @@
 //! H1 qualification through the real session owner, H2 listener and production dispatcher.
 
-use crate::epoch_runtime::EpochCoordinator;
 use crate::boundary_tests::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
+use crate::epoch_runtime::EpochCoordinator;
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::os::unix::fs::PermissionsExt;
@@ -109,7 +109,9 @@ fn image_pull_keeps_the_session_responsive() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(crate::exec_core::test_points::scope_poll_sends(exercise_pull()));
+            .block_on(crate::exec_core::test_points::scope_poll_sends(
+                exercise_pull(),
+            ));
     });
 }
 
@@ -185,8 +187,8 @@ async fn exercise_pull() {
             report = &mut outcome => (report, None, Instant::now()),
         }
     };
-    let (last, max) = crate::exec_core::test_points::read_poll_sends()
-        .expect("no outbound command poll");
+    let (last, max) =
+        crate::exec_core::test_points::read_poll_sends().expect("no outbound command poll");
     let send_gap = max.max(end - last);
     let (_pipe, stop_started) = sibling.await.unwrap();
     peer.process.kill().await.unwrap();

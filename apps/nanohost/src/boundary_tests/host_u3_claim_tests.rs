@@ -79,8 +79,14 @@ fn apply_facts(s: &mut SessionControlLoop, ctx: &ExecCtx, facts: &[Fact]) {
             EpochEnd => s.close_epoch_off_loop("outer_session_terminal"),
         }
         let applied = &facts[..=i];
-        assert_eq!(ctx.attempt_material_revoked_flag().load(SeqCst), applied.contains(&Cancel));
-        assert_eq!(ctx.epoch_material_revoked_flag().load(SeqCst), applied.contains(&EpochEnd));
+        assert_eq!(
+            ctx.attempt_material_revoked_flag().load(SeqCst),
+            applied.contains(&Cancel)
+        );
+        assert_eq!(
+            ctx.epoch_material_revoked_flag().load(SeqCst),
+            applied.contains(&EpochEnd)
+        );
         assert_eq!(ctx.remaining().is_zero(), applied.contains(&Deadline));
     }
 }
@@ -93,7 +99,11 @@ fn resume_and_check(label: &str, pause: &points::PauseController, runs: bool) {
         points::wait_blocking_label_worker_returned_blocking(label, 1, LIMIT),
         "{label} stalled"
     );
-    assert_eq!(points::blocking_label_callback_entered_count(label), usize::from(runs), "{label}");
+    assert_eq!(
+        points::blocking_label_callback_entered_count(label),
+        usize::from(runs),
+        "{label}"
+    );
 }
 
 async fn stop(window: Window, facts: &[Fact]) {
@@ -122,7 +132,10 @@ async fn stop(window: Window, facts: &[Fact]) {
     .expect("Stop ingress did not reach the gate");
     assert!(ctx.check().is_ok());
     let claimed = matches!(window, InCallback);
-    assert_eq!(points::blocking_label_callback_entered_count(INGRESS), usize::from(claimed));
+    assert_eq!(
+        points::blocking_label_callback_entered_count(INGRESS),
+        usize::from(claimed)
+    );
     apply_facts(&mut s, &ctx, facts);
 
     let runs = claimed || facts.is_empty();
@@ -134,7 +147,10 @@ async fn stop(window: Window, facts: &[Fact]) {
         exit
     } else {
         if claimed && !facts.is_empty() {
-            tick(&mut s, DEADLINE_SANDBOX_RELEASE_MS + CANCEL_JOIN_GRACE_MS + 2);
+            tick(
+                &mut s,
+                DEADLINE_SANDBOX_RELEASE_MS + CANCEL_JOIN_GRACE_MS + 2,
+            );
             assert_eq!(status(&mut s, ID)["step"], "cancel_unjoined");
         }
         if claimed || matches!(window, RunnableWaiter) {
@@ -158,7 +174,10 @@ async fn stop(window: Window, facts: &[Fact]) {
     s.handle_attempt_exit(exit, None, None).unwrap();
     assert!(s.control.kernel_exec_id_for(&key).is_none());
     assert_eq!(s.attempt_runtime.active_attempt_count(), 0);
-    assert_eq!(points::blocking_label_callback_entered_count(INGRESS), usize::from(runs));
+    assert_eq!(
+        points::blocking_label_callback_entered_count(INGRESS),
+        usize::from(runs)
+    );
     assert!(s.attempt_done_rx.try_recv().is_err(), "duplicate exit");
 }
 
@@ -171,8 +190,18 @@ macro_rules! stop_case {
     };
 }
 
-stop_case!(review_23_stop_withdrawn_before_claim_cancel_epoch, FullPool, Cancel, EpochEnd);
-stop_case!(review_23_stop_withdrawn_before_claim_epoch_cancel, FullPool, EpochEnd, Cancel);
+stop_case!(
+    review_23_stop_withdrawn_before_claim_cancel_epoch,
+    FullPool,
+    Cancel,
+    EpochEnd
+);
+stop_case!(
+    review_23_stop_withdrawn_before_claim_epoch_cancel,
+    FullPool,
+    EpochEnd,
+    Cancel
+);
 stop_case!(full_pool_no_stop, FullPool);
 
 stop_case!(paused_cancel, BeforeClaim, Cancel);
@@ -205,37 +234,47 @@ async fn effect(case: Effect, withdraw: bool) {
     }
     let dir = root("no-issue");
     let (label, object) = match case {
-        Effect::Purge => ("storage.purge", HostDesiredObject {
-            id: "purge".into(),
-            kind: HostObjectKind::Storage,
-            want: Run,
-            spec: json!({"operation":"purge", "storageRef":"storage-a", "attachmentGeneration":1}),
-        }),
-        Effect::Acquire => ("image.acquire.import", HostDesiredObject {
-            id: "acquire".into(),
-            kind: HostObjectKind::Image,
-            want: Run,
-            spec: json!({
-                "operation":"acquire", "imageReference":format!("sha256:{}", "a".repeat(64)),
-            }),
-        }),
-        Effect::Collect => ("transfer.collect", HostDesiredObject {
-            id: collect_request_id(),
-            kind: HostObjectKind::Transfer,
-            want: Run,
-            spec: json!({
-                "operation":"collect", "incarnationId":ID, "sandboxId":ID,
-                "mode":"baseline", "storageRef":"storage-one",
-                "scopeDigest":format!("sha256:{}", "b".repeat(64)),
-                "attachmentGeneration":1, "workSlot":"slotA", "collectionId":"collect.1",
-                "acceptedBase":null, "lastCaptured":null, "hasCredentialChecks":true,
-                "attemptNonce":"baseline",
-            }),
-        }),
+        Effect::Purge => (
+            "storage.purge",
+            HostDesiredObject {
+                id: "purge".into(),
+                kind: HostObjectKind::Storage,
+                want: Run,
+                spec: json!({"operation":"purge", "storageRef":"storage-a", "attachmentGeneration":1}),
+            },
+        ),
+        Effect::Acquire => (
+            "image.acquire.import",
+            HostDesiredObject {
+                id: "acquire".into(),
+                kind: HostObjectKind::Image,
+                want: Run,
+                spec: json!({
+                    "operation":"acquire", "imageReference":format!("sha256:{}", "a".repeat(64)),
+                }),
+            },
+        ),
+        Effect::Collect => (
+            "transfer.collect",
+            HostDesiredObject {
+                id: collect_request_id(),
+                kind: HostObjectKind::Transfer,
+                want: Run,
+                spec: json!({
+                    "operation":"collect", "incarnationId":ID, "sandboxId":ID,
+                    "mode":"baseline", "storageRef":"storage-one",
+                    "scopeDigest":format!("sha256:{}", "b".repeat(64)),
+                    "attachmentGeneration":1, "workSlot":"slotA", "collectionId":"collect.1",
+                    "acceptedBase":null, "lastCaptured":null, "hasCredentialChecks":true,
+                    "attemptNonce":"baseline",
+                }),
+            },
+        ),
     };
     let mut transport = None;
     let (_host, mut s, revision, mut desired) = if matches!(case, Effect::Collect) {
-        transport = Some(collect_transport(CollectResultScript::ChecksOnly, 1024, 256 * 1024).await);
+        transport =
+            Some(collect_transport(CollectResultScript::ChecksOnly, 1024, 256 * 1024).await);
         let (host, _) = EpochCoordinator::admitted_collection_fixture(&dir.0).await;
         let mut s = fixture::open_session(&dir.0, &dir.0.join("receipts"), &host);
         fixture::resident(&mut s, host.fixture_native_id(ID));
@@ -279,12 +318,21 @@ async fn effect(case: Effect, withdraw: bool) {
     assert_eq!(exit.key().object_id, id);
     if let Some((sender, driver, server)) = transport {
         drop(sender);
-        assert_eq!(timeout(LIMIT, server).await.unwrap().unwrap().paths, ["collect-checks"]);
+        assert_eq!(
+            timeout(LIMIT, server).await.unwrap().unwrap().paths,
+            ["collect-checks"]
+        );
         timeout(LIMIT, driver).await.unwrap().unwrap().unwrap();
     }
     if withdraw {
         assert!(
-            matches!(exit.outcome(), ExecutorOutcome::Failed { residue: FailureResidue::None, .. }),
+            matches!(
+                exit.outcome(),
+                ExecutorOutcome::Failed {
+                    residue: FailureResidue::None,
+                    ..
+                }
+            ),
             "{label} never started: {:?}",
             exit.outcome()
         );
@@ -293,7 +341,9 @@ async fn effect(case: Effect, withdraw: bool) {
             // The final context check can mask an uncertain import disposition.
             assert_eq!(
                 points::observed_image_acquire_dispositions(),
-                [points::ImageAcquireDispositionKind::ProvedAbort(ExecAbortReason::Cancelled)]
+                [points::ImageAcquireDispositionKind::ProvedAbort(
+                    ExecAbortReason::Cancelled
+                )]
             );
         }
     }
@@ -368,7 +418,10 @@ async fn metadata_handoff(delay: Duration) {
     if delay.is_zero() {
         assert!(entries > 0, "in-budget metadata never ran");
     } else {
-        assert_eq!(entries, 0, "handoff renewed the original one-second metadata cap");
+        assert_eq!(
+            entries, 0,
+            "handoff renewed the original one-second metadata cap"
+        );
     }
 }
 

@@ -41,12 +41,19 @@ async fn quarantine(files: &Path, store: &SharedReceiptStore, key: &ReceiptKey, 
     } else {
         let (ctx, _cancel, _clock) = context();
         let _ = GuardedMutation::recover_pending_async::<(), _, _>(
-            &ctx, store, key.clone(), |_| async { panic!("recovery despite staging error") },
-        ).await;
+            &ctx,
+            store,
+            key.clone(),
+            |_| async { panic!("recovery despite staging error") },
+        )
+        .await;
     }
     assert_eq!(trace.fault_hits(), 1);
     assert!(uncertain(&store.snapshot(), key));
-    assert_eq!(receipt_answers(store, &super::super::stop()), ("absent", "absent"));
+    assert_eq!(
+        receipt_answers(store, &super::super::stop()),
+        ("absent", "absent")
+    );
 }
 
 pub(super) fn settlement(key: &ReceiptKey) -> GuardedReceiptSettlement {
@@ -75,18 +82,27 @@ async fn recovery_after_fault(state: Memory, settled: bool) {
             let (ctx, _cancel, _clock) = context();
             let mut admitted = Vec::new();
             let issued = GuardedMutation::guarded_with_receipt(
-                &ctx, store, key.clone(),
+                &ctx,
+                store,
+                key.clone(),
                 |_| ready(ValidateDecision::Proceed(())),
                 |_, _| {
                     admitted = fs::read(&path).unwrap();
                     ready(if settled {
-                        IssueResult::Proved { value: (), settlement: Some(settlement(&key)) }
+                        IssueResult::Proved {
+                            value: (),
+                            settlement: Some(settlement(&key)),
+                        }
                     } else {
                         pending()
                     })
                 },
-            ).await;
-            assert_eq!(matches!(issued.kind(), DispositionKind::ProvedOutcome { .. }), settled);
+            )
+            .await;
+            assert_eq!(
+                matches!(issued.kind(), DispositionKind::ProvedOutcome { .. }),
+                settled
+            );
             store.check_identity().unwrap();
             let definite = if settled { "settled" } else { "admitted" };
             assert_eq!(receipt_answers(store, &key), (definite, definite));
@@ -120,16 +136,27 @@ async fn recovery_after_fault(state: Memory, settled: bool) {
             let result = GuardedMutation::recover_pending_async(&ctx, store, key.clone(), |_| {
                 callbacks += 1;
                 ready(pending())
-            }).await;
+            })
+            .await;
             drop(guard);
             assert_eq!(fs::read(&path).unwrap(), disk);
             let after = receipt_answers(store, &key);
-            let replay = matches!(result.kind(), DispositionKind::ProvedOutcome { replayed: Some(_), .. });
+            let replay = matches!(
+                result.kind(),
+                DispositionKind::ProvedOutcome {
+                    replayed: Some(_),
+                    ..
+                }
+            );
             let calls = trace.calls();
             let identity_reads = calls.iter().filter(|c| identity_read(c)).count();
-            let reads = calls.iter().filter(|c| c.op == Op::ReadFile && c.path == path).count();
+            let reads = calls
+                .iter()
+                .filter(|c| c.op == Op::ReadFile && c.path == path)
+                .count();
             let unknown = matches!(result.kind(), DispositionKind::PendingRecovery { .. })
-                && after == ("unknown", "unknown") && uncertain(&before, &key);
+                && after == ("unknown", "unknown")
+                && uncertain(&before, &key);
             let correct = if state == Memory::Quarantined {
                 // A per-key quarantine can only end on reopen.
                 calls.is_empty() && callbacks == 0 && unknown
@@ -137,19 +164,33 @@ async fn recovery_after_fault(state: Memory, settled: bool) {
                 // IdentityUncertain masks the committed frame. After the
                 // recheck, replay from memory without consulting stale bytes.
                 (state != Memory::IdentityUncertain || identity_reads > 0)
-                    && reads == 0 && callbacks == 0 && replay && after == ("settled", "settled")
+                    && reads == 0
+                    && callbacks == 0
+                    && replay
+                    && after == ("settled", "settled")
             } else if changed {
                 callbacks == 0 && unknown
             } else {
                 reads == 2 && callbacks == 1 && !replay && after == ("admitted", "admitted")
             };
             if !correct {
-                failures.push((request(&key).to_owned(), changed, calls.len(), reads,
-                    trace.fault_hits(), callbacks, replay, after));
+                failures.push((
+                    request(&key).to_owned(),
+                    changed,
+                    calls.len(),
+                    reads,
+                    trace.fault_hits(),
+                    callbacks,
+                    replay,
+                    after,
+                ));
             }
         }
     }
-    assert!(failures.is_empty(), "{state:?} settled={settled} inconsistent recovery: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "{state:?} settled={settled} inconsistent recovery: {failures:?}"
+    );
 }
 
 #[tokio::test]
@@ -235,9 +276,7 @@ async fn matrix_case(
     let path = files.join(format!("{}.json", request(key)));
     let before = fs::read(&path).unwrap();
     let (guard, trace) = arm_receipt_fs_sweep(&files, move |call| {
-        if identity_read(call)
-            && (fail_at == Some(call.seq) || fail_at == Some(0))
-        {
+        if identity_read(call) && (fail_at == Some(call.seq) || fail_at == Some(0)) {
             Action::FailEio
         } else {
             Action::Proceed
@@ -258,7 +297,8 @@ async fn matrix_case(
             let result = GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| {
                 callbacks += 1;
                 ready(pending())
-            }).await;
+            })
+            .await;
             matches!(result.kind(), DispositionKind::ProvedOutcome { .. })
         }
         Command::Retire => {
@@ -283,7 +323,9 @@ async fn matrix_case(
         }
     };
     drop(guard);
-    let reads: Vec<_> = trace.calls().into_iter()
+    let reads: Vec<_> = trace
+        .calls()
+        .into_iter()
         .filter(identity_read)
         .map(|c| c.seq)
         .collect();
@@ -307,7 +349,10 @@ async fn matrix_case(
         }
         if state == Memory::IdentityUncertain {
             assert!(!reads.is_empty(), "{label}: missing identity recheck");
-            assert_eq!(receipt_answers(&store, &super::super::stop()), ("absent", "absent"));
+            assert_eq!(
+                receipt_answers(&store, &super::super::stop()),
+                ("absent", "absent")
+            );
         }
         let expected = match (cmd, state) {
             (Command::RecoveredSettle, _) => unreachable!(),
@@ -335,11 +380,21 @@ async fn r3_fix1_command_memory_identity_matrix() {
     if run_in_child() {
         return;
     }
-    for cmd in [Command::Admit, Command::Settle, Command::Recover, Command::Retire] {
+    for cmd in [
+        Command::Admit,
+        Command::Settle,
+        Command::Recover,
+        Command::Retire,
+    ] {
         for (role, key) in [("Create", original()), ("Stop", t18_stop_key())] {
             let mut errors = 0;
             let mut no_io = 0;
-            for state in [Memory::Pending, Memory::Settled, Memory::Quarantined, Memory::IdentityUncertain] {
+            for state in [
+                Memory::Pending,
+                Memory::Settled,
+                Memory::Quarantined,
+                Memory::IdentityUncertain,
+            ] {
                 let reads = matrix_case(cmd, &key, state, None).await;
                 if reads.is_empty() {
                     matrix_case(cmd, &key, state, Some(0)).await;
@@ -351,7 +406,9 @@ async fn r3_fix1_command_memory_identity_matrix() {
                     }
                 }
             }
-            eprintln!("U3 case=memory command={cmd:?} role={role} states=4 identity_errors={errors} no_io={no_io}");
+            eprintln!(
+                "U3 case=memory command={cmd:?} role={role} states=4 identity_errors={errors} no_io={no_io}"
+            );
         }
     }
 }
@@ -366,26 +423,42 @@ async fn recheck_nonpending(key: &ReceiptKey, retired: bool, fail_at: usize) -> 
     }
     let store = &s.shared_receipts;
     store.check_identity().unwrap();
-    let expected = if retired { ("retired", "unknown") } else { ("absent", "absent") };
+    let expected = if retired {
+        ("retired", "unknown")
+    } else {
+        ("absent", "absent")
+    };
     assert_eq!(receipt_answers(store, key), expected);
     identity_error(&files, store);
     assert!(uncertain(&store.snapshot(), key));
 
     let (ctx, _cancel, _clock) = context();
     let (guard, trace) = arm_receipt_fs_sweep(&files, move |call| {
-        if call.seq == fail_at { Action::FailEio } else { Action::Proceed }
+        if call.seq == fail_at {
+            Action::FailEio
+        } else {
+            Action::Proceed
+        }
     });
-    let result = GuardedMutation::recover_pending_async::<(), _, _>(
-        &ctx, store, key.clone(), |_| async { panic!("no pending receipt for recovery") },
-    ).await;
+    let result =
+        GuardedMutation::recover_pending_async::<(), _, _>(&ctx, store, key.clone(), |_| async {
+            panic!("no pending receipt for recovery")
+        })
+        .await;
     drop(guard);
-    assert!(!matches!(result.kind(), DispositionKind::ProvedOutcome { .. }));
+    assert!(!matches!(
+        result.kind(),
+        DispositionKind::ProvedOutcome { .. }
+    ));
     assert_eq!(trace.fault_hits(), usize::from(fail_at != 0));
     if fail_at == 0 {
         assert!(trace.call_count() > 0);
         assert_eq!(receipt_answers(store, key), expected);
     } else {
-        assert!(uncertain(&store.snapshot(), key), "retired={retired} fail_at={fail_at}");
+        assert!(
+            uncertain(&store.snapshot(), key),
+            "retired={retired} fail_at={fail_at}"
+        );
     }
     trace.call_count()
 }
@@ -425,7 +498,10 @@ async fn live_settlement(key: &ReceiptKey, recovered: bool, fail_at: usize) -> V
                 Action::Proceed
             }
         }));
-        ready(IssueResult::Proved { value: (), settlement: Some(settlement(key)) })
+        ready(IssueResult::Proved {
+            value: (),
+            settlement: Some(settlement(key)),
+        })
     };
     let result = if recovered {
         admit_without_settlement(&ctx, &store, key.clone()).await;
@@ -433,21 +509,41 @@ async fn live_settlement(key: &ReceiptKey, recovered: bool, fail_at: usize) -> V
         GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| complete()).await
     } else {
         GuardedMutation::guarded_with_receipt(
-            &ctx, &store, key.clone(),
+            &ctx,
+            &store,
+            key.clone(),
             |_| ready(ValidateDecision::Proceed(())),
             |_, _| complete(),
-        ).await
+        )
+        .await
     };
     let (guard, trace) = armed.expect("live settlement did not run");
     drop(guard);
-    let reads: Vec<_> = trace.calls().into_iter().filter(identity_read).map(|c| c.seq).collect();
+    let reads: Vec<_> = trace
+        .calls()
+        .into_iter()
+        .filter(identity_read)
+        .map(|c| c.seq)
+        .collect();
     assert_eq!(trace.fault_hits(), usize::from(fail_at != 0));
     if fail_at == 0 {
-        assert!(!reads.is_empty(), "no identity check on settlement recovered={recovered}");
-        assert!(matches!(result.kind(), DispositionKind::ProvedOutcome { value: Some(()), .. }));
+        assert!(
+            !reads.is_empty(),
+            "no identity check on settlement recovered={recovered}"
+        );
+        assert!(matches!(
+            result.kind(),
+            DispositionKind::ProvedOutcome {
+                value: Some(()),
+                ..
+            }
+        ));
         assert_eq!(receipt_answers(&store, key), ("settled", "settled"));
     } else {
-        assert!(matches!(result.kind(), DispositionKind::PendingRecovery { .. }));
+        assert!(matches!(
+            result.kind(),
+            DispositionKind::PendingRecovery { .. }
+        ));
         assert!(uncertain(&store.snapshot(), key));
         assert!(uncertain(&store.snapshot(), &super::super::stop()));
     }
@@ -463,7 +559,10 @@ async fn check_live_settlement(recovered: bool) {
         for &seq in &reads {
             live_settlement(&key, recovered, seq).await;
         }
-        eprintln!("U3 case=live_settle role={role} recovered={recovered} identity_errors={}", reads.len());
+        eprintln!(
+            "U3 case=live_settle role={role} recovered={recovered} identity_errors={}",
+            reads.len()
+        );
     }
 }
 

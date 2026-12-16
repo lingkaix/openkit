@@ -20,22 +20,22 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
-use crate::contract::{MemberFailureSubject, RouteFamily};
+use super::fault::{WatchedTask, record_task_abort};
 #[cfg(test)]
-use crate::contract::{
-    CONNECTION_RECEIVE_WINDOW_BYTES, MAX_INFERENCE_WRITE_BYTES, NESTED_MAX_CONCURRENT_STREAMS,
-    PER_STREAM_RECEIVE_WINDOW_BYTES, route_family, route_stream_limit,
-};
+use super::route_projection::OuterRouteProjection;
 #[cfg(test)]
 use crate::contract::{
     BRIDGE_REESTABLISH_HARD_BOUND, BRIDGE_REESTABLISH_TARGET, CAPABILITY_IN_FLIGHT_BYTES,
     HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES, NANOHOST_CONTROL_IN_FLIGHT_BYTES,
     OUTER_MAX_CONCURRENT_STREAMS, WORKER_CONTROL_IN_FLIGHT_BYTES,
 };
-use crate::exec_core::{FileStage, VerifiedFile};
-use super::fault::{WatchedTask, record_task_abort};
 #[cfg(test)]
-use super::route_projection::OuterRouteProjection;
+use crate::contract::{
+    CONNECTION_RECEIVE_WINDOW_BYTES, MAX_INFERENCE_WRITE_BYTES, NESTED_MAX_CONCURRENT_STREAMS,
+    PER_STREAM_RECEIVE_WINDOW_BYTES, route_family, route_stream_limit,
+};
+use crate::contract::{MemberFailureSubject, RouteFamily};
+use crate::exec_core::{FileStage, VerifiedFile};
 
 pub const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
 const PRODUCED_FACT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
@@ -219,7 +219,9 @@ impl AsyncWrite for TcpForwardByteStream {
             }
             Poll::Ready(Ok(permit)) => {
                 self.pending_permit = None;
-                let count = input.len().min(crate::contract::Contract::MAX_INFERENCE_WRITE_BYTES);
+                let count = input
+                    .len()
+                    .min(crate::contract::Contract::MAX_INFERENCE_WRITE_BYTES);
                 permit.send(TcpForwardFrame {
                     payload: Some(tcp_forward_frame::Payload::Data(input[..count].to_vec())),
                 });
@@ -436,18 +438,22 @@ where
 {
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_connection_window_size(crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32)
+        .initial_connection_window_size(
+            crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
+        )
         .initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
         .max_send_buffer_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES)
         .max_concurrent_streams(crate::contract::Contract::NESTED_MAX_CONCURRENT_STREAMS);
     let mut connection: h2::server::Connection<_, Bytes> = builder.handshake(stream).await?;
-    let worker_control = Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(
-        RouteFamily::WorkerControl,
-    )));
-    let inference = Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(RouteFamily::Inference)));
-    let capabilities = Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(
-        RouteFamily::Capabilities,
-    )));
+    let worker_control = Arc::new(Semaphore::new(
+        crate::contract::Contract::route_stream_limit(RouteFamily::WorkerControl),
+    ));
+    let inference = Arc::new(Semaphore::new(
+        crate::contract::Contract::route_stream_limit(RouteFamily::Inference),
+    ));
+    let capabilities = Arc::new(Semaphore::new(
+        crate::contract::Contract::route_stream_limit(RouteFamily::Capabilities),
+    ));
 
     while let Some(incoming) = connection.accept().await {
         let (request, mut respond) = incoming?;
@@ -1024,11 +1030,11 @@ mod tests {
     use tokio::sync::{Notify, Semaphore, mpsc};
 
     use super::{
-     BRIDGE_REESTABLISH_TARGET, BridgeBinding,
-        BridgePredecessorFence, CAPABILITY_IN_FLIGHT_BYTES, CONNECTION_RECEIVE_WINDOW_BYTES,
-        EffectCarriage, FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence,
-        FileEffectRequest, HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES,
-        MAX_INFERENCE_WRITE_BYTES, NANOHOST_CONTROL_IN_FLIGHT_BYTES, NESTED_MAX_CONCURRENT_STREAMS,
+        BRIDGE_REESTABLISH_TARGET, BridgeBinding, BridgePredecessorFence,
+        CAPABILITY_IN_FLIGHT_BYTES, CONNECTION_RECEIVE_WINDOW_BYTES, EffectCarriage,
+        FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
+        HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES, MAX_INFERENCE_WRITE_BYTES,
+        NANOHOST_CONTROL_IN_FLIGHT_BYTES, NESTED_MAX_CONCURRENT_STREAMS,
         OUTER_MAX_CONCURRENT_STREAMS, PER_STREAM_RECEIVE_WINDOW_BYTES, ProducedFactBuffer,
         RouteFamily, TcpForwardByteStream, WORKER_CONTROL_IN_FLIGHT_BYTES, route_family,
         route_stream_limit, serve_sandbox_http2,
@@ -1800,7 +1806,10 @@ mod tests {
         assert_eq!(successor.current_pair_count(), 1);
         assert_eq!(successor.replayed_request_count(), 0);
         assert_eq!(BRIDGE_REESTABLISH_TARGET, Duration::from_secs(30));
-        assert_eq!(super::BRIDGE_REESTABLISH_HARD_BOUND, Duration::from_secs(120));
+        assert_eq!(
+            super::BRIDGE_REESTABLISH_HARD_BOUND,
+            Duration::from_secs(120)
+        );
     }
 
     /// Fixed import arguments retain exact file facts and only normalized executable flags.

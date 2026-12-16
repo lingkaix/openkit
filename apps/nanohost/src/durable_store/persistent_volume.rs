@@ -23,18 +23,21 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
-use crate::exec_core::{ExecAbortReason, ExecCtx};
-#[cfg(test)]
-use crate::exec_core::ExecDeadline;
-use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
-use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
-use crate::exec_core::ExecutorOutcome;
 #[cfg(test)]
 use super::collect_staging::{store_directory, validate_collect_command};
 #[cfg(test)]
 use super::oci_archive::host_oci_platform as host_oci_platform_for_test;
-use crate::contract::{CredentialBinding, FailureResidue, HostStorageOperation, StorageAttachmentRequest, StorageTargetBinding, VolumeMount};
+use crate::contract::{
+    CredentialBinding, FailureResidue, HostStorageOperation, StorageAttachmentRequest,
+    StorageTargetBinding, VolumeMount,
+};
+#[cfg(test)]
+use crate::exec_core::ExecDeadline;
+use crate::exec_core::ExecutorOutcome;
+use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
+use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::exec_core::{ExecAbortReason, ExecCtx};
 
 /// Definite seed refusal after the stopped container and staging are removed.
 pub const IMAGE_SEED_REJECTED: &str = "persistent storage image seed failed";
@@ -195,7 +198,11 @@ pub struct PersistentVolumeStore {
 impl PersistentVolumeStore {
     /// Opens retained metadata without settling any existing writer.
     pub fn open_fixed(docker_socket: PathBuf) -> Result<Self, &'static str> {
-        Self::open_at(PathBuf::from(crate::contract::Contract::PERSISTENT_VOLUME_ROOT), docker_socket, 0)
+        Self::open_at(
+            PathBuf::from(crate::contract::Contract::PERSISTENT_VOLUME_ROOT),
+            docker_socket,
+            0,
+        )
     }
 
     fn open_at(
@@ -351,10 +358,8 @@ impl PersistentVolumeStore {
         if let Some(layout) = self.fixture_prepared_layout(digest) {
             return Ok(layout);
         }
-        let output = self.docker_output_with_ctx(
-            &["image", "inspect", "--format", "{{json .}}", digest],
-            ctx,
-        )?;
+        let output = self
+            .docker_output_with_ctx(&["image", "inspect", "--format", "{{json .}}", digest], ctx)?;
         parse_image_inspect(digest, &output)
     }
 
@@ -367,7 +372,8 @@ impl PersistentVolumeStore {
         ctx: &ExecCtx,
         mut on_first_mutation: impl FnMut() -> Result<(), &'static str>,
     ) -> Result<Vec<VolumeMount>, &'static str> {
-        ctx.check().map_err(|_| "persistent storage attach aborted")?;
+        ctx.check()
+            .map_err(|_| "persistent storage attach aborted")?;
         validate_attachment_request(sandbox_id, request, layout)?;
         verify_private_directory(&self.root, self.owner_uid)
             .map_err(|_| "persistent volume root identity invalid")?;
@@ -425,7 +431,8 @@ impl PersistentVolumeStore {
                 return Err("persistent storage target identity conflict");
             }
         }
-        ctx.check().map_err(|_| "persistent storage attach aborted")?;
+        ctx.check()
+            .map_err(|_| "persistent storage attach aborted")?;
         on_first_mutation()?;
         let mut metadata = match previous {
             Some(metadata) => metadata,
@@ -739,7 +746,9 @@ impl PersistentVolumeStore {
         expected_generation: u64,
         lookup: impl Fn(&Path) -> io::Result<bool>,
     ) -> Value {
-        if crate::contract::Contract::validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
+        if crate::contract::Contract::validate_opaque_ref(storage_ref).is_err()
+            || expected_generation == 0
+        {
             return self.inspect_result(storage_ref, "conflicted", None);
         }
         if verify_private_directory(&self.root, self.owner_uid).is_err()
@@ -814,7 +823,9 @@ impl PersistentVolumeStore {
         expected_generation: u64,
         mut take_permit: impl FnMut() -> Result<(), E>,
     ) -> Result<Value, (E, bool)> {
-        if crate::contract::Contract::validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
+        if crate::contract::Contract::validate_opaque_ref(storage_ref).is_err()
+            || expected_generation == 0
+        {
             return Ok(json!({"storageRef": storage_ref, "state": "retained"}));
         }
         let mut mutated = false;
@@ -1060,7 +1071,11 @@ impl PersistentVolumeStore {
             return Err("persistent storage initialization incomplete");
         }
         // No request has been issued, so a missing daemon has no seed to join.
-        if !self.docker_socket.try_exists().map_err(|_| "persistent storage seed container failed")? {
+        if !self
+            .docker_socket
+            .try_exists()
+            .map_err(|_| "persistent storage seed container failed")?
+        {
             return Err("persistent storage seed container failed");
         }
         DirBuilder::new()
@@ -1092,16 +1107,19 @@ impl PersistentVolumeStore {
         let removed = self.docker_status(&["rm", "--volumes", &container]);
         let root_mode = settle_seed_copy(copied, removed, &staging)?;
         if validate_seed_tree(&staging).is_err() {
-            fs::remove_dir_all(&staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
+            fs::remove_dir_all(&staging)
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
             return Err("persistent storage seed rejected");
         }
         if finalize_seed_root(&staging, uid, gid, root_mode).is_err() {
-            fs::remove_dir_all(&staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
+            fs::remove_dir_all(&staging)
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
             return Err("persistent storage finalization failed");
         }
         let volume = association.join("volumes").join(key);
         if fs::rename(&staging, &volume).is_err() {
-            fs::remove_dir_all(&staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
+            fs::remove_dir_all(&staging)
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
             return Err("persistent storage publication failed");
         }
         File::open(association.join("volumes"))
@@ -1372,7 +1390,9 @@ impl PersistentVolumeStore {
             .spawn_pgid(&mut command)
             .map_err(|_| SeedCopyFailure::CopyFailed)?
             .map_err(|_| SeedCopyFailure::CopyFailed)?;
-        let stdout = registered.take_stdout().ok_or(SeedCopyFailure::CopyFailed)?;
+        let stdout = registered
+            .take_stdout()
+            .ok_or(SeedCopyFailure::CopyFailed)?;
         let reader = NonBlockingPipeReader::new(stdout, || {
             ctx.check().map_err(|_| ())?;
             Ok(ctx.remaining())
@@ -1732,7 +1752,11 @@ pub async fn run_storage_purge_attempt(
             async move {
                 match handle_for_purge
                     .run_blocking("storage.purge", move || {
-                        match store.purge_with_ctx(&storage_ref, attachment_generation, &ctx_for_purge) {
+                        match store.purge_with_ctx(
+                            &storage_ref,
+                            attachment_generation,
+                            &ctx_for_purge,
+                        ) {
                             Ok(result) => IssueResult::Proved {
                                 value: Ok(result),
                                 settlement: None,
@@ -1786,9 +1810,10 @@ pub async fn run_storage_purge_attempt(
             value: Some(Err(abort)),
             ..
         } => storage_abort_result(false, true, abort, returns),
-        DispositionKind::NoIssue { abort: Some(reason), .. } => {
-            storage_abort_result(false, true, reason, returns)
-        }
+        DispositionKind::NoIssue {
+            abort: Some(reason),
+            ..
+        } => storage_abort_result(false, true, reason, returns),
         DispositionKind::NoIssue { cause, .. } => AttemptWorkResult {
             outcome: ExecutorOutcome::Failed {
                 cause,
@@ -1821,7 +1846,11 @@ pub async fn run_storage_purge_attempt(
             residue: AttemptResidue::Unknown,
             proof: None,
         },
-        DispositionKind::PartialWork { cause, cleanup_facts, .. } => AttemptWorkResult {
+        DispositionKind::PartialWork {
+            cause,
+            cleanup_facts,
+            ..
+        } => AttemptWorkResult {
             outcome: ExecutorOutcome::Failed {
                 cause,
                 residue: FailureResidue::Present,
@@ -3029,10 +3058,10 @@ mod tests {
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::contract::HostObjectKind;
+    use crate::exec_core::{AttemptId, AttemptKey, AttemptOp};
     use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
     use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
-    use crate::exec_core::{AttemptId, AttemptKey, AttemptOp};
-    use crate::contract::HostObjectKind;
 
     /// Waits for both copy participants before classifying their observed outcomes.
     fn finish_seed_extraction(
@@ -3078,10 +3107,7 @@ mod tests {
         ImageStorageLayout {
             digest: digest.to_owned(),
             release_identity: json!({"sourceCommit": "a".repeat(40), "releaseTag": null}),
-            architecture: super::host_oci_platform_for_test()
-                .unwrap()
-                .1
-                .into(),
+            architecture: super::host_oci_platform_for_test().unwrap().1.into(),
             ..stored_layout()
         }
     }
@@ -4240,9 +4266,9 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original_metadata);
 
         reopened
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-one"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-one",
+            )))
             .unwrap();
         changed_request.attachment_generation = 4;
         let successor = reopened.attach("sandbox-next", &changed_request, &changed_layout);
@@ -4473,9 +4499,9 @@ mod tests {
 
         assert_eq!(store.purge("storage-subject", 4)["state"], "retained");
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-subject"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-subject",
+            )))
             .unwrap();
         assert_eq!(store.purge("storage-subject", 3)["state"], "retained");
         assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
@@ -4492,9 +4518,9 @@ mod tests {
         let mut store = test_store(&root);
         let (association, _) = stored_association(&store, "storage-subject", "sandbox-subject", 4);
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-subject"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-subject",
+            )))
             .unwrap();
         let tomb = store.purging_path("storage-subject");
         fs::rename(&association, &tomb).unwrap();
@@ -4506,9 +4532,9 @@ mod tests {
 
         let (association, _) = stored_association(&store, "storage-partial", "sandbox-partial", 5);
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-partial"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-partial",
+            )))
             .unwrap();
         let partial_tomb = store.purging_path("storage-partial");
         fs::rename(&association, &partial_tomb).unwrap();
@@ -4544,9 +4570,9 @@ mod tests {
         let mut store = test_store(&root);
         let (association, _) = stored_association(&store, "storage-subject", "sandbox-subject", 4);
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-subject"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-subject",
+            )))
             .unwrap();
         let tomb = store.purging_path("storage-subject");
         fs::rename(&association, &tomb).unwrap();
@@ -4571,9 +4597,9 @@ mod tests {
             stored_association(&store, "storage-subject", "sandbox-old", 4);
         fs::write(old_volume.join("retain.txt"), b"existing bytes").unwrap();
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-old"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-old",
+            )))
             .unwrap();
         let mut layout = stored_layout();
         layout.targets.insert(0, "/sandbox".into());
@@ -4620,9 +4646,9 @@ mod tests {
         let (association, volume) = stored_association(&store, "storage-hp28", "sandbox-hp28", 6);
         fs::write(volume.join("retained.txt"), b"intact").unwrap();
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sandbox-hp28"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-hp28",
+            )))
             .unwrap();
 
         let intact = store.inspect("storage-hp28", 6);
@@ -4694,10 +4720,8 @@ mod tests {
             "acceptedBase": null, "previousHead": null,
             "checkValues": {"runtimeEnv": [], "loopbackDigests": ["c".repeat(64), "d".repeat(64)]}
         });
-        let command = super::validate_collect_command(
-            &serde_json::to_vec(&input).unwrap(),
-        )
-        .unwrap();
+        let command =
+            super::validate_collect_command(&serde_json::to_vec(&input).unwrap()).unwrap();
         let resolved = store.resolve_collection(&command).unwrap();
         let fd_path = CString::new("a").unwrap();
         let raw = unsafe {
@@ -4760,12 +4784,7 @@ mod tests {
         fs::create_dir(&tomb).unwrap();
         assert!(store.resolve_collection(&command).is_err());
         fs::remove_dir(&tomb).unwrap();
-        let before = super::store_directory(
-            &root,
-            "storage-a",
-            &resolved.volume_ref,
-            "slotA",
-        );
+        let before = super::store_directory(&root, "storage-a", &resolved.volume_ref, "slotA");
         let mut new = original.clone();
         new.attachment_generation = 2;
         new.attachment.as_mut().unwrap().generation = 2;
@@ -4775,21 +4794,11 @@ mod tests {
         let reattached = store.resolve_collection(&next).unwrap();
         assert_eq!(
             before,
-            super::store_directory(
-                &root,
-                "storage-a",
-                &reattached.volume_ref,
-                "slotA"
-            )
+            super::store_directory(&root, "storage-a", &reattached.volume_ref, "slotA")
         );
         assert_ne!(
             before,
-            super::store_directory(
-                &root,
-                "storage-b",
-                "storage-b-volume",
-                "slotA"
-            )
+            super::store_directory(&root, "storage-b", "storage-b-volume", "slotA")
         );
         fs::remove_dir_all(&root).unwrap();
     }
@@ -4830,17 +4839,15 @@ mod tests {
 
     #[test]
     fn c7_a3_purge_with_permit_abort_before_rename_leaves_association_intact() {
-        let root = std::env::temp_dir().join(format!(
-            "openkit-c7-a3-purge-permit-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("openkit-c7-a3-purge-permit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut store = test_store(&root);
         let (_, vol) = stored_association(&store, "storage-keep", "sbx-1", 1);
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sbx-1"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sbx-1",
+            )))
             .unwrap();
         let file = vol.join("data.txt");
         fs::write(&file, b"kept").unwrap();
@@ -4908,9 +4915,11 @@ mod tests {
             5_000,
         );
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_storage_inspect_attempt(deps, g, l, h)
-            }),
+            runtime.spawn(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_storage_inspect_attempt(deps, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -4939,9 +4948,11 @@ mod tests {
             5_000,
         );
         assert!(matches!(
-            runtime.spawn(grant_missing, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_storage_inspect_attempt(deps_missing, g, l, h)
-            }),
+            runtime.spawn(
+                grant_missing,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_storage_inspect_attempt(deps_missing, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice_missing = exit_rx.recv().await.expect("exit notice");
@@ -4962,9 +4973,9 @@ mod tests {
         let mut store = test_store(&root);
         let (_, vol) = stored_association(&store, "storage-purge-worker", "sbx-1", 1);
         store
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some("sbx-1"),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sbx-1",
+            )))
             .unwrap();
         let file = vol.join("keep.txt");
         fs::write(&file, b"hello").unwrap();
@@ -4988,9 +4999,11 @@ mod tests {
             incarnation_by_sandbox_name: BTreeMap::new(),
         };
         assert!(matches!(
-            runtime.spawn(grant_cancel, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_storage_purge_attempt(deps_cancel, g, l, h)
-            }),
+            runtime.spawn(
+                grant_cancel,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_storage_purge_attempt(deps_cancel, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
@@ -5021,9 +5034,11 @@ mod tests {
             incarnation_by_sandbox_name: BTreeMap::new(),
         };
         assert!(matches!(
-            runtime.spawn(grant_ok, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                run_storage_purge_attempt(deps_ok, g, l, h)
-            }),
+            runtime.spawn(
+                grant_ok,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { run_storage_purge_attempt(deps_ok, g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice_ok = exit_rx.recv().await.expect("exit notice");

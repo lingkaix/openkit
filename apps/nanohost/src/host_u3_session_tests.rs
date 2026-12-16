@@ -71,8 +71,10 @@ async fn r2_04_physical_end_precedes_blocked_stderr_and_publication() {
         assert_eq!(inspection.observed_generation(), Some(1));
         let lock = hold_stderr();
         peer.first_connection.get().unwrap().abort();
-        until(|| points::h2_driver_exit_count() == 1 && points::diagnostic_writer_entry_count() > 0)
-            .await;
+        until(|| {
+            points::h2_driver_exit_count() == 1 && points::diagnostic_writer_entry_count() > 0
+        })
+        .await;
         let after_exit = inspection.observed_generation();
         pause.release();
         until(|| points::outer_session_reconnect_decision_count() > 0).await;
@@ -97,7 +99,12 @@ async fn r2_04_publication_precedes_one_disconnect() {
             until(|| peer.seen().iter().any(|e| e.path == EXCHANGE)).await;
             assert_eq!(points::observed_session_transitions(), [Connected(1)]);
             peer.first_connection.get().unwrap().abort();
-            until(|| peer.seen().iter().any(|e| e.connection == 1 && e.path == EXCHANGE)).await;
+            until(|| {
+                peer.seen()
+                    .iter()
+                    .any(|e| e.connection == 1 && e.path == EXCHANGE)
+            })
+            .await;
             assert_eq!(
                 points::observed_session_transitions(),
                 [Connected(1), Disconnected(1), Connected(2)]
@@ -117,14 +124,20 @@ async fn r2_04_full_diagnostics_drop_without_stalling_successors() {
     let receipts = receipt_root(&dir.0);
     let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
     let mut peer = CorePeer::start(|s, _| {
-        if s.connection < 4 { Reply::Status(503) } else { exchange(s, 1, &[]) }
+        if s.connection < 4 {
+            Reply::Status(503)
+        } else {
+            exchange(s, 1, &[])
+        }
     })
     .await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     let lock = hold_stderr();
-    let progress = host.wait(&mut peer, LIMIT, |log| {
-        log.iter().any(|e| e.connection == 4 && e.path == EXCHANGE)
-    }).await;
+    let progress = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 4 && e.path == EXCHANGE)
+        })
+        .await;
     let writers = points::diagnostic_writer_entry_count();
     let dropped = points::diagnostic_dropped_count();
     let restarts = points::outer_session_reconnect_decision_count();
@@ -140,8 +153,13 @@ async fn pending_enable(root: &Path) -> (EpochCoordinator, CreateGatewayFixture)
     let mut coordinator = witness_coordinator(&receipt_root(root), root);
     let (client, gateway) = create_gateway_fixture("fresh-empty").await;
     coordinator.fixture_gateway(client);
-    coordinator.fixture_observe_writer_renewal(tokio::time::Instant::now() + LIMIT, true).unwrap();
-    assert_eq!(coordinator.inspect_storage("storage-one", 1)["state"], "attached");
+    coordinator
+        .fixture_observe_writer_renewal(tokio::time::Instant::now() + LIMIT, true)
+        .unwrap();
+    assert_eq!(
+        coordinator.inspect_storage("storage-one", 1)["state"],
+        "attached"
+    );
     (coordinator, gateway)
 }
 
@@ -155,9 +173,11 @@ async fn r2_04_lost_enable_result_faults_epoch() {
     let mut peer = CorePeer::start(|s, _| exchange(s, 1, &[])).await;
     let mut host = witness_host(&receipt_root(&dir.0), &dir.0, &peer.url, coordinator);
     crate::tests::install_readiness_commit_hook(|| panic!("lose commit-readiness result"));
-    let result = host.wait(&mut peer, LIMIT, |log| {
-        log.iter().any(|e| e.connection != 0 || e.path == EXCHANGE)
-    }).await;
+    let result = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection != 0 || e.path == EXCHANGE)
+        })
+        .await;
     assert!(
         matches!(result, Waited::HostEnded(_))
             && dir.0.join("fence-started").is_file()
@@ -165,7 +185,8 @@ async fn r2_04_lost_enable_result_faults_epoch() {
             && points::observed_session_transitions().is_empty()
             && peer.dials.lock().unwrap().len() == 1,
         "lost proof must fence, not reconnect: {}, transitions={:?}",
-        describe(&result), points::observed_session_transitions()
+        describe(&result),
+        points::observed_session_transitions()
     );
 }
 
@@ -178,17 +199,30 @@ async fn r2_04_returned_proof_retries_once_and_done_is_sticky() {
     let (coordinator, _gateway) = pending_enable(&dir.0).await;
     let (_guard, fault) = points::arm_fail_readiness_writer_release_once();
     let mut peer = CorePeer::start(|s, _| {
-        if s.connection == 1 { Reply::Status(503) } else { exchange(s, 1, &[]) }
+        if s.connection == 1 {
+            Reply::Status(503)
+        } else {
+            exchange(s, 1, &[])
+        }
     })
     .await;
     let mut host = witness_host(&receipt_root(&dir.0), &dir.0, &peer.url, coordinator);
-    let result = host.wait(&mut peer, LIMIT, |log| {
-        log.iter().any(|e| e.connection == 2 && e.path == EXCHANGE)
-    }).await;
+    let result = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 2 && e.path == EXCHANGE)
+        })
+        .await;
     assert_eq!(fault.hits(), 1);
-    assert!(matches!(result, Waited::Met), "proof retry: {}", describe(&result));
+    assert!(
+        matches!(result, Waited::Met),
+        "proof retry: {}",
+        describe(&result)
+    );
     assert_eq!(points::readiness_enable_attempt_count(), 2);
-    assert_eq!(points::observed_session_transitions(), [Connected(2), Disconnected(2), Connected(3)]);
+    assert_eq!(
+        points::observed_session_transitions(),
+        [Connected(2), Disconnected(2), Connected(3)]
+    );
     let volumes = test_store(&dir.0.join("volumes"));
     assert_eq!(volumes.inspect("storage-one", 1)["state"], "available");
 }
@@ -221,10 +255,19 @@ async fn r2_04_ended_commit_joins_before_successor_writer() {
         // the late g1 renewal against an actual new on-disk attachment.
         sleep(3 * crate::OUTER_SESSION_RECONNECT_DELAY).await;
         let early_dials = peer.dials.lock().unwrap().len();
-        let serving = || peer.seen().iter().any(|e| e.connection == 1 && e.path == EXCHANGE);
+        let serving = || {
+            peer.seen()
+                .iter()
+                .any(|e| e.connection == 1 && e.path == EXCHANGE)
+        };
         let volumes = test_store(&dir.0.join("volumes"));
         let attach = || {
-            crate::durable_store::tests::stored_association(&volumes, "storage-two", "writer-two", 2);
+            crate::durable_store::tests::stored_association(
+                &volumes,
+                "storage-two",
+                "writer-two",
+                2,
+            );
         };
         let early = serving();
         if early {
@@ -283,7 +326,9 @@ async fn r2_04_join_services_t24_before_next_dial() {
     .await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     driving(&mut host, async {
-        timeout(LIMIT, paused.wait_arrived()).await.expect("first image started");
+        timeout(LIMIT, paused.wait_arrived())
+            .await
+            .expect("first image started");
         let (ready, release) = hold_commit();
         peer.first_connection.get().unwrap().abort();
         timeout(LIMIT, ready).await.unwrap().unwrap();
@@ -295,17 +340,32 @@ async fn r2_04_join_services_t24_before_next_dial() {
         let dials = peer.dials.lock().unwrap().len();
         let published = points::observed_session_connected_generations();
         release.send(()).unwrap();
-        until(|| peer.seen().iter().any(|e| e.connection == 2 && e.path == EXCHANGE)).await;
+        until(|| {
+            peer.seen()
+                .iter()
+                .any(|e| e.connection == 2 && e.path == EXCHANGE)
+        })
+        .await;
         let log = peer.seen();
-        let next = log.iter().find(|e| e.connection == 2 && e.path == EXCHANGE).unwrap();
+        let next = log
+            .iter()
+            .find(|e| e.connection == 2 && e.path == EXCHANGE)
+            .unwrap();
         assert_eq!(expiries.len(), 1);
         let expiry = &expiries[0];
         assert_eq!(expiry.object_id, "img-b");
         assert!((expiry.deadline_ms..=expiry.deadline_ms + 500).contains(&expiry.now_ms));
         assert_eq!(points::build_input_before_send_hits(), 1);
-        assert_eq!((dials, published), (2, vec![1]), "dial or publication before join");
+        assert_eq!(
+            (dials, published),
+            (2, vec![1]),
+            "dial or publication before join"
+        );
         assert_eq!(peer.dials.lock().unwrap()[2].commits_returned, 2);
-        assert_eq!(status(next, "img-b").unwrap()["detail"]["neverStarted"], true);
+        assert_eq!(
+            status(next, "img-b").unwrap()["detail"]["neverStarted"],
+            true
+        );
         paused.release();
     })
     .await;
@@ -320,16 +380,23 @@ async fn nested_route(projection: crate::epoch_runtime::OuterRouteProjection) ->
         while let Some(Ok((request, reply))) = h2.accept().await {
             let projection = projection.clone();
             tokio::spawn(async move {
-                projection.forward(
-                    crate::contract::RouteFamily::WorkerControl,
-                    request, reply, "integration", "sandbox",
-                ).await
+                projection
+                    .forward(
+                        crate::contract::RouteFamily::WorkerControl,
+                        request,
+                        reply,
+                        "integration",
+                        "sandbox",
+                    )
+                    .await
             });
         }
     });
     let (mut client, connection) = h2::client::handshake(client).await.unwrap();
     let connection = tokio::spawn(connection);
-    let request = http::Request::post(format!("http://nested{ROUTE}")).body(()).unwrap();
+    let request = http::Request::post(format!("http://nested{ROUTE}"))
+        .body(())
+        .unwrap();
     let (response, _) = client.send_request(request, true).unwrap();
     let status = match response.await {
         Ok(response) => {
@@ -378,7 +445,9 @@ async fn r2_04_business_end_seals_routes_and_worker_bytes_but_drains_admitted() 
     .await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     driving(&mut host, async {
-        timeout(LIMIT, paused.wait_arrived()).await.expect("g1 build input");
+        timeout(LIMIT, paused.wait_arrived())
+            .await
+            .expect("g1 build input");
         let (ready, release) = hold_commit();
         let admitted = tokio::spawn(nested_route(projection.clone()));
         until(|| points::outer_session_reconnect_decision_count() == 1).await;
@@ -386,21 +455,43 @@ async fn r2_04_business_end_seals_routes_and_worker_bytes_but_drains_admitted() 
         timeout(LIMIT, ready).await.unwrap().unwrap();
         assert_eq!(points::h2_driver_exit_count(), 0);
         paused.release();
-        let late = timeout(LIMIT, nested_route(projection.clone())).await.unwrap();
+        let late = timeout(LIMIT, nested_route(projection.clone()))
+            .await
+            .unwrap();
         respond.send(()).unwrap();
         assert_eq!(timeout(LIMIT, admitted).await.unwrap().unwrap(), Some(200));
         release.send(()).unwrap();
-        until(|| peer.seen().iter().any(|s| {
-            s.connection == 1 && status(s, "img-b").is_some_and(|o| o["phase"] == "failed")
-        })).await;
-        assert_eq!(timeout(LIMIT, nested_route(projection)).await.unwrap(), Some(204));
+        until(|| {
+            peer.seen().iter().any(|s| {
+                s.connection == 1 && status(s, "img-b").is_some_and(|o| o["phase"] == "failed")
+            })
+        })
+        .await;
+        assert_eq!(
+            timeout(LIMIT, nested_route(projection)).await.unwrap(),
+            Some(204)
+        );
         let log = peer.seen();
-        let routes: Vec<_> = log.iter().filter(|s| s.path == ROUTE).map(|s| s.connection).collect();
-        let bytes: Vec<_> = log.iter().filter(|s| s.path == BUILD)
-            .map(|s| (s.connection, s.body["objectId"].as_str().unwrap())).collect();
-        let reported = log.iter().rev().find(|s| s.connection == 1 && s.path == EXCHANGE).unwrap();
+        let routes: Vec<_> = log
+            .iter()
+            .filter(|s| s.path == ROUTE)
+            .map(|s| s.connection)
+            .collect();
+        let bytes: Vec<_> = log
+            .iter()
+            .filter(|s| s.path == BUILD)
+            .map(|s| (s.connection, s.body["objectId"].as_str().unwrap()))
+            .collect();
+        let reported = log
+            .iter()
+            .rev()
+            .find(|s| s.connection == 1 && s.path == EXCHANGE)
+            .unwrap();
         let phase = status(reported, "img-a").unwrap()["phase"].as_str();
-        assert!(matches!(phase, Some("failed" | "unknown")), "g2 lost g1 result: {phase:?}");
+        assert!(
+            matches!(phase, Some("failed" | "unknown")),
+            "g2 lost g1 result: {phase:?}"
+        );
         assert_eq!(
             (routes, bytes, late),
             (vec![0, 1], vec![(1, "img-b")], None),
@@ -483,7 +574,11 @@ async fn r2_04_review_end_between_waits() {
     .await
     .unwrap();
     // Drop a pending wait as the production select does when a tick wins.
-    assert!(timeout(Duration::from_millis(5), session.wait_closed()).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(5), session.wait_closed())
+            .await
+            .is_err()
+    );
     peer.first_connection.get().unwrap().abort();
     until(|| points::h2_driver_exit_count() == 1).await;
     assert!(session.is_closed());
@@ -498,7 +593,11 @@ fn monitored_child(coordinator: &mut EpochCoordinator, root: &Path) -> std::proc
         .spawn()
         .unwrap();
     let input = child.stdin.take().unwrap();
-    coordinator.fixture_invalidation_reports_with_members(root, root.join("fence-started"), vec![child]);
+    coordinator.fixture_invalidation_reports_with_members(
+        root,
+        root.join("fence-started"),
+        vec![child],
+    );
     input
 }
 
@@ -520,14 +619,21 @@ async fn r2_04_review_member_end_during_drain() {
         timeout(LIMIT, drain.wait_arrived()).await.unwrap();
         assert!(points::observed_session_connected_generations().is_empty());
         drop(child);
-        timeout(LIMIT, signal.cancelled()).await.expect("monitor saw child exit");
+        timeout(LIMIT, signal.cancelled())
+            .await
+            .expect("monitor saw child exit");
         drain.release();
     });
-    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut()).await.unwrap();
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await
+        .unwrap();
     observer.await.unwrap();
     assert!(result.is_err());
     let published = points::observed_session_connected_generations();
-    assert!(published.is_empty(), "published after member end: {published:?}");
+    assert!(
+        published.is_empty(),
+        "published after member end: {published:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -548,7 +654,9 @@ async fn r2_04_review_member_end_before_cleanup() {
         let flag = points::first_session_liveness_closed_flag().unwrap();
         assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
         drop(child);
-        timeout(LIMIT, cleanup.wait_arrived()).await.expect("member end");
+        timeout(LIMIT, cleanup.wait_arrived())
+            .await
+            .expect("member end");
         until(|| points::member_failure_coordinator_wait_entries() > 0).await;
         sleep(Duration::from_millis(180)).await;
         let ended = flag.load(std::sync::atomic::Ordering::SeqCst);
@@ -556,10 +664,15 @@ async fn r2_04_review_member_end_before_cleanup() {
         (ended, flag)
     })
     .await;
-    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut()).await.unwrap();
+    let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
+        .await
+        .unwrap();
     assert!(result.is_err());
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(ended, "still live at 180 ms, ended only after member cleanup");
+    assert!(
+        ended,
+        "still live at 180 ms, ended only after member cleanup"
+    );
 }
 
 // Same accepted ACK in both orders. Only the driver's receive moves across
@@ -570,7 +683,11 @@ async fn member_end_at_handshake(before_receive: bool) {
     if run_in_child() {
         return;
     }
-    let tag = if before_receive { "member-before-rx" } else { "member-after-rx" };
+    let tag = if before_receive {
+        "member-before-rx"
+    } else {
+        "member-after-rx"
+    };
     let dir = root(tag);
     let receipts = receipt_root(&dir.0);
     let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
@@ -585,13 +702,17 @@ async fn member_end_at_handshake(before_receive: bool) {
     let (monitor_guard, cleanup) = points::arm_member_monitor_after_fail();
     let observer = tokio::spawn(async move {
         let _guards = (guard, monitor_guard);
-        timeout(LIMIT, receive.wait_arrived()).await.expect("handshake receive");
+        timeout(LIMIT, receive.wait_arrived())
+            .await
+            .expect("handshake receive");
         until(|| points::handshake_results_sent_ok() == 1).await;
         let flag = points::first_session_liveness_closed_flag().unwrap();
         assert!(!flag.load(SeqCst));
         assert_eq!(points::member_failure_coordinator_wait_entries(), 0);
         drop(child);
-        timeout(LIMIT, cleanup.wait_arrived()).await.expect("monitor saw child exit");
+        timeout(LIMIT, cleanup.wait_arrived())
+            .await
+            .expect("monitor saw child exit");
         receive.release();
         until(|| points::member_failure_coordinator_wait_entries() > 0).await;
         let at_wait = flag.load(SeqCst);
@@ -605,10 +726,9 @@ async fn member_end_at_handshake(before_receive: bool) {
         .expect("terminal result");
     let (at_wait, during, flag) = observer.await.unwrap();
     assert!(result.is_err());
-    let identity: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
-    )
-    .unwrap();
+    let identity: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(receipts.join(".store-identity.json")).unwrap())
+            .unwrap();
     let generation = identity["lastReadinessGeneration"].as_u64();
     let published = points::observed_session_connected_generations();
     let after = flag.load(SeqCst);
@@ -647,10 +767,9 @@ async fn readiness_peer(status: Option<u16>) -> CorePeer {
 }
 
 fn persisted_readiness(receipts: &Path) -> u64 {
-    let identity: Value = serde_json::from_slice(
-        &std::fs::read(receipts.join(".store-identity.json")).unwrap(),
-    )
-    .unwrap();
+    let identity: Value =
+        serde_json::from_slice(&std::fs::read(receipts.join(".store-identity.json")).unwrap())
+            .unwrap();
     identity["lastReadinessGeneration"].as_u64().unwrap()
 }
 
@@ -668,11 +787,9 @@ async fn member_exit_during_inspection(hold_reply: bool) {
         .spawn()
         .unwrap();
     let input = child.stdin.take().unwrap();
-    let inspection = crate::observe::InspectionState::new(
-        coordinator.physical_epoch().to_owned(),
-        child.id(),
-    )
-    .unwrap();
+    let inspection =
+        crate::observe::InspectionState::new(coordinator.physical_epoch().to_owned(), child.id())
+            .unwrap();
     // Install the same inspection state in both the monitor and the session.
     coordinator.fixture_invalidation_reports_with_inspection(
         dir.0.join("fence-started"),
@@ -684,11 +801,14 @@ async fn member_exit_during_inspection(hold_reply: bool) {
     let (guard, drain) = points::arm_pre_connect_drain();
     let observer = tokio::spawn(async move {
         let _guard = guard;
-        timeout(LIMIT, drain.wait_arrived()).await.expect("before drain");
+        timeout(LIMIT, drain.wait_arrived())
+            .await
+            .expect("before drain");
         let flag = points::first_session_liveness_closed_flag().unwrap();
         assert!(!flag.load(SeqCst));
         let (held, release) = inspection.fixture_hold_reply_guard();
-        held.recv_timeout(Duration::from_secs(2)).expect("inspection reply held");
+        held.recv_timeout(Duration::from_secs(2))
+            .expect("inspection reply held");
         if !hold_reply {
             release.send(()).unwrap();
         }
@@ -699,7 +819,10 @@ async fn member_exit_during_inspection(hold_reply: bool) {
         assert!(points::observed_session_connected_generations().is_empty());
         drain.release();
         sleep(Duration::from_millis(300)).await;
-        let observed = (flag.load(SeqCst), points::observed_session_connected_generations());
+        let observed = (
+            flag.load(SeqCst),
+            points::observed_session_connected_generations(),
+        );
         if hold_reply {
             release.send(()).unwrap();
         }
@@ -742,7 +865,9 @@ async fn readiness_result_before_join(fail: bool) {
     let (_guard, before) = points::arm_readiness_write_before_record();
     let (_task, sent) = points::arm_readiness_result_sent();
     let (during, flag) = driving(&mut host, async {
-        timeout(LIMIT, before.wait_arrived()).await.expect("before record");
+        timeout(LIMIT, before.wait_arrived())
+            .await
+            .expect("before record");
         until(|| points::handshake_results_sent_ok() == 1).await;
         let flag = points::first_session_liveness_closed_flag().unwrap();
         assert!(!flag.load(SeqCst));
@@ -754,7 +879,9 @@ async fn readiness_result_before_join(fail: bool) {
             .unwrap();
         }
         before.release();
-        timeout(LIMIT, sent.wait_arrived()).await.expect("writer result sent");
+        timeout(LIMIT, sent.wait_arrived())
+            .await
+            .expect("writer result sent");
         if fail {
             until(|| points::readiness_error_received_count() == 1).await;
         }
@@ -776,7 +903,11 @@ async fn readiness_result_before_join(fail: bool) {
             "driver received writer error: ended after 180 ms during join, after join"
         );
     } else {
-        driving(&mut host, until(|| peer.seen().iter().any(|r| r.path == EXCHANGE))).await;
+        driving(
+            &mut host,
+            until(|| peer.seen().iter().any(|r| r.path == EXCHANGE)),
+        )
+        .await;
         assert!(!during && !flag.load(SeqCst));
         assert_eq!(points::readiness_error_received_count(), 0);
         assert_eq!(points::observed_session_connected_generations(), [1]);
@@ -806,7 +937,11 @@ async fn cancel_outer_session(ready: bool) {
     let peer = readiness_peer(ready.then_some(204)).await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     let target = if ready { EXCHANGE } else { READINESS };
-    driving(&mut host, until(|| peer.seen().iter().any(|r| r.path == target))).await;
+    driving(
+        &mut host,
+        until(|| peer.seen().iter().any(|r| r.path == target)),
+    )
+    .await;
     let flag = points::first_session_liveness_closed_flag().unwrap();
     assert!(!flag.load(SeqCst));
     assert_eq!(points::handshake_results_sent_ok(), usize::from(ready));
@@ -846,7 +981,9 @@ async fn r2_04_r3_ack_not_consumed_before_send() {
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     let (_guard, send) = points::arm_readiness_before_send();
     let early = driving(&mut host, async {
-        timeout(LIMIT, send.wait_arrived()).await.expect("before readiness send");
+        timeout(LIMIT, send.wait_arrived())
+            .await
+            .expect("before readiness send");
         assert!(!peer.seen().iter().any(|r| r.path == READINESS));
         let early = points::observed_ack_hook_consumed_generations();
         send.release();
@@ -856,7 +993,10 @@ async fn r2_04_r3_ack_not_consumed_before_send() {
     .await;
     assert_eq!(points::observed_ack_hook_consumed_generations(), [1]);
     assert_eq!(persisted_readiness(&receipts), 1);
-    assert!(early.is_empty(), "ACK already consumed before send: {early:?}");
+    assert!(
+        early.is_empty(),
+        "ACK already consumed before send: {early:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -873,13 +1013,19 @@ async fn r2_04_r3_readiness_503_does_not_record() {
         .await
         .expect("terminal 503");
     assert!(result.is_err());
-    assert_eq!(peer.seen().iter().filter(|r| r.path == READINESS).count(), 1);
+    assert_eq!(
+        peer.seen().iter().filter(|r| r.path == READINESS).count(),
+        1
+    );
     assert_eq!(points::handshake_results_sent_ok(), 0);
     assert!(points::observed_session_connected_generations().is_empty());
     let flag = points::first_session_liveness_closed_flag().unwrap();
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
-        (persisted_readiness(&receipts), points::ack_hook_consumed_count()),
+        (
+            persisted_readiness(&receipts),
+            points::ack_hook_consumed_count()
+        ),
         (0, 0),
         "503 is not an ACK: generation, ACKs consumed"
     );
@@ -906,7 +1052,9 @@ async fn r2_04_r3_unanswered_readiness_does_not_record() {
         let flag = points::first_session_liveness_closed_flag().unwrap();
         assert!(!flag.load(SeqCst));
         drop(child);
-        timeout(LIMIT, cleanup.wait_arrived()).await.expect("monitor saw exit");
+        timeout(LIMIT, cleanup.wait_arrived())
+            .await
+            .expect("monitor saw exit");
         let ended = flag.load(SeqCst);
         cleanup.release();
         assert!(ended);
@@ -920,7 +1068,11 @@ async fn r2_04_r3_unanswered_readiness_does_not_record() {
     assert_eq!(points::handshake_results_sent_ok(), 0);
     assert!(points::observed_session_connected_generations().is_empty());
     assert_eq!(
-        (before, persisted_readiness(&receipts), points::ack_hook_consumed_count()),
+        (
+            before,
+            persisted_readiness(&receipts),
+            points::ack_hook_consumed_count()
+        ),
         (0, 0, 0),
         "Core never replied: generation before exit, after cleanup, ACKs consumed"
     );

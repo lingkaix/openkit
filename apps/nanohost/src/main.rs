@@ -7,13 +7,13 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 mod contract;
-mod exec_core;
-mod observe;
 mod durable_store;
 mod epoch_runtime;
+mod exec_core;
+mod image_store_cli;
+mod observe;
 mod session;
 mod workers;
-mod image_store_cli;
 
 #[cfg(test)]
 #[allow(
@@ -32,34 +32,32 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use exec_core::{CredentialSelectionContext, SlotPairPaths};
+use contract::HostObjectKind;
 #[cfg(test)]
 use contract::RuntimeEffectKind;
+use durable_store::ImageStore;
+use durable_store::PersistentVolumeStore;
+use epoch_runtime::NanoHostOpenShellClient;
+#[cfg(test)]
+use epoch_runtime::STARTUP_READINESS_HARD_LIMIT;
 use epoch_runtime::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
 };
-#[cfg(test)]
-use epoch_runtime::STARTUP_READINESS_HARD_LIMIT;
 use exec_core::{
     AttemptExitNotice, AttemptOp, AttemptResidue, AttemptReturns, AttemptRuntime,
     AttemptWorkResult, Clock, ControlAction, ControlEvent, ExecutorOutcome, HostControl,
     LaneConfig, ReceiptStore, SharedReceiptStore, SpawnOutcome, SystemClock,
 };
-use durable_store::ImageStore;
+use exec_core::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
 use session::PolledEffectCommand;
 use session::{
     OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
     TlsTrustMaterial, VerifiedSessionTransport,
 };
-use contract::HostObjectKind;
-#[cfg(test)]
-use workers::{
-    parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed,
-};
-use epoch_runtime::NanoHostOpenShellClient;
-use durable_store::PersistentVolumeStore;
 use tokio::sync::mpsc;
+#[cfg(test)]
+use workers::{parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed};
 
 /// The original attachment could not be selected. No resident received the body.
 #[cfg(test)]
@@ -727,10 +725,7 @@ impl SessionControlLoop {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    fn set_test_transfer_client(
-        &mut self,
-        client: Arc<dyn workers::SandboxTransferClient>,
-    ) {
+    fn set_test_transfer_client(&mut self, client: Arc<dyn workers::SandboxTransferClient>) {
         self.test_transfer_client = Some(client);
     }
 
@@ -809,19 +804,20 @@ impl SessionControlLoop {
                                 self.worker_env.run_root.clone(),
                                 authority.zip(sender),
                             );
-                            self.attempt_runtime.spawn(
-                                grant,
-                                loans,
-                                move |g, l, h| async move {
-                                    let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
-                                        operation_tag,
-                                        &startup_context,
-                                    );
+                            self.attempt_runtime
+                                .spawn(grant, loans, move |g, l, h| async move {
+                                    let mut obs =
+                                        workers::SandboxWorkerDeps::start_effect_observation(
+                                            operation_tag,
+                                            &startup_context,
+                                        );
                                     let res = deps.run_attempt(g, l, h).await;
-                                    workers::SandboxWorkerDeps::finish_effect_observation(&mut obs, &res.outcome);
+                                    workers::SandboxWorkerDeps::finish_effect_observation(
+                                        &mut obs,
+                                        &res.outcome,
+                                    );
                                     res
-                                },
-                            )
+                                })
                         }
                         HostObjectKind::Storage => {
                             #[cfg_attr(not(test), allow(unused_mut))]
@@ -837,19 +833,20 @@ impl SessionControlLoop {
                                 store: self.worker_env.persistent_volumes.clone(),
                                 incarnation_by_sandbox_name,
                             };
-                            self.attempt_runtime.spawn(
-                                grant,
-                                loans,
-                                move |g, l, h| async move {
-                                    let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
-                                        operation_tag,
-                                        &startup_context,
-                                    );
+                            self.attempt_runtime
+                                .spawn(grant, loans, move |g, l, h| async move {
+                                    let mut obs =
+                                        workers::SandboxWorkerDeps::start_effect_observation(
+                                            operation_tag,
+                                            &startup_context,
+                                        );
                                     let res = deps.run_attempt(g, l, h).await;
-                                    workers::SandboxWorkerDeps::finish_effect_observation(&mut obs, &res.outcome);
+                                    workers::SandboxWorkerDeps::finish_effect_observation(
+                                        &mut obs,
+                                        &res.outcome,
+                                    );
                                     res
-                                },
-                            )
+                                })
                         }
                         HostObjectKind::Transfer => {
                             let transfer_op = grant
@@ -1069,8 +1066,8 @@ impl SessionControlLoop {
         match action {
             ControlAction::RetireStandingCustody { custody_ids } => {
                 let vault = self.sandbox_deps.vault.clone();
-                let deadline =
-                    self.clock.now() + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                let deadline = self.clock.now()
+                    + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
                 self.cleanup_tasks.spawn(async move {
                     let _ = vault
                         .retire_and_join_custody_ids(&custody_ids, deadline)
@@ -1183,12 +1180,11 @@ impl SessionControlLoop {
     async fn shutdown_and_drain(&mut self, reason: &str) {
         self.close_epoch_off_loop(reason);
         let deadline = exec_core::ExecDeadline::from_std_deadline(
-            self.clock.now() + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+            self.clock.now()
+                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
         );
         let _ = deadline
-            .run_cancellable(async {
-                while self.cleanup_tasks.join_next().await.is_some() {}
-            })
+            .run_cancellable(async { while self.cleanup_tasks.join_next().await.is_some() {} })
             .await;
     }
 
@@ -1333,7 +1329,8 @@ impl CancellableSessionTaskGuard {
 
 impl Drop for CancellableSessionTaskGuard {
     fn drop(&mut self) {
-        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
         self.abort.abort();
     }
 }
@@ -1636,7 +1633,9 @@ mod local_work {
         /// Returns a lock-free registration sink passed into `SessionAttempt` so
         /// `ReadinessAckRecorder::record` registers its Rule 2 guarded readiness-write task here
         /// synchronously after `204 No Content` + empty body EOF (R2-4 CR2 Rule 5).
-        pub(super) fn readiness_sink(&mut self) -> impl FnOnce(ReadinessWriteSlot) + Send + 'static {
+        pub(super) fn readiness_sink(
+            &mut self,
+        ) -> impl FnOnce(ReadinessWriteSlot) + Send + 'static {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             self.readiness_write_reg = Some(rx);
             move |slot| {
@@ -1907,7 +1906,10 @@ mod local_work {
             });
             self.readiness_commit = Some(commit_rx);
             self.readiness_commit_generation = Some(generation);
-            let rx = self.readiness_commit.as_mut().expect("readiness_commit set");
+            let rx = self
+                .readiness_commit
+                .as_mut()
+                .expect("readiness_commit set");
             match session_loop
                 .await_established_io(member_failure, established, None, rx)
                 .await
@@ -2031,7 +2033,8 @@ mod local_work {
                             return Err(readiness_write_unavailable(None));
                         }
                         #[cfg(test)]
-                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry(
+                        );
                         let fault = coordinator.wait().await;
                         session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         self.drain_for_terminal(session_loop).await;
@@ -2069,9 +2072,8 @@ mod local_work {
                         if coordinator.is_readiness_enable_in_flight() {
                             let fault = coordinator.fault_lost_readiness_enable();
                             return Err(attach_member_failure(
-                                readiness_member_failure().with_reconnect_after(
-                                    (commit_gen != 0).then_some(commit_gen),
-                                ),
+                                readiness_member_failure()
+                                    .with_reconnect_after((commit_gen != 0).then_some(commit_gen)),
                                 fault,
                             ));
                         }
@@ -2083,9 +2085,8 @@ mod local_work {
                         if coordinator.is_readiness_enable_in_flight() {
                             let fault = coordinator.fault_lost_readiness_enable();
                             return Err(attach_member_failure(
-                                readiness_member_failure().with_reconnect_after(
-                                    (commit_gen != 0).then_some(commit_gen),
-                                ),
+                                readiness_member_failure()
+                                    .with_reconnect_after((commit_gen != 0).then_some(commit_gen)),
                                 fault,
                             ));
                         }
@@ -2099,7 +2100,8 @@ mod local_work {
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         #[cfg(test)]
-                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry(
+                        );
                         let fault = coordinator.wait().await;
                         session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(readiness_member_failure(), fault));
@@ -3505,7 +3507,9 @@ mod tests {
         crate::boundary_tests::create_receipt_witness_tests::CorePeer,
         tokio::sync::oneshot::Receiver<serde_json::Value>,
     ) {
-        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, exchange, sandbox_object, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{
+            CorePeer, exchange, sandbox_object, status,
+        };
         let q = stamp_fixture_create(&mut input);
         let object = sandbox_object(input, epoch);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3735,9 +3739,7 @@ mod tests {
                 assert_eq!(observed["phase"], "failed");
                 assert!(!root.join("fence-started").exists());
                 members
-                    .send(Some(crate::epoch_runtime::EpochFault::MemberExited(
-                        None,
-                    )))
+                    .send(Some(crate::epoch_runtime::EpochFault::MemberExited(None)))
                     .unwrap();
                 let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
                 drop(peer);
@@ -3875,10 +3877,10 @@ mod tests {
     /// Drives production admission, reconnect, readiness, and member supervision over loopback.
     #[tokio::test]
     async fn post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
+        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
         use crate::exec_core::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
         };
-        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
         use crate::session::{
             OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
         };
@@ -3955,13 +3957,15 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
                 let trailing = ready_reported && path == "/api/nanohost/transport/objects/exchange";
-                let Some(bytes) = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                    &mut connection,
-                    &mut body,
-                    trailing,
-                )
-                .await
-                .unwrap() else {
+                let Some(bytes) =
+                    crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                        &mut connection,
+                        &mut body,
+                        trailing,
+                    )
+                    .await
+                    .unwrap()
+                else {
                     assert!(trailing);
                     return;
                 };
@@ -4168,14 +4172,15 @@ mod tests {
                 let (request, mut respond) = request.unwrap();
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let bytes = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                    &mut connection,
-                    &mut body,
-                    false,
-                )
-                .await
-                .unwrap()
-                .expect("complete request");
+                let bytes =
+                    crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                        &mut connection,
+                        &mut body,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("complete request");
                 if path == "/api/nanohost/transport/session/admit" {
                     assert!(!admitted);
                     admitted = true;
@@ -4295,7 +4300,9 @@ mod tests {
     /// The real Worker stream still moves; a second exchange may not overlap it.
     #[tokio::test]
     async fn run_sessions_worker_stream_progresses_during_unacknowledged_inventory() {
-        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{
+            CorePeer, Reply, exchange, status,
+        };
         let root = b3_root("inventory-ack");
         let (release, gate) = tokio::sync::oneshot::channel();
         let mut gate = Some(gate);
@@ -4401,7 +4408,11 @@ mod tests {
                     .all(|s| s.path == "/worker-control/heartbeat" && s.connection == 0)
             );
             assert_eq!(
-                crate::boundary_tests::create_receipt_witness_tests::status(&log[first], B3_REQUEST_ID).unwrap()["attempt"],
+                crate::boundary_tests::create_receipt_witness_tests::status(
+                    &log[first],
+                    B3_REQUEST_ID
+                )
+                .unwrap()["attempt"],
                 1
             );
             assert!(
@@ -4434,7 +4445,9 @@ mod tests {
     /// and two refusals must not cause a second attempt or lose status.
     #[tokio::test]
     async fn run_sessions_first_successor_inventory_preserves_image_after_close_and_503() {
-        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{
+            CorePeer, Reply, exchange, status,
+        };
         let root = b3_root("successor-inventory");
         let (mut coordinator, _) =
             crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
@@ -4508,8 +4521,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
-        let (coordinator, _) =
-            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
+        let (coordinator, _) = crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         let host = super::run_sessions_fixture(
             inputs,
             coordinator,
@@ -5154,13 +5166,15 @@ mod tests {
             while let Some(Ok((request, mut respond))) = connection.accept().await {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let Some(bytes) = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                    &mut connection,
-                    &mut body,
-                    false,
-                )
-                .await
-                .unwrap() else {
+                let Some(bytes) =
+                    crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                        &mut connection,
+                        &mut body,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                else {
                     return;
                 };
                 if path == "/api/nanohost/transport/session/admit" {
@@ -5428,7 +5442,10 @@ mod tests {
         assert!(build[definition..execute].contains("context_ref"));
         assert!(build[definition..execute].contains("dockerfile,"));
         assert!(!build.contains("string(\"dockerfile\")"));
-        let result = build[execute..].split_once("match disposition.into_kind()").unwrap().1;
+        let result = build[execute..]
+            .split_once("match disposition.into_kind()")
+            .unwrap()
+            .1;
         assert!(result.contains("ExecutorOutcome::Succeeded"));
         assert!(result.contains("ExecutorOutcome::Failed"));
         assert!(result.contains("ExecutorOutcome::Unknown"));
@@ -5574,7 +5591,10 @@ mod tests {
             "run_sandbox_stop_attempt(",
             "open_and_store_bridge_with_ctx(",
         ] {
-            assert!(sandbox_worker.contains(owner), "missing special path {owner}");
+            assert!(
+                sandbox_worker.contains(owner),
+                "missing special path {owner}"
+            );
         }
         assert!(standing_vault.contains("execute_lifecycle_effect_with_ctx("));
         let file_transfer = include_str!("workers/file_transfer.rs");
@@ -5582,7 +5602,10 @@ mod tests {
             "fetch_transfer_import_bytes(",
             "upload_transfer_export_bytes(",
         ] {
-            assert!(file_transfer.contains(owner), "missing special path {owner}");
+            assert!(
+                file_transfer.contains(owner),
+                "missing special path {owner}"
+            );
         }
         let session = run.split_once("async fn run_sessions(").unwrap().1;
         assert!(session.contains("KernelEvent::SessionDisconnected"));

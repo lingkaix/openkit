@@ -45,9 +45,9 @@ impl CarrierImportError {
 }
 const TMPFS_MAGIC: libc::c_long = 0x0102_1994;
 
-use crate::contract::{CredentialBinding, VolumeMount};
 #[cfg(test)]
 use crate::contract::FILE_BYTES;
+use crate::contract::{CredentialBinding, VolumeMount};
 
 /// One NanoHost-derived fixed writable bind mount (retained volume or tmpfs credential mount).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,8 +450,8 @@ impl CredentialCarrier {
         file.sync_all()
             .map_err(|_| CarrierImportError::PostWriteUncertain(INVALID))?;
         drop(sealed);
-        let mut check = open_file(&mount.source, false)
-            .map_err(CarrierImportError::PostWriteUncertain)?;
+        let mut check =
+            open_file(&mount.source, false).map_err(CarrierImportError::PostWriteUncertain)?;
         let mut digest = Sha256::new();
         let mut bytes = [0_u8; crate::contract::Contract::CHUNK_BYTES];
         loop {
@@ -852,15 +852,12 @@ mod tests {
 
     #[test]
     fn import_secret_validates_before_sealing_seals_at_delivery_and_zeroes_on_withdrawal() {
-        let parent = std::env::temp_dir().join(format!(
-            "nanohost-carrier-secret-{}",
-            std::process::id()
-        ));
+        let parent =
+            std::env::temp_dir().join(format!("nanohost-carrier-secret-{}", std::process::id()));
         let stage = StagedTempDir::create(&parent, "carrier").expect("staged temp dir");
         let binding = test_binding("1");
         let address = binding_address(&binding);
-        let mut carrier =
-            CredentialCarrier::for_unit_test(&stage, "sbx-1", vec![binding.clone()]);
+        let mut carrier = CredentialCarrier::for_unit_test(&stage, "sbx-1", vec![binding.clone()]);
 
         let secret_bytes = b"carrier-token-v1".to_vec();
         let digest = format!("sha256:{:x}", Sha256::digest(&secret_bytes));
@@ -885,7 +882,10 @@ mod tests {
             .import_secret("sbx-1", &address, &view, &digest)
             .expect("import_secret succeeds");
         assert!(view.is_sealed());
-        assert!(observer.is_wiped(), "source SecretBuf zeroed upon delivery seal");
+        assert!(
+            observer.is_wiped(),
+            "source SecretBuf zeroed upon delivery seal"
+        );
         assert_eq!(fs::read(&mount.source).unwrap(), secret_bytes);
 
         // 3. Stage a second secret for replacement, then withdraw -> synchronously zeroed!
@@ -922,10 +922,8 @@ mod tests {
 
     #[test]
     fn replace_secret_checks_receipt_before_sealing_and_carrier_drop_zeroes_staged_secrets() {
-        let parent = std::env::temp_dir().join(format!(
-            "nanohost-carrier-replace-{}",
-            std::process::id()
-        ));
+        let parent =
+            std::env::temp_dir().join(format!("nanohost-carrier-replace-{}", std::process::id()));
         let stage = StagedTempDir::create(&parent, "carrier-repl").expect("staged temp dir");
         let binding = test_binding("2");
         let address = binding_address(&binding);

@@ -52,7 +52,11 @@ pub(super) async fn admit_successor(
     admit_without_settlement(&ctx, next, key.clone()).await;
     next.check_identity().unwrap();
     assert_eq!(receipt_answers(next, key), ("admitted", "admitted"));
-    assert!(dir.join("receipts").join(format!("{}.json", request(key))).is_file());
+    assert!(
+        dir.join("receipts")
+            .join(format!("{}.json", request(key)))
+            .is_file()
+    );
 }
 
 async fn old_reader_after_end(stop_after_admit: bool) {
@@ -84,7 +88,10 @@ async fn old_reader_after_end(stop_after_admit: bool) {
         }
         drop(held);
     }
-    assert!(failures.is_empty(), "old reader after successor admission: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "old reader after successor admission: {failures:?}"
+    );
 }
 
 #[tokio::test]
@@ -174,13 +181,15 @@ async fn check_residuals(stop: bool) {
         if valid {
             assert!(!path.exists(), "{residual:?}");
             assert_eq!(answers, ("retired", "unknown"));
-        } else if fs::read(&path).ok().as_ref() != Some(&bytes)
-            || answers != ("unknown", "unknown")
+        } else if fs::read(&path).ok().as_ref() != Some(&bytes) || answers != ("unknown", "unknown")
         {
             failures.push((residual, path.exists(), answers));
         }
     }
-    assert!(failures.is_empty(), "invalid residuals (variant, retained, readers): {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "invalid residuals (variant, retained, readers): {failures:?}"
+    );
 }
 
 #[tokio::test]
@@ -212,7 +221,10 @@ async fn writer_end_sweep(cmd: Command) {
         let stale = failures.len() - before;
         eprintln!("U3 case=writer_end command={cmd:?} role={role} calls={calls} stale={stale}");
     }
-    assert!(failures.is_empty(), "{cmd:?} old reader still definite at {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "{cmd:?} old reader still definite at {failures:?}"
+    );
 }
 
 #[tokio::test]

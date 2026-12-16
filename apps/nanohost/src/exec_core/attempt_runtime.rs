@@ -26,15 +26,15 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 
+#[cfg(test)]
+use super::capabilities::{AttemptId, StandingServiceKind};
 use super::capabilities::{
     AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, StandingCustodyHandle,
     StandingServiceRecord,
 };
 #[cfg(test)]
-use super::capabilities::{AttemptId, StandingServiceKind};
-use super::exec_ctx::{ExecCtx, OwnerBudget};
-#[cfg(test)]
 use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ManualClock};
+use super::exec_ctx::{ExecCtx, OwnerBudget};
 use super::kernel::{ExactStopProof, ExecutorOutcome};
 use super::receipt_store::StorageEvidence;
 use super::staging::{MaterialRevocationScope, RevocableView, StagedTempDir};
@@ -190,11 +190,22 @@ impl LaneConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub enum ChildResource {
-    Task { label: String },
-    Thread { label: String },
-    Process { pid: libc::pid_t, pgid: Option<libc::pid_t> },
-    Reader { label: String },
-    CleanupStage { label: String },
+    Task {
+        label: String,
+    },
+    Thread {
+        label: String,
+    },
+    Process {
+        pid: libc::pid_t,
+        pgid: Option<libc::pid_t>,
+    },
+    Reader {
+        label: String,
+    },
+    CleanupStage {
+        label: String,
+    },
 }
 
 /// Proved exit evidence produced when a child finishes or is reaped (`reap(Ticket) -> ExitEvidence`).
@@ -527,7 +538,9 @@ impl Drop for JoinTicket {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(child) = guard.pending_children.remove(&self.ticket_id) {
-                guard.unreaped_panicked_children.insert(self.ticket_id, child);
+                guard
+                    .unreaped_panicked_children
+                    .insert(self.ticket_id, child);
             }
         }
         let _ = self.entry.reaper_tx.send(ReapSignal {
@@ -1003,12 +1016,9 @@ impl<const CREATE_UNWIND: bool> AttemptHandle<CREATE_UNWIND> {
             None => self.entry.ctx.with_capped_duration(cap),
         };
         let ctx_for_work = effective_ctx.clone();
-        self.run_blocking_inner(
-            effective_ctx,
-            label.into(),
-            true,
-            move || work(ctx_for_work),
-        )
+        self.run_blocking_inner(effective_ctx, label.into(), true, move || {
+            work(ctx_for_work)
+        })
         .await
     }
 
@@ -1037,11 +1047,7 @@ impl AttemptHandle<true> {
     /// Exists only on `AttemptHandle<true>`, minted solely for `HostObjectKind::Sandbox` +
     /// `AttemptOp::StartObject`. Only `workers::sandbox_worker::create_unwind::CreateUnwind::run`
     /// may call this method (enforced statically by `check-host-exec.mjs`).
-    pub async fn run_create_unwind<T, F>(
-        &self,
-        label: &'static str,
-        action: F,
-    ) -> Result<T, String>
+    pub async fn run_create_unwind<T, F>(&self, label: &'static str, action: F) -> Result<T, String>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -1094,10 +1100,7 @@ where
 /// Class E / D3).
 // Owner of attempt runtime task/blocking/cleanup spawning.
 #[allow(clippy::disallowed_methods)]
-pub fn spawn_epoch_blocking<T, F>(
-    _label: &'static str,
-    f: F,
-) -> tokio::sync::oneshot::Receiver<T>
+pub fn spawn_epoch_blocking<T, F>(_label: &'static str, f: F) -> tokio::sync::oneshot::Receiver<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -1113,17 +1116,19 @@ where
             let rx_worker = Arc::clone(&rx);
             let _ = std::thread::Builder::new()
                 .name(format!("nanohost-epoch-blocking-{idx}"))
-                .spawn(move || loop {
-                    let job = {
-                        let guard = rx_worker
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.recv()
-                    };
-                    let Ok(job) = job else {
-                        break;
-                    };
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx_worker
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
                 });
         }
         tx
@@ -1348,12 +1353,7 @@ impl AttemptRuntime {
 
     /// Spawns one attempt on the execution lanes wrapped in `AttemptExitGuard` (Delta 1:
     /// `spawn(Grant, Loans) -> Registered | Failed(Loans)`).
-    pub fn spawn<F, Fut>(
-        &self,
-        grant: AttemptGrant,
-        loans: AttemptLoans,
-        work: F,
-    ) -> SpawnOutcome
+    pub fn spawn<F, Fut>(&self, grant: AttemptGrant, loans: AttemptLoans, work: F) -> SpawnOutcome
     where
         F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle<false>) -> Fut + Send + 'static,
         Fut: Future<Output = AttemptWorkResult> + Send + 'static,
@@ -1392,9 +1392,7 @@ impl AttemptRuntime {
         work: F,
     ) -> SpawnOutcome
     where
-        F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle<CREATE_UNWIND>) -> Fut
-            + Send
-            + 'static,
+        F: FnOnce(AttemptGrant, AttemptLoans, AttemptHandle<CREATE_UNWIND>) -> Fut + Send + 'static,
         Fut: Future<Output = AttemptWorkResult> + Send + 'static,
     {
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -1836,9 +1834,13 @@ mod tests {
         let grant = test_grant(2, "img-panic");
         let key = grant.key.clone();
 
-        let outcome = runtime.spawn(grant, AttemptLoans::empty(), |_grant, _loans, _handle| async {
-            panic!("simulated worker panic");
-        });
+        let outcome = runtime.spawn(
+            grant,
+            AttemptLoans::empty(),
+            |_grant, _loans, _handle| async {
+                panic!("simulated worker panic");
+            },
+        );
         assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
 
         let signal = reaper_rx.recv().await.expect("reaper signaled on panic");
@@ -1849,7 +1851,10 @@ mod tests {
 
         // Only after the off-loop reaper confirms exit does AttemptExited fire.
         runtime.confirm_reaped_after_panic(&key, None);
-        let notice = done_rx.recv().await.expect("AttemptExited after reaper confirm");
+        let notice = done_rx
+            .recv()
+            .await
+            .expect("AttemptExited after reaper confirm");
         assert_eq!(notice.key(), &key);
         assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
     }
@@ -1884,13 +1889,13 @@ mod tests {
         let (runtime, mut done_rx, mut reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
-        let parent = std::env::temp_dir().join(format!(
-            "nanohost-l1-cleanup-test-{}",
-            std::process::id()
-        ));
+        let parent =
+            std::env::temp_dir().join(format!("nanohost-l1-cleanup-test-{}", std::process::id()));
         std::fs::create_dir_all(&parent).expect("create parent");
         let stage = StagedTempDir::create(&parent, "cleanup-test").expect("create staged dir");
-        stage.stage_file("data.bin", b"non-secret").expect("stage file");
+        stage
+            .stage_file("data.bin", b"non-secret")
+            .expect("stage file");
         let stage_path = stage.path().to_path_buf();
 
         // Spawn 2 blocking attempts on exec lanes.
@@ -1932,7 +1937,10 @@ mod tests {
             .expect("cleanup attempt did not wedge")
             .expect("exit notice");
         assert_eq!(notice.key().object_id, "cleaner");
-        assert!(!stage_path.exists(), "staged temp dir must be removed before AttemptExited");
+        assert!(
+            !stage_path.exists(),
+            "staged temp dir must be removed before AttemptExited"
+        );
         assert!(
             reaper_rx.try_recv().is_err(),
             "clean observer ticket drop must not trigger spurious panic ReapSignal"
@@ -1947,45 +1955,61 @@ mod tests {
         let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
         let (_tx2, rx2) = tokio::sync::oneshot::channel::<()>();
         assert!(matches!(
-            runtime.spawn(test_grant(10, "a1"), AttemptLoans::empty(), move |_g, _l, _h| async move {
-                let _ = rx1.await;
-                AttemptWorkResult::simple(
-                    ExecutorOutcome::Succeeded { result: json!({}) },
-                    AttemptResidue::None,
-                )
-            }),
+            runtime.spawn(
+                test_grant(10, "a1"),
+                AttemptLoans::empty(),
+                move |_g, _l, _h| async move {
+                    let _ = rx1.await;
+                    AttemptWorkResult::simple(
+                        ExecutorOutcome::Succeeded { result: json!({}) },
+                        AttemptResidue::None,
+                    )
+                }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         assert!(matches!(
-            runtime.spawn(test_grant(11, "a2"), AttemptLoans::empty(), move |_g, _l, _h| async move {
-                let _ = rx2.await;
-                AttemptWorkResult::simple(
-                    ExecutorOutcome::Succeeded { result: json!({}) },
-                    AttemptResidue::None,
-                )
-            }),
+            runtime.spawn(
+                test_grant(11, "a2"),
+                AttemptLoans::empty(),
+                move |_g, _l, _h| async move {
+                    let _ = rx2.await;
+                    AttemptWorkResult::simple(
+                        ExecutorOutcome::Succeeded { result: json!({}) },
+                        AttemptResidue::None,
+                    )
+                }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         // Both lanes are occupied now.
         assert!(matches!(
-            runtime.spawn(test_grant(12, "a3"), AttemptLoans::empty(), |_g, _l, _h| async {
-                AttemptWorkResult::simple(
-                    ExecutorOutcome::Succeeded { result: json!({}) },
-                    AttemptResidue::None,
-                )
-            }),
+            runtime.spawn(
+                test_grant(12, "a3"),
+                AttemptLoans::empty(),
+                |_g, _l, _h| async {
+                    AttemptWorkResult::simple(
+                        ExecutorOutcome::Succeeded { result: json!({}) },
+                        AttemptResidue::None,
+                    )
+                }
+            ),
             SpawnOutcome::Failed { .. }
         ));
         // Complete a1 and immediately respawn upon receiving AttemptExitNotice: must succeed without racing!
         let _ = tx1.send(());
         let notice = done_rx.recv().await.expect("a1 exit notice");
         assert_eq!(notice.key().object_id, "a1");
-        let respawn = runtime.spawn(test_grant(13, "a4"), AttemptLoans::empty(), |_g, _l, _h| async {
-            AttemptWorkResult::simple(
-                ExecutorOutcome::Succeeded { result: json!({}) },
-                AttemptResidue::None,
-            )
-        });
+        let respawn = runtime.spawn(
+            test_grant(13, "a4"),
+            AttemptLoans::empty(),
+            |_g, _l, _h| async {
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            },
+        );
         assert!(
             matches!(respawn, SpawnOutcome::Registered { .. }),
             "lane permit must already be released when AttemptExitNotice is received"
@@ -2065,7 +2089,11 @@ mod tests {
         assert_eq!(standing.len(), 2);
         let retired = runtime.retire_standing_incarnation("inc-standing");
         assert_eq!(retired.len(), 2);
-        assert!(runtime.standing_services_for_incarnation("inc-standing").is_empty());
+        assert!(
+            runtime
+                .standing_services_for_incarnation("inc-standing")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2114,7 +2142,10 @@ mod tests {
             )
         });
         assert!(matches!(outcome2, SpawnOutcome::Registered { .. }));
-        let signal = reaper_rx2.recv().await.expect("reaper signaled for panicked blocking child");
+        let signal = reaper_rx2
+            .recv()
+            .await
+            .expect("reaper signaled for panicked blocking child");
         assert_eq!(signal.key, key2);
         assert!(signal.ticket_id.is_some());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2123,7 +2154,10 @@ mod tests {
             "AttemptExited must not fire until reaper confirms panicked blocking child"
         );
         runtime2.confirm_reaped_after_panic(&key2, signal.ticket_id);
-        let notice2 = done_rx2.recv().await.expect("AttemptExited after reaper confirm");
+        let notice2 = done_rx2
+            .recv()
+            .await
+            .expect("AttemptExited after reaper confirm");
         assert_eq!(notice2.key(), &key2);
     }
 
@@ -2158,7 +2192,10 @@ mod tests {
         );
         assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
         let standing_join = rx.await.expect("standing join handle");
-        let _notice = done_rx.recv().await.expect("attempt exited while standing service runs");
+        let _notice = done_rx
+            .recv()
+            .await
+            .expect("attempt exited while standing service runs");
         assert_eq!(runtime.standing_services_for_incarnation("inc-32").len(), 1);
         let _ = gate_tx.send(());
         assert_eq!(standing_join.await.unwrap(), "alive-after-attempt");

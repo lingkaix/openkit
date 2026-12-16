@@ -27,15 +27,16 @@ fn failed_stock_export_does_not_change_local_storage_result() {
         );
         crate::boundary_tests::create_receipt_witness_tests::resident(
             &mut session,
-            coordinator.fixture_native_id(
-                crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID,
-            ),
+            coordinator
+                .fixture_native_id(crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID),
         );
         (coordinator, session)
     });
     async fn inspect(owner: &mut crate::SessionControlLoop, id: String) -> serde_json::Value {
+        use crate::boundary_tests::release_recut_tests::{
+            Dispatch, Observation as WorkerObservation,
+        };
         use crate::exec_core::ExecutorOutcome;
-        use crate::boundary_tests::release_recut_tests::{Dispatch, Observation as WorkerObservation};
         crate::boundary_tests::create_receipt_witness_tests::start(
             owner,
             Dispatch::StartObject {

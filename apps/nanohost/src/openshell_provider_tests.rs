@@ -592,8 +592,8 @@ async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
 
 #[tokio::test]
 async fn provider_sdk_foreign_deployment_identifiers_refuse_before_native_requests() {
-    use crate::epoch_runtime::{dormant_provider_create, dormant_provider_import};
     use crate::contract::ProviderRefusal;
+    use crate::epoch_runtime::{dormant_provider_create, dormant_provider_import};
     use openshell_sdk::raw::proto::ProviderProfile;
     // Mechanism owner: a NanoHost must never mutate artifacts outside its own prefix.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

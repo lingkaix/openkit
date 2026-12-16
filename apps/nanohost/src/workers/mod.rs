@@ -4,18 +4,18 @@
 //! `durable_store` (3), `epoch_runtime` (4), and `session` (5).
 
 mod file_transfer;
+#[cfg(test)]
+mod fixtures;
 mod image_acquisition;
 mod sandbox_worker;
 mod workspace_collect;
-#[cfg(test)]
-mod fixtures;
 
-pub(crate) use file_transfer::{TransferExportWorkerDeps, TransferImportWorkerDeps};
 #[cfg(test)]
 pub(crate) use file_transfer::{
     H2TransferImportFetcher, OpenShellTransferClient, SandboxTransferClient, TransferImportFetcher,
     prove_sandbox_with_ctx, run_transfer_import_attempt,
 };
+pub(crate) use file_transfer::{TransferExportWorkerDeps, TransferImportWorkerDeps};
 
 pub(crate) use image_acquisition::ImageWorkerDeps;
 #[cfg(test)]
@@ -36,7 +36,7 @@ pub(crate) use sandbox_worker::{
 pub(crate) use workspace_collect::TransferCollectWorkerDeps;
 
 #[cfg(test)]
-pub(crate) use fixtures::{build_sandbox_worker_deps, execute_collect};
-#[cfg(test)]
 #[cfg(target_os = "linux")]
 pub(crate) use fixtures::session_registry;
+#[cfg(test)]
+pub(crate) use fixtures::{build_sandbox_worker_deps, execute_collect};

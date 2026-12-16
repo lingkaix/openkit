@@ -3,9 +3,7 @@
 
 use std::time::Instant;
 
-use crate::durable_store::{
-    WorkspaceCollectDelivery, store_directory, validate_collect_value,
-};
+use crate::durable_store::{WorkspaceCollectDelivery, store_directory, validate_collect_value};
 
 pub(crate) fn execute_collect(
     coordinator: &crate::epoch_runtime::EpochCoordinator,
@@ -39,14 +37,13 @@ pub(crate) fn execute_collect(
         &resolved.volume_ref,
         &command.work_slot,
     );
-    let mut collector =
-        match super::workspace_collect::WorkspaceCollector::open_with_fd_started_ctx(
-            &git_bin,
-            &store,
-            resolved.worktree,
-            started,
-            None,
-        ) {
+    let mut collector = match super::workspace_collect::WorkspaceCollector::open_with_fd_started_ctx(
+        &git_bin,
+        &store,
+        resolved.worktree,
+        started,
+        None,
+    ) {
         Ok(collector) => collector,
         Err(()) => return super::workspace_collect::effect_failed(request_id),
     };

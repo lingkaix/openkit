@@ -3,12 +3,12 @@
 // Owner of Docker image probe/import deadline clocks.
 #![allow(clippy::disallowed_methods)]
 
+use super::fault::EpochFault;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use super::fault::EpochFault;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -268,7 +268,6 @@ impl DockerImageBackend {
         }
         Ok(digest.to_string())
     }
-
 }
 
 #[cfg(test)]
@@ -547,7 +546,8 @@ impl DockerImageBackend {
     ) -> Result<(), ImageImportError> {
         if !is_canonical_local_digest(digest)
             || alias
-                != OciArchive::retained_parent_alias(digest).map_err(|_| ImageImportError::DigestMismatch)?
+                != OciArchive::retained_parent_alias(digest)
+                    .map_err(|_| ImageImportError::DigestMismatch)?
         {
             return Err(ImageImportError::DigestMismatch);
         }
@@ -588,8 +588,8 @@ impl DockerImageBackend {
         crate::durable_store::ImageBackendImportOutcome,
         crate::durable_store::ImageBackendImportError,
     > {
-        use crate::exec_core::ExecAbortReason;
         use crate::durable_store::{ImageBackendImportError, ImageBackendImportOutcome};
+        use crate::exec_core::ExecAbortReason;
 
         let map_abort = |abort: ExecAbortReason| match abort {
             ExecAbortReason::Cancelled => ImageBackendImportError::CancelledBeforeContact,
@@ -682,8 +682,10 @@ impl crate::durable_store::ImageBackendOps for DockerImageBackend {
         ctx: &crate::exec_core::ExecCtx,
         mutated: &AtomicBool,
     ) -> Result<(), crate::durable_store::AcquisitionError> {
-        DockerImageBackend::bind_retained_parent_with_ctx(self, digest, alias, content, ctx, mutated)
-            .map_err(|_| crate::durable_store::AcquisitionError::InvalidOciResult)
+        DockerImageBackend::bind_retained_parent_with_ctx(
+            self, digest, alias, content, ctx, mutated,
+        )
+        .map_err(|_| crate::durable_store::AcquisitionError::InvalidOciResult)
     }
 }
 
@@ -721,13 +723,15 @@ impl DockerImageBackend {
                 cancelled,
             };
             if OciArchive::verify_raw_import_names_before(&mut reader, deadline).is_err() {
-                return Err(if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                    GatedLoadError::CancelledBeforeContact
-                } else if Instant::now() >= deadline {
-                    GatedLoadError::DeadlineBeforeContact
-                } else {
-                    GatedLoadError::FailedBeforeContact
-                });
+                return Err(
+                    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        GatedLoadError::CancelledBeforeContact
+                    } else if Instant::now() >= deadline {
+                        GatedLoadError::DeadlineBeforeContact
+                    } else {
+                        GatedLoadError::FailedBeforeContact
+                    },
+                );
             }
         }
         // Single ImageLoadGate immediately before physical backend spawn (G2).
@@ -830,4 +834,3 @@ pub(super) fn is_canonical_local_digest(reference: &str) -> bool {
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
     })
 }
-

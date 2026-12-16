@@ -23,7 +23,10 @@ impl R5Create {
             "{:x}",
             Sha256::digest(canonical_json_string(&identity))
         ));
-        let spec = crate::boundary_tests::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].take();
+        let spec = crate::boundary_tests::create_receipt_witness_tests::sandbox_object(
+            input, EPOCH,
+        )["spec"]
+            .take();
         let object = HostDesiredObject {
             id: OTHER.into(),
             kind: HostObjectKind::Sandbox,
@@ -43,9 +46,7 @@ impl R5Create {
         let name = crate::contract::sandbox_name(OTHER).unwrap();
         let mut volumes = self.runtime.worker_env.persistent_volumes.clone();
         volumes
-            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-                Some(&name),
-            ))
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(&name)))
             .unwrap();
         assert_eq!(volumes.inspect("storage-two", 1)["state"], "available");
         let first = r5::Pause::held().await;
@@ -61,11 +62,16 @@ impl R5Create {
         self.object.want = Absent;
         let mut cancel = sync(&mut self.kernel, 1, vec![self.object.clone()]);
         assert!(matches!(&cancel[..],[Dispatch::CancelAttempt{id,..}] if id==OTHER));
-        cancel_attempt(&mut self.runtime, self.grant.as_ref().unwrap(), cancel.remove(0));
+        cancel_attempt(
+            &mut self.runtime,
+            self.grant.as_ref().unwrap(),
+            cancel.remove(0),
+        );
     }
 
     async fn receipt(&self) -> &'static str {
-        self.runtime.shared_receipts
+        self.runtime
+            .shared_receipts
             .lookup_receipt(self.object.spec["createRequestId"].as_str().unwrap())
             .0
     }
@@ -113,7 +119,9 @@ fn r5_withdraw_after_admission_cannot_advance_attachment() {
                 }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("admission for the original");
+        })
+        .await
+        .expect("admission for the original");
         let volumes = f.runtime.worker_env.persistent_volumes.clone();
         assert_eq!(f.receipt().await, "admitted");
         assert_eq!(volumes.inspect("storage-two", 1)["state"], "available");

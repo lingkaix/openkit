@@ -1,7 +1,7 @@
 //! Old readers must stop giving definite answers while the old writer still
 //! owns the directory lock, including unwinding from a receipt operation.
-use super::*;
 use super::lifetime::{admit_successor, reopen, try_open};
+use super::*;
 use crate::exec_core::{SharedReceiptStore, test_points as points};
 use std::io;
 
@@ -19,7 +19,9 @@ async fn wait_stopped(reader: &ReceiptIndexSnapshot, key: &ReceiptKey) {
         while !uncertain(reader, key) {
             tokio::task::yield_now().await;
         }
-    }).await.expect("stopped frame not published");
+    })
+    .await
+    .expect("stopped frame not published");
 }
 
 async fn check_exit(end: End, after_publish: bool) {
@@ -32,7 +34,10 @@ async fn check_exit(end: End, after_publish: bool) {
         let old = super::super::writer(&dir);
         let reader = old.snapshot();
         assert_eq!(receipt_answers(&old, &key), ("absent", "absent"));
-        assert_eq!(try_open(&dir.0, EPOCH).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            try_open(&dir.0, EPOCH).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
         let (pause_guard, pause) = if after_publish {
             points::arm_writer_after_stopped_publish()
         } else {
@@ -74,7 +79,12 @@ async fn check_exit(end: End, after_publish: bool) {
             }
         };
         if early.is_some() || (after_publish && !uncertain(&reader, &key)) {
-            failed.push((role, early.is_some(), reader.lookup(request(&key)).0, reader.readback(&key)));
+            failed.push((
+                role,
+                early.is_some(),
+                reader.lookup(request(&key)).0,
+                reader.readback(&key),
+            ));
         }
         assert_eq!(pause.arrived_count(), 1);
         pause.release();
@@ -98,8 +108,10 @@ async fn check_exit(end: End, after_publish: bool) {
         drop(next);
         wait_stopped(&next_reader, &key).await;
     }
-    assert!(failed.is_empty(),
-        "{end:?} after_publish={after_publish} (role, early admission, old lookup, old readback): {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "{end:?} after_publish={after_publish} (role, early admission, old lookup, old readback): {failed:?}"
+    );
 }
 
 #[tokio::test]

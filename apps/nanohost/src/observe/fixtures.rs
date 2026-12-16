@@ -147,8 +147,7 @@ pub mod collector_tests {
                 ),
             )
             .unwrap();
-            std::fs::set_permissions(&self.binary, std::fs::Permissions::from_mode(0o700))
-                .unwrap();
+            std::fs::set_permissions(&self.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
 
         pub async fn observe(&self) -> Option<serde_json::Value> {

@@ -503,7 +503,10 @@ fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<
     let labels = &containers[0]["Config"]["Labels"];
     for (key, expected) in [
         ("openshell.ai/managed-by", "openshell"),
-        ("openshell.ai/sandbox-namespace", crate::contract::Contract::GATEWAY_WORKSPACE),
+        (
+            "openshell.ai/sandbox-namespace",
+            crate::contract::Contract::GATEWAY_WORKSPACE,
+        ),
         ("openshell.ai/sandbox-id", sandbox_id),
         ("openshell.ai/sandbox-name", name),
     ] {
@@ -515,10 +518,7 @@ fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<
 }
 
 /// Reads only small nonblocking kernel metadata, with no blocking-pool task to outlive deletion.
-fn kernel_metadata(
-    path: &std::path::Path,
-    ctx: &crate::exec_core::ExecCtx,
-) -> Option<String> {
+fn kernel_metadata(path: &std::path::Path, ctx: &crate::exec_core::ExecCtx) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     if ctx.check().is_err() {

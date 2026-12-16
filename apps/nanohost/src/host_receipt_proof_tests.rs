@@ -53,7 +53,10 @@ async fn lose_identity(files: &Path, store: &SharedReceiptStore, op: Proof) -> u
     assert_eq!(trace.fault_hits(), 1);
     let expected = generation + u64::from(op == Proof::Advance);
     assert_eq!(disk_generation(files), expected);
-    assert!(uncertain(&reader, &other), "{op:?} did not mask an absent key");
+    assert!(
+        uncertain(&reader, &other),
+        "{op:?} did not mask an absent key"
+    );
     expected
 }
 
@@ -82,19 +85,27 @@ async fn check_readers(retry: Proof) {
             prove(&store, retry, generation).await.unwrap();
             drop(guard);
             assert!(trace.calls().iter().any(identity_read));
-            assert_eq!(disk_generation(&files), generation + u64::from(retry == Proof::Advance));
+            assert_eq!(
+                disk_generation(&files),
+                generation + u64::from(retry == Proof::Advance)
+            );
             let present = receipt_answers(&store, &key);
             let absent = receipt_answers(&store, &empty);
-            if present != ("admitted", "admitted") || absent != ("absent", "absent")
+            if present != ("admitted", "admitted")
+                || absent != ("absent", "absent")
                 || reader.lookup(request(&key)).0 != "admitted"
                 || reader.lookup(request(&empty)).0 != "absent"
-                || reader.readback(&key).is_err() || reader.readback(&empty).is_err()
+                || reader.readback(&key).is_err()
+                || reader.readback(&empty).is_err()
             {
                 failed.push((fault, role, present, absent));
             }
         }
     }
-    assert!(failed.is_empty(), "{retry:?} succeeded but answers stayed masked: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "{retry:?} succeeded but answers stayed masked: {failed:?}"
+    );
 }
 
 #[tokio::test]
@@ -118,8 +129,18 @@ async fn r3_fix2_run_after_identity_retry() {
         return;
     }
     let mut delayed = Vec::new();
-    for fault in [None, Some(Proof::Check), Some(Proof::Same), Some(Proof::Advance)] {
-        for retry in [None, Some(Proof::Check), Some(Proof::Same), Some(Proof::Advance)] {
+    for fault in [
+        None,
+        Some(Proof::Check),
+        Some(Proof::Same),
+        Some(Proof::Advance),
+    ] {
+        for retry in [
+            None,
+            Some(Proof::Check),
+            Some(Proof::Same),
+            Some(Proof::Advance),
+        ] {
             let dir = root("readiness-run");
             let files = dir.0.join("receipts");
             let (_host, mut s) = session(&dir.0);
@@ -137,9 +158,14 @@ async fn r3_fix2_run_after_identity_retry() {
             let answers = receipt_answers(store, &original());
             let event = frame(&mut s, 1, vec![sandbox(ID, Run)]).await;
             let actions = s.control.step(event, s.clock.now());
-            let grants = actions.iter().filter(|a| matches!(a,
-                ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == ID
-            )).count();
+            let grants = actions
+                .iter()
+                .filter(|a| {
+                    matches!(a,
+                        ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == ID
+                    )
+                })
+                .count();
             if fault.is_some() && retry.is_none() {
                 assert_eq!(answers, ("unknown", "unknown"));
                 assert_eq!(grants, 0);
@@ -147,11 +173,20 @@ async fn r3_fix2_run_after_identity_retry() {
                 assert_eq!(queued["phase"], "queued");
                 assert_eq!(queued["waitsFor"], json!(["receipt_index"]));
             } else if grants != 1 || answers != ("absent", "absent") {
-                delayed.push((fault, retry, grants, answers, status(&mut s, ID)["phase"].clone()));
+                delayed.push((
+                    fault,
+                    retry,
+                    grants,
+                    answers,
+                    status(&mut s, ID)["phase"].clone(),
+                ));
             }
         }
     }
-    assert!(delayed.is_empty(), "Run delayed after identity proof: {delayed:?}");
+    assert!(
+        delayed.is_empty(),
+        "Run delayed after identity proof: {delayed:?}"
+    );
 }
 
 // Retire and ReleaseOwner have no caller reply. Cancel the next command
@@ -184,7 +219,11 @@ async fn key_command(cmd: Command, key: &ReceiptKey, fault: Proof, release_only:
     let mask = || async {
         lose_identity(&files, &store, fault).await;
         assert!(uncertain(&reader, key));
-        assert!(armed.set(arm_receipt_fs_sweep(&files, |_| Action::Proceed)).is_ok());
+        assert!(
+            armed
+                .set(arm_receipt_fs_sweep(&files, |_| Action::Proceed))
+                .is_ok()
+        );
     };
     let finish = || async {
         // Acquire the real permit while healthy, then lose identity before
@@ -193,7 +232,10 @@ async fn key_command(cmd: Command, key: &ReceiptKey, fault: Proof, release_only:
         if release_only {
             pending()
         } else {
-            IssueResult::Proved { value: (), settlement: Some(memory::settlement(key)) }
+            IssueResult::Proved {
+                value: (),
+                settlement: Some(memory::settlement(key)),
+            }
         }
     };
     let expected = match cmd {
@@ -208,7 +250,8 @@ async fn key_command(cmd: Command, key: &ReceiptKey, fault: Proof, release_only:
             let _ = GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| {
                 calls += 1;
                 ready(pending())
-            }).await;
+            })
+            .await;
             assert_eq!(calls, 1);
             ("admitted", "admitted")
         }
@@ -222,26 +265,45 @@ async fn key_command(cmd: Command, key: &ReceiptKey, fault: Proof, release_only:
         Command::Settle | Command::RecoveredSettle => {
             let result = if cmd == Command::Settle {
                 GuardedMutation::guarded_with_receipt(
-                    &ctx, &store, key.clone(),
+                    &ctx,
+                    &store,
+                    key.clone(),
                     |_| ready(ValidateDecision::Proceed(())),
                     |_, _| finish(),
-                ).await
+                )
+                .await
             } else {
-                GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| finish()).await
+                GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| finish())
+                    .await
             };
             if release_only {
-                assert!(matches!(result.kind(), DispositionKind::PendingRecovery { .. }));
+                assert!(matches!(
+                    result.kind(),
+                    DispositionKind::PendingRecovery { .. }
+                ));
                 wait_for_writer(&store, key).await;
                 ("unknown", "unknown")
             } else {
-                assert!(matches!(result.kind(), DispositionKind::ProvedOutcome { value: Some(()), .. }));
+                assert!(matches!(
+                    result.kind(),
+                    DispositionKind::ProvedOutcome {
+                        value: Some(()),
+                        ..
+                    }
+                ));
                 ("settled", "settled")
             }
         }
     };
-    let (guard, trace) = armed.into_inner().expect("command did not reach identity fault");
+    let (guard, trace) = armed
+        .into_inner()
+        .expect("command did not reach identity fault");
     drop(guard);
-    assert_eq!(receipt_answers(&store, key), expected, "{cmd:?} after {fault:?}");
+    assert_eq!(
+        receipt_answers(&store, key),
+        expected,
+        "{cmd:?} after {fault:?}"
+    );
     if release_only {
         // ReleaseOwner has no identity proof, even if generation increased.
         assert_eq!(trace.call_count(), 0);
@@ -250,10 +312,14 @@ async fn key_command(cmd: Command, key: &ReceiptKey, fault: Proof, release_only:
         let _ = GuardedMutation::recover_pending_async(&ctx, &store, key.clone(), |_| {
             calls += 1;
             ready(pending())
-        }).await;
+        })
+        .await;
         assert_eq!(calls, 1, "released permit still held");
     } else {
-        assert!(trace.calls().iter().any(identity_read), "{cmd:?} after {fault:?}");
+        assert!(
+            trace.calls().iter().any(identity_read),
+            "{cmd:?} after {fault:?}"
+        );
     }
     assert_eq!(receipt_answers(&store, &other), ("absent", "absent"));
     assert_eq!(reader.lookup(request(&other)).0, "absent");
@@ -264,7 +330,13 @@ async fn r3_fix2_key_commands_restore_identity() {
     if run_in_child() {
         return;
     }
-    for cmd in [Command::Admit, Command::Settle, Command::Recover, Command::RecoveredSettle, Command::Retire] {
+    for cmd in [
+        Command::Admit,
+        Command::Settle,
+        Command::Recover,
+        Command::RecoveredSettle,
+        Command::Retire,
+    ] {
         for key in [original(), t18_stop_key()] {
             for fault in PROOFS {
                 key_command(cmd, &key, fault, false).await;

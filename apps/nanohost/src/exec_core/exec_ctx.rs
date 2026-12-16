@@ -241,10 +241,7 @@ impl ExecCtx {
         sleep_blocking_step(step)
     }
 
-    pub fn spawn_epoch_thread<F, T>(
-        name: &str,
-        f: F,
-    ) -> std::io::Result<std::thread::JoinHandle<T>>
+    pub fn spawn_epoch_thread<F, T>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -753,7 +750,11 @@ impl ExecDeadline {
 
     /// Checks Epoch health, level-triggered cancellation, and absolute deadline in priority order.
     pub fn check(&self) -> Result<(), ExecAbortReason> {
-        if self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated) {
+        if self
+            .epoch
+            .as_ref()
+            .is_some_and(EpochCancelToken::is_invalidated)
+        {
             return Err(ExecAbortReason::EpochFailed);
         }
         if self.cancel.is_cancelled() {
@@ -1335,10 +1336,7 @@ impl Drop for RegisteredChild {
 }
 
 /// Spawns a named OS thread for an Epoch-scoped service (e.g., receipt writer, monitor).
-pub fn spawn_epoch_thread<F, T>(
-    name: &str,
-    f: F,
-) -> std::io::Result<std::thread::JoinHandle<T>>
+pub fn spawn_epoch_thread<F, T>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -1428,9 +1426,7 @@ mod tests {
             tokio::task::yield_now().await;
             clock_adv.advance_ms(500);
         });
-        let res = ctx
-            .run_cancellable(std::future::pending::<()>())
-            .await;
+        let res = ctx.run_cancellable(std::future::pending::<()>()).await;
         handle.await.unwrap();
         assert_eq!(res, Err(ExecAbortReason::DeadlineExceeded));
     }
@@ -1556,7 +1552,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(grandchild_dead, "grandchild pid {grandchild_pid} survived process-group kill");
+        assert!(
+            grandchild_dead,
+            "grandchild pid {grandchild_pid} survived process-group kill"
+        );
     }
 
     #[test]
@@ -1585,7 +1584,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             epoch_bg.invalidate("epoch fault");
         });
-        assert_eq!(registered.wait_blocking(), Err(ExecAbortReason::EpochFailed));
+        assert_eq!(
+            registered.wait_blocking(),
+            Err(ExecAbortReason::EpochFailed)
+        );
         t.join().unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
 

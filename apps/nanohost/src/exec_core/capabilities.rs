@@ -162,10 +162,7 @@ impl StandingCustodyHandle {
     }
 
     /// Creates a new live custody handle paired with a lock-free liveness probe.
-    pub fn with_probe(
-        id: StandingCustodyId,
-        probe: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
+    pub fn with_probe(id: StandingCustodyId, probe: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         Self {
             id,
             alive: Arc::new(AtomicBool::new(true)),
@@ -296,7 +293,10 @@ impl std::fmt::Debug for SandboxFacts {
             .field("origin_physical_epoch", &self.origin_physical_epoch)
             .field("native_id", &self.native_id)
             .field("storage", &self.storage)
-            .field("has_credential_view", &self.credential_view_custody.is_some())
+            .field(
+                "has_credential_view",
+                &self.credential_view_custody.is_some(),
+            )
             .field("bridge_open", &self.bridge_open)
             .field("static_provider_names", &self.static_provider_names)
             .field("standing_services", &self.standing_services)

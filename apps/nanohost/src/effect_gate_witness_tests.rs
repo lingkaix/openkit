@@ -209,10 +209,7 @@ async fn gs_01_cancel_joins_while_a_sibling_still_owns_the_coordinator() {
                 .await
                 .is_err()
     );
-    assert!(
-        timely,
-        "G1: Stop joined only after the delayed owner reply"
-    );
+    assert!(timely, "G1: Stop joined only after the delayed owner reply");
 }
 
 // Check the first grant separately from a grant between two physical polls.
@@ -295,8 +292,15 @@ async fn retry_at_gate(suffix: &str, cut: RetryCut) {
         event = completion(&mut runtime) => Some(event),
         () = wait_until(start, release_at) => None,
     };
-    if let Some(Observation::ExecutorFinished { outcome: ExecutorOutcome::Unknown { what, .. }, .. }) = &early {
-        assert_ne!(what, "sandbox_stop_epoch_fault", "Stop fenced the Epoch instead of retrying");
+    if let Some(Observation::ExecutorFinished {
+        outcome: ExecutorOutcome::Unknown { what, .. },
+        ..
+    }) = &early
+    {
+        assert_ne!(
+            what, "sandbox_stop_epoch_fault",
+            "Stop fenced the Epoch instead of retrying"
+        );
     }
     if cancel_at_grant {
         assert!(early.is_none(), "Stop ended before cancellation");
@@ -420,8 +424,8 @@ async fn gs_04_promoted_stop_interrupts_active_daemon_io_at_its_original_deadlin
 #[cfg(target_os = "linux")]
 mod image {
     use super::*;
-    use crate::durable_store::{oci_manifest_digest, test_oci_archive};
     use crate::durable_store::StoreLineage;
+    use crate::durable_store::{oci_manifest_digest, test_oci_archive};
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -660,10 +664,10 @@ mod transfer_gate {
     mod r5_transfer_tests;
 
     use super::*;
+    use crate::exec_core::test_points as points;
     use bytes::Bytes;
     use sha2::{Digest, Sha256};
     use std::future::poll_fn;
-    use crate::exec_core::test_points as points;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
@@ -766,9 +770,17 @@ mod transfer_gate {
             ctx: &'a crate::exec_core::ExecCtx,
             id: &'a str,
             root: &'a std::path::Path,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<
-            (crate::session::RawImportEntry, Option<Value>), &'static str,
-        >> + Send + 'a>> {
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            (crate::session::RawImportEntry, Option<Value>),
+                            &'static str,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
                 let body = self.fetcher.fetch_import(ctx, id, root).await?;
                 self.staged.notify_one();
@@ -832,7 +844,8 @@ mod transfer_gate {
                 let env = &runtime.worker_env;
                 let deps = TransferImportWorkerDeps {
                     sandbox_client: Arc::new(OpenShellTransferClient {
-                        client: env.client.clone(), physical_epoch: env.physical_epoch.clone(),
+                        client: env.client.clone(),
+                        physical_epoch: env.physical_epoch.clone(),
                         docker_socket: env.docker_socket.clone(),
                     }),
                     fetcher: Some(Arc::new(HeldImport {
@@ -840,21 +853,30 @@ mod transfer_gate {
                             authority: "http://core:80".into(),
                             sender: crate::epoch_runtime::SessionSender::for_test(sender),
                         },
-                        release: release.clone(), staged: staged.clone(),
+                        release: release.clone(),
+                        staged: staged.clone(),
                     })),
                     provider_publisher: Some(Arc::new(runtime.owner_bridge.clone())),
-
 
                     file_staging_root: env.file_staging_root.clone(),
                     vault: crate::epoch_runtime::StandingResourceVault::new(),
                 };
                 let observed = DispatchedAttempt::from(&grant);
-                let spawn = runtime.attempt_runtime.spawn(grant, loans,
-                    move |g, l, h| run_transfer_import_attempt(deps, g, l, h));
-                assert!(matches!(spawn, crate::exec_core::SpawnOutcome::Registered { .. }));
+                let spawn = runtime.attempt_runtime.spawn(grant, loans, move |g, l, h| {
+                    run_transfer_import_attempt(deps, g, l, h)
+                });
+                assert!(matches!(
+                    spawn,
+                    crate::exec_core::SpawnOutcome::Registered { .. }
+                ));
                 observed
             } else {
-                super::start(&mut runtime, launch.remove(0), Some("http://core:80"), Some(&sender))
+                super::start(
+                    &mut runtime,
+                    launch.remove(0),
+                    Some("http://core:80"),
+                    Some(&sender),
+                )
             };
             let mut server = h2::server::handshake(server).await.unwrap();
             let (request, mut respond) = timeout(Duration::from_secs(3), server.accept())
@@ -891,7 +913,9 @@ mod transfer_gate {
             let mut body = respond.send_response(headers, false).unwrap();
             body.send_data(Bytes::from_static(data), true).unwrap();
             if private {
-                timeout(Duration::from_secs(3), staged.notified()).await.expect("private import not staged");
+                timeout(Duration::from_secs(3), staged.notified())
+                    .await
+                    .expect("private import not staged");
             }
             Self {
                 runtime,
@@ -925,12 +949,16 @@ mod transfer_gate {
 
     // Follow one material unit from the complete, verified body through worker join.
     fn complete_unit(size: usize) -> Option<u64> {
-        points::observe_material_units().into_iter().find_map(|unit| {
-            (unit.kind == points::MaterialUnitKind::ReceivedChunk
-                && unit.complete_len == Some(size as u64)
-                && !unit.revoked && !unit.scrubbed && !unit.read_denied)
-                .then_some(unit.id)
-        })
+        points::observe_material_units()
+            .into_iter()
+            .find_map(|unit| {
+                (unit.kind == points::MaterialUnitKind::ReceivedChunk
+                    && unit.complete_len == Some(size as u64)
+                    && !unit.revoked
+                    && !unit.scrubbed
+                    && !unit.read_denied)
+                    .then_some(unit.id)
+            })
     }
 
     fn released(id: u64) -> bool {
@@ -940,7 +968,9 @@ mod transfer_gate {
     }
 
     async fn staged_withdrawal(tie: bool) {
-        if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
+        if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {
+            return;
+        }
         let root = root(if tie { "gs07" } else { "gs06" });
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
         let (calls, _writes) = gateway(&mut host, false).await;
@@ -1128,11 +1158,13 @@ mod sibling_progress {
             "{:x}",
             Sha256::digest(canonical_json_string(&identity))
         ));
-        crate::boundary_tests::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].clone()
+        crate::boundary_tests::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"]
+            .clone()
     }
 
     async fn create(runtime: &mut SessionControlLoop, spec: &Value) {
-        let grant = start(runtime,
+        let grant = start(
+            runtime,
             Dispatch::StartObject {
                 id: OTHER.into(),
                 kind: HostObjectKind::Sandbox,
@@ -1161,14 +1193,27 @@ mod sibling_progress {
                     Some(exit) = runtime.attempt_done_rx.recv() => break (created, exit),
                 }
             }
-        }).await.expect("B Create did not join");
+        })
+        .await
+        .expect("B Create did not join");
         assert_eq!(exit.key(), &grant.key);
-        assert!(progress, "B did not reach a settled Create: {:?}", exit.outcome());
+        assert!(
+            progress,
+            "B did not reach a settled Create: {:?}",
+            exit.outcome()
+        );
         // This Gateway supplies a native Sandbox, not a Worker Shim.
         assert!(
             runtime.control.running_attempt_key(OTHER).is_some()
-                || matches!(exit.outcome(), ExecutorOutcome::Failed { residue: FailureResidue::Present, .. }),
-            "B bridge result: {:?}", exit.outcome()
+                || matches!(
+                    exit.outcome(),
+                    ExecutorOutcome::Failed {
+                        residue: FailureResidue::Present,
+                        ..
+                    }
+                ),
+            "B bridge result: {:?}",
+            exit.outcome()
         );
         let _ = runtime.handle_attempt_exit(exit, None, None);
     }
@@ -1210,16 +1255,24 @@ mod sibling_progress {
             assert!(peer.accept().await.is_none());
             bytes
         });
-        start(runtime, Dispatch::StartObject {
-            id: id.clone(), kind: HostObjectKind::Transfer, attempt: 1, deadline_ms: 300_000,
-            spec: json!({
-                "operation":"export","purpose":"terminal","incarnationId":OTHER,"sandboxId":OTHER,
-                "slot":"outputs","relativePath":"report.txt","presence":"required",
-                "maxByteLength":crate::epoch_runtime::FILE_EFFECT_MAX_BYTES,
-                "packageSnapshotId":spec["packageSnapshotId"],"leaseId":spec["leaseId"],
-                "backendSessionId":OTHER,"terminalBarrierProved":true,"finalStatusAccepted":true
-            }),
-        }, Some("http://core"), Some(&sender));
+        start(
+            runtime,
+            Dispatch::StartObject {
+                id: id.clone(),
+                kind: HostObjectKind::Transfer,
+                attempt: 1,
+                deadline_ms: 300_000,
+                spec: json!({
+                    "operation":"export","purpose":"terminal","incarnationId":OTHER,"sandboxId":OTHER,
+                    "slot":"outputs","relativePath":"report.txt","presence":"required",
+                    "maxByteLength":crate::epoch_runtime::FILE_EFFECT_MAX_BYTES,
+                    "packageSnapshotId":spec["packageSnapshotId"],"leaseId":spec["leaseId"],
+                    "backendSessionId":OTHER,"terminalBarrierProved":true,"finalStatusAccepted":true
+                }),
+            },
+            Some("http://core"),
+            Some(&sender),
+        );
         let event = joined(runtime).await;
         assert!(
             matches!(&event, Observation::ExecutorFinished {id: returned, outcome:ExecutorOutcome::Succeeded {result},..}
@@ -1231,7 +1284,8 @@ mod sibling_progress {
     }
 
     async fn stop(runtime: &mut SessionControlLoop, spec: &Value) {
-        start_stop(runtime,
+        start_stop(
+            runtime,
             Dispatch::StopObject {
                 id: OTHER.into(),
                 kind: HostObjectKind::Sandbox,
@@ -1240,15 +1294,22 @@ mod sibling_progress {
                 deadline_ms: 120_000,
             },
         );
-        let exit = timeout(Duration::from_secs(3),
-            crate::boundary_tests::create_receipt_witness_tests::next_exit(runtime))
-            .await.expect("B Stop did not finish");
+        let exit = timeout(
+            Duration::from_secs(3),
+            crate::boundary_tests::create_receipt_witness_tests::next_exit(runtime),
+        )
+        .await
+        .expect("B Stop did not finish");
         assert_eq!(exit.key().object_id, OTHER);
         assert_eq!(runtime.control.kernel_exec_id_for(exit.key()), Some(2));
-        assert!(matches!(exit.outcome(), ExecutorOutcome::Absent { proof } if matches!(
-            proof.as_wire_proof(),
-            HostObjectAbsenceProof::ExactStop { incarnation_id, .. } if incarnation_id == OTHER
-        )), "B Stop: {:?}", exit.outcome());
+        assert!(
+            matches!(exit.outcome(), ExecutorOutcome::Absent { proof } if matches!(
+                proof.as_wire_proof(),
+                HostObjectAbsenceProof::ExactStop { incarnation_id, .. } if incarnation_id == OTHER
+            )),
+            "B Stop: {:?}",
+            exit.outcome()
+        );
         let _ = runtime.handle_attempt_exit(exit, None, None);
     }
 
@@ -1313,8 +1374,11 @@ mod sibling_progress {
             assert_eq!(host.inspect_storage("storage-two", 1)["state"], "attached");
             host.fixture_gateway(client);
             runtime.worker_env = crate::RootWorkerPorts::from_coordinator(&host);
-            runtime.sandbox_deps = crate::workers::build_sandbox_worker_deps(&host, 
-                runtime.shared_receipts.clone(), runtime.owner_bridge.clone(), crate::epoch_runtime::StandingResourceVault::new(),
+            runtime.sandbox_deps = crate::workers::build_sandbox_worker_deps(
+                &host,
+                runtime.shared_receipts.clone(),
+                runtime.owner_bridge.clone(),
+                crate::epoch_runtime::StandingResourceVault::new(),
             );
             gateway.peer.abort();
             gateway = next;

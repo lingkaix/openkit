@@ -269,7 +269,11 @@ pub enum HostTransferObjectSpec {
         entry_kind: HostTransferEntryKind,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         executable: Option<bool>,
-        #[serde(rename = "byteLength", skip_serializing_if = "Option::is_none", default)]
+        #[serde(
+            rename = "byteLength",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
         byte_length: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         sha256: Option<String>,
@@ -712,9 +716,9 @@ pub fn parse_transfer_spec(value: &Value) -> Result<HostTransferObjectSpec, &'st
 
 /// Returns whether a string is a canonical lowercase `sha256:<64-hex>` digest.
 pub fn is_sha256_digest(value: &str) -> bool {
-    value
-        .strip_prefix("sha256:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Returns the operation sub-kind string (`image.acquire`, `image.build`, etc.).
@@ -786,23 +790,21 @@ pub fn required_pools_for_object(id: &str, kind: HostObjectKind, spec: &Value) -
                 pools.push(format!("vol:{storage_ref}"));
             }
         }
-        HostObjectKind::Storage => {
-            match spec.get("operation").and_then(Value::as_str) {
-                Some("purge") => {
-                    pools.push("exec:storage".to_string());
-                    if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
-                        pools.push(format!("vol:{storage_ref}"));
-                        pools.push(format!("vol-purge:{storage_ref}"));
-                    }
+        HostObjectKind::Storage => match spec.get("operation").and_then(Value::as_str) {
+            Some("purge") => {
+                pools.push("exec:storage".to_string());
+                if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
+                    pools.push(format!("vol:{storage_ref}"));
+                    pools.push(format!("vol-purge:{storage_ref}"));
                 }
-                Some("inspect") => {
-                    if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
-                        pools.push(format!("vol-read:{storage_ref}"));
-                    }
-                }
-                _ => {}
             }
-        }
+            Some("inspect") => {
+                if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
+                    pools.push(format!("vol-read:{storage_ref}"));
+                }
+            }
+            _ => {}
+        },
         HostObjectKind::Transfer => {
             pools.push("exec:transfer".to_string());
             if let Some(incarnation_id) = spec.get("incarnationId").and_then(Value::as_str) {

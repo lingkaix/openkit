@@ -29,11 +29,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use crate::durable_store::tests::{stored_layout, test_store};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::epoch_runtime::tests::{
     CreateGatewayFixture, create_gateway_fixture_for, on_create_fixture_stack,
 };
-use crate::durable_store::tests::{stored_layout, test_store};
 
 #[cfg(target_os = "linux")]
 #[path = "host_u3_session_tests.rs"]
@@ -541,7 +541,8 @@ impl CorePeer {
             let mut connections = tokio::task::JoinSet::new();
             let mut index = 0;
             while let Ok((socket, _)) = listener.accept().await {
-                let commits_returned = crate::exec_core::test_points::readiness_commit_return_count();
+                let commits_returned =
+                    crate::exec_core::test_points::readiness_commit_return_count();
                 let task = connections.spawn(serve_connection(
                     socket,
                     index,
@@ -595,9 +596,7 @@ async fn serve_connection(
 ) {
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_connection_window_size(
-            crate::contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
-        )
+        .initial_connection_window_size(crate::contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32)
         .initial_window_size(crate::contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
         .max_send_buffer_size(crate::contract::PER_STREAM_RECEIVE_WINDOW_BYTES);
     let Ok(mut connection) = builder.handshake(socket).await else {
@@ -774,10 +773,14 @@ async fn r2_delayed_route_bind_preserves_successor() {
         .wait(&mut peer, LIMIT, |log| {
             log.iter()
                 .filter(|e| e.connection == 1 && e.path == EXCHANGE)
-                .count() >= 2
+                .count()
+                >= 2
         })
         .await;
-    assert!(matches!(successor, Waited::Met), "successor did not start serving");
+    assert!(
+        matches!(successor, Waited::Met),
+        "successor did not start serving"
+    );
     let log = peer.seen();
     for connection in 0..=1 {
         let exchange = log
@@ -1132,10 +1135,7 @@ fn shared<T>(value: T) -> Shared<T> {
 /// R1: both owners must advertise the object-only transport revision.
 #[test]
 fn host_transport_revision_is_five() {
-    assert_eq!(
-        crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
-        "5"
-    );
+    assert_eq!(crate::contract::NANOHOST_TRANSPORT_REVISION.trim(), "5");
 }
 
 /// W12 (a), Section 3 Rules 1 and 2: a duplicate identical Q on the same Epoch replays the
@@ -1665,10 +1665,16 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         assert_eq!(failed["phase"], "failed");
                         assert_eq!(failed["residue"], "none");
                         assert_eq!(failed["detail"]["createRequestId"], q);
-                        assert!(!record.try_exists().unwrap(), "gate refusal wrote a receipt");
+                        assert!(
+                            !record.try_exists().unwrap(),
+                            "gate refusal wrote a receipt"
+                        );
                         assert!(!receipts.join(format!(".{q}.tmp")).try_exists().unwrap());
                     } else {
-                        assert!(record.is_file(), "{case}: settled receipt retained until ACK");
+                        assert!(
+                            record.is_file(),
+                            "{case}: settled receipt retained until ACK"
+                        );
                     }
                     let store = test_store(&volumes);
                     match case {
@@ -1879,7 +1885,11 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                             describe(&waited)
                         );
                     } else if let Some((path, before)) = retained {
-                        assert!(matches!(waited, Waited::Met), "{case}: {}", describe(&waited));
+                        assert!(
+                            matches!(waited, Waited::Met),
+                            "{case}: {}",
+                            describe(&waited)
+                        );
                         let queued = seen.iter().find_map(|s| status(s, INCARNATION)).unwrap();
                         assert_eq!(queued["phase"], "queued", "{case}: {queued}");
                         assert_eq!(queued["waitsFor"], json!(["receipt_index"]));
@@ -2078,17 +2088,18 @@ fn assert_epoch_fenced(waited: &Waited, run: &Path) {
 // A residue-free rejection leaves no automatic Stop. For historical re-proof and replay,
 // drive a fresh control owner over the same real receipts, not a fabricated settlement.
 use crate::SessionControlLoop;
+use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
+use crate::contract::{
+    FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant,
+    HostSessionRef,
+};
 use crate::exec_core::AttemptExitNotice;
-use crate::exec_core::{Clock, SystemClock};
+use crate::exec_core::ExecutorOutcome;
 use crate::exec_core::{
     AttemptGrant, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns, ControlAction,
     ControlEvent, PublicationDecision, PublicationProposal, SandboxFacts, SandboxStorageTuple,
 };
-use crate::exec_core::ExecutorOutcome;
-use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
-use crate::contract::{
-    FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
-};
+use crate::exec_core::{Clock, SystemClock};
 use crate::exec_core::{ReceiptStore, SharedReceiptStore};
 use crate::workers::OwnerControlBridge;
 
@@ -2097,109 +2108,198 @@ pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> Sess
     session_with_store(host, receipts)
 }
 
-pub(crate) fn session_with_store(host: &EpochCoordinator, receipts: SharedReceiptStore) -> SessionControlLoop {
+pub(crate) fn session_with_store(
+    host: &EpochCoordinator,
+    receipts: SharedReceiptStore,
+) -> SessionControlLoop {
     let (bridge, rx) = OwnerControlBridge::channel();
-    let deps = crate::workers::build_sandbox_worker_deps(&host, receipts.clone(), bridge.clone(), crate::epoch_runtime::StandingResourceVault::new());
-    let mut session = SessionControlLoop::new(
-        2, bridge, rx, deps, crate::RootWorkerPorts::from_coordinator(host), receipts, Arc::new(SystemClock::new()),
+    let deps = crate::workers::build_sandbox_worker_deps(
+        &host,
+        receipts.clone(),
+        bridge.clone(),
+        crate::epoch_runtime::StandingResourceVault::new(),
     );
-    session.control.step(ControlEvent::SessionConnected {
-        physical_epoch: host.physical_epoch().to_owned(),
-        connection_generation: 1,
-        receipt_store_id: session.shared_receipts.instance_id().unwrap(),
-    }, session.clock.now());
-    session.control.step(ControlEvent::ReadinessUpdated { ready: true }, session.clock.now());
+    let mut session = SessionControlLoop::new(
+        2,
+        bridge,
+        rx,
+        deps,
+        crate::RootWorkerPorts::from_coordinator(host),
+        receipts,
+        Arc::new(SystemClock::new()),
+    );
+    session.control.step(
+        ControlEvent::SessionConnected {
+            physical_epoch: host.physical_epoch().to_owned(),
+            connection_generation: 1,
+            receipt_store_id: session.shared_receipts.instance_id().unwrap(),
+        },
+        session.clock.now(),
+    );
+    session.control.step(
+        ControlEvent::ReadinessUpdated { ready: true },
+        session.clock.now(),
+    );
     session
 }
 
 pub(crate) fn open_session(
-    root: &Path, receipts: &Path, host: &EpochCoordinator,
+    root: &Path,
+    receipts: &Path,
+    host: &EpochCoordinator,
 ) -> SessionControlLoop {
     let inputs = crate::tests::loopback_session_inputs(root, "http://127.0.0.1:1");
     let store = ReceiptStore::open(
-        receipts, &root.join("unused-receipt-volume-root"), &inputs.rebuild_marker,
-        &inputs.selection_context, host.physical_epoch(),
-    ).unwrap();
+        receipts,
+        &root.join("unused-receipt-volume-root"),
+        &inputs.rebuild_marker,
+        &inputs.selection_context,
+        host.physical_epoch(),
+    )
+    .unwrap();
     test_session(host, store)
 }
 
 // Use the production scheduler to mint identities. The reducer witnesses also run a
 // separate Scenario with their own review times; no worker receives a forged key.
 pub(crate) fn desired(
-    session: &mut SessionControlLoop, object: HostDesiredObject, now: std::time::Instant,
+    session: &mut SessionControlLoop,
+    object: HostDesiredObject,
+    now: std::time::Instant,
 ) -> Vec<ControlAction> {
-    let revision = session.control.snapshot_inventory(session.clock.now_ms()).unwrap().applied_revision + 1;
+    let revision = session
+        .control
+        .snapshot_inventory(session.clock.now_ms())
+        .unwrap()
+        .applied_revision
+        + 1;
     let desired = HostDesiredSet {
         schema_version: 1,
         session: HostSessionRef {
-            physical_epoch: session.worker_env.physical_epoch.clone(), connection_generation: 1,
+            physical_epoch: session.worker_env.physical_epoch.clone(),
+            connection_generation: 1,
         },
         revision,
         objects: vec![object],
     };
     let canonical_bytes = crate::contract::canonical_json_string(&json!(desired));
-    session.control.step(ControlEvent::DesiredReceived {
-        desired, canonical_bytes, core_remaining_ms: BTreeMap::new(),
-    }, now)
+    session.control.step(
+        ControlEvent::DesiredReceived {
+            desired,
+            canonical_bytes,
+            core_remaining_ms: BTreeMap::new(),
+        },
+        now,
+    )
 }
 
 pub(crate) fn admit(
-    session: &mut SessionControlLoop, object: HostDesiredObject,
+    session: &mut SessionControlLoop,
+    object: HostDesiredObject,
 ) -> (AttemptGrant, AttemptLoans) {
     let id = object.id.clone();
     let now = session.clock.now();
     let actions = desired(session, object, now);
-    actions.into_iter().find_map(|a| match a {
-        ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => Some((grant, loans)),
-        _ => None,
-    }).unwrap_or_else(|| panic!("no admission for {id}"))
+    actions
+        .into_iter()
+        .find_map(|a| match a {
+            ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => {
+                Some((grant, loans))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no admission for {id}"))
 }
 
 pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
     SandboxFacts {
-        incarnation_id: INCARNATION.into(), sandbox_id: SANDBOX.into(),
+        incarnation_id: INCARNATION.into(),
+        sandbox_id: SANDBOX.into(),
         sandbox_binding_ref: format!("binding-{SANDBOX}"),
         sandbox_integration_binding_ref: INCARNATION.into(),
-        origin_physical_epoch: EPOCH.into(), native_id: Some(native_id),
+        origin_physical_epoch: EPOCH.into(),
+        native_id: Some(native_id),
         storage: SandboxStorageTuple {
-            storage_ref: "storage-one".into(), attachment_generation: 1,
+            storage_ref: "storage-one".into(),
+            attachment_generation: 1,
             scope_digest: format!("sha256:{}", "b".repeat(64)),
             layout_digest: stored_layout().layout_digest(),
         },
-        credential_view_custody: None, bridge_open: false, static_provider_names: Vec::new(),
-        standing_services: Vec::new(), cleanup_facts: None,
+        credential_view_custody: None,
+        bridge_open: false,
+        static_provider_names: Vec::new(),
+        standing_services: Vec::new(),
+        cleanup_facts: None,
     }
 }
 
 // Publish only the fixture's already admitted writer, never a production Create result.
 pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
-    let (grant, _) = admit(session, crate::boundary_tests::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run));
-    join_fixture_create(session, grant.key, json!({"state":"created"}), Some(collection_facts(native_id)));
+    let (grant, _) = admit(
+        session,
+        crate::boundary_tests::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run),
+    );
+    join_fixture_create(
+        session,
+        grant.key,
+        json!({"state":"created"}),
+        Some(collection_facts(native_id)),
+    );
     assert!(session.control.has_live_sandbox_named(LOCATOR));
 }
 
 // These fixtures stand in for the worker. Deliver its facts and joined exit separately.
 pub(crate) fn join_fixture_create(
-    session: &mut SessionControlLoop, key: crate::exec_core::AttemptKey,
-    facts: Value, sandbox_facts: Option<SandboxFacts>,
+    session: &mut SessionControlLoop,
+    key: crate::exec_core::AttemptKey,
+    facts: Value,
+    sandbox_facts: Option<SandboxFacts>,
 ) {
     let exec = session.control.kernel_exec_id_for(&key).unwrap();
     if let Some(facts) = sandbox_facts {
         let proposal = PublicationProposal::NewSandboxFacts {
-            sandbox_id: facts.sandbox_id.clone(), facts, carrier: None,
+            sandbox_id: facts.sandbox_id.clone(),
+            facts,
+            carrier: None,
         };
-        assert_eq!(session.control.publish(key.clone(), proposal, session.clock.now()),
-            PublicationDecision::Accepted);
+        assert_eq!(
+            session
+                .control
+                .publish(key.clone(), proposal, session.clock.now()),
+            PublicationDecision::Accepted
+        );
     }
-    let attached = session.control.publish(key.clone(),
-        PublicationProposal::TransitionRunning { facts }, session.clock.now());
-    assert_eq!(attached, PublicationDecision::Accepted, "facts must not schedule work");
+    let attached = session.control.publish(
+        key.clone(),
+        PublicationProposal::TransitionRunning { facts },
+        session.clock.now(),
+    );
+    assert_eq!(
+        attached,
+        PublicationDecision::Accepted,
+        "facts must not schedule work"
+    );
     assert_eq!(session.control.kernel_exec_id_for(&key), Some(exec));
     assert_eq!(session.control.running_attempt_key(&key.object_id), None);
-    session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
-        AttemptReturns::default(), AttemptResidue::None, None)), session.clock.now());
+    session.control.step(
+        crate::exec_core::ControlEvent::AttemptExited(
+            crate::exec_core::AttemptExitNotice::for_unit_test(
+                key.clone(),
+                ExecutorOutcome::Succeeded {
+                    result: Value::Null,
+                },
+                AttemptReturns::default(),
+                AttemptResidue::None,
+                None,
+            ),
+        ),
+        session.clock.now(),
+    );
     assert_eq!(session.control.kernel_exec_id_for(&key), None);
-    assert_eq!(session.control.running_attempt_key(&key.object_id).as_ref(), Some(&key));
+    assert_eq!(
+        session.control.running_attempt_key(&key.object_id).as_ref(),
+        Some(&key)
+    );
 }
 
 // Preserve only what the observer needs. The worker receives the one grant.
@@ -2215,51 +2315,123 @@ pub(crate) struct DispatchedAttempt {
 
 impl From<&AttemptGrant> for DispatchedAttempt {
     fn from(grant: &AttemptGrant) -> Self {
-        Self {key: grant.key.clone(), kind: grant.kind, op: grant.op, spec: grant.spec.clone(),
-            deadline_at: grant.deadline_at, ctx: grant.ctx.clone(), budget_ms: grant.budget.effective_budget_ms()}
+        Self {
+            key: grant.key.clone(),
+            kind: grant.kind,
+            op: grant.op,
+            spec: grant.spec.clone(),
+            deadline_at: grant.deadline_at,
+            ctx: grant.ctx.clone(),
+            budget_ms: grant.budget.effective_budget_ms(),
+        }
     }
 }
 
 pub(crate) fn start(
-    session: &mut SessionControlLoop, action: Dispatch, authority: Option<&str>,
+    session: &mut SessionControlLoop,
+    action: Dispatch,
+    authority: Option<&str>,
     sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
 ) -> DispatchedAttempt {
-    let Dispatch::StartObject { id, kind, spec, attempt, .. } = action else {
+    let Dispatch::StartObject {
+        id,
+        kind,
+        spec,
+        attempt,
+        ..
+    } = action
+    else {
         panic!("expected a start");
     };
-    let (grant, loans) = admit(session, HostDesiredObject { id, kind, spec, want: HostObjectWant::Run });
-    assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    let (grant, loans) = admit(
+        session,
+        HostDesiredObject {
+            id,
+            kind,
+            spec,
+            want: HostObjectWant::Run,
+        },
+    );
+    assert_eq!(
+        session.control.kernel_exec_id_for(&grant.key),
+        Some(attempt)
+    );
     let observed = DispatchedAttempt::from(&grant);
     let spawn = ControlAction::SpawnAttempt { grant, loans };
-    let sender = sender.cloned().map(crate::epoch_runtime::SessionSender::for_test);
-    assert!(session.apply_control_actions(vec![spawn], authority, sender.as_ref()).is_ok());
+    let sender = sender
+        .cloned()
+        .map(crate::epoch_runtime::SessionSender::for_test);
+    assert!(
+        session
+            .apply_control_actions(vec![spawn], authority, sender.as_ref())
+            .is_ok()
+    );
     observed
 }
 
 // Standalone Stop witnesses start after an earlier physical Create. Recover through T17,
 // retaining the original release deadline even when the reducer has already spent part of it.
-pub(crate) fn grant_stop(session: &mut SessionControlLoop, action: Dispatch) -> (AttemptGrant, AttemptLoans) {
-    let Dispatch::StopObject { id, kind, spec, attempt, deadline_ms } = action else {
+pub(crate) fn grant_stop(
+    session: &mut SessionControlLoop,
+    action: Dispatch,
+) -> (AttemptGrant, AttemptLoans) {
+    let Dispatch::StopObject {
+        id,
+        kind,
+        spec,
+        attempt,
+        deadline_ms,
+    } = action
+    else {
         panic!("expected a Stop");
     };
-    let mut object = HostDesiredObject { id: id.clone(), kind, spec, want: HostObjectWant::Run };
-    let status = session.control.snapshot_inventory(session.clock.now_ms()).unwrap();
+    let mut object = HostDesiredObject {
+        id: id.clone(),
+        kind,
+        spec,
+        want: HostObjectWant::Run,
+    };
+    let status = session
+        .control
+        .snapshot_inventory(session.clock.now_ms())
+        .unwrap();
     if !status.objects.iter().any(|s| json!(s)["id"] == id) {
         let (create, _) = admit(session, object.clone());
-        session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(create.key,
-            ExecutorOutcome::Failed { cause: "prior create".into(), residue: FailureResidue::Present, detail: None },
-            AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
+        session.control.step(
+            crate::exec_core::ControlEvent::AttemptExited(
+                crate::exec_core::AttemptExitNotice::for_unit_test(
+                    create.key,
+                    ExecutorOutcome::Failed {
+                        cause: "prior create".into(),
+                        residue: FailureResidue::Present,
+                        detail: None,
+                    },
+                    AttemptReturns::default(),
+                    AttemptResidue::Present,
+                    None,
+                ),
+            ),
+            session.clock.now(),
+        );
     }
     object.want = HostObjectWant::Absent;
     let spent = Duration::from_millis(120_000u64.saturating_sub(deadline_ms));
     let now = session.clock.now() - spent;
     let actions = desired(session, object, now);
-    let (grant, loans) = actions.into_iter().find_map(|action| match action {
-        ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => Some((grant, loans)),
-        _ => None,
-    }).unwrap_or_else(|| panic!("no Stop grant for {id}: {:?}", status.objects));
+    let (grant, loans) = actions
+        .into_iter()
+        .find_map(|action| match action {
+            ControlAction::SpawnAttempt { grant, loans } if grant.key.object_id == id => {
+                Some((grant, loans))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no Stop grant for {id}: {:?}", status.objects));
     assert_eq!(grant.op, AttemptOp::StopObject);
-    assert_eq!(session.control.kernel_exec_id_for(&grant.key), Some(attempt));
+    assert_eq!(
+        session.control.kernel_exec_id_for(&grant.key),
+        Some(attempt)
+    );
     (grant, loans)
 }
 
@@ -2267,21 +2439,41 @@ pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> 
     let (grant, loans) = grant_stop(session, action);
     let observed = DispatchedAttempt::from(&grant);
     let spawn = ControlAction::SpawnAttempt { grant, loans };
-    assert!(session.apply_control_actions(vec![spawn], None, None).is_ok());
+    assert!(
+        session
+            .apply_control_actions(vec![spawn], None, None)
+            .is_ok()
+    );
     observed
 }
 
-pub(crate) fn withdraw(session: &mut SessionControlLoop, grant: &DispatchedAttempt, action: Dispatch) {
-    assert!(matches!(action, Dispatch::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind));
+pub(crate) fn withdraw(
+    session: &mut SessionControlLoop,
+    grant: &DispatchedAttempt,
+    action: Dispatch,
+) {
+    assert!(
+        matches!(action, Dispatch::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind)
+    );
     if grant.op == AttemptOp::StopObject {
         session.control.step(ControlEvent::Tick, grant.deadline_at);
     } else {
         let now = session.clock.now();
-        desired(session, HostDesiredObject {
-            id: grant.key.object_id.clone(), kind: grant.kind, want: HostObjectWant::Absent, spec: grant.spec.clone(),
-        }, now);
+        desired(
+            session,
+            HostDesiredObject {
+                id: grant.key.object_id.clone(),
+                kind: grant.kind,
+                want: HostObjectWant::Absent,
+                spec: grant.spec.clone(),
+            },
+            now,
+        );
     }
-    assert!(grant.ctx.check().is_err(), "cancellation missed the active attempt");
+    assert!(
+        grant.ctx.check().is_err(),
+        "cancellation missed the active attempt"
+    );
 }
 
 // Drive owner replies while awaiting real worker exit. Observe the worker outcome even
@@ -2301,12 +2493,26 @@ pub(crate) async fn next_exit(session: &mut SessionControlLoop) -> AttemptExitNo
 // A second reducer may observe ordinary results. Only the live owner receives a Stop proof.
 pub(crate) fn effect_result(outcome: &ExecutorOutcome) -> ExecutorOutcome {
     match outcome {
-        ExecutorOutcome::Succeeded { result } => ExecutorOutcome::Succeeded { result: result.clone() },
-        ExecutorOutcome::Failed { cause, residue, detail } => ExecutorOutcome::Failed {
-            cause: cause.clone(), residue: *residue, detail: detail.clone(),
+        ExecutorOutcome::Succeeded { result } => ExecutorOutcome::Succeeded {
+            result: result.clone(),
         },
-        ExecutorOutcome::Unknown { what, inspection, detail } => ExecutorOutcome::Unknown {
-            what: what.clone(), inspection: inspection.clone(), detail: detail.clone(),
+        ExecutorOutcome::Failed {
+            cause,
+            residue,
+            detail,
+        } => ExecutorOutcome::Failed {
+            cause: cause.clone(),
+            residue: *residue,
+            detail: detail.clone(),
+        },
+        ExecutorOutcome::Unknown {
+            what,
+            inspection,
+            detail,
+        } => ExecutorOutcome::Unknown {
+            what: what.clone(),
+            inspection: inspection.clone(),
+            detail: detail.clone(),
         },
         ExecutorOutcome::Absent { .. } => panic!("expected a non-Stop effect, got {outcome:?}"),
     }
@@ -2321,20 +2527,34 @@ pub(crate) enum StopObservation {
 // Feed the independent reducer only a completion that matches a real owner grant.
 pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation {
     let exit = next_exit(session).await;
-    let attempt = session.control.kernel_exec_id_for(exit.key()).expect("stale worker exit");
+    let attempt = session
+        .control
+        .kernel_exec_id_for(exit.key())
+        .expect("stale worker exit");
     let event = Observation::ExecutorFinished {
-        id: exit.key().object_id.clone(), attempt, outcome: effect_result(exit.outcome()),
+        id: exit.key().object_id.clone(),
+        attempt,
+        outcome: effect_result(exit.outcome()),
     };
     let _ = session.handle_attempt_exit(exit, None, None);
     event
 }
 
-pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &Value) -> StopObservation {
+pub(crate) async fn historical_stop(
+    session: &mut SessionControlLoop,
+    object: &Value,
+) -> StopObservation {
     let id = object["id"].as_str().unwrap().to_owned();
-    let grant = start_stop(session, Dispatch::StopObject {
-        id: id.clone(), kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 2,
-        deadline_ms: 120_000,
-    });
+    let grant = start_stop(
+        session,
+        Dispatch::StopObject {
+            id: id.clone(),
+            kind: HostObjectKind::Sandbox,
+            spec: object["spec"].clone(),
+            attempt: 2,
+            deadline_ms: 120_000,
+        },
+    );
     let exit = next_exit(session).await;
     assert_eq!(exit.key(), &grant.key);
     let outcome = match exit.outcome() {
@@ -2347,21 +2567,33 @@ pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &V
 
 async fn execute_stop(session: &mut SessionControlLoop, object: &Value) -> StopObservation {
     tokio::time::timeout(Duration::from_secs(20), historical_stop(session, object))
-        .await.expect("worker did not join")
+        .await
+        .expect("worker did not join")
 }
 
 async fn execute(session: &mut SessionControlLoop, object: &Value) -> ExecutorOutcome {
     tokio::time::timeout(Duration::from_secs(20), async {
         let id = object["id"].as_str().unwrap().to_owned();
-        let grant = start(session, Dispatch::StartObject {
-            id, kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 1, deadline_ms: 300_000,
-        }, None, None);
+        let grant = start(
+            session,
+            Dispatch::StartObject {
+                id,
+                kind: HostObjectKind::Sandbox,
+                spec: object["spec"].clone(),
+                attempt: 1,
+                deadline_ms: 300_000,
+            },
+            None,
+            None,
+        );
         let exit = next_exit(session).await;
         assert_eq!(exit.key(), &grant.key);
         let outcome = effect_result(exit.outcome());
         let _ = session.handle_attempt_exit(exit, None, None);
         outcome
-    }).await.expect("worker did not join")
+    })
+    .await
+    .expect("worker did not join")
 }
 
 /// B6 R7/T12: after cancellation exec:image stays occupied until Docker has
@@ -2382,7 +2614,8 @@ fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
             let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
             let tar = run.join("image.tar");
             fs::write(&tar, archive).unwrap();
-            coordinator.image_store_handle()
+            coordinator
+                .image_store_handle()
                 .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
                 .unwrap();
 
@@ -2410,7 +2643,8 @@ else:
             let mut runtime = open_session(&run, &receipts, &coordinator);
             let id = "b6".repeat(32);
             let kind = HostObjectKind::Image;
-            let grant = start(&mut runtime,
+            let grant = start(
+                &mut runtime,
                 Dispatch::StartObject {
                     id: id.clone(),
                     kind,
@@ -2432,7 +2666,9 @@ else:
             assert!(child.try_exists().unwrap());
             let grace = Duration::from_millis(crate::contract::CANCEL_JOIN_GRACE_MS);
             let deadline = tokio::time::Instant::now() + grace;
-            withdraw(&mut runtime, &grant,
+            withdraw(
+                &mut runtime,
+                &grant,
                 Dispatch::CancelAttempt {
                     id: id.clone(),
                     kind,
@@ -2452,7 +2688,10 @@ else:
                 "B6: final event before child collection"
             );
             assert!(tokio::time::Instant::now() <= deadline);
-            assert!(runtime.attempt_done_rx.try_recv().is_err(), "B6: duplicate final event");
+            assert!(
+                runtime.attempt_done_rx.try_recv().is_err(),
+                "B6: duplicate final event"
+            );
             // Stopping the child does not prove that the backend made no change.
             assert!(matches!(
                 event,
@@ -2518,30 +2757,60 @@ fn rejected_create_replays_the_settled_stop_without_physical_io() {
             let mut reconnected = session_with_store(&coordinator, runtime.shared_receipts.clone());
             // A settled Stop can complete directly from the driver index, without a grant.
             let id = object["id"].as_str().unwrap().to_owned();
-            let (prior, _) = admit(&mut reconnected, HostDesiredObject {
-                id: id.clone(), kind: HostObjectKind::Sandbox,
-                want: HostObjectWant::Run, spec: object["spec"].clone(),
-            });
-            reconnected.control.step(ControlEvent::AttemptExited(
-                crate::exec_core::AttemptExitNotice::for_unit_test(
-                    prior.key, ExecutorOutcome::Failed {
-                        cause: "prior create".into(), residue: FailureResidue::Present, detail: None,
-                    }, AttemptReturns::default(), AttemptResidue::Present, None,
-                ),
-            ), reconnected.clock.now());
+            let (prior, _) = admit(
+                &mut reconnected,
+                HostDesiredObject {
+                    id: id.clone(),
+                    kind: HostObjectKind::Sandbox,
+                    want: HostObjectWant::Run,
+                    spec: object["spec"].clone(),
+                },
+            );
+            reconnected.control.step(
+                ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(
+                    prior.key,
+                    ExecutorOutcome::Failed {
+                        cause: "prior create".into(),
+                        residue: FailureResidue::Present,
+                        detail: None,
+                    },
+                    AttemptReturns::default(),
+                    AttemptResidue::Present,
+                    None,
+                )),
+                reconnected.clock.now(),
+            );
             let now = reconnected.clock.now();
             reconnected.drain_receipt_index_updates();
-            let actions = desired(&mut reconnected, HostDesiredObject {
-                id: id.clone(), kind: HostObjectKind::Sandbox,
-                want: HostObjectWant::Absent, spec: object["spec"].clone(),
-            }, now);
-            reconnected.apply_control_actions(actions, None, None).unwrap();
-            let inventory = reconnected.control.snapshot_inventory(reconnected.clock.now_ms()).unwrap();
-            let replay = inventory.objects.into_iter().find_map(|status| match status {
-                crate::contract::HostObjectStatus::Absent { id: observed, proof, .. }
-                    if observed == id => Some(serde_json::to_value(proof).unwrap()),
-                _ => None,
-            }).expect("settled Stop must replay without physical work");
+            let actions = desired(
+                &mut reconnected,
+                HostDesiredObject {
+                    id: id.clone(),
+                    kind: HostObjectKind::Sandbox,
+                    want: HostObjectWant::Absent,
+                    spec: object["spec"].clone(),
+                },
+                now,
+            );
+            reconnected
+                .apply_control_actions(actions, None, None)
+                .unwrap();
+            let inventory = reconnected
+                .control
+                .snapshot_inventory(reconnected.clock.now_ms())
+                .unwrap();
+            let replay = inventory
+                .objects
+                .into_iter()
+                .find_map(|status| match status {
+                    crate::contract::HostObjectStatus::Absent {
+                        id: observed,
+                        proof,
+                        ..
+                    } if observed == id => Some(serde_json::to_value(proof).unwrap()),
+                    _ => None,
+                })
+                .expect("settled Stop must replay without physical work");
             assert_eq!(first, replay);
             assert_eq!(replay["kind"], "exact_stop");
             assert_eq!(replay["sandboxId"], SANDBOX);
@@ -2916,7 +3185,10 @@ fn check_retained_receipts(recovery: Recovery) {
             };
             // One replacement reuses the exact storage reference held by object 129.
             let replacements = [(130, 130), (131, 129)].map(|(attempt, volume)| {
-                sandbox_object(retained_command(attempt, volume).1, coordinator.physical_epoch())
+                sandbox_object(
+                    retained_command(attempt, volume).1,
+                    coordinator.physical_epoch(),
+                )
             });
             let send_replacements = shared(false);
             let mut peer = CorePeer::start({
@@ -2951,7 +3223,10 @@ fn check_retained_receipts(recovery: Recovery) {
                 let entry = status(&held, &id).expect("prior object retired without a proof");
                 assert_eq!(entry["phase"], "unknown");
                 assert_eq!(entry["inspection"], "epoch_replacement_required");
-                assert!(receipts.join(format!("{last}.json")).is_file(), "receipt 129 lost");
+                assert!(
+                    receipts.join(format!("{last}.json")).is_file(),
+                    "receipt 129 lost"
+                );
             } else {
                 assert_eq!(recovered["phase"], "failed", "{recovered}");
                 assert_eq!(detail["createRequestId"], last.as_str(), "{recovered}");
@@ -2978,16 +3253,18 @@ fn check_retained_receipts(recovery: Recovery) {
                 // Each layout refusal occurs after admission and produces a distinct receipt.
                 let inventory = drive(&mut host, &mut peer, |s| {
                     s.body["appliedRevision"] == 3
-                        && replacements.iter().all(|next| {
-                            settled(s, next["id"].as_str().unwrap()).is_some()
-                        })
+                        && replacements
+                            .iter()
+                            .all(|next| settled(s, next["id"].as_str().unwrap()).is_some())
                 })
                 .await;
                 assert!(status(&inventory, &id).is_none(), "prior object still held");
                 if successor_epoch {
                     for q in &qs {
-                        assert!(receipts.join(format!("{q}.json")).is_file(),
-                            "omission must not retire a prior receipt");
+                        assert!(
+                            receipts.join(format!("{q}.json")).is_file(),
+                            "omission must not retire a prior receipt"
+                        );
                     }
                 }
                 for next in &replacements {
@@ -3146,7 +3423,9 @@ fn check_pending_receipt(
                 prior.spec["sandboxId"].as_str().unwrap().into(),
                 id.clone(),
                 prior.spec["storage"]["storageRef"].as_str().unwrap().into(),
-                prior.spec["storage"]["attachmentGeneration"].as_u64().unwrap(),
+                prior.spec["storage"]["attachmentGeneration"]
+                    .as_u64()
+                    .unwrap(),
             );
             // B1 keeps an unproven name queued even for a prior-Epoch reader.
             let snapshot = store.snapshot();
@@ -3161,7 +3440,11 @@ fn check_pending_receipt(
             assert!(unknown, "readback gave a definite answer during commit");
             assert_eq!(before["phase"], "queued", "prior Run during commit");
             assert_eq!(before["waitsFor"], json!(["receipt_index"]));
-            assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+            );
             assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
             assert!(matches!(
                 snapshot.readback(&key),
@@ -3205,9 +3488,14 @@ async fn r2_06_inspection_reply_does_not_stall_restart() {
     let mut peer = CorePeer::start(move |seen, previous| {
         if seen.connection == 0 && previous.iter().any(|e| e.path == EXCHANGE) {
             let (held, release) = inspection.fixture_hold_reply_guard();
-            held.recv_timeout(LIMIT).expect("inspection reply not ready");
+            held.recv_timeout(LIMIT)
+                .expect("inspection reply not ready");
             ready
-                .send((std::time::Instant::now(), points::completed_ticks(), release))
+                .send((
+                    std::time::Instant::now(),
+                    points::completed_ticks(),
+                    release,
+                ))
                 .unwrap();
             return Reply::Status(503);
         }
@@ -3223,7 +3511,10 @@ async fn r2_06_inspection_reply_does_not_stall_restart() {
                 >= 2
         })
         .await;
-    assert!(matches!(initial, Waited::Met), "missing established session");
+    assert!(
+        matches!(initial, Waited::Met),
+        "missing established session"
+    );
     let (start, before, release) = measurement.try_recv().unwrap();
     tokio::select! {
         () = tokio::time::sleep(Duration::from_millis(900)) => {}
@@ -3268,7 +3559,8 @@ fn r2_01_forget_keeps_create_for_another_incarnation() {
 
             // Match the original Create fields except for incarnation.
             let mut other: HostDesiredObject =
-                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH)).unwrap();
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH))
+                    .unwrap();
             for field in ["sandboxId", "createRequestId", "leaseId", "storage"] {
                 other.spec[field] = original.spec[field].clone();
             }
@@ -3508,7 +3800,9 @@ fn check_durable_owner(successor: bool) {
                 let event = h::frame(&mut s, 1, vec![other.clone()]).await;
                 let actions = s.control.step(event, s.clock.now());
                 let report = h::status(&mut s, &other.id);
-                if actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+                if actions
+                    .iter()
+                    .any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
                     || report["phase"] != "failed"
                     || report["cause"] != "receipt_request_id_conflict"
                 {
@@ -3541,7 +3835,11 @@ fn r2_01_equal_create_and_delete_names_conflict_before_dispatch() {
             let report = h::status(&mut s, &obj.id);
             assert_eq!(report["cause"], "receipt_request_id_conflict");
             assert_eq!(report["phase"], "failed");
-            assert!(!actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+            );
             assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "absent");
         })
     });
@@ -3574,10 +3872,14 @@ fn check_conflict_withdrawal(want: crate::contract::HostObjectWant) {
             h::join(&mut s).await;
             assert_eq!(s.shared_receipts.lookup_receipt(&q).0, "settled");
             let mut refused: HostDesiredObject =
-                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH)).unwrap();
+                serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH))
+                    .unwrap();
             refused.spec["deleteRequestId"] = owner.spec["deleteRequestId"].clone();
             assert_ne!(owner.id, refused.id);
-            assert_ne!(owner.spec["createRequestId"], refused.spec["createRequestId"]);
+            assert_ne!(
+                owner.spec["createRequestId"],
+                refused.spec["createRequestId"]
+            );
             h::send(&mut s, 2, vec![owner.clone(), refused.clone()]).await;
             assert_eq!(
                 h::status(&mut s, &refused.id)["cause"],
@@ -3629,16 +3931,17 @@ fn check_unpublished_names(epoch: &'static str) {
                 let (q, body) = retained_command(129, 129);
                 let owner: HostDesiredObject =
                     serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
-                let mut other: HostDesiredObject = serde_json::from_value(sandbox_object(
-                    retained_command(130, 130).1, epoch,
-                ))
-                .unwrap();
+                let mut other: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(retained_command(130, 130).1, epoch))
+                        .unwrap();
                 assert_ne!(owner.id, other.id);
                 other.spec[field] = json!(q);
 
                 let (_guard, pause) = points::arm_writer_before_index_publish();
                 h::send(&mut writer, 1, vec![owner.clone()]).await;
-                tokio::time::timeout(h::LIMIT, pause.wait_arrived()).await.unwrap();
+                tokio::time::timeout(h::LIMIT, pause.wait_arrived())
+                    .await
+                    .unwrap();
                 assert!(receipts.join(format!("{q}.json")).is_file());
                 let store = &writer.shared_receipts;
                 assert_eq!(store.lookup_receipt(&q).0, "unknown");
@@ -3654,7 +3957,9 @@ fn check_unpublished_names(epoch: &'static str) {
                 let actions = reader.control.step(event, reader.clock.now());
                 let actual = h::status(&mut reader, &owner.id);
                 let refused = h::status(&mut reader, &other.id);
-                if initial.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
+                if initial
+                    .iter()
+                    .any(|a| matches!(a, ControlAction::SpawnAttempt { .. }))
                     || waiting["phase"] != "queued"
                     || waiting["waitsFor"] != json!(["receipt_index"])
                     || actual["phase"] != "attempting"

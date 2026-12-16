@@ -87,7 +87,11 @@ impl WriterPause {
             fn wake(self: Arc<Self>) {
                 self.entered.notify_one();
                 // Dropping the sender also releases the writer on test failure.
-                let _ = self.resume.lock().unwrap().recv_timeout(Duration::from_secs(12));
+                let _ = self
+                    .resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(12));
             }
         }
 
@@ -113,14 +117,21 @@ impl WriterPause {
                 write.await.unwrap();
                 return Self(release);
             }
-        }).await.expect("receipt writer did not reach the reply")
+        })
+        .await
+        .expect("receipt writer did not reach the reply")
     }
 
     pub(super) async fn resume(self, session: &SessionControlLoop) {
         self.0.send(()).expect("writer resumed before T22");
         // Drain every command queued during the pause before checking for a late write.
-        timeout(Duration::from_secs(3), session.shared_receipts.record_readiness_async(1))
-            .await.unwrap().unwrap();
+        timeout(
+            Duration::from_secs(3),
+            session.shared_receipts.record_readiness_async(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 }
 
@@ -142,9 +153,7 @@ async fn queued_purge(fence: bool) {
     let failure = host.member_failure_signal();
     let mut volumes = host.persistent_volumes_handle();
     volumes
-        .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
-            Some(name),
-        ))
+        .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(name)))
         .unwrap();
     assert_eq!(volumes.inspect("storage-one", 1)["state"], "available");
     let file = tree.join("kept");
@@ -160,9 +169,7 @@ async fn queued_purge(fence: bool) {
     assert!(runtime.attempt_done_rx.try_recv().is_err());
     if fence {
         requester
-            .send(Some(crate::epoch_runtime::EpochFault::MemberExited(
-                None,
-            )))
+            .send(Some(crate::epoch_runtime::EpochFault::MemberExited(None)))
             .unwrap();
         timeout(Duration::from_secs(3), failure.cancelled())
             .await
@@ -493,7 +500,10 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
                     break file;
                 }
                 if let Ok(event) = runtime.attempt_done_rx.try_recv() {
-                    panic!("Docker never reached its private config: {:?}", event.outcome());
+                    panic!(
+                        "Docker never reached its private config: {:?}",
+                        event.outcome()
+                    );
                 }
                 sleep(Duration::from_millis(5)).await;
             }

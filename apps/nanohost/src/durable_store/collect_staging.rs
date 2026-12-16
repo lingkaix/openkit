@@ -335,7 +335,8 @@ pub fn validate_collect_value(value: &serde_json::Value) -> Result<CollectComman
         .and_then(serde_json::Value::as_u64)
         .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
         .ok_or(COMMAND_INVALID)?;
-    if !crate::contract::Contract::valid_collection_identity(storage_ref, scope_digest, sandbox_id) {
+    if !crate::contract::Contract::valid_collection_identity(storage_ref, scope_digest, sandbox_id)
+    {
         return Err(COMMAND_INVALID);
     }
     let mode = match required_string(object, "mode")? {

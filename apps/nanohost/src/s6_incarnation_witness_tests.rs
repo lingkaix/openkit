@@ -20,12 +20,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::exec_core::WriterAbsenceProof;
-use crate::epoch_runtime::{EpochCoordinator };
 use crate::contract::{BoundAddress, IncarnationRow, ProviderScope};
-use crate::epoch_runtime::tests::on_create_fixture_stack;
-use crate::durable_store::tests::{stored_association, stored_layout, test_store};
 use crate::contract::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::durable_store::tests::{stored_association, stored_layout, test_store};
+use crate::epoch_runtime::EpochCoordinator;
+use crate::epoch_runtime::tests::on_create_fixture_stack;
+use crate::exec_core::WriterAbsenceProof;
 
 #[cfg(target_os = "linux")]
 #[path = "s6_physical_lab_tests.rs"]
@@ -85,7 +85,10 @@ async fn older_epoch_delete_on_a_successor_body() {
     assert_eq!(result["phase"], "unknown");
     assert_eq!(result["what"], "prior_epoch_absence_unproved");
     assert_eq!(result["inspection"], "epoch_replacement_required");
-    assert!(result.get("proof").is_none(), "Host supplied a replacement proof");
+    assert!(
+        result.get("proof").is_none(),
+        "Host supplied a replacement proof"
+    );
     // Free-space counters are shared with other processes; compare only owned facts.
     let after = test_store(&root.0.join("volumes")).inspect("storage-one", 1);
     for field in [
@@ -816,7 +819,8 @@ fn standing(create: Value, epoch: &str) -> Value {
         "sandbox-binding-w2-1",
     );
     let close = close_bridge_command_for(&create);
-    let mut object = crate::boundary_tests::create_receipt_witness_tests::sandbox_object(create, epoch);
+    let mut object =
+        crate::boundary_tests::create_receipt_witness_tests::sandbox_object(create, epoch);
     let spec = &mut object["spec"];
     spec["bridgeOpenRequestId"] = open["requestId"].clone();
     spec["bridgeCloseRequestId"] = close["requestId"].clone();

@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_off_loop() {
+    use crate::contract::HostObjectKind;
     use crate::exec_core::ExecutorOutcome;
     use crate::exec_core::{
         AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
     };
     use crate::exec_core::{AttemptGrant, AttemptId, AttemptKey, AttemptOp, AttemptResidue};
     use crate::exec_core::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
-    use crate::contract::HostObjectKind;
 
     let fixture = Fixture::new();
 

@@ -34,31 +34,29 @@ use tonic::codegen::Body as _;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tower::{Service, ServiceExt, service_fn};
 
+use super::credential_carrier::StorageMount;
 use super::environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
+#[cfg(test)]
+use super::fault::CreateUncertainty;
+use super::fault::{
+    CreateCertaintyLossPoint, EpochFault, WatchedTask, record_task_abort, record_task_return,
+};
 #[cfg(test)]
 use super::fixtures::{
     KeepAbsent, KeepPresent, LifecycleEffectError, Present, fixture_finished_watched_task,
     storage_driver_config, tests as gateway_fixtures,
 };
-use super::fault::{
-    CreateCertaintyLossPoint, EpochFault, WatchedTask,
-    record_task_abort, record_task_return,
-};
-use crate::contract::MemberFailureSubject;
-use crate::exec_core::{ExecCtx, ExecDeadline};
-#[cfg(test)]
-use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
-#[cfg(test)]
-use super::fault::CreateUncertainty;
 use super::route_projection::OuterRouteProjection;
-use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
-use super::credential_carrier::StorageMount;
+use super::sandbox_bridge::{
+    FORWARD_FRAME_CHANNEL_CAPACITY, OpenSandboxBridge, TcpForwardByteStream, serve_sandbox_http2,
+};
 #[cfg(test)]
 use crate::contract::BRIDGE_REESTABLISH_HARD_BOUND;
-use super::sandbox_bridge::{
-    FORWARD_FRAME_CHANNEL_CAPACITY, OpenSandboxBridge,
-    TcpForwardByteStream, serve_sandbox_http2,
-};
+use crate::contract::MemberFailureSubject;
+use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+#[cfg(test)]
+use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{ExecCtx, ExecDeadline};
 
 /// Maximum bytes in one file-transfer input chunk or output event.
 const FILE_EFFECT_CHUNK_BYTES: usize = 64 * 1024;
@@ -135,7 +133,9 @@ pub(super) fn storage_driver_config_for_projection(
                 .filter(|source| {
                     !source.chars().any(char::is_control)
                         && match &mount.credential {
-                            None => mount.source.starts_with(crate::contract::Contract::PERSISTENT_VOLUME_ROOT),
+                            None => mount
+                                .source
+                                .starts_with(crate::contract::Contract::PERSISTENT_VOLUME_ROOT),
                             Some(credential) => {
                                 credential.source().is_ok_and(|path| path == mount.source)
                                     && credential.target() == mount.target
@@ -539,9 +539,7 @@ impl<T> std::future::Future for AbortOnDropJoin<T> {
 }
 
 /// Reads the connected Gateway's health and returns only its observed release identity.
-pub async fn observed_release_identity(
-    client: &OpenShellClient,
-) -> Result<String, EpochFault> {
+pub async fn observed_release_identity(client: &OpenShellClient) -> Result<String, EpochFault> {
     let health = client
         .health()
         .await
@@ -796,7 +794,9 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(
+                    crate::contract::Contract::GATEWAY_WORKSPACE,
+                )),
                 ..Default::default()
             })
             .await
@@ -830,7 +830,9 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .list_sandbox_providers(ListSandboxProvidersRequest {
                     sandbox: sandbox.name.clone(),
-                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(
+                        crate::contract::Contract::GATEWAY_WORKSPACE,
+                    )),
                     ..Default::default()
                 })
                 .await
@@ -854,7 +856,8 @@ impl NanoHostOpenShellClient {
             ]
             .iter()
             .any(|key| existing.metadata[*key] != binding.metadata[*key])
-                || crate::contract::Contract::profile_digest(&existing.profile)? != crate::contract::Contract::profile_digest(&binding.profile)?
+                || crate::contract::Contract::profile_digest(&existing.profile)?
+                    != crate::contract::Contract::profile_digest(&binding.profile)?
             {
                 return Err(ProviderRefusal::InvalidProjection);
             }
@@ -894,7 +897,9 @@ impl NanoHostOpenShellClient {
                 .attach_sandbox_provider(AttachSandboxProviderRequest {
                     sandbox: sandbox.name.clone(),
                     provider: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(
+                        crate::contract::Contract::GATEWAY_WORKSPACE,
+                    )),
                     ..Default::default()
                 })
                 .await
@@ -910,7 +915,9 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .list_sandbox_providers(ListSandboxProvidersRequest {
                 sandbox: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(
+                    crate::contract::Contract::GATEWAY_WORKSPACE,
+                )),
                 ..Default::default()
             })
             .await
@@ -945,7 +952,9 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(
+                    crate::contract::Contract::GATEWAY_WORKSPACE,
+                )),
                 ..Default::default()
             })
             .await
@@ -990,9 +999,7 @@ impl NanoHostOpenShellClient {
             .strip_prefix("openshell:resolve:env:v")
             .and_then(|value| value.split_once('_'))
             .ok_or(unproved)?;
-        let leaks_material = material
-            .equals_utf8(placeholder)
-            .unwrap_or(true);
+        let leaks_material = material.equals_utf8(placeholder).unwrap_or(true);
         if completion.exit_status != 0
             || leaks_material
             || after.provider_env_revision == 0
@@ -1026,7 +1033,9 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .delete_provider(openshell_sdk::raw::proto::DeleteProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(
+                        crate::contract::Contract::GATEWAY_WORKSPACE,
+                    )),
                     ..Default::default()
                 })
                 .await
@@ -1039,7 +1048,9 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .get_provider(openshell_sdk::raw::proto::GetProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(
+                        crate::contract::Contract::GATEWAY_WORKSPACE,
+                    )),
                 })
                 .await
             {
@@ -1273,10 +1284,7 @@ impl NanoHostOpenShellClient {
     /// # Errors
     ///
     /// Returns an epoch-invalidating fault for transport or identity failure.
-    async fn list_sandboxes(
-        &self,
-        options: ListOptions,
-    ) -> Result<Vec<SandboxRef>, EpochFault> {
+    async fn list_sandboxes(&self, options: ListOptions) -> Result<Vec<SandboxRef>, EpochFault> {
         let sandboxes = self
             .connected()?
             .list_all_sandboxes(options)
@@ -1385,13 +1393,17 @@ impl NanoHostOpenShellClient {
         sandbox_binding_ref: String,
         route_projection: OuterRouteProjection,
     ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
-        deadline.check().map_err(|_| EpochFault::MemberExited(None))?;
+        deadline
+            .check()
+            .map_err(|_| EpochFault::MemberExited(None))?;
         let client = self.connected()?;
         let mut grpc = client.raw_grpc();
         let session = deadline
             .run_cancellable(grpc.create_ssh_session(CreateSshSessionRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(
+                    crate::contract::Contract::GATEWAY_WORKSPACE,
+                )),
             }))
             .await
             .map_err(|_| EpochFault::MemberExited(None))?
@@ -1470,47 +1482,51 @@ impl NanoHostOpenShellClient {
             let projection = route_projection.clone();
             let route_sandbox_integration_binding_ref = sandbox_integration_binding_ref.clone();
             let route_sandbox_binding_ref = sandbox_binding_ref.clone();
-            let mut route_server = AbortOnDropJoin::new(
-                crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+            let mut route_server =
+                AbortOnDropJoin::new(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
                     "sandbox-bridge-route-server",
                     async move {
-                let admission_binding_ref = route_sandbox_integration_binding_ref.clone();
-                let result = serve_sandbox_http2(
-                    &mut stream,
-                    &admission_binding_ref,
-                    move |family, request, respond| {
-                        let projection = projection.clone();
-                        let harness_ready = harness_ready.clone();
-                        let sandbox_integration_binding_ref =
-                            route_sandbox_integration_binding_ref.clone();
-                        let sandbox_binding_ref = route_sandbox_binding_ref.clone();
-                        async move {
-                            if let Ok(true) = projection
-                                .forward(
-                                    family,
-                                    request,
-                                    respond,
-                                    &sandbox_integration_binding_ref,
-                                    &sandbox_binding_ref,
-                                )
-                                .await
-                            {
-                                let _ = harness_ready.try_send(());
-                            }
-                        }
+                        let admission_binding_ref = route_sandbox_integration_binding_ref.clone();
+                        let result = serve_sandbox_http2(
+                            &mut stream,
+                            &admission_binding_ref,
+                            move |family, request, respond| {
+                                let projection = projection.clone();
+                                let harness_ready = harness_ready.clone();
+                                let sandbox_integration_binding_ref =
+                                    route_sandbox_integration_binding_ref.clone();
+                                let sandbox_binding_ref = route_sandbox_binding_ref.clone();
+                                async move {
+                                    if let Ok(true) = projection
+                                        .forward(
+                                            family,
+                                            request,
+                                            respond,
+                                            &sandbox_integration_binding_ref,
+                                            &sandbox_binding_ref,
+                                        )
+                                        .await
+                                    {
+                                        let _ = harness_ready.try_send(());
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                        let error_kind = result.as_ref().err().map(|error| {
+                            format!(
+                                "h2:reason:{:?}:io:{:?}",
+                                error.reason(),
+                                error.get_io().map(io::Error::kind)
+                            )
+                        });
+                        record_task_return(
+                            MemberFailureSubject::HarnessRoute,
+                            error_kind.as_deref(),
+                        );
+                        result
                     },
-                )
-                .await;
-                let error_kind = result.as_ref().err().map(|error| {
-                    format!(
-                        "h2:reason:{:?}:io:{:?}",
-                        error.reason(),
-                        error.get_io().map(io::Error::kind)
-                    )
-                });
-                record_task_return(MemberFailureSubject::HarnessRoute, error_kind.as_deref());
-                result
-            }));
+                ));
             let mut route_server_finished = false;
             let aborted = tokio::select! {
                 biased;
@@ -1586,7 +1602,10 @@ impl NanoHostOpenShellClient {
         self.close_sandbox_bridge_inner(bridge).await
     }
 
-    async fn close_sandbox_bridge_inner(&self, bridge: OpenSandboxBridge) -> Result<(), EpochFault> {
+    async fn close_sandbox_bridge_inner(
+        &self,
+        bridge: OpenSandboxBridge,
+    ) -> Result<(), EpochFault> {
         let token = bridge.into_close_parts();
         self.connected()?
             .raw_grpc()
@@ -1802,7 +1821,9 @@ impl NanoHostOpenShellClient {
         }
         let execution_timeout = match deadline {
             Some(deadline) => {
-                deadline.check().map_err(|_| EpochFault::MemberExited(None))?;
+                deadline
+                    .check()
+                    .map_err(|_| EpochFault::MemberExited(None))?;
                 let rem = deadline.remaining();
                 Some(prost_types::Duration {
                     seconds: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX),
@@ -1815,7 +1836,9 @@ impl NanoHostOpenShellClient {
         let start = ExecSandboxInput {
             payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(
+                    crate::contract::Contract::GATEWAY_WORKSPACE,
+                )),
                 command: command.to_vec(),
                 workdir: String::new(),
                 environment: Default::default(),
@@ -1951,7 +1974,9 @@ impl NanoHostOpenShellClient {
         sandbox_name: &str,
     ) -> Result<WorkerBootstrapMonitor, EpochFault> {
         if let Some(deadline) = deadline {
-            deadline.check().map_err(|_| EpochFault::MemberExited(None))?;
+            deadline
+                .check()
+                .map_err(|_| EpochFault::MemberExited(None))?;
         }
         request.validate()?;
         let WorkerBootstrapRequest {
@@ -1963,18 +1988,20 @@ impl NanoHostOpenShellClient {
         let _request_id = request_id;
         let mut grpc = self.connected()?.raw_grpc();
         let rpc_fut = grpc.exec_sandbox(ExecSandboxRequest {
-                sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
-                command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
-                workdir: "/workspace".to_string(),
-                environment: HashMap::new(),
-                execution_timeout: None,
-                stdin: Vec::new(),
-                tty: false,
-                cols: 0,
-                rows: 0,
-                ..Default::default()
-            });
+            sandbox: sandbox_name.to_string(),
+            workspace_scope: Some(workspace_selector(
+                crate::contract::Contract::GATEWAY_WORKSPACE,
+            )),
+            command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
+            workdir: "/workspace".to_string(),
+            environment: HashMap::new(),
+            execution_timeout: None,
+            stdin: Vec::new(),
+            tty: false,
+            cols: 0,
+            rows: 0,
+            ..Default::default()
+        });
         let events = match deadline {
             Some(deadline) => deadline
                 .run_cancellable(rpc_fut)
@@ -2035,18 +2062,19 @@ where
     crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
         "worker-bootstrap-monitor",
         async move {
-        let result = monitor_worker_bootstrap(events, marker_ready).await;
-        let error_kind = result.as_ref().err().map(|fault| match fault {
-            EpochFault::PartialStart => "partial-start",
-            EpochFault::TerminalSession => "terminal-session-failure",
-            EpochFault::MemberExited(_) => "member-exited",
-            EpochFault::IdentityMismatch => "identity-mismatch",
-            EpochFault::CreateOutcomeUncertain(_) => "create-outcome-uncertain",
-            EpochFault::DeleteOutcomeUncertain => "delete-outcome-uncertain",
-        });
-        record_task_return(MemberFailureSubject::HarnessResponse, error_kind);
-        result
-    })
+            let result = monitor_worker_bootstrap(events, marker_ready).await;
+            let error_kind = result.as_ref().err().map(|fault| match fault {
+                EpochFault::PartialStart => "partial-start",
+                EpochFault::TerminalSession => "terminal-session-failure",
+                EpochFault::MemberExited(_) => "member-exited",
+                EpochFault::IdentityMismatch => "identity-mismatch",
+                EpochFault::CreateOutcomeUncertain(_) => "create-outcome-uncertain",
+                EpochFault::DeleteOutcomeUncertain => "delete-outcome-uncertain",
+            });
+            record_task_return(MemberFailureSubject::HarnessResponse, error_kind);
+            result
+        },
+    )
 }
 
 /// Accepts the exact worker-entry marker and monitors the response through clean exit.
@@ -2190,7 +2218,9 @@ pub(super) async fn dormant_provider_create_inner(
         .raw_grpc()
         .create_provider(openshell_sdk::raw::proto::CreateProviderRequest {
             provider: Some(provider),
-            workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
+            workspace_scope: Some(workspace_selector(
+                crate::contract::Contract::GATEWAY_WORKSPACE,
+            )),
             ..Default::default()
         })
         .await
@@ -2211,7 +2241,10 @@ pub(super) async fn dormant_provider_create_inner(
 /// Distinguishes a closed provider request from uncertain Create delivery.
 pub enum IncarnationCreateFailure {
     /// No trustworthy error reply or ready object was received.
-    Unproved(AddressError, #[cfg_attr(not(test), allow(dead_code))] CreateCertaintyLossPoint),
+    Unproved(
+        AddressError,
+        #[cfg_attr(not(test), allow(dead_code))] CreateCertaintyLossPoint,
+    ),
     /// The peer replied, but the exact scoped inventory could not be proved.
     ObservationUnproved(&'static str),
 }
@@ -2476,7 +2509,11 @@ impl NanoHostOpenShellClient {
                             ));
                         }
                         _ => {
-                            if deadline.sleep_bounded(READY_POLL_INITIAL_DELAY).await.is_err() {
+                            if deadline
+                                .sleep_bounded(READY_POLL_INITIAL_DELAY)
+                                .await
+                                .is_err()
+                            {
                                 return Err(AddressError::Unknown.into());
                             }
                         }
@@ -2638,7 +2675,11 @@ impl NanoHostOpenShellClient {
                     Err(_) => return Err(AddressError::Unknown),
                 }
                 while self.inspect_incarnation_inner(bound).await?.is_some() {
-                    if deadline.sleep_bounded(READY_POLL_INITIAL_DELAY).await.is_err() {
+                    if deadline
+                        .sleep_bounded(READY_POLL_INITIAL_DELAY)
+                        .await
+                        .is_err()
+                    {
                         return Err(AddressError::Unknown);
                     }
                 }
@@ -2756,9 +2797,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
 }
 
 /// Preserves the existing pre-watch response/bridge select on the original join.
-impl std::future::Future
-    for WatchedTask<Result<WorkerBootstrapCompletion, EpochFault>>
-{
+impl std::future::Future for WatchedTask<Result<WorkerBootstrapCompletion, EpochFault>> {
     type Output = ();
 
     fn poll(
@@ -2790,14 +2829,14 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::Status;
 
+    use super::gateway_fixtures::{
+        create_gateway_fixture, create_gateway_fixture_for, on_create_fixture_stack,
+    };
     use super::{
         AbortOnDropJoin, CompiledOpenShellClient, CreateCertaintyLossPoint, LifecycleEffectKind,
         LifecycleEffectRequest, ReadinessFailure, StorageMount, TypedOpenShellLifecycleClient,
         WorkerBootstrapMonitor, classify_ready_observation, monitor_worker_bootstrap,
         storage_driver_config,
-    };
-    use super::gateway_fixtures::{
-        create_gateway_fixture, create_gateway_fixture_for, on_create_fixture_stack,
     };
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
@@ -3057,10 +3096,7 @@ mod tests {
         let (marker_ready_tx, _marker_ready_rx) = oneshot::channel();
         let result = monitor_worker_bootstrap(tokio_stream::iter(events), marker_ready_tx).await;
         assert!(
-            matches!(
-                result,
-                Err(super::EpochFault::MemberExited(None))
-            ),
+            matches!(result, Err(super::EpochFault::MemberExited(None))),
             "worker monitor accepted {label}"
         );
     }
@@ -4106,9 +4142,11 @@ mod tests {
 
     #[tokio::test]
     async fn l2_openshell_client_exec_ctx_honors_cancel_epoch_and_manual_deadline() {
-        use std::sync::Arc;
-        use crate::exec_core::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget};
         use crate::exec_core::AttemptId;
+        use crate::exec_core::{
+            AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
+        };
+        use std::sync::Arc;
 
         // Verify connect() no longer installs client-local 10s/120s timeouts on the channel.
         let connect_src = include_str!("openshell_client.rs")
@@ -4125,12 +4163,9 @@ mod tests {
         let epoch_id = "hepoch_01960000-0000-7000-8000-000000000001";
         let inc_id = "sbxi_01960000-0000-7000-8000-000000000001";
         let sandbox_name = crate::contract::sandbox_name(inc_id).expect("sandbox name");
-        let (sdk_client, _gateway) = create_gateway_fixture_for(
-            "ready-stalled",
-            &sandbox_name,
-            Some((inc_id, epoch_id)),
-        )
-        .await;
+        let (sdk_client, _gateway) =
+            create_gateway_fixture_for("ready-stalled", &sandbox_name, Some((inc_id, epoch_id)))
+                .await;
         let mut client = super::NanoHostOpenShellClient::new(
             "https://127.0.0.1:17670".to_string(),
             PathBuf::from("/tmp"),
@@ -4203,12 +4238,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
 
         // Epoch invalidation aborts an in-flight delete_incarnation_with_ctx immediately.
-        let (sdk_client_del, _gateway_del) = create_gateway_fixture_for(
-            "delete-stalled",
-            &sandbox_name,
-            Some((inc_id, epoch_id)),
-        )
-        .await;
+        let (sdk_client_del, _gateway_del) =
+            create_gateway_fixture_for("delete-stalled", &sandbox_name, Some((inc_id, epoch_id)))
+                .await;
         let mut client_del = super::NanoHostOpenShellClient::new(
             "https://127.0.0.1:17670".to_string(),
             PathBuf::from("/tmp"),
@@ -4234,9 +4266,8 @@ mod tests {
             attachment_generation: 1,
             stopped: false,
         }];
-        let bound_del =
-            crate::contract::BoundAddress::from_rows(scope, &mut del_rows, inc_id)
-                .expect("bind delete address");
+        let bound_del = crate::contract::BoundAddress::from_rows(scope, &mut del_rows, inc_id)
+            .expect("bind delete address");
         let epoch_inv = epoch3.clone();
         let inv = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -4251,4 +4282,3 @@ mod tests {
         assert!(started_del.elapsed() < Duration::from_secs(5));
     }
 }
-

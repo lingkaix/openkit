@@ -17,41 +17,44 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use openshell_sdk::{SandboxRef, SandboxSpec};
 use openshell_sdk::raw::proto::SandboxPolicy;
+use openshell_sdk::{SandboxRef, SandboxSpec};
 use opentelemetry::trace::SpanContext;
 use opentelemetry::{Context as OtelContext, KeyValue};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
-use crate::epoch_runtime::{
-    CredentialCarrier, DockerIngressHandle, IncarnationCreate,
-    IncarnationCreateFailure, NanoHostOpenShellClient, OuterRouteProjection, SourceProjection,
-    StandingResourceVault, StopContainers, StorageMount,
+#[cfg(test)]
+use crate::contract::HostObjectAbsenceProof;
+use crate::contract::{
+    BoundAddress, IncarnationRow, ProviderScope, StaticProviderBinding, StorageAttachmentRequest,
+    StorageTargetBinding,
 };
-use crate::exec_core::{StandingCustodyHandle, WriterAbsenceProof};
-use crate::exec_core::{ExecAbortReason, ExecCtx};
-use crate::exec_core::{
-    DispositionKind, GuardedMutation, IssueResult, ReadbackEvidence, SettledReceiptEvidence,
-    ValidateDecision,
+use crate::contract::{FailureResidue, HostSandboxObjectSpec};
+use crate::durable_store::PersistentVolumeStore;
+use crate::epoch_runtime::{
+    CredentialCarrier, DockerIngressHandle, IncarnationCreate, IncarnationCreateFailure,
+    NanoHostOpenShellClient, OuterRouteProjection, SourceProjection, StandingResourceVault,
+    StopContainers, StorageMount,
 };
 #[cfg(test)]
-use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey, SandboxStorageTuple};
+use crate::exec_core::create_request_id;
 use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptLoans, AttemptProof, AttemptResidue, AttemptReturns,
     ControlAction, ControlEvent, HostControl, PublicationDecision, PublicationProposal,
     PublicationRefusal, RetainedCleanupFacts, SandboxFacts,
 };
-use crate::exec_core::{ExactStopProof, ExecutorOutcome};
-use crate::contract::{FailureResidue, HostSandboxObjectSpec};
-use crate::contract::{BoundAddress, IncarnationRow, ProviderScope, StaticProviderBinding, StorageAttachmentRequest, StorageTargetBinding};
-#[cfg(test)]
-use crate::contract::HostObjectAbsenceProof;
-use crate::durable_store::PersistentVolumeStore;
+use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
 use crate::exec_core::{CreateOutcome, SharedReceiptStore, StorageEvidence};
+use crate::exec_core::{
+    DispositionKind, GuardedMutation, IssueResult, ReadbackEvidence, SettledReceiptEvidence,
+    ValidateDecision,
+};
+use crate::exec_core::{ExactStopProof, ExecutorOutcome};
+use crate::exec_core::{ExecAbortReason, ExecCtx};
 #[cfg(test)]
-use crate::exec_core::create_request_id;
+use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey, SandboxStorageTuple};
+use crate::exec_core::{StandingCustodyHandle, WriterAbsenceProof};
 use crate::observe::Observation;
 
 /// Non-blocking messages sent from off-loop workers to the sole `HostControl` owner loop (U4).
@@ -216,9 +219,9 @@ impl OwnerControlBridge {
         {
             return PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated);
         }
-        reply_rx
-            .await
-            .unwrap_or(PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated))
+        reply_rx.await.unwrap_or(PublicationDecision::Revoked(
+            PublicationRefusal::EpochInvalidated,
+        ))
     }
 
     /// Attaches a standing `WorkerBootstrapMonitor` under the D7 publication gate (D3, D7).
@@ -300,9 +303,9 @@ impl super::file_transfer::ProviderPublisher for OwnerControlBridge {
             {
                 return PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated);
             }
-            reply_rx
-                .await
-                .unwrap_or(PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated))
+            reply_rx.await.unwrap_or(PublicationDecision::Revoked(
+                PublicationRefusal::EpochInvalidated,
+            ))
         })
     }
 }
@@ -378,7 +381,6 @@ impl SandboxWorkerDeps {
         self.vault.trigger_epoch_fence(fault).await;
     }
 }
-
 
 impl OwnerControlBridge {
     pub fn handle_message(
@@ -604,10 +606,7 @@ pub fn parse_storage_attachment(
 }
 
 /// Requires every retained mount target to be writable under the admitted policy.
-pub fn storage_targets_allowed(
-    policy: &SandboxPolicy,
-    storage: &StorageAttachmentRequest,
-) -> bool {
+pub fn storage_targets_allowed(policy: &SandboxPolicy, storage: &StorageAttachmentRequest) -> bool {
     policy.filesystem.as_ref().is_some_and(|filesystem| {
         storage.targets.iter().all(|binding| {
             filesystem
@@ -666,11 +665,7 @@ fn verify_create_input_matches_spec(
 }
 
 /// Projects the exact detached writer observation JSON carried inside an `ExactStop` proof.
-pub fn stopped_writer_projection(
-    storage_ref: &str,
-    scope_digest: &str,
-    generation: u64,
-) -> Value {
+pub fn stopped_writer_projection(storage_ref: &str, scope_digest: &str, generation: u64) -> Value {
     json!({
         "state": "detached",
         "storageRef": storage_ref,
@@ -898,23 +893,26 @@ async fn run_sandbox_start_inner(
                         };
                     }
                 };
-                let credentials =
-                    match crate::contract::Contract::parse_bindings(input_ref.get("credentialBindings")) {
-                        Ok(bindings) => bindings,
-                        Err(reason) => {
-                            return ValidateDecision::Refused {
-                                cause: reason.to_owned(),
-                            };
-                        }
-                    };
-                let policy = match crate::contract::Contract::render_sandbox_policy(&spec_ref.policy_intent) {
-                    Ok(policy) => policy,
+                let credentials = match crate::contract::Contract::parse_bindings(
+                    input_ref.get("credentialBindings"),
+                ) {
+                    Ok(bindings) => bindings,
                     Err(reason) => {
                         return ValidateDecision::Refused {
                             cause: reason.to_owned(),
                         };
                     }
                 };
+                let policy =
+                    match crate::contract::Contract::render_sandbox_policy(&spec_ref.policy_intent)
+                    {
+                        Ok(policy) => policy,
+                        Err(reason) => {
+                            return ValidateDecision::Refused {
+                                cause: reason.to_owned(),
+                            };
+                        }
+                    };
                 let storage = match parse_storage_attachment(input_ref.get("storage")) {
                     Ok(storage) => storage,
                     Err(reason) => {
@@ -957,8 +955,15 @@ async fn run_sandbox_start_inner(
             let ctx = ctx.clone();
             let spec_ref = &spec;
             async move {
-                issue_sandbox_create(deps, handle, spec_ref, prepared, has_live_sandbox_named, &ctx)
-                    .await
+                issue_sandbox_create(
+                    deps,
+                    handle,
+                    spec_ref,
+                    prepared,
+                    has_live_sandbox_named,
+                    &ctx,
+                )
+                .await
             }
         },
     )
@@ -986,28 +991,28 @@ async fn run_sandbox_start_inner(
                     },
                 ))) = GuardedMutation::readback(&deps.receipts, &receipt_key)
             {
-                    let settled_residue = match storage_evidence {
-                        StorageEvidence::Unusable => FailureResidue::Unknown,
-                        StorageEvidence::NotTouched
-                        | StorageEvidence::PriorAvailable
-                        | StorageEvidence::DetachedAvailable => FailureResidue::None,
-                    };
-                    return AttemptWorkResult {
-                        outcome: ExecutorOutcome::Failed {
-                            cause: "effect_failed".to_owned(),
-                            residue: settled_residue,
-                            detail: Some(json!({
-                                "failureCode": "effect_failed",
-                                "storageEvidence": storage_evidence,
-                                "outcomeDigest": outcome_digest,
-                                "receiptPhysicalEpoch": deps.physical_epoch,
-                                "createRequestId": spec.create_request_id,
-                                "incarnationId": spec.incarnation_id,
-                                "sandboxId": spec.sandbox_id,
-                            })),
-                        },
-                        returns: AttemptReturns::default(),
-                        residue: crate::exec_core::AttemptResidue::from_failure(settled_residue),
+                let settled_residue = match storage_evidence {
+                    StorageEvidence::Unusable => FailureResidue::Unknown,
+                    StorageEvidence::NotTouched
+                    | StorageEvidence::PriorAvailable
+                    | StorageEvidence::DetachedAvailable => FailureResidue::None,
+                };
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: "effect_failed".to_owned(),
+                        residue: settled_residue,
+                        detail: Some(json!({
+                            "failureCode": "effect_failed",
+                            "storageEvidence": storage_evidence,
+                            "outcomeDigest": outcome_digest,
+                            "receiptPhysicalEpoch": deps.physical_epoch,
+                            "createRequestId": spec.create_request_id,
+                            "incarnationId": spec.incarnation_id,
+                            "sandboxId": spec.sandbox_id,
+                        })),
+                    },
+                    returns: AttemptReturns::default(),
+                    residue: crate::exec_core::AttemptResidue::from_failure(settled_residue),
                     proof: Some(AttemptProof::StorageEvidence(storage_evidence)),
                 };
             }
@@ -1321,10 +1326,7 @@ async fn run_sandbox_start_inner(
         if observed.name != sandbox_name {
             return Err("bridge open sandbox name mismatch");
         }
-        grant
-            .ctx
-            .check()
-            .map_err(|_| "bridge open aborted")?;
+        grant.ctx.check().map_err(|_| "bridge open aborted")?;
         let open_req_id = spec
             .bridge_open_request_id
             .clone()
@@ -1382,9 +1384,8 @@ async fn run_sandbox_start_inner(
     if handle.adopt_standing(bridge_record.clone()).is_err()
         || handle.adopt_standing(bootstrap_record.clone()).is_err()
     {
-        let rollback_deadline =
-            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[bridge_custody_id, boot_custody_id], rollback_deadline)
@@ -1405,9 +1406,8 @@ async fn run_sandbox_start_inner(
         )
         .await;
     if bridge_pub != PublicationDecision::Accepted {
-        let rollback_deadline =
-            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[bridge_custody_id, boot_custody_id], rollback_deadline)
@@ -1427,9 +1427,8 @@ async fn run_sandbox_start_inner(
         )
         .await;
     if boot_service_pub != PublicationDecision::Accepted {
-        let rollback_deadline =
-            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[boot_custody_id], rollback_deadline)
@@ -1446,9 +1445,8 @@ async fn run_sandbox_start_inner(
         )
         .await;
     if boot_attach != PublicationDecision::Accepted {
-        let rollback_deadline =
-            crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
+            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[boot_custody_id], rollback_deadline)
@@ -1570,15 +1568,14 @@ async fn issue_sandbox_create(
                         return Ok(mounts);
                     }
                     for mount in &mut mounts {
-                        mount.source =
-                            Path::new(crate::contract::Contract::PERSISTENT_VOLUME_ROOT)
-                                .join("create-fixture")
-                                .join(
-                                    mount
-                                        .source
-                                        .file_name()
-                                        .ok_or("fixture volume name unavailable")?,
-                                );
+                        mount.source = Path::new(crate::contract::Contract::PERSISTENT_VOLUME_ROOT)
+                            .join("create-fixture")
+                            .join(
+                                mount
+                                    .source
+                                    .file_name()
+                                    .ok_or("fixture volume name unavailable")?,
+                            );
                     }
                     return Ok(mounts);
                 }
@@ -1647,8 +1644,8 @@ async fn issue_sandbox_create(
                         layout.uid,
                         layout.gid,
                     )?;
-                    let namespace = mount_namespace
-                        .ok_or("credential backend mount domain unavailable")?;
+                    let namespace =
+                        mount_namespace.ok_or("credential backend mount domain unavailable")?;
                     ctx_for_prep
                         .check()
                         .map_err(|_| "sandbox Create aborted before credential prepare")?;
@@ -1705,7 +1702,13 @@ async fn issue_sandbox_create(
         | Ok(LocalPrepResult::CredsFailed {
             unsubmitted_release_failed: false,
         }) => {
-            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
+            return classify_pre_dispatch_storage_failure(
+                deps,
+                handle,
+                has_live_sandbox_named,
+                &storage,
+            )
+            .await;
         }
         Ok(LocalPrepResult::CredsFailed {
             unsubmitted_release_failed: true,
@@ -1723,7 +1726,13 @@ async fn issue_sandbox_create(
             };
         }
         Ok(LocalPrepResult::AbortedAfterAttach { unwind_ok: true }) => {
-            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
+            return classify_pre_dispatch_storage_failure(
+                deps,
+                handle,
+                has_live_sandbox_named,
+                &storage,
+            )
+            .await;
         }
         Ok(LocalPrepResult::AbortedAfterAttach { unwind_ok: false }) => {
             cleanup_facts.storage_attached = true;
@@ -1776,8 +1785,13 @@ async fn issue_sandbox_create(
                 )
                 .await;
                 if unwound {
-                    return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage)
-                        .await;
+                    return classify_pre_dispatch_storage_failure(
+                        deps,
+                        handle,
+                        has_live_sandbox_named,
+                        &storage,
+                    )
+                    .await;
                 }
                 return IssueResult::PartialWork {
                     cause: "sandbox_create_projection_failed".to_owned(),
@@ -1799,17 +1813,17 @@ async fn issue_sandbox_create(
     }
 
     if ctx.check().is_err() {
-        let unwound = unwind_pre_gateway_create(
-            deps,
-            handle,
-            &name,
-            &storage,
-            &mut carrier,
-            &cleanup_facts,
-        )
-        .await;
+        let unwound =
+            unwind_pre_gateway_create(deps, handle, &name, &storage, &mut carrier, &cleanup_facts)
+                .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
+            return classify_pre_dispatch_storage_failure(
+                deps,
+                handle,
+                has_live_sandbox_named,
+                &storage,
+            )
+            .await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox_create_aborted_before_gateway".to_owned(),
@@ -1842,8 +1856,13 @@ async fn issue_sandbox_create(
                 )
                 .await;
                 if unwound {
-                    return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage)
-                        .await;
+                    return classify_pre_dispatch_storage_failure(
+                        deps,
+                        handle,
+                        has_live_sandbox_named,
+                        &storage,
+                    )
+                    .await;
                 }
                 return IssueResult::PartialWork {
                     cause: "sandbox_create_ingress_refused".to_owned(),
@@ -1857,17 +1876,17 @@ async fn issue_sandbox_create(
 
     // Final contact-point permit immediately before Gateway Create RPC (D5, O2).
     if ctx.check().is_err() {
-        let unwound = unwind_pre_gateway_create(
-            deps,
-            handle,
-            &name,
-            &storage,
-            &mut carrier,
-            &cleanup_facts,
-        )
-        .await;
+        let unwound =
+            unwind_pre_gateway_create(deps, handle, &name, &storage, &mut carrier, &cleanup_facts)
+                .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
+            return classify_pre_dispatch_storage_failure(
+                deps,
+                handle,
+                has_live_sandbox_named,
+                &storage,
+            )
+            .await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox_create_aborted_before_gateway".to_owned(),
@@ -1893,17 +1912,17 @@ async fn issue_sandbox_create(
         stopped: false,
     }];
     let Ok(address) = BoundAddress::from_rows(scope, &mut rows, &spec.incarnation_id) else {
-        let unwound = unwind_pre_gateway_create(
-            deps,
-            handle,
-            &name,
-            &storage,
-            &mut carrier,
-            &cleanup_facts,
-        )
-        .await;
+        let unwound =
+            unwind_pre_gateway_create(deps, handle, &name, &storage, &mut carrier, &cleanup_facts)
+                .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
+            return classify_pre_dispatch_storage_failure(
+                deps,
+                handle,
+                has_live_sandbox_named,
+                &storage,
+            )
+            .await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox Create original address conflicts".to_owned(),
@@ -2029,7 +2048,13 @@ async fn issue_sandbox_create(
             .await;
             match stopped {
                 PhysicalStopStep::Deleted { .. } => {
-                    classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await
+                    classify_pre_dispatch_storage_failure(
+                        deps,
+                        handle,
+                        has_live_sandbox_named,
+                        &storage,
+                    )
+                    .await
                 }
                 PhysicalStopStep::Pending {
                     shared_host_dead: true,
@@ -2168,11 +2193,9 @@ mod create_unwind {
                     volumes,
                     has_no_live,
                     storage,
-                } => Output::FailureInspect(inspect_create_failure(
-                    &volumes,
-                    has_no_live,
-                    &storage,
-                )),
+                } => {
+                    Output::FailureInspect(inspect_create_failure(&volumes, has_no_live, &storage))
+                }
                 Kind::CloseIngress { ingress, name } => Output::OkFlag(matches!(
                     ingress.close(&name),
                     Ok(Some(admitted)) if admitted.is_empty()
@@ -2206,7 +2229,9 @@ mod create_unwind {
 
         pub(super) async fn run(self, handle: &AttemptHandle<true>) -> Result<Output, String> {
             let label = self.label();
-            handle.run_create_unwind(label, move || self.execute()).await
+            handle
+                .run_create_unwind(label, move || self.execute())
+                .await
         }
     }
 }
@@ -2219,7 +2244,8 @@ async fn classify_pre_dispatch_storage_failure<T>(
 ) -> IssueResult<T> {
     #[cfg(test)]
     crate::exec_core::test_points::hit_after_layout_refusal_async().await;
-    let action = create_unwind::CreateUnwind::failure_inspect(deps, has_live_sandbox_named, storage);
+    let action =
+        create_unwind::CreateUnwind::failure_inspect(deps, has_live_sandbox_named, storage);
     match action.run(handle).await {
         Ok(create_unwind::Output::FailureInspect(Ok((storage_evidence, outcome_digest)))) => {
             IssueResult::ProvedPreDispatchFailure {
@@ -2295,12 +2321,8 @@ async fn unwind_pre_gateway_create(
 }
 
 enum PhysicalStopStep {
-    Deleted {
-        resource_summary: Option<Value>,
-    },
-    Pending {
-        shared_host_dead: bool,
-    },
+    Deleted { resource_summary: Option<Value> },
+    Pending { shared_host_dead: bool },
 }
 
 struct PhysicalStopPorts<'a> {
@@ -2351,7 +2373,9 @@ async fn execute_physical_stop_once(
             let ingress_c = ingress.clone();
             let name_c = name.to_owned();
             let joined = handle
-                .run_blocking("sandbox-stop-close-ingress", move || ingress_c.close(&name_c))
+                .run_blocking("sandbox-stop-close-ingress", move || {
+                    ingress_c.close(&name_c)
+                })
                 .await
                 .map_err(|err| match err {
                     BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
@@ -2447,7 +2471,9 @@ async fn execute_physical_stop_once(
             let c = Arc::clone(&containers);
             let ctx_c = ctx.clone();
             handle
-                .run_blocking("sandbox-stop-kill-join", move || c.kill_join_with_ctx(&ctx_c))
+                .run_blocking("sandbox-stop-kill-join", move || {
+                    c.kill_join_with_ctx(&ctx_c)
+                })
                 .await
                 .map_err(|err| match err {
                     BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
@@ -2550,9 +2576,7 @@ async fn execute_physical_stop_once(
                     .source_projection
                     .as_ref()
                     .is_none_or(|sources| sources.require_closed_gate().is_err());
-            if !shared_host_dead
-                && let Some(ingress) = deps.docker_ingress.clone()
-            {
+            if !shared_host_dead && let Some(ingress) = deps.docker_ingress.clone() {
                 let name_c = name.to_owned();
                 let _ = handle
                     .run_blocking("sandbox-stop-close-fallback", move || {
@@ -2794,29 +2818,24 @@ async fn run_sandbox_stop_inner(
             let locator_ref = &locator;
             let storage_ref_req = &storage_req;
             let native_ref = native_id.as_deref();
-            GuardedMutation::recover_pending_async(
-                &grant.ctx,
-                &deps.receipts,
-                stop_key,
-                |ctx| {
-                    let ctx = ctx.clone();
-                    async move {
-                        issue_sandbox_stop(
-                            deps,
-                            handle,
-                            spec_ref,
-                            locator_ref,
-                            storage_ref_req,
-                            native_ref,
-                            carrier_ref,
-                            bridge_ref,
-                            providers_ref,
-                            &ctx,
-                        )
-                        .await
-                    }
-                },
-            )
+            GuardedMutation::recover_pending_async(&grant.ctx, &deps.receipts, stop_key, |ctx| {
+                let ctx = ctx.clone();
+                async move {
+                    issue_sandbox_stop(
+                        deps,
+                        handle,
+                        spec_ref,
+                        locator_ref,
+                        storage_ref_req,
+                        native_ref,
+                        carrier_ref,
+                        bridge_ref,
+                        providers_ref,
+                        &ctx,
+                    )
+                    .await
+                }
+            })
             .await
         }
         ReadbackEvidence::Absent | ReadbackEvidence::Settled(_) => {
@@ -3334,15 +3353,15 @@ fn build_exact_stop_issue_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
-    use crate::exec_core::{Clock, EpochCancelToken, ManualClock};
-    use crate::exec_core::CredentialSelectionContext;
     use crate::contract::{
         HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
         canonical_json_string,
     };
+    use crate::exec_core::CredentialSelectionContext;
     use crate::exec_core::ReceiptStore;
     use crate::exec_core::StagedTempDir;
+    use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+    use crate::exec_core::{Clock, EpochCancelToken, ManualClock};
 
     fn test_temp_dir(prefix: &str) -> StagedTempDir {
         StagedTempDir::create(&std::env::temp_dir(), prefix).expect("create test temp dir")
@@ -3569,9 +3588,11 @@ mod tests {
         };
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
-                stop_deps.run_stop_attempt(g, l, h)
-            }),
+            runtime.spawn(
+                grant,
+                crate::exec_core::test_points::empty_loans_for_test(),
+                move |g, l, h| { stop_deps.run_stop_attempt(g, l, h) }
+            ),
             SpawnOutcome::Registered { .. }
         ));
         let notice = done_rx.recv().await.expect("stop replay exit");
@@ -3617,9 +3638,7 @@ mod tests {
             runtime.spawn_sandbox_create(
                 grant,
                 crate::exec_core::test_points::empty_loans_for_test(),
-                move |g, l, h| {
-                    run_sandbox_start_attempt(deps, g, l, h)
-                },
+                move |g, l, h| { run_sandbox_start_attempt(deps, g, l, h) },
             ),
             SpawnOutcome::Registered { .. }
         ));

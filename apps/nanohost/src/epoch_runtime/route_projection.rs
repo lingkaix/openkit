@@ -8,10 +8,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use std::io::Write;
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
+use std::io::Write;
 use tokio::sync::{Semaphore, watch};
 
 use crate::contract::RouteFamily;
@@ -26,10 +26,7 @@ const HARNESS_RESULT_PATH: &str = "/worker-control/harness/result";
 type OuterSendFuture = Pin<
     Box<
         dyn Future<
-                Output = Result<
-                    (h2::client::ResponseFuture, h2::SendStream<Bytes>),
-                    &'static str,
-                >,
+                Output = Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>), &'static str>,
             > + Send,
     >,
 >;
@@ -89,10 +86,7 @@ impl OuterRouteProjection {
     where
         F: Fn(Request<()>, bool) -> Fut + Send + Sync + 'static,
         Fut: Future<
-                Output = Result<
-                    (h2::client::ResponseFuture, h2::SendStream<Bytes>),
-                    &'static str,
-                >,
+                Output = Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>), &'static str>,
             > + Send
             + 'static,
     {
@@ -414,7 +408,12 @@ fn send_nested_status(
 }
 
 /// Recognizes the known Integration-scoped poll eligible for the readiness latch.
-pub fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap, body: &[u8]) -> bool {
+pub fn is_initial_harness_poll(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> bool {
     if method != Method::POST
         || path != HARNESS_POLL_PATH
         || headers.contains_key(http::header::AUTHORIZATION)
@@ -438,4 +437,3 @@ pub fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap,
 
 #[cfg(test)]
 mod fixtures;
-

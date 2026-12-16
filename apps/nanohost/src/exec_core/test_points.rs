@@ -209,8 +209,7 @@ fn take_slot(slot: &'static Mutex<Option<Arc<PauseInner>>>) -> Option<Arc<PauseI
 static WORKER_METADATA_DISPATCH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static MATERIAL_FIRST_CHUNK_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static MATERIAL_CONVERSION_OUTPUT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
-static MATERIAL_QUEUED_PUBLICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
-    OnceLock::new();
+static MATERIAL_QUEUED_PUBLICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static MATERIAL_REGISTRATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static MATERIAL_CONTROLLED_READ_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static STANDING_MONITOR_CUSTODY_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
@@ -224,7 +223,9 @@ static WRITER_AFTER_STOPPED_PUBLISH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>
 static EPOCH_CLOSE_NOTIFICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static INGRESS_BEFORE_CONNECT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 
-fn slot(cell: &'static OnceLock<Mutex<Option<Arc<PauseInner>>>>) -> &'static Mutex<Option<Arc<PauseInner>>> {
+fn slot(
+    cell: &'static OnceLock<Mutex<Option<Arc<PauseInner>>>>,
+) -> &'static Mutex<Option<Arc<PauseInner>>> {
     cell.get_or_init(|| Mutex::new(None))
 }
 
@@ -585,22 +586,30 @@ fn current_task_id_string() -> Option<String> {
 
 pub(crate) fn record_driver_task_id() {
     let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
-    lock.lock().unwrap_or_else(|e| e.into_inner()).driver_task_id = current_task_id_string();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .driver_task_id = current_task_id_string();
 }
 
 pub(crate) fn record_connect_task_id() {
     let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
-    lock.lock().unwrap_or_else(|e| e.into_inner()).connect_task_id = current_task_id_string();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect_task_id = current_task_id_string();
 }
 
 pub(crate) fn record_handshake_task_id() {
     let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
-    lock.lock().unwrap_or_else(|e| e.into_inner()).handshake_task_id = current_task_id_string();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .handshake_task_id = current_task_id_string();
 }
 
 pub(crate) fn record_exchange_task_id() {
     let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
-    lock.lock().unwrap_or_else(|e| e.into_inner()).exchange_task_id = current_task_id_string();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .exchange_task_id = current_task_id_string();
 }
 
 pub(crate) fn observe_driver_and_io_task_ids() -> DriverTaskIdSnapshot {
@@ -635,9 +644,7 @@ fn poll_sends_slot() -> &'static Mutex<Option<(tokio::time::Instant, std::time::
 }
 
 pub(crate) fn note_poll_send() {
-    let mut guard = poll_sends_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = poll_sends_slot().lock().unwrap_or_else(|e| e.into_inner());
     let now = tokio::time::Instant::now();
     let gap = guard.map_or(std::time::Duration::ZERO, |(last, max)| {
         max.max(now.saturating_duration_since(last))
@@ -646,16 +653,12 @@ pub(crate) fn note_poll_send() {
 }
 
 pub(crate) async fn scope_poll_sends<F: std::future::Future>(f: F) -> F::Output {
-    *poll_sends_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    *poll_sends_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     f.await
 }
 
 pub(crate) fn read_poll_sends() -> Option<(tokio::time::Instant, std::time::Duration)> {
-    *poll_sends_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    *poll_sends_slot().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // === 11. Test-only empty AttemptLoans constructor (U4: rights types have no Default) ===
@@ -2482,7 +2485,13 @@ struct Cr2 {
 }
 
 pub(crate) fn cr2_arm(attempt: usize, p: u8, after: bool) -> (PauseGuard, PauseController) {
-    assert!(CR2.set(Cr2 { key: (attempt, p, after), ..Default::default() }).is_ok());
+    assert!(
+        CR2.set(Cr2 {
+            key: (attempt, p, after),
+            ..Default::default()
+        })
+        .is_ok()
+    );
     arm_slot(slot(&CR2_SLOT))
 }
 
@@ -2604,15 +2613,15 @@ pub(crate) fn hit_session_end_publish(after: bool, reason: &'static str) {
     }
 }
 
-static SESSION_END_STEP_SLOTS: [OnceLock<Mutex<Option<Arc<PauseInner>>>>; 3] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-];
+static SESSION_END_STEP_SLOTS: [OnceLock<Mutex<Option<Arc<PauseInner>>>>; 3] =
+    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 pub(crate) fn arm_session_end_step(step: u8) -> (PauseGuard, PauseController) {
     let idx = usize::from(step);
-    assert!(idx < SESSION_END_STEP_SLOTS.len(), "unknown session end step {step}");
+    assert!(
+        idx < SESSION_END_STEP_SLOTS.len(),
+        "unknown session end step {step}"
+    );
     arm_slot(slot(&SESSION_END_STEP_SLOTS[idx]))
 }
 

@@ -15,9 +15,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -301,12 +301,7 @@ impl SecretSlot {
     fn zero_transient_now(&self) {
         if self
             .state
-            .compare_exchange(
-                SLOT_ACTIVE,
-                SLOT_ZEROED,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
+            .compare_exchange(SLOT_ACTIVE, SLOT_ZEROED, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
             && let Ok(mut guard) = self.bytes.try_lock()
         {
@@ -340,10 +335,7 @@ impl SecretSlot {
         }
     }
 
-    fn with_unsealed_bytes<R>(
-        &self,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<R, SecretBufError> {
+    fn with_unsealed_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, SecretBufError> {
         if self.is_revoked() {
             if let Ok(mut guard) = self.bytes.try_lock() {
                 scrub_vec(&mut guard);
@@ -450,9 +442,7 @@ impl SecretSlot {
                 slot.verified_complete.load(Ordering::SeqCst),
             )),
             #[cfg(test)]
-            complete_length: Arc::new(AtomicU64::new(
-                slot.complete_length.load(Ordering::SeqCst),
-            )),
+            complete_length: Arc::new(AtomicU64::new(slot.complete_length.load(Ordering::SeqCst))),
         })
     }
 }
@@ -826,7 +816,9 @@ impl PendingSecretScrub {
 impl fmt::Debug for PendingSecretScrub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            PendingSecretScrubInner::Deferred(secret) => f.debug_tuple("Deferred").field(secret).finish(),
+            PendingSecretScrubInner::Deferred(secret) => {
+                f.debug_tuple("Deferred").field(secret).finish()
+            }
             PendingSecretScrubInner::Standing(standing) => f
                 .debug_struct("Standing")
                 .field("zeroed", &standing.slot.is_zeroed())
@@ -940,10 +932,7 @@ impl RevocableView {
     }
 
     /// Verifies that the unsealed secret is non-empty and matches `expected_digest` (`sha256:...`) (U7 / B09).
-    pub fn matches_non_empty_sha256(
-        &self,
-        expected_digest: &str,
-    ) -> Result<bool, SecretBufError> {
+    pub fn matches_non_empty_sha256(&self, expected_digest: &str) -> Result<bool, SecretBufError> {
         self.slot.with_unsealed_bytes(|bytes| {
             !bytes.is_empty() && format!("sha256:{:x}", Sha256::digest(bytes)) == expected_digest
         })
@@ -960,9 +949,7 @@ impl RevocableView {
         self.slot.with_unsealed_bytes(|needle| {
             !needle.is_empty()
                 && needle.len() <= haystack.len()
-                && haystack
-                    .windows(needle.len())
-                    .any(|item| item == needle)
+                && haystack.windows(needle.len()).any(|item| item == needle)
         })
     }
 
@@ -1322,7 +1309,13 @@ impl StagedTempDir {
         let pid = std::process::id();
         let sanitized: String = prefix
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let dir_name = format!("{sanitized}-{pid}-{seq}");
         let path = parent.join(dir_name);
@@ -1460,7 +1453,9 @@ impl FileStage {
         let mut reserved = FILE_STAGE_RESERVED_BYTES
             .lock()
             .map_err(|_| file_stage_invalid())?;
-        let next_reserved = reserved.checked_add(wanted).ok_or_else(file_stage_invalid)?;
+        let next_reserved = reserved
+            .checked_add(wanted)
+            .ok_or_else(file_stage_invalid)?;
         require_file_stage_capacity(&directory_fd, next_reserved)?;
         let mut random = [0_u8; 24];
         SystemRandom::new()
@@ -1573,10 +1568,7 @@ impl FileStage {
     }
 
     /// Verifies a complete source while deferring anonymous memory seals until delivery gate entry.
-    pub fn complete_unsealed(
-        mut self,
-        expected: Option<(u64, &str)>,
-    ) -> io::Result<VerifiedFile> {
+    pub fn complete_unsealed(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
         self.file.sync_all()?;
         if let Some(directory) = &self.directory {
             require_file_stage_capacity(
@@ -1620,7 +1612,9 @@ fn scrub_and_truncate_memfd(file: &mut File, length: u64) {
 
 impl Write for FileStage {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > crate::contract::Contract::CHUNK_BYTES || bytes.len() as u64 > self.maximum - self.length {
+        if bytes.len() > crate::contract::Contract::CHUNK_BYTES
+            || bytes.len() as u64 > self.maximum - self.length
+        {
             return Err(file_stage_invalid());
         }
         let written = self.file.write(bytes)?;
@@ -1722,7 +1716,8 @@ impl VerifiedFile {
         let mut buffer = [0_u8; crate::contract::Contract::CHUNK_BYTES];
         let mut read = 0_u64;
         while read < self.length() {
-            let wanted = (self.length() - read).min(crate::contract::Contract::CHUNK_BYTES as u64) as usize;
+            let wanted =
+                (self.length() - read).min(crate::contract::Contract::CHUNK_BYTES as u64) as usize;
             let count = file.read(&mut buffer[..wanted])?;
             if count == 0 {
                 return Err(file_stage_invalid());
@@ -1775,10 +1770,7 @@ impl VerifiedFile {
             libc::fcntl(
                 stage.file.as_raw_fd(),
                 libc::F_ADD_SEALS,
-                libc::F_SEAL_WRITE
-                    | libc::F_SEAL_GROW
-                    | libc::F_SEAL_SHRINK
-                    | libc::F_SEAL_SEAL,
+                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
             )
         } != 0
         {
@@ -1875,7 +1867,8 @@ mod tests {
 
     #[test]
     fn staged_temp_dir_stages_and_removes_idempotently() {
-        let root = std::env::temp_dir().join(format!("nanohost-staging-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("nanohost-staging-test-{}", std::process::id()));
         let stage = StagedTempDir::create(&root, "export").expect("create staged dir");
         let file = stage
             .stage_file("payload.bin", b"hello-world")
@@ -1887,5 +1880,4 @@ mod tests {
         stage.remove_now().expect("second remove is idempotent");
         let _ = fs::remove_dir_all(&root);
     }
-
 }

@@ -22,18 +22,20 @@ mod standing_vault;
 mod start_barrier;
 mod stop_verifier;
 
-pub(crate) use credential_carrier::{CredentialCarrier, StorageMount};
 #[cfg(test)]
 pub(crate) use credential_carrier::remove_fenced_epoch_carriers;
+pub(crate) use credential_carrier::{CredentialCarrier, StorageMount};
 
 pub(crate) use docker_image::DockerImageBackend;
 
-pub(crate) use docker_ingress::DockerIngressHandle;
 #[cfg(test)]
 pub(crate) use docker_ingress::DockerIngress;
+pub(crate) use docker_ingress::DockerIngressHandle;
 
 #[cfg(test)]
-pub(crate) use environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
+pub(crate) use environment_provider::{
+    AbsenceProof, Absent, EnvironmentProvider, ProviderInventory,
+};
 #[cfg(test)]
 pub(crate) use fixtures::{
     KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput, Present,
@@ -51,11 +53,11 @@ pub(crate) use epoch_evidence::observe_recovery_at;
 #[cfg(test)]
 pub(crate) use epoch_evidence::{clear_fence_started_at, record_fence_started_at};
 
-pub(crate) use fault::{EpochFault, MemberFailureSignal};
 #[cfg(test)]
 pub(crate) use fault::{
     CreateCertaintyLossPoint, REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT,
 };
+pub(crate) use fault::{EpochFault, MemberFailureSignal};
 
 #[cfg(test)]
 pub(crate) use mount_ops::{mount_present, unmount};
@@ -70,18 +72,18 @@ pub(crate) use openshell_client::{
     WorkerBootstrapRequest, observed_release_identity,
 };
 
-pub(crate) use route_projection::OuterRouteProjection;
 #[cfg(test)]
 pub(crate) use crate::session::SessionSender;
+pub(crate) use route_projection::OuterRouteProjection;
 #[cfg(test)]
 pub(crate) use route_projection::{is_initial_harness_poll, send_h2_bytes};
 
-pub(crate) use sandbox_bridge::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
 #[cfg(test)]
 pub(crate) use sandbox_bridge::{
     FILE_EFFECT_MAX_BYTES, FORWARD_FRAME_CHANNEL_CAPACITY, FileEffectKind, FileEffectPresence,
     TcpForwardByteStream, serve_sandbox_http2, stage_export,
 };
+pub(crate) use sandbox_bridge::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
 
 pub(crate) use source_projection::SourceProjection;
 #[cfg(test)]

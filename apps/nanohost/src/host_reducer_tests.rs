@@ -50,7 +50,6 @@ fn transfer(id: &str, sandbox_id: &str) -> HostDesiredObject {
     }
 }
 
-
 fn connected() -> HostKernel {
     let mut kernel = HostKernel::new(1, 0);
     kernel.decide(

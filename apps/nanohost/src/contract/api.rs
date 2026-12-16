@@ -29,8 +29,7 @@ impl Contract {
         super::object_contract::DEADLINE_SANDBOX_RELEASE_MS;
     pub const GATEWAY_WORKSPACE: &str = super::openshell_address::GATEWAY_WORKSPACE;
     pub const INCARNATION_LABEL: &str = super::openshell_address::INCARNATION_LABEL;
-    pub const NANOHOST_TRANSPORT_REVISION: &str =
-        super::shared_values::NANOHOST_TRANSPORT_REVISION;
+    pub const NANOHOST_TRANSPORT_REVISION: &str = super::shared_values::NANOHOST_TRANSPORT_REVISION;
     pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str =
         super::shared_values::NANOHOST_TRANSPORT_REVISION_HEADER;
     #[cfg_attr(not(test), allow(dead_code))]
@@ -59,8 +58,7 @@ impl Contract {
     pub const PERSISTENT_VOLUME_ROOT: &str = super::shared_values::PERSISTENT_VOLUME_ROOT;
     #[allow(dead_code)]
     pub const WORKSPACE_SCAN_ROOT: &str = super::shared_values::WORKSPACE_SCAN_ROOT;
-    pub const COLLECT_CANDIDATE_MAX_BYTES: u64 =
-        super::shared_values::COLLECT_CANDIDATE_MAX_BYTES;
+    pub const COLLECT_CANDIDATE_MAX_BYTES: u64 = super::shared_values::COLLECT_CANDIDATE_MAX_BYTES;
     pub const IMAGE_ARCHIVE_MAX_BYTES: u64 = super::shared_values::IMAGE_ARCHIVE_MAX_BYTES;
 
     pub fn inode_reserve_available(facts: &libc::statvfs, growth: u64, reserve: u64) -> bool {
@@ -91,11 +89,7 @@ impl Contract {
         super::object_contract::parse_transfer_spec(value)
     }
 
-    pub fn required_pools_for_object(
-        id: &str,
-        kind: HostObjectKind,
-        spec: &Value,
-    ) -> Vec<String> {
+    pub fn required_pools_for_object(id: &str, kind: HostObjectKind, spec: &Value) -> Vec<String> {
         super::object_contract::required_pools_for_object(id, kind, spec)
     }
 

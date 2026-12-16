@@ -17,10 +17,10 @@ use crate::contract::StorageAttachmentRequest;
 use crate::durable_store::{ImageStore, PersistentVolumeStore};
 
 use super::{
-    DockerImageBackend, EpochCoordinator, EpochFault, EpochIncarnationBindings,
-    EpochMemberMonitor, FenceCompletionLatch, LifecycleEffectError, LifecycleEffectKind,
-    LifecycleEffectOutput, LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient,
-    OpenSandboxBridge, OuterRouteProjection, ReservedCreate, StopIncarnationError, StorageMount,
+    DockerImageBackend, EpochCoordinator, EpochFault, EpochIncarnationBindings, EpochMemberMonitor,
+    FenceCompletionLatch, LifecycleEffectError, LifecycleEffectKind, LifecycleEffectOutput,
+    LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient, OpenSandboxBridge,
+    OuterRouteProjection, ReservedCreate, StopIncarnationError, StorageMount,
     WorkerBootstrapMonitor, WorkerBootstrapRequest, observe_fresh_writer_renewal,
     openshell_create_gateway_fixture_for,
 };
@@ -399,11 +399,7 @@ impl EpochCoordinator {
 
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) {
-        self.fixture_invalidation_reports_with_members(
-            root,
-            root.join("fence-started"),
-            Vec::new(),
-        )
+        self.fixture_invalidation_reports_with_members(root, root.join("fence-started"), Vec::new())
     }
 
     /// Transfers real S0 child handles to the shipping Epoch monitor.
@@ -430,12 +426,8 @@ impl EpochCoordinator {
         child: Child,
         inspection: Arc<crate::observe::InspectionState>,
     ) {
-        self.monitor = EpochMemberMonitor::start_with_namespaces(
-            vec![child],
-            None,
-            marker,
-            Some(inspection),
-        );
+        self.monitor =
+            EpochMemberMonitor::start_with_namespaces(vec![child], None, marker, Some(inspection));
     }
 
     /// Installs an InspectionState so a transport-only fixture can report live Sandboxes across reconnect.
@@ -577,7 +569,10 @@ impl EpochCoordinator {
         self.current_sandbox = None;
     }
 
-    pub(crate) fn fixture_set_startup_context(&mut self, context: opentelemetry::trace::SpanContext) {
+    pub(crate) fn fixture_set_startup_context(
+        &mut self,
+        context: opentelemetry::trace::SpanContext,
+    ) {
         self.startup_context = context;
     }
 

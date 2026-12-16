@@ -2,17 +2,17 @@
 //! desired snapshots. Only the production H2 client decodes their contents.
 use crate::SessionControlLoop;
 use crate::boundary_tests::create_receipt_witness_tests as fixture;
+use crate::boundary_tests::release_recut_tests::{sandbox, transfer};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
+use crate::contract::{
+    HostDesiredObject,
+    HostObjectWant::{Absent, Forget, Run},
+};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlEvent;
 use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
 use crate::exec_core::{ReceiptStore, SharedReceiptStore, StorageEvidence};
-use crate::contract::{
-    HostDesiredObject,
-    HostObjectWant::{Absent, Forget, Run},
-};
-use crate::boundary_tests::release_recut_tests::{sandbox, transfer};
-use crate::boundary_tests::session_test_peer::FixtureRoot;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -282,8 +282,8 @@ pub(super) fn record_hits(case: u8, point: &str, hits: usize) {
     eprintln!("U3 case={case} point={point} hits={hits}");
 }
 
-use crate::exec_core::test_points as points;
 use crate::boundary_tests::host_u3_cases_b_tests::{import, seed_resident, seed_stop};
+use crate::exec_core::test_points as points;
 
 #[tokio::test]
 async fn stale_generation_receives_no_standing_bindings() {
@@ -389,8 +389,8 @@ async fn standing_monitor_owned_until_proved_stop() {
     let before = status(&mut s, ID);
     assert_eq!(before["phase"], "releasing");
     assert!(points::observe_standing_monitor_alive(&s.control, ID));
-    let due = s.clock.now()
-        + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let due =
+        s.clock.now() + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
     let actions = s.control.step(ControlEvent::Tick, due);
     s.apply_control_actions(actions, None, None).unwrap();
     let after = status(&mut s, ID);
@@ -530,7 +530,13 @@ async fn prior_withdrawal(expire: bool) {
     // T26 removes the object only on reconciled omission and keeps its receipt.
     send(&mut s, 3, vec![ahead]).await;
     let inventory = json!(s.control.snapshot_inventory(s.clock.now_ms()).unwrap());
-    assert!(inventory["objects"].as_array().unwrap().iter().all(|o| o["id"] != ID));
+    assert!(
+        inventory["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["id"] != ID)
+    );
     s.shared_receipts.check_identity().unwrap();
     assert!(path.is_file());
     assert_eq!(s.shared_receipts.lookup_receipt(&req).0, "settled");
@@ -580,10 +586,7 @@ async fn r1_h03_pending_stop_does_not_admit_concurrent_recovery() {
         result.is_ok(),
         "recovery did not decide while the owner was active"
     );
-    assert!(
-        !called,
-        "recovery started before original Stop ended"
-    );
+    assert!(!called, "recovery started before original Stop ended");
 }
 
 #[tokio::test]
@@ -880,13 +883,19 @@ async fn check_stop_layout(include_layout: bool) {
                 if !matching && include_layout {
                     let target = crate::contract::parse_sandbox_spec(&grant.spec).unwrap();
                     assert_eq!(
-                        StopContainers::mint_exact_stop_proof(&target, &epoch, observation.clone(), None)
-                            .unwrap_err(),
+                        StopContainers::mint_exact_stop_proof(
+                            &target,
+                            &epoch,
+                            observation.clone(),
+                            None
+                        )
+                        .unwrap_err(),
                         "exact_stop_layout_digest_mismatch"
                     );
                 }
-                let proof = StopContainers::mint_exact_stop_proof(&source, &epoch, observation, None)
-                    .expect("valid source observation");
+                let proof =
+                    StopContainers::mint_exact_stop_proof(&source, &epoch, observation, None)
+                        .expect("valid source observation");
                 AttemptWorkResult::simple(ExecutorOutcome::Absent { proof }, AttemptResidue::None)
             });
         assert!(matches!(result, SpawnOutcome::Registered { .. }));
@@ -973,7 +982,9 @@ async fn check_t18_staging(key: ReceiptKey, fail_stat: bool, change: impl FnOnce
         .unwrap();
     let q = match &key {
         ReceiptKey::Create { request_id, .. } => request_id,
-        ReceiptKey::Stop { delete_request_id, .. } => {
+        ReceiptKey::Stop {
+            delete_request_id, ..
+        } => {
             assert_eq!(*delete_request_id, stop_q);
             delete_request_id
         }
@@ -983,7 +994,10 @@ async fn check_t18_staging(key: ReceiptKey, fail_stat: bool, change: impl FnOnce
     assert_eq!(status(&mut s, ID)["phase"], "absent");
     let before = s.shared_receipts.snapshot();
     assert_eq!(before.lookup(q).0, "settled");
-    assert!(matches!(before.readback(&key), Ok(ReadbackEvidence::Settled(_))));
+    assert!(matches!(
+        before.readback(&key),
+        Ok(ReadbackEvidence::Settled(_))
+    ));
 
     let path = dir.0.join("receipts").join(format!("{q}.json"));
     let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1021,7 +1035,10 @@ async fn check_t18_staging(key: ReceiptKey, fail_stat: bool, change: impl FnOnce
 }
 
 pub(super) fn t18_stop_key() -> ReceiptKey {
-    let q = sandbox(ID, Absent).spec["deleteRequestId"].as_str().unwrap().to_owned();
+    let q = sandbox(ID, Absent).spec["deleteRequestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     ReceiptStore::stop_key(q, ID.into(), ID.into())
 }
 
@@ -1035,7 +1052,10 @@ async fn r2_01_t18_unchanged_records_retire() {
 async fn r2_01_t18_changed_create_kind_preserves_digest_and_file() {
     check_t18_reread(original(), |record| {
         let outcome = &mut record["outcome"];
-        assert_eq!(outcome["outcomeDigest"], format!("sha256:{}", "e".repeat(64)));
+        assert_eq!(
+            outcome["outcomeDigest"],
+            format!("sha256:{}", "e".repeat(64))
+        );
         assert_ne!(outcome["kind"], "effect_failed");
         outcome["kind"] = json!("effect_failed");
         outcome["storageEvidence"] = json!({"kind": "not_touched"});
@@ -1046,7 +1066,10 @@ async fn r2_01_t18_changed_create_kind_preserves_digest_and_file() {
 #[tokio::test]
 async fn r2_01_t18_changed_stop_scope_preserves_digest_and_file() {
     check_t18_reread(t18_stop_key(), |record| {
-        assert_eq!(record["outcome"]["outcomeDigest"], format!("sha256:{}", "c".repeat(64)));
+        assert_eq!(
+            record["outcome"]["outcomeDigest"],
+            format!("sha256:{}", "c".repeat(64))
+        );
         let scope = &mut record["extensions"]["scopeDigest"];
         assert_eq!(*scope, format!("sha256:{}", "b".repeat(64)));
         *scope = json!(format!("sha256:{}", "d".repeat(64)));

@@ -10,8 +10,16 @@ const ATTEMPT: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cause {
-    H2, Child, Epoch, Drop, Restart, Writer,
-    Accepted, Rejected, Reset, Pending,
+    H2,
+    Child,
+    Epoch,
+    Drop,
+    Restart,
+    Writer,
+    Accepted,
+    Rejected,
+    Reset,
+    Pending,
 }
 use Cause::*;
 
@@ -25,9 +33,10 @@ struct Cell {
 
 impl Cell {
     fn key(self) -> String {
-        let step = self.stage.map_or_else(|| "reply".into(), |p| {
-            format!("P{p}.{}", if self.after { "after" } else { "before" })
-        });
+        let step = self.stage.map_or_else(
+            || "reply".into(),
+            |p| format!("P{p}.{}", if self.after { "after" } else { "before" }),
+        );
         format!("{step}.{:?}.prior{}", self.cause, self.prior)
     }
 
@@ -35,7 +44,9 @@ impl Cell {
         let p = self.stage?;
         match self.cause {
             H2 | Restart if p == 0 && !self.after => Some("no H2 driver to observe peer end"),
-            Drop if p == 7 => Some("exclusive poll: cannot drop the driver inside synchronous publish"),
+            Drop if p == 7 => {
+                Some("exclusive poll: cannot drop the driver inside synchronous publish")
+            }
             Writer if p == 1 || (p == 6 && self.after) => None,
             Writer if p <= 6 => Some("no registered writer before verified 204 and record"),
             Writer => Some("successful writer already joined before publish"),
@@ -57,9 +68,18 @@ fn row(stage: Option<u8>) {
     let mut reachable = 0;
     let mut excluded = 0;
     for &cause in causes {
-        for &after in if stage.is_some() { &[false, true][..] } else { &[false][..] } {
+        for &after in if stage.is_some() {
+            &[false, true][..]
+        } else {
+            &[false][..]
+        } {
             for prior in [0, 7] {
-                let cell = Cell { stage, cause, after, prior };
+                let cell = Cell {
+                    stage,
+                    cause,
+                    after,
+                    prior,
+                };
                 let key = cell.key();
                 if selected.as_ref().is_some_and(|filter| *filter != key) {
                     continue;
@@ -79,7 +99,11 @@ fn row(stage: Option<u8>) {
                         pool.worker_threads(4);
                         pool
                     };
-                    runtime.enable_all().build().unwrap().block_on(exercise(cell));
+                    runtime
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(exercise(cell));
                     return;
                 }
                 reachable += 1;
@@ -88,20 +112,37 @@ fn row(stage: Option<u8>) {
                     .arg("20s")
                     .arg(std::env::current_exe().unwrap())
                     .env("NANOHOST_CR2_CELL", &key)
-                    .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
-                    .output().unwrap();
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .output()
+                    .unwrap();
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if out.status.success() && stdout.contains("1 passed") {
                     println!("CR2 {key} PASS");
                 } else {
                     failures.push(key.clone());
-                    println!("CR2 {key} FAIL {} {stdout} {}", out.status, String::from_utf8_lossy(&out.stderr));
+                    println!(
+                        "CR2 {key} FAIL {} {stdout} {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
                 }
             }
         }
     }
-    assert!(selected.is_none(), "no matching reachable cell: {selected:?}");
-    println!("CR2 row={stage:?} pass={}/{} unreachable={excluded}", reachable - failures.len(), reachable);
+    assert!(
+        selected.is_none(),
+        "no matching reachable cell: {selected:?}"
+    );
+    println!(
+        "CR2 row={stage:?} pass={}/{} unreachable={excluded}",
+        reachable - failures.len(),
+        reachable
+    );
     assert!(failures.is_empty(), "failed cells: {failures:?}");
 }
 
@@ -131,7 +172,8 @@ async fn exercise(cell: Cell) {
             Pending => Reply::Pending,
             _ => Reply::Status(204),
         }
-    }).await;
+    })
+    .await;
     let inputs = crate::tests::loopback_session_inputs(&dir.0, &peer.url);
     let context = inputs.selection_context.clone();
     let marker = inputs.rebuild_marker.clone();
@@ -143,7 +185,10 @@ async fn exercise(cell: Cell) {
     }
     let mut host = Host {
         future: Some(Box::pin(crate::run_sessions(
-            inputs, coordinator, store, None,
+            inputs,
+            coordinator,
+            store,
+            None,
             tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
         ))),
         ended: None,
@@ -154,7 +199,9 @@ async fn exercise(cell: Cell) {
         let writer = (cell.stage == Some(1) || cell.cause == Writer)
             .then(points::arm_readiness_write_before_record);
         if cell.cause == Drop {
-            driving(&mut host, timeout(LIMIT, pause.wait_arrived())).await.expect("stage not reached");
+            driving(&mut host, timeout(LIMIT, pause.wait_arrived()))
+                .await
+                .expect("stage not reached");
             let flag = points::first_session_liveness_closed_flag().unwrap();
             assert!(!flag.load(SeqCst));
             let start = Instant::now();
@@ -168,7 +215,13 @@ async fn exercise(cell: Cell) {
             // P6 and P7 are synchronous. The observer must never be the
             // blocked handshake or driver task.
             let observation = interrupt(
-                cell, (guard, pause), peer, child, epoch, receipts.clone(), writer,
+                cell,
+                (guard, pause),
+                peer,
+                child,
+                epoch,
+                receipts.clone(),
+                writer,
             );
             // A synchronous gate can strand its own woken observer in a
             // runtime worker's local queue. Poll from an independent thread.
@@ -184,46 +237,77 @@ async fn exercise(cell: Cell) {
     } else {
         match cell.cause {
             Accepted => {
-                driving(&mut host, until(|| peer.seen().iter().any(|r| r.path == EXCHANGE))).await;
-                assert_eq!(points::observed_session_connected_generations(), [cell.prior + 1]);
+                driving(
+                    &mut host,
+                    until(|| peer.seen().iter().any(|r| r.path == EXCHANGE)),
+                )
+                .await;
+                assert_eq!(
+                    points::observed_session_connected_generations(),
+                    [cell.prior + 1]
+                );
             }
             Pending => {
                 driving(&mut host, async {
                     until(|| peer.seen().iter().any(|r| r.path == READINESS)).await;
                     sleep(Duration::from_millis(180)).await;
-                }).await;
+                })
+                .await;
                 epoch.invalidate("matrix: no readiness reply");
                 finish(&mut host).await;
             }
             Rejected | Reset => finish(&mut host).await,
             _ => unreachable!(),
         }
-        assert_eq!(peer.seen().iter().filter(|r| r.path == READINESS).count(), 1);
+        assert_eq!(
+            peer.seen().iter().filter(|r| r.path == READINESS).count(),
+            1
+        );
         assert_eq!(points::cr2_verified(ATTEMPT), cell.cause == Accepted);
-        (true, cell.cause == Accepted, persisted_readiness(&receipts), cell.cause == Accepted)
+        (
+            true,
+            cell.cause == Accepted,
+            persisted_readiness(&receipts),
+            cell.cause == Accepted,
+        )
     };
     drop(host);
     // A live writer holds the store lock. Only retry that exact condition.
     let reopened = timeout(LIMIT, async {
         loop {
             match open() {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sleep(Duration::from_millis(5)).await,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(5)).await
+                }
                 result => break result.unwrap(),
             }
         }
-    }).await.expect("store writer did not release the lock");
+    })
+    .await
+    .expect("store writer did not release the lock");
     reopened.check_identity().unwrap();
     let generation = persisted_readiness(&receipts);
     let verified = points::cr2_verified(ATTEMPT);
     let expected = cell.prior + u64::from(verified && cell.cause != Writer);
     let connected = points::observed_session_connected_generations();
-    let published = cell.cause == Accepted || cell.stage == Some(8)
-        || (cell.stage == Some(7) && cell.after);
-    let allowed = if published { vec![cell.prior + 1] } else { vec![] };
+    let published =
+        cell.cause == Accepted || cell.stage == Some(8) || (cell.stage == Some(7) && cell.after);
+    let allowed = if published {
+        vec![cell.prior + 1]
+    } else {
+        vec![]
+    };
     let held_ok = held == cell.prior || (verified_at_hold && held == expected);
     let settled = cell.cause != Writer || points::outer_session_reconnect_decision_count() == 0;
     assert_eq!(
-        (early_end, published_at_hold, held_ok, generation, connected, settled),
+        (
+            early_end,
+            published_at_hold,
+            held_ok,
+            generation,
+            connected,
+            settled
+        ),
         (true, published, true, expected, allowed, true),
         "{}: timely end, published, valid prior, reopened, Connected, settle; P6={verified_at_hold}/{verified} held={held}",
         cell.key()
@@ -238,10 +322,16 @@ fn sample(start: Instant, receipts: &Path) -> Snapshot {
     while points::cr2_ended(ATTEMPT).is_none() && start.elapsed() < END_LIMIT {
         std::thread::yield_now();
     }
-    let timely = flag.load(SeqCst) && points::cr2_ended(ATTEMPT)
-        .is_some_and(|end| end.saturating_duration_since(start) <= END_LIMIT);
+    let timely = flag.load(SeqCst)
+        && points::cr2_ended(ATTEMPT)
+            .is_some_and(|end| end.saturating_duration_since(start) <= END_LIMIT);
     let published = !points::observed_session_connected_generations().is_empty();
-    (timely, published, persisted_readiness(receipts), points::cr2_verified(ATTEMPT))
+    (
+        timely,
+        published,
+        persisted_readiness(receipts),
+        points::cr2_verified(ATTEMPT),
+    )
 }
 
 async fn interrupt(
@@ -278,17 +368,23 @@ async fn interrupt(
         }
         Child => {
             drop(child.unwrap());
-            timeout(LIMIT, cleanup.wait_arrived()).await.expect("child exit");
+            timeout(LIMIT, cleanup.wait_arrived())
+                .await
+                .expect("child exit");
             points::cr2_member_at(ATTEMPT)
         }
         Writer => {
             let (_, write) = writer.as_ref().unwrap();
-            timeout(LIMIT, write.wait_arrived()).await.expect("registered writer");
+            timeout(LIMIT, write.wait_arrived())
+                .await
+                .expect("registered writer");
             let id = receipts.join(".store-identity.json");
             let held = receipts.join("held-identity");
             std::fs::rename(&id, &held).unwrap();
             write.release();
-            timeout(LIMIT, returned.wait_arrived()).await.expect("failed writer result");
+            timeout(LIMIT, returned.wait_arrived())
+                .await
+                .expect("failed writer result");
             std::fs::rename(&held, &id).unwrap();
             points::cr2_writer_at(ATTEMPT)
         }
@@ -340,13 +436,17 @@ async fn terminal_exchange(publish: Option<bool>) {
         } else {
             exchange(request, 2, &[])
         }
-    }).await;
+    })
+    .await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     let observer = publish.map(|after| {
         let (guard, pause) = points::arm_session_end_publish(after);
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            assert!(pause.wait_arrived_blocking(LIMIT), "exchange end did not reach pause");
+            assert!(
+                pause.wait_arrived_blocking(LIMIT),
+                "exchange end did not reach pause"
+            );
             std::thread::sleep(Duration::from_millis(900));
             pause.release();
         })
@@ -354,7 +454,9 @@ async fn terminal_exchange(publish: Option<bool>) {
     let terminal = match timeout(
         Duration::from_millis(1800),
         host.future.as_mut().unwrap().as_mut(),
-    ).await {
+    )
+    .await
+    {
         Ok(result) => {
             assert!(result.is_err(), "unexpected successful Host exit");
             true
@@ -406,7 +508,8 @@ async fn round1_readiness_503_first_end() {
     let peer = CorePeer::start_scripted(0, |_, _| Reply::Status(503)).await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
     let result = timeout(LIMIT, host.future.as_mut().unwrap().as_mut())
-        .await.expect("terminal readiness rejection");
+        .await
+        .expect("terminal readiness rejection");
     assert!(result.is_err());
     assert!(peer.seen().iter().any(|request| request.path == READINESS));
     assert!(points::observed_session_connected_generations().is_empty());
@@ -433,24 +536,38 @@ async fn route_at_business_end(step: Option<u8>) {
         }
         EXCHANGE if request.connection == 0 => exchange(request, 1, &[]),
         _ => exchange(request, 2, &[]),
-    }).await;
+    })
+    .await;
     let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
-    driving(&mut host, until(|| !points::observed_session_connected_generations().is_empty())).await;
+    driving(
+        &mut host,
+        until(|| !points::observed_session_connected_generations().is_empty()),
+    )
+    .await;
     let gate = step.map(points::arm_session_end_step);
     driving(&mut host, async {
         timeout(LIMIT, async {
             while nested_route(projection.clone()).await != Some(204) {
                 sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("live route on the first connection");
+        })
+        .await
+        .expect("live route on the first connection");
         if let Some((_, pause)) = &gate {
-            timeout(LIMIT, pause.wait_arrived()).await.expect("business end step");
+            timeout(LIMIT, pause.wait_arrived())
+                .await
+                .expect("business end step");
         } else {
             until(|| points::first_session_end().is_some()).await;
         }
-    }).await;
-    let late = timeout(LIMIT, nested_route(projection)).await.expect("late route");
-    let routes: Vec<_> = peer.seen().iter()
+    })
+    .await;
+    let late = timeout(LIMIT, nested_route(projection))
+        .await
+        .expect("late route");
+    let routes: Vec<_> = peer
+        .seen()
+        .iter()
         .filter(|r| r.path == ROUTE)
         .map(|r| r.connection)
         .collect();

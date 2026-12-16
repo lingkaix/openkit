@@ -500,7 +500,8 @@ impl ReceiptStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        if record.outcome.is_none() || !super::record_matches_key(&record, key, expected_origin_epoch)
+        if record.outcome.is_none()
+            || !super::record_matches_key(&record, key, expected_origin_epoch)
         {
             return Err(invalid());
         }

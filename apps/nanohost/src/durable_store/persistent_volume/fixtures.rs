@@ -15,9 +15,9 @@ use crate::contract::{
 };
 
 use super::{
-    ImageStorageLayout, PersistentVolumeStore, StoredAttachment, StoredTarget,
-    filesystem_capacity, parse_image_inspect, path_present_nofollow,
-    validate_attachment_request, verify_private_directory, verify_volume_directory,
+    ImageStorageLayout, PersistentVolumeStore, StoredAttachment, StoredTarget, filesystem_capacity,
+    parse_image_inspect, path_present_nofollow, validate_attachment_request,
+    verify_private_directory, verify_volume_directory,
 };
 
 impl PersistentVolumeStore {

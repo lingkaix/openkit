@@ -1,10 +1,10 @@
 //! App replacement through the native Core listener, resident shim, and NanoHost session owner.
 
-use crate::epoch_runtime::{EpochCoordinator, EpochFault};
-use crate::observe::{InspectionState, ReadinessInventory};
-use crate::epoch_runtime::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
-use crate::epoch_runtime::OpenSandboxBridge;
 use crate::boundary_tests::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
+use crate::epoch_runtime::OpenSandboxBridge;
+use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+use crate::epoch_runtime::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
+use crate::observe::{InspectionState, ReadinessInventory};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;

@@ -124,6 +124,11 @@ pub mod tests {
         sandbox_id: &str,
         generation: u64,
     ) -> (PathBuf, PathBuf) {
-        PersistentVolumeStore::stored_association_fixture(store, storage_ref, sandbox_id, generation)
+        PersistentVolumeStore::stored_association_fixture(
+            store,
+            storage_ref,
+            sandbox_id,
+            generation,
+        )
     }
 }

@@ -10,9 +10,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use super::oci_archive::{AcquisitionError, ImageIoFailure, ImageIoStage};
 #[cfg(test)]
 use super::fixtures::{oci_manifest_digest, test_oci_archive};
+use super::oci_archive::{AcquisitionError, ImageIoFailure, ImageIoStage};
 
 /// Default content ceiling for one NanoHost Image Store.
 pub const IMAGE_STORE_DEFAULT_CAPACITY_BYTES: u64 = 200 * 1024 * 1024 * 1024;
@@ -375,7 +375,10 @@ impl ImageStore {
             ResolvedImport, import_projection_size, resolve_import_archive, write_import_projection,
         };
         let metadata = source.metadata().map_err(StoreError::from)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES
+        {
             return Err(StoreError::DigestMismatch.into());
         }
         let resolved = resolve_import_archive(&mut source, expected_digest)?;

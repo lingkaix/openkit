@@ -154,10 +154,7 @@ async fn s5_879_trailing_remote_cancel_distinguished_from_strict_read() {
             .expect("cancel witness must finish")
             .unwrap();
         if is_trailing {
-            assert!(
-                outcome.is_ok(),
-                "trailing exchange accepts remote CANCEL"
-            );
+            assert!(outcome.is_ok(), "trailing exchange accepts remote CANCEL");
         } else {
             let err = outcome.expect_err("strict read must fail on remote CANCEL");
             assert_eq!(err.reason(), Some(h2::Reason::CANCEL));

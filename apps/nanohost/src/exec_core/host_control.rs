@@ -7,8 +7,8 @@
 //! zero `.await`, zero disk or network I/O, zero spawns, zero joins, and zero locks.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -22,9 +22,9 @@ use super::capabilities::{
     AttemptId, AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, SandboxStorageTuple,
     StandingCustodyHandle, StandingCustodyId, StandingServiceKind, StandingServiceRecord,
 };
-use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
 #[cfg(test)]
 use super::exec_ctx::ManualClock;
+use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
 use super::kernel::{
     ExactStopProof, ExecutorOutcome, HostKernel, KernelAction, KernelEvent,
     T24_DEADLINE_BEFORE_START_CAUSE,
@@ -33,7 +33,10 @@ use super::receipt_store::ReceiptIndexSnapshot;
 use super::staging::{DeferredSecret, MaterialRevocationScope, PendingSecretScrub, StandingSecret};
 #[cfg(test)]
 use super::staging::{RevocableView, SecretBuf};
-use crate::contract::{FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding, StorageTargetBinding};
+use crate::contract::{
+    FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind, HostObjectStatus,
+    HostObjectWant, HostTransferObjectSpec, StaticProviderBinding, StorageTargetBinding,
+};
 
 /// Monotonic Host physical Epoch health latch owned by `HostControl` (D1, I8).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -852,7 +855,8 @@ mod target_table {
             #[cfg(test)]
             super::super::test_points::hit_standing_monitor_custody_blocking();
             if let Some(owned) = self.sandbox_state.remove(&sandbox_key) {
-                let _ = Self::collect_owned_custody(owned, false, &mut self.pending_retired_custody);
+                let _ =
+                    Self::collect_owned_custody(owned, false, &mut self.pending_retired_custody);
             }
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
@@ -866,7 +870,8 @@ mod target_table {
         pub(super) fn retire_all_holds_for_epoch_close(&mut self) {
             let drained_sandboxes = std::mem::take(&mut self.sandbox_state);
             for (_, owned) in drained_sandboxes {
-                let _ = Self::collect_owned_custody(owned, false, &mut self.pending_retired_custody);
+                let _ =
+                    Self::collect_owned_custody(owned, false, &mut self.pending_retired_custody);
             }
             let drained_material = std::mem::take(&mut self.provider_material);
             for entries in drained_material.into_values() {
@@ -972,7 +977,8 @@ impl super::kernel::SettledStopLookup for ControlKernelLookup<'_> {
         is_stop: bool,
         spec: &crate::contract::HostSandboxObjectSpec,
     ) -> super::kernel::DurableRequestStatus {
-        self.0.check_durable_request_owner(request_id, is_stop, spec)
+        self.0
+            .check_durable_request_owner(request_id, is_stop, spec)
     }
 
     fn is_durable_key_retired_or_absent(&self, request_id: &str) -> bool {
@@ -1024,9 +1030,7 @@ pub enum PublicationProposal {
         release_proof: Option<ExactStopProof>,
     },
     /// Records running facts for an active Create attempt behind D7 (U4: accepts ONLY `facts: Value`).
-    TransitionRunning {
-        facts: Value,
-    },
+    TransitionRunning { facts: Value },
 }
 
 /// Result of `HostControl::publish(Key, Proposal)` (Delta 1).
@@ -1290,13 +1294,14 @@ impl HostControl {
     }
 
     fn clock_ms_for(&self, now: Instant) -> u64 {
-        self.origin_ms
-            .saturating_add(now.saturating_duration_since(self.origin_instant).as_millis() as u64)
+        self.origin_ms.saturating_add(
+            now.saturating_duration_since(self.origin_instant)
+                .as_millis() as u64,
+        )
     }
 
     fn instant_for_ms(&self, ms: u64) -> Instant {
-        self.origin_instant
-            + std::time::Duration::from_millis(ms.saturating_sub(self.origin_ms))
+        self.origin_instant + std::time::Duration::from_millis(ms.saturating_sub(self.origin_ms))
     }
 
     /// Purely computes the admission `OwnerBudget = min(class_cap, spec_user_limit, core_owner_remaining)` (D5).
@@ -1307,12 +1312,14 @@ impl HostControl {
     ) -> OwnerBudget {
         let class_cap_ms = crate::contract::Contract::class_deadline_ms(kind, spec);
         let spec_user_limit_ms = match kind {
-            HostObjectKind::Image => crate::contract::Contract::parse_image_spec(spec).ok().and_then(|parsed| match parsed {
-                crate::contract::HostImageObjectSpec::Build {
-                    time_limit_seconds, ..
-                } => Some(time_limit_seconds.saturating_mul(1_000)),
-                _ => None,
-            }),
+            HostObjectKind::Image => crate::contract::Contract::parse_image_spec(spec)
+                .ok()
+                .and_then(|parsed| match parsed {
+                    crate::contract::HostImageObjectSpec::Build {
+                        time_limit_seconds, ..
+                    } => Some(time_limit_seconds.saturating_mul(1_000)),
+                    _ => None,
+                }),
             _ => None,
         };
         OwnerBudget::new(class_cap_ms, spec_user_limit_ms, core_owner_remaining_ms)
@@ -1320,7 +1327,10 @@ impl HostControl {
 
     fn mint_attempt_id(&mut self) -> AttemptId {
         let id = self.next_attempt_id;
-        self.next_attempt_id = self.next_attempt_id.checked_add(1).expect("AttemptId overflow");
+        self.next_attempt_id = self
+            .next_attempt_id
+            .checked_add(1)
+            .expect("AttemptId overflow");
         AttemptId::from_raw(id)
     }
 
@@ -1332,10 +1342,12 @@ impl HostControl {
         key: &AttemptKey,
         now: Instant,
     ) -> Result<(), PublicationRefusal> {
-        if !matches!(self.epoch_health, EpochHealth::Healthy) || self.epoch_cancel.is_invalidated() {
+        if !matches!(self.epoch_health, EpochHealth::Healthy) || self.epoch_cancel.is_invalidated()
+        {
             return Err(PublicationRefusal::EpochInvalidated);
         }
-        let Some((want, is_cancelling, deadline_ms)) = self.kernel.object_gate_state(&key.object_id)
+        let Some((want, is_cancelling, deadline_ms)) =
+            self.kernel.object_gate_state(&key.object_id)
         else {
             return Err(PublicationRefusal::ObjectNotFound);
         };
@@ -1570,20 +1582,16 @@ impl HostControl {
             }
             ControlEvent::ExchangeFailed => {
                 let lookup = ControlKernelLookup(&self.driver_index);
-                let kernel_actions = self.kernel.decide_with_index(
-                    KernelEvent::ExchangeFailed,
-                    now_ms,
-                    &lookup,
-                );
+                let kernel_actions =
+                    self.kernel
+                        .decide_with_index(KernelEvent::ExchangeFailed, now_ms, &lookup);
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::Tick => {
                 let lookup = ControlKernelLookup(&self.driver_index);
-                let kernel_actions = self.kernel.decide_with_index(
-                    KernelEvent::Tick,
-                    now_ms,
-                    &lookup,
-                );
+                let kernel_actions =
+                    self.kernel
+                        .decide_with_index(KernelEvent::Tick, now_ms, &lookup);
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::AttemptProgress {
@@ -1620,8 +1628,8 @@ impl HostControl {
                     .get_mut(&key.object_id)
                     .map(|meta| (meta.active_op, meta.running_facts.take()))
                     .unwrap_or((None, None));
-                let is_sandbox = self.kernel.object_kind(&key.object_id)
-                    == Some(HostObjectKind::Sandbox);
+                let is_sandbox =
+                    self.kernel.object_kind(&key.object_id) == Some(HostObjectKind::Sandbox);
                 self.targets.reclaim_returns(&key, returns);
                 self.targets.release_attempt(key.attempt_id);
                 if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
@@ -1906,9 +1914,8 @@ impl HostControl {
         // BEFORE translating any same-batch `StartObject`, so same-batch work not yet started
         // is refused immediately and close completes before notification.
         for (id, deadline_ms) in self.kernel.take_expired_queued_stop_escalations() {
-            let reason = format!(
-                "queued sandbox stop for {id} exceeded release deadline without starting"
-            );
+            let reason =
+                format!("queued sandbox stop for {id} exceeded release deadline without starting");
             let invalidations = self.close_epoch(reason);
             out.extend(invalidations);
             out.push(ControlAction::EscalateExpiredQueuedStop {
@@ -2191,8 +2198,7 @@ impl HostControl {
                             .settled_record_identity_for_key(&create_key, &origin_physical_epoch)
                         {
                             permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
-                                create_key,
-                                expected,
+                                create_key, expected,
                             ));
                         }
                     }
@@ -2207,8 +2213,7 @@ impl HostControl {
                             .settled_record_identity_for_key(&stop_key, &origin_physical_epoch)
                         {
                             permits.push(super::receipt_store::ReceiptRetirePermit::mint_from_t18(
-                                stop_key,
-                                expected,
+                                stop_key, expected,
                             ));
                         }
                     }
@@ -2334,7 +2339,6 @@ impl HostControl {
         self.targets.incarnation_by_sandbox_name()
     }
 
-
     /// Pure snapshot of tracked Sandboxes from T04 target records for off-loop readiness census (O1, H-P2).
     pub fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
         self.targets.readiness_known_sandboxes()
@@ -2440,7 +2444,12 @@ mod tests {
         }
     }
 
-    fn desired_image_build(id: &str, rev: u64, time_limit_secs: u64, want: HostObjectWant) -> HostDesiredSet {
+    fn desired_image_build(
+        id: &str,
+        rev: u64,
+        time_limit_secs: u64,
+        want: HostObjectWant,
+    ) -> HostDesiredSet {
         HostDesiredSet {
             schema_version: 1,
             session: HostSessionRef {
@@ -2532,13 +2541,19 @@ mod tests {
 
         // 2. Unknown object -> ObjectNotFound.
         assert_eq!(
-            ctrl.check_publication_gate(&AttemptKey::new("missing", good_key.attempt_id), clock.now()),
+            ctrl.check_publication_gate(
+                &AttemptKey::new("missing", good_key.attempt_id),
+                clock.now()
+            ),
             Err(PublicationRefusal::ObjectNotFound)
         );
 
         // 3. Mismatched attempt -> AttemptMismatch.
         assert_eq!(
-            ctrl.check_publication_gate(&AttemptKey::new("obj-1", AttemptId::for_test(999)), clock.now()),
+            ctrl.check_publication_gate(
+                &AttemptKey::new("obj-1", AttemptId::for_test(999)),
+                clock.now()
+            ),
             Err(PublicationRefusal::AttemptMismatch)
         );
 
@@ -2607,13 +2622,17 @@ mod tests {
             PublicationDecision::Revoked(PublicationRefusal::ObjectNotFound)
         );
         let mut sbx_desired = desired_sandbox("sbx-1", 2, HostObjectWant::Run);
-        sbx_desired
-            .objects
-            .push(desired_image_build("obj-1", 2, 5, HostObjectWant::Run).objects.remove(0));
+        sbx_desired.objects.push(
+            desired_image_build("obj-1", 2, 5, HostObjectWant::Run)
+                .objects
+                .remove(0),
+        );
         let sbx_actions = ctrl.step(
             ControlEvent::DesiredReceived {
                 desired: sbx_desired.clone(),
-                canonical_bytes: canonical_json_string(&serde_json::to_value(&sbx_desired).unwrap()),
+                canonical_bytes: canonical_json_string(
+                    &serde_json::to_value(&sbx_desired).unwrap(),
+                ),
                 core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
@@ -2729,7 +2748,10 @@ mod tests {
         let spawned_b = exit_actions.iter().any(|a| {
             matches!(a, ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == "obj-b")
         });
-        assert!(!spawned_b, "expired queued obj-b must never start when slot frees");
+        assert!(
+            !spawned_b,
+            "expired queued obj-b must never start when slot frees"
+        );
         let inv_before = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
         let status_b_before = inv_before
             .objects
@@ -2845,7 +2867,11 @@ mod tests {
             },
             clock.now(),
         );
-        assert!(actions.iter().any(|a| matches!(a, ControlAction::SendExchange)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SendExchange))
+        );
         let inv = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
         let ids: Vec<&str> = inv.objects.iter().map(test_status_id).collect();
         assert_eq!(ids, vec!["obj-a-untracked", "obj-z"]);

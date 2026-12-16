@@ -4,9 +4,15 @@
 //! and zero locks. Every transition corresponds to a numbered row (`T01`..`T25`) in
 //! `docs/core/nanohost-object-contract.json`.
 
-use crate::contract::{FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant};
 #[cfg(test)]
-use crate::contract::{CANCEL_JOIN_GRACE_MS, EXCHANGE_INTERVAL_MS, MAX_OBJECTS, OBJECT_SCHEMA_VERSION, canonical_json_string};
+use crate::contract::{
+    CANCEL_JOIN_GRACE_MS, EXCHANGE_INTERVAL_MS, MAX_OBJECTS, OBJECT_SCHEMA_VERSION,
+    canonical_json_string,
+};
+use crate::contract::{
+    FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession,
+    HostObjectAbsenceProof, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,10 +176,12 @@ impl ExactStopProof {
         if obs.get("state").and_then(Value::as_str) != Some("detached") {
             return Err("exact_stop_writer_not_detached");
         }
-        if obs.get("storageRef").and_then(Value::as_str) != Some(spec.storage.storage_ref.as_str()) {
+        if obs.get("storageRef").and_then(Value::as_str) != Some(spec.storage.storage_ref.as_str())
+        {
             return Err("exact_stop_storage_ref_mismatch");
         }
-        if obs.get("scopeDigest").and_then(Value::as_str) != Some(spec.storage.scope_digest.as_str())
+        if obs.get("scopeDigest").and_then(Value::as_str)
+            != Some(spec.storage.scope_digest.as_str())
         {
             return Err("exact_stop_scope_digest_mismatch");
         }
@@ -845,7 +853,10 @@ impl HostKernel {
 
     /// Single-truth publication gate query for `HostControl` (H-P1): returns
     /// `(want, is_cancelling, active_deadline_ms)` directly from kernel state.
-    pub(super) fn object_gate_state(&self, id: &str) -> Option<(HostObjectWant, bool, Option<u64>)> {
+    pub(super) fn object_gate_state(
+        &self,
+        id: &str,
+    ) -> Option<(HostObjectWant, bool, Option<u64>)> {
         let obj = self.objects.get(id)?;
         let (is_cancelling, deadline_ms) = match &obj.phase {
             ObjectPhaseState::Queued { deadline_ms, .. } => (false, Some(*deadline_ms)),
@@ -874,7 +885,10 @@ impl HostKernel {
                 } => (false, Some(*release_deadline_ms)),
                 ReleasingState::ReleaseCleanupPending {
                     grace_deadline_ms, ..
-                } => (grace_deadline_ms.is_some(), Some(state.active_deadline_ms())),
+                } => (
+                    grace_deadline_ms.is_some(),
+                    Some(state.active_deadline_ms()),
+                ),
             },
             _ => (false, None),
         };
@@ -1220,12 +1234,9 @@ impl HostKernel {
                     self.release_standing_pools(&id, &wire_proof);
                     let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.clone());
                     let want_forget = if let Some(obj) = self.objects.get_mut(&id) {
-                        let ok = Self::transition_to_absent(
-                            obj,
-                            wire_proof,
-                            current_epoch.as_deref(),
-                        )
-                        .is_ok();
+                        let ok =
+                            Self::transition_to_absent(obj, wire_proof, current_epoch.as_deref())
+                                .is_ok();
                         if ok {
                             if let SandboxLineage::Admitted {
                                 stop_dispatched, ..
@@ -1312,14 +1323,14 @@ impl HostKernel {
     fn is_current_exec_event(&self, event: &KernelEvent) -> bool {
         match event {
             KernelEvent::ExecutorProgress { id, attempt, .. }
-            | KernelEvent::ExecutorFinished { id, attempt, .. } => self.objects.get(id).is_some_and(
-                |obj| {
+            | KernelEvent::ExecutorFinished { id, attempt, .. } => {
+                self.objects.get(id).is_some_and(|obj| {
                     matches!(
                         Self::verify_matching_exec(obj, *attempt),
                         Some(MatchedExec::Attempt | MatchedExec::Release)
                     )
-                },
-            ),
+                })
+            }
             KernelEvent::ExecutorRunning { id, attempt, .. } => {
                 self.objects.get(id).is_some_and(|obj| {
                     obj.kind == HostObjectKind::Sandbox
@@ -1819,7 +1830,8 @@ impl HostKernel {
                 if let Some(obj) = self.objects.get_mut(&id) {
                     let wire_attempt = obj.phase.wire_attempt();
                     let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
-                        now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
+                        now_ms
+                            .saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
                     });
                     obj.phase = ObjectPhaseState::Releasing {
                         attempt: wire_attempt,
@@ -1866,8 +1878,11 @@ impl HostKernel {
                             .map_or(base_budget_ms, |core| base_budget_ms.min(core));
                         let deadline_ms = now_ms.saturating_add(effective_ms);
                         let (phase, lineage) = if entry.kind == HostObjectKind::Sandbox {
-                            match self.bind_sandbox_request_ids(&entry.id, &entry.spec, receipt_index)
-                            {
+                            match self.bind_sandbox_request_ids(
+                                &entry.id,
+                                &entry.spec,
+                                receipt_index,
+                            ) {
                                 BindRequestIdsOutcome::Bound(lineage) => (
                                     ObjectPhaseState::Queued {
                                         waits_for: Vec::new(),
@@ -1985,9 +2000,11 @@ impl HostKernel {
                     existing.want = entry.want;
                     if prev_want == HostObjectWant::Run && entry.want >= HostObjectWant::Absent {
                         // H-P1 / Delta 1 D5: anchor ONE release deadline at the first valid withdrawal.
-                        existing
-                            .release_deadline_ms
-                            .get_or_insert_with(|| now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS));
+                        existing.release_deadline_ms.get_or_insert_with(|| {
+                            now_ms.saturating_add(
+                                crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                            )
+                        });
                         withdrawn_ids.push(entry.id.clone());
                     }
                     match entry.want {
@@ -2080,8 +2097,9 @@ impl HostKernel {
                     ) => {
                         // I7 / OQ-5: preserve an already-armed T12 cancel grace deadline.
                         let emit_cancel = cancelling_grace_ms.is_none();
-                        let grace_deadline_ms = cancelling_grace_ms
-                            .unwrap_or_else(|| now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                        let grace_deadline_ms = cancelling_grace_ms.unwrap_or_else(|| {
+                            now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS)
+                        });
                         WithdrawalPlan::CancelAttempt {
                             kind,
                             attempt: *attempt,
@@ -2267,16 +2285,17 @@ impl HostKernel {
             }
             // H-P1 / Delta 1 D5: preserve the release deadline anchored at first withdrawal
             // across T13/T19/T22; never restart a fresh 120s window on late Create exit.
-            let release_deadline_ms = *obj
-                .release_deadline_ms
-                .get_or_insert_with(|| now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS));
+            let release_deadline_ms = *obj.release_deadline_ms.get_or_insert_with(|| {
+                now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
+            });
             if now_ms >= release_deadline_ms {
                 obj.phase = ObjectPhaseState::Releasing {
                     attempt,
                     step: "release_deadline_exceeded".to_string(),
                     started_at_ms: now_ms,
                     state: ReleasingState::StopQueuedExpired {
-                        grace_deadline_ms: now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+                        grace_deadline_ms: now_ms
+                            .saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
                         unjoined: false,
                     },
                 };
@@ -2317,7 +2336,8 @@ impl HostKernel {
                     stop_dispatched,
                 } if create_dispatched || stop_dispatched => {
                     if create_dispatched {
-                        if let Some(owner) = self.request_id_owners.get_mut(&bound.create_request_id)
+                        if let Some(owner) =
+                            self.request_id_owners.get_mut(&bound.create_request_id)
                         {
                             owner.retiring = true;
                         }
@@ -2325,7 +2345,8 @@ impl HostKernel {
                         self.request_id_owners.remove(&bound.create_request_id);
                     }
                     if stop_dispatched {
-                        if let Some(owner) = self.request_id_owners.get_mut(&bound.delete_request_id)
+                        if let Some(owner) =
+                            self.request_id_owners.get_mut(&bound.delete_request_id)
                         {
                             owner.retiring = true;
                         }
@@ -2467,7 +2488,13 @@ impl HostKernel {
                     if kind == HostObjectKind::Sandbox {
                         // I3: ANY Sandbox primary completion (including Failed { residue: None })
                         // unconditionally enqueues Stop with the anchored withdrawal deadline.
-                        self.enqueue_sandbox_stop(id, wire_attempt, now_ms, "stop_sandbox", actions);
+                        self.enqueue_sandbox_stop(
+                            id,
+                            wire_attempt,
+                            now_ms,
+                            "stop_sandbox",
+                            actions,
+                        );
                         return;
                     }
                     // Run-to-completion kinds have no .release executor (OQ-3, OQ-6).
@@ -2608,11 +2635,12 @@ impl HostKernel {
                         }
                         if receipt_index.requires_release_handoff() {
                             let release_deadline_ms = if let Some(obj) = self.objects.get_mut(id) {
-                                let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
-                                    now_ms.saturating_add(
-                                        crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
-                                    )
-                                });
+                                let release_deadline_ms =
+                                    obj.release_deadline_ms.unwrap_or_else(|| {
+                                        now_ms.saturating_add(
+                                            crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                        )
+                                    });
                                 obj.phase = ObjectPhaseState::Releasing {
                                     attempt: wire_attempt,
                                     step: "release_cleanup".to_owned(),
@@ -2640,15 +2668,10 @@ impl HostKernel {
                         let wire_proof = proof.into_wire_proof();
                         // T20 (I1, I2): sole path releasing Sandbox standing_pools.
                         self.release_standing_pools(id, &wire_proof);
-                        let current_epoch =
-                            self.session.as_ref().map(|s| s.physical_epoch.clone());
+                        let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.clone());
                         if let Some(obj) = self.objects.get_mut(id)
-                            && Self::transition_to_absent(
-                                obj,
-                                wire_proof,
-                                current_epoch.as_deref(),
-                            )
-                            .is_ok()
+                            && Self::transition_to_absent(obj, wire_proof, current_epoch.as_deref())
+                                .is_ok()
                         {
                             self.dirty = true;
                         }
@@ -2809,7 +2832,8 @@ impl HostKernel {
                 } = &mut obj.phase
                 && cancelling_grace_ms.is_none()
             {
-                *cancelling_grace_ms = Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                *cancelling_grace_ms =
+                    Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
                 *step = "deadline_exceeded".to_string();
                 actions.push(KernelAction::CancelAttempt { id, kind });
                 self.dirty = true;
@@ -2821,7 +2845,8 @@ impl HostKernel {
             if let Some(obj) = self.objects.get_mut(&id)
                 && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
             {
-                let grace_deadline_ms = now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                let grace_deadline_ms =
+                    now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
                 *step = "release_deadline_exceeded".to_string();
                 *state = ReleasingState::CancellingStopRunning {
                     exec_id,
@@ -2840,7 +2865,8 @@ impl HostKernel {
             {
                 *step = "release_deadline_exceeded".to_string();
                 *state = ReleasingState::StopQueuedExpired {
-                    grace_deadline_ms: now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+                    grace_deadline_ms: now_ms
+                        .saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
                     unjoined: false,
                 };
                 self.pending_expired_queued_stops
@@ -2956,8 +2982,8 @@ impl HostKernel {
             {
                 continue;
             }
-            let Some((storage_ref, scope_digest, attachment_generation)) =
-                receipt_index.settled_stop_evidence(
+            let Some((storage_ref, scope_digest, attachment_generation)) = receipt_index
+                .settled_stop_evidence(
                     &spec.delete_request_id,
                     &spec.sandbox_id,
                     &spec.incarnation_id,
@@ -4148,9 +4174,11 @@ mod tests {
         );
         assert!(contract["bounds"].get("ownerReviewMaxIntervalMs").is_none());
         let transitions = contract["transitions"].as_array().unwrap();
-        assert!(!transitions
-            .iter()
-            .any(|row| row["event"] == "tick_owner_review_missed"));
+        assert!(
+            !transitions
+                .iter()
+                .any(|row| row["event"] == "tick_owner_review_missed")
+        );
         let t24 = transitions
             .iter()
             .find(|row| row["id"] == "T24")
@@ -4260,15 +4288,19 @@ mod tests {
             ),
             100,
         );
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-1")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-1"))
+        );
 
         // Revision 2 omits both; img-1 stays Attempting (R6), img-2 stays Queued with start revoked (T06).
         let actions = kernel.decide(desired_event(2, vec![]), 200);
-        assert!(!actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::CancelAttempt { .. })));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::CancelAttempt { .. }))
+        );
 
         // Finishing img-1 does NOT start omitted img-2!
         let after = kernel.decide(
@@ -4281,9 +4313,11 @@ mod tests {
             },
             300,
         );
-        assert!(!after
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-2")));
+        assert!(
+            !after
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-2"))
+        );
     }
 
     #[test]
@@ -4329,9 +4363,11 @@ mod tests {
             },
             200,
         );
-        assert!(after
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+        assert!(
+            after
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2"))
+        );
     }
 
     #[test]
@@ -4406,9 +4442,11 @@ mod tests {
         let mut t = 2_000;
         while t < 60_000 {
             let actions = kernel.decide(KernelEvent::Tick, t);
-            assert!(!actions
-                .iter()
-                .any(|a| matches!(a, KernelAction::EndGeneration { .. })));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, KernelAction::EndGeneration { .. }))
+            );
             t += 2_000;
         }
         let actions = kernel.decide(KernelEvent::Tick, 60_000);
@@ -4436,8 +4474,8 @@ mod tests {
             [KernelAction::SendExchange]
         );
         kernel.note_exchange_sent(75_001);
-        let objects = ["insp-1", "a", "b", "c", "d"]
-            .map(|id| image_inspect_obj(id, HostObjectWant::Run));
+        let objects =
+            ["insp-1", "a", "b", "c", "d"].map(|id| image_inspect_obj(id, HostObjectWant::Run));
         let next = successor_snapshot(TEST_EPOCH, 2, objects.to_vec());
         assert_eq!(starts(&kernel.decide(next, 75_002)), ["a", "b", "c"]);
         let joined = KernelEvent::ExecutorFinished {
@@ -4562,9 +4600,11 @@ mod tests {
             },
             250,
         );
-        assert!(!finished
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+        assert!(
+            !finished
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2"))
+        );
 
         let desired = HostDesiredSet {
             schema_version: OBJECT_SCHEMA_VERSION,
@@ -4586,9 +4626,11 @@ mod tests {
             },
             300,
         );
-        assert!(after_desired
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+        assert!(
+            after_desired
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2"))
+        );
     }
 
     fn sandbox_obj(id: &str, storage_ref: &str, want: HostObjectWant) -> HostDesiredObject {
@@ -4671,9 +4713,11 @@ mod tests {
         );
         // R6: Omission NEVER releases a running Sandbox.
         let omitted = kernel.decide(desired_event(2, vec![]), 40);
-        assert!(!omitted
-            .iter()
-            .any(|a| matches!(a, KernelAction::StopObject { .. })));
+        assert!(
+            !omitted
+                .iter()
+                .any(|a| matches!(a, KernelAction::StopObject { .. }))
+        );
         let inv = kernel.snapshot_inventory(40).unwrap();
         assert!(matches!(inv.objects[0], HostObjectStatus::Running { .. }));
 
@@ -4746,12 +4790,16 @@ mod tests {
             ),
             10,
         );
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-slow")));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_2")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-slow"))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_2"))
+        );
 
         // If bridge_open fails leaving residue=Present, want=Absent must run StopObject.
         kernel.decide(
@@ -4776,9 +4824,11 @@ mod tests {
             ),
             30,
         );
-        assert!(stop_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_2")));
+        assert!(
+            stop_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_2"))
+        );
     }
 
     fn storage_obj(
@@ -4815,16 +4865,22 @@ mod tests {
             10,
         );
         // Sandbox and read-only storage.inspect both start immediately (R7).
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_vol")));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "inspect-1")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_vol"))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "inspect-1"))
+        );
         // storage.purge must wait for vol:wst_shared.
-        assert!(!actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1"))
+        );
 
         // Complete storage.inspect and forget it while Sandbox is still running.
         kernel.decide(
@@ -4859,9 +4915,11 @@ mod tests {
             25,
         );
         let stop_id = stop_exec_id(&stop_actions, "sbxi_vol");
-        assert!(!stop_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+        assert!(
+            !stop_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1"))
+        );
 
         // Once Sandbox reaches Absent(ExactStop), vol:wst_shared is released and purge-1 starts immediately.
         let after_stop = kernel.decide(
@@ -4886,9 +4944,11 @@ mod tests {
             },
             30,
         );
-        assert!(after_stop
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+        assert!(
+            after_stop
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1"))
+        );
 
         // Complete purge-1 and forget both objects.
         kernel.decide(
@@ -4917,21 +4977,22 @@ mod tests {
     #[test]
     fn transfer_pool_caps_and_per_sandbox_io_isolation() {
         let mut kernel = connected_kernel(0);
-        let transfer_export = |id: &str, incarnation: &str, want: HostObjectWant| HostDesiredObject {
-            id: id.to_string(),
-            kind: HostObjectKind::Transfer,
-            want,
-            spec: serde_json::json!({
-                "operation": "export",
-                "incarnationId": incarnation,
-                "sandboxId": incarnation,
-                "slot": "session",
-                "relativePath": "events.jsonl",
-                "presence": "required",
-                "purpose": "terminal",
-                "maxByteLength": 65536
-            }),
-        };
+        let transfer_export =
+            |id: &str, incarnation: &str, want: HostObjectWant| HostDesiredObject {
+                id: id.to_string(),
+                kind: HostObjectKind::Transfer,
+                want,
+                spec: serde_json::json!({
+                    "operation": "export",
+                    "incarnationId": incarnation,
+                    "sandboxId": incarnation,
+                    "slot": "session",
+                    "relativePath": "events.jsonl",
+                    "presence": "required",
+                    "purpose": "terminal",
+                    "maxByteLength": 65536
+                }),
+            };
 
         // 1. Two transfers on the SAME Sandbox serialize on sandbox-io:<incarnation>;
         //    a transfer on a DIFFERENT Sandbox proceeds concurrently up to exec:transfer cap 2;
@@ -4986,12 +5047,16 @@ mod tests {
             },
             20,
         );
-        assert!(next_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-a2")));
-        assert!(!next_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1")));
+        assert!(
+            next_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-a2"))
+        );
+        assert!(
+            !next_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1"))
+        );
 
         // 3. Finishing tr-b1 frees the second exec:transfer slot -> tr-c1 starts.
         let third_actions = kernel.decide(
@@ -5004,9 +5069,11 @@ mod tests {
             },
             25,
         );
-        assert!(third_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1")));
+        assert!(
+            third_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1"))
+        );
     }
 
     #[test]
@@ -5045,12 +5112,16 @@ mod tests {
                 _ => None,
             })
             .expect("sbxi_a started");
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-b")));
-        assert!(!actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-a")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-b"))
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-a"))
+        );
         let inv = kernel.snapshot_inventory(10).unwrap();
         assert!(inv.objects.iter().any(|o| matches!(
             o,
@@ -5083,12 +5154,16 @@ mod tests {
             desired_event(2, vec![sandbox_a_absent, tr_a, tr_b, sandbox_c]),
             30,
         );
-        assert!(!withdraw_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a")));
-        assert!(withdraw_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_c")));
+        assert!(
+            !withdraw_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a"))
+        );
+        assert!(
+            withdraw_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_c"))
+        );
 
         // 4. Once tr-a actually exits, sandbox-io:sbxi_a frees -> sbxi_a StopObject dispatches immediately.
         let stop_actions = kernel.decide(
@@ -5101,9 +5176,11 @@ mod tests {
             },
             40,
         );
-        assert!(stop_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a")));
+        assert!(
+            stop_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a"))
+        );
     }
 
     #[test]
@@ -5141,7 +5218,10 @@ mod tests {
         };
         // Two concurrent inspects on vol-1 can share the reader token, while purge waits.
         let actions = kernel.decide(
-            desired_event(1, vec![inspect_a.clone(), inspect_b.clone(), purge_1.clone()]),
+            desired_event(
+                1,
+                vec![inspect_a.clone(), inspect_b.clone(), purge_1.clone()],
+            ),
             10,
         );
         let started: Vec<&str> = actions
@@ -5181,9 +5261,11 @@ mod tests {
             },
             20,
         );
-        assert!(!after_a
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+        assert!(
+            !after_a
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1"))
+        );
         // Finishing inspect-b releases vol-read:vol-1 -> purge dispatches immediately.
         let after_b = kernel.decide(
             KernelEvent::ExecutorFinished {
@@ -5195,9 +5277,11 @@ mod tests {
             },
             30,
         );
-        assert!(after_b
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+        assert!(
+            after_b
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1"))
+        );
     }
 
     #[test]
@@ -5259,9 +5343,17 @@ mod tests {
         }
         // Tick at t=2100 expires img-b via T24 without ever starting it; img-c stays Queued.
         let tick_actions = kernel.decide(KernelEvent::Tick, 2_100);
-        assert!(tick_actions.iter().any(|a| matches!(a, KernelAction::SendExchange)));
+        assert!(
+            tick_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::SendExchange))
+        );
         let inv = kernel.snapshot_inventory(2_100).unwrap();
-        let status_b = inv.objects.iter().find(|s| status_id(s) == "img-b").unwrap();
+        let status_b = inv
+            .objects
+            .iter()
+            .find(|s| status_id(s) == "img-b")
+            .unwrap();
         assert!(matches!(
             status_b,
             HostObjectStatus::Failed {
@@ -5309,7 +5401,11 @@ mod tests {
                 .any(|a| matches!(a, KernelAction::SendExchange))
         );
         let inv2 = kernel.snapshot_inventory(5_000).unwrap();
-        let status_c = inv2.objects.iter().find(|s| status_id(s) == "img-c").unwrap();
+        let status_c = inv2
+            .objects
+            .iter()
+            .find(|s| status_id(s) == "img-c")
+            .unwrap();
         assert!(matches!(
             status_c,
             HostObjectStatus::Failed {
@@ -5386,10 +5482,7 @@ mod tests {
         let withdraw_actions = kernel.decide(
             desired_event(
                 2,
-                vec![
-                    sbx_1,
-                    sandbox_obj("sbx-2", "vol-2", HostObjectWant::Absent),
-                ],
+                vec![sbx_1, sandbox_obj("sbx-2", "vol-2", HostObjectWant::Absent)],
             ),
             300_100,
         );
@@ -5413,7 +5506,8 @@ mod tests {
     fn t26_prior_epoch_omission_releases_claims_while_same_epoch_unknown_stays() {
         let mut kernel = connected_kernel(1);
         let mut prior = sandbox_obj("sbx-prior", "vol-shared", HostObjectWant::Run);
-        prior.spec["originPhysicalEpoch"] = serde_json::json!("hepoch_00000000-0000-7000-8000-000000000000");
+        prior.spec["originPhysicalEpoch"] =
+            serde_json::json!("hepoch_00000000-0000-7000-8000-000000000000");
         let start_actions = kernel.decide(desired_event(1, vec![prior.clone()]), 10);
         let exec = start_exec_id(&start_actions, "sbx-prior");
         let _ = kernel.decide(
@@ -5484,7 +5578,10 @@ mod tests {
             60,
         );
         let same_omit = kernel.decide(
-            desired_event(4, vec![sandbox_obj("sbx-other", "vol-shared", HostObjectWant::Run)]),
+            desired_event(
+                4,
+                vec![sandbox_obj("sbx-other", "vol-shared", HostObjectWant::Run)],
+            ),
             70,
         );
         assert!(

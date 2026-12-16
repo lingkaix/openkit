@@ -55,14 +55,10 @@ pub(crate) async fn collect_transport(
         assert_eq!(request.method(), Method::POST);
         if request.uri().path() == "/api/nanohost/transport/objects/bytes/collect-checks" {
             let mut body = request.into_body();
-            let bytes = read_session_fixture_body(
-                &mut connection,
-                &mut body,
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let bytes = read_session_fixture_body(&mut connection, &mut body, false)
+                .await
+                .unwrap()
+                .unwrap();
             let request_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let id = request_body["objectId"].as_str().unwrap();
             assert_eq!(request_body, serde_json::json!({"objectId":id}));

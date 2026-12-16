@@ -1,10 +1,10 @@
 //! Initial TLS failure evidence through the production session loop.
 
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::{
     CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
     write_credential_slot,
 };
-use crate::epoch_runtime::EpochCoordinator;
 use crate::session::{
     OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
 };

@@ -3,6 +3,8 @@
 // Owner of cgroup freeze/kill writes and stop verification clocks.
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(test)]
+use std::time::Instant;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -12,13 +14,13 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-#[cfg(test)]
-use std::time::Instant;
 
 use super::docker_ingress::container_id;
-use super::source_projection::{CGROUP_ROOT, ContainerState, daemon_client, daemon_inventory, inspect_container};
 #[cfg(test)]
 use super::source_projection::observe_readiness_containers;
+use super::source_projection::{
+    CGROUP_ROOT, ContainerState, daemon_client, daemon_inventory, inspect_container,
+};
 
 /// Single process-wide `StopVerifierMintKey` installed by root from `HostControl` and owned
 /// exclusively by `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
@@ -165,8 +167,7 @@ impl StopContainers {
                 }
                 if current.running_pid() == Some(pid)
                     && let Some((process, membership, group)) = observation
-                    && super::fault::read_process_cgroup(&process).as_ref()
-                        == Some(&membership)
+                    && super::fault::read_process_cgroup(&process).as_ref() == Some(&membership)
                 {
                     return Ok(Some(group));
                 }
@@ -239,10 +240,7 @@ impl StopContainers {
 
     /// Joins the original tasks and clears the freezer, checking `ExecCtx` before each control write (D5, A3).
     #[allow(dead_code)]
-    pub fn kill_join_with_ctx(
-        &self,
-        ctx: &crate::exec_core::ExecCtx,
-    ) -> Result<(), &'static str> {
+    pub fn kill_join_with_ctx(&self, ctx: &crate::exec_core::ExecCtx) -> Result<(), &'static str> {
         for group in &self.groups {
             ctx.check()
                 .map_err(|_| "Sandbox cgroup kill aborted before control write")?;
@@ -262,12 +260,9 @@ impl StopContainers {
                     ctx.check()
                         .map_err(|_| "Sandbox cgroup unfreeze aborted before control write")?;
                     write_control(group, &self.cgroup_root, "cgroup.freeze", b"0")?;
-                    wait_state_with_ctx(
-                        group,
-                        &self.cgroup_root,
-                        ctx,
-                        |(populated, frozen)| !populated && !frozen,
-                    )?;
+                    wait_state_with_ctx(group, &self.cgroup_root, ctx, |(populated, frozen)| {
+                        !populated && !frozen
+                    })?;
                 }
             }
         }
@@ -370,8 +365,14 @@ impl StopContainers {
                         None => return Ok(false),
                         Some(state) if state.inactive() => return Ok(true),
                         Some(_) => {
-                            if deadline.sleep_bounded(Duration::from_millis(100)).await.is_err() {
-                                return Err("exact Docker exit not observed by the original Stop allowance");
+                            if deadline
+                                .sleep_bounded(Duration::from_millis(100))
+                                .await
+                                .is_err()
+                            {
+                                return Err(
+                                    "exact Docker exit not observed by the original Stop allowance",
+                                );
                             }
                         }
                     }
@@ -665,7 +666,10 @@ mod tests {
                 "State": {"Pid": 0, "Status": "exited"}
             });
             let inspect_path = format!("/containers/{CONTAINER}/json");
-            for (route, body) in [("/containers/json?all=1", listing), (&inspect_path, inspect)] {
+            for (route, body) in [
+                ("/containers/json?all=1", listing),
+                (&inspect_path, inspect),
+            ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") && request.len() < 4096 {
@@ -685,7 +689,10 @@ mod tests {
         peer.await.unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
-        assert_eq!(observed.err(), Some("Sandbox Docker census cannot attribute a container"));
+        assert_eq!(
+            observed.err(),
+            Some("Sandbox Docker census cannot attribute a container")
+        );
     }
 
     #[tokio::test]

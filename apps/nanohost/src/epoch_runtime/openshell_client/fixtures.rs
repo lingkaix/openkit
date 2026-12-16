@@ -15,11 +15,11 @@ use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope}
 use crate::exec_core::{EpochCancelToken, ExecDeadline, OwnerBudget, SystemClock};
 
 use super::{
-    BRIDGE_REESTABLISH_HARD_BOUND, ExecSandboxInteractiveResult, HarnessTaskHandles,
-    IncarnationCreate, IncarnationCreateFailure, LifecycleEffectError, LifecycleEffectRequest,
-    LifecycleEffectResult, NanoHostOpenShellClient, OpenSandboxBridge, OuterRouteProjection,
-    ProviderInventory, StorageMount, WatchedTask, WorkerBootstrapCompletion,
-    WorkerBootstrapMonitor, WorkerBootstrapRequest, Absent, EpochFault,
+    Absent, BRIDGE_REESTABLISH_HARD_BOUND, EpochFault, ExecSandboxInteractiveResult,
+    HarnessTaskHandles, IncarnationCreate, IncarnationCreateFailure, LifecycleEffectError,
+    LifecycleEffectRequest, LifecycleEffectResult, NanoHostOpenShellClient, OpenSandboxBridge,
+    OuterRouteProjection, ProviderInventory, StorageMount, WatchedTask, WorkerBootstrapCompletion,
+    WorkerBootstrapMonitor, WorkerBootstrapRequest,
 };
 
 impl WorkerBootstrapMonitor {
@@ -72,7 +72,11 @@ impl NanoHostOpenShellClient {
             .await
     }
 
-    pub(crate) async fn wait_deleted(&self, name: &str, timeout: Duration) -> Result<(), EpochFault> {
+    pub(crate) async fn wait_deleted(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(), EpochFault> {
         self.wait_deleted_inner(name, timeout).await
     }
 
@@ -285,9 +289,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Observes real Create dispatches, including refused provider calls.
-    pub fn fixture_track_create_dispatch(
-        &mut self,
-    ) -> mpsc::UnboundedReceiver<String> {
+    pub fn fixture_track_create_dispatch(&mut self) -> mpsc::UnboundedReceiver<String> {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.fixture_create_dispatch = Some(sender);
         receiver
