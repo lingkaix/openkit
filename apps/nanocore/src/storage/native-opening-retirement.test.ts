@@ -961,7 +961,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
   const { grant } = lease;
   const physicalAt = new Date(Date.parse(attempt.createdAt) + 3_000).toISOString();
   const fenceRef = `worker-backend:${attempt.attemptId}:${physicalAt}`;
-  const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
+  const [materialize, terminal, release] = await prepareWorkerTurnJournalIntents(
     workspace,
     pkg,
     attempt,

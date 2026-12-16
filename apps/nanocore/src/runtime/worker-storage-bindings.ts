@@ -2,6 +2,7 @@ import { lstat } from 'node:fs/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   ControlStoreWorkerError,
@@ -18,6 +19,7 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
   prepareWorkerStorageContributor,
+  resolveWorkerStorageWorkSlotRef,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
@@ -36,6 +38,8 @@ type WorkerStorageAttachmentCommand = Extract<
 
 /** The owner evaluates the local guard just before posting the closed Native CAS command. */
 export type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
+
+type StorageAudience = CoreWriteReadQueryMap['nanohost.core-workspace-storage-audience']['result'];
 
 export interface WorkerStorageAttachmentPrecondition {
   readonly expectedAttemptOperationId?: string | undefined;
@@ -56,11 +60,13 @@ export interface WorkerStorageAttachmentPrecondition {
   readonly expectedAttachmentGeneration?: number | undefined;
   readonly expectedSandboxBindingRef?: string | undefined;
   readonly expectedContributors?:
-    | readonly {
-        readonly workspaceId: string;
-        readonly responsibleUserId: string;
-        readonly threadId: string;
-      }[]
+    | {
+        readonly contributors: readonly Pick<
+          WorkerStorageContributor,
+          'contributorRef' | 'workspaceId' | 'responsibleUserId' | 'threadId'
+        >[];
+        readonly proof: StorageAudience['proof'];
+      }
     | undefined;
 }
 
@@ -151,17 +157,40 @@ async function bindingWriter(coreDb: CoreDb) {
   return { client, database };
 }
 
-/** Main submits one ordered batch. The Native writer receives the checked prefix and unchanged CAS. */
+/** The Native writer rechecks the ordered contributor prefix and audience proof with the binding revision. */
 export type WorkerStorageAudienceSelection = Omit<
   WorkerStorageSelectionInput,
   'authorizeContributor'
 > & {
   readonly authorizeContributors: (
     contributors: readonly WorkerStorageContributor[]
-  ) => Promise<readonly string[]>;
+  ) => Promise<StorageAudience>;
 };
 
-/** Freezes only the exact contributor identities admitted by the existing current-authority callback. */
+/** Reuse requires authorization for the complete ordered set, including earlier contributors. */
+export async function allowsWorkerStorageAudience(
+  binding: WorkerStorageBinding,
+  select: WorkerStorageAudienceSelection['authorizeContributors']
+) {
+  const { authorizedContributorRefs } = await select(binding.contributors);
+  return binding.contributors.every(
+    (contributor, index) => authorizedContributorRefs[index] === contributor.contributorRef
+  );
+}
+
+/** An explicit reattachment to a different slot needs a new Sandbox, not a warm member. */
+export function selectsResidentWorkerStorageSlot(
+  binding: WorkerStorageBinding,
+  selection: Parameters<typeof resolveWorkerStorageWorkSlotRef>[1]
+): boolean {
+  const { responsibleUserId, threadId } = selection;
+  return (
+    resolveWorkerStorageWorkSlotRef(binding, selection) ===
+    resolveWorkerStorageWorkSlotRef(binding, { responsibleUserId, threadId })
+  );
+}
+
+/** Keep the selection and its consulted facts together through attachment admission. */
 async function admittedSelection<
   T extends Omit<WorkerStorageAudienceSelection, 'storageRef' | 'expectedRevision'> & {
     readonly reuseWorkSlotRef?: string;
@@ -177,10 +206,11 @@ async function admittedSelection<
 ) {
   const proposed = prepareWorkerStorageContributor(binding, input, now, generation);
   const contributors = [...binding.contributors, proposed];
-  const authorizedContributorRefs = [...(await input.authorizeContributors(contributors))];
+  const { authorizedContributorRefs, proof } = await input.authorizeContributors(contributors);
   const { authorizeContributors: _callback, ...facts } = input;
   return {
     contributors,
+    proof,
     input: {
       ...facts,
       now,
@@ -205,8 +235,9 @@ async function prepareAttachmentPublisher(
   const { target, attemptId, expectedAttempt } = admitted;
   return async (
     input: WorkerStorageAttachmentCommand,
-    prior?: WorkerStorageBinding | null,
-    contributors: readonly WorkerStorageContributor[] = []
+    prior: WorkerStorageBinding | null | undefined,
+    contributors: readonly WorkerStorageContributor[],
+    proof: StorageAudience['proof']
   ) => {
     if (
       ('runtimeTargetId' in input && input.runtimeTargetId !== target.targetId) ||
@@ -232,11 +263,15 @@ async function prepareAttachmentPublisher(
           physicalEpoch: target.physicalEpoch,
         },
         expectedPriorRevision: prior ? prior.revision : null,
-        expectedContributors: contributors.map((contributor) => ({
-          workspaceId: contributor.workspaceId,
-          responsibleUserId: contributor.responsibleUserId,
-          threadId: contributor.threadId,
-        })),
+        expectedContributors: {
+          proof,
+          contributors: contributors.map((contributor) => ({
+            contributorRef: contributor.contributorRef,
+            workspaceId: contributor.workspaceId,
+            responsibleUserId: contributor.responsibleUserId,
+            threadId: contributor.threadId,
+          })),
+        },
       },
     });
   };
@@ -373,7 +408,8 @@ export async function createAndReserveWorkerStorageAttachment(
       return publish(
         { ...admitted.input, storageRef, expectedRevision: 1, kind: 'create-and-reserve' },
         null,
-        admitted.contributors
+        admitted.contributors,
+        admitted.proof
       );
     },
     {
@@ -415,7 +451,8 @@ export async function reserveWorkerStorageAttachment(
       return publish(
         { ...admitted.input, kind: 'reserve-existing' },
         binding,
-        admitted.contributors
+        admitted.contributors,
+        admitted.proof
       );
     },
     {
@@ -438,7 +475,12 @@ export async function admitWorkerStorageContributor(
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = new Date().toISOString();
   const admitted = await admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
-  return publish({ ...admitted.input, kind: 'admit-contributor' }, binding, admitted.contributors);
+  return publish(
+    { ...admitted.input, kind: 'admit-contributor' },
+    binding,
+    admitted.contributors,
+    admitted.proof
+  );
 }
 
 /** Publishes the existing exact activateWorkerStorageAttachment transition after its covering FULL acknowledgement. */
@@ -468,7 +510,8 @@ export async function activateWorkerStorageAttachment(
       kind: 'activate',
     },
     prior,
-    prior?.contributors
+    prior?.contributors ?? [],
+    null
   );
 }
 

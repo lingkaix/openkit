@@ -5,12 +5,32 @@ import { parseRecordEnvelope, RecordEnvelopeSchema } from '@openkit/config-schem
 import { compareCodeUnits, KnowledgeSourceIdSchema, UserIdSchema } from '@openkit/protocol';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import { z } from 'zod';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';
+import type { userProductQueries } from '../storage/user-memory-records.js';
 import {
   appendCanonicalTextFile,
   readCanonicalJsonLines,
 } from '../storage/workspace-file-records.js';
 import { NotebookError, validateNotebookFiles } from './notebook.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
+
+/** Reads only an admitted physical User owner's named evidence, never a live connection. */
+export async function readMemorySnapshot<Name extends keyof typeof userProductQueries>(
+  dataRoot: string,
+  userId: string,
+  name: Name,
+  params: Readonly<CoreWriteReadQueryMap[Name]['params']>
+): Promise<CoreWriteReadQueryMap[Name]['result']> {
+  const result = await getControlStoreWorkerClient().readUserSnapshot(
+    dataRoot,
+    userId,
+    name,
+    params
+  );
+  if (result.state !== 'ready') throw new NotebookError('recovery_required');
+  return result.value;
+}
 
 const REQUIRED_FEATURES = ['openkit.memory-suppression.v1'] as const;
 /** Minimal complete Source-version identity; citation parsing remains with the existing OKF resolver. */

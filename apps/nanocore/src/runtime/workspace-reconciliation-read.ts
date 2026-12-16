@@ -57,7 +57,7 @@ export function matchesCompletedWorkspaceCaptureRecovery(
   record: WorkspaceReconciliationRecord,
   anchor: WorkspaceCaptureGateAnchor,
   identity: WorkspaceCollectionIdentity,
-  receipt: NonNullable<ReturnType<typeof readWorkspaceCollection>>
+  receipt: Pick<NonNullable<ReturnType<typeof readWorkspaceCollection>>, 'result'>
 ): boolean {
   const summary = record.backendHandleSummary;
   return (
@@ -75,7 +75,7 @@ export function matchesCompletedWorkspaceCaptureRecovery(
     summary.sandboxBindingRef === anchor.sandboxBindingRef &&
     isDeepStrictEqual(WorkspaceCollectionIdentitySchema.parse(summary.identity), identity) &&
     (summary.candidateDigest === null ||
-      (!!receipt.candidate && summary.candidateDigest === receipt.result.sha256))
+      (receipt.result.outcome === 'candidate' && summary.candidateDigest === receipt.result.sha256))
   );
 }
 

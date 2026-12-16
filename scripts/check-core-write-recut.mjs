@@ -569,68 +569,47 @@ function guardedForget(node) {
   const choice = node.initializer;
   if (
     !ts.isConditionalExpression(choice) ||
-    choice.condition.getText() !== 'forgettable' ||
-    choice.whenTrue.text !== 'forget'
+    choice.whenTrue.text !== 'forget' ||
+    choice.whenFalse.getText() !== 'existing.want'
   )
     return false;
   const block = inside(node, ts.isBlock);
-  const gate = block?.statements
-    .flatMap((s) => (ts.isVariableStatement(s) ? [...s.declarationList.declarations] : []))
-    .find((d) => d.pos < node.pos && d.name.getText() === 'forgettable')?.initializer;
-  if (
-    !gate ||
-    !isCallTo(gate, 'canDischargeToForget') ||
-    gate.arguments.length !== 1 ||
-    !ts.isObjectLiteralExpression(gate.arguments[0])
-  )
-    return false;
-  const fields = new Map(
-    gate.arguments[0].properties.map((p) => [
-      p.name?.text,
-      p.initializer?.getText() ?? p.name?.text,
-    ])
-  );
-  if (
-    fields.get('want') !== 'existing.want' ||
-    !['existing.obligations', 'nextObligations', 'allObligations'].includes(
-      fields.get('obligations')
-    )
-  )
-    return false;
-  const pending = fields.get('hasPendingHandoff');
-  const release = fields.get('releaseProofVerified');
+  const prior = block
+    .getText()
+    .slice(0, node.getStart() - block.getStart())
+    .replace(/\s+/g, ' ');
   if (withinFunction(node, 'decideCompleteHandoff')) {
-    const scope = block.getText();
     return (
-      pending === 'remainingOtherPending' &&
-      release === 'releaseProofVerified' &&
-      scope.includes('state.pendingOutbox.some(') &&
-      scope.includes("existing.lastStatus.phase === 'absent'") &&
-      scope.includes('existing.meta.retainedExactStopProof !== null')
+      choice.condition.getText() === 'forgettable' &&
+      prior.includes(
+        "state.pendingOutbox.some( (row) => row.objectId === existing.objectId && row.handoffId !== event.handoffId && row.state === 'pending' )"
+      ) &&
+      prior.includes(
+        'const forgettable = canDischargeToForget(completedRecord, remainingOtherPending, false);'
+      )
     );
   }
-  if (!withinFunction(node, 'decideApplySync')) return false;
-  const phase = (value) =>
-    inside(
-      node,
-      (n) => ts.isIfStatement(n) && n.expression.getText() === `status.phase === '${value}'`
+  if (
+    !withinFunction(node, 'decideApplySync') ||
+    !prior.includes("const hasPending = nextHandoff.state === 'pending';") ||
+    !prior.includes('handoff: nextHandoff,') ||
+    !prior.includes('obligations: nextObligations,')
+  )
+    return false;
+  const branch = block.parent;
+  if (!ts.isIfStatement(branch) || branch.thenStatement !== block) return false;
+  const phase = branch.expression.getText();
+  if (phase === "status.phase === 'absent'") {
+    return (
+      choice.condition.getText() === 'canDischargeToForget(candidate, hasPending, true)' &&
+      prior.includes('const verdict = judgeAbsenceProof(existing, status.proof,') &&
+      prior.includes('if (!verdict.valid) { recordNonProof(verdict.reason); continue; }')
     );
+  }
   return (
-    (phase('absent') &&
-      pending === 'hasPending' &&
-      release === 'true' &&
-      inside(
-        node,
-        (n) =>
-          ts.isIfStatement(n) &&
-          /^proof\.kind === '(never_started|exact_stop|epoch_replacement)'/.test(
-            n.expression.getText()
-          )
-      )) ||
-    (phase('succeeded') &&
-      pending === 'false' &&
-      release === 'false' &&
-      fields.get('lastStatus') === 'status')
+    phase === "status.phase === 'succeeded'" &&
+    choice.condition.getText() === 'canDischargeToForget(candidate, hasPending, false)' &&
+    prior.includes('lastStatus: status,')
   );
 }
 
@@ -828,12 +807,8 @@ function checkAuthority(path, node, report) {
   ) {
     const body = node.body.getText().replace(/\s+/g, ' ');
     if (
-      !body.startsWith(
-        '{ if (input.hasPendingHandoff) return false; if (input.awaitsAttachedStorageDelete) return false; if (input.obligations.some((o) => o.open)) return false;'
-      ) ||
-      !body.includes("input.want === 'run' &&") ||
-      !body.includes("input.lastStatus.phase === 'succeeded'") ||
-      !body.endsWith('return input.releaseProofVerified; }')
+      body !==
+      "{ if (hasPendingHandoff) return false; if (awaitsAttachedStorageDelete(record)) return false; if (record.obligations.some((o) => o.open)) return false; if (record.allocationState === 'open') return false; if ( record.want === 'run' && (record.kind === 'image' || record.kind === 'storage' || record.kind === 'transfer') && record.lastStatus !== null && record.lastStatus.phase === 'succeeded' ) { return true; } return record.want !== 'run' && (releaseProvedNow || retainedReleaseEvidence(record)); }"
     )
       report(
         'B-2',
@@ -1017,25 +992,22 @@ function checkAuthority(path, node, report) {
   ) {
     const fn = withinFunction(node, 'reconcileNativeHandoffOutboxInner');
     const before = fn && fn.getText().slice(0, node.getStart() - fn.getStart());
-    const reply = withinFunction(node, 'decideCompleteHandoff');
-    const proof = reply && reply.getText().slice(0, node.getStart() - reply.getStart());
-    const verifiedReply =
-      path === decide &&
-      node.parent.parent.name?.text === 'reply' &&
-      proof &&
-      [
-        "event.receiverDecision === 'pending'",
-        "event.receiverDecision === 'refused'",
-        "event.handoffKind === 'image-prepared' && !event.stepTerminalVerified",
-        "kind: 'complete', handoffId: event.handoffId",
-      ].every((term) => proof.includes(term));
     if (
-      !verifiedReply &&
-      (path !== desired ||
-        !before ||
-        !['verifyNativeHandoffReceipt', 'isBoundCoreExecutionStepTerminal'].every((x) =>
-          before.includes(x)
-        ))
+      path !== desired ||
+      !before ||
+      !isCallTo(node.parent.parent, 'runDesiredTransaction') ||
+      node.parent.parent.arguments[2] !== node.parent ||
+      !node.parent.properties.some(
+        (p) => ts.isShorthandPropertyAssignment(p) && p.name.text === 'receiverDecision'
+      ) ||
+      !before.includes('const { state, prep } = loadTargetDecisionState(') ||
+      !before.includes('const outboxRow = state.pendingOutbox.find(') ||
+      !before.includes("outboxRow.state !== 'pending'") ||
+      !before
+        .replace(/\s+/g, ' ')
+        .includes(
+          "const nativeVerified = obligationHooks.verifyNativeHandoffReceipt({ targetId: input.targetId, objectId: input.objectId, handoffKind: input.handoffKind, originalKey: outboxRow.originalKey, resultDigest: outboxRow.resultDigest, meta: { ...outboxRow.rawProjection }, }) === true; if (nativeVerified) { receiverDecision = 'verified'; }"
+        )
     )
       report('B-5', node, 'completion without Native and Core verification');
   }
@@ -1141,9 +1113,13 @@ function checkAuthority(path, node, report) {
             node,
             (n) =>
               ts.isIfStatement(n) &&
-              n.expression.getText() ===
-                "existing.contactLevel === 0 && existing.handoff.state !== 'pending'" &&
-              n.thenStatement.getText().includes('closeOpenObligations(')
+              n.thenStatement.pos <= node.pos &&
+              node.end <= n.thenStatement.end &&
+              n.expression.getText().replace(/\s+/g, ' ') ===
+                "existing.contactLevel === 0 && canDischargeToForget(cancelCandidate, existing.handoff.state === 'pending', false)" &&
+              node.parent.properties.some(
+                (p) => ts.isSpreadAssignment(p) && p.expression.getText() === 'cancelCandidate'
+              )
           )) ||
         (fn &&
           ['releaseProof', 'hasBlockingDuty', 'pendingNativeHandoff'].every((p) =>
@@ -1167,6 +1143,89 @@ function checkAuthority(path, node, report) {
       inside(node, (n) => isCallTo(n, 'settlePreparedImage')))
   )
     report('B-5', node, 'Main cannot supply original execution');
+}
+
+// A completion uses the image projection reloaded in the deciding transaction.
+// Check the chain through the actual owners. A boolean on the event proves nothing.
+function checkHandoffReload(files, add) {
+  const obligations = 'storage/host-desired-obligations.ts';
+  const sources = new Map();
+  function requireSteps(path, name, ...steps) {
+    if (!sources.has(path))
+      sources.set(
+        path,
+        ts.createSourceFile(path, files.get(path) ?? '', ts.ScriptTarget.Latest, true)
+      );
+    const source = sources.get(path);
+    const fn = source.statements.find((n) => ts.isFunctionDeclaration(n) && n.name.text === name);
+    const body =
+      fn?.body
+        ?.getText()
+        .replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '')
+        .replace(/\s+/g, ' ') ?? '';
+    let offset = 0;
+    for (const step of steps) {
+      const found = body.indexOf(step, offset);
+      if (found < 0) {
+        add('B-5', path, fn ? line(source, fn) : 1, name + ' requires ' + step);
+        return;
+      }
+      offset = found + step.length;
+    }
+  }
+  requireSteps(
+    desired,
+    'reconcileNativeHandoffOutboxInTx',
+    'if (!sqlite.inTransaction) { throw new ControlProductPreconditionError(); }',
+    'reconcileNativeHandoffOutboxInner(sqlite, rawInput, obligationHooks)'
+  );
+  requireSteps(
+    desired,
+    'reconcileNativeHandoffOutboxInner',
+    'const orm = drizzle(sqlite);',
+    'const { state, prep } = loadTargetDecisionState({ orm,',
+    "let receiverDecision: 'pending' | 'verified' | 'refused' = 'pending';",
+    "if (outboxRow.projection.handoffKind === 'sandbox-runtime')",
+    "meta: { ...outboxRow.rawProjection }, }) === true; if (nativeVerified) { receiverDecision = 'verified'; } }",
+    "const reply = runDesiredTransaction( sqlite, state, { kind: 'complete-handoff',"
+  );
+  requireSteps(
+    desired,
+    'loadTargetDecisionState',
+    "const image = outboxOf(record.objectId).find((row) => row.handoffKind === 'image-prepared');",
+    "return obligationHooks.resolveDesiredObjectFacts({ mode: 'reload',",
+    "imageHandoff: image?.projection.handoffKind === 'image-prepared' ? image.projection : null,",
+    'hydrateRecordState({ row, outboxRowsForObject: outboxOf(row.objectId), resolveReloadFacts,'
+  );
+  requireSteps(desired, 'hydrateRecordState', 'const facts = input.resolveReloadFacts(parsed);');
+  requireSteps(
+    obligations,
+    'createCoreHostObligationHooks',
+    'return resolveDesiredObjectFactsInDb(db, writers, query);'
+  );
+  requireSteps(
+    obligations,
+    'resolveDesiredObjectFactsInDb',
+    "if (query.object.kind === 'image') return resolveImageFacts(db, query);"
+  );
+  requireSteps(
+    obligations,
+    'resolveImageFacts',
+    'if (metaRef.executionId !== found.executionId || metaRef.stepId !== found.stepId) { throw factRefusal(',
+    'readExecutionJournalRoot(db, execution)',
+    'readExecutionJournalInvocation(db, ref)',
+    'const handoff = query.imageHandoff; if (handoff !== null && handoff.originalExecutionRef !== null) {',
+    'const digest = commandInputHash(settlement);',
+    "if ( (root.phase !== 'closed' && !(failure && root.phase === 'closing')) || step.state !== (failure ? 'failed' : 'completed') || handoff.acquisitionDecisionDigest !== digest || !isDeepStrictEqual(step.control.outputRefs, [digest]) ) { throw factRefusal("
+  );
+  requireSteps(
+    decide,
+    'decideCompleteHandoff',
+    "if (event.receiverDecision === 'pending') { return noChangeOutput(state, null); }",
+    "if (event.receiverDecision === 'refused')",
+    "return refusedOutput(state, 'handoff_mismatch',",
+    "outboxOps: [{ kind: 'complete', handoffId: event.handoffId, completedAt: event.observedAt }]"
+  );
 }
 
 function check(input, mainModules = []) {
@@ -1278,10 +1337,11 @@ function check(input, mainModules = []) {
   const fromMain = reachable(edges, [main, ...mainModules]);
   const fromWorker = reachable(edges, workerRoots);
   const workerOnly = (path) => fromWorker.has(path) && !fromMain.has(path);
-  // The former mixed factory is now an SQL owner. No live Main edge may reach it.
-  const nativeFactory = 'storage/nanohost-core-reads.ts';
-  if (files.has(nativeFactory) && !workerOnly(nativeFactory))
-    add('A2iii', nativeFactory, 1, 'Native journal factory must be worker-only');
+  // Main imports only query types. Executable selectors belong to the snapshot Worker.
+  for (const owner of ['storage/nanohost-core-reads.ts', 'storage/core-write-reads.ts']) {
+    if (files.has(owner) && !workerOnly(owner))
+      add('A2iii', owner, 1, 'Native journal and snapshot query owners must be worker-only');
+  }
   for (const [path, position, detail] of wireAccess) {
     if (!workerOnly(path)) add('c', path, position, detail);
   }
@@ -1329,6 +1389,8 @@ function check(input, mainModules = []) {
     );
   }
   checkWriterCalls(files, edges, reexports, fromMain, fromWorker, add);
+  if (mainModules.length || files.has('storage/host-desired-obligations.ts'))
+    checkHandoffReload(files, add);
   checkWorkspaceLifecycleGate(files, add);
   decisionCalls(files, edges, reexports, add);
   return findings;

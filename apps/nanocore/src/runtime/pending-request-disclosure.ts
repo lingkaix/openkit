@@ -7,7 +7,7 @@ import {
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import { readMemoryForgetIntent } from '../knowledge/memory-forget.js';
+import { prepareMemoryForgetEvidence, readMemoryForgetIntent } from '../knowledge/memory-forget.js';
 import { readMemorySuppressions } from '../knowledge/memory-maintenance.js';
 import type { FsStore } from '../lib/store.js';
 import type { CoreDb } from '../storage/db.js';
@@ -28,6 +28,27 @@ export function approvalCardCopy(
     title: shorten(title.startsWith('Summary: ') ? title : `Summary: ${title}`, 512),
     description: shorten(description, APPROVAL_SUMMARY_BYTES - 513),
   };
+}
+
+/** Only an authenticated self confirmation with retained Source references needs a User read. */
+export function needsApprovalEvidence(record: PendingRequestRecord, actor: Actor): boolean {
+  return (
+    record.governedIntent?.operation === 'memory.forget' &&
+    record.responsibleUserId === actor.userId &&
+    Array.isArray(record.governedIntent.sourceFingerprints) &&
+    record.governedIntent.sourceFingerprints.length > 0
+  );
+}
+
+/** The caller reloads the pending record after this read and checks the exact effect synchronously. */
+export function prepareApprovalEvidence(
+  record: PendingRequestRecord,
+  coreDb: CoreDb,
+  actor: Actor
+) {
+  return needsApprovalEvidence(record, actor)
+    ? prepareMemoryForgetEvidence(record, coreDb.dataRoot, actor)
+    : null;
 }
 
 /** Projects the complete immutable effect for a currently authorized responsible user or administrator. No projection or read receipt is persisted. */

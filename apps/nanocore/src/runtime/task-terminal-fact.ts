@@ -16,7 +16,7 @@ import {
   captureTaskWorkspaceObligations,
   readAdmittedTaskForTurn,
 } from '../storage/workspace-task-native.js';
-import { advanceGoalRevision } from './goal-owner.js';
+import { advanceGoalRevision } from './goal-native.js';
 import { StoredGoalV1Schema } from './goal-retained-v1.js';
 
 /**

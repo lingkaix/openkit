@@ -15,17 +15,17 @@
 
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, types } from 'node:util';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
+import { WorkspaceIdSchema } from '@openkit/protocol';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import type { OperationError } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   ControlStoreWorkerError,
@@ -124,6 +124,7 @@ import type {
   CoreWriteReadQueryName,
   NanoHostSnapshotQuery,
   NanoHostSnapshotRead,
+  RetainedReadCut,
 } from './core-write-reads.js';
 import {
   CORE_HOST_PLACEMENT_RULE,
@@ -152,7 +153,13 @@ import type {
   CoreWriteOperationOutcome,
   CoreWriteSqlOutcome,
 } from './core-write-types.js';
-import { coreDbPath, resolveDataRootPath, serverStoragePath, userDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  resolveDataRootPath,
+  serverStoragePath,
+  userDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import type { StorageResult } from './storage-owner.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import type {
@@ -306,9 +313,16 @@ interface CoreWriteEntryExecuteArgs<TRecovery = unknown> {
   readonly callOptions?: CoreWriteCallOptions | undefined;
 }
 
-interface PendingEntry<TRecovery = unknown> {
+interface CommandFootprint {
   /** Primary write and every peer read; acquired as one ticket only when posted. */
   readonly databases: ReadonlySet<string>;
+  readonly lifecycleOnly?: string;
+  /** Opaque Turn search includes negative Workspace lookups and new directory entries. */
+  readonly workspacePrefix?: string;
+}
+
+interface PendingEntry<TRecovery = unknown> extends CommandFootprint {
+  settlement?: PromiseWithResolvers<void>;
   waitingForPeer?: boolean;
   readonly counted: boolean;
   readonly host: WriterHost;
@@ -857,9 +871,12 @@ export function createCoreWriteEntry<
 
   const ticketConflictsWithTargets = (
     ticket: CoreWriteDatabaseHold<TRecovery>,
-    targetDatabases: ReadonlySet<string> | undefined
+    targetDatabases: ReadonlySet<string> | undefined,
+    workspacePrefix?: string
   ): boolean => {
     if (targetDatabases === undefined || ticket.databases === undefined) return true;
+    if (workspacePrefix && [...ticket.databases].some((key) => key.startsWith(workspacePrefix)))
+      return true;
     for (const db of targetDatabases) {
       if (ticket.databases.has(db)) return true;
     }
@@ -932,7 +949,9 @@ export function createCoreWriteEntry<
         ticket.state !== 'draining' ||
         !ticket.drain ||
         [...pending.values()].some(
-          (entry) => entry.posted && ticketConflictsWithTargets(ticket, entry.databases)
+          (entry) =>
+            entry.posted &&
+            ticketConflictsWithTargets(ticket, entry.databases, entry.workspacePrefix)
         ) ||
         hasInFlightReadsForTicket(ticket)
       )
@@ -943,7 +962,13 @@ export function createCoreWriteEntry<
     }
   };
 
+  const retainedPeerQueries = {
+    'nanohost.core-workspace-historical-package': true,
+    'nanohost.core-workspace-retiring-proof': true,
+  } as const;
   const workspacePeerQueries = {
+    ...retainedPeerQueries,
+    'nanohost.core-workspace-refusal-anchor': true,
     'nanohost.core-workspace-unknown-image': true,
     'nanohost.core-workspace-provenance': true,
     'nanohost.core-workspace-carriage': true,
@@ -1023,18 +1048,6 @@ export function createCoreWriteEntry<
           readonly request: BoundedSnapshotReadRequest<CoreWriteReadQueryName>;
         }
       | {
-          readonly kind: 'capture-gate';
-          readonly trackDatabaseKey?: string | undefined;
-          readonly opening: {
-            readonly databaseKey: string;
-            readonly path: string;
-            readonly identity?: string | undefined;
-            readonly openingGeneration: OpeningGeneration;
-            readonly dataRoot?: string | undefined;
-          };
-          readonly request: CaptureGateReadRequest;
-        }
-      | {
           readonly kind: 'product-readback';
           readonly opening?:
             | {
@@ -1069,20 +1082,149 @@ export function createCoreWriteEntry<
     try {
       // Every peer shares this physical read flight. Resolve names only from the admitted root.
       const peers: CoreWriteEntryOpening[] = [];
-      if (input.kind === 'snapshot' && input.request.queryName.startsWith('nanohost.core-')) {
+      let cut: RetainedReadCut | undefined;
+      let cold:
+        | { key: string; binding: import('./nanohost-core-reads.js').VerifiedReadOpening }
+        | undefined;
+      if (input.kind === 'snapshot') {
+        const { queryName, params } = input.request;
         const root = input.opening.dataRoot;
-        const core = root && deps.openings.get('core:' + coreDbPath(root));
-        if (!core || !root) throw new ControlStoreWorkerError('unavailable', 'not-committed');
-        peers.push(core);
-        if (Object.hasOwn(workspacePeerQueries, input.request.queryName)) {
-          const { identity, openingGeneration } = core;
-          const params = input.request.params;
+        const retainedCapture = queryName.startsWith('core.retained-capture-');
+        const corePrimary = queryName === 'core.capture-gate' || retainedCapture;
+        const capture =
+          queryName === 'core.capture-gate' || queryName === 'nanohost.capture-gate'
+            ? (params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'])
+            : queryName === 'nanohost.workspace-reconciliation' &&
+                'attemptId' in params &&
+                params.attemptId
+              ? { attemptId: params.attemptId }
+              : undefined;
+        let retainedId: string | undefined;
+        if (retainedCapture) {
           if (!Array.isArray(params) || typeof params[0] !== 'string')
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          const { opening } = await workspaceReadOpening(root, params[0], options);
-          if (core.identity !== identity || core.openingGeneration !== openingGeneration)
+          retainedId = params[0];
+        }
+        if (capture) {
+          const discovery = await submitRead(
+            {
+              ...input,
+              request: {
+                ...input.request,
+                queryName: corePrimary ? 'core.capture-anchor-ids' : 'nanohost.capture-anchor-ids',
+                params: capture,
+              },
+            },
+            signal
+          );
+          if (discovery.state !== 'value') return discovery;
+          cut = { anchors: discovery.value };
+          retainedId = discovery.value[0]?.workspaceId;
+          if (discovery.value.some((anchor) => anchor.workspaceId !== retainedId))
+            return {
+              state: 'failed-verification',
+              reason: 'Capture anchors disagree on the Workspace.',
+            };
+        }
+        if (queryName.startsWith('nanohost.core-') || retainedId !== undefined) {
+          if (!root) throw new ControlStoreWorkerError('unavailable', 'not-committed');
+          const core = corePrimary ? undefined : deps.openings.get('core:' + coreDbPath(root));
+          if (!corePrimary && !core?.acknowledged)
             throw new ControlStoreWorkerError('unavailable', 'not-committed');
-          peers.push(opening);
+          if (core) peers.push(core);
+          const identity = core?.identity;
+          const openingGeneration = core?.openingGeneration;
+          if (Object.hasOwn(workspacePeerQueries, queryName)) {
+            if (!Array.isArray(params) || typeof params[0] !== 'string')
+              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+            if (Object.hasOwn(retainedPeerQueries, queryName)) retainedId = params[0];
+            else peers.push((await workspaceReadOpening(root, params[0], options)).opening);
+          }
+          if (retainedId !== undefined) {
+            if (!WorkspaceIdSchema.safeParse(retainedId).success)
+              return {
+                state: 'failed-verification',
+                reason: 'Invalid retained Workspace identity.',
+              };
+            // Select the generation on the Worker. Never open or migrate a retiring
+            // Workspace to obtain a read peer. A transient registration is private to this flight.
+            const registry = await submitRead(
+              {
+                kind: 'snapshot',
+                ...(corePrimary && input.trackDatabaseKey
+                  ? { trackDatabaseKey: input.trackDatabaseKey }
+                  : {}),
+                opening: core
+                  ? {
+                      databaseKey: core.command.database,
+                      path: core.path,
+                      identity: core.identity,
+                      openingGeneration: core.openingGeneration,
+                      dataRoot: root,
+                    }
+                  : input.opening,
+                request: {
+                  commandClass: 'read',
+                  databaseKey: core?.command.database ?? input.opening.databaseKey,
+                  expectedOpeningGeneration:
+                    core?.openingGeneration ?? input.opening.openingGeneration,
+                  queryName: 'core.workspace-writer-registry',
+                  params: { workspaceId: retainedId },
+                  deadline,
+                },
+              },
+              signal
+            );
+            if (registry.state !== 'value') return registry;
+            const selected = registry.value;
+            const generation = selected ? selected.generation : 1;
+            if (generation === null || (selected && selected.workspaceId !== retainedId))
+              return {
+                state: 'unavailable',
+                kind: 'opening-mismatch',
+                reason: 'Workspace generation is unavailable.',
+              };
+            const workspace = {
+              workspaceId: retainedId,
+              generation,
+              revision: selected?.registryRevision ?? 0,
+              status: selected?.status,
+            };
+            cut = { ...cut, workspace };
+            const path = workspaceGenerationPath(
+              resolveDataRootPath(root, 'workspaces', retainedId),
+              retainedId,
+              generation
+            );
+            const key = 'workspace:' + path;
+            const existing = deps.openings.get(key);
+            if (existing) peers.push(existing);
+            else {
+              const file = await lstat(path, { bigint: true }).catch(() => undefined);
+              if (
+                !file?.isFile() ||
+                file.nlink !== 1n ||
+                (await realpath(path).catch(() => null)) !== path
+              )
+                return {
+                  state: 'unavailable',
+                  kind: 'not-open',
+                  reason: 'Retained Workspace database is unavailable.',
+                };
+              cold = {
+                key,
+                binding: {
+                  databaseKey: `cold-read:${key}:${++nextColdReadId}`,
+                  path,
+                  dataRoot: root,
+                  identity: `${file.dev}:${file.ino}`,
+                  openingGeneration: 1 as OpeningGeneration,
+                },
+              };
+            }
+          }
+          if (core && (core.identity !== identity || core.openingGeneration !== openingGeneration))
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
         }
       }
       const bindings = peers.map((peer) => {
@@ -1096,6 +1238,7 @@ export function createCoreWriteEntry<
         };
       });
       const keys = [trackKey, ...bindings.map((b) => b.databaseKey)];
+      if (cold) keys.push(cold.key);
       for (;;) {
         const blocked = keys.find((key) => hasConflictingBackupTicket([key]));
         if (!blocked) break;
@@ -1113,16 +1256,18 @@ export function createCoreWriteEntry<
         (input.kind === 'product-readback' ||
           (!hosts[owner.hostIndex]!.failed && !reconciler.isHostIsolated(owner.hostIndex)));
       const registeredSetCurrent = () =>
-        !!opening &&
-        !!input.opening &&
-        current(opening, input.opening) &&
+        (transient
+          ? !deps.openings.has(trackKey)
+          : !!opening && !!input.opening && current(opening, input.opening)) &&
+        (!cold || !deps.openings.has(cold.key)) &&
+        (!cut?.workspace ||
+          !deps.isWorkspaceGateClosed(input.opening!.dataRoot!, cut.workspace.workspaceId)) &&
         peers.every((peer, index) => current(peer, bindings[index]!));
       assertAdmitted(options);
       if (
-        !transient &&
-        (!registeredSetCurrent() ||
-          ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
-          peers.some((peer) => peer.retirement || peer.closing))
+        !registeredSetCurrent() ||
+        ((opening?.retirement || opening?.closing) && opening !== admittedUser) ||
+        peers.some((peer) => peer.retirement || peer.closing)
       )
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
 
@@ -1134,9 +1279,19 @@ export function createCoreWriteEntry<
       if (!opening) transientInFlightReads.set(trackKey, reads);
       const flight = Promise.withResolvers<unknown>();
       reads.add(flight.promise);
+      if (cold) {
+        const flights = transientInFlightReads.get(cold.key) ?? new Set<Promise<unknown>>();
+        transientInFlightReads.set(cold.key, flights);
+        flights.add(flight.promise);
+      }
       for (const peer of peers) peer.inFlightReads.add(flight.promise);
       const release = () => {
         for (const peer of peers) peer.inFlightReads.delete(flight.promise);
+        if (cold) {
+          const flights = transientInFlightReads.get(cold.key);
+          flights?.delete(flight.promise);
+          if (!flights?.size) transientInFlightReads.delete(cold.key);
+        }
         reads.delete(flight.promise);
         if (!opening && !reads.size) transientInFlightReads.delete(trackKey);
         completeBackupDrain();
@@ -1145,22 +1300,26 @@ export function createCoreWriteEntry<
       const dispatch = async () => {
         try {
           const result = await (input.kind === 'snapshot'
-            ? readWorkerClient.readSnapshot(input.opening, input.request, signal, bindings)
-            : input.kind === 'capture-gate'
-              ? readWorkerClient.readCaptureGate(input.opening, input.request, signal)
-              : readWorkerClient.readProductReadback({
-                  opening: input.opening,
-                  databaseKey: input.databaseKey,
-                  originalKey: input.originalKey,
-                  inputDigest: input.inputDigest,
-                  frozenCommand: input.frozenCommand,
-                  expectedProductDigest: input.expectedProductDigest,
-                  writerRealEndObserved: input.writerRealEndObserved,
-                  attemptStartedAtMs: input.attemptStartedAtMs,
-                  deadline: input.deadline,
-                }));
+            ? readWorkerClient.readSnapshot(
+                input.opening,
+                input.request,
+                signal,
+                cold ? [...bindings, cold.binding] : bindings,
+                cut
+              )
+            : readWorkerClient.readProductReadback({
+                opening: input.opening,
+                databaseKey: input.databaseKey,
+                originalKey: input.originalKey,
+                inputDigest: input.inputDigest,
+                frozenCommand: input.frozenCommand,
+                expectedProductDigest: input.expectedProductDigest,
+                writerRealEndObserved: input.writerRealEndObserved,
+                attemptStartedAtMs: input.attemptStartedAtMs,
+                deadline: input.deadline,
+              }));
           // A result belongs to the exact registered opening set, not a successor on the same path.
-          if (input.kind !== 'product-readback' && !transient && !registeredSetCurrent())
+          if (input.kind !== 'product-readback' && !registeredSetCurrent())
             return {
               state: 'unavailable',
               kind: 'opening-mismatch',
@@ -1168,6 +1327,11 @@ export function createCoreWriteEntry<
             };
           return result;
         } finally {
+          if (cold)
+            await readWorkerClient.drainAndUnregisterOpening(
+              cold.binding.databaseKey,
+              cold.binding.openingGeneration
+            );
           if (transient)
             await readWorkerClient.drainAndUnregisterOpening(
               input.opening.databaseKey,
@@ -1204,21 +1368,6 @@ export function createCoreWriteEntry<
       signal?: AbortSignal,
       admittedUser?: TOpening
     ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
-    (
-      input: {
-        readonly kind: 'capture-gate';
-        readonly trackDatabaseKey?: string | undefined;
-        readonly opening: {
-          readonly databaseKey: string;
-          readonly path: string;
-          readonly identity?: string | undefined;
-          readonly openingGeneration: OpeningGeneration;
-          readonly dataRoot?: string | undefined;
-        };
-        readonly request: CaptureGateReadRequest;
-      },
-      signal?: AbortSignal
-    ): Promise<AsyncReadResult<readonly VerifiedWorkspaceCapture[]>>;
     (input: {
       readonly kind: 'product-readback';
       readonly opening?:
@@ -1611,29 +1760,6 @@ export function createCoreWriteEntry<
       openingGeneration: opening.openingGeneration,
       dataRoot: opening.command.dataRoot,
     };
-    if (request.queryName === 'nanohost.capture-gate') {
-      if (opening.openingRequestId === undefined)
-        return {
-          state: 'unavailable',
-          kind: 'not-open',
-          reason: 'NanoHost opening is not ready.',
-        };
-      const result = await submitRead(
-        {
-          kind: 'capture-gate',
-          opening: binding,
-          request: {
-            commandClass: 'read',
-            databaseKey: request.databaseKey,
-            expectedOpeningGeneration: request.expectedOpeningGeneration,
-            input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
-            deadline: request.deadline,
-          },
-        },
-        signal
-      );
-      return result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
-    }
     return await submitRead({ kind: 'snapshot', opening: binding, request }, signal, admittedUser);
   };
   const reader: BoundedSnapshotReader = {
@@ -1833,6 +1959,7 @@ export function createCoreWriteEntry<
     const entry = pending.get(id);
     if (entry === undefined) return;
     pending.delete(id);
+    entry.settlement?.resolve();
     releasePiggybackedReceiptAcks(entry, false);
     entry.productPublication?.detach();
     entry.detachAbort?.();
@@ -1966,6 +2093,28 @@ export function createCoreWriteEntry<
     let decision: 'admitted' | 'no-space' | 'unavailable' | 'precondition' = 'admitted';
     const reserved: NativeCapacityReservation[] = [];
     try {
+      if (entry.command.operation === 'schema-application') {
+        // Promotion and the predecessor snapshot are one Main turn. Later conflicting
+        // posts wait for this slot. Another optimistic preparer owns no exclusion yet.
+        const earlier = [...pending.values()].filter((other) => conflicts(entry, other));
+        if (earlier.length) {
+          await awaitSupervised(
+            Promise.all(
+              earlier.map((other) => {
+                other.settlement ??= Promise.withResolvers<void>();
+                return other.settlement.promise;
+              })
+            ),
+            { deadline: entry.deadline }
+          );
+          if (
+            pending.get(forecast.id) !== entry ||
+            deps.openings.get(forecast.database) !== opening ||
+            host.failed
+          )
+            throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        }
+      }
       if (!schemaApplicationFactsCurrent(entry))
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       if (entry.command.operation === 'open' && opening.command.physicalScope) {
@@ -2511,16 +2660,15 @@ export function createCoreWriteEntry<
   const commandDatabases = (
     command: ControlWorkerCommand,
     opening: TOpening | undefined
-  ): ReadonlySet<string> => {
+  ): CommandFootprint => {
     const keys = new Set<string>();
-    if (!('database' in command)) return keys;
+    if (!('database' in command)) return { databases: keys };
     keys.add(command.database);
     const root = opening?.command.dataRoot;
-    if (!root || command.operation === 'open' || command.operation === 'close') return keys;
+    if (!root || command.operation === 'open' || command.operation === 'close')
+      return { databases: keys };
     const core = `core:${coreDbPath(root)}`;
     const native = `server-owner:${serverStoragePath(root, 'nanohost')}`;
-    // The Workspace lifecycle predicate reads Core even when the payload names no peers.
-    if (opening.command.initialize === 'workspace') keys.add(core);
     if (
       ('nanoHostPeers' in command && command.nanoHostPeers) ||
       ('nanoHostFinalGuard' in command && command.nanoHostFinalGuard)
@@ -2569,8 +2717,9 @@ export function createCoreWriteEntry<
         break;
       }
       case 'schema-application':
+        keys.add(core);
         if (command.nativeHandoffOpening) keys.add(native);
-        break;
+        return { databases: keys, workspacePrefix: `workspace:${join(root, 'workspaces')}/` };
       case 'backend-session':
       case 'execution-attempt':
         if (
@@ -2595,7 +2744,55 @@ export function createCoreWriteEntry<
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       keys.add(peer.command.database);
     }
-    return keys;
+    // Keep Core on the ticket even when only its lifecycle predicate is observed.
+    if (opening.command.initialize === 'workspace' && !keys.has(core)) {
+      keys.add(core);
+      return { databases: keys, lifecycleOnly: core };
+    }
+    return { databases: keys };
+  };
+
+  const readsWrite = (reader: CommandFootprint, writer: ControlWorkerCommand): boolean => {
+    if (!('database' in writer)) return false;
+    if (reader.lifecycleOnly === writer.database) {
+      // Registry initialization, recovery and lifecycle SQL are the writers of the
+      // predicate in enforceWorkspaceLifecycleInTxHelper. General SQL stays opaque.
+      return (
+        writer.operation === 'open' ||
+        writer.operation === 'close' ||
+        writer.operation === 'write' ||
+        writer.operation === 'private-workspace' ||
+        writer.operation === 'recovery-target-registration' ||
+        writer.operation === 'recovery-target-preparation'
+      );
+    }
+    return (
+      reader.databases.has(writer.database) ||
+      (reader.workspacePrefix !== undefined && writer.database.startsWith(reader.workspacePrefix))
+    );
+  };
+
+  const conflicts = (entry: PendingEntry<TRecovery>, other: PendingEntry<TRecovery>): boolean => {
+    if (
+      !other.posted ||
+      other === entry ||
+      !('database' in other.command) ||
+      !('database' in entry.command)
+    )
+      return false;
+    if (
+      (entry.command.operation === 'schema-application' && !entry.physicalForecasted) ||
+      (other.command.operation === 'schema-application' && !other.physicalForecasted)
+    )
+      return false;
+    // One Worker orders synchronous cuts even when a completed ACK is delayed.
+    // Schema also guards the interval between forecast and publication on other openings.
+    if (
+      entry.command.database === other.command.database ||
+      (entry.host === other.host && !entry.workspacePrefix && !other.workspacePrefix)
+    )
+      return false;
+    return readsWrite(entry, other.command) || readsWrite(other, entry.command);
   };
 
   const postingAllowed = (entry: PendingEntry<TRecovery>): boolean => {
@@ -2603,6 +2800,15 @@ export function createCoreWriteEntry<
     if (posted || !ready || hasRootBackupHold() || entry.host.failed) return false;
     entry.waitingForPeer = false;
     if (!('database' in command)) return true;
+    if (
+      entry.workspacePrefix &&
+      [...backupTickets.values()].some(
+        (ticket) =>
+          (ticket.state === 'draining' || ticket.state === 'held') &&
+          ticketConflictsWithTargets(ticket, entry.databases, entry.workspacePrefix)
+      )
+    )
+      return false;
     for (const key of entry.databases) {
       const hold = activeDatabaseHold(key);
       if (!hold) continue;
@@ -2616,8 +2822,7 @@ export function createCoreWriteEntry<
     }
     // Commands sharing a writer run serially. Across writers, stable peer reads exclude writes.
     for (const other of pending.values()) {
-      if (!other.posted || other.host === entry.host || !('database' in other.command)) continue;
-      if (entry.databases.has(other.command.database) || other.databases.has(command.database)) {
+      if (conflicts(entry, other)) {
         entry.waitingForPeer = true;
         return false;
       }
@@ -3297,9 +3502,9 @@ export function createCoreWriteEntry<
         originalKey,
         payload: requestPayload,
       });
-      const databases = commandDatabases(command, opening);
+      const footprint = commandDatabases(command, opening);
       let admittedRequest = request;
-      if (hasConflictingBackupTicket([...databases]) || ready !== undefined) {
+      if (hasConflictingBackupTicket([...footprint.databases]) || ready !== undefined) {
         try {
           admittedRequest = structuredClone(request, {
             transfer: 'content' in request && request.content ? [request.content] : [],
@@ -3392,7 +3597,7 @@ export function createCoreWriteEntry<
           host: targetHost,
           hostIncarnation: targetHost.incarnation,
           command: admittedRequest,
-          databases,
+          ...footprint,
           request: admittedRequest,
           ...(recovery !== undefined ? { recovery } : {}),
           posted: false,
@@ -4508,7 +4713,10 @@ export function createCoreWriteEntry<
         deps.suspendNanoHostJournalReceivers();
       }
       for (const entry of pending.values()) {
-        if (entry.checkingPost && ticketConflictsWithTargets(ticket, entry.databases)) {
+        if (
+          entry.checkingPost &&
+          ticketConflictsWithTargets(ticket, entry.databases, entry.workspacePrefix)
+        ) {
           entry.checkingPost.obsolete = true;
         }
       }

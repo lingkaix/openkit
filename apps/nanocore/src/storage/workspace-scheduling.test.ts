@@ -283,7 +283,12 @@ async function acceptedPoll() {
   try {
     await recordAgentEnvironmentPackageSnapshot(ws, { environmentPackage, createdAt: instant });
     // Admit original obligations before this source can request an outside effect.
-    const journalIntents = prepareWorkerTurnJournalIntents(ws, environmentPackage, attempt, null);
+    const journalIntents = await prepareWorkerTurnJournalIntents(
+      ws,
+      environmentPackage,
+      attempt,
+      null
+    );
     await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
     await startTestPollWorker(db, entry, {
       agentId: manifest.id,

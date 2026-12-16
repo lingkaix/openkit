@@ -8,7 +8,13 @@ import type { ServerThreadRecords, serverWorkProductQueries } from './server-thr
 import { serverWorkUnavailable } from './server-work-command.js';
 import type { NativeProductScope } from './workspace-file-records.js';
 
-type ProductQueryName = keyof typeof serverWorkProductQueries | 'server-work.staged';
+type ProductQueryName =
+  | keyof typeof serverWorkProductQueries
+  | 'server-work.calls'
+  | 'server-work.usage'
+  | 'server-work.staged'
+  | 'server-work.observation-binding'
+  | 'server-work.observation-cutoff';
 
 /** Boot records and named snapshots checked against the admitted owner on every read. */
 export interface ServerWorkProducts {

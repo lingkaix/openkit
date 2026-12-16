@@ -1,7 +1,9 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { responsibleUserIdForActor, ThreadSchema } from '@openkit/protocol';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -13,16 +15,23 @@ import {
   listNanoHostTransportTokenRecords,
 } from '../auth/nanohost-transport-token-store.js';
 import {
+  currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
+  readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
+import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,
   readSandboxReleaseRefusalOrder,
 } from '../runtime/core-journal-records.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  listSchedulerExecutionAttemptsForTurn,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
+import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
 import {
@@ -39,6 +48,7 @@ import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.j
 import {
   getWorkerStorageBinding,
   listWorkerStorageBindings,
+  type WorkerStorageContributor,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   type VerifiedWorkspaceCapture,
@@ -46,7 +56,11 @@ import {
 } from '../runtime/workspace-reconciliation-read.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { controlStoreDriverFailure } from './control-store-config.js';
-import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import {
+  openControlStoreProductReadHandle,
+  readProduct,
+  readWorkspaceKind,
+} from './control-store-product-records.js';
 import {
   admitNanoHostWorkerFinalInDb,
   inspectCoreNanoHostRecoveryRelease,
@@ -65,12 +79,18 @@ import { clampRemainingMs, hasRemainingTime } from './core-write-ports.js';
 import type {
   AsyncReadResult,
   BoundedSnapshotReadRequest,
-  CaptureGateReadRequest,
+  CaptureAnchorIds,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
   SandboxRuntimeSnapshotRow,
 } from './core-write-reads.js';
-import { bindCoreSqlite, bindWorkspaceSqlite, readWorkspaceLifecycle } from './db.js';
+import {
+  bindCoreSqlite,
+  bindWorkspaceSqlite,
+  type CoreDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from './db.js';
 import { workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
 import {
   readDurableOriginalCommitByKey,
@@ -259,132 +279,75 @@ export function runInVerifiedShortSnapshot<Value>(
   }
 }
 
+/** A first cut identifies the sole physical Workspace for the binding, including aliases. */
+function captureAnchorIds(
+  sqlite: Database.Database,
+  input: CoreWriteReadQueryMap['nanohost.capture-anchor-ids']['params']
+): CaptureAnchorIds {
+  if ('sandboxBindingRef' in input)
+    return readNanoHostWorkspaceCaptureAnchors({ sqlite }, input.sandboxBindingRef);
+  const anchor = getWorkerBackendSession({ sqlite }, input.attemptId);
+  if (!anchor) return [];
+  const {
+    attemptId,
+    workspaceId,
+    launchId,
+    packageSnapshotId,
+    backendSessionId,
+    sandboxBindingRef,
+    runtimeTargetId,
+    originPhysicalEpoch,
+  } = anchor;
+  return [
+    {
+      attemptId,
+      workspaceId,
+      launchId,
+      packageSnapshotId,
+      backendSessionId,
+      sandboxBindingRef,
+      runtimeTargetId,
+      originPhysicalEpoch,
+    },
+  ];
+}
+
 function executeCaptureGateOnSqlite(
   sqlite: Database.Database,
-  dataRoot: string | undefined,
-  input: NanoHostCaptureGateInput,
+  input: NanoHostCaptureGateInput | { readonly attemptId: string },
   openingGeneration: OpeningGeneration,
-  readerGeneration: ReaderGeneration
+  readerGeneration: ReaderGeneration,
+  expected: CaptureAnchorIds | undefined,
+  workspace: WorkspaceDb | undefined
 ): AsyncReadResult<readonly VerifiedWorkspaceCapture[]> {
-  if (!dataRoot) {
-    return {
-      state: 'unavailable',
-      kind: 'recovery-required',
-      reason: 'Capture-gate read requires an admitted dataRoot.',
-    };
-  }
-  if ('attemptId' in input) {
-    const anchor = getWorkerBackendSession({ sqlite }, input.attemptId);
-    if (!anchor) {
-      return {
-        state: 'proved-absent',
-        openingGeneration,
-        readerGeneration,
-      };
-    }
-    const reader = openControlStoreProductReadHandle(
-      workspaceDbPath(dataRoot, anchor.workspaceId),
-      {
-        kind: 'workspace',
-        workspaceId: anchor.workspaceId,
-      }
-    );
-    try {
-      const verified = verifyWorkspaceCaptureAtGateInDb(
-        bindWorkspaceSqlite(reader.sqlite, dataRoot, anchor.workspaceId),
-        anchor,
-        input.requiredBoundary,
-        input.successorAttemptId
-      );
-      return {
-        state: 'value',
-        value: verified,
-        openingGeneration,
-        readerGeneration,
-      };
-    } catch (error) {
-      return {
-        state: 'failed-verification',
-        reason: error instanceof Error ? error.message : 'Workspace capture verification failed.',
-      };
-    } finally {
-      reader.sqlite.close();
-    }
-  }
-  // Preserves runtime/nanohost-capture-anchors.ts:76-84: no resident and no hint returns [].
-  let anchors: ReturnType<typeof readNanoHostWorkspaceCaptureAnchors>;
   try {
-    anchors = readNanoHostWorkspaceCaptureAnchors({ sqlite }, input.sandboxBindingRef);
+    const anchors = captureAnchorIds(sqlite, input);
+    if (
+      !isDeepStrictEqual(anchors, expected ?? []) ||
+      anchors.some((anchor) => anchor.workspaceId !== workspace?.workspaceId)
+    )
+      return {
+        state: 'unavailable',
+        kind: 'opening-mismatch',
+        reason: 'Capture anchors changed during peer admission.',
+      };
+    if ('attemptId' in input && !anchors.length)
+      return { state: 'proved-absent', openingGeneration, readerGeneration };
+    const value = anchors.flatMap((anchor) =>
+      verifyWorkspaceCaptureAtGateInDb(
+        workspace!,
+        anchor,
+        'requiredBoundary' in input ? input.requiredBoundary : undefined,
+        'successorAttemptId' in input ? input.successorAttemptId : undefined
+      )
+    );
+    return { state: 'value', value, openingGeneration, readerGeneration };
   } catch (error) {
     return {
       state: 'failed-verification',
-      reason:
-        error instanceof Error ? error.message : 'Workspace capture anchor verification failed.',
+      reason: error instanceof Error ? error.message : 'Workspace capture verification failed.',
     };
   }
-  if (anchors.length === 0) {
-    return {
-      state: 'value',
-      value: [],
-      openingGeneration,
-      readerGeneration,
-    };
-  }
-  const results: VerifiedWorkspaceCapture[] = [];
-  for (const anchor of anchors) {
-    const reader = openControlStoreProductReadHandle(
-      workspaceDbPath(dataRoot, anchor.workspaceId),
-      {
-        kind: 'workspace',
-        workspaceId: anchor.workspaceId,
-      }
-    );
-    try {
-      results.push(
-        ...verifyWorkspaceCaptureAtGateInDb(
-          bindWorkspaceSqlite(reader.sqlite, dataRoot, anchor.workspaceId),
-          anchor
-        )
-      );
-    } catch (error) {
-      return {
-        state: 'failed-verification',
-        reason: error instanceof Error ? error.message : 'Workspace capture verification failed.',
-      };
-    } finally {
-      reader.sqlite.close();
-    }
-  }
-  return {
-    state: 'value',
-    value: results,
-    openingGeneration,
-    readerGeneration,
-  };
-}
-
-/**
- * Executes one typed `CaptureGateReadRequest` inside a verified short query-only WAL snapshot (W6, A4).
- * Never queues behind a blocked writer thread when invoked from the dedicated read worker.
- */
-export function executeCaptureGateRead(
-  opening: VerifiedReadOpening,
-  request: CaptureGateReadRequest,
-  readerGeneration: ReaderGeneration
-): AsyncReadResult<readonly VerifiedWorkspaceCapture[]> {
-  return runInVerifiedShortSnapshot(
-    opening,
-    request.expectedOpeningGeneration,
-    request.deadline,
-    (sqlite) =>
-      executeCaptureGateOnSqlite(
-        sqlite,
-        opening.dataRoot,
-        request.input,
-        opening.openingGeneration,
-        readerGeneration
-      )
-  );
 }
 
 /**
@@ -393,7 +356,9 @@ export function executeCaptureGateRead(
 export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryName>(
   opening: VerifiedReadOpening,
   request: BoundedSnapshotReadRequest<QueryName>,
-  readerGeneration: ReaderGeneration
+  readerGeneration: ReaderGeneration,
+  anchors?: CaptureAnchorIds,
+  workspace?: WorkspaceDb
 ): AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']> {
   return runInVerifiedShortSnapshot(
     opening,
@@ -574,14 +539,24 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           >;
         }
 
+        case 'core.capture-anchor-ids':
+        case 'nanohost.capture-anchor-ids': {
+          const params =
+            request.params as CoreWriteReadQueryMap['nanohost.capture-anchor-ids']['params'];
+          return valueResult(captureAnchorIds(sqlite, params)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+        case 'core.capture-gate':
         case 'nanohost.capture-gate': {
-          const params = request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'];
+          const params = request.params as NanoHostCaptureGateInput;
           return executeCaptureGateOnSqlite(
             sqlite,
-            opening.dataRoot,
             params,
             og,
-            rg
+            rg,
+            anchors,
+            workspace
           ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
 
@@ -786,30 +761,17 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           `);
           const hasActiveResident = residentRow !== undefined;
           let verifiedCaptures: readonly VerifiedWorkspaceCapture[] = [];
-          if (params.attemptId && opening.dataRoot) {
-            const anchor = getWorkerBackendSession({ sqlite }, params.attemptId);
-            if (anchor) {
-              const reader = openControlStoreProductReadHandle(
-                workspaceDbPath(opening.dataRoot, anchor.workspaceId),
-                { kind: 'workspace', workspaceId: anchor.workspaceId }
-              );
-              try {
-                verifiedCaptures = verifyWorkspaceCaptureAtGateInDb(
-                  bindWorkspaceSqlite(reader.sqlite, opening.dataRoot, anchor.workspaceId),
-                  anchor
-                );
-              } catch (error) {
-                return {
-                  state: 'failed-verification',
-                  reason:
-                    error instanceof Error
-                      ? error.message
-                      : 'Workspace capture verification failed.',
-                };
-              } finally {
-                reader.sqlite.close();
-              }
-            }
+          if (params.attemptId) {
+            const gate = executeCaptureGateOnSqlite(
+              sqlite,
+              { attemptId: params.attemptId },
+              og,
+              rg,
+              anchors,
+              workspace
+            );
+            if (gate.state === 'value') verifiedCaptures = gate.value;
+            else if (gate.state !== 'proved-absent') return gate;
           }
           return valueResult({
             hasActiveResident,
@@ -1024,13 +986,15 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
                 revision: number;
               }
             | undefined;
+          const lifecycle = row && readWorkspaceLifecycle(sqlite, params.workspaceId);
           const result = row
             ? {
                 workspaceId: row.workspace_id,
                 ownerUserId: row.owner_user_id,
                 registryRevision: row.revision,
                 status: row.status,
-                lifecycle: readWorkspaceLifecycle(sqlite, params.workspaceId)?.state,
+                lifecycle: lifecycle?.state,
+                generation: lifecycle?.generation ?? null,
               }
             : null;
           return valueResult(result) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
@@ -1369,6 +1333,126 @@ export function matchesNativeImageSettlementReceipt(
     return row.outcome.kind === 'failure';
   }
   return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
+}
+
+/** Evaluate exactly the Thread and policy facts shared by storage selection and its commit. */
+export function readWorkerStorageAudience(
+  { core, workspaceDb }: { core: CoreDb; workspaceDb: WorkspaceDb },
+  workspaceId: string,
+  lineage: Parameters<typeof currentScheduledTurnWorkspaceAuthority>[1] & {
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly agentId: string;
+  },
+  policy: unknown,
+  contributors: readonly Pick<
+    WorkerStorageContributor,
+    'contributorRef' | 'threadId' | 'workspaceId'
+  >[]
+) {
+  const requester = responsibleUserIdForActor(lineage.triggerActor);
+  const authorizedContributorRefs: string[] = [];
+  const refused = { authorizedContributorRefs, proof: null };
+  if (
+    !requester ||
+    workspaceId !== lineage.workspaceId ||
+    !contributors.length ||
+    !currentScheduledTurnWorkspaceAuthority(core, lineage, 'runtime.launch', true)
+  )
+    return refused;
+  const attempts = listSchedulerExecutionAttemptsForTurn(core, lineage).filter(
+    (a) => a.phase !== 'closed'
+  );
+  const attempt = attempts.length === 1 ? attempts[0] : null;
+  if (
+    !attempt ||
+    attempt.phase !== 'open' ||
+    attempt.disposition === 'unknown' ||
+    (attempt.launchId !== null && attempt.launchId !== lineage.launchId) ||
+    (attempt.inputRef !== null && attempt.inputRef !== lineage.packageSnapshotId) ||
+    attempt.deadline !== null ||
+    (attempt.launchId !== null && nanoHostStartupDeadline(attempt) <= new Date().toISOString())
+  )
+    return refused;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const workspace = { kind: readWorkspaceKind(workspaceDb.sqlite, workspaceId) };
+  // Include ancestors consulted by visibility and disclosure, without mutable Turn content.
+  const threads = new Map<string, readonly (string | null)[]>();
+  const readThread = (threadId: string) => {
+    const result = ThreadSchema.safeParse(
+      readProduct(workspaceDb.sqlite, owner, 'thread', threadId)?.record
+    );
+    if (
+      !result.success ||
+      result.data.id !== threadId ||
+      result.data.owner.kind !== 'workspace' ||
+      result.data.owner.workspaceId !== workspaceId
+    )
+      return null;
+    const thread = result.data;
+    threads.set(threadId, [
+      thread.visibility,
+      thread.privateOwnerUserId ?? null,
+      thread.parentThreadId ?? null,
+    ]);
+    return thread;
+  };
+  let currentPolicy: ReturnType<typeof readCurrentWorkspacePolicy> | undefined;
+  const audienceOwner = {
+    getDataRoot: () => core.dataRoot,
+    personalWorkspaceCore: core,
+    getWorkspace: () => workspace,
+    getThread: (id: string, threadId: string) => {
+      const thread = id === workspaceId && readThread(threadId);
+      if (!thread) throw new Error('Worker storage Thread is unavailable.');
+      return thread;
+    },
+    getWorkspaceResourceAccess: (id: string) => {
+      if (id !== workspaceId || !policy)
+        throw new Error('Current Workspace Policy is unavailable.');
+      currentPolicy ??= readCurrentWorkspacePolicy({
+        coreDb: core,
+        workspaceId,
+        policy,
+      });
+      return currentPolicy;
+    },
+  };
+  const destination = readThread(lineage.threadId);
+  // Selection and attachment both stop at the first denial in the stored contributor order.
+  for (const contributor of contributors) {
+    if (contributor.workspaceId !== workspaceId) break;
+    const thread =
+      contributor.threadId === lineage.threadId ? destination : readThread(contributor.threadId);
+    if (
+      !thread ||
+      !isThreadVisible(audienceOwner, thread, requester, false, 'thread.read', {
+        kind: 'agent',
+        userId: requester,
+        agentId: lineage.agentId,
+        processId: lineage.launchId,
+      }) ||
+      !canDiscloseThreadToAudience(audienceOwner, thread, destination)
+    )
+      break;
+    authorizedContributorRefs.push(contributor.contributorRef);
+  }
+  if (!authorizedContributorRefs.length) return refused;
+  return {
+    authorizedContributorRefs,
+    proof: {
+      lineage,
+      policy,
+      attemptId: attempt.attemptId,
+      digest: policyDigest({
+        lineage,
+        workspaceKind: workspace.kind,
+        threads: [...threads],
+        policy,
+        contributors,
+      }),
+    },
+  };
 }
 
 /** Verifies Native SQLite holds committed stop evidence for THIS exact `sandbox-runtime` Delete occurrence (RB19 / R8 / C9 / BR10). */

@@ -184,7 +184,7 @@ import {
   type CoreWriteWireReplyEnvelope,
   isCoreWriteWireCommandEnvelope,
 } from './core-write-ports.js';
-import type { NanoHostCaptureGateInput } from './core-write-reads.js';
+import type { CoreWriteReadQueryMap, NanoHostCaptureGateInput } from './core-write-reads.js';
 import type { HostTenureBinding } from './core-write-tenure.js';
 import type {
   ControlInitializationScope,
@@ -893,11 +893,15 @@ export type NanoHostOwnerMutation =
           readonly expectedAttachmentGeneration?: number | undefined;
           readonly expectedSandboxBindingRef?: string | undefined;
           readonly expectedContributors?:
-            | readonly {
-                readonly workspaceId: string;
-                readonly responsibleUserId: string;
-                readonly threadId: string;
-              }[]
+            | {
+                readonly contributors: readonly {
+                  readonly contributorRef: string;
+                  readonly workspaceId: string;
+                  readonly responsibleUserId: string;
+                  readonly threadId: string;
+                }[];
+                readonly proof: CoreWriteReadQueryMap['nanohost.core-workspace-storage-audience']['result']['proof'];
+              }
             | undefined;
         };
       };

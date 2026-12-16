@@ -650,7 +650,7 @@ it('P4: after a release refusal the scheduler must not prepare the predecessor l
   // Model a retained refusal order (as in worker-first-release-faults), not a new poll.
   // Keep the peer asleep until the real fence, drain, Delete and Workspace handoff finish.
   f.queued(async () => {
-    const t = owner.readRuntimeTarget('target_local');
+    const t = await owner.readRuntimeTarget('target_local');
     if (t.state !== 'ready' || !t.value?.physicalEpoch) throw new Error('Missing Host readiness.');
     const { targetId, physicalEpoch } = t.value;
     const bindingRef = attempt().bindingRef!;

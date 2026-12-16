@@ -1,7 +1,10 @@
+import type { GoalRecord } from '@openkit/app-api-schemas';
 import { readRetainedV1, verifyLifecycleGate, writeRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { eq, getTableColumns, gt, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import type { z } from 'zod';
+import type { WorkspaceDb } from '../storage/db.js';
 import { goalCards, goalCardTasks, goals } from '../storage/schema/goals.js';
 import { agentScopeKey, readAgentScopes } from '../storage/workspace-agent-native.js';
 import {
@@ -14,6 +17,40 @@ import { StoredGoalCardV1Schema, StoredGoalV1Schema } from './goal-retained-v1.j
 /** Shared Goal clock. Each call reads the live process Date as an ISO timestamp. */
 export const now = () => new Date().toISOString();
 type StoredGoal = ReturnType<typeof StoredGoalV1Schema.parse>;
+
+/** Reads a validated record without using any historical Goal store. */
+export function readRecord<T>(
+  db: Pick<WorkspaceDb, 'sqlite'>,
+  table: string,
+  key: string,
+  id: string,
+  schema: z.ZodType<T>
+): T | null {
+  const row = db.sqlite
+    .prepare(`SELECT schema_version AS schemaVersion,payload_json FROM ${table} WHERE ${key} = ?`)
+    .get(id) as { schemaVersion: unknown; payload_json: string } | undefined;
+  return row ? readRetainedV1(row, () => schema.parse(JSON.parse(row.payload_json))) : null;
+}
+
+/** Writes the merged retained Goal in its owner transaction. */
+export function saveGoal(db: Pick<WorkspaceDb, 'sqlite'>, goal: GoalRecord): void {
+  const previous = readRecord(db, 'goals', 'goal_id', goal.goalId, StoredGoalV1Schema);
+  db.sqlite
+    .prepare(
+      'INSERT INTO goals (goal_id,thread_id,payload_json,schema_version) VALUES (?, ?, ?, ?) ON CONFLICT(goal_id) DO UPDATE SET payload_json=excluded.payload_json,schema_version=excluded.schema_version'
+    )
+    .run(
+      goal.goalId,
+      goal.threadId,
+      JSON.stringify(StoredGoalV1Schema.parse({ ...previous, ...goal })),
+      writeRetainedV1({}).schemaVersion
+    );
+}
+/** Advances the existing two-field marker in the caller's fact transaction. */
+export function advanceGoalRevision(db: Pick<WorkspaceDb, 'sqlite'>, goalId: string): void {
+  const goal = readRecord(db, 'goals', 'goal_id', goalId, StoredGoalV1Schema);
+  if (goal) saveGoal(db, { ...goal, changeRevision: goal.changeRevision + 1, updatedAt: now() });
+}
 
 /** Only a Gate on the Coordinator's own Thread blocks the Goal. A child Task has its own Gates. */
 function goalRows(sqlite: Database.Database, workspaceId: string) {

@@ -27,9 +27,9 @@ import type {
 import type {
   AsyncReadResult,
   BoundedSnapshotReadRequest,
-  CaptureGateReadRequest,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
+  RetainedReadCut,
 } from './core-write-reads.js';
 import {
   CoreWriteTestSeamNotBoundError,
@@ -1072,7 +1072,8 @@ export class CoreWriteC1ReadWorkerClient {
     },
     request: BoundedSnapshotReadRequest<QueryName>,
     signal?: AbortSignal,
-    peers: readonly import('./nanohost-core-reads.js').VerifiedReadOpening[] = []
+    peers: readonly import('./nanohost-core-reads.js').VerifiedReadOpening[] = [],
+    cut?: RetainedReadCut
   ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>> {
     try {
       for (const peerOpening of peers) {
@@ -1082,16 +1083,26 @@ export class CoreWriteC1ReadWorkerClient {
       const reg = await this.ensureRegistered(opening, request.deadline, signal);
       if (!reg.ok) return reg.result;
       const reply = await this.sendRequest(
-        (id) => ({
-          kind: 'read-snapshot',
-          id,
-          request,
-          peers,
-        }),
+        (id) =>
+          request.queryName === 'nanohost.capture-gate'
+            ? {
+                kind: 'read-capture-gate',
+                id,
+                peers,
+                cut,
+                request: {
+                  commandClass: 'read',
+                  databaseKey: request.databaseKey,
+                  expectedOpeningGeneration: request.expectedOpeningGeneration,
+                  deadline: request.deadline,
+                  input: request.params as CoreWriteReadQueryMap['nanohost.capture-gate']['params'],
+                },
+              }
+            : { kind: 'read-snapshot', id, request, peers, cut },
         request.deadline,
         signal
       );
-      if (reply.kind !== 'read-snapshot-reply') {
+      if (reply.kind !== 'read-snapshot-reply' && reply.kind !== 'read-capture-gate-reply') {
         return {
           state: 'unavailable',
           kind: 'reader-pool-exhausted',
@@ -1128,61 +1139,6 @@ export class CoreWriteC1ReadWorkerClient {
         state: 'unavailable',
         kind: 'recovery-required',
         reason: error instanceof Error ? error.message : 'Bounded read worker failed.',
-      };
-    }
-  }
-
-  /** Dispatches a bounded capture-gate read to the dedicated off-Main read worker (Class 4 / A15). */
-  async readCaptureGate(
-    opening: {
-      readonly databaseKey: string;
-      readonly path: string;
-      readonly identity?: string | undefined;
-      readonly openingGeneration: OpeningGeneration;
-      readonly dataRoot?: string | undefined;
-    },
-    request: CaptureGateReadRequest,
-    signal?: AbortSignal
-  ): Promise<AsyncReadResult<CoreWriteReadQueryMap['nanohost.capture-gate']['result']>> {
-    try {
-      const reg = await this.ensureRegistered(opening, request.deadline, signal);
-      if (!reg.ok) return reg.result;
-      const reply = await this.sendRequest(
-        (id) => ({
-          kind: 'read-capture-gate',
-          id,
-          request,
-        }),
-        request.deadline,
-        signal
-      );
-      if (reply.kind !== 'read-capture-gate-reply') {
-        return {
-          state: 'unavailable',
-          kind: 'reader-pool-exhausted',
-          reason: `Unexpected bounded read worker reply kind: ${reply.kind}.`,
-        };
-      }
-      return reply.result;
-    } catch (error) {
-      if (signal?.aborted) {
-        return {
-          state: 'unavailable',
-          kind: 'closing',
-          reason: 'Capture-gate read signal aborted.',
-        };
-      }
-      if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
-        return {
-          state: 'unavailable',
-          kind: 'busy-timeout',
-          reason: 'Capture-gate read deadline expired.',
-        };
-      }
-      return {
-        state: 'unavailable',
-        kind: 'recovery-required',
-        reason: error instanceof Error ? error.message : 'Bounded capture-gate read failed.',
       };
     }
   }

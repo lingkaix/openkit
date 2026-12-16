@@ -225,8 +225,7 @@ export interface PreparedNativeSchemaApplication {
   readonly receiptRecord?: CommandRequestRecord;
   /** Runs only at the leading FIFO barrier, synchronously before the SQL tuple. */
   readonly publishHistory: () => void;
-  readonly revalidate: () => void;
-  /** Compares current SQL and physical selections outside the final write transaction. */
+  /** Repeat the optimistic comparisons inside the deciding transaction before history. */
   readonly validateInputs: () => void;
   /** Closes only this request's owned Core reader, never the borrowed Workspace writer. */
   readonly close: () => void;
@@ -646,8 +645,16 @@ function* nativeSchemaApplicationSteps(
         files: [],
         statements: [],
         publishHistory() {},
-        revalidate,
-        validateInputs: revalidate,
+        validateInputs() {
+          revalidate();
+          if (
+            !isDeepStrictEqual(
+              getCommandRequestRecordFromDb(workspaceDb, receipt.key, receipt.createdAt),
+              retainedReceipt
+            )
+          )
+            throw new NativeSchemaReadsetConflict();
+        },
         close,
       };
     }
@@ -796,7 +803,7 @@ function* nativeSchemaApplicationSteps(
       revalidate();
       observations!.revalidate();
       if (getCommandRequestRecordFromDb(workspaceDb, receipt.key, receipt.createdAt))
-        throw new NotebookError('conflict');
+        throw new NativeSchemaReadsetConflict();
     };
     transferred = true;
     return {
@@ -804,7 +811,6 @@ function* nativeSchemaApplicationSteps(
       files,
       statements,
       receiptRecord,
-      revalidate,
       validateInputs,
       publishHistory: () => {
         prepareSchemaApplicationHistory({

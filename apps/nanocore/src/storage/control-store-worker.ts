@@ -16,7 +16,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -123,8 +123,8 @@ import {
 import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { GoalCommandError } from '../runtime/goal-error.js';
+import { advanceGoalRevision } from '../runtime/goal-native.js';
 import {
-  advanceGoalRevision,
   applyControlGoalCommand,
   type PreparedControlGoalCommand,
   prepareControlGoalCommand,
@@ -538,6 +538,7 @@ import {
   createNanoHostCoreReads,
   isAdmittedWorkerStorageContributorAuthorized,
   readCurrentHostReadyFactsFromNative,
+  readWorkerStorageAudience,
 } from './nanohost-core-reads.js';
 import {
   NanoHostDesiredObjectsRefusal,
@@ -732,8 +733,7 @@ const CORE_WRITE_COMMIT_STAGE_INVENTORY: Readonly<Record<CoreWriteCommitStageKin
     'app-candidate-commit': 'control-store-worker.ts:maintainDatabase(app-kernel:candidate)',
     'app-final-file-replace': 'control-store-worker.ts:maintainDatabase(app-kernel:file-replace)',
     migration: 'control-store-worker.ts:openDatabase(provision/migrate)',
-    'history-publication':
-      'control-store-worker.ts:flush(preparedSchemaApplication.publishHistory)',
+    'history-publication': 'control-store-worker.ts:flush(prepared.publishHistory)',
     'policy-state': 'runtime-policy-publication.ts:applyRuntimePolicyPublicationWithDecision',
     'refusal-audit': 'control-store-worker.ts:flush(protocolAudit/transportAudit)',
     'nanohost-native-sql':
@@ -3230,6 +3230,11 @@ function applyNanoHostOwnerMutation(
           const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
           const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
           const pre = authority?.precondition;
+          if (
+            'authorizedContributorRefs' in mutation.input &&
+            !pre?.expectedContributors?.contributors.length
+          )
+            throw new ControlProductPreconditionError();
           if (pre) {
             if (
               (pre.expectedAttemptOperationId !== undefined &&
@@ -3269,17 +3274,18 @@ function applyNanoHostOwnerMutation(
               }
             }
             if (pre.expectedContributors) {
+              const { contributors, proof } = pre.expectedContributors;
               if (
                 mutation.input.kind !== 'activate' &&
                 'authorizedContributorRefs' in mutation.input &&
-                mutation.input.authorizedContributorRefs.length !== pre.expectedContributors.length
+                mutation.input.authorizedContributorRefs.length !== contributors.length
               ) {
                 throw new WorkerStorageBindingError(
                   'authorization_denied',
                   'Worker storage contributor is not currently authorized.'
                 );
               }
-              if (pre.expectedContributors.length > 0) {
+              if (contributors.length > 0) {
                 if (workspace?.state !== 'active') {
                   throw new WorkerStorageBindingError(
                     'authorization_denied',
@@ -3289,7 +3295,51 @@ function applyNanoHostOwnerMutation(
                 let wsRead: ReturnType<typeof openAdmittedWorkspaceReadDb> | undefined;
                 try {
                   wsRead = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-                  for (const contributor of pre.expectedContributors) {
+                  if ('authorizedContributorRefs' in mutation.input) {
+                    // The Core opening owns the installed policy revision. The selection only supplies its candidate document.
+                    const publication = databases.get(
+                      `core:${coreDbPath(coreDb.dataRoot)}`
+                    )?.runtimePolicy;
+                    const lineage = proof?.lineage;
+                    if (
+                      !proof ||
+                      !lineage ||
+                      proof.attemptId !== attempt.attemptId ||
+                      lineage.workspaceId !== attempt.workspaceId ||
+                      lineage.threadId !== attempt.threadId ||
+                      lineage.turnId !== attempt.turnId ||
+                      lineage.launchId !== attempt.launchId ||
+                      lineage.packageSnapshotId !== attempt.inputRef ||
+                      mutation.input.workspaceId !== attempt.workspaceId ||
+                      mutation.input.threadId !== attempt.threadId ||
+                      publication?.state !== 'active' ||
+                      publication.identity?.workspaceRevisions.find(
+                        (row) => row.workspaceId === attempt.workspaceId
+                      )?.revision !== policyDigest(proof.policy)
+                    )
+                      throw new ControlProductPreconditionError();
+                    const current = readWorkerStorageAudience(
+                      { core: coreDb, workspaceDb: wsRead },
+                      attempt.workspaceId,
+                      lineage,
+                      proof.policy,
+                      contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+                        workspaceId,
+                        threadId,
+                        contributorRef,
+                      }))
+                    );
+                    if (
+                      !current.proof ||
+                      current.proof.digest !== proof.digest ||
+                      !isDeepStrictEqual(
+                        current.authorizedContributorRefs,
+                        mutation.input.authorizedContributorRefs
+                      )
+                    )
+                      throw new ControlProductPreconditionError();
+                  }
+                  for (const contributor of contributors) {
                     if (
                       contributor.workspaceId !== attempt.workspaceId ||
                       !isCanonicalUserActive(coreDb, contributor.responsibleUserId)
@@ -4324,7 +4374,6 @@ const transactionHandlers: {
   'schema-application'(owner, sqlite, request) {
     if (!request.preparedSchemaApplication || owner.scopeDb?.scope !== 'workspace')
       throw new ControlProductPreconditionError();
-    request.preparedSchemaApplication.revalidate();
     apply(sqlite, request.preparedSchemaApplication.statements);
     if (request.preparedSchemaApplication.receiptRecord) {
       insertWorkspaceCommandRequestRowInTx(
@@ -6461,90 +6510,6 @@ function flush(owner: OwnedDatabase): void {
       return;
     }
   }
-  // Forecast admission may have yielded. A stale read set here is a definite refusal,
-  // before deciding history publication. Do not yield again through the SQL cut.
-  if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
-    try {
-      request.preparedSchemaApplication.validateInputs();
-    } catch (error) {
-      const domain = domainRefusal(request.operation, error, request);
-      request.refusal = domain
-        ? { ...failure(request.id, 'precondition'), domain }
-        : failure(request.id, failureCode(error, [request.id]));
-    }
-  }
-  if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
-    if (request.v101) {
-      const v101 = request.v101;
-      const historyCell = v101.stagePlan
-        ? stageCellFor(v101, 'history-publication')
-        : v101.decisionCell;
-      const decision = tryWorkerDecide(historyCell);
-      if (!decision.won || !hasRemainingTime(v101.deadline)) {
-        if (decision.won) {
-          sealDecisionFinal(historyCell, 'DECIDING', 'NOT_COMMITTED');
-        } else if (
-          decision.observed.generation === historyCell.generation &&
-          decision.observed.state === 'REVOKED'
-        ) {
-          sealDecisionFinal(historyCell, 'REVOKED', 'NOT_COMMITTED');
-        }
-        v101.stages.push({
-          stage: 'history-publication',
-          disposition: 'proved-not-committed',
-          originalKey: v101.originalKey,
-        });
-        v101.decisionState = 'NOT_COMMITTED';
-        v101.productWritten = false;
-        v101.auditWritten = false;
-        v101.classifiedOutcome = buildCandidateClassifiedOutcome({
-          v101,
-          provedNotStarted: true,
-          reason: decision.won ? 'expired' : 'revoked',
-          auditWritten: false,
-        });
-        request.refusal = failure(request.id, 'precondition', 'not-committed');
-      } else {
-        try {
-          request.preparedSchemaApplication.publishHistory();
-          sealDecisionFinal(historyCell, 'DECIDING', 'COMMITTED');
-          v101.stages.push({
-            stage: 'history-publication',
-            disposition: 'committed',
-            originalKey: v101.originalKey,
-          });
-        } catch (error) {
-          sealDecisionFinal(historyCell, 'DECIDING', 'UNKNOWN');
-          v101.stages.push({
-            stage: 'history-publication',
-            disposition: 'unknown',
-            originalKey: v101.originalKey,
-          });
-          v101.decisionState = 'UNKNOWN';
-          v101.productWritten = 'unknown';
-          // Once publication begins a failure cannot attest a not-committed domain refusal.
-          request.refusal = failure(request.id, failureCode(error, [request.id]), 'unknown');
-          v101.classifiedOutcome = buildCandidateClassifiedOutcome({
-            v101,
-            provedNotStarted: false,
-            error,
-            auditWritten: false,
-          });
-          refuseSuccessors(owner, request);
-        }
-      }
-    } else {
-      try {
-        request.preparedSchemaApplication.publishHistory();
-      } catch (error) {
-        const domain = domainRefusal(request.operation, error, request);
-        request.refusal = domain
-          ? { ...failure(request.id, 'precondition'), domain }
-          : failure(request.id, failureCode(error, [request.id]));
-        refuseSuccessors(owner, request);
-      }
-    }
-  }
   const publications = (request.preparedPublications ?? []).map(
     (path) => [path, owner.publications.get(path)] as const
   );
@@ -6873,6 +6838,36 @@ function flush(owner: OwnedDatabase): void {
             }
           }
         }
+        if (request.preparedSchemaApplication) {
+          // The forecast granted the full exclusion set. Recheck after BEGIN IMMEDIATE
+          // and receipt lookup, before history or even a piggybacked receipt write.
+          const prepared = request.preparedSchemaApplication;
+          prepared.validateInputs();
+          const historyCell = stageCellFor(v101, 'history-publication');
+          const decision = tryWorkerDecide(historyCell);
+          if (!decision.won || !hasRemainingTime(v101.deadline)) {
+            if (decision.won) sealDecisionFinal(historyCell, 'DECIDING', 'NOT_COMMITTED');
+            throw new ControlProductPreconditionError();
+          }
+          try {
+            prepared.publishHistory();
+          } catch (error) {
+            // SQL rollback cannot undo a partially published history.
+            sealDecisionFinal(historyCell, 'DECIDING', 'UNKNOWN');
+            v101.stages.push({
+              stage: 'history-publication',
+              disposition: 'unknown',
+              originalKey: v101.originalKey,
+            });
+            throw error;
+          }
+          sealDecisionFinal(historyCell, 'DECIDING', 'COMMITTED');
+          v101.stages.push({
+            stage: 'history-publication',
+            disposition: 'committed',
+            originalKey: v101.originalKey,
+          });
+        }
         if (
           ackOwnerKind !== null &&
           !isApplySync &&
@@ -6949,6 +6944,15 @@ function flush(owner: OwnedDatabase): void {
       };
     }
 
+    // Schema has exactly two stages. Only history can have run before the SQL outcome.
+    if (request.preparedSchemaApplication && v101.stages.length === 0) {
+      finalizeCellPreDecidingNotCommitted(stageCellFor(v101, 'history-publication'));
+      v101.stages.push({
+        stage: 'history-publication',
+        disposition: 'proved-not-committed',
+        originalKey: v101.originalKey,
+      });
+    }
     v101.stages.push(txResult.stageOutcome);
     const { earlierCommitted, earlierUnknown } = summarizeEarlierStages(v101.stages);
 

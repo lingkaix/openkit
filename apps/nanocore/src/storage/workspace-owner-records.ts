@@ -3,8 +3,26 @@ import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { WorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
-import { type CoreDb, readWorkspaceLifecycle } from './db.js';
+import { type CoreDb, openCoreReadDb, readWorkspaceLifecycle } from './db.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
+
+/**
+ * Resolves the current owner-only personal Workspace, retaining the original derivation for an absent binding.
+ *
+ * @param userId Canonical user id.
+ * @param dataRoot Actual Core owner, when present; in-memory callers retain the initial derivation.
+ * @returns Current bound personal Workspace id, or its original identity when no binding exists.
+ */
+export function quickChatWorkspaceIdForUser(userId: string, dataRoot?: string | null): string {
+  const initialId = deriveEntityId('ws', ['quick_chat', userId]);
+  if (!dataRoot) return initialId;
+  const core = openCoreReadDb(dataRoot);
+  try {
+    return resolvePersonalWorkspaceIdInDb(core, userId);
+  } finally {
+    core.sqlite.close();
+  }
+}
 
 const workspaceInitializations = new WeakMap<object, Map<string, number>>();
 

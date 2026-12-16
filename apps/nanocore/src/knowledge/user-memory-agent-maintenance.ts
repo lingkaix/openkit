@@ -26,8 +26,8 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { admitControlMaintenance } from './knowledge-agent-maintenance.js';
-import { admitMemoryContext, readMemorySnapshot, readMemoryUser } from './memory-lifecycle.js';
-import { readMemorySuppressions } from './memory-maintenance.js';
+import { admitMemoryContext, memoryPathExists, readMemoryUser } from './memory-lifecycle.js';
+import { readMemorySnapshot, readMemorySuppressions } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
   createNotebookAgentEditing,
@@ -116,7 +116,10 @@ export async function prepareUserMemoryMaintenance(
   }
   admitMemoryContext(context, 'knowledge.write');
   input.signal.throwIfAborted();
-  if (!lstatSync(owner.notebookRoot, { throwIfNoEntry: false })) {
+  const exists = await memoryPathExists(owner.notebookRoot);
+  input.signal.throwIfAborted();
+  admitMemoryContext(context, 'knowledge.write');
+  if (!exists) {
     if (await readMemorySnapshot(userDb.dataRoot, userDb.userId, 'user.memory-initialized', []))
       throw new NotebookError('recovery_required');
     input.signal.throwIfAborted();

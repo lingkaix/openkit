@@ -24,7 +24,8 @@ import {
 } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { GoalCommandError } from '../runtime/goal-error.js';
-import { advanceGoalRevision, goalPlanDigest } from '../runtime/goal-owner.js';
+import { advanceGoalRevision } from '../runtime/goal-native.js';
+import { goalPlanDigest } from '../runtime/goal-owner.js';
 import {
   StoredGoalCardTaskV1Schema,
   StoredGoalCardV1Schema,

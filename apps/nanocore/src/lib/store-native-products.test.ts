@@ -46,10 +46,6 @@ import {
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
-  admitTurnWithThreadBindingInTransaction,
-  transitionTurnLifecycleInTransaction,
-} from '../storage/work-lifecycle-native.js';
-import {
   listNativeProducts,
   nativeProductScope,
   readAdmittedWorkspaceKnowledgeSelection,
@@ -59,6 +55,7 @@ import {
   readWorkspaceKnowledgeProposalInventory,
 } from '../storage/workspace-file-records.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import {
   createTestServerThread,
   createTestServerWorkStore,
@@ -312,20 +309,21 @@ describe('native Store authority and immutable closure', () => {
         db.sqlite.prepare(`SELECT revision FROM ${table} WHERE id = ?`).pluck().get(id) as number;
       const turnFact = () =>
         db.sqlite.prepare('SELECT revision, status FROM control_turns WHERE id = ?').get(turn.id);
-      // Run the deciding production writers on the Store's real Workspace. The Gate UI is not needed.
-      const first = admitTurnWithThreadBindingInTransaction(db.sqlite, {
+      // The lifecycle writers refuse Main. The Worker fixture runs them on the Store's Workspace.
+      const write = sandboxFixture(db.sqlite.name);
+      const first = write('admitTurn', {
         ...original,
         expectedTurnRevision: revision('control_turns', turn.id),
         expectedThreadRevision: revision('control_threads', thread.id),
       });
       expect(turnFact()).toMatchObject({ status: 'Running', revision: first.turnRevision });
-      const waiting = transitionTurnLifecycleInTransaction(db.sqlite, {
+      const waiting = write('finishTurn', {
         ...original,
         edgeId: 'T4',
         expectedTurnRevision: first.turnRevision,
       });
       expect(turnFact()).toMatchObject({ status: 'Waiting', revision: waiting.turnRevision });
-      const queued = transitionTurnLifecycleInTransaction(db.sqlite, {
+      const queued = write('finishTurn', {
         ...original,
         edgeId: 'T5',
         expectedTurnRevision: waiting.turnRevision,
@@ -337,11 +335,11 @@ describe('native Store authority and immutable closure', () => {
         expectedTurnRevision: queued.turnRevision,
         expectedThreadRevision: revision('control_threads', thread.id),
       };
-      const second = admitTurnWithThreadBindingInTransaction(db.sqlite, secondInput);
+      const second = write('admitTurn', secondInput);
       expect(second.turnRevision).toBe(queued.turnRevision + 1);
       const committed = turnFact();
       expect(committed).toMatchObject({ status: 'Running', revision: second.turnRevision });
-      expect(admitTurnWithThreadBindingInTransaction(db.sqlite, secondInput)).toEqual(second);
+      expect(write('admitTurn', secondInput)).toEqual(second);
       expect(turnFact()).toEqual(committed);
       for (const [key, edgeId, state] of [
         [`turn-admit:${turn.id}:${first.turnRevision - 1}`, 'T1', 'Running'],

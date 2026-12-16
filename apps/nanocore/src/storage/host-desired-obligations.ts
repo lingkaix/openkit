@@ -43,9 +43,8 @@ import {
   RetirementInspectionIntentSchema,
   RetirementInspectionReceiptSchema,
 } from './core-journal-codecs.js';
-import type { DesiredStepTransition } from './core-write-ports.js';
+import type { DesiredAllocationTransition, DesiredStepTransition } from './core-write-ports.js';
 import type {
-  DesiredAllocationTransition,
   DesiredAuthoritativeReadyContext,
   DesiredBoundObligation,
 } from './desired-object-decide.js';
@@ -64,7 +63,7 @@ import {
   readNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import { controlExecutionSteps, controlExecutions } from './schema/execution-journal.js';
-import { schedulerExecutionAttempts } from './schema/scheduler-execution-attempts.js';
+import { schedulerExecutionAttempts } from './schema/index.js';
 import type { CoreDb } from './vault-homes.js';
 
 function maxBigInt(a: bigint, b: bigint): bigint {

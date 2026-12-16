@@ -5,10 +5,13 @@ import {
   ThreadSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import type { FsStore } from '../lib/store.js';
 import { evaluatePolicyKernel, selectThreadBoundaries } from '../policy/workspace-access.js';
 import type { CoreDb } from '../storage/db.js';
-import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
+import {
+  quickChatWorkspaceIdForUser,
+  resolvePersonalWorkspaceIdInDb,
+} from '../storage/workspace-owner-records.js';
 import type { ThreadPolicyActor } from './identity.js';
 import { readThreadPolicyAncestors } from './thread-policy-ancestors.js';
 

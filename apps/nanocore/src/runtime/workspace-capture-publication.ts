@@ -35,7 +35,7 @@ export interface NanoHostFinalPublicationGuard {
 
 /** Opens the existing actual Workspace physical owner before submitting one exact stage. */
 async function publish(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   value: ControlWorkspaceCapture,
   guard?: NanoHostFinalPublicationGuard
 ) {
@@ -119,7 +119,7 @@ export async function publishWorkspaceCapture(
 
 /** Commits original recovery evidence without treating raw-source absence as proof of no external effect. */
 export async function publishWorkspaceCaptureRecovery(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   anchor: WorkspaceCaptureAnchor,
   identity: WorkspaceCollectionIdentity,
   source: RawWorkspaceCapture | null,
@@ -141,7 +141,7 @@ export async function publishWorkspaceCaptureRecovery(
 
 /** Resolves only the original accepted capture receipt in the same physical deciding section. */
 export async function publishWorkspaceCaptureCompletion(
-  db: WorkspaceDb,
+  db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   anchor: WorkspaceCaptureAnchor,
   identity: WorkspaceCollectionIdentity,
   source: RawWorkspaceCapture | null,

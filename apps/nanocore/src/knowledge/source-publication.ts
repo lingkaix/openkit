@@ -30,7 +30,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { prepareWorkspaceKnowledgeSelection } from '../storage/control-store-knowledge.js';
 import { readPriorSourceAdmission, readSourceEvidence } from '../storage/user-memory-records.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
-import { readMemorySnapshot } from './memory-lifecycle.js';
+import { readMemorySnapshot } from './memory-maintenance.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import { initializeNotebookNative } from './notebook-initialization.js';
 import type { NotebookPublicationOwner } from './notebook-publication.js';
@@ -99,7 +99,7 @@ export function readPublishedSourcePointers(
   database: NotebookPublicationOwner
 ): ReadonlyMap<string, SourcePointer> {
   validateDatabase({ owner, database });
-  const { captures, initialized } =
+  const evidence =
     database.kind === 'user'
       ? database.userDb.sourceEvidence
       : readSourceEvidence(
@@ -119,12 +119,16 @@ export function readPublishedSourcePointers(
       : undefined;
   const root = sourceNotebookRoot(owner);
   if (!selection && !lstatSync(join(root, 'notebook.git'), { throwIfNoEntry: false })) {
-    if (lstatSync(root, { throwIfNoEntry: false }) || captures.length || initialized)
+    if (
+      lstatSync(root, { throwIfNoEntry: false }) ||
+      evidence.captures.length ||
+      evidence.initialized
+    )
       throw new NotebookError('recovery_required');
     return new Map();
   }
   const pointers = readSourcePointers(owner, undefined, selection);
-  for (const { resource } of captures)
+  for (const { resource } of evidence.captures)
     if (
       !resource?.startsWith('knowledge-source:') ||
       !pointers.has(resource.slice('knowledge-source:'.length))
