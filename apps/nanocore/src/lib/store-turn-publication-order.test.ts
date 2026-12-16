@@ -75,6 +75,41 @@ const transport = vi.hoisted(() => ({
 }));
 type ItemIdentity = Pick<Item, 'id' | 'turnId'>;
 type ObservedItemInput = { item?: ItemIdentity; stagedItem?: ItemIdentity };
+const entrySeam = vi.hoisted(() => ({
+  byClient: new WeakMap<
+    object,
+    {
+      readonly entry: CoreWriteEntry;
+      readonly openings: ReadonlyMap<string, { readonly path: string }>;
+      readonly reservedInputBytes: (database: string | undefined) => number;
+    }
+  >(),
+  onProgressCopyDelta: undefined as undefined | ((database: string, delta: number) => void),
+}));
+
+// Passively capture the real CoreWriteEntry and reservedInputBytes callback wired by ControlStoreWorkerClient.
+vi.mock('../storage/core-write-entry.js', async (load) => {
+  const actual = await load<typeof import('../storage/core-write-entry.js')>();
+  return {
+    ...actual,
+    createCoreWriteEntry: ((deps) => {
+      const wrappedDeps = {
+        ...deps,
+        adjustProgressCopyBytes(database: string, delta: number) {
+          deps.adjustProgressCopyBytes(database, delta);
+          entrySeam.onProgressCopyDelta?.(database, delta);
+        },
+      };
+      const entry = actual.createCoreWriteEntry(wrappedDeps);
+      entrySeam.byClient.set(deps.getClientPort(), {
+        entry: entry as unknown as CoreWriteEntry,
+        openings: deps.openings,
+        reservedInputBytes: deps.reservedInputBytes,
+      });
+      return entry;
+    }) as typeof actual.createCoreWriteEntry,
+  };
+});
 
 // Hold only a real post-COMMIT transport reply. Native preparation, SQL and replies stay unchanged.
 vi.mock('node:worker_threads', async (load) => {
@@ -296,6 +331,7 @@ afterEach(async () => {
   transport.postedItemIds.length = 0;
   transport.postedItemRpcIds.clear();
   transport.beforeExit = undefined;
+  entrySeam.onProgressCopyDelta = undefined;
   held?.deliver?.();
   try {
     await Promise.allSettled(pending.splice(0));
@@ -749,46 +785,40 @@ for (const pressure of [
       }),
     };
     const client = getControlStoreWorkerClient();
-    const state = client as unknown as {
-      entry: CoreWriteEntry;
-      progressCopyBytes?: Map<string, number>;
-      turnTails: Map<string, { pending: number }>;
-      pendingTurnPublications(key: string): number;
-    };
+    const seam = entrySeam.byClient.get(client);
+    expect(seam).toBeDefined();
+    const { entry, openings, reservedInputBytes } = seam!;
     let peakBytes = 0,
       peakAggregateBytes = 0,
+      peakProgressCopyBytes = 0,
       peakCount = 0,
       peakTurn = 0,
       observations = 0,
       observerErrors = 0;
-    const progressCopyBytes = state.progressCopyBytes ?? new Map<string, number>(); // Passive OLD observation: no future credit feature exists.
+    const activeTurnPublications = new Map<string, number>();
     const acceptedProgressBytes: number[] = [];
     const acceptedProgressIds = new Set<string>();
     const restore: Array<() => void> = [];
     const observedDatabases = new Set([`workspace:${workspaceDbPath(f.root, f.workspace.id)}`]);
-    const aggregate = (database: string) =>
-      state.entry.inputBytesFor(database) + (progressCopyBytes.get(database) ?? 0);
+    const aggregate = (database: string) => reservedInputBytes(database);
+    const progressCopyBytesFor = (database: string) =>
+      reservedInputBytes(database) - entry.inputBytesFor(database);
     const sample = () => {
       try {
         observations++;
-        const databases = new Set([...observedDatabases, ...progressCopyBytes.keys()]);
-        peakBytes = Math.max(
-          peakBytes,
-          ...[...databases].map((db) => state.entry.inputBytesFor(db))
-        );
-        peakAggregateBytes = Math.max(peakAggregateBytes, 0, ...[...databases].map(aggregate));
-        if (
-          [...progressCopyBytes.values()].some((value) => !Number.isSafeInteger(value) || value < 0)
-        )
-          observerErrors++;
-        peakCount = Math.max(
-          peakCount,
-          ...[...databases].map((db) => state.entry.outstandingCount(db))
-        );
+        const databases = [...observedDatabases];
+        peakBytes = Math.max(peakBytes, ...databases.map((db) => entry.inputBytesFor(db)));
+        peakAggregateBytes = Math.max(peakAggregateBytes, 0, ...databases.map(aggregate));
+        const copyValues = databases.map(progressCopyBytesFor);
+        if (copyValues.some((value) => !Number.isSafeInteger(value) || value < 0)) observerErrors++;
+        peakProgressCopyBytes = Math.max(peakProgressCopyBytes, 0, ...copyValues);
+        peakCount = Math.max(peakCount, ...databases.map((db) => entry.outstandingCount(db)));
         peakTurn = Math.max(
           peakTurn,
           0,
-          ...[...state.turnTails.keys()].map((key) => state.pendingTurnPublications(key))
+          ...[...activeTurnPublications.entries()].map(
+            ([key, pending]) => pending + entry.pendingTurnPublications(key)
+          )
         );
       } catch {
         observerErrors++;
@@ -798,10 +828,29 @@ for (const pressure of [
     const publication = vi.spyOn(client, 'runTurnPublication').mockImplementation((...args) => {
       const database = args[0].database;
       observedDatabases.add(database);
-      const before = state.entry.outstandingCount(database);
+      const before = entry.outstandingCount(database);
       const result = Reflect.apply(originalPublication, client, args);
       // Reservation and tail installation are synchronous before first preparation await.
       try {
+        const admittedPublication = entry.outstandingCount(database) > before;
+        if (admittedPublication) {
+          const physicalPath = openings.get(database)?.path ?? args[0].path;
+          const turnKeys = [...new Set(args[1])].map((turn) =>
+            JSON.stringify([physicalPath, turn])
+          );
+          for (const key of turnKeys)
+            activeTurnPublications.set(key, (activeTurnPublications.get(key) ?? 0) + 1);
+          sample();
+          const releaseTurnKeys = () => {
+            for (const key of turnKeys) {
+              const next = (activeTurnPublications.get(key) ?? 0) - 1;
+              if (next <= 0) activeTurnPublications.delete(key);
+              else activeTurnPublications.set(key, next);
+            }
+            sample();
+          };
+          void result.then(releaseTurnKeys, releaseTurnKeys);
+        }
         const preview: ObservedItemInput | undefined = args[5];
         const owned = args[2] as unknown;
         const caller =
@@ -816,7 +865,7 @@ for (const pressure of [
         if (
           selected?.turnId === progressTurn.id &&
           progress.some((item) => item.id === selected.id) &&
-          state.entry.outstandingCount(database) > before
+          admittedPublication
         ) {
           acceptedProgressBytes.push(aggregate(database));
           acceptedProgressIds.add(selected.id);
@@ -828,14 +877,21 @@ for (const pressure of [
     });
     restore.push(() => publication.mockRestore());
     // Observe actual original accounting mutations, forwarding each exactly once; no admission/result override.
-    // W1 owns pending and backing in the entry closure. Sample its live counters
-    // at admission/post and each synchronous reservation, not a copied client map.
+    // W1 owns pending and backing in the entry closure and seals client.#entry/#progressCopyBytes/#turnTails.
+    // Sample live entry and reservedInputBytes counters at admission/post and each synchronous reservation.
     restore.push(
       observeCoreWriteEntry((event) => {
         observedDatabases.add(event.databaseKey);
         sample();
       })
     );
+    entrySeam.onProgressCopyDelta = (db) => {
+      observedDatabases.add(db);
+      sample();
+    };
+    restore.push(() => {
+      entrySeam.onProgressCopyDelta = undefined;
+    });
     // enqueue precedes outstanding.set; ref runs synchronously after it and before
     // waiting for readiness or posting. Outer publication credits use the other increment path.
     transport.afterRef = sample;
@@ -843,43 +899,24 @@ for (const pressure of [
       transport.afterRef = undefined;
     });
     let peakUnpostedCount = 0;
-    const increment = state.entry.incrementOutstanding;
-    const outstanding = vi.spyOn(state.entry, 'incrementOutstanding').mockImplementation((db) => {
+    const increment = entry.incrementOutstanding;
+    const outstanding = vi.spyOn(entry, 'incrementOutstanding').mockImplementation((db) => {
       increment(db);
       observedDatabases.add(db);
       sample();
       // This reservation precedes preparation and cannot yet have a Worker post.
-      peakUnpostedCount = Math.max(peakUnpostedCount, state.entry.outstandingCount(db));
+      peakUnpostedCount = Math.max(peakUnpostedCount, entry.outstandingCount(db));
     });
     restore.push(() => outstanding.mockRestore());
-    const adjust = state.entry.adjustBacking;
+    const adjust = entry.adjustBacking;
     const reservation = vi
-      .spyOn(state.entry, 'adjustBacking')
+      .spyOn(entry, 'adjustBacking')
       .mockImplementation((db, input, material) => {
         adjust(db, input, material);
         if (db) observedDatabases.add(db);
         sample();
       });
     restore.push(() => reservation.mockRestore());
-    for (const map of [progressCopyBytes, state.turnTails]) {
-      for (const method of ['set', 'delete'] as const) {
-        const descriptor = Object.getOwnPropertyDescriptor(map, method);
-        const original = map[method];
-        Object.defineProperty(map, method, {
-          configurable: true,
-          writable: true,
-          value: function (...args: unknown[]) {
-            const result = Reflect.apply(original, this, args);
-            sample();
-            return result;
-          },
-        });
-        restore.push(() => {
-          if (descriptor) Object.defineProperty(map, method, descriptor);
-          else Reflect.deleteProperty(map, method);
-        });
-      }
-    }
     const durableStatus = { ...progress[0]!, id: allocateEntityId('it') };
     const gate = holdReply('item', new Set(progress.map((item) => item.id)));
     const offers = [
@@ -1033,18 +1070,20 @@ for (const pressure of [
     expect(calls[0]!).toHaveLength(1); // The selected public API carries its settled/display category.
     expect(calls[0]![1]).toBeUndefined(); // Generic status/terminal category must not imply progress.
     if (laterBytePressure) expect(await competing).toEqual({ status: 'ok', value: laterDurable });
-    expect(state.progressCopyBytes).toBeInstanceOf(Map);
+    expect(peakProgressCopyBytes).toBeGreaterThan(0);
     expect(observations).toBeGreaterThan(0);
     expect(observerErrors).toBe(0);
     expect(acceptedProgressBytes.length).toBeGreaterThan(0);
     expect(acceptedProgressBytes.every((bytes) => bytes <= 31 * 1024 * 1024)).toBe(true);
     expect(peakAggregateBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
-    expect([...progressCopyBytes.values()].every((bytes) => bytes === 0)).toBe(true);
+    expect([...observedDatabases].every((db) => progressCopyBytesFor(db) === 0)).toBe(true);
     expect(peakBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
     expect(peakUnpostedCount).toBeGreaterThan(0);
     expect(peakCount).toBeGreaterThanOrEqual(peakUnpostedCount);
     expect(peakCount).toBeLessThanOrEqual(1024);
+    expect(peakTurn).toBeGreaterThan(0);
     expect(peakTurn).toBeLessThanOrEqual(8);
+    expect(activeTurnPublications.size).toBe(0);
     const expected = f.store.getTurnById(f.turn.id).items;
     if (unmarkedStatus)
       expect(expected.find((item) => item.id === durableStatus.id)).toEqual(durableStatus);
