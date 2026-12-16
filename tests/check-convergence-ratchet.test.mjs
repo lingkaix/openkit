@@ -10,24 +10,12 @@ const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const ratchet = join(repoRoot, 'scripts/check-convergence-ratchet.mjs');
 
 const checkerScripts = {
-  'object-model': 'scripts/check-object-model.mjs',
-  'module-deps': 'scripts/check-module-deps.mjs',
   'truth-index': 'scripts/check-truth-index.mjs',
   'test-governance': 'scripts/validate-test-governance.mjs',
 };
 
 function smallCounts() {
   return {
-    'object-model': {
-      factsWithMultipleWriters: 2,
-      holdsWithoutExit: 1,
-    },
-    'module-deps': {
-      privateImports: 5,
-      wrongDirection: 3,
-      cycleEdges: 4,
-      rustDirection: 2,
-    },
     'truth-index': {
       duplicates: 2,
       stale: 3,
@@ -40,7 +28,7 @@ function smallCounts() {
   };
 }
 
-function writeFixture(t, { baselineCounts, outputCounts = baselineCounts, omit = [] }) {
+function writeFixture(t, { baselineCounts, outputCounts = baselineCounts, omit = [], files = {} }) {
   const root = mkdtempSync(join(tmpdir(), 'convergence-ratchet-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -69,6 +57,10 @@ function writeFixture(t, { baselineCounts, outputCounts = baselineCounts, omit =
       join(root, script),
       `console.log(JSON.stringify(${JSON.stringify(outputCounts[id])}, null, 2));\n`
     );
+  }
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
   }
   return root;
 }
@@ -115,19 +107,36 @@ test('passes when every count equals the baseline', (t) => {
   const result = runRatchet(root);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, '');
-  assert.match(result.stdout, /4 checkers/u);
+  assert.match(result.stdout, /2 checkers/u);
+  assert.match(result.stdout, /convergence trend: D4 cognitiveComplexity=0/u);
   assert.doesNotMatch(result.stdout, /missing checker/u);
+});
+
+test('prints the structural signals as one non-blocking trend line', (t) => {
+  const counts = smallCounts();
+  const root = writeFixture(t, {
+    baselineCounts: counts,
+    files: {
+      'apps/example/pass.ts': 'export function forward(value) { return target(value); }\n',
+    },
+  });
+  const result = runRatchet(root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    /^convergence trend: D4 cognitiveComplexity=0 D5 cohesionComponents=0 D6 listThenSearch=0 D7 passThrough=2 \(non-blocking\)$/mu
+  );
 });
 
 test('fails when a count rises above the baseline', (t) => {
   const baselineCounts = smallCounts();
   const outputCounts = smallCounts();
-  outputCounts['module-deps'].wrongDirection += 1;
+  outputCounts['truth-index'].orphans += 1;
   const root = writeFixture(t, { baselineCounts, outputCounts });
   const result = runRatchet(root);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /wrongDirection/u);
-  assert.match(result.stderr, /above baseline 3/u);
+  assert.match(result.stderr, /orphans/u);
+  assert.match(result.stderr, /above baseline 1/u);
 });
 
 test('fails when a count falls below the baseline until the baseline is lowered', (t) => {
@@ -144,12 +153,12 @@ test('fails when a count falls below the baseline until the baseline is lowered'
 test('fails when a count and its baseline both rise above the predecessor', (t) => {
   const predecessorCounts = smallCounts();
   const raised = smallCounts();
-  raised['object-model'].holdsWithoutExit += 1;
+  raised['truth-index'].stale += 1;
   const root = writeFixture(t, { baselineCounts: raised, outputCounts: raised });
   const predecessorPath = writePredecessor(root, predecessorCounts);
   const result = runRatchet(root, ['--predecessor', predecessorPath]);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /object-model\.holdsWithoutExit baseline 2 is above predecessor 1/u);
+  assert.match(result.stderr, /truth-index\.stale baseline 4 is above predecessor 3/u);
   assert.doesNotMatch(result.stderr, /above baseline/u);
 });
 
@@ -161,6 +170,38 @@ test('passes a first-introduced count at the measured value', (t) => {
   const predecessorPath = writePredecessor(root, predecessorCounts);
   const result = runRatchet(root, ['--predecessor', predecessorPath]);
   assert.equal(result.status, 0, result.stderr);
+});
+
+test('retired duplicate counts are predecessor-only', (t) => {
+  const counts = smallCounts();
+  const predecessorCounts = smallCounts();
+  predecessorCounts['object-model'] = {
+    factsWithMultipleWriters: 22,
+    holdsWithoutExit: 4,
+  };
+  predecessorCounts['module-deps'] = {
+    privateImports: 5,
+    wrongDirection: 3,
+    cycleEdges: 4,
+    rustDirection: 2,
+  };
+  const root = writeFixture(t, { baselineCounts: counts, outputCounts: counts });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const predecessor = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(predecessor.status, 0, predecessor.stderr);
+
+  const candidateCounts = smallCounts();
+  candidateCounts['object-model'] = {
+    factsWithMultipleWriters: 22,
+    holdsWithoutExit: 4,
+  };
+  const candidateRoot = writeFixture(t, {
+    baselineCounts: candidateCounts,
+    outputCounts: counts,
+  });
+  const candidate = runRatchet(candidateRoot);
+  assert.equal(candidate.status, 1);
+  assert.match(candidate.stderr, /baseline\.checkers\.object-model is not a known checker/u);
 });
 
 test('fails a first-introduced count above the measured value', (t) => {

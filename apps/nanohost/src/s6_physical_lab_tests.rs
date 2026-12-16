@@ -33,13 +33,15 @@ use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::{S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, v1_address_for};
-use crate::epoch_coordinator::EpochCoordinator;
-use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
-use crate::openshell_client::{
+use crate::epoch_runtime::EpochCoordinator;
+use crate::exec_core::ExecutorOutcome;
+use crate::boundary_tests::create_receipt_witness_tests::StopObservation;
+use crate::epoch_runtime::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
-use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
-use crate::persistent_volume::{StorageAttachmentRequest, StorageMount, StorageTargetBinding};
+use crate::durable_store::tests::{stored_association, stored_layout, test_store};
+use crate::contract::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::epoch_runtime::StorageMount;
 
 const LAB_OPT_IN_ENV: &str = "OPENKIT_S6_PHYSICAL_LAB";
 const STOCK_GATEWAY_DOCKER_SOCKET: &str = "/run/s6-gateway-docker.sock";
@@ -586,7 +588,7 @@ impl S0LabEnv {
         };
 
         if needs_docker {
-            crate::persistent_volume::PersistentVolumeStore::open_fixed(env.private_sock.clone())
+            crate::durable_store::PersistentVolumeStore::open_fixed(env.private_sock.clone())
                 .expect("initialize the retained Volume root inside the S0 private bind");
             if owned_reap {
                 let predecessor = env.w4_slice().join("epoch-original");
@@ -903,7 +905,7 @@ enabled = false
         fs::create_dir(&stock_root).expect("S0 stock Epoch root");
         let gateway_socket = Path::new(STOCK_GATEWAY_DOCKER_SOCKET);
         let database = stock_root.join("gateway.db");
-        let gate = crate::docker_ingress::DockerIngress::start(gateway_socket, upstream)
+        let gate = crate::epoch_runtime::DockerIngress::start(gateway_socket, upstream)
             .expect("S0 shipping Docker admission");
         self.start_gateway(name, gateway_socket, &database, port);
         let sdk = self.connect_sdk(port).await;
@@ -928,10 +930,10 @@ enabled = false
         if !self.owned_reap {
             self.register_mount(sources.clone());
         }
-        let mut store = test_store(Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT));
+        let mut store = test_store(Path::new(crate::contract::PERSISTENT_VOLUME_ROOT));
         stored_association(&store, "storage-one", "sandbox-one", 1);
         store
-            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
                 Some("sandbox-one"),
             ))
             .expect("initialize the unused retained Volume fixture");
@@ -1063,7 +1065,7 @@ enabled = false
         let self_pid = std::process::id();
         fs::write(service.join("cgroup.procs"), self_pid.to_string())
             .expect("place S0 startup caller");
-        let barrier = crate::start_barrier::require_previous_failure_group_gone(
+        let barrier = crate::epoch_runtime::require_previous_failure_group_gone(
             mount_root,
             Path::new("/proc/self/cgroup"),
             self_pid,
@@ -1101,7 +1103,7 @@ enabled = false
         );
         self.load_pinned_images();
         let socket = Path::new("/run/s6-w4-next-gateway.sock");
-        let ingress = crate::docker_ingress::DockerIngress::start(socket, &self.private_sock)
+        let ingress = crate::epoch_runtime::DockerIngress::start(socket, &self.private_sock)
             .expect("W4 fresh Epoch ingress");
         self.start_gateway(
             "gateway-w4-restarted",
@@ -1230,7 +1232,7 @@ fn s6_lab_policy() -> SandboxPolicy {
 
 /// Uses the shipping Create reservation and actual provider path before an executor Stop.
 fn create_stock_subject(coordinator: &mut EpochCoordinator, command: &Value) {
-    let (_, locator) = crate::openshell_address::command_address(command).unwrap();
+    let (_, locator) = crate::contract::command_address(command).unwrap();
     let name = locator.as_str();
     let incarnation = command["incarnationId"].as_str().unwrap();
     let request = LifecycleEffectRequest::new(
@@ -1418,7 +1420,8 @@ fn handle_proxy_conn(
 // arrives. A fresh kernel would truthfully report no local start; drive
 // the production Stop executor against the actual owner and its receipts.
 struct LabStop {
-    runtime: crate::object_executors::ObjectExecutorRuntime,
+    host: EpochCoordinator,
+    receipts: crate::exec_core::SharedReceiptStore,
     object: Value,
     _root: S6Root,
 }
@@ -1427,52 +1430,67 @@ impl LabStop {
     fn new(label: &str, coordinator: EpochCoordinator, create: Value) -> Self {
         let root = S6Root::new(label);
         let object = super::absent(super::standing(create, coordinator.physical_epoch()));
-        let runtime = crate::create_receipt_witness_tests::executors(
+        let runtime = crate::boundary_tests::create_receipt_witness_tests::open_session(
             &root.0,
             &root.0.join("receipts"),
-            coordinator,
+            &coordinator,
         );
         Self {
-            runtime,
+            host: coordinator,
+            receipts: runtime.shared_receipts,
             object,
             _root: root,
         }
     }
 
-    async fn stop(&mut self, seconds: u64) -> ExecutorOutcome {
-        self.runtime.dispatch_action(
-            KernelAction::StopObject {
-                id: self.object["id"].as_str().unwrap().to_owned(),
-                kind: crate::object_contract::HostObjectKind::Sandbox,
-                spec: self.object["spec"].clone(),
-                attempt: 1,
-                deadline_ms: 120_000,
-            },
-            None,
-            None,
+    async fn stop(&mut self, seconds: u64) -> StopObservation {
+        let mut session = crate::boundary_tests::create_receipt_witness_tests::session_with_store(
+            &self.host, self.receipts.clone(),
         );
-        let event = tokio::time::timeout(Duration::from_secs(seconds), self.runtime.recv())
-            .await
-            .expect("physical Stop deadline")
-            .unwrap();
-        let KernelEvent::ExecutorFinished {
-            id,
-            attempt: 1,
-            outcome,
-        } = event
-        else {
-            panic!("unexpected physical event {event:?}");
+        // The stock Create may still be pending. Publish its exact physical identity for
+        // recovery without claiming a Running bridge or using the provider name as an id.
+        use crate::exec_core::Clock;
+        use crate::exec_core::{
+            AttemptResidue, AttemptReturns, PublicationProposal, SandboxFacts, SandboxStorageTuple,
         };
-        assert_eq!(id, self.object["id"]);
-        outcome
+        use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
+        let spec = crate::contract::parse_sandbox_spec(&self.object["spec"]).unwrap();
+        let (create, _) = crate::boundary_tests::create_receipt_witness_tests::admit(&mut session, HostDesiredObject {
+            id: self.object["id"].as_str().unwrap().into(), kind: HostObjectKind::Sandbox,
+            want: HostObjectWant::Run, spec: self.object["spec"].clone(),
+        });
+        let native = self.host.fixture_native_id(&spec.incarnation_id);
+        let facts = SandboxFacts {
+            incarnation_id: spec.incarnation_id, sandbox_id: spec.sandbox_id.clone(),
+            sandbox_binding_ref: spec.sandbox_binding_ref,
+            sandbox_integration_binding_ref: spec.sandbox_integration_binding_ref,
+            origin_physical_epoch: spec.origin_physical_epoch, native_id: Some(native.clone()),
+            storage: SandboxStorageTuple {
+                storage_ref: spec.storage.storage_ref, scope_digest: spec.storage.scope_digest,
+                attachment_generation: spec.storage.attachment_generation,
+                layout_digest: spec.storage.layout_digest,
+            },
+            credential_view_custody: None, bridge_open: false, static_provider_names: Vec::new(),
+            standing_services: Vec::new(), cleanup_facts: None,
+        };
+        session.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
+            sandbox_id: spec.sandbox_id.clone(), facts, carrier: None,
+        }, session.clock.now());
+        assert_eq!(session.control.sandbox_facts(&spec.sandbox_id).unwrap().native_id, Some(native));
+        session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(create.key, ExecutorOutcome::Unknown {
+                what: "historical Create".into(), inspection: "required".into(), detail: None,
+            }, AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
+        tokio::time::timeout(
+            Duration::from_secs(seconds),
+            crate::boundary_tests::create_receipt_witness_tests::historical_stop(&mut session, &self.object),
+        ).await.expect("physical Stop deadline")
     }
 }
 
-fn exact(outcome: &ExecutorOutcome) -> bool {
-    matches!(outcome, ExecutorOutcome::Absent {
-        proof: crate::object_contract::HostObjectAbsenceProof::ExactStop {
-            incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
-        }
+fn exact(outcome: &StopObservation) -> bool {
+    let StopObservation::Absent(proof) = outcome else { return false };
+    matches!(proof, crate::contract::HostObjectAbsenceProof::ExactStop {
+        incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
     } if incarnation_id == VECTOR_SBXI && origin_physical_epoch == observing_physical_epoch)
 }
 
@@ -1480,7 +1498,6 @@ fn exact(outcome: &ExecutorOutcome) -> bool {
 /// physically isolated sibling B continue real container I/O without whole-daemon emptiness failure.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-
 fn w2_lab_physically_isolated_sibling_io_continues() {
     run_in_s0_lab(
         "w2_lab_physically_isolated_sibling_io_continues",
@@ -1740,7 +1757,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
                     stop_elapsed >= Duration::from_secs(90),
                     "S6 W4-bound: the typed Epoch fault must not precede the 90-second Stop allowance (elapsed={stop_elapsed:?}, outcome={outcome:?})"
                 );
-                    assert!(matches!(&outcome, ExecutorOutcome::Unknown { what, inspection, .. }
+                    assert!(matches!(&outcome, StopObservation::Other(ExecutorOutcome::Unknown { what, inspection, .. })
                         if what == "sandbox_stop_epoch_fault" && inspection == "epoch_replacement_required"),
                         "W4-bound: expected a typed Epoch fault, never absence: {outcome:?}");
                 assert!(
@@ -1856,7 +1873,6 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
 /// detaching the writer, and after release + G+1 reuse, replaying G's stop spares G+1 bytes.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-
 fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
     run_in_s0_lab(
         "w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1",
@@ -1870,7 +1886,7 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
             rt.block_on(async {
                 let (mut coordinator, sources, _) =
                     lab.start_stock_coordinator("coord-w6", 17676).await;
-                let vol_root = PathBuf::from(crate::persistent_volume::PERSISTENT_VOLUME_ROOT);
+                let vol_root = PathBuf::from(crate::contract::PERSISTENT_VOLUME_ROOT);
                 let mut store = test_store(&vol_root);
                 let (_assoc, vol_dir) = stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
                 fs::write(vol_dir.join("sentinel.txt"), b"w6-physical-sentinel").unwrap();
@@ -1942,7 +1958,6 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
 /// outside kernel/daemon/store facts.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-
 fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
     run_in_s0_lab(
         "w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay",
@@ -2040,7 +2055,7 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
             // (Skip 5s wait by testing unreadable sibling first, then populated sibling).
             fs::write(fake_sibling.join("cgroup.events"), b"malformed\n").unwrap();
             assert!(
-                crate::start_barrier::require_previous_failure_group_gone(
+                crate::epoch_runtime::require_previous_failure_group_gone(
                     &fake_cgroup_root,
                     &self_cg_file,
                     self_pid,
@@ -2076,7 +2091,7 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
             // startup barrier must refuse readiness BEFORE writing the rebuild marker or removing
             // prior Epoch roots.
             let barrier_with_residual_carrier =
-                crate::start_barrier::require_previous_failure_group_gone(
+                crate::epoch_runtime::require_previous_failure_group_gone(
                     &fake_cgroup_root,
                     &self_cg_file,
                     self_pid,
