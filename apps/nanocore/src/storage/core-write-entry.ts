@@ -1043,6 +1043,7 @@ export function createCoreWriteEntry<
   };
 
   // The Read Worker does not share the writer FIFO. Only posted commands can hold a peer.
+  // A posted command must never depend on a Main read of its own held peer to finish.
   const activePeerHold = (keys: readonly string[]): Promise<void> | undefined => {
     for (const entry of pending.values()) {
       const { command } = entry;

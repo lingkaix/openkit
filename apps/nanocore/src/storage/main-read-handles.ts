@@ -52,7 +52,7 @@ export function currentScopeLifetime(db: object, requireIdle = false): ScopeLife
   return binding.descriptor;
 }
 
-/** Preserve the Core object captured by boot services while retiring its migration authority. */
+/** Only finishCoreBoot in storage/db calls this to preserve the Core object while retiring its migration authority. */
 export function adoptServingCoreReader(boot: CoreDb, serving: CoreDb): void {
   const writer = currentScopeLifetime(boot, true);
   const reader = currentScopeLifetime(serving, true);
