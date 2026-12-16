@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::image_store::{
+use crate::durable_store::{
     ImageStore, LocalArchiveError, StoreEntryStatus, StoreError, StoreLineage,
 };
 
@@ -413,7 +413,7 @@ fn index_import_does_not_require_configured_system_temp() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "image_import_tests::index_import_does_not_require_configured_system_temp",
+            "boundary_tests::image_import_tests::index_import_does_not_require_configured_system_temp",
             "--test-threads=1",
         ])
         .env(CHILD_ROOT, &fixture.0)

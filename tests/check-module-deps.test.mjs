@@ -230,6 +230,43 @@ test('the baseline rejects new keys and stale allowances, and only shrinks', (t)
   assert.deepEqual(JSON.parse(readFileSync(baselinePath, 'utf8')).privateImports, {});
 });
 
+test('a count-preserving replacement dependency edge fails by identity', (t) => {
+  const map = baseMap();
+  map.modules[1].ports.push({
+    id: 'P04',
+    path: 'apps/nanocore/src/high/other.ts',
+    exports: ['highOther'],
+  });
+  const up = 'apps/nanocore/src/low/up.ts';
+  const tree = fixture(t, {
+    map,
+    files: {
+      'apps/nanocore/src/high/other.ts': 'export const highOther = 1;\n',
+      [up]: "import type { highPort } from '../high/port.js';\nexport type Up = typeof highPort;\n",
+    },
+  });
+  assert.equal(tree.run('--seed').status, 0);
+  assert.equal(tree.run().status, 0);
+  const baselinePath = join(tree.root, 'scripts/module-boundary-baseline.json');
+  const seeded = readFileSync(baselinePath, 'utf8');
+
+  tree.write(
+    up,
+    "import type { highOther } from '../high/other.js';\nexport type Up = typeof highOther;\n"
+  );
+  const result = tree.run();
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /new violation wrongDirection apps\/nanocore\/src\/low\/up\.ts\|apps\/nanocore\/src\/high\/other\.ts/
+  );
+  assert.match(
+    result.stderr,
+    /stale allowance wrongDirection apps\/nanocore\/src\/low\/up\.ts\|apps\/nanocore\/src\/high\/port\.ts/
+  );
+  assert.equal(readFileSync(baselinePath, 'utf8'), seeded);
+});
+
 test('a port must sit inside its owner and name existing exports', (t) => {
   const map = baseMap();
   map.modules[1].ports[0].path = 'apps/nanocore/src/low/port.ts';

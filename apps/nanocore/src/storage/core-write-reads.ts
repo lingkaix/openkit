@@ -2226,7 +2226,7 @@ export const pairedQueries = {
       createNanoHostCoreReads(sqlite).listDrainingResidents(cursor, limit)
     );
     // Stopped residents leave the draining index before Core can consume their outbox row.
-    // Merge the pending keys into the same binding page so a crash needs no new Host sequence.
+    // A Sync can pump the Delete before a lost refusal handoff resumes. Page both owners.
     const pending = drizzle(core.sqlite).all<{ binding: string }>(sql`
       SELECT DISTINCT json_extract(s.invocation_json, '$.carriage.bindingRef') AS binding
       FROM control_executions r JOIN control_execution_steps s
@@ -2235,6 +2235,10 @@ export const pairedQueries = {
         AND r.phase <> 'closed' AND s.state='intent'
         AND json_extract(s.invocation_json, '$.carriage.operation')='sandbox.delete'
         AND json_extract(s.invocation_json, '$.carriage.bindingRef') > ${cursor ?? ''}
+      UNION
+      SELECT binding_ref AS binding FROM scheduler_execution_attempts
+      WHERE phase='closing' AND deadline IS NULL AND terminal_cause='sandbox-release-refusal'
+        AND binding_ref > ${cursor ?? ''}
       ORDER BY binding LIMIT ${limit + 1}`);
     const bindings = [
       ...new Set([...draining.bindings, ...pending.map((row) => row.binding)]),
@@ -2392,11 +2396,9 @@ export const pairedQueries = {
     { core, sqlite }: NativeCorePair,
     candidate: Parameters<typeof selectIdleCleanup>[2]
   ) =>
-    selectIdleCleanup(core, createNanoHostCoreReads(sqlite), candidate, (session) => {
-      const release = idleRelease({ core, sqlite }, session);
-      if (!release) return null;
-      return release.stopped ? (release.pending ? 'pump' : null) : 'release';
-    }) ?? null,
+    selectIdleCleanup(core, createNanoHostCoreReads(sqlite), candidate, (session) =>
+      idleRelease({ core, sqlite }, session)
+    ) ?? null,
   'nanohost.core-idle-disposition': (
     { core, sqlite }: NativeCorePair,
     identity: Parameters<typeof inspectIdleDisposition>[2]

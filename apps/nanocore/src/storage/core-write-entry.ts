@@ -5106,7 +5106,7 @@ export function createCoreWriteEntry<
     executeSqlWrite,
     executeWithOutcome,
     executeClassified,
-    coreJournalClassified: (database, rawInput, options, rawContext) => {
+    coreJournalClassified: async (database, rawInput, options, rawContext) => {
       const input = copyPublicInput(database, rawInput);
       if (input.kind !== 'host-desired-objects') {
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');

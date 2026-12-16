@@ -29,6 +29,7 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import {
   nativeProductScope,
   readPublishedTurnFileRecords,
@@ -37,6 +38,7 @@ import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -4421,20 +4423,31 @@ describe('scheduler dispatch loop', () => {
       );
       expect(closedAttempt.bindingRef).not.toBeNull();
       expect(closedAttempt.inputRef).not.toBeNull();
+      const bindingProof = {
+        sandboxBindingRef: closedAttempt.bindingRef!,
+        lineage: {
+          launchId: testEntityId('launch', 'as_loop_failed'),
+          packageSnapshotId: closedAttempt.inputRef!,
+          threadId: 'th_00000000-0000-7000-8000-000000000001',
+          turnId: testEntityId('tu', 'turn_loop_failed'),
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          requestId: fixtureRequestId('queue_loop_failed'),
+        },
+      };
+      // Check both the admitted named snapshot and the fixed July 5 liveness timestamp so wall
+      // clock expiration cannot return attempt-not-live if startup failure left the attempt open.
       expect(
-        await requireNanoHostSnapshot(coreDb, 'nanohost.core-control-token', [
-          {
-            sandboxBindingRef: closedAttempt.bindingRef!,
-            lineage: {
-              launchId: testEntityId('launch', 'as_loop_failed'),
-              packageSnapshotId: closedAttempt.inputRef!,
-              threadId: 'th_00000000-0000-7000-8000-000000000001',
-              turnId: testEntityId('tu', 'turn_loop_failed'),
-              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-              requestId: fixtureRequestId('queue_loop_failed'),
-            },
-          },
-        ])
+        await requireNanoHostSnapshot(coreDb, 'nanohost.core-control-token', [bindingProof])
+      ).toEqual({ status: 'rejected', reason: 'attempt-not-live' });
+      expect(
+        readTestEvidence(coreDb, (sqlite) =>
+          resolveAdmittedNanoHostWorkerBinding(
+            coreDb,
+            sqlite,
+            bindingProof,
+            '2026-07-05T00:00:04.000Z'
+          )
+        )
       ).toEqual({ status: 'rejected', reason: 'attempt-not-live' });
     } finally {
       coreDb.sqlite.close();

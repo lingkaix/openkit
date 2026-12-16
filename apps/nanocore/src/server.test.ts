@@ -125,7 +125,6 @@ import {
   canonicalMcpToolSchemas,
   mcpToolSchemaContentDigest,
 } from './runtime/mcp-tool-schema-snapshots.js';
-import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import * as productTurnStart from './runtime/product-turn-start.js';
 import { runSchedulerDispatchLoop } from './runtime/scheduler-dispatch-loop.js';
@@ -139,7 +138,6 @@ import type {
 } from './runtime/types.js';
 import { projectWorkerBackendCleanup } from './runtime/worker-backend-cleanup-projection.js';
 import {
-  getWorkerBackendSession,
   markWorkerBackendWorkspaceHandoffComplete,
   recordWorkerBackendSessionMaterializing,
   workerBackendImageIdentity,
@@ -215,7 +213,10 @@ import { hintTaskRetirement } from './storage/workspace-task-native.js';
 import {
   currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedNanoHostNamed,
   readAdmittedTestNanoHostSettled,
+  readTestEvidence,
   seedAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
@@ -420,7 +421,8 @@ async function recordWorkerRetryLease(
       // attempt is deleted, so this unfinished Native lease stays unclassified.
       const original = readRetainedNanoHostSubmission(coreDb, attemptId);
       if (!storage || !original) throw new Error('Retry fixture lacks submitted Native authority.');
-      const { proof } = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+      await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+      const { proof } = readTestEvidence(coreDb, (sqlite) =>
         readNanoHostRecoveryLease(sqlite, original.lease)
       );
       const retained = requireSchedulerExecutionAttempt(coreDb, attemptId);
@@ -1431,9 +1433,8 @@ class FakeTurnExecutor implements TurnExecutor {
     const db = openWorkspaceDb(coreDb.dataRoot, workspaceIdForOwner(turn.owner));
     try {
       const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
-      const session = (await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, context.attemptId!)
-      ))!;
+      await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+      const session = (await readAdmittedBackendSession(coreDb, context.attemptId!))!;
       const environmentPackage = requireAgentEnvironmentPackageSnapshot(
         db,
         db.workspaceId,
@@ -11631,10 +11632,12 @@ describe('nanocore server', () => {
         },
       },
     });
-    const readTarget = () =>
-      readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, 'integration_nanohost_main')
-      );
+    const readTarget = async () => {
+      await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+      return readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', {
+        targetId: 'integration_nanohost_main',
+      });
+    };
     const acceptedSessions: ServerHttp2Session[] = [];
     const server = createHttp2Server(getRequestListener(app.fetch));
     server.on('session', (session) => acceptedSessions.push(session));
@@ -11928,21 +11931,23 @@ describe('nanocore server', () => {
         physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         minimumGeneration: 1,
       };
-      const applied = readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, null);
+      const readAppliedFence = (
+        placement: Parameters<typeof readAppliedNanoHostPhysicalEpochFence>[0],
+        fenceRef: string | null
+      ) =>
+        readTestEvidence(coreDb, (sqlite) =>
+          readAppliedNanoHostPhysicalEpochFence(placement, fenceRef, sqlite)
+        );
+      const applied = readAppliedFence(originalFence, null);
       expect(applied).toMatchObject({
         coveredGeneration: 1,
         fencedByEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
         receipt: { receiptDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
       });
+      expect(readAppliedFence(originalFence, applied!.receipt.receiptDigest)).toEqual(applied);
+      expect(readAppliedFence(originalFence, 'f'.repeat(64))).toBeNull();
       expect(
-        readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, applied!.receipt.receiptDigest)
-      ).toEqual(applied);
-      expect(
-        readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, 'f'.repeat(64))
-      ).toBeNull();
-      expect(
-        readAppliedNanoHostPhysicalEpochFence(
-          coreDb,
+        readAppliedFence(
           { ...originalFence, physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef' },
           null
         )

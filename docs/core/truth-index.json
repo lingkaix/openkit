@@ -4554,175 +4554,187 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-L0",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1062"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1129"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-L0",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1089"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1156"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-L0",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1227"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1294"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-P2",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1709"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1776"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W1",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1009"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1015"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W1",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1227"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1076"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W1",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1598"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1294"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W1",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1665"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W1",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1697"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W1",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:871"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W1",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:952"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W4",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1205"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W4",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1270"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W4",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1557"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W4",
       "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1630"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W1",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:865"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W1",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:946"
+      "to": "C-W4",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1776"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W4",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1138"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W4",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1203"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W4",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1490"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W4",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1563"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W4",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1709"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
-      "to": "C-W4",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:849"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:855"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W5",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1138"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1205"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W5",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1203"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1270"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W5",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1315"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1382"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W5",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1709"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1776"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W6",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1138"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1205"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W6",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1490"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1557"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W7",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1227"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1015"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
+      "to": "C-W7",
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1294"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W8",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1009"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1076"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W8",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1138"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1205"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W8",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1203"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1270"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W8",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1364"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1431"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W8",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1432"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1499"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts",
       "to": "C-W9",
-      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1490"
+      "source": "apps/nanocore/src/storage/workspace-lifecycle-u1.test.ts:1557"
     }
   ],
   "gaps": [

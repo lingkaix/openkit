@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
@@ -51,7 +52,6 @@ import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js'
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
@@ -208,18 +208,50 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     inputRef: pkg.snapshotId,
     bindingRef: 'capture-owner-binding',
     sessionCompatibilityKey: 'fixture',
-    now: () => timestamp,
+    now: () => new Date().toISOString(),
   });
   await openNativeWorkspace(db);
+  const policy = { schemaVersion: 1, statements: [] };
+  const workspaceConfigRoot = join(root, 'workspaces', db.workspaceId, 'config');
+  mkdirSync(workspaceConfigRoot, { recursive: true });
+  writeFileSync(
+    join(workspaceConfigRoot, 'workspace.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workspace: {
+        name: store.getWorkspace(db.workspaceId).name,
+        policy: { mediation: policy },
+      },
+    })
+  );
+  await createRuntimeConfigManager({ dataRoot: root }).bindNativePolicyPublication(coreDb);
   const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
-  const authorizeContributor: NonNullable<
-    Parameters<typeof createAndReserveWorkerStorageAttachment>[2]
-  >['authorizeContributor'] = (contributor) =>
-    resolveWorkspaceMembershipRelation(
-      coreDb,
-      contributor.workspaceId,
-      contributor.responsibleUserId
-    ) !== null;
+  // Admitted attachment writes obtain the ordered contributor prefix and audience proof from the
+  // real NanoHost audience snapshot before posting the Worker write.
+  const authorizeContributors: Parameters<
+    typeof createAndReserveWorkerStorageAttachment
+  >[1]['authorizeContributors'] = async (contributors) => {
+    const result = await owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+      db.workspaceId,
+      {
+        workspaceId: db.workspaceId,
+        threadId: pkg.scope.threadId,
+        turnId: pkg.scope.turnId,
+        triggerActor: pkg.scope.triggerActor,
+        launchId: pkg.scope.launchId,
+        packageSnapshotId: pkg.snapshotId,
+        agentId: pkg.agent.agentId,
+      },
+      policy,
+      contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+        workspaceId,
+        threadId,
+        contributorRef,
+      })),
+    ]);
+    if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+    return result.value;
+  };
   const binding = await createAndReserveWorkerStorageAttachment(
     coreDb,
     {
@@ -246,14 +278,13 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
         platform: { architecture: 'arm64', os: 'linux' },
         targets: [{ target: '/workspace' }],
       },
-      authorizeContributor,
+      authorizeContributors,
     },
     {
       attemptId: attempt.attemptId,
       target: readyTarget,
       readSnapshot: owner.readSnapshot,
       write: owner.writeStorageAttachment,
-      authorizeContributor,
       expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     }
   );
