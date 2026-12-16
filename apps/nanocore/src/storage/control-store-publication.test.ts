@@ -62,7 +62,9 @@ vi.mock('node:worker_threads', async (load) => {
           const publicationPort = require('node:worker_threads').parentPort;
           const publicationPost = publicationPort.postMessage;
           publicationPort.postMessage = function(message, ...args) {
-            publicationRecord({phase: 'ack', operation: message.operation, status: message.status});
+            // A W1 core-write reply carries the worker status inside its envelope.
+            const reply = message && message.kind === 'core-write-reply' ? message.reply : message;
+            publicationRecord({phase: 'ack', operation: message?.operation, status: reply?.status});
             return publicationPost.call(this, message, ...args);
           };
         `;

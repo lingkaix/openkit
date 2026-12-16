@@ -12,7 +12,11 @@ import {
   recordBootPolicySelfCheckDecisions,
   recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
-import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import {
+  controlWorkerRequest,
+  heldCommit,
+  releaseCommit,
+} from '../test-support/control-native-transport.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -204,7 +208,7 @@ describe('Core Policy native publication', () => {
       value,
       transferList
     ) {
-      const request = value as ControlWorkerRequest;
+      const request = controlWorkerRequest(value);
       if (
         request?.operation === 'capability' &&
         request.database === database &&
@@ -365,9 +369,10 @@ describe('Core Policy native publication', () => {
         commit: 'not-committed',
       });
       const requests = posted.mock.calls
-        .map(([value]) => value as ControlWorkerRequest)
+        .map(([value]) => controlWorkerRequest(value))
         .filter(
-          (value) => value.operation === 'capability' && value.database === workspaceDatabase
+          (value): value is ControlWorkerRequest =>
+            value?.operation === 'capability' && value.database === workspaceDatabase
         );
       expect(requests).toHaveLength(1);
       expect(requests[0]).toMatchObject({

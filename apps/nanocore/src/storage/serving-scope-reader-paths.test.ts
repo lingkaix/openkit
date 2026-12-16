@@ -258,9 +258,13 @@ function observeServingOpens(paths: readonly string[]) {
     stop() {
       observation.active = false;
       const rows = loadWorkerReport();
+      // Only a caller that observes the Server-work owner arms the worker report; it must cover that owner.
       const serverPath = paths.find((path) => path.includes('/server-work/'));
-      expect(serverPath).toBeTruthy();
-      expect(rows.some((row) => row.path === realpathSync(serverPath!))).toBe(true);
+      const reportArmed = Boolean(process.env.OPENKIT_SERVING_READER_FENCE);
+      expect(reportArmed).toBe(serverPath !== undefined);
+      if (serverPath !== undefined)
+        expect(rows.some((row) => row.path === realpathSync(serverPath))).toBe(true);
+      else expect(rows).toEqual([]);
       for (const row of rows) {
         expect(row.inTransaction).toBe(false);
         expect(row.ledger).toBeGreaterThan(0);

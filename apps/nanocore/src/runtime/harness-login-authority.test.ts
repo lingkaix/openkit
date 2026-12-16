@@ -17,10 +17,7 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import {
-  projectWorkerBinding,
-  resolveAdmittedNanoHostWorkerBinding,
-} from '../storage/nanohost-worker-binding.js';
+import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import { readTestEvidence, reopenAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
@@ -80,6 +77,7 @@ import {
   recordWorkerBackendSessionMaterializing,
   workerBackendLineageFromRuntimeImage,
 } from './worker-backend-sessions.js';
+import { projectWorkerBinding } from './worker-control-gateway.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
 
 const timestamp = '2098-08-21T00:00:00.000Z';

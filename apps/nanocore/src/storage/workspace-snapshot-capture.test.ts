@@ -95,6 +95,7 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -120,6 +121,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import type { ControlWorkerRequest } from './control-store-worker-protocol.js';
 import * as databaseOwner from './db.js';
 import { bindWorkspaceSqlite, openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { ensureLayout, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
@@ -3949,13 +3951,14 @@ describe('C-a independent sealed generations', () => {
     });
     captureWorkerProbe.onNativeMessage = (worker, value) => {
       if (!value || typeof value !== 'object' || !('id' in value)) return false;
-      const request = post.mock.calls.find(
-        ([message]) =>
-          message &&
-          message.operation === 'terminal' &&
-          message.database === targetDatabase &&
-          message.input.turn.record.id === turn.id
-      )?.[0];
+      const request = post.mock.calls
+        .map(([message]) => controlWorkerRequest(message))
+        .find(
+          (message): message is Extract<ControlWorkerRequest, { operation: 'terminal' }> =>
+            message?.operation === 'terminal' &&
+            message.database === targetDatabase &&
+            message.input.turn.record.id === turn.id
+        );
       if (!request || value.id !== request.id || forwardAck) return false;
       terminal = request.input;
       forwardAck = () => {
@@ -5770,12 +5773,14 @@ describe('C-a independent sealed generations', () => {
     });
     captureWorkerProbe.onNativeMessage = (worker, value) => {
       if (!value || typeof value !== 'object' || !('id' in value)) return false;
-      const request = post.mock.calls.find(
-        ([message]) =>
-          message?.operation === 'app-kernel' &&
-          message.database === appDatabase &&
-          message.input?.kind === 'record-create'
-      )?.[0];
+      const request = post.mock.calls
+        .map(([message]) => controlWorkerRequest(message))
+        .find(
+          (message) =>
+            message?.operation === 'app-kernel' &&
+            message.database === appDatabase &&
+            message.input?.kind === 'record-create'
+        );
       if (!request || value.id !== request.id || forwardAck) return false;
       forwardAck = () => {
         if (ackForwarded) return;
