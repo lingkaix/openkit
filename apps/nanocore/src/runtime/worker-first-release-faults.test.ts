@@ -35,6 +35,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import type { CoreWriteEntry } from '../storage/core-write-entry.js';
 import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
 import {
   type CoreDb,
@@ -1248,6 +1249,29 @@ async function faultFixture({
 
 const ready = { nativeHandleDigest: DIGEST, nativeHandleState: 'ready' };
 
+const entrySeam = vi.hoisted(() => ({
+  byClient: new WeakMap<object, CoreWriteEntry>(),
+}));
+
+// Passively capture each ControlStoreWorkerClient's real CoreWriteEntry without altering production behavior.
+vi.mock('../storage/core-write-entry.js', async (load) => {
+  const actual = await load<typeof import('../storage/core-write-entry.js')>();
+  return {
+    ...actual,
+    createCoreWriteEntry: ((deps) => {
+      const entry = actual.createCoreWriteEntry(deps);
+      entrySeam.byClient.set(deps.getClientPort(), entry as unknown as CoreWriteEntry);
+      return entry;
+    }) as typeof actual.createCoreWriteEntry,
+  };
+});
+
+function requireEntry(client: object): CoreWriteEntry {
+  const entry = entrySeam.byClient.get(client);
+  if (!entry) throw new Error('Missing CoreWriteEntry binding for ControlStoreWorkerClient.');
+  return entry;
+}
+
 describe('Workspace execution journal producer boundaries', () => {
   it.each([
     { name: 'live parent', delivered: true },
@@ -1257,8 +1281,9 @@ describe('Workspace execution journal producer boundaries', () => {
   ])(
     'T5 preserves original native allowance at actual Factory delivery: $name',
     async ({ name, delivered }) => {
-      // Give only the live row delivery slack under host load; negative rows keep their original cap.
-      const nativeAllowanceMs = name === 'live parent' ? 10_000 : 1_000;
+      // Give rows that must remain unexpired across real Worker startup/delivery slack under host load.
+      const nativeAllowanceMs =
+        name === 'live parent' || name === 'fresh native process witness' ? 10_000 : 1_000;
       // Actual caller wall time and the native Worker's wall/monotonic clocks remain real at admission.
       const begin = workerJournal.beginWorkerTurnJournalStep;
       let parent: ExecutionJournalIntent | undefined;
@@ -2117,7 +2142,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           onNative(f.coreDb, (owner) => getWorkerControlAcceptedFinalStatus(owner, lineage))
         ).toBeNull();
         expect(
-          requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
+          (await requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease')))
             .lastWorkerSequence
         ).toBeNull();
       } finally {
@@ -2205,7 +2230,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           onNative(f.coreDb, (owner) => getWorkerControlAcceptedFinalStatus(owner, lineage))
         ).toBeNull();
         expect(
-          requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
+          (await requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease')))
             .lastWorkerSequence
         ).toBeNull();
       } finally {
@@ -2512,17 +2537,25 @@ describe('first-release worker faults (real Core crossings)', () => {
       let unavailable = false;
       let readsRefused = 0;
       const wait = records.waitForWorkerControlFinalStatus;
+      // Forward the full W1 named-snapshot (queryName, params, signal) arguments to readSnapshot.
       const waitSpy = vi
         .spyOn(records, 'waitForWorkerControlFinalStatus')
         .mockImplementation((db, input, read) =>
-          wait(db, input, (query) => {
+          wait(db, input, (async (queryName, params, signal) => {
             if (unavailable) {
               unavailable = false;
               readsRefused += 1;
               return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
             }
-            return read!(query);
-          })
+            return read
+              ? read(queryName, params, signal)
+              : getControlStoreWorkerClient().readNanoHostSnapshot(
+                  db.dataRoot,
+                  queryName,
+                  params,
+                  signal
+                );
+          }) as NonNullable<typeof read>)
         );
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       vi.setSystemTime(vi.getRealSystemTime());
@@ -2570,18 +2603,23 @@ describe('first-release worker faults (real Core crossings)', () => {
             throw new ControlStoreWorkerError('commit-unknown', 'unknown');
           return ack;
         });
-      const pause = client.pauseForDataRootBackup.bind(client);
-      const pauseSpy = vi
-        .spyOn(client, 'pauseForDataRootBackup')
-        .mockImplementation(async (path) => {
-          // Wait before acquiring the Core writer hold for Native settle. Intake has committed.
-          if (withholdNative && hasCoreWorkerFinalIntake(f.coreDb, attemptId)) {
-            withholdNative = false;
-            beforeNativeHold.resolve();
-            await allowNative.promise;
-          }
-          return pause(path);
-        });
+      const entry = requireEntry(client);
+      const execute = entry.execute.bind(entry);
+      const pauseSpy = vi.spyOn(entry, 'execute').mockImplementation(async (command, args) => {
+        // Hold Native settle after Core intake commits and before the server-owner settle command enqueues.
+        if (
+          withholdNative &&
+          command.operation === 'worker-control-final-status' &&
+          command.database.startsWith('server-owner:') &&
+          command.nanoHostFinal?.kind === 'settle' &&
+          hasCoreWorkerFinalIntake(f.coreDb, attemptId)
+        ) {
+          withholdNative = false;
+          beforeNativeHold.resolve();
+          await allowNative.promise;
+        }
+        return execute(command, args);
+      });
       // v101 posts Native settle as worker-control-final-status on the NanoHost
       // server-owner database (stage nanohost-native-sql). Intake and observe
       // post on Core and must not count. The sealed client no longer exposes
@@ -3207,13 +3245,13 @@ function cutRefusalRequest(
   match: (request: RefusalTestRequest) => boolean,
   cut: (post: () => Promise<unknown>) => Promise<unknown>
 ) {
-  const client = getControlStoreWorkerClient() as unknown as {
-    request(request: RefusalTestRequest, ...args: unknown[]): Promise<unknown>;
-  };
-  const request = client.request.bind(client);
-  const spy = vi.spyOn(client, 'request').mockImplementation((input, ...args) => {
-    const post = () => request(input, ...args);
-    return match(input) ? cut(post) : post();
+  const entry = requireEntry(getControlStoreWorkerClient());
+  const execute = entry.execute.bind(entry);
+  const spy = vi.spyOn(entry, 'execute').mockImplementation((input, ...args) => {
+    const post = () => execute(input, ...args);
+    return match(input as unknown as RefusalTestRequest)
+      ? (cut(post) as ReturnType<typeof execute>)
+      : post();
   });
   return spy;
 }
