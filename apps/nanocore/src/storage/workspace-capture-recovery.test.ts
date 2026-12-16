@@ -823,5 +823,48 @@ describe('retained capture exclusion rejoin', () => {
           .toEqual(baseline);
       }
     }, 120_000);
+
+    it('refuses inaccessible deletion requests under the exact capture closure', async () => {
+      const f = await setup();
+      const { dataRoot, ownerId } = f;
+      const id = f.plantActiveCapture();
+      const client = getControlStoreWorkerClient();
+      refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
+      client.restoreWorkspaceRecoveryClosed(dataRoot, workspaceId, { captureId: id });
+      const request = createWorkspaceDeletionRequest(dataRoot, {
+        workspaceId,
+        requestId: randomUUID(),
+        originalOwnerUserId: ownerId,
+        initiatingUserId: ownerId,
+        expectedRegistryRevision: 1,
+        confirmation: `permanently-delete-workspace:${workspaceId}:1`,
+        createdAt: new Date().toISOString(),
+      });
+      expect(request.phase).toBe('requested');
+      const outcome = (status: number) => ({
+        status,
+        state: f.state(id),
+        admitted: isScopeAdmitted(dataRoot, 'workspace', workspaceId),
+        closed: client.isWorkspaceMutationClosed(dataRoot, workspaceId),
+      });
+      const refused = { status: 409, state: 'active', admitted: false, closed: true };
+      expect(outcome((await f.abandon(id)).status)).toEqual(refused);
+
+      // Losing search permission must not turn the same pending deletion into proven absence.
+      const parent = join(dataRoot, 'server/exports/workspace-deletions');
+      const mode = fs.lstatSync(parent).mode & 0o777;
+      let status: number;
+      try {
+        fs.chmodSync(parent, 0o600);
+        expect(() => fs.lstatSync(join(parent, workspaceId))).toThrow(
+          expect.objectContaining({ code: 'EACCES' })
+        );
+        status = (await f.abandon(id)).status;
+      } finally {
+        fs.chmodSync(parent, mode);
+      }
+      expect(listWorkspaceDeletionRequests(dataRoot, workspaceId)).toEqual([request]);
+      expect(outcome(status)).toEqual(refused);
+    }, 120_000);
   });
 });
