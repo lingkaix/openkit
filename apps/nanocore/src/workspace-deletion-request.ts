@@ -129,6 +129,18 @@ export function isTerminalWorkspaceDeletionRequest(
   return record.phase === 'blocked' || record.phase === 'cleaned';
 }
 
+function assertOptionalCanonicalDirectory(path: string): boolean {
+  try {
+    assertCanonicalDirectory(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
 /** Reads strict deletion requests for one Workspace; optional early exit skips sorting for existence checks. */
 export function listWorkspaceDeletionRequests(
   dataRoot: string,
@@ -136,10 +148,12 @@ export function listWorkspaceDeletionRequests(
   options?: { readonly stopOnNonTerminal?: boolean }
 ): WorkspaceDeletionRequestRecord[] {
   const workspaceRoot = workspaceDeletionWorkspaceRoot(dataRoot, workspaceId);
-  if (!existsSync(workspaceRoot)) {
+  if (
+    !assertOptionalCanonicalDirectory(dirname(workspaceRoot)) ||
+    !assertOptionalCanonicalDirectory(workspaceRoot)
+  ) {
     return [];
   }
-  assertCanonicalDirectory(workspaceRoot);
   const entries = readdirSync(workspaceRoot);
   if (options?.stopOnNonTerminal) {
     for (const requestId of entries) {
@@ -165,10 +179,9 @@ export function listAllWorkspaceDeletionRequests(
   dataRoot: string
 ): WorkspaceDeletionRequestRecord[] {
   const root = join(dataRoot, 'server', 'exports', 'workspace-deletions');
-  if (!existsSync(root)) {
+  if (!assertOptionalCanonicalDirectory(root)) {
     return [];
   }
-  assertCanonicalDirectory(root);
   return readdirSync(root)
     .sort()
     .flatMap((workspaceId) => listWorkspaceDeletionRequests(dataRoot, workspaceId));
