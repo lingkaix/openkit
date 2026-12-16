@@ -10,7 +10,10 @@ import { compareCodeUnits, type Turn, TurnRecordSchema } from '@openkit/protocol
 import { publishedErrorMessage } from './api-errors.js';
 import { listArtifactReviews, listOpenArtifactReviewsForThreads } from './artifact-reviews.js';
 import type { Actor } from './auth/identity.js';
-import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
+import {
+  isCurrentDeploymentAdministrator,
+  isWorkspaceOperationAuthorized,
+} from './auth/operation-authorizer.js';
 import { isArtifactVisible, isThreadIdVisible, isThreadVisible } from './auth/thread-visibility.js';
 import { boundedJsonText } from './bounded-read-text.js';
 import type { FsStore } from './lib/store.js';
@@ -96,9 +99,15 @@ export async function readHumanAttention(
         )
       : undefined;
     workspaceDb = input.coreDb ? input.repositoryWorkspaceDb(input.workspaceId) : undefined;
+    // The timeline owns its enclosing authority check. attention.list decides here after the snapshot.
+    const administratorEligible =
+      input.administratorEligible ??
+      (input.coreDb !== undefined &&
+        input.actor !== undefined &&
+        isCurrentDeploymentAdministrator(input.coreDb, input.actor));
     return ListHumanAttentionResponseSchema.parse({
       items: buildHumanAttentionRows(
-        { ...input, workspaceDb },
+        { ...input, workspaceDb, administratorEligible },
         evidence?.state === 'ready' ? evidence.value : []
       ),
     });

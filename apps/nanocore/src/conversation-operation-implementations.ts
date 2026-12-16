@@ -169,15 +169,11 @@ export function createTaskConversationOperationImplementations(
     'attention.list': async (input, context) => {
       try {
         return await readHumanAttention({
-          ...input,
+          workspaceId: input.workspaceId,
           store,
           actor: publicOperationActor(context),
           coreDb: dependencies.coreDb,
           repositoryWorkspaceDb: dependencies.repositoryWorkspaceDb!,
-          administratorEligible: isCurrentDeploymentAdministrator(
-            dependencies.coreDb!,
-            publicOperationActor(context)
-          ),
         });
       } catch (error) {
         if (
