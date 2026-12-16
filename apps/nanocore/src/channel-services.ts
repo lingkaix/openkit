@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { CHANNEL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { OpenKitConfig } from '@openkit/config-schema';
 import { canonicalJsonText, RequestIdSchema, UserIdSchema } from '@openkit/protocol';
@@ -266,7 +267,15 @@ export interface ChannelServices {
   readonly sendingAvailable: boolean;
 }
 
+/** Opaque Worker facts, compared only across awaits within one operation. */
+type RecipientMembership = ReadonlyMap<string, unknown>;
+
 export interface DiscordChannelOwners {
+  readonly withRecipientMembership?: <T>(
+    userId: string,
+    workspaceIds: readonly string[],
+    run: (facts: RecipientMembership) => T | Promise<T>
+  ) => Promise<T>;
   readonly deploymentId: string;
   readonly kernel?: CommunicationDiscordChannelOptions['kernel'];
   readonly communication: ReturnType<typeof createCommunicationDiscord>;
@@ -336,52 +345,71 @@ export function createCommunicationChannelServices(
     return requireChannelStorage(await communication.storage.readBinding(actor.userId));
   }
 
+  // Direct storage fixtures use their registered synchronous authority reader.
+  const withRecipientMembership: NonNullable<DiscordChannelOwners['withRecipientMembership']> =
+    owners.withRecipientMembership ?? (async (_userId, _ids, run) => run(new Map()));
+
   async function send(actor: Actor, deliveryId: string, expectedAttemptId: number | null) {
     const delivery = requireChannelStorage(
       await attention.readSnapshot('communication.delivery', [deliveryId, actor.userId])
     );
-    if (!delivery || !eligible(delivery))
-      throw new OperationError('notification_unavailable', 'The notification is unavailable.', 404);
-    const selected = await binding(actor);
-    if (!discord || !transport || !selected)
-      throw new OperationError('channel_unavailable', 'Discord sending is unavailable.', 503);
-    const source = canonicalJsonText(delivery.source);
-    try {
-      const sent = requireChannelStorage(
-        await attention.withWorkspace(delivery.source.workspaceId, () =>
-          sendCommunicationAttention({
-            selection: {
-              deliveryId,
-              recipientUserId: actor.userId,
-              expectedAttemptId,
-              retry: expectedAttemptId !== null,
-            },
-            withBinding: communication.withBinding,
-            readBinding: async (userId) => {
-              const current = await communication.storage.readBinding(userId);
-              return current.state === 'ready' && current.value?.revision !== selected.revision
-                ? { state: 'ready', value: null }
-                : current;
-            },
-            writer: attention,
-            isEligible: (candidate) =>
-              canonicalJsonText(candidate.source) === source && eligible(candidate),
-            buildAppPath: attentionPath,
-            send: (payload) => transport.sendAttention(payload),
-          })
-        )
-      );
-      return { ...sent, appPath: attentionPath(sent.source) };
-    } catch (error) {
-      if (error instanceof AttentionError)
-        throw new OperationError(
-          error.code,
-          'The delivery attempt is unavailable or changed. Refresh before retrying.',
-          409,
-          { cause: error }
+    const unavailable = () =>
+      new OperationError('notification_unavailable', 'The notification is unavailable.', 404);
+    if (!delivery) throw unavailable();
+    const ids = [delivery.source.workspaceId];
+    return withRecipientMembership(actor.userId, ids, async (initial) => {
+      // The synchronous eligibility check can use its admission facts only while
+      // a fresh Worker read still proves the same generation and membership.
+      const stillCurrent = () =>
+        withRecipientMembership(actor.userId, ids, (current) =>
+          isDeepStrictEqual(initial, current)
         );
-      throw error;
-    }
+      if (!eligible(delivery)) throw unavailable();
+      const selected = await binding(actor);
+      if (!discord || !transport || !selected)
+        throw new OperationError('channel_unavailable', 'Discord sending is unavailable.', 503);
+      const source = canonicalJsonText(delivery.source);
+      try {
+        const sent = requireChannelStorage(
+          await attention.withWorkspace(delivery.source.workspaceId, () =>
+            sendCommunicationAttention({
+              selection: {
+                deliveryId,
+                recipientUserId: actor.userId,
+                expectedAttemptId,
+                retry: expectedAttemptId !== null,
+              },
+              withBinding: communication.withBinding,
+              readBinding: async (userId) => {
+                const current = await communication.storage.readBinding(userId);
+                // Recheck before claim, after its ACK and after Discord resolves the DM.
+                if (current.state !== 'ready') return current;
+                return current.value?.revision === selected.revision &&
+                  (await stillCurrent().catch(() => false))
+                  ? current
+                  : { state: 'ready', value: null };
+              },
+              writer: attention,
+              isEligible: (candidate) =>
+                canonicalJsonText(candidate.source) === source && eligible(candidate),
+              buildAppPath: attentionPath,
+              send: (payload) => transport.sendAttention(payload),
+            })
+          )
+        );
+        if (!(await stillCurrent())) throw unavailable();
+        return { ...sent, appPath: attentionPath(sent.source) };
+      } catch (error) {
+        if (error instanceof AttentionError)
+          throw new OperationError(
+            error.code,
+            'The delivery attempt is unavailable or changed. Refresh before retrying.',
+            409,
+            { cause: error }
+          );
+        throw error;
+      }
+    });
   }
 
   async function attentionRaised(record: PendingRequestRecord): Promise<void> {
@@ -390,10 +418,12 @@ export function createCommunicationChannelServices(
     if (!actor) return;
     const observed = requireChannelStorage(
       await attention.withWorkspace(record.workspaceId, () =>
-        observePublishedCommunicationAttention(record, {
-          isCurrent: (source) => Boolean(currentRequest(actor, source)),
-          enqueue: attention.enqueue,
-        })
+        withRecipientMembership(actor.userId, [record.workspaceId], () =>
+          observePublishedCommunicationAttention(record, {
+            isCurrent: (source) => Boolean(currentRequest(actor, source)),
+            enqueue: attention.enqueue,
+          })
+        )
       )
     );
     const delivery = requireChannelStorage(observed);
@@ -414,7 +444,8 @@ export function createCommunicationChannelServices(
       notifications: {
         pageForActor: async (userId, page, isReadable) => {
           const limit = page.limit ?? 50;
-          const items: AttentionDelivery[] = [];
+          let items: AttentionDelivery[] = [];
+          let earlier: RecipientMembership = new Map();
           let cursor = page.cursor;
           for (;;) {
             const batch = requireChannelStorage(
@@ -423,13 +454,23 @@ export function createCommunicationChannelServices(
                 { limit, cursor },
               ])
             );
-            for (const delivery of batch.items) {
-              cursor = { createdAt: delivery.createdAt, id: delivery.id };
-              if (!isReadable(delivery)) continue;
-              if (items.length === limit) return { items, hasMore: true };
-              items.push(delivery);
-            }
-            if (!batch.hasMore) return { items, hasMore: false };
+            const keys = new Set([...items, ...batch.items].map((row) => row.source.workspaceId));
+            const more = await withRecipientMembership(userId, [...keys], (current) => {
+              // A later page can revoke earlier results. Keep only identical generation
+              // and membership facts, and inspect each new source exactly once.
+              items = items.filter(({ source }) =>
+                isDeepStrictEqual(earlier.get(source.workspaceId), current.get(source.workspaceId))
+              );
+              earlier = current;
+              for (const delivery of batch.items) {
+                cursor = { createdAt: delivery.createdAt, id: delivery.id };
+                if (!isReadable(delivery)) continue;
+                if (items.length === limit) return true;
+                items.push(delivery);
+              }
+              return false;
+            });
+            if (more || !batch.hasMore) return { items, hasMore: more };
           }
         },
       },

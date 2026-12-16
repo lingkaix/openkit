@@ -61,6 +61,10 @@ import {
   type IdentityPort,
   isDeploymentAdminActor,
 } from './auth/identity.js';
+import {
+  hasRegisteredWorkspaceMembershipReader,
+  runWithWorkspaceMembershipContext,
+} from './auth/identity-port.js';
 import { isLoopbackHost } from './auth/loopback-host.js';
 // Actor type used by mode worker turn request credential threading
 import {
@@ -95,7 +99,10 @@ import {
   readCurrentWorkspacePolicy,
   requireAdministratorOperation,
 } from './auth/operation-authorizer.js';
-import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
+import {
+  fetchWorkerWorkspaceMembershipSnapshots,
+  withWorkerWorkspaceMembership,
+} from './auth/workspace-membership-worker-read.js';
 import { createBootReadinessSnapshot, scopeAdmissionFailures } from './bootstrap/readiness.js';
 import { restoreWorkspaceRetirementAdmission } from './bootstrap/workspace-recovery.js';
 import { composeWorkspaceMcpCatalog } from './catalog/resource-catalog.js';
@@ -999,9 +1006,9 @@ type PrepareCommunicationOwner = Omit<
 > & { readonly mode: CoreMode };
 
 /** Supplies current App authority and destination codecs without making the shared worker client import its callers. */
-export function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
+export async function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
   const { coreDb, mode, kernel } = input;
-  return getControlStoreWorkerClient().bindCommunicationOwner({
+  const binding = await getControlStoreWorkerClient().bindCommunicationOwner({
     coreDb,
     ...(kernel ? { kernel } : {}),
     dependencies: {
@@ -1033,6 +1040,35 @@ export function prepareCommunicationOwner(input: PrepareCommunicationOwner) {
       safeParseReply: (value) => CommunicationWriterReplySchema.safeParse(value),
     },
   });
+  if (binding.state !== 'ready' || hasRegisteredWorkspaceMembershipReader()) return binding;
+  const withRecipientMembership: NonNullable<
+    CommunicationOwnerBinding['owners']['withRecipientMembership']
+  > = async (userId, workspaceIds, run) => {
+    const rows = (
+      await Promise.all(
+        workspaceIds.map((workspaceId) =>
+          fetchWorkerWorkspaceMembershipSnapshots(coreDb, {
+            mode: 'workspace',
+            workspaceId,
+            memberUserIds: [userId],
+          })
+        )
+      )
+    ).flat();
+    return runWithWorkspaceMembershipContext(
+      coreDb.dataRoot,
+      undefined,
+      async () => rows,
+      () => run(new Map(rows.map((row) => [row.workspaceId, row])))
+    );
+  };
+  return {
+    ...binding,
+    value: {
+      ...binding.value,
+      owners: { ...binding.value.owners, withRecipientMembership },
+    },
+  };
 }
 
 /**
