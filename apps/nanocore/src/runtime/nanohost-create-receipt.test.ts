@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
-  readNanoHostCreateReceiptNative,
+  bindCreateReceiptRecoveryReadNative,
   seedNanoHostCreateReceipt,
-} from '../storage/nanohost-create-receipt.fixture.js';
+} from '../storage/test-support/nanohost-create-receipt.fixture.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import * as attempts from './execution-attempts.js';
@@ -46,10 +46,9 @@ it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading
       deploymentId: 'receipt-deployment',
     },
     currentPhysicalEpoch: epoch,
-    readNative: (read) => {
+    readNative: bindCreateReceiptRecoveryReadNative(native, () => {
       nativeReads++;
-      return readNanoHostCreateReceiptNative(native, read);
-    },
+    }),
     retained: [{ requestId, attemptId: 'settled-attempt' }],
     seen: new Set(),
     budget: 8,

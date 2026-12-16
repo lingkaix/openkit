@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { countHostDesiredObjects } from '../storage/nanohost-object-contract-witnesses.fixture.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { countHostDesiredObjects } from '../storage/test-support/nanohost-object-contract-witnesses.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import {
