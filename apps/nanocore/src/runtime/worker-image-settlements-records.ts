@@ -5,6 +5,8 @@ import {
   NativeEnvironmentRecordSchema,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
@@ -358,22 +360,24 @@ function admitWorkerImageEnvironmentInTransaction(
 ): void {
   const environment = checkedImageEnvironment(input);
   const identity = WorkerImageSettlementIdentitySchema.parse(candidate);
+  const bytes = JSON.stringify(environment);
   const previous = readAdmittedWorkerImageEnvironment(owner, environment.imageDigest);
-  if (previous && JSON.stringify(previous) !== JSON.stringify(environment))
-    throw new WorkerImageSettlementConflict();
-  const rows = owner.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, request_id AS requestId FROM worker_image_settlements
-    WHERE authored_artifact_id = ? AND authored_artifact_version = ? AND authored_content_digest = ? AND input_digest = ? AND outcome = 'success' AND image_digest = ?`)
-    .all(
-      identity.authoredArtifactId,
-      identity.authoredArtifactVersion,
-      identity.authoredContentDigest,
-      identity.inputDigest,
-      environment.imageDigest
-    ) as { schemaVersion: unknown; requestId: string }[];
+  if (previous && JSON.stringify(previous) !== bytes) throw new WorkerImageSettlementConflict();
+  const rows = drizzle(owner.sqlite).all<{
+    schemaVersion: unknown;
+    requestId: string;
+    admitted: number;
+  }>(sql`SELECT schema_version AS schemaVersion, request_id AS requestId,
+    native_environment_json IS NOT NULL AS admitted FROM worker_image_settlements
+    WHERE authored_artifact_id = ${identity.authoredArtifactId}
+    AND authored_artifact_version = ${identity.authoredArtifactVersion}
+    AND authored_content_digest = ${identity.authoredContentDigest}
+    AND input_digest = ${identity.inputDigest} AND outcome = 'success'
+    AND image_digest = ${environment.imageDigest} LIMIT 2`);
   if (rows.length !== 1) throw new WorkerImageSettlementConflict();
   const row = readRetainedV1(rows[0]!, () => rows[0]!);
-  const bytes = JSON.stringify(environment);
+  // Different requests can confirm the same image. Only this request's admission is a replay.
+  if (row.admitted) return;
   const updateStatement =
     // biome-ignore format: preserve validate-storage-access prepare AST
     owner.sqlite
