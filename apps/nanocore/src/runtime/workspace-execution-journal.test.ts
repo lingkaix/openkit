@@ -3,7 +3,6 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { controlStoreFor } from '../storage/control-store.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -217,7 +216,9 @@ function history(f: Awaited<ReturnType<typeof fixture>>) {
       ref: { execution: f.ref, stepId: `step-${id}` },
     };
   });
-  controlStoreFor(f.db.sqlite).write((sql) => {
+  // One fixture transaction on the admitted Workspace file, as the other native setup here does.
+  const sql = f.db.sqlite;
+  sql.transaction(() => {
     sql
       .prepare(`INSERT INTO control_executions
       (id,schema_version,owner_json,work_id,definition_version,input_fingerprint,phase,revision,terminal_cause,exclusion_refs_json,span_json)
@@ -248,7 +249,7 @@ function history(f: Awaited<ReturnType<typeof fixture>>) {
           row.id === 3 ? f.ref.executionId : null,
           row.id === 3 ? 'step-2' : null
         );
-  });
+  })();
   return { rows, rootSpan, exclusion, deadline, clock };
 }
 

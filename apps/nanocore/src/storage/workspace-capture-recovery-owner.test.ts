@@ -33,7 +33,12 @@ import {
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
-import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import {
+  controlWorkerRequest,
+  expectOnlyReattachAndReads,
+  heldCommit,
+  releaseCommit,
+} from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
@@ -665,16 +670,19 @@ it('retains the exact large source through native admission BUSY and discovers r
 });
 
 it('retains unknown delivery after actual capture FULL commit loses its real Worker reply', async () => {
+  // Record the original OPEN too: fixture() already opens the native Workspace, and a reattach
+  // OPEN must match that original opening.
+  const posted = vi.spyOn(Worker.prototype, 'postMessage');
   const f = await fixture();
   const raw = rawBytes(f);
   await openNative(f);
+  const afterOpen = posted.mock.calls.length;
   const database = `workspace:${
     nativeProductScope(f.root, {
       kind: 'workspace',
       workspaceId: f.db.workspaceId,
     }).path
   }`;
-  const posted = vi.spyOn(Worker.prototype, 'postMessage');
   let reachedFull = false;
   let beforeFullFailure: unknown;
   try {
@@ -711,7 +719,9 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     // Existing worker-client test method: each real postMessage call records its actual host.
     // Opening finished before the spy; this scope has only this capture's in-flight operation.
     const capturePosts = posted.mock.calls.flatMap(([request], index) =>
-      isNonForecastPost(request, database) ? [posted.mock.contexts[index]] : []
+      index >= afterOpen && isNonForecastPost(request, database)
+        ? [posted.mock.contexts[index]]
+        : []
     );
     expect(
       posted.mock.calls.filter(([request]) => isWorkspaceCapturePost(request, database)).length
@@ -719,13 +729,27 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     expect(capturePosts.length).toBeGreaterThan(0);
     expect(new Set(capturePosts).size).toBe(1);
     const failedHost = capturePosts[0] as Worker;
+    const since = posted.mock.calls.length;
     await failedHost.terminate();
     const failure = await held.result.catch((error: unknown) => error);
     expect(failure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
     expect(failure).not.toBeInstanceOf(PreservedWorkspaceCaptureRefusal);
+    // After the lost FULL ACK only a reattach OPEN of this file may follow (Codex 23:43Z): it
+    // matches the original opening, and the exact count is the original non-forecast posts plus
+    // one OPEN per reattached file. No read, mutation or capture replay reaches a Worker.
+    const frames = posted.mock.calls.map(([request]) => request as unknown);
+    const lateFrames = frames
+      .slice(since)
+      .filter((request) => isNonForecastPost(request, database));
+    expectOnlyReattachAndReads([...frames.slice(0, since), ...lateFrames], since);
+    const reattached = lateFrames.filter(
+      (request) => controlWorkerRequest(request)?.operation === 'open'
+    );
+    expect(reattached).toHaveLength(lateFrames.length);
+    expect(reattached.length).toBeLessThanOrEqual(1);
     expect(
-      posted.mock.calls.filter(([request]) => isNonForecastPost(request, database))
-    ).toHaveLength(capturePosts.length);
+      frames.slice(afterOpen).filter((request) => isNonForecastPost(request, database))
+    ).toHaveLength(capturePosts.length + reattached.length);
     expect(rows(f.db)).toEqual(committed);
     expect(await readRawWorkspaceCapture(f.root, f.identity)).toEqual(f.source);
     expect(rawBytes(f)).toEqual(raw);
