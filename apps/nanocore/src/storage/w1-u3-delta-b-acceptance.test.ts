@@ -9,16 +9,19 @@ import { settlePreparedNanoHostImage } from '../app.js';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import { localCoreJournalIntent } from '../runtime/core-journal-records.js';
 import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
+} from '../runtime/execution-attempt-records.js';
+import {
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
   readExecutionJournalInvocation,
   retirementInspectionRef,
   writeRetirementInspectionStep,
 } from '../runtime/execution-journal.js';
 import { workerEnvironmentEffectRequestId } from '../runtime/nanohost-effect-identity.js';
-import {
-  mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
   build,
@@ -27,13 +30,16 @@ import {
   openImageSession as open,
   success,
 } from '../test-support/core-write-witness-image.fixture.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { setTestNanoHostSandboxSlots } from '../test-support/sandbox-volume-fixture.js';
+import { createTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import { refuseIdleReceipt } from './core-write-idle-receipt.fixture.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import {
   host,
@@ -42,7 +48,12 @@ import {
   targetId,
 } from './core-write-witness-host.fixture.js';
 import { journal, observe } from './core-write-witness-journal.fixture.js';
+import type { CoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import {
+  readNativeHandoffOutboxRow,
+  readSandboxRuntimeBindingAndState,
+} from './test-support/w1-u3-delta-b-acceptance.fixture.js';
 import { changeExecutionBinding } from './w1-b-facts.fixture.js';
 
 const makeSpec = (deleteRequestId = 'a'.repeat(64)): HostSandboxObjectSpec => {
@@ -71,6 +82,45 @@ const makeSpec = (deleteRequestId = 'a'.repeat(64)): HostSandboxObjectSpec => {
     },
   };
 };
+async function makeAllocatedSpec(
+  core: CoreDb,
+  deleteRequestId = 'a'.repeat(64)
+): Promise<HostSandboxObjectSpec> {
+  const store = createTestStore({ dataRoot: core.dataRoot });
+  const ownerUserId = ensureLocalUser(core);
+  const triggerActor = { kind: 'user' as const, id: ownerUserId };
+  const { id: workspaceId } = await store.createWorkspace('Allocated sandbox');
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Sandbox');
+  const turnId = allocateEntityId('tu');
+  const launchId = allocateEntityId('launch');
+  const admission = createSchedulerAdmissionEntry(core, {
+    workspaceId,
+    threadId,
+    turnId,
+    queueEntryId: `queue-${turnId}`,
+    backendId: 'nanohost',
+    triggerActor,
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: `in_${turnId}`,
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(core, {
+    entry: admission,
+    preparationInput: {},
+  });
+  const base = makeSpec(deleteRequestId);
+  bindSchedulerExecutionAttemptSession(core, { attemptId, launchId });
+  finalizeSchedulerExecutionAttemptInput(core, {
+    attemptId,
+    inputRef: base.packageSnapshotId,
+    bindingRef: base.sandboxBindingRef,
+  });
+  return { ...base, attemptId, leaseId: attemptId };
+}
 const stop = ({
   incarnationId,
   sandboxId,
@@ -238,11 +288,19 @@ it('UB9 R6: a large journal result still reports a committed replay without a bo
   await f.sync(1, 0);
   const client = getControlStoreWorkerClient();
   const wire = journal(f, f.authority.connectionId!(f.peer.physical)!);
-  const { input, options } = wire.admission(objectId);
+  const spec = { ...makeSpec(), environment: { NOTE: 'a'.repeat(20000) } };
+  const { options } = wire.admission(spec.incarnationId);
   const call = () =>
     client.coreJournal(
       wire.database,
-      { ...input, mutation: { ...input.mutation, settlementMeta: { note: 'a'.repeat(20000) } } },
+      {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'upsert',
+          targetId,
+          object: { id: spec.incarnationId, kind: 'sandbox', want: 'run', spec },
+        },
+      },
       options
     );
   const first = await call();
@@ -289,7 +347,11 @@ it('UB10 R6: a failed retry cannot provide proof of noncommit for the pruned ori
     referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
   });
   const read = () =>
-    client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest: digests[0]! });
+    getCoreWriteTestSeams().readbackByOriginalKey({
+      databaseKey,
+      originalKey,
+      inputDigest: digests[0]!,
+    });
   expect(await read()).toMatchObject({ kind: 'still-unknown', reason: 'pruned-history' });
   expect((await observe(put())).ok).toBe(false);
   expect(digests).toEqual([digests[0], digests[0]]);
@@ -378,7 +440,7 @@ it('UB12 R7: a backup cannot acquire its cut while a registered Core snapshot is
 
 it('UB3 R8: public metadata is not an authenticated exact Stop proof', async () => {
   const f = await open();
-  const spec = makeSpec();
+  const spec = await makeAllocatedSpec(f.core);
   const id = spec.incarnationId;
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
@@ -465,11 +527,13 @@ it('UB5 R8: an unrelated idle delete cannot hold a sibling with valid never_star
 
 it('UB6 R8: a failed Create report does not release an exposed, withdrawn sandbox', async () => {
   const f = await open();
-  const spec = makeSpec();
+  const spec = await makeAllocatedSpec(f.core);
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
   const rev = await f.exchange.advanceDesiredWant(targetId, spec.incarnationId, 'absent');
-  await f.sync(2, rev, {
+  const withdrawn = await f.sync(2, 0);
+  expect(withdrawn.revision).toBe(rev);
+  await f.sync(3, rev, {
     id: spec.incarnationId,
     kind: 'sandbox',
     phase: 'failed',
@@ -486,9 +550,17 @@ it('UB13 R8: a standalone handoff retry cannot expose another object without Syn
     throw new Error('lose the Native ACK after delivery');
   });
   const admitted = await build(f);
-  await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  const sent = await f.sync(1, 0);
+  expect(sent.revision).toBe(admitted.revision);
+  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow(
+    'lose the Native ACK after delivery'
+  );
   expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
+  expect(readNativeHandoffOutboxRow(f.core, targetId, objectId, 'image-prepared')).toMatchObject({
+    state: 'pending',
+    originalKey: objectId,
+    resultDigest: imageDigest,
+  });
   const sibling = '4'.repeat(64);
   await f.exchange.upsertDesiredObject(targetId, { ...image, id: sibling });
   expect(f.object(sibling)?.contactLevel).toBe(0);
@@ -498,7 +570,10 @@ it('UB13 R8: a standalone handoff retry cannot expose another object without Syn
     objectId,
     handoffKind: 'image-prepared',
   });
-  expect(f.object(objectId)?.settlementMeta?.completedNativeHandoff).toBeDefined();
+  expect(readNativeHandoffOutboxRow(f.core, targetId, objectId, 'image-prepared')).toMatchObject({
+    state: 'completed',
+    completedAt: expect.any(String),
+  });
   const contact = f.object(sibling)?.contactLevel;
   await f.exchange.advanceDesiredWant(targetId, sibling, 'absent');
   expect({ contact, want: f.object(sibling)?.want }).toEqual({ contact: 0, want: 'forget' });
@@ -629,7 +704,11 @@ it('UB8 R10: Native does not accept the correct acquisition digest for a differe
   });
   const a = await acquire(f);
   const admitted = await a.send();
-  await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  const sent = await f.sync(1, 0);
+  expect(sent.revision).toBe(admitted.revision);
+  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow(
+    'stop the original delivery'
+  );
   expect(forwarded).toBe(true);
   // The handoff lives in host_native_handoff_outbox, not in the desired-object metadata.
   const handoff = () =>
@@ -640,12 +719,15 @@ it('UB8 R10: Native does not accept the correct acquisition digest for a differe
       )
       .all(objectId);
   expect(handoff()).toEqual([{ handoffKind: 'image-prepared', state: 'pending' }]);
-  await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
-    databaseKey: `core:${f.core.sqlite.name}`,
-    targetId,
-    objectId,
-    handoffKind: 'image-prepared',
-  });
+  const pumped = await observe(
+    getControlStoreWorkerClient().pumpNativeHandoffOutbox({
+      databaseKey: `core:${f.core.sqlite.name}`,
+      targetId,
+      objectId,
+      handoffKind: 'image-prepared',
+    })
+  );
+  expect.soft(pumped.ok).toBe(false);
   expect.soft((await f.receipt())?.requestId).toBeUndefined();
   // Native refused the other execution, so the handoff did not complete.
   expect(handoff()).toEqual([
@@ -669,12 +751,19 @@ it('UB15 R10: stopped on another binding is not the receipt for this idle Delete
     want: 'absent',
     spec,
   });
-  const refusal = refuseIdleReceipt(f.core, spec.deleteRequestId);
-  await refusal.reject(
-    f.sync(1, rev, { id, kind: 'sandbox', phase: 'absent', proof: exact(spec) })
-  );
-  refusal.pending();
-  refusal.release();
+  const sent = await f.sync(1, 0);
+  expect(sent.revision).toBe(rev);
+  await f.sync(2, sent.revision, { id, kind: 'sandbox', phase: 'absent', proof: exact(spec) });
+  expect(readNativeHandoffOutboxRow(f.core, targetId, id, 'sandbox-runtime')).toMatchObject({
+    state: 'pending',
+    originalKey: spec.deleteRequestId,
+  });
+  expect(
+    readExecutionJournalInvocation(f.core, {
+      execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${spec.deleteRequestId}` },
+      stepId: `effect:${spec.deleteRequestId}`,
+    }).state
+  ).toBe('intent');
   await mutateAdmittedTestNanoHost(f.core, (db) => setTestNanoHostSandboxSlots(db, targetId, 5));
   const busy = allocateEntityId('sbxi');
   const now = new Date().toISOString();
@@ -690,13 +779,7 @@ it('UB15 R10: stopped on another binding is not the receipt for this idle Delete
       [id, 'stopped', 'unknown', 'draining'],
     ],
   });
-  const other = readAdmittedTestNanoHost(f.core, (db) =>
-    db
-      .prepare(
-        'SELECT sandbox_binding_ref AS binding,lifecycle_state AS state FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
-      )
-      .get(id)
-  );
+  const other = readSandboxRuntimeBindingAndState(f.core, id);
   expect(other).toMatchObject({ state: 'stopped', binding: expect.not.stringMatching(/^bind-/) });
   await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
     databaseKey: `core:${f.core.sqlite.name}`,
@@ -708,6 +791,7 @@ it('UB15 R10: stopped on another binding is not the receipt for this idle Delete
     execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${spec.deleteRequestId}` },
     stepId: `effect:${spec.deleteRequestId}`,
   }).state;
-  const completed = !!f.object(id)?.settlementMeta?.completedNativeHandoff;
+  const completed =
+    readNativeHandoffOutboxRow(f.core, targetId, id, 'sandbox-runtime')?.state === 'completed';
   expect({ step, completed }).not.toEqual({ step: 'intent', completed: true });
 });

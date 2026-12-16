@@ -32,10 +32,7 @@ import {
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { ControlCoreJournalInputSchema } from './core-journal-codecs.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
@@ -52,6 +49,7 @@ import { journal, observe, within } from './core-write-witness-journal.fixture.j
 import { transport } from './core-write-witness-transport.fixture.js';
 import { openCoreDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
+import { readNativeHandoffOutboxRow } from './test-support/w1-fix2-delta-b-acceptance.fixture.js';
 
 const objectId = '1'.repeat(64);
 const imageDigest = `sha256:${'d'.repeat(64)}`;
@@ -203,10 +201,9 @@ const success = (result: object) => ({
 
 async function waitForRestart() {
   // Cleanup must not ask an isolated worker to close the peer.
-  await vi.waitFor(
-    () => expect(getControlStoreWorkerClient().reconciler.isHostIsolated(0)).toBe(false),
-    { timeout: 5000 }
-  );
+  await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
+    timeout: 5000,
+  });
 }
 function opening(core: Fx['core']) {
   const path = core.sqlite.name;
@@ -276,28 +273,38 @@ it('DB03 B-P2 B-P3 S5 withdrawing B cannot cancel the exposed step of A', async 
 });
 
 it('DB04 B-P3 W4 abort at bridge.close readback prevents the withdrawal', async () => {
-  const f = await open();
-  await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
+  const { f, sandboxId } = await allocation();
   const caller = new AbortController();
-  const before = f.object(sandbox);
+  const before = f.object(sandboxId);
   expect(before?.want).toBe('run');
-  const reader = f.storage.v2!.client.reader;
-  const read = reader.readSnapshot.bind(reader);
-  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
-    const value = await read(request, signal);
-    caller.abort();
-    return value;
+  const owner = f.storage;
+  const v2 = owner.v2;
+  if (!v2) throw new Error('Missing admitted desired-object reader');
+  const restore = () => Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
+  Object.defineProperty(owner, 'v2', {
+    configurable: true,
+    value: {
+      ...v2,
+      readCoreSnapshot: async (
+        ...args: Parameters<typeof v2.readCoreSnapshot>
+      ): ReturnType<typeof v2.readCoreSnapshot> => {
+        const value = await v2.readCoreSnapshot(...args);
+        restore();
+        caller.abort();
+        return value;
+      },
+    },
   });
   const result = await observe(
     f.exchange.closeSandboxBridge({
-      incarnationId: sandbox,
-      sandboxId: sandbox,
+      incarnationId: sandboxId,
+      sandboxId,
       signal: caller.signal,
     })
-  ).finally(() => hook.mockRestore());
+  ).finally(restore);
   expect(caller.signal.aborted).toBe(true);
   expect(result.ok).toBe(false);
-  expect(f.object(sandbox)).toEqual(before);
+  expect(f.object(sandboxId)).toEqual(before);
 });
 
 it('DB05 B-P4 a different upsert cannot commit under the original Run receipt', async () => {
@@ -340,7 +347,7 @@ it('DB06 B-P4 W8 Sync coordinates plus an unrelated digest cannot prove commit w
     await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
     await waitForRestart();
     const read = (inputDigest: string) =>
-      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+      getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: opening(f.core).databaseKey,
         originalKey,
         inputDigest,
@@ -364,32 +371,31 @@ it('DB06 B-P4 W8 Sync coordinates plus an unrelated digest cannot prove commit w
 it('DB07 B-P5 S8 a pending Core build is insufficient proof of Native completion', async () => {
   const f = await open();
   const admitted = await build(f);
+  const sent = await f.sync(1, 0);
+  expect(sent.revision).toBe(admitted.revision);
   await mutateAdmittedTestNanoHost(f.core, (db) =>
     db.exec(
       "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'Native unavailable'); END"
     )
   );
   try {
-    await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
-    expect(f.object(objectId)).toMatchObject({
-      want: 'run',
-      settlementMeta: {
-        pendingNativeHandoff: {
-          originalKey: objectId,
-          resultDigest: imageDigest,
-          handoffKind: 'image-prepared',
-        },
-      },
+    await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
+    expect(f.object(objectId)).toMatchObject({ want: 'run' });
+    expect(readNativeHandoffOutboxRow(f.core, targetId, objectId, 'image-prepared')).toMatchObject({
+      state: 'pending',
+      originalKey: objectId,
+      resultDigest: imageDigest,
+      handoffKind: 'image-prepared',
     });
     expect(f.receipt()).toBeNull();
-    const result = await observe(f.sync(2, admitted.revision, success({ digest: imageDigest })));
+    const result = await observe(f.sync(3, sent.revision, success({ digest: imageDigest })));
     expect(f.receipt()).toBeNull();
     expect.soft(result.ok).toBe(false);
     expect(f.object(objectId)?.want).toBe('run');
   } finally {
     await mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
   }
-  await f.sync(3, admitted.revision, success({ digest: imageDigest }));
+  await f.sync(4, sent.revision, success({ digest: imageDigest }));
   expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   expect(f.object(objectId)?.want).toBe('forget');
 });
@@ -445,7 +451,9 @@ it('DB10 B-P1 S2 matching never_started after applied withdrawal closes the boun
     desiredRevision: rev,
     originEpochId: physicalEpoch,
   });
-  await f.sync(2, rev, {
+  const withdrawn = await f.sync(2, 0);
+  expect(withdrawn.revision).toBe(rev);
+  await f.sync(3, rev, {
     id: objectId,
     kind: 'image',
     phase: 'absent',
@@ -458,7 +466,8 @@ it('DB10 B-P1 S2 matching never_started after applied withdrawal closes the boun
 it('DB11 B-P5 mutating a public observation cannot change an already committed waiter answer', async () => {
   const f = await open();
   await f.exchange.upsertDesiredObject(targetId, simpleImage());
-  await f.sync(1, 1, success({ digest: imageDigest }));
+  const sent = await f.sync(1, 0);
+  await f.sync(2, sent.revision, success({ digest: imageDigest }));
   const cached = await f.exchange.readDesiredObject(targetId, objectId);
   expect(cached?.lastStatus?.phase).toBe('succeeded');
   const other = `sha256:${'a'.repeat(64)}`;
@@ -584,7 +593,9 @@ it('DB13 B-P1 S2 S10 a valid never_started proof cancels an exposed allocation',
   await f.sync(1, 0);
   const rev = await f.exchange.advanceDesiredWant(targetId, sandboxId, 'absent');
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
-  await f.sync(2, rev, {
+  const withdrawn = await f.sync(2, 0);
+  expect(withdrawn.revision).toBe(rev);
+  await f.sync(3, rev, {
     id: sandboxId,
     kind: 'sandbox',
     phase: 'absent',
@@ -619,29 +630,27 @@ it('DB14 B-P5 S8 Native build settlement requires a committed Core result', asyn
 });
 
 it('DB15 B-P2 a terminal Sandbox failure cannot turn into Running while residue is present', async () => {
-  const f = await open();
-  const { revision } = await f.exchange.admitSandboxObject({
-    spec: makeSandboxSpec(sandbox, '2'.repeat(64)),
-  });
-  const first = await f.sync(1, revision, {
-    id: sandbox,
+  const { f, sandboxId } = await allocation();
+  const sent = await f.sync(1, 0);
+  const first = await f.sync(2, sent.revision, {
+    id: sandboxId,
     kind: 'sandbox',
     phase: 'failed',
     cause: 'create_failed',
     residue: 'present',
     attempt: 1,
   });
-  expect(f.object(sandbox)?.lastStatus?.phase).toBe('failed');
+  expect(f.object(sandboxId)?.lastStatus?.phase).toBe('failed');
   await observe(
-    f.sync(2, first.revision, {
-      id: sandbox,
+    f.sync(3, first.revision, {
+      id: sandboxId,
       kind: 'sandbox',
       phase: 'running',
       attempt: 1,
       facts: { bridgeOpen: true, outcomeDigest: imageDigest },
     })
   );
-  expect(f.object(sandbox)).toMatchObject({
+  expect(f.object(sandboxId)).toMatchObject({
     want: 'absent',
     settledAt: expect.any(String),
     lastStatus: { phase: 'failed' },
@@ -660,12 +669,11 @@ it('DB16 B-P3 D05 an admitted Turn allocation always has a journal obligation', 
 });
 
 it('DB17 B-P4 same original advance and same input replay without the live connection', async () => {
-  const f = await open();
-  await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
+  const { f, sandboxId } = await allocation();
   await f.sync(1, 0);
   const port = vi.spyOn(Worker.prototype, 'postMessage');
   try {
-    await f.exchange.advanceDesiredWant(targetId, sandbox, 'absent', { stopMode: 'live' });
+    await f.exchange.advanceDesiredWant(targetId, sandboxId, 'absent', { stopMode: 'live' });
     const [post] = port.mock.calls
       .map(([msg]) => msg)
       .filter(isCoreWriteWireCommandEnvelope)
@@ -689,7 +697,7 @@ it('DB17 B-P4 same original advance and same input replay without the live conne
         { observedAt }
       );
     await replay(post!.expectedTenure);
-    const before = f.object(sandbox);
+    const before = f.object(sandboxId);
     const again = await observe(replay(null));
     const messages = port.mock.calls
       .map(([msg]) => msg)
@@ -698,7 +706,7 @@ it('DB17 B-P4 same original advance and same input replay without the live conne
     expect(messages.at(-1)?.command).toEqual(post!.command);
     expect.soft(messages.at(-1)?.inputDigest).toEqual(post!.inputDigest);
     expect.soft(again.ok).toBe(true);
-    expect(f.object(sandbox)).toEqual(before);
+    expect(f.object(sandboxId)).toEqual(before);
   } finally {
     port.mockRestore();
   }
@@ -779,7 +787,7 @@ async function syncDuringLateAdmission(firstRound = false) {
 }
 
 it('DB20 B-P1 B-P5 S1 a Run added during Native handoff may not be emitted at contact level zero', async () => {
-  const { f, a, reply } = await syncDuringLateAdmission();
+  const { f, a, reply } = await syncDuringLateAdmission(true);
   expect.soft(reply.objects.some((o) => o.id === lateSibling)).toBe(false);
   if (reply.objects.some((o) => o.id === lateSibling && o.want === 'run')) {
     expect.soft(f.object(lateSibling)?.contactLevel).toBeGreaterThanOrEqual(1);
@@ -800,9 +808,9 @@ async function receiveSettlement(f: Fx, seq: number, revision: number) {
 }
 
 it('DB20b the next Sync can acknowledge the exact desired set served after a late admission', async () => {
-  const { f, reply } = await syncDuringLateAdmission();
+  const { f, reply } = await syncDuringLateAdmission(true);
   expect(reply.objects.some((o) => o.id === lateSibling)).toBe(false);
-  await receiveSettlement(f, 2, reply.revision);
+  await receiveSettlement(f, 3, reply.revision);
 });
 
 it('DB20c equal revisions have identical canonical bytes before the third Sync delivers settlement', async () => {
@@ -817,7 +825,9 @@ it('DB20c equal revisions have identical canonical bytes before the third Sync d
 it('DB20d replaying the exact cursor after settlement returns the same reply bytes', async () => {
   const f = await open();
   const { revision } = await build(f);
-  const send = () => f.sync(1, revision, buildReport());
+  const initial = await f.sync(1, 0);
+  expect(initial.revision).toBe(revision);
+  const send = () => f.sync(2, initial.revision, buildReport());
   const first = await send();
   const settled = f.object(objectId);
   expect(settled).toMatchObject({ want: 'forget' });
@@ -913,7 +923,7 @@ it('DB22 B-P4 W8 the spec digest cannot prove a different upsert under missing r
     expect(f.object(objectId)?.want).toBe('run');
     expect(wire.posted(objectId)).toHaveLength(2);
     const read = (inputDigest: string) =>
-      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+      getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: opening(f.core).databaseKey,
         originalKey,
         inputDigest,
@@ -932,26 +942,35 @@ it('DB22 B-P4 W8 the spec digest cannot prove a different upsert under missing r
 }, 20000);
 
 it('DB23 B-P3 D06 stop must not adopt the next Ready while checking retained proof', async () => {
-  const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
-  await f.exchange.admitSandboxObject({ spec });
+  const { f, spec, sandboxId } = await allocation();
   await f.sync(1, 0);
-  const reader = f.storage.v2!.client.reader;
-  const read = reader.readSnapshot.bind(reader);
+  const owner = f.storage;
+  const v2 = owner.v2;
+  if (!v2) throw new Error('Missing admitted desired-object reader');
   const entered = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
-    const result = await read(request, signal);
-    entered.resolve();
-    await resume.promise;
-    return result;
+  const restore = () => Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
+  Object.defineProperty(owner, 'v2', {
+    configurable: true,
+    value: {
+      ...v2,
+      readCoreSnapshot: async (
+        ...args: Parameters<typeof v2.readCoreSnapshot>
+      ): ReturnType<typeof v2.readCoreSnapshot> => {
+        const result = await v2.readCoreSnapshot(...args);
+        restore();
+        entered.resolve();
+        await resume.promise;
+        return result;
+      },
+    },
   });
   const caller = new AbortController();
   const port = vi.spyOn(Worker.prototype, 'postMessage');
   const stopped = observe(
     f.exchange.stopSandboxObject({
-      incarnationId: sandbox,
-      sandboxId: sandbox,
+      incarnationId: sandboxId,
+      sandboxId,
       originPhysicalEpoch: physicalEpoch,
       deleteRequestId: spec.deleteRequestId,
       signal: caller.signal,
@@ -977,7 +996,7 @@ it('DB23 B-P3 D06 stop must not adopt the next Ready while checking retained pro
     resume.resolve();
     await vi.waitFor(
       async () => {
-        if (f.object(sandbox)?.want !== 'run') return;
+        if (f.object(sandboxId)?.want !== 'run') return;
         expect(await Promise.race([stopped, delay(30, 'waiting')])).not.toBe('waiting');
       },
       { timeout: 3000 }
@@ -987,9 +1006,9 @@ it('DB23 B-P3 D06 stop must not adopt the next Ready while checking retained pro
       .filter(isCoreWriteWireCommandEnvelope)
       .filter((m) => m.originalKey.key.startsWith('advance-want:'));
     expect.soft(advances.map((m) => m.expectedTenure?.connectionGeneration)).not.toContain(2);
-    expect(f.object(sandbox)?.want).toBe('run');
+    expect(f.object(sandboxId)?.want).toBe('run');
   } finally {
-    hook.mockRestore();
+    restore();
     port.mockRestore();
     resume.resolve();
     caller.abort();
