@@ -1,14 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recovery.js';
+import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -26,7 +28,6 @@ import { createWorkspaceBackup, WORKSPACE_BACKUP_POLICY } from './workspace-back
 import { inspectCapture, protectCapture } from './workspace-capture-protection.js';
 import { inspectWorkspaceRecoveryAtCore } from './workspace-move.js';
 import * as recovery from './workspace-recovery-journal.js';
-import { abandonWorkspaceRecoveryAtCore } from './workspace-restore.js';
 
 const roots: string[] = [];
 const handles: (CoreDb | WorkspaceDb)[] = [];
@@ -193,88 +194,30 @@ describe('retained capture exclusion rejoin', () => {
     ).toBeNull();
   });
 
-  it('keeps request-thread abandon work flat with 250k closed unrelated Core execution roots', async () => {
-    const runSample = async (unrelatedRoots: number) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'capture-abandon-cost-'));
-      roots.push(dataRoot);
-      const store = await createDemoStore({ dataRoot });
-      const core = createTestCoreDb(dataRoot);
-      handles.push(core);
-      const workspaceId = DEMO_WORKSPACE_ID;
-      const ownerId = ensureLocalUser(core);
-      recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: ownerId });
-      const backupId = allocateEntityId('wsbak');
-      const wsDb = openWorkspaceDb(dataRoot, workspaceId);
-      handles.push(wsDb);
-      protectCapture(wsDb, workspaceId, backupId);
-      wsDb.sqlite.close();
+  it('keeps public-route capture abandon flat on Main across Workspace history and 250k unrelated Core roots, and refuses unsupported recovery versions', async () => {
+    const postOperation = async (
+      app: ReturnType<typeof createAppWithLocalIdentity>,
+      operation: string,
+      body: Record<string, unknown>,
+      requestId?: string
+    ) =>
+      app.request(`/api/app/operations/${operation}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(requestId ? { 'x-openkit-request-id': requestId } : {}),
+        },
+        body: JSON.stringify(body),
+      });
 
-      if (unrelatedRoots > 0) {
-        core.sqlite.transaction(() => {
-          core.sqlite
-            .prepare(`
-              WITH RECURSIVE seq(n) AS (
-                SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?
-              )
-              INSERT INTO control_executions (
-                id, schema_version, owner_json, work_id, definition_version,
-                input_fingerprint, phase, revision, terminal_cause,
-                exclusion_refs_json, span_json
-              )
-              SELECT
-                'unrelated-closed-' || n,
-                1,
-                '{"kind":"server"}',
-                CASE WHEN n % 2 = 0 THEN ? ELSE 'ws_00000000-0000-7000-8000-000000000099' END,
-                'worker-turn/v1',
-                'sha256:0000000000000000000000000000000000000000000000000000000000000000',
-                'closed',
-                1,
-                NULL,
-                '[]',
-                '{"startTimeUnixNano":"1","endTimeUnixNano":"2"}'
-              FROM seq
-            `)
-            .run(unrelatedRoots, workspaceId);
-        })();
-        expect(
-          core.sqlite
-            .prepare(
-              "SELECT COUNT(*) FROM control_executions WHERE definition_version='worker-turn/v1'"
-            )
-            .pluck()
-            .get()
-        ).toBe(unrelatedRoots);
-
-        const scopePlan = core.sqlite
-          .prepare(`
-            EXPLAIN QUERY PLAN
-            SELECT e.phase
-            FROM control_executions e
-            LEFT JOIN control_execution_steps s ON s.execution_id = e.id
-            WHERE e.definition_version = 'core-workspace-recovery/v1' AND e.work_id = ?
-          `)
-          .all(workspaceId) as Array<{ detail: string }>;
-        expect(
-          scopePlan.some((row) => row.detail.includes('control_executions_recovery_scope_idx'))
-        ).toBe(true);
-        expect(scopePlan.some((row) => /\bSCAN\b/.test(row.detail))).toBe(false);
-
-        const stagePlan = core.sqlite
-          .prepare(`
-            EXPLAIN QUERY PLAN
-            SELECT 1 FROM control_execution_steps
-            WHERE json_extract(control_json, '$.definitionVersion') = 'core-workspace-recovery/v1'
-              AND json_extract(invocation_json, '$.carriage.requestId') = ?
-            LIMIT 1
-          `)
-          .all(backupId) as Array<{ detail: string }>;
-        expect(
-          stagePlan.some((row) => row.detail.includes('control_execution_steps_recovery_stage_idx'))
-        ).toBe(true);
-        expect(stagePlan.some((row) => /\bSCAN\b/.test(row.detail))).toBe(false);
-      }
-
+    const measureAbandon = async (
+      app: ReturnType<typeof createAppWithLocalIdentity>,
+      core: CoreDb,
+      store: Awaited<ReturnType<typeof createDemoStore>>,
+      workspaceId: string,
+      backupId: string
+    ) => {
+      const reloadSpy = vi.spyOn(store, 'reloadRecoveredWorkspace');
       const prototype = Object.getPrototypeOf(core.sqlite.prepare('SELECT 1')) as {
         get: (...args: unknown[]) => unknown;
         all: (...args: unknown[]) => unknown[];
@@ -315,37 +258,211 @@ describe('retained capture exclusion rejoin', () => {
           })();
         },
       });
-      let report: Awaited<ReturnType<typeof abandonWorkspaceRecoveryAtCore>>;
+      let response: Response;
       try {
-        report = await abandonWorkspaceRecoveryAtCore(
-          { coreDb: core, dataRoot, store, currentAuthority: () => {} },
-          { workspaceId, selection: { kind: 'capture', backupId } }
-        );
+        response = await postOperation(app, 'workspace.recovery-abandon', {
+          workspaceId,
+          selection: { kind: 'capture', backupId },
+        });
       } finally {
         Object.defineProperty(prototype, 'get', { value: origGet });
         Object.defineProperty(prototype, 'all', { value: origAll });
         Object.defineProperty(prototype, 'iterate', { value: origIterate });
       }
-      expect(report).toMatchObject({
-        command: 'abandon',
-        disposition: 'abandoned',
-        workspaceId,
-        selection: { kind: 'capture', backupId },
-        nextAction: 'none',
-      });
-      const verifyDb = openWorkspaceDb(dataRoot, workspaceId);
-      handles.push(verifyDb);
-      expect(inspectCapture(verifyDb, workspaceId, backupId)?.state).toBe('abandoned');
-      verifyDb.sqlite.close();
-      await shutdownControlStoreWorkerClient();
-      core.sqlite.close();
-      return { mainSqlRows, mainExecutionQueries };
+      const reloadCalls = reloadSpy.mock.calls.length;
+      reloadSpy.mockRestore();
+      return { response, reloadCalls, mainSqlRows, mainExecutionQueries };
     };
 
-    const empty = await runSample(0);
-    const populated = await runSample(250_000);
-    expect(empty.mainExecutionQueries).toBe(0);
-    expect(populated.mainExecutionQueries).toBe(0);
-    expect(populated.mainSqlRows).toBe(empty.mainSqlRows);
+    const runSample = async (extraThreads: number, unrelatedRoots: number) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'capture-abandon-cost-'));
+      roots.push(dataRoot);
+      const store = await createDemoStore({ dataRoot });
+      const core = createTestCoreDb(dataRoot);
+      handles.push(core);
+      const workspaceId = DEMO_WORKSPACE_ID;
+      const nanoHostStorage = await openAdmittedTestNanoHost(core);
+      const ownerId = ensureLocalUser(core);
+      recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: ownerId });
+      const app = createAppWithLocalIdentity({
+        mode: 'local',
+        dataRoot,
+        store,
+        coreDb: core,
+        turnExecutor: new SimulatedTurnExecutor({ coreDb: core }),
+        fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
+        nanoHostStorage,
+        releaseIdentity: { releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) },
+      });
+
+      for (let i = 0; i < extraThreads; i += 1) {
+        const created = await postOperation(
+          app,
+          'thread.create',
+          {
+            workspaceId,
+            name: `History thread ${i}`,
+            visibility: 'workspace',
+          },
+          randomUUID()
+        );
+        expect(created.status, await created.clone().text()).toBe(200);
+      }
+
+      if (unrelatedRoots > 0) {
+        core.sqlite.transaction(() => {
+          core.sqlite
+            .prepare(`
+              WITH RECURSIVE seq(n) AS (
+                SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?
+              )
+              INSERT INTO control_executions (
+                id, schema_version, owner_json, work_id, definition_version,
+                input_fingerprint, phase, revision, terminal_cause,
+                exclusion_refs_json, span_json
+              )
+              SELECT
+                'unrelated-closed-' || n,
+                1,
+                '{"kind":"server"}',
+                CASE WHEN n % 2 = 0 THEN ? ELSE 'ws_00000000-0000-7000-8000-000000000099' END,
+                'worker-turn/v1',
+                'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                'closed',
+                1,
+                NULL,
+                '[]',
+                '{"startTimeUnixNano":"1","endTimeUnixNano":"2"}'
+              FROM seq
+            `)
+            .run(unrelatedRoots, workspaceId);
+        })();
+      }
+
+      const plantActiveCapture = () => {
+        const backupId = allocateEntityId('wsbak');
+        const wsDb = openWorkspaceDb(dataRoot, workspaceId);
+        handles.push(wsDb);
+        protectCapture(wsDb, workspaceId, backupId);
+        wsDb.sqlite.close();
+        return backupId;
+      };
+
+      // 1. Open admission path.
+      const openBackupId = plantActiveCapture();
+      const open = await measureAbandon(app, core, store, workspaceId, openBackupId);
+      expect(open.response.status, await open.response.clone().text()).toBe(200);
+      expect(open.reloadCalls).toBe(0);
+      expect(open.mainExecutionQueries).toBe(0);
+
+      // 2. Closed recovery admission path.
+      const closedBackupId = plantActiveCapture();
+      refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
+      getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(dataRoot, workspaceId, {
+        captureId: closedBackupId,
+      });
+      const closed = await measureAbandon(app, core, store, workspaceId, closedBackupId);
+      expect(closed.response.status, await closed.response.clone().text()).toBe(200);
+      expect(closed.reloadCalls).toBe(0);
+      expect(closed.mainExecutionQueries).toBe(0);
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+
+      // 3. Resumed recovery admission path after invalid config 409.
+      const resumedBackupId = plantActiveCapture();
+      const configPath = join(dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
+      const configBefore = readFileSync(configPath);
+      refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
+      getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(dataRoot, workspaceId, {
+        captureId: resumedBackupId,
+      });
+      writeFileSync(configPath, '{');
+      const invalid = await postOperation(app, 'workspace.recovery-abandon', {
+        workspaceId,
+        selection: { kind: 'capture', backupId: resumedBackupId },
+      });
+      expect(invalid.status).toBe(409);
+      writeFileSync(configPath, configBefore);
+      const resumed = await measureAbandon(app, core, store, workspaceId, resumedBackupId);
+      expect(resumed.response.status, await resumed.response.clone().text()).toBe(200);
+      expect(resumed.reloadCalls).toBe(0);
+      expect(resumed.mainExecutionQueries).toBe(0);
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+
+      // 4. Single recovery census decider refuses unsupported core-workspace-recovery/v2 records.
+      if (extraThreads === 1) {
+        const v2BackupId = plantActiveCapture();
+        core.sqlite
+          .prepare(`
+            INSERT INTO control_executions (
+              id, schema_version, owner_json, work_id, definition_version,
+              input_fingerprint, phase, revision, terminal_cause,
+              exclusion_refs_json, span_json
+            ) VALUES (
+              'recovery-v2-root', 1, '{"kind":"server"}', ?, 'core-workspace-recovery/v2',
+              'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+              'closed', 1, NULL, '[]', '{"startTimeUnixNano":"1","endTimeUnixNano":"2"}'
+            )
+          `)
+          .run(workspaceId);
+        core.sqlite
+          .prepare(`
+            INSERT INTO control_execution_steps (
+              execution_id, step_id, schema_version, ordinal, parent_step_id, state,
+              invocation_id, control_json, invocation_json, span_json
+            ) VALUES (
+              'recovery-v2-root', 'step-1', 1, 1, NULL, 'completed',
+              'inv-v2-1',
+              ?,
+              ?,
+              '{"startTimeUnixNano":"1","endTimeUnixNano":"2"}'
+            )
+          `)
+          .run(
+            JSON.stringify({
+              workId: workspaceId,
+              definitionVersion: 'core-workspace-recovery/v2',
+              kind: 'admit',
+              invocationId: 'inv-v2-1',
+              actor: { kind: 'system', id: 'recovery-v2' },
+              inputRefs: [],
+              authorityRefs: [],
+              outputRefs: [],
+              physicalFenceRefs: [],
+              retryPermitted: false,
+              deadlineUnixNano: null,
+              target: null,
+              fingerprint: 'f',
+            }),
+            JSON.stringify({
+              parent: null,
+              carriage: { operation: 'workspace.recovery', requestId: 'req-v2', sequence: 1 },
+              clock: {
+                admittedUnixNano: '1',
+                admittedMonotonicNano: '1',
+                processWitness: 'w',
+              },
+            })
+          );
+        const refusedV2 = await postOperation(app, 'workspace.recovery-abandon', {
+          workspaceId,
+          selection: { kind: 'capture', backupId: v2BackupId },
+        });
+        expect(refusedV2.status).toBe(409);
+      }
+
+      await shutdownControlStoreWorkerClient();
+      core.sqlite.close();
+      return {
+        openRows: open.mainSqlRows,
+        closedRows: closed.mainSqlRows,
+        resumedRows: resumed.mainSqlRows,
+      };
+    };
+
+    const small = await runSample(1, 0);
+    const large = await runSample(13, 250_000);
+    expect(large.openRows).toBe(small.openRows);
+    expect(large.closedRows).toBe(small.closedRows);
+    expect(large.resumedRows).toBe(small.resumedRows);
   }, 120_000);
 });

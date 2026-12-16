@@ -30,7 +30,10 @@ import {
   listSchedulerExecutionAttemptsForTurn,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
-import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
+import {
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+} from '../runtime/execution-journal.js';
 import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
@@ -1035,73 +1038,73 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           )
             return reply({ ok: false, reason: 'recovery-required' });
 
-          // Uses control_execution_steps_recovery_stage_idx without scanning unrelated steps.
+          const core = bindCoreSqlite(sqlite, opening.dataRoot);
+          // Collect any matching recovery-namespace stages off Main so Workspace's single
+          // recovery-census decider evaluates every version and proof under one rule.
           const exactRecovery = coreDrizzle.get<{ found: number }>(sql`
             SELECT 1 AS found
-            FROM control_execution_steps
-            WHERE json_extract(control_json, '$.definitionVersion') = 'core-workspace-recovery/v1'
-              AND json_extract(invocation_json, '$.carriage.requestId') = ${params.captureId}
+            FROM control_execution_steps s
+            JOIN control_executions e ON e.id = s.execution_id
+            WHERE (e.definition_version GLOB 'core-workspace-recovery/*'
+              OR json_extract(s.control_json, '$.definitionVersion') GLOB 'core-workspace-recovery/*')
+              AND json_extract(s.invocation_json, '$.carriage.requestId') = ${params.captureId}
             LIMIT 1
           `);
           if (exactRecovery) return reply({ ok: false, reason: 'recovery-required' });
 
-          // Uses control_executions_recovery_scope_idx without scanning unrelated Core roots.
-          const recoveryRows = coreDrizzle.all<{
-            phase: string;
-            terminalCause: string | null;
-            stepState: string | null;
-            stepDefinitionVersion: string | null;
-            requestId: string | null;
-            sequence: number | null;
-          }>(sql`
-            SELECT e.phase, e.terminal_cause AS terminalCause,
-                   s.state AS stepState,
-                   json_extract(s.control_json, '$.definitionVersion') AS stepDefinitionVersion,
-                   json_extract(s.invocation_json, '$.carriage.requestId') AS requestId,
-                   json_extract(s.invocation_json, '$.carriage.sequence') AS sequence
+          const scopedRecoveryIds = coreDrizzle.all<{ id: unknown }>(sql`
+            SELECT DISTINCT json_extract(s.invocation_json, '$.carriage.requestId') AS id
             FROM control_executions e
             LEFT JOIN control_execution_steps s ON s.execution_id = e.id
-            WHERE e.definition_version = 'core-workspace-recovery/v1'
+            WHERE (e.definition_version GLOB 'core-workspace-recovery/*'
+              OR json_extract(s.control_json, '$.definitionVersion') GLOB 'core-workspace-recovery/*')
               AND e.work_id = ${params.workspaceId}
           `);
-          const latestByRequest = new Map<
-            string,
-            { phase: string; terminalCause: string | null; stepState: string; sequence: number }
-          >();
-          for (const row of recoveryRows) {
-            if (
-              row.stepState === null ||
-              typeof row.requestId !== 'string' ||
-              row.requestId.length === 0 ||
-              typeof row.sequence !== 'number' ||
-              !Number.isSafeInteger(row.sequence) ||
-              row.sequence < 1 ||
-              row.stepDefinitionVersion !== 'core-workspace-recovery/v1'
-            )
-              return reply({ ok: false, reason: 'recovery-required' });
-            if (row.requestId === params.captureId)
-              return reply({ ok: false, reason: 'recovery-required' });
-            const previous = latestByRequest.get(row.requestId);
-            if (!previous || row.sequence > previous.sequence) {
-              latestByRequest.set(row.requestId, {
-                phase: row.phase,
-                terminalCause: row.terminalCause,
-                stepState: row.stepState,
-                sequence: row.sequence,
+          const recoveryStages: Array<{
+            readonly id: string;
+            readonly executionId: string;
+            readonly stepId: string;
+            readonly spanJson: string;
+            readonly root: ReturnType<typeof readExecutionJournalRoot>;
+            readonly invocation: ReturnType<typeof readExecutionJournalInvocation>;
+          }> = [];
+          try {
+            for (const row of scopedRecoveryIds) {
+              if (typeof row.id !== 'string' || row.id.length === 0)
+                return reply({ ok: false, reason: 'recovery-required' });
+              const stageRow = coreDrizzle.get<{
+                executionId: string;
+                stepId: string;
+                spanJson: string;
+              }>(sql`
+                SELECT s.execution_id AS executionId, s.step_id AS stepId, s.span_json AS spanJson
+                FROM control_execution_steps s
+                JOIN control_executions e ON e.id = s.execution_id
+                WHERE (e.definition_version GLOB 'core-workspace-recovery/*'
+                  OR json_extract(s.control_json, '$.definitionVersion') GLOB 'core-workspace-recovery/*')
+                  AND json_extract(s.invocation_json, '$.carriage.requestId') = ${row.id}
+                ORDER BY json_extract(s.invocation_json, '$.carriage.sequence') DESC
+                LIMIT 1
+              `);
+              if (!stageRow) return reply({ ok: false, reason: 'recovery-required' });
+              const ref = {
+                execution: {
+                  owner: { kind: 'server' as const },
+                  executionId: stageRow.executionId,
+                },
+                stepId: stageRow.stepId,
+              };
+              recoveryStages.push({
+                id: row.id,
+                executionId: stageRow.executionId,
+                stepId: stageRow.stepId,
+                spanJson: stageRow.spanJson,
+                root: readExecutionJournalRoot(core, ref.execution),
+                invocation: readExecutionJournalInvocation(core, ref),
               });
             }
-          }
-          for (const [requestId, latest] of latestByRequest) {
-            const abandoned = latest.terminalCause?.startsWith('abandoned:') ?? false;
-            if (
-              latest.phase === 'open' ||
-              latest.phase === 'closing' ||
-              latest.stepState !== 'completed' ||
-              (requestId.startsWith('wsbak_') && !abandoned) ||
-              latest.terminalCause === 'abandoned:moved-out' ||
-              latest.terminalCause === 'abandoned:quarantined'
-            )
-              return reply({ ok: false, reason: 'recovery-required' });
+          } catch {
+            return reply({ ok: false, reason: 'recovery-required' });
           }
 
           const generationPath = workspaceGenerationPath(
@@ -1124,6 +1127,14 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             if (!workspaceRow) return reply({ ok: false, reason: 'workspace-unavailable' });
             if (workspaceRow.record.movedOut !== undefined)
               return reply({ ok: false, reason: 'workspace-moved-out' });
+            const workspaceIdField = workspaceRow.record.id;
+            const workspaceCreatedAt = workspaceRow.record.createdAt;
+            if (
+              workspaceIdField !== params.workspaceId ||
+              typeof workspaceCreatedAt !== 'string' ||
+              workspaceCreatedAt.length === 0
+            )
+              return reply({ ok: false, reason: 'recovery-required' });
 
             const wsDrizzle = drizzle(wsReader.sqlite);
             const columns = wsDrizzle.all<{ name: string }>(
@@ -1197,8 +1208,13 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
                 generation: registry.generation,
               },
               workspaceRevision: workspaceRow.revision,
+              workspace: {
+                id: workspaceIdField,
+                createdAt: workspaceCreatedAt,
+              },
               capture: target,
               otherAbandonedCaptureIds,
+              recoveryStages,
             });
           } catch {
             return reply({ ok: false, reason: 'recovery-required' });

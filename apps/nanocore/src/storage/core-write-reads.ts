@@ -683,12 +683,24 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
             readonly generation: number;
           };
           readonly workspaceRevision: number;
+          readonly workspace: {
+            readonly id: string;
+            readonly createdAt: string;
+          };
           readonly capture: {
             readonly captureId: string;
             readonly state: 'active' | 'abandoned';
             readonly origin: 'manual' | 'automatic';
           };
           readonly otherAbandonedCaptureIds: readonly string[];
+          readonly recoveryStages: readonly {
+            readonly id: string;
+            readonly executionId: string;
+            readonly stepId: string;
+            readonly spanJson: string;
+            readonly root: ReturnType<typeof readExecutionJournalRoot>;
+            readonly invocation: ReturnType<typeof readExecutionJournalInvocation>;
+          }[];
         }
       | {
           readonly ok: false;

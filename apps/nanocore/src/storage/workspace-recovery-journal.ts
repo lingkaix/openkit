@@ -95,18 +95,22 @@ export interface RecoveryExecution {
   readonly proof: RecoveryProof;
 }
 
+/** Single unresolved-owner predicate shared across boot rejoin, offline recovery, and live abandon. */
+function isUnresolvedRecoveryExecution(row: RecoveryExecution): boolean {
+  return (
+    row.state === 'prepared' ||
+    (row.admission_id.startsWith('wsbak_') && row.state === 'finished') ||
+    (row.state === 'abandoned' &&
+      ['moved-out', 'quarantined'].includes(row.proof.result.disposition))
+  );
+}
+
 /** The same unresolved-owner predicate binds boot rejoin and terminal serving readmission. */
 export function unresolvedRecoveryExecutions(
   core: CoreDb,
   workspaceId: string
 ): RecoveryExecution[] {
-  return listRecoveryExecutions(core, workspaceId).filter(
-    (row) =>
-      row.state === 'prepared' ||
-      (row.admission_id.startsWith('wsbak_') && row.state === 'finished') ||
-      (row.state === 'abandoned' &&
-        ['moved-out', 'quarantined'].includes(row.proof.result.disposition))
-  );
+  return listRecoveryExecutions(core, workspaceId).filter(isUnresolvedRecoveryExecution);
 }
 
 /** Uses the existing Core selection for both predecessor discovery and exclusive recovery ownership. */
@@ -564,6 +568,110 @@ export function validateRecoveryProof(id: string, candidate: string, proof: Reco
   return { ...proof, manifest };
 }
 
+/** Decodes and validates one recovery stage from its already-fetched journal root and invocation. */
+function decodeRecoveryStage(
+  dataRoot: string,
+  id: string,
+  ref: ExecutionStepRef,
+  invocation: ReturnType<typeof readExecutionJournalInvocation>,
+  root: ReturnType<typeof readExecutionJournalRoot>,
+  spanJson: string
+) {
+  const encoded = invocation.control.inputRefs[0]!;
+  const content = fileContentSchema.parse(JSON.parse(encoded));
+  const { carriage, control } = invocation;
+  const revision = Number(control.authorityRefs[1]);
+  const candidate = carriage.bindingRef;
+  if (!candidate) refuseRecovery('recovery-required');
+  const { originalProof, proof } = readRecoveryProofContent(dataRoot, id, candidate, content);
+  const state =
+    root.phase === 'open'
+      ? 'prepared'
+      : root.terminalCause?.startsWith('abandoned:')
+        ? 'abandoned'
+        : 'finished';
+  if (
+    root.definitionVersion !== CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION ||
+    control.definitionVersion !== CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION ||
+    root.phase === 'closing' ||
+    root.workId !== proof.manifest.workspaceId ||
+    carriage.operation !== 'workspace.recovery' ||
+    carriage.requestId !== id ||
+    !carriage.sequence ||
+    !Number.isSafeInteger(revision) ||
+    revision < 1 ||
+    content.mediaType !== 'application/json' ||
+    control.fingerprint !==
+      commandInputHash({ id, revision, candidate, proof: content.reference.contentDigest }) ||
+    !isDeepStrictEqual(control.inputRefs, [encoded]) ||
+    !isDeepStrictEqual(control.authorityRefs, [id, String(revision)]) ||
+    !isDeepStrictEqual(control.outputRefs, invocation.state === 'intent' ? [] : [encoded]) ||
+    root.terminalCause !==
+      (state === 'abandoned' ? `abandoned:${proof.result.disposition}` : null) ||
+    (invocation.state !== 'completed' &&
+      !(invocation.state === 'intent' && control.kind === 'admit' && state === 'prepared'))
+  )
+    refuseRecovery('recovery-required');
+  const snapshot: RecoveryExecution = {
+    admission_id: id,
+    backup_id: proof.manifest.backupId,
+    workspace_id: proof.manifest.workspaceId,
+    purpose: proof.manifest.purpose,
+    state,
+    revision,
+    candidate_ref: candidate,
+    proof,
+  };
+  return {
+    snapshot,
+    originalProof,
+    ref,
+    root,
+    sequence: carriage.sequence,
+    span: decodeExecutionJournalSpan(JSON.parse(spanJson)),
+  };
+}
+
+/** Validates off-Main fetched recovery stages through the single recovery census decider. */
+export function assertNoCompetingWorkspaceRecovery(
+  dataRoot: string,
+  workspaceId: string,
+  captureId: string,
+  stages: readonly {
+    readonly id: string;
+    readonly executionId: string;
+    readonly stepId: string;
+    readonly spanJson: string;
+    readonly root: ReturnType<typeof readExecutionJournalRoot>;
+    readonly invocation: ReturnType<typeof readExecutionJournalInvocation>;
+  }[]
+): void {
+  for (const stage of stages) {
+    let decoded: ReturnType<typeof decodeRecoveryStage>;
+    try {
+      decoded = decodeRecoveryStage(
+        dataRoot,
+        stage.id,
+        {
+          execution: { owner: { kind: 'server' }, executionId: stage.executionId },
+          stepId: stage.stepId,
+        },
+        stage.invocation,
+        stage.root,
+        stage.spanJson
+      );
+    } catch {
+      refuseRecovery('recovery-required');
+    }
+    if (
+      decoded.snapshot.admission_id === captureId ||
+      decoded.snapshot.workspace_id !== workspaceId ||
+      isUnresolvedRecoveryExecution(decoded.snapshot)
+    )
+      refuseRecovery('recovery-required');
+  }
+}
+
 /** Reads one addressed stage; journal sequence and original admission revision are distinct. */
 function recoveryStage(core: CoreDb, id: string) {
   const row = core.sqlite
@@ -580,66 +688,14 @@ function recoveryStage(core: CoreDb, id: string) {
       execution: { owner: { kind: 'server' as const }, executionId: row.execution_id },
       stepId: row.step_id,
     };
-    const invocation = readExecutionJournalInvocation(core, ref);
-    const root = readExecutionJournalRoot(core, ref.execution);
-    const encoded = invocation.control.inputRefs[0]!;
-    const content = fileContentSchema.parse(JSON.parse(encoded));
-    const { carriage, control } = invocation;
-    const revision = Number(control.authorityRefs[1]);
-    const candidate = carriage.bindingRef;
-    if (!candidate) refuseRecovery('recovery-required');
-    const { originalProof, proof } = readRecoveryProofContent(
+    return decodeRecoveryStage(
       core.dataRoot,
       id,
-      candidate,
-      content
-    );
-    const state =
-      root.phase === 'open'
-        ? 'prepared'
-        : root.terminalCause?.startsWith('abandoned:')
-          ? 'abandoned'
-          : 'finished';
-    if (
-      root.definitionVersion !== CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION ||
-      control.definitionVersion !== CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION ||
-      root.phase === 'closing' ||
-      root.workId !== proof.manifest.workspaceId ||
-      carriage.operation !== 'workspace.recovery' ||
-      carriage.requestId !== id ||
-      !carriage.sequence ||
-      !Number.isSafeInteger(revision) ||
-      revision < 1 ||
-      content.mediaType !== 'application/json' ||
-      control.fingerprint !==
-        commandInputHash({ id, revision, candidate, proof: content.reference.contentDigest }) ||
-      !isDeepStrictEqual(control.inputRefs, [encoded]) ||
-      !isDeepStrictEqual(control.authorityRefs, [id, String(revision)]) ||
-      !isDeepStrictEqual(control.outputRefs, invocation.state === 'intent' ? [] : [encoded]) ||
-      root.terminalCause !==
-        (state === 'abandoned' ? `abandoned:${proof.result.disposition}` : null) ||
-      (invocation.state !== 'completed' &&
-        !(invocation.state === 'intent' && control.kind === 'admit' && state === 'prepared'))
-    )
-      refuseRecovery('recovery-required');
-    const snapshot: RecoveryExecution = {
-      admission_id: id,
-      backup_id: proof.manifest.backupId,
-      workspace_id: proof.manifest.workspaceId,
-      purpose: proof.manifest.purpose,
-      state,
-      revision,
-      candidate_ref: candidate,
-      proof,
-    };
-    return {
-      snapshot,
-      originalProof,
       ref,
-      root,
-      sequence: carriage.sequence,
-      span: decodeExecutionJournalSpan(JSON.parse(row.span_json)),
-    };
+      readExecutionJournalInvocation(core, ref),
+      readExecutionJournalRoot(core, ref.execution),
+      row.span_json
+    );
   } catch {
     return refuseRecovery('recovery-required');
   }

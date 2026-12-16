@@ -924,6 +924,7 @@ function workspaceTerminalTurnRecord(
 export class FsStore {
   // A failed post-rename sync leaves visible bytes uncertain and caches stale until ordinary reopen.
   private readonly unacknowledgedWorkspaces = new Set<string>();
+  private readonly installedWorkspaceDbPaths = new Map<string, string>();
   private workspaces = new Map<string, WorkspaceRecord>();
   private workspaceResources = new Map<string, WorkspaceResources>();
   private workspaceConfigurationPublisher?: (workspaceId: string, name: string) => Promise<void>;
@@ -1155,6 +1156,12 @@ export class FsStore {
     versions: ReadonlyMap<string, ArtifactVersionRecord[]>
   ): void {
     this.workspaces.set(records.workspace.id, records.workspace);
+    if (this.dataRoot) {
+      this.installedWorkspaceDbPaths.set(
+        records.workspace.id,
+        workspaceDbPath(this.dataRoot, records.workspace.id)
+      );
+    }
     this.workspaceResources.set(
       records.workspace.id,
       createWorkspaceResources([...records.knowledge])
@@ -2452,6 +2459,12 @@ export class FsStore {
       reservation?.publish
     );
     this.workspaces.set(workspace.id, workspace);
+    if (this.dataRoot) {
+      this.installedWorkspaceDbPaths.set(
+        workspace.id,
+        workspaceGenerationPath(this.workspaceRootPath(workspace.id), workspace.id, 1)
+      );
+    }
     this.workspaceResources.set(workspace.id, createWorkspaceResources());
     await this.workspaceConfigurationPublisher?.(workspace.id, workspace.name);
     return workspace;
@@ -2500,6 +2513,12 @@ export class FsStore {
       provisioning ? () => provisioning.publish(workspace.id) : undefined
     );
     this.workspaces.set(workspace.id, workspace);
+    if (this.dataRoot) {
+      this.installedWorkspaceDbPaths.set(
+        workspace.id,
+        workspaceGenerationPath(this.workspaceRootPath(workspace.id), workspace.id, 1)
+      );
+    }
     this.workspaceResources.set(workspace.id, resources);
     await this.workspaceConfigurationPublisher?.(workspace.id, workspace.name);
     return workspace;
@@ -2641,6 +2660,12 @@ export class FsStore {
     );
 
     this.workspaces.set(workspace.id, workspace);
+    if (this.dataRoot) {
+      this.installedWorkspaceDbPaths.set(
+        workspace.id,
+        workspaceGenerationPath(this.workspaceRootPath(workspace.id), workspace.id, 1)
+      );
+    }
     this.workspaceResources.set(workspace.id, createWorkspaceResources([...input.knowledge]));
     for (const thread of history.threads) {
       this.threads.set(thread.id, thread);
@@ -2786,6 +2811,42 @@ export class FsStore {
     for (const approval of approvals) this.approvals.set(approval.id, approval);
   }
 
+  /**
+   * Revalidates an unchanged Workspace projection under its active recovery freeze without
+   * reloading Thread, Turn, Item, or Artifact history on the Main thread.
+   */
+  public revalidateRecoveredWorkspaceProjection(
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission,
+    expected: {
+      readonly generation: number;
+      readonly workspace: { readonly id: string; readonly createdAt: string };
+    }
+  ): void {
+    WorkspaceIdSchema.parse(workspaceId);
+    if (
+      !this.dataRoot ||
+      !getControlStoreWorkerClient().ownsWorkspaceFreeze(this.dataRoot, workspaceId, freeze)
+    )
+      throw new Error('Workspace recovery freeze is not current.');
+    const installed = this.workspaces.get(workspaceId);
+    if (
+      !installed ||
+      !this.workspaceResources.has(workspaceId) ||
+      this.unacknowledgedWorkspaces.has(workspaceId)
+    )
+      throw new Error('Workspace projection is unavailable.');
+    const root = join(this.dataRoot, 'workspaces', workspaceId);
+    const expectedPath = workspaceGenerationPath(root, workspaceId, expected.generation);
+    if (
+      this.installedWorkspaceDbPaths.get(workspaceId) !== expectedPath ||
+      installed.id !== expected.workspace.id ||
+      installed.createdAt !== expected.workspace.createdAt
+    )
+      throw new Error('Workspace projection does not match current generation.');
+    closeWorkspaceProductReadHandles(root);
+  }
+
   /** Settles this target's reopen-only marker after the recovery owner validates placement and all projections. */
   public settleRecoveredWorkspacePublication(
     workspaceId: string,
@@ -2819,6 +2880,7 @@ export class FsStore {
     );
 
     this.workspaces.delete(workspaceId);
+    this.installedWorkspaceDbPaths.delete(workspaceId);
     this.workspaceResources.delete(workspaceId);
     for (const [threadId, thread] of this.threads) {
       if (workspaceIdForOwner(thread.owner) === workspaceId) {
