@@ -360,6 +360,13 @@ function buildWorkspaceWorkSections(
   };
 }
 
+// Spreading a Store record would evaluate its lazy, unfiltered counts before replacing them.
+export function readWorkspaceMetadata(store: FsStore, workspaceId: string) {
+  const { id, name, kind, status, importedFrom, createdAt, updatedAt } =
+    store.getWorkspace(workspaceId);
+  return { id, name, kind, status, importedFrom, createdAt, updatedAt };
+}
+
 /** Reads the existing Workspace dashboard after primary admission; audience filtering includes current administrator eligibility. */
 export function readWorkspaceDashboard(input: {
   store: FsStore;
@@ -385,7 +392,7 @@ export function readWorkspaceDashboard(input: {
           mutating: true,
           policyOperation: 'turn.run',
         }));
-    const workspace = store.getWorkspace(workspaceId);
+    const workspace = readWorkspaceMetadata(store, workspaceId);
     const resources = store.getWorkspaceResources(workspaceId);
     const threads = store
       .listThreads(workspaceId)
@@ -402,7 +409,6 @@ export function readWorkspaceDashboard(input: {
       administratorEligible
     );
     const counts = {
-      ...workspace.counts,
       knowledgeEntryCount: store.getDataRoot()
         ? readAuthorizedWorkspaceNotebookPages({
             dataRoot: store.getDataRoot()!,

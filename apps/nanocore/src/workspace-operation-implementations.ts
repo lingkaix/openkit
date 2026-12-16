@@ -5,7 +5,7 @@ import {
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
 import type { z } from 'zod';
-import { readWorkspaceDashboard } from './app-dashboard.js';
+import { readWorkspaceDashboard, readWorkspaceMetadata } from './app-dashboard.js';
 import { listOutputArtifacts } from './artifact-catalog.js';
 import type { Actor } from './auth/identity.js';
 import {
@@ -59,11 +59,9 @@ function projectWorkspace(
   actor: Actor,
   administratorEligible: boolean
 ) {
-  const workspace = store.getWorkspace(workspaceId);
   return WorkspaceRecordSchema.parse({
-    ...workspace,
+    ...readWorkspaceMetadata(store, workspaceId),
     counts: {
-      ...workspace.counts,
       knowledgeEntryCount: store.getDataRoot()
         ? readAuthorizedWorkspaceNotebookPages({
             dataRoot: store.getDataRoot()!,

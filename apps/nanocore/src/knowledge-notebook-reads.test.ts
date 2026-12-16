@@ -519,7 +519,21 @@ describe('published Workspace notebook reads', () => {
         handler: async () => new Response(null, { status: 404 }),
       },
     });
+    const getWorkspace = f.store.getWorkspace.bind(f.store);
+    const readCounts = vi.fn();
+    vi.spyOn(f.store, 'getWorkspace').mockImplementation((...args) => {
+      const workspace = getWorkspace(...args);
+      const getter = Object.getOwnPropertyDescriptor(workspace, 'counts')?.get;
+      if (getter) {
+        vi.spyOn(workspace, 'counts', 'get').mockImplementation(() => {
+          readCounts();
+          return getter.call(workspace);
+        });
+      }
+      return workspace;
+    });
     for (const operation of ['workspace.read', 'workspace.dashboard', 'workspace.list']) {
+      readCounts.mockClear();
       const response = await app.request(`/api/app/operations/${operation}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -536,6 +550,7 @@ describe('published Workspace notebook reads', () => {
               .knowledgeEntryCount
           : body.counts?.knowledgeEntryCount
       ).toBe(1);
+      if (operation !== 'workspace.list') expect.soft(readCounts, operation).not.toHaveBeenCalled();
     }
 
     const result = readAuthorizedWorkspaceNotebookPages({ ...f, notebookRevision: revision });
