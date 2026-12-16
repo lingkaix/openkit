@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished } from 'vitest';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
-import { resolvePublicNativeEnvironment } from '../runtime/native-environment.js';
+import {
+  readImageEnvironment,
+  resolvePublicNativeEnvironment,
+} from '../runtime/native-environment.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { readAdmittedNanoHostNamed } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -25,13 +27,12 @@ it('seeds Native image defaults and target evidence on the admitted owner', asyn
   const { manifest } = createTestAgentSetup();
   await admitTestNativeEnvironmentForRoot(core, manifest, { FIXTURE: 'from-image' });
   const target = await recordTestNativeRuntimeTarget(core, 'target-fixture');
-  expect(resolvePublicNativeEnvironment(core, manifest).values).toEqual({
+  const defaults = (await readImageEnvironment(core, manifest, 'defaults')).defaults;
+  expect(resolvePublicNativeEnvironment(manifest, defaults).values).toEqual({
     FIXTURE: 'from-image',
   });
   expect(
-    readAdmittedTestNanoHost(core, (sqlite) =>
-      getNanoHostRuntimeTarget({ sqlite }, target.targetId)
-    )
+    await readAdmittedNanoHostNamed(core, 'nanohost.runtime-target', { targetId: target.targetId })
   ).toEqual(target);
   expect(
     core.sqlite

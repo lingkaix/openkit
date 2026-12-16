@@ -27,7 +27,6 @@ import { createOperationInvocation } from './operation-composition.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import { executeGoalOperation } from './runtime/goal-owner.js';
 import { claimNanoHostIdleSandboxDrain } from './runtime/nanohost-harness.js';
-import { getWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
 import { workerStorageDefaultWorkSlotRef } from './runtime/worker-storage-bindings.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import {
@@ -53,7 +52,8 @@ import {
 } from './storage/workspace-lifecycle.js';
 import {
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
+  readAdmittedSandboxLifecycleState,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import {
@@ -796,14 +796,8 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
     stopRequestId: 'a'.repeat(64),
     timestamp,
   });
-  const sandbox = (id: string) =>
-    readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      sqlite
-        .prepare(`SELECT
-    lifecycle_state AS state, drain_state AS drain FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
-        .get(id)
-    );
-  expect(sandbox(originalId)).toMatchObject({ state: 'closing' });
+  const sandbox = (id: string) => readAdmittedSandboxLifecycleState(f.coreDb, id);
+  expect(await sandbox(originalId)).toMatchObject({ state: 'closing' });
   sandboxFixture(f.coreDb)('stop', {
     sandboxRuntimeId: originalId,
     sandboxBindingRef,
@@ -815,9 +809,11 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
     timestamp,
     storageSettlement: { ...ticket, outcome: 'available', createOriginPhysicalEpoch: epoch },
   });
-  expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
+  expect(await sandbox(originalId)).toMatchObject({ state: 'stopped' });
   expect(
-    readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, ticket))
+    await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', {
+      storageRef: ticket.storageRef,
+    })
   ).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
   return {
     target: ready.value,
@@ -850,9 +846,7 @@ it('W8/V5: deletes an Archived Workspace before starting deletion of its idle Vo
     expect(response.status, await response.clone().text()).toBe(200);
     expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)?.state).toBe('deleted');
     expect(
-      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-        getWorkerStorageBinding({ sqlite }, { storageRef })
-      )
+      await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.storage-binding-by-ref', { storageRef })
     ).toMatchObject({ state: 'purge-pending' });
   } finally {
     await f.close();
@@ -872,7 +866,7 @@ it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', a
     const archive = await command('workspace.archive');
     expect(archive.status, await archive.clone().text()).toBe(200);
     expect(await archive.json()).toMatchObject({ state: 'archived' });
-    expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
+    expect(await sandbox(originalId)).toMatchObject({ state: 'stopped' });
   } finally {
     await f.close();
   }
@@ -1219,8 +1213,8 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
       sandboxIntegrationBindingRef: 'live-integration',
       timestamp,
     });
-    expect(sandbox(sandboxRuntimeId)).toMatchObject({ state: 'open', drain: 'accepting' });
-    expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
+    expect(await sandbox(sandboxRuntimeId)).toMatchObject({ state: 'open', drain: 'accepting' });
+    expect(await sandbox(originalId)).toMatchObject({ state: 'stopped' });
     const siblingId = testEntityId('sbxi', 'held-eviction-sibling');
     const siblingBinding = 'held-eviction-sibling-binding';
     if (withHeldSibling) {
@@ -1230,9 +1224,9 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
         allocation: { ...other.sandboxAllocation, runtimeTargetId: target.targetId, timestamp },
         stop: { sandboxRuntimeId: siblingId, stopRequestId: 'unproved-slot-stop', timestamp },
       });
-      expect(sandbox(siblingId)).toMatchObject({ state: 'closing', drain: 'draining' });
+      expect(await sandbox(siblingId)).toMatchObject({ state: 'closing', drain: 'draining' });
     }
-    const siblingBefore = withHeldSibling ? sandbox(siblingId) : undefined;
+    const siblingBefore = withHeldSibling ? await sandbox(siblingId) : undefined;
     const incoming = {
       attemptId: testEntityId('attempt', 'incoming-eviction'),
       workspaceId: f.workspaceId,
@@ -1292,13 +1286,13 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
       );
     if (withHeldSibling) {
       await expect(claim(siblingBinding)).rejects.toThrow();
-      expect(sandbox(sandboxRuntimeId)).toMatchObject({ drain: 'accepting' });
-      expect(sandbox(siblingId)).toEqual(siblingBefore);
+      expect(await sandbox(sandboxRuntimeId)).toMatchObject({ drain: 'accepting' });
+      expect(await sandbox(siblingId)).toEqual(siblingBefore);
     }
     await expect(claim(sandboxBindingRef)).resolves.toBeUndefined();
-    expect(sandbox(sandboxRuntimeId)).toMatchObject({ drain: 'draining' });
-    expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
-    if (withHeldSibling) expect(sandbox(siblingId)).toEqual(siblingBefore);
+    expect(await sandbox(sandboxRuntimeId)).toMatchObject({ drain: 'draining' });
+    expect(await sandbox(originalId)).toMatchObject({ state: 'stopped' });
+    if (withHeldSibling) expect(await sandbox(siblingId)).toEqual(siblingBefore);
   } finally {
     await f.close();
   }

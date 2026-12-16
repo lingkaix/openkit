@@ -22,7 +22,10 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { appendRecoveredTurnObservation } from '../storage/work-observation-recovery.js';
 import {
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedRawBackendSessionRow,
+  readAdmittedResidentEvidenceSnapshot,
+  readAdmittedResidentWorker,
   reopenAdmittedTestNanoHost,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
@@ -54,14 +57,12 @@ import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
-import { readResidentWorker } from './nanohost-attempt-records.js';
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import {
   runSchedulerRecoveryMaintenance,
   runSchedulerRestartRecovery,
 } from './scheduler-restart-recovery.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
-import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 
@@ -715,12 +716,10 @@ async function _stoppedAnchoredWorker(
         })
       ).complete();
       expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readResidentWorker(sqlite, {
-            workspaceId: DEMO_WORKSPACE_ID,
-            threadId: DEMO_THREAD_ID,
-          })
-        )
+        await readAdmittedResidentWorker(coreDb, {
+          workspaceId: DEMO_WORKSPACE_ID,
+          threadId: DEMO_THREAD_ID,
+        })
       ).toMatchObject({
         id: predecessorLaunchId,
         runId: predecessorAttemptId,
@@ -837,33 +836,10 @@ async function _stoppedAnchoredWorker(
   const originalSteps = steps();
   const checkpoint = () =>
     getWorkerCheckpoint(workspaceDb, DEMO_WORKSPACE_ID, originalAttempt.threadId, turnId);
-  const backendSession = (id = attemptId) =>
-    readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, id));
-  const rawBackendRow = (id = attemptId) =>
-    readAdmittedTestNanoHost(
-      coreDb,
-      (sqlite) =>
-        sqlite.prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id=?').get(id) as
-          | Record<string, unknown>
-          | undefined
-    );
+  const backendSession = (id = attemptId) => readAdmittedBackendSession(coreDb, id);
+  const rawBackendRow = (id = attemptId) => readAdmittedRawBackendSessionRow(coreDb, id);
   const residentEvidenceSnapshot = () =>
-    readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-      predecessorBackend: predecessorAttemptId
-        ? sqlite
-            .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id=?')
-            .get(predecessorAttemptId)
-        : null,
-      sandboxes: sqlite.prepare('SELECT * FROM sandbox_runtime_records ORDER BY rowid').all(),
-      harnesses: sqlite.prepare('SELECT * FROM harness_instance_records ORDER BY rowid').all(),
-      runtimeBindings: sqlite
-        .prepare('SELECT * FROM harness_residency ORDER BY harness_handle_id, participant_id')
-        .all(),
-      storageBindings: sqlite.prepare('SELECT * FROM worker_storage_bindings ORDER BY rowid').all(),
-      storageContributors: sqlite
-        .prepare('SELECT * FROM worker_storage_contributors ORDER BY rowid')
-        .all(),
-    }));
+    readAdmittedResidentEvidenceSnapshot(coreDb, predecessorAttemptId);
 
   const hostSends: string[] = [];
   const prepareCleanupCalls: unknown[][] = [];

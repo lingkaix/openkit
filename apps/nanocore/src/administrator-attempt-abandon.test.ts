@@ -45,10 +45,7 @@ import {
   nanoHostTerminalReleaseWorkspaceStep,
 } from './storage/core-journal-native.js';
 import { serverStoragePath } from './storage/db.js';
-import {
-  type NanoHostRecoveryMutation,
-  readNanoHostRecoveryLease,
-} from './storage/nanohost-recovery-native.js';
+import type { NanoHostRecoveryMutation } from './storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import {
   openAdmittedTestNanoHost,
@@ -257,7 +254,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       purpose: 'work',
     },
   });
-  const target = storage.target(`test-target-${turnId}`);
+  const target = await storage.target(`test-target-${turnId}`);
   if (!target) throw new Error('Fixture has no admitted NanoHost target.');
   const physicalAt = new Date(Date.parse(attempt.createdAt) + 3_000).toISOString();
   const fenceRef = `worker-backend:${attempt.attemptId}:${physicalAt}`;
@@ -355,7 +352,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       ],
     },
   };
-  const session = storage.recoveryLease(retained.lease).session;
+  const session = (await storage.recoveryLease(retained.lease)).session;
   const cleanupDraft = workspaceIntent(
     'physical-inspection',
     'inspect-cleanup',
@@ -478,7 +475,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
           }
         | { kind: 'finish-cleanup' }
     ) => {
-      const current = storage.recoveryLease(lease);
+      const current = await storage.recoveryLease(lease);
       const result = await nanoHostStorage.value.owner.classifyRecovery({
         ...decision,
         ...(decision.kind === 'transition' ? { target } : {}),
@@ -668,15 +665,13 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     removeNativeTerminalEvent() {
       return storage.removeNativeTerminalEvent(turnId);
     },
-    closeRecovery() {
+    async closeRecovery() {
       const owner = nanoHostStorage.value.owner;
       const lease = readRetainedNanoHostSubmission(coreDb, attempt.attemptId)!.lease;
-      const read = owner.read((sqlite) => readNanoHostRecoveryLease(sqlite, lease));
-      if (read.state !== 'ready')
-        throw new Error('Recovery close fixture has no Native observation.');
+      const read = await storage.recoveryLease(lease);
       return owner.closeRecovery({
         lease,
-        ...read.value,
+        ...read,
         cause: 'recovery-close-probe',
         observedAt: lease.grant.deadline,
         finalHash: hashNanoHostFinalDecision({ state: 'absent' }),
@@ -1344,7 +1339,7 @@ describe('administration.attempt-abandon public route', () => {
       });
     }
     if ('ownerUnavailable' in variant) {
-      await expect(f.ownerDecision()).rejects.toThrow('NanoHost fixture read: missing');
+      await expect(f.ownerDecision()).rejects.toThrow('NanoHost fixture read: recovery-required');
     } else {
       expect((await f.ownerDecision()).state).toBe('unknown');
     }

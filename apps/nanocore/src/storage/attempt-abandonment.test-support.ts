@@ -82,12 +82,13 @@ export async function createAttemptAbandonmentStorage(dataRoot: string) {
   const { matchesNanoHostCleanupInspection, readNanoHostRecoveryLease } = await import(
     './nanohost-recovery-native.js'
   );
-  const { getNanoHostRuntimeTarget } = await import(
-    '../runtime/nanohost-runtime-target-records.js'
-  );
-  const { readAdmittedTestNanoHost, mutateAdmittedTestNanoHost } = await import(
-    '../test-support/admitted-nanohost.js'
-  );
+  const {
+    assertAdmittedNanoHostReady,
+    mutateAdmittedTestNanoHost,
+    readAdmittedNanoHostNamed,
+    readAdmittedRecoveryLease,
+    readTestEvidence,
+  } = await import('../test-support/admitted-nanohost.js');
   const { shutdownControlStoreWorkerClient } = await import('./control-store-worker-client.js');
   const { sha256CanonicalJson } = await import('@openkit/protocol/digest');
   const { canonicalJsonText } = await import('@openkit/protocol');
@@ -107,13 +108,11 @@ export async function createAttemptAbandonmentStorage(dataRoot: string) {
       applyScopedMigrations(workspace);
       return workspace;
     },
-    recoveryLease(lease: Parameters<typeof readNanoHostRecoveryLease>[1]) {
-      return readAdmittedTestNanoHost(coreDb, (sqlite) => readNanoHostRecoveryLease(sqlite, lease));
+    async recoveryLease(lease: Parameters<typeof readNanoHostRecoveryLease>[1]) {
+      return readAdmittedRecoveryLease(coreDb, lease);
     },
-    target(targetId: string) {
-      return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, targetId)
-      );
+    async target(targetId: string) {
+      return readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', { targetId });
     },
     /** Publishes retained journal facts through their record owner, without claiming a live Worker admission. */
     recordWorkspaceIntent(input: Parameters<typeof journal.writeExecutionJournalIntent>[1]) {
@@ -251,25 +250,31 @@ export async function createAttemptAbandonmentStorage(dataRoot: string) {
       });
     },
     /** Runs the real owner decision with independently admitted peer readers; probes always roll back. */
-    ownerDecision(workspaceId: string, command: NanoHostRecoveryReleaseInput, commit: boolean) {
+    async ownerDecision(
+      workspaceId: string,
+      command: NanoHostRecoveryReleaseInput,
+      commit: boolean
+    ) {
       const reader = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
       try {
+        await assertAdmittedNanoHostReady(coreDb);
         const rollback = Symbol('owner probe rollback');
-        const native = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite);
         let decision: ReturnType<typeof releaseCoreNanoHostRecoveryInDb> | undefined;
-        try {
-          coreDb.sqlite
-            .transaction(() => {
-              decision = releaseCoreNanoHostRecoveryInDb(coreDb, command, () => command.proof, {
-                workspace: reader,
-                native,
-              });
-              if (!commit) throw rollback;
-            })
-            .immediate();
-        } catch (error) {
-          if (error !== rollback) throw error;
-        }
+        readTestEvidence(coreDb, (native) => {
+          try {
+            coreDb.sqlite
+              .transaction(() => {
+                decision = releaseCoreNanoHostRecoveryInDb(coreDb, command, () => command.proof, {
+                  workspace: reader,
+                  native,
+                });
+                if (!commit) throw rollback;
+              })
+              .immediate();
+          } catch (error) {
+            if (error !== rollback) throw error;
+          }
+        });
         return decision!;
       } finally {
         reader.sqlite.close();
