@@ -69,11 +69,13 @@ import { createSchedulerAdmissionEntry } from './scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import { resolveAdmittedNanoHostWorkerBinding } from './storage/nanohost-worker-binding.js';
 import { readWorkObservations } from './storage/work-observations.js';
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readTestEvidence,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createApp } from './test-support/app.js';
@@ -2496,6 +2498,29 @@ describe('worker inference routes', () => {
           attempt.attempt_id
         )
     );
+    // Observe the exact millisecond boundary (deadline - 1ms accepted, deadline rejected) on the same retained binding.
+    const bindingInput = {
+      sandboxBindingRef: f.sandboxBindingRef,
+      lineage: {
+        workspaceId: scope.workspaceId,
+        threadId: scope.threadId,
+        turnId: scope.turnId,
+        launchId: scope.launchId,
+        packageSnapshotId: f.environmentPackage.snapshotId,
+        requestId: 'req_worker_inference_outer_1',
+      },
+      tokenFamily: 'inference' as const,
+      tokenHash: hashWorkerRouteToken(f.token),
+    };
+    const resolveAt = (now: string) =>
+      readTestEvidence(db, (sqlite) =>
+        resolveAdmittedNanoHostWorkerBinding(db, sqlite, bindingInput, now)
+      );
+    expect(resolveAt(new Date(Date.parse(deadline) - 1).toISOString())).toMatchObject({
+      status: 'accepted',
+      attempt: { attemptId: attempt.attempt_id, deadline },
+    });
+    expect(resolveAt(deadline)).toEqual({ status: 'rejected', reason: 'attempt-not-live' });
     expect(Date.now()).toBeLessThan(Date.parse(deadline));
     expect(
       (await postWorkerResponses(f, { input: 'Before expiry', model: WORKER_LOGICAL_MODEL_ID }))
