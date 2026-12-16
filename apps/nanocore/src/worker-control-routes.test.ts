@@ -69,15 +69,15 @@ import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { readNanoHostRecoveryLease } from './storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import {
+  armWorkerBackendSessionAwaitingReconnect,
+  readWorkerControlHeartbeatSequences,
+  readWorkerControlRetainedJournalJson,
+} from './storage/test-support/worker-control-routes.fixture.js';
+import {
   appendWorkObservation,
   readWorkObservations,
   readWorkObservationTurnBinding,
 } from './storage/work-observations.js';
-import {
-  armWorkerBackendSessionAwaitingReconnect,
-  readWorkerControlHeartbeatSequences,
-  readWorkerControlRetainedJournalJson,
-} from './storage/worker-control-routes.fixture.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,

@@ -1,5 +1,8 @@
-import { mutateAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
-import type { CoreDb } from './db.js';
+import {
+  mutateAdmittedTestNanoHost,
+  readTestEvidence,
+} from '../../test-support/admitted-nanohost.js';
+import type { CoreDb } from '../db.js';
 
 /** Arms reconnect on one Native backend session recovery record, bounded by the attempt deadline. */
 export async function armWorkerBackendSessionAwaitingReconnect(
