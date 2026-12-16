@@ -501,12 +501,31 @@ export function createRealBackedModeledNanoHostExchange(
     // A reconnected Host must include the resident created by the previous exchange.
     // Read the full committed set before claiming its revision in this Sync.
     const desired = await realExchange.readDesiredSet(targetId);
+    // Core accepts appliedRevision only up to the revision it sent in a Sync reply
+    // for this Epoch. The first report in an Epoch has received nothing, so it is 0.
+    const appliedRevision =
+      receivedSyncReply !== null &&
+      receivedSyncReply.targetId === targetId &&
+      receivedSyncReply.epoch === activePhysicalEpoch
+        ? receivedSyncReply.revision
+        : 0;
     const byId = new Map<string, HostObjectStatus>();
     for (const obj of desired.objects) {
-      if (obj.want === 'forget') continue;
       const stored = await realExchange.readDesiredObject(targetId, obj.id);
       // A real Host cannot report an object Core has not sent (contactLevel 0).
       if (stored?.contactLevel === 0) continue;
+      // A Host learns Forget only from a Sync reply: keep reporting the last status until
+      // the Forget Core sent is covered by the last received reply. Core refuses an earlier
+      // omission as a protocol fault (storage/desired-object-decide.ts forgetWasSent).
+      if (obj.want === 'forget') {
+        const forgetSentRevision = stored?.settlementMeta?.forgetSentRevision;
+        if (
+          typeof forgetSentRevision === 'number' &&
+          forgetSentRevision >= stored.desiredRevision &&
+          forgetSentRevision <= appliedRevision
+        )
+          continue;
+      }
       if (stored?.lastStatus) {
         byId.set(obj.id, stored.lastStatus);
       } else {
@@ -526,14 +545,6 @@ export function createRealBackedModeledNanoHostExchange(
       syncSeq += 1;
       seq = syncSeq;
     }
-    // Core accepts appliedRevision only up to the revision it sent in a Sync reply
-    // for this Epoch. The first report in an Epoch has received nothing, so it is 0.
-    const appliedRevision =
-      receivedSyncReply !== null &&
-      receivedSyncReply.targetId === targetId &&
-      receivedSyncReply.epoch === activePhysicalEpoch
-        ? receivedSyncReply.revision
-        : 0;
     const inventory = {
       schemaVersion: 1 as const,
       session: {
