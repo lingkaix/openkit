@@ -1915,6 +1915,27 @@ function decideApplySync(
     return nextRevision;
   };
 
+  // Every full Sync carried each exposed Run. Its last delivery Epoch can differ from
+  // the admission Epoch. A successor cannot safely repeat a non-idempotent build.
+  if (lastSync !== null && lastSync.epoch !== ready.physicalEpoch) {
+    for (const row of state.activeObjects) {
+      if (
+        row.kind === 'image' &&
+        row.spec.operation === 'build' &&
+        row.want === 'run' &&
+        row.contactLevel > 0
+      ) {
+        workingById.set(row.objectId, {
+          ...row,
+          want: 'absent',
+          desiredRevision: bumpRevisionOnce(),
+          updatedAt: observedAt,
+        });
+        mutatedIds.add(row.objectId);
+      }
+    }
+  }
+
   for (const status of inventory.objects) {
     const existing = workingById.get(status.id);
     if (existing === undefined) {

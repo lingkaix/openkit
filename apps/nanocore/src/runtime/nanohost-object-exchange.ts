@@ -2538,6 +2538,22 @@ export function createNanoHostObjectExchange(
       },
       request.signal,
       (record) => {
+        // Withdrawal cannot settle an exposed build. A committed result still waits for
+        // its pending handoff when the caller requires durable settlement.
+        if (
+          record.kind === 'image' &&
+          record.spec.operation === 'build' &&
+          record.want === 'absent' &&
+          record.settlementMeta?.runSentRevision !== undefined &&
+          record.lastStatus?.phase !== 'succeeded' &&
+          record.lastStatus?.phase !== 'failed'
+        ) {
+          return new NanoHostObjectExchangeError(
+            409,
+            'recovery_required',
+            `NanoHost image build ${request.objectId} was withdrawn after exposure. Its outcome is unknown.`
+          );
+        }
         // WB6 / DB08: Committed mark-zero cancellation (`want === 'forget' && settledAt !== null`
         // with no Host status) wakes durable waiters immediately without waiting for a Host report.
         if (
