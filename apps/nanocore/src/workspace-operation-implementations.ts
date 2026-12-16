@@ -5,7 +5,7 @@ import {
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
 import type { z } from 'zod';
-import { readWorkspaceDashboard, readWorkspaceMetadata } from './app-dashboard.js';
+import { readWorkspaceDashboard } from './app-dashboard.js';
 import { listOutputArtifacts } from './artifact-catalog.js';
 import type { Actor } from './auth/identity.js';
 import {
@@ -59,34 +59,32 @@ function projectWorkspace(
   actor: Actor,
   administratorEligible: boolean
 ) {
-  return WorkspaceRecordSchema.parse({
-    ...readWorkspaceMetadata(store, workspaceId),
-    counts: {
-      knowledgeEntryCount: store.getDataRoot()
-        ? readAuthorizedWorkspaceNotebookPages({
-            dataRoot: store.getDataRoot()!,
-            workspaceId,
-            access: {
-              store,
-              coreDb,
-              actor: { kind: 'user', id: actor.userId },
-              requestActor: actor,
-            },
-          }).pages.length
-        : store.getWorkspaceResources(workspaceId).knowledge.length,
-      threadCount: store
-        .listThreads(workspaceId)
-        .filter((thread) => isThreadVisible(store, thread, actor.userId, administratorEligible))
-        .length,
-      artifactCount: listOutputArtifacts(
-        store,
-        coreDb,
-        workspaceId,
-        actor.userId,
-        administratorEligible
-      ).length,
-    },
-  });
+  const counts = {
+    knowledgeEntryCount: store.getDataRoot()
+      ? readAuthorizedWorkspaceNotebookPages({
+          dataRoot: store.getDataRoot()!,
+          workspaceId,
+          access: {
+            store,
+            coreDb,
+            actor: { kind: 'user', id: actor.userId },
+            requestActor: actor,
+          },
+        }).pages.length
+      : store.getWorkspaceResources(workspaceId).knowledge.length,
+    threadCount: store
+      .listThreads(workspaceId)
+      .filter((thread) => isThreadVisible(store, thread, actor.userId, administratorEligible))
+      .length,
+    artifactCount: listOutputArtifacts(
+      store,
+      coreDb,
+      workspaceId,
+      actor.userId,
+      administratorEligible
+    ).length,
+  };
+  return WorkspaceRecordSchema.parse(store.getWorkspace(workspaceId, counts));
 }
 
 /** Projects admitted viewer counts and keeps known missing-record refusals. */

@@ -15,7 +15,7 @@ This directory contains NanoCore's existing app-local product-state aggregate an
 
 ## Boundaries
 
-`FsStore.getWorkspace` accepts an optional request-local Knowledge count from an already admitted reader. This avoids a second synchronous Notebook read during authorized collection projection. It does not retain the count, grant access, or change the current Thread and Artifact count readers.
+`FsStore.getWorkspace` accepts the request-local Knowledge count for a collection or all three viewer counts for Workspace detail and dashboard reads. Supplying all three skips the lazy aggregate. The Store retains no counts or grants from the request.
 
 An admitted MCP effect's terminal tool-call Item selects only its exact invocation credit by causation identity. The existing same-Turn publication tail still orders its head capture and FULL acknowledgement; new-admission pressure does not refuse this closeout. Unrelated Items keep ordinary accounting. MCP reports genuine publication failure explicitly without rewriting the completed effect.
 
@@ -90,7 +90,7 @@ Native terminal creation and update use the complete terminal owner, including t
 
 Turn admission carries the original turn.start, task.start or selected Worker conversation.submit receipt into the native product transition. Ready Pending input is prepared through the existing admission hooks and frozen in that same transaction. Conversation source and receiving Threads must share the actual Workspace; its original response metadata retains the downstream Task and receiving Thread identities. Completed Core-local conversation outcomes carry their original receipt through completeTurn. The separate User receipt owner is unchanged.
 
-Workspace counts are an enumerable derived projection evaluated only when accessed or serialized. Metadata-only reads do not load unrelated Notebook bodies. Each count access reads actual committed products and retains the existing exact Knowledge body, digest and OKF checks; no count or authority cache is added.
+Without a full viewer projection, Workspace counts are an enumerable derived projection evaluated only when accessed or serialized. Metadata-only reads do not load unrelated Notebook bodies. Each count access reads actual committed products and retains the existing exact Knowledge body, digest and OKF checks; no count or authority cache is added.
 
 Turn interruption carries its original receipt and authenticated command Audit explicitly to the execution owner. Simulator and queued cancellation publish them in their first native terminal tuple. A live Worker accepts the current Turn snapshot and command before external cancellation contact; acceptance does not prove physical stop or release. Main never backfills the receipt or Audit.
 

@@ -2899,11 +2899,12 @@ export class FsStore {
     }
   }
 
-  /** Joins current metadata and counts; callers may supply an already admitted request-local Knowledge count. */
+  /** Joins current metadata and counts; callers may supply the admitted Knowledge count or all viewer counts. */
   public getWorkspace(
     workspaceId: string,
-    projection?: { readonly knowledgeEntryCount: number }
+    projection?: { readonly knowledgeEntryCount: number } | WorkspaceRecord['counts']
   ): WorkspaceRecord {
+    const counts = projection && 'threadCount' in projection ? projection : undefined;
     this.assertWorkspacePublicationAcknowledged(workspaceId);
     if (this.dataRoot) {
       const root = this.workspaceRootPath(workspaceId);
@@ -2960,10 +2961,14 @@ export class FsStore {
             ).length,
         };
       };
-      return {
+      const metadata = {
         ...system,
         status: workspaceProductStatus(root, workspaceId),
         name: config.workspace.name,
+      };
+      if (counts) return { ...metadata, counts };
+      return {
+        ...metadata,
         get counts() {
           return readCounts();
         },
@@ -2971,7 +2976,9 @@ export class FsStore {
     }
     const workspace = this.workspaces.get(workspaceId);
     if (!workspace) throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
-    return structuredClone(workspace);
+    const record = structuredClone(workspace);
+    if (counts) record.counts = counts;
+    return record;
   }
 
   /**
