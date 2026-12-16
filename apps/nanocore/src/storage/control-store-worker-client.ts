@@ -4039,6 +4039,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const firstSubmission: NanoHostOwnerBinding['firstSubmission'] = (rawOriginal) => {
         const original = freezeEntry(rawOriginal);
         return onHost0CoreAndNative(async (core, coreOpeningRequestId, nativeIdentity) => {
+          // The attempt lookup would wait behind the same backup that is draining submissions.
+          if (this.#entry.hasRootBackupHold())
+            throw new ControlStoreWorkerError('busy', 'not-committed');
           const coreKey = core.command.database;
           const input = original;
 
@@ -4366,7 +4369,14 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         },
         dispatch: async (rawRequest) => {
           const { sandboxIntegrationBindingRef, sandboxBindingRef, now } = freezeEntry(rawRequest);
-
+          // Only an empty poll ends here. The writer reselects and validates any queued operation.
+          const queued = await readSnapshot('nanohost.harness-operation-queued', [
+            sandboxIntegrationBindingRef,
+            sandboxBindingRef ?? null,
+          ]);
+          if (queued.state !== 'ready')
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          if (!queued.value) return null;
           const result = await writeHarnessTurn({
             kind: 'operation.dispatch',
             sandboxIntegrationBindingRef,

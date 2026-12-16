@@ -1061,6 +1061,15 @@ export function createCoreWriteEntry<
     return undefined;
   };
 
+  // After writer exit the original Epoch intent is evidence only. Isolation still fences successors.
+  const canInspectEpochIntent = (host: WriterHost, name: CoreWriteReadQueryName) => {
+    if (name !== 'nanohost.epoch-invalidation') return false;
+    const isolated = reconciler.getIsolationRecord(host.index);
+    return (
+      !!isolated && host.exitedByIncarnation.get(isolated.hostIncarnation)?.terminated === true
+    );
+  };
+
   const submitRead = (async (
     input:
       | {
@@ -1106,6 +1115,10 @@ export function createCoreWriteEntry<
     const options = { signal, deadline };
     // Pin the owner before resolving any peer or waiting behind a backup ticket.
     const opening = deps.openings.get(trackKey);
+    const inspectEpochIntent =
+      input.kind === 'snapshot' &&
+      opening !== undefined &&
+      canInspectEpochIntent(hosts[opening.hostIndex]!, input.request.queryName);
     const transient = input.kind === 'snapshot' && input.trackDatabaseKey !== undefined;
     try {
       // Every peer shares this physical read flight. Resolve names only from the admitted root.
@@ -1277,6 +1290,7 @@ export function createCoreWriteEntry<
         owner.identity === binding.identity &&
         owner.openingGeneration === binding.openingGeneration &&
         (input.kind === 'product-readback' ||
+          (owner === opening && inspectEpochIntent) ||
           (!hosts[owner.hostIndex]!.failed && !reconciler.isHostIsolated(owner.hostIndex)));
       const registeredSetCurrent = () =>
         (transient
@@ -1770,7 +1784,8 @@ export function createCoreWriteEntry<
       };
     }
     const host = hosts[opening.hostIndex]!;
-    if (host.failed || reconciler.isHostIsolated(host.index)) {
+    const recovering = host.failed || reconciler.isHostIsolated(host.index);
+    if (recovering && !canInspectEpochIntent(host, request.queryName)) {
       return {
         state: 'unavailable',
         kind: 'recovery-required',
@@ -1793,7 +1808,22 @@ export function createCoreWriteEntry<
       openingGeneration: opening.openingGeneration,
       dataRoot: opening.command.dataRoot,
     };
-    return await submitRead({ kind: 'snapshot', opening: binding, request }, signal, admittedUser);
+    const result = await submitRead(
+      { kind: 'snapshot', opening: binding, request },
+      signal,
+      admittedUser
+    );
+    // Missing intent during recovery cannot prove non-commit or authorize a new reservation.
+    if (
+      recovering &&
+      (result.state === 'proved-absent' || (result.state === 'value' && result.value == null))
+    )
+      return {
+        state: 'unavailable',
+        kind: 'recovery-required',
+        reason: 'Epoch intent is unproved.',
+      };
+    return result;
   };
   const reader: BoundedSnapshotReader = {
     readSnapshot: <QueryName extends CoreWriteReadQueryName>(

@@ -103,6 +103,7 @@ import type {
   NanoHostSealedInspectionSlot,
 } from '../runtime/nanohost-harness-records.js';
 import {
+  hasQueuedNanoHostHarnessOperation,
   hasRc2SandboxParticipantClaim,
   hasStoppedParticipantRun,
   inspectNanoHostHarnessContinuity,
@@ -1340,6 +1341,11 @@ export const nanoHostQueries = {
     readDurableOriginalCommitByRequestId(sqlite, requestId)?.originalKey.startsWith(
       'create-settle:'
     ) ?? false,
+  'nanohost.harness-operation-queued': (
+    sqlite: Database.Database,
+    integration: string,
+    binding: string | null
+  ) => hasQueuedNanoHostHarnessOperation({ sqlite }, integration, binding ?? undefined),
   'nanohost.harness-close-drain': (
     sqlite: Database.Database,
     incarnation: string,
