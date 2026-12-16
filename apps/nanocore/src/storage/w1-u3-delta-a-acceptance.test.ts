@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareCommunicationOwner } from '../app.js';
 import {
@@ -10,6 +11,7 @@ import {
 import { communicationOwner } from './communication-owner.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
@@ -79,9 +81,10 @@ it('UA04 a live admission may not substitute another physical connection for the
   const native = h.storage.v2;
   if (!native) throw new Error('Native V2 must be ready');
   const { input, options } = f.admission('connection-substitution');
-  expect(h.storage.publicationBarrier).toBe(native.publicationBarrier);
-  h.storage.publicationBarrier!.registerActiveConnection(options.expectedTenure);
-  const different = { ...options.expectedTenure, connectionId: randomUUID() };
+  const bound = { ...options.expectedTenure, connectionId: randomUUID() };
+  h.storage.publicationBarrier!.registerActiveConnection(bound);
+  expect(native.publicationBarrier.isOriginalConnectionCurrent(bound)).toBe(true);
+  const different = { ...bound, connectionId: randomUUID() };
   expect(native.publicationBarrier.isOriginalConnectionCurrent(different)).toBe(false);
   const { result } = await native.client.coreJournalClassified(f.database, input, {
     ...options,
@@ -259,14 +262,49 @@ it('UA10 a held workspace-scope read cannot extend the caller deadline', async (
   const { client, f } = await setup();
   const released = Promise.withResolvers<void>();
   const reached = Promise.withResolvers<void>();
-  const original = client.reader.readSnapshot.bind(client.reader);
-  const spy = vi.spyOn(client.reader, 'readSnapshot').mockImplementation(async (req, signal) => {
-    const result = await original(req, signal);
-    if (req.queryName === 'core.journal-workspace-scope') {
-      reached.resolve();
-      await released.promise;
+  const scopeReadIds = new WeakMap<Worker, Set<number>>();
+  const postMessage = Worker.prototype.postMessage;
+  const emit = Worker.prototype.emit;
+  const postSpy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+    this: Worker,
+    message,
+    ...rest
+  ) {
+    const frame = message as {
+      kind?: string;
+      id?: number;
+      request?: { queryName?: string };
+    };
+    if (
+      frame?.kind === 'read-snapshot' &&
+      typeof frame.id === 'number' &&
+      frame.request?.queryName === 'core.journal-workspace-scope'
+    ) {
+      const ids = scopeReadIds.get(this) ?? new Set<number>();
+      ids.add(frame.id);
+      scopeReadIds.set(this, ids);
     }
-    return result;
+    return Reflect.apply(postMessage, this, [message, ...rest]);
+  });
+  const emitSpy = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+    this: Worker,
+    event,
+    ...args
+  ) {
+    const reply = args[0] as { kind?: string; id?: number };
+    if (
+      event === 'message' &&
+      reply?.kind === 'read-snapshot-reply' &&
+      typeof reply.id === 'number' &&
+      scopeReadIds.get(this)?.has(reply.id)
+    ) {
+      reached.resolve();
+      void released.promise.then(() => {
+        Reflect.apply(emit, this, [event, ...args]);
+      });
+      return true;
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
   });
   const pending = observe(
     client.coreJournal(
@@ -290,12 +328,13 @@ it('UA10 a held workspace-scope read cannot extend the caller deadline', async (
   } finally {
     released.resolve();
     await pending;
-    spy.mockRestore();
+    emitSpy.mockRestore();
+    postSpy.mockRestore();
   }
 }, 15000);
 
 it('UA11 a waiting exchange observes a committed image even if a status consumer fails', async () => {
-  const { h, client } = await setup();
+  const { h } = await setup();
   const exchange = h.exchange;
   const revision = await exchange.upsertDesiredObject(targetId, {
     id: objectId,
@@ -303,12 +342,57 @@ it('UA11 a waiting exchange observes a committed image even if a status consumer
     want: 'run',
     spec: { operation: 'acquire', imageReference: imageDigest },
   });
+  // B-R3: expose revision to the Host in a prior Sync before reporting appliedRevision.
+  await exchange.exchange(h.connection, inventory(1));
   const caller = new AbortController();
   const consumer = vi.fn(async () => {
     throw new Error('consumer unavailable');
   });
   exchange.registerStatusConsumer('image', consumer);
-  const reads = vi.spyOn(client.reader, 'readSnapshot');
+  const post = vi.spyOn(Worker.prototype, 'postMessage');
+  const emit = vi.spyOn(Worker.prototype, 'emit');
+  const snapshotCounts = () => {
+    const posted = new Map<Worker, Set<number>>();
+    const replied = new Map<Worker, Set<number>>();
+    post.mock.calls.forEach((args, index) => {
+      const worker = post.mock.contexts[index];
+      const frame = args[0] as {
+        kind?: string;
+        id?: number;
+        request?: { queryName?: string };
+      };
+      if (
+        worker instanceof Worker &&
+        frame?.kind === 'read-snapshot' &&
+        typeof frame.id === 'number' &&
+        frame.request?.queryName === 'nanohost.desired-object'
+      ) {
+        const ids = posted.get(worker) ?? new Set<number>();
+        ids.add(frame.id);
+        posted.set(worker, ids);
+      }
+    });
+    emit.mock.calls.forEach((args, index) => {
+      const worker = emit.mock.contexts[index];
+      const frame = args[1] as { kind?: string; id?: number };
+      if (
+        worker instanceof Worker &&
+        args[0] === 'message' &&
+        frame?.kind === 'read-snapshot-reply' &&
+        typeof frame.id === 'number' &&
+        posted.get(worker)?.has(frame.id)
+      ) {
+        const ids = replied.get(worker) ?? new Set<number>();
+        ids.add(frame.id);
+        replied.set(worker, ids);
+      }
+    });
+    let posts = 0;
+    let replies = 0;
+    for (const ids of posted.values()) posts += ids.size;
+    for (const ids of replied.values()) replies += ids.size;
+    return { posts, replies };
+  };
   const pending = observe(
     exchange.waitForImageObject({
       targetId,
@@ -319,17 +403,18 @@ it('UA11 a waiting exchange observes a committed image even if a status consumer
   );
   try {
     await vi.waitFor(
-      () =>
-        expect(
-          reads.mock.calls.filter(([req]) => req.queryName === 'nanohost.desired-object').length
-        ).toBeGreaterThanOrEqual(2),
+      () => {
+        const { posts, replies } = snapshotCounts();
+        expect(posts).toBeGreaterThanOrEqual(2);
+        expect(replies).toBe(posts);
+      },
       { timeout: 2000 }
     );
     // Finish the subscription recheck before publishing the new status.
-    await Promise.allSettled(reads.mock.results.map((r) => r.value));
+    await delay(0);
     const sync = Buffer.from(
       JSON.stringify({
-        ...JSON.parse(inventory().toString()),
+        ...JSON.parse(inventory(2).toString()),
         appliedRevision: revision,
         objects: [success({ digest: imageDigest })],
       })
@@ -344,7 +429,8 @@ it('UA11 a waiting exchange observes a committed image even if a status consumer
   } finally {
     caller.abort();
     await pending;
-    reads.mockRestore();
+    emit.mockRestore();
+    post.mockRestore();
   }
 }, 15000);
 
@@ -386,7 +472,7 @@ it('UA12 root backup must recheck holds acquired while Communication drains', as
 }, 15000);
 
 it('UA13 after losing the Sync ACK the old session needs a new Ready', async () => {
-  const { h, client, f } = await setup();
+  const { h, f } = await setup();
   const kill = arm((s) =>
     s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'core-journal' })
   );
@@ -395,8 +481,8 @@ it('UA13 after losing the Sync ACK the old session needs a new Ready', async () 
     const ended = await within(kill.killed, 5000);
     kill.disarm();
     expect((await first).ok).toBe(false);
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     const next = await observe(h.exchange.exchange(h.connection, inventory(2)));

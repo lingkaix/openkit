@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
@@ -134,15 +135,19 @@ it('UA21 final intake waits for Core and returns the same worker decision as an 
     ok: false,
     error: { code: 'precondition', domain: { operation: 'worker-control-final-status' } },
   });
-  const reads = vi.spyOn(fixture.client.reader, 'readSnapshot');
+  const reads = vi.spyOn(Worker.prototype, 'postMessage');
   onTestFinished(() => {
     reads.mockRestore();
   });
   let beforeRelease = 0;
   const reply = await duringCapture(fixture, inspect, () => {
-    beforeRelease = reads.mock.calls.filter(
-      ([query]) => query.queryName === 'core.worker-control-final-inspect'
-    ).length;
+    beforeRelease = reads.mock.calls.filter(([frame]) => {
+      const message = frame as { kind?: string; request?: { queryName?: string } };
+      return (
+        message?.kind === 'read-snapshot' &&
+        message.request?.queryName === 'core.worker-control-final-inspect'
+      );
+    }).length;
   });
   expect({ beforeRelease, ...reply }).toMatchObject({
     beforeRelease: 0,
