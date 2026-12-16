@@ -2,14 +2,23 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { countHostDesiredObjects } from '../storage/test-support/nanohost-object-contract-witnesses.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
-import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
+} from './execution-attempt-records.js';
 import {
   createNanoHostObjectExchange,
   NanoHostObjectExchangeError,
@@ -93,17 +102,73 @@ async function readObjectBlobViaOwner(storage: TestStorage['storage'], digest: s
   throw new Error(`Object blob snapshot unavailable (${observed.state}).`);
 }
 
-function makeReadiness(storage: TestStorage['storage'], deploymentId: string) {
-  return {
+function makeReadiness(
+  storage: TestStorage['storage'],
+  deploymentId: string,
+  connectionGeneration = 1
+) {
+  const readiness = {
     targetId: 'host-1',
     identityId: 'host-1',
     deploymentId,
-    connectionGeneration: 1,
+    connectionGeneration,
     physicalEpoch: TEST_EPOCH,
     receiptStoreId: TEST_STORE,
     nativeStorage: storage,
     connectionId: randomUUID(),
   };
+  const barrier = storage.publicationBarrier;
+  if (!barrier) throw new Error('Ready Host admission has no publication barrier.');
+  barrier.registerActiveConnection({
+    connectionId: readiness.connectionId,
+    targetId: readiness.targetId,
+    identityId: readiness.identityId,
+    deploymentId: readiness.deploymentId,
+    connectionGeneration: readiness.connectionGeneration,
+    physicalEpoch: readiness.physicalEpoch,
+    receiptStoreId: readiness.receiptStoreId,
+  });
+  return readiness;
+}
+
+/** Opens the scheduler attempt a Sandbox Run admission resolves in core.sqlite. */
+async function openSandboxAttempt(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  binding: { readonly packageSnapshotId: string; readonly sandboxBindingRef: string }
+) {
+  const store = createTestStore({ dataRoot: coreDb.dataRoot });
+  const ownerUserId = ensureLocalUser(coreDb);
+  const { id: workspaceId } = await store.createWorkspace('Contract witness');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Sandbox witness');
+  const admission = createSchedulerAdmissionEntry(coreDb, {
+    workspaceId,
+    threadId,
+    turnId: allocateEntityId('tu'),
+    queueEntryId: `queue-${workspaceId}`,
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: 'in_witness',
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+    entry: admission,
+    preparationInput: {},
+  });
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: binding.packageSnapshotId,
+    bindingRef: binding.sandboxBindingRef,
+  });
+  return { attemptId };
 }
 
 function makeSync(
@@ -130,6 +195,16 @@ function makeSync(
       objects,
     })
   );
+}
+
+function preparedBuildMeta(authoredArtifactId: string) {
+  return {
+    operation: 'image.build' as const,
+    authoredArtifactId,
+    authoredArtifactVersion: 1 as const,
+    authoredContentDigest: TEST_DIGEST,
+    inputDigest: TEST_DIGEST,
+  };
 }
 
 function buildSpec(dockerfileBody: Buffer) {
@@ -177,6 +252,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       const dockerfileBody = Buffer.from('FROM scratch\n', 'utf8');
       const { spec, dockerfileDigest } = buildSpec(dockerfileBody);
       const objectId = '1'.repeat(64);
+      const settlementMeta = preparedBuildMeta('ar_00000000-0000-7ce7-b2d8-9d02176fb5c1');
 
       // First admit: caller's acknowledgement is lost in flight (simulated by simply retrying).
       const first = await exchange.admitImageObject({
@@ -184,6 +260,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         operation: 'image.build',
         spec,
         dockerfileBody,
+        settlementMeta,
       });
       expect(first.objectId).toBe(objectId);
       const firstRevision = first.revision;
@@ -214,6 +291,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         operation: 'image.build',
         spec,
         dockerfileBody,
+        settlementMeta,
       });
       expect(retry.objectId).toBe(objectId);
       // No second effect: the desired revision does not advance and no duplicate object appears.
@@ -280,6 +358,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         operation: 'image.build',
         spec,
         dockerfileBody,
+        settlementMeta: preparedBuildMeta('ar_00000000-0000-7ce7-b2d8-9d02176fb5c2'),
       });
       const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       expect(sync1.objects).toHaveLength(1);
@@ -380,12 +459,16 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
 
       const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000c1';
       const deleteReqId = 'e'.repeat(64);
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_c1',
+        sandboxBindingRef: 'sbx-binding-c1',
+      });
       const startPromise = exchange.startSandboxObject({
         spec: {
           incarnationId,
           sandboxId: incarnationId,
-          attemptId: 'att_c1',
-          leaseId: 'att_c1',
+          attemptId,
+          leaseId: attemptId,
           packageSnapshotId: 'pkg_c1',
           backendSessionId: incarnationId,
           originPhysicalEpoch: TEST_EPOCH,
@@ -726,9 +809,10 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
 
       // (d) Once the object is settled it is no longer live: the byte route refuses even the
       // owning session. Drive the object to success and withdrawal.
+      const emitted = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
       const sync1 = await exchange.exchange(
         physicalConnection,
-        makeSync(1, 1, [
+        makeSync(2, emitted.revision, [
           {
             id: objectId,
             kind: 'transfer',
@@ -829,9 +913,10 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
 
       // The Host cannot complete the import without bytes and reports an explicit failure.
       // Core consumes it to an explicit terminal state — never a success.
+      const emitted = await restarted.exchange(physicalConnection, makeSync(1, 0, []));
       const sync1 = await restarted.exchange(
         physicalConnection,
-        makeSync(1, 1, [
+        makeSync(2, emitted.revision, [
           {
             id: objectId,
             kind: 'transfer',
@@ -1045,12 +1130,16 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
       });
       const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b1';
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_b1',
+        sandboxBindingRef: 'sbx-binding-b1',
+      });
       await exchange.admitSandboxObject({
         spec: {
           incarnationId,
           sandboxId: incarnationId,
-          attemptId: 'att_b1',
-          leaseId: 'att_b1',
+          attemptId,
+          leaseId: attemptId,
           packageSnapshotId: 'pkg_b1',
           backendSessionId: incarnationId,
           originPhysicalEpoch: TEST_EPOCH,
@@ -1182,7 +1271,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
 
   function censusSession({ coreDb, deploymentId, storage, generation }: TestStorage) {
     const physicalConnection = {};
-    const readiness = { ...makeReadiness(storage, deploymentId), connectionGeneration: generation };
+    const readiness = makeReadiness(storage, deploymentId, generation);
     const exchange = createNanoHostObjectExchange({
       requireExchangeReadiness: (conn) => {
         if (conn !== physicalConnection) throw new Error('wrong connection');

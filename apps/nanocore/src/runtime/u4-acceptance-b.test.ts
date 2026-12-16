@@ -40,7 +40,7 @@ import {
 } from '../storage/test-support/u4-acceptance-b.fixture.js';
 import {
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
@@ -64,7 +64,6 @@ import { commandInputHash } from './idempotent-command.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
-import { readWorkerImageSettlement } from './worker-image-settlements.js';
 
 const objectId = '1'.repeat(64);
 const imageDigest = `sha256:${'d'.repeat(64)}`;
@@ -154,7 +153,7 @@ async function open() {
       )
     );
   const receipt = () =>
-    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
+    readAdmittedNanoHostNamed(f.core, 'nanohost.image-settlement', { requestId: objectId });
   return { ...f, dispatch, peer, exchange, sync, receipt };
 }
 type Fx = Awaited<ReturnType<typeof open>>;
@@ -245,9 +244,10 @@ it('B02 A9 image success without a digest rejects the Sync and preserves the acq
 it('B03 S3 an unknown image report cannot forget an open acquisition step', async () => {
   const f = await open();
   const a = await acquire(f);
-  const admitted = await a.send();
+  await a.send();
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
-  await f.sync(1, admitted.revision, {
+  const emitted = await f.sync(1, 0);
+  await f.sync(2, emitted.revision, {
     id: objectId,
     kind: 'image',
     phase: 'unknown',
@@ -312,8 +312,9 @@ it('B06 S4 an idle-delete receipt requirement without an occurrence is refused a
 it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or lose the replay', async () => {
   const f = await open();
   const a = await acquire(f);
-  const admitted = await a.send();
-  const send = () => f.sync(1, admitted.revision, success({ digest: imageDigest }));
+  await a.send();
+  const emitted = await f.sync(1, 0);
+  const send = () => f.sync(2, emitted.revision, success({ digest: imageDigest }));
   expect(await f.receipt()).toBeNull();
   await installNativeImageSettlementFault(f.core);
   try {
@@ -324,8 +325,10 @@ it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or
     await dropNativeImageSettlementFault(f.core);
   }
   const replay = await send();
-  expect(replay.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
+  expect(f.object(objectId)?.want).toBe('forget');
   expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  const next = await f.sync(3, replay.revision, success({ digest: imageDigest }));
+  expect(next.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
 });
 
 it('B08 S5 physical object admission never adopts an invented or null Epoch', async () => {
@@ -449,7 +452,8 @@ it('B12 S7 a contradictory final export must not be returned as success to its d
   const f = await open();
   const exportId = 'e'.repeat(64);
   const request = { objectId: exportId, operation: 'file.export' as const, spec: exportSpec };
-  const admitted = await f.exchange.admitTransferObject(request);
+  await f.exchange.admitTransferObject(request);
+  const emitted = await f.sync(1, 0);
   const data = 'hello';
   const sha256 = `sha256:${createHash('sha256').update(data).digest('hex')}`;
   await f.exchange.receiveTransferExportBytes(
@@ -470,7 +474,7 @@ it('B12 S7 a contradictory final export must not be returned as success to its d
     })
   );
   expect(f.object(exportId)?.settlementMeta).toMatchObject({ stagedExport: { sha256 } });
-  await f.sync(1, admitted.revision, {
+  await f.sync(2, emitted.revision, {
     id: exportId,
     kind: 'transfer',
     phase: 'succeeded',
@@ -494,12 +498,13 @@ it('B12 S7 a contradictory final export must not be returned as success to its d
 
 it('B13 W6 ordinary image exchange must not read the Core SQLite file on the serving thread', async () => {
   const f = await open();
-  const admitted = await build(f);
+  await build(f);
   // Observe actual calls to the file-backed driver, not an exchange or storage mock.
   const sql = observeCorePreparedStatements(f.core);
   let reads: string[];
   try {
-    await f.sync(1, admitted.revision, success({ digest: imageDigest }));
+    const emitted = await f.sync(1, 0);
+    await f.sync(2, emitted.revision, success({ digest: imageDigest }));
     reads = sql
       .statements()
       .filter((statement) => /SELECT.*host_desired_objects/is.test(statement));
@@ -612,13 +617,14 @@ it('B15 FORMAT-02 a retained spec that disagrees with its immutable digest canno
 it('B16 S6 a late Delete cannot use an exact Stop from a different origin Epoch', async () => {
   const f = await open();
   const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
-  const rev = await f.exchange.upsertDesiredObject(targetId, {
+  await f.exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
     want: 'absent',
     id: sandbox,
     spec,
   });
-  await f.sync(1, rev, {
+  const emitted = await f.sync(1, 0);
+  await f.sync(2, emitted.revision, {
     id: sandbox,
     kind: 'sandbox',
     phase: 'absent',
@@ -652,12 +658,15 @@ it('B16 S6 a late Delete cannot use an exact Stop from a different origin Epoch'
 it('B17 S3 a later report cannot replace the settled acquisition result while Forget is outstanding', async () => {
   const f = await open();
   const a = await acquire(f);
-  const admitted = await a.send();
-  const first = await f.sync(1, admitted.revision, success({ digest: imageDigest }));
-  expect(first.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
+  await a.send();
+  const emitted = await f.sync(1, 0);
+  const first = await f.sync(2, emitted.revision, success({ digest: imageDigest }));
+  expect(f.object(objectId)?.want).toBe('forget');
   expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  const forget = await f.sync(3, first.revision, success({ digest: imageDigest }));
+  expect(forget.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
   const changed = `sha256:${'f'.repeat(64)}`;
-  await f.sync(2, admitted.revision, success({ digest: changed }));
+  await f.sync(4, forget.revision, success({ digest: changed }));
   expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   const observed = await f.exchange.waitForImageObject({
     targetId,
