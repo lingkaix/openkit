@@ -3040,14 +3040,17 @@ export class FsStore {
   }
 
   /** Reads Workspace resources with current Agent supply, without persisting the projection. */
-  public getWorkspaceResources(workspaceId: string): WorkspaceResources {
+  public getWorkspaceResources(
+    workspaceId: string,
+    preparedSelection?: WorkspaceNotebookSelection
+  ): WorkspaceResources {
     const resources = this.storedWorkspaceResources(workspaceId);
     const project = this.workspaceAgentCatalogProjection;
 
     const knowledge = this.dataRoot
       ? readWorkspaceKnowledgePages(
           this.workspaceRootPath(workspaceId),
-          this.workspaceKnowledgeSelection(workspaceId)
+          this.workspaceKnowledgeSelection(workspaceId, preparedSelection)
         )
       : resources.knowledge;
     return { ...resources, knowledge, ...(project ? { agents: project() } : {}) };

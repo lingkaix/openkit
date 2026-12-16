@@ -202,6 +202,7 @@ export function resolveWorkspaceKnowledgeReferenceProofs(input: {
   readonly pageIds?: readonly string[] | undefined;
   /** Exact content from this already loaded synchronous boundary, with no authority grant. */
   readonly notebookRead?: WorkspaceNotebookRead | undefined;
+  readonly requirePreparedMatch?: boolean | undefined;
 }): ReadonlyMap<string, KnowledgePageReferenceProof> {
   const steps = resolveWorkspaceKnowledgeReferenceProofsWithOwners(input, true);
   for (;;) {
@@ -237,6 +238,7 @@ function* resolveWorkspaceKnowledgeReferenceProofsWithOwners(
     workspaceRoot,
     knowledgeBaseId,
     preparedSelection: input.notebookRead?.selection,
+    ...(input.requirePreparedMatch ? { requirePreparedMatch: true } : {}),
   });
   const notebook = selection.notebook;
   const prepared = currentWorkspaceNotebookRead(input.notebookRead, workspaceRoot, selection);

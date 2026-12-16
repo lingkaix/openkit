@@ -49,7 +49,8 @@ export function readWorkspaceNotebookSelection(
 
 /** Prepares one current immutable selection, with at most one fresh read after a concurrent head change. */
 export async function prepareWorkspaceNotebookReads(
-  input: WorkspaceNotebookSelectionInput
+  input: WorkspaceNotebookSelectionInput,
+  mode?: 'inventory'
 ): Promise<WorkspaceNotebookSelection> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const selection = selectWorkspaceNotebook(
@@ -58,7 +59,7 @@ export async function prepareWorkspaceNotebookReads(
     );
     const notebook = await selection.notebook.withPreparedReadsAsync(
       [...new Set([selection.head.notebookCommit, ...(input.revisions ?? [])])],
-      {
+      mode ?? {
         ...(input.readPaths ? { paths: input.readPaths } : {}),
         ...(input.sources !== undefined ? { sources: input.sources } : {}),
       }

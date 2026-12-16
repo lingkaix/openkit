@@ -32,7 +32,7 @@ import {
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import type { CoreDb } from './storage/db.js';
+import { borrowAdmittedWorkspaceReadDb, type CoreDb } from './storage/db.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
 import { runWorkspaceInitialization } from './storage/workspace-owner-records.js';
 import {
@@ -49,6 +49,42 @@ interface WorkspaceCommandDependencies {
   store: FsStore;
   coreDb: CoreDb | undefined;
   inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
+}
+
+/** Keep only immutable content across the worker hop. Counts always use live disclosure checks. */
+function notebookTarget(
+  { store, coreDb }: WorkspaceCommandDependencies,
+  workspaceId: string,
+  actor: Actor,
+  dataRoot: string
+) {
+  return {
+    dataRoot,
+    workspaceId,
+    access: {
+      store,
+      coreDb,
+      actor: { kind: 'user' as const, id: actor.userId },
+      requestActor: actor,
+    },
+  };
+}
+
+async function prepareInventory(target: ReturnType<typeof notebookTarget>) {
+  return {
+    ...target,
+    notebookRead: await prepareAuthorizedWorkspaceNotebookRead(target, 'inventory'),
+    requirePreparedMatch: true,
+  };
+}
+
+/** Share one live, admitted reader for the synchronous pin and its reference proofs. */
+function inventoryCount(prepared: Awaited<ReturnType<typeof prepareInventory>>) {
+  const workspaceDb = borrowAdmittedWorkspaceReadDb(prepared.dataRoot, prepared.workspaceId);
+  return readAuthorizedWorkspaceNotebookPages({
+    ...prepared,
+    access: { ...prepared.access, workspaceDb },
+  }).pages.length;
 }
 
 /** Projects current viewer-visible counts without rewriting retained history. */
@@ -75,6 +111,23 @@ function projectWorkspace(
     ).length,
   };
   return WorkspaceRecordSchema.parse(store.getWorkspace(workspaceId, counts));
+}
+
+/** Command responses stay inside their existing synchronous post-commit membership decision. */
+function projectCommandResult(
+  dependencies: WorkspaceCommandDependencies,
+  workspaceId: string,
+  actor: Actor,
+  administratorEligible: boolean
+) {
+  const { store, coreDb } = dependencies;
+  const dataRoot = store.getDataRoot();
+  const count = dataRoot
+    ? readAuthorizedWorkspaceNotebookPages(
+        notebookTarget(dependencies, workspaceId, actor, dataRoot)
+      ).pages.length
+    : store.getWorkspaceResources(workspaceId).knowledge.length;
+  return projectWorkspace(store, coreDb, workspaceId, actor, administratorEligible, count);
 }
 
 /** Creates or replays the existing actor-owned Workspace command. */
@@ -153,7 +206,7 @@ async function createWorkspace(
       return await withWorkerWorkspaceMembership(
         coreDb,
         { mode: 'workspace', workspaceId: workspace.id, memberUserIds: [actor.userId] },
-        () => projectWorkspace(store, coreDb, workspace.id, actor, administratorEligible)
+        () => projectCommandResult(dependencies, workspace.id, actor, administratorEligible)
       );
     } catch (error) {
       throw new OperationError('workspace_create_failed', 'Count projection unavailable.', 404, {
@@ -213,9 +266,8 @@ async function updateWorkspace(
 
     // The receipt is already owned by the command; a failed viewer projection does not undo it.
     try {
-      return projectWorkspace(
-        store,
-        coreDb,
+      return projectCommandResult(
+        dependencies,
         workspace.id,
         actor,
         coreDb ? isCurrentDeploymentAdministrator(coreDb, actor) : administratorEligible
@@ -250,6 +302,17 @@ export function createWorkspaceOperationImplementations(
   };
   const administrator = (context: AdmittedOperationContext) =>
     isCurrentDeploymentAdministrator(dependencies.coreDb!, publicOperationActor(context));
+  const prepareRead = async (workspaceId: string, context: AdmittedOperationContext) => {
+    const actor = publicOperationActor(context);
+    const { store } = workspaceDependencies;
+    const root = store.getDataRoot();
+    if (!root) return { actor, prepared: undefined };
+    const prepared = await prepareInventory(
+      notebookTarget(workspaceDependencies, workspaceId, actor, root)
+    );
+    await context.recheckAdmission?.();
+    return { actor, prepared };
+  };
   return {
     'workspace.create': (input, context) =>
       createWorkspace(
@@ -259,25 +322,29 @@ export function createWorkspaceOperationImplementations(
         administrator(context),
         context.recheckAdmission
       ),
-    'workspace.read': (input, context) => {
-      const actor = publicOperationActor(context);
-      const relation = readAuthorizedWorkspaceRelation(
-        dependencies.coreDb!,
-        actor,
-        input.workspaceId
-      );
-      return {
-        ...readWorkspace(
-          dependencies.store!,
-          dependencies.coreDb,
-          input.workspaceId,
-          actor,
-          administrator(context)
-        ),
-        ownerUserId: relation.ownerUserId,
-        membershipStatus: relation.membershipStatus,
-        accessCause: relation.accessCause,
-      };
+    'workspace.read': async ({ workspaceId }, context) => {
+      try {
+        const { actor, prepared } = await prepareRead(workspaceId, context);
+        const knowledgeEntryCount = prepared
+          ? inventoryCount(prepared)
+          : workspaceDependencies.store.getWorkspaceResources(workspaceId).knowledge.length;
+        const relation = readAuthorizedWorkspaceRelation(dependencies.coreDb!, actor, workspaceId);
+        return {
+          ...projectWorkspace(
+            workspaceDependencies.store,
+            dependencies.coreDb,
+            workspaceId,
+            actor,
+            administrator(context),
+            knowledgeEntryCount
+          ),
+          ownerUserId: relation.ownerUserId,
+          membershipStatus: relation.membershipStatus,
+          accessCause: relation.accessCause,
+        };
+      } catch (error) {
+        workspaceCommandFailure(error, 'not_found');
+      }
     },
     'workspace.update': (input, context) =>
       updateWorkspace(
@@ -317,14 +384,28 @@ export function createWorkspaceOperationImplementations(
         },
         publicOperationActor(context)
       ),
-    'workspace.dashboard': (input, context) =>
-      readWorkspaceDashboard({
-        ...input,
-        ...workspaceDependencies,
-        actor: publicOperationActor(context),
-        runtimeConfigManager: dependencies.runtimeConfigManager!,
-        administratorEligible: administrator(context),
-      }),
+    'workspace.dashboard': async ({ workspaceId }, context) => {
+      try {
+        const { actor, prepared } = await prepareRead(workspaceId, context);
+        const resources = workspaceDependencies.store.getWorkspaceResources(
+          workspaceId,
+          prepared?.notebookRead.selection
+        );
+        return readWorkspaceDashboard({
+          workspaceId,
+          ...workspaceDependencies,
+          actor,
+          resources,
+          knowledgeEntryCount: prepared ? inventoryCount(prepared) : resources.knowledge.length,
+          runtimeConfigManager: dependencies.runtimeConfigManager!,
+          administratorEligible: administrator(context),
+        });
+      } catch (error) {
+        if (error instanceof StoreRecordNotFoundError)
+          throw new OperationError('not_found', error.message, 404, { cause: error });
+        throw error;
+      }
+    },
     'workspace.list': async (_input, context) => {
       try {
         const workspaceIds =
@@ -334,16 +415,9 @@ export function createWorkspaceOperationImplementations(
         const dataRoot = store.getDataRoot();
         if (!dataRoot)
           return readAuthorizedWorkspaces(dependencies.coreDb!, store, actor, workspaceIds);
-        const targets = workspaceIds.map((workspaceId) => ({
-          dataRoot,
-          workspaceId,
-          access: {
-            store,
-            coreDb: dependencies.coreDb,
-            actor: { kind: 'user' as const, id: actor.userId },
-            requestActor: actor,
-          },
-        }));
+        const targets = workspaceIds.map((workspaceId) =>
+          notebookTarget(workspaceDependencies, workspaceId, actor, dataRoot)
+        );
         // Later batches start after an await. Admit only the key about to be prepared.
         const prepare = async (target: (typeof targets)[number]) => {
           const { workspaceId } = target;
@@ -354,7 +428,7 @@ export function createWorkspaceOperationImplementations(
             })
           )
             return;
-          return { target, notebookRead: await prepareAuthorizedWorkspaceNotebookRead(target) };
+          return prepareInventory(target);
         };
         const prepared = [];
         // Bound Git children without serializing every Workspace on the request path.
@@ -383,15 +457,8 @@ export function createWorkspaceOperationImplementations(
         );
         const knowledgeCounts = new Map<string, number>();
         for (const entry of prepared) {
-          if (!entry || !current.has(entry.target.workspaceId)) continue;
-          knowledgeCounts.set(
-            entry.target.workspaceId,
-            readAuthorizedWorkspaceNotebookPages({
-              ...entry.target,
-              notebookRead: entry.notebookRead,
-              requirePreparedMatch: true,
-            }).pages.length
-          );
+          if (!entry || !current.has(entry.workspaceId)) continue;
+          knowledgeCounts.set(entry.workspaceId, inventoryCount(entry));
         }
         return readAuthorizedWorkspaces(
           dependencies.coreDb!,

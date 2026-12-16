@@ -179,7 +179,6 @@
       "apps/nanocore/src/auth/identity.ts|Actor": 3,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/lib/store.ts|StoreRecordNotFoundError": 1,
-      "apps/nanocore/src/retrieval-knowledge-adapter.ts|readAuthorizedWorkspaceNotebookPages": 1,
       "apps/nanocore/src/runtime/goal-owner.ts|listGoalsForThread": 1,
       "apps/nanocore/src/runtime/goal-owner.ts|readGoalAttentionScope": 1,
       "apps/nanocore/src/thread-read-state.ts|receiptMessageItemIds": 1

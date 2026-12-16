@@ -65,7 +65,12 @@ import {
 import type { FsStore } from './lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import type { RetrievalDocument, RetrievalScope } from './retrieval-service.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
+import {
+  borrowAdmittedWorkspaceReadDb,
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  type WorkspaceDb,
+} from './storage/db.js';
 import { readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './storage/fs-layout.js';
 import type { MemoryUser } from './storage/user-memory-records.js';
 
@@ -718,6 +723,7 @@ export function* currentKnowledgeReferenceProofsSteps(
     | 'notebookRevision'
     | 'pageIds'
     | 'notebookRead'
+    | 'requirePreparedMatch'
     | 'readNativeBackendHandoff'
   >
 ): Generator<void, ReadonlyMap<string, KnowledgePageReferenceProof>, void> {
@@ -742,6 +748,7 @@ export function* currentKnowledgeReferenceProofsSteps(
       notebookRevision: input.notebookRevision,
       pageIds: input.pageIds,
       notebookRead: input.notebookRead,
+      requirePreparedMatch: input.requirePreparedMatch,
       readNativeBackendHandoff: input.readNativeBackendHandoff,
     });
   } finally {
@@ -1191,7 +1198,7 @@ export function* readAuthorizedWorkspaceNotebookPagesSteps(input: Target): Gener
   };
 }
 /** Admits the physical owner before async query inventory loading; live checks still follow I/O. */
-export async function prepareAuthorizedWorkspaceNotebookRead(input: Target) {
+export async function prepareAuthorizedWorkspaceNotebookRead(input: Target, mode?: 'inventory') {
   const dataRoot = admitWorkspaceNotebookTarget(input);
   const knowledgeBaseId = readDefaultKnowledgeBaseId({
     dataRoot,
@@ -1199,17 +1206,24 @@ export async function prepareAuthorizedWorkspaceNotebookRead(input: Target) {
   });
   let workspaceDb: WorkspaceDb | undefined;
   try {
-    if (input.access.workspaceDb)
-      assertWorkspaceNotebookReadBinding(dataRoot, input.workspaceId, input.access.workspaceDb);
-    else workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, input.workspaceId);
-    const selection = await prepareWorkspaceNotebookReads({
-      workspaceDb: input.access.workspaceDb ?? workspaceDb!,
-      workspaceRoot: join(dataRoot, 'workspaces', input.workspaceId),
-      knowledgeBaseId,
-      // Prepare metadata only; the existing reader owns exact Page and Source loading.
-      readPaths: [],
-      sources: false,
-    });
+    const supplied = input.access.workspaceDb;
+    if (supplied) assertWorkspaceNotebookReadBinding(dataRoot, input.workspaceId, supplied);
+    else if (!mode) workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, input.workspaceId);
+    const selection = await prepareWorkspaceNotebookReads(
+      {
+        // The two synchronous head checks borrow independently on either side of the worker read.
+        get workspaceDb() {
+          return (
+            supplied ?? workspaceDb ?? borrowAdmittedWorkspaceReadDb(dataRoot, input.workspaceId)
+          );
+        },
+        workspaceRoot: join(dataRoot, 'workspaces', input.workspaceId),
+        knowledgeBaseId,
+        // Exact reads keep omitted bodies lazy. Only Workspace counts prepare a full inventory.
+        ...(mode ? {} : { readPaths: [], sources: false }),
+      },
+      mode
+    );
     return await prepareWorkspaceNotebookRead({ ...input, dataRoot, selection });
   } catch (error) {
     if (error instanceof NotebookError || error instanceof OperationError) throw error;

@@ -345,8 +345,10 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createGenerativeUiOperationImplementations(dependencies),
     {
       ...workspace,
-      'workspace.read': (...[input, context]: Parameters<(typeof workspace)['workspace.read']>) => {
-        const view = workspace['workspace.read'](input, context);
+      'workspace.read': async (
+        ...[input, context]: Parameters<(typeof workspace)['workspace.read']>
+      ) => {
+        const view = await workspace['workspace.read'](input, context);
         const repositorySupply = repository.read(input.workspaceId, context);
         return repositorySupply === undefined ? view : { ...view, repositorySupply };
       },

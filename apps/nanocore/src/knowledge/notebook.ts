@@ -10,6 +10,7 @@ import {
 } from '@openkit/protocol';
 import type { z } from 'zod';
 import { NotebookError } from './notebook-error.js';
+import { readNotebookInventory } from './notebook-inventory.js';
 import { assertSourcePointerEdit } from './source-pointer-codecs.js';
 
 export { NotebookError, type NotebookLinkDiagnostic } from './notebook-error.js';
@@ -558,10 +559,17 @@ export class KnowledgeNotebook {
     return Object.fromEntries(selected.map((id, index) => [id, blobs[index]!]));
   }
 
+  /** Worker entry for one complete Workspace inventory. The result carries no live authority. */
+  static async loadInventory(repositoryPath: string, revision: string) {
+    const notebook = new KnowledgeNotebook({ repositoryPath, selectedRevision: revision });
+    const prepared = await notebook.withPreparedReadsAsync([revision]);
+    return prepared.preparedReads!;
+  }
+
   /** Starts one operation-local immutable preparation, independent of any live authority decision. */
   async withPreparedReadsAsync(
     revisions: readonly string[],
-    input: { readonly paths?: readonly string[]; readonly sources?: boolean } = {}
+    input: { readonly paths?: readonly string[]; readonly sources?: boolean } | 'inventory' = {}
   ): Promise<KnowledgeNotebook> {
     const prepared = new KnowledgeNotebook({
       repositoryPath: this.repositoryPath,
@@ -574,6 +582,21 @@ export class KnowledgeNotebook {
       throw new NotebookError('recovery_required');
     }
     if (!root.isDirectory() || root.isSymbolicLink()) throw new NotebookError('recovery_required');
+    if (input === 'inventory') {
+      const [revision] = revisions;
+      if (!revision || revision !== this.selectedRevision || revisions.length !== 1)
+        throw new NotebookError('recovery_required');
+      const inventory = await readNotebookInventory(this.repositoryPath, revision);
+      if (
+        inventory.device !== root.dev ||
+        inventory.inode !== root.ino ||
+        !inventory.revisions.has(revision)
+      )
+        throw new NotebookError('recovery_required');
+      prepared.preparedReads = inventory;
+      prepared.assertPreparedRoot();
+      return prepared;
+    }
     prepared.preparedReads = {
       device: root.dev,
       inode: root.ino,
