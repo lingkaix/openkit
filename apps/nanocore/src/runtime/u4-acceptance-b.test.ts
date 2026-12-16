@@ -23,10 +23,22 @@ import {
 } from '../storage/core-write-witness-host.fixture.js';
 import { journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
-import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
+import { openWorkspaceReadDb } from '../storage/db.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
-  mutateAdmittedTestNanoHost,
+  corruptRetainedImageReference,
+  dropNativeImageSettlementFault,
+  dropStopAbsentTrigger,
+  installNativeImageSettlementFault,
+  installStopAbsentTrigger,
+  observeCorePreparedStatements,
+  readEverContacted,
+  readImageAcquisitionSteps,
+  readLastSyncCoordinates,
+  readLastSyncDigest,
+  readSandboxAllocationStep,
+} from '../storage/test-support/u4-acceptance-b.fixture.js';
+import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   testNanoHostRecoveryJoins,
@@ -40,7 +52,7 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
-import { createTestStore } from '../test-support/store.js';
+import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
@@ -194,12 +206,7 @@ async function acquire(f: Fx) {
       },
       imageExecution,
     });
-  const steps = () =>
-    f.core.sqlite
-      .prepare(
-        "SELECT state, work_id AS work FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'"
-      )
-      .all();
+  const steps = () => readImageAcquisitionSteps(f.core);
   return { send, steps, imageExecution, turn };
 }
 const success = (result: object) => ({
@@ -308,17 +315,13 @@ it('B07 S8 an aborted Native image acquisition handoff must not expose Forget or
   const admitted = await a.send();
   const send = () => f.sync(1, admitted.revision, success({ digest: imageDigest }));
   expect(await f.receipt()).toBeNull();
-  await mutateAdmittedTestNanoHost(f.core, (sqlite) =>
-    sqlite.exec(
-      "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'U4 handoff fault'); END"
-    )
-  );
+  await installNativeImageSettlementFault(f.core);
   try {
     await expect(send()).rejects.toThrow();
     expect(await f.receipt()).toBeNull();
     expect.soft(f.object(objectId)?.want).not.toBe('forget');
   } finally {
-    await mutateAdmittedTestNanoHost(f.core, (sqlite) => sqlite.exec('DROP TRIGGER stop_image'));
+    await dropNativeImageSettlementFault(f.core);
   }
   const replay = await send();
   expect(replay.objects).toContainEqual(expect.objectContaining({ id: objectId, want: 'forget' }));
@@ -377,13 +380,11 @@ it('B10 W8 an aborted advance-want must not read back as committed merely becaus
   onTestFinished(() => {
     port.mockRestore();
   });
-  f.core.sqlite.exec(
-    "CREATE TRIGGER stop_absent BEFORE UPDATE OF want ON host_desired_objects BEGIN SELECT RAISE(ABORT,'U4 rollback before Absent'); END"
-  );
+  installStopAbsentTrigger(f.core);
   try {
     await expect(f.exchange.advanceDesiredWant(targetId, objectId, 'absent')).rejects.toThrow();
   } finally {
-    f.core.sqlite.exec('DROP TRIGGER stop_absent');
+    dropStopAbsentTrigger(f.core);
   }
   expect(f.object(objectId)?.want).toBe('run');
   const posts = port.mock.calls
@@ -392,7 +393,7 @@ it('B10 W8 an aborted advance-want must not read back as committed merely becaus
     .filter((m) => m.operation === 'core-journal');
   expect(posts).toHaveLength(1);
   const result = await getCoreWriteTestSeams().readbackByOriginalKey({
-    databaseKey: `core:${f.core.sqlite.name}`,
+    databaseKey: journal(f).database,
     originalKey: posts[0]!.originalKey,
     inputDigest: posts[0]!.inputDigest,
   });
@@ -405,8 +406,9 @@ it('B11 W8 after real worker exit a committed first Sync is recoverable by its e
   const peer = await f.connectPeer();
   expect(await peer.admit()).toMatchObject({ ok: true });
   await peer.ready(1);
-  const databaseKey = `core:${f.core.sqlite.name}`;
-  const wire = journal(f).observePosts();
+  const witness = journal(f);
+  const databaseKey = witness.database;
+  const wire = witness.observePosts();
   const kill = getCoreWriteTestSeams().armKillAfterCommitBeforeReply({
     databaseKey,
     operation: 'core-journal',
@@ -415,16 +417,14 @@ it('B11 W8 after real worker exit a committed first Sync is recoverable by its e
   try {
     const { originalKey } = await within(kill.killed);
     await within(result);
-    expect(
-      f.core.sqlite.prepare('SELECT last_sync_digest FROM host_desired_revisions').pluck().get()
-    ).toBe(sha256CanonicalJson(JSON.parse(inventory().toString())));
-    expect(
-      f.core.sqlite
-        .prepare(
-          'SELECT last_sync_epoch, last_sync_generation, last_sync_seq FROM host_desired_revisions'
-        )
-        .get()
-    ).toMatchObject({ last_sync_epoch: physicalEpoch, last_sync_generation: 1, last_sync_seq: 1 });
+    expect(readLastSyncDigest(f.core)).toBe(
+      sha256CanonicalJson(JSON.parse(inventory().toString()))
+    );
+    expect(readLastSyncCoordinates(f.core)).toMatchObject({
+      last_sync_epoch: physicalEpoch,
+      last_sync_generation: 1,
+      last_sync_seq: 1,
+    });
     const [post] = wire.posted(originalKey.key);
     expect(post?.originalKey).toEqual(originalKey);
     await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
@@ -496,15 +496,15 @@ it('B13 W6 ordinary image exchange must not read the Core SQLite file on the ser
   const f = await open();
   const admitted = await build(f);
   // Observe actual calls to the file-backed driver, not an exchange or storage mock.
-  const sql = vi.spyOn(f.core.sqlite, 'prepare');
+  const sql = observeCorePreparedStatements(f.core);
   let reads: string[];
   try {
     await f.sync(1, admitted.revision, success({ digest: imageDigest }));
-    reads = sql.mock.calls
-      .map(([statement]) => statement)
+    reads = sql
+      .statements()
       .filter((statement) => /SELECT.*host_desired_objects/is.test(statement));
   } finally {
-    sql.mockRestore();
+    sql.restore();
   }
   expect(await f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
   expect(reads).toEqual([]);
@@ -513,12 +513,12 @@ it('B13 W6 ordinary image exchange must not read the Core SQLite file on the ser
 it('B14 W7 Turn continuity waits for publication before inspecting idle capacity', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'u4-continuity-'));
   await createDemoStore({ dataRoot, knowledge: [] });
-  const core = openCoreDb(dataRoot);
+  const core = createTestCoreDb(dataRoot);
   const workspace = openWorkspaceReadDb(dataRoot, DEMO_WORKSPACE_ID);
   onTestFinished(async () => {
-    workspace.sqlite.close();
+    closeTestCoreDb(workspace);
     await shutdownControlStoreWorkerClient();
-    core.sqlite.close();
+    closeTestCoreDb(core);
     rmSync(dataRoot, { recursive: true, force: true });
   });
   const storage = await openAdmittedTestNanoHost(core);
@@ -603,16 +603,10 @@ it('B15 FORMAT-02 a retained spec that disagrees with its immutable digest canno
     spec: { operation: 'acquire', imageReference: imageDigest },
   });
   // Legal SQL values but corrupted correspondence between retained fields, after valid admission.
-  const changed = f.core.sqlite
-    .prepare(
-      "UPDATE host_desired_objects SET spec_json = json_set(spec_json, '$.imageReference', ?) WHERE object_id=?"
-    )
-    .run(`sha256:${'a'.repeat(64)}`, objectId);
+  const changed = corruptRetainedImageReference(f.core, `sha256:${'a'.repeat(64)}`, objectId);
   expect(changed.changes).toBe(1);
   await expect(f.sync(1, 0)).rejects.toThrow();
-  expect(
-    f.core.sqlite.prepare('SELECT ever_contacted FROM host_desired_objects').pluck().get()
-  ).toBe(0);
+  expect(readEverContacted(f.core)).toBe(0);
 });
 
 it('B16 S6 a late Delete cannot use an exact Stop from a different origin Epoch', async () => {
@@ -750,12 +744,7 @@ it('B20 S3 S10 a Core-only Sandbox withdrawal cannot leave its bound allocation 
     packageSnapshotId,
   };
   await f.exchange.admitSandboxObject({ spec });
-  const step = () =>
-    core.sqlite
-      .prepare(
-        'SELECT phase,state FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE execution_id=?'
-      )
-      .get(`sandbox-allocation:${spec.createRequestId}`);
+  const step = () => readSandboxAllocationStep(core, `sandbox-allocation:${spec.createRequestId}`);
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
   expect(f.object(sandboxId)).toMatchObject({ want: 'run', contactLevel: 0 });
   // Same Core-only withdrawal as the Turn allocation error path, no Native reservation exists.
