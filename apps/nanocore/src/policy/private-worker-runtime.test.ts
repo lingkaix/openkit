@@ -45,6 +45,7 @@ import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.j
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -405,6 +406,7 @@ async function workerFixture() {
     gateway = createDefaultWorkerControlGateway(coreDb, undefined, nanoHostStorage);
     return { workerControlGateway: gateway };
   });
+  await gateway.waitForRestore();
   const g = f.graph();
   const workspaceId = f.ordinaryWorkspace.id; // Already created by actual workspace.create/H1 SDK IO and owner membership.
   const thread = await g.store.createThread(
@@ -598,19 +600,25 @@ describe('E13B2 original allocated private Worker authority', () => {
     expect(open.status).toBe(200);
     await open.json();
     expect(
-      w.gateway.authenticatePackageToken(`Bearer ${w.secrets.capability}`, {
-        tokenFamily: 'capability',
-      }).snapshotId
+      (
+        await w.gateway.authenticatePackageToken(`Bearer ${w.secrets.capability}`, {
+          tokenFamily: 'capability',
+        })
+      ).snapshotId
     ).toBe(w.environmentPackage.snapshotId);
     const group = sourceGroup(`POST ${path}`);
     await w.f.change(document(control(w.f.first.userId, 'active', group)));
     expect((await send()).status).toBe(403);
     expect(
-      w.gateway.authenticatePackageToken(`Bearer ${w.secrets.capability}`, {
-        tokenFamily: 'capability',
-      }).snapshotId
+      (
+        await w.gateway.authenticatePackageToken(`Bearer ${w.secrets.capability}`, {
+          tokenFamily: 'capability',
+        })
+      ).snapshotId
     ).toBe(w.environmentPackage.snapshotId);
-    expect(requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId).recoveryState).toBeNull();
+    expect(
+      (await requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId)).recoveryState
+    ).toBeNull();
     await w.f.change(document(), 1);
     expect((await send()).status).toBe(200);
   });
@@ -623,7 +631,7 @@ describe('E13B2 original allocated private Worker authority', () => {
     });
     expect(first).toMatchObject({ accepted: true });
     expect(w.authenticated).toEqual(expect.arrayContaining([w.lineage]));
-    const before = requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId);
+    const before = await requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId);
     expect(before.lastAcceptedHeartbeatAt).not.toBeNull();
     const group = sourceGroup('POST /api/worker-control/heartbeat');
     await w.f.change(document(control(w.f.first.userId, 'active', group)));
@@ -636,13 +644,13 @@ describe('E13B2 original allocated private Worker authority', () => {
     ).rejects.toMatchObject({ status: 403 });
     expect(w.authenticated.length).toBeGreaterThan(authenticatedBefore);
     expect(w.authenticated.at(-1)).toEqual(w.lineage);
-    const after = requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId);
+    const after = await requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId);
     expect(after.lastAcceptedHeartbeatAt).toBe(before.lastAcceptedHeartbeatAt);
     expect(after.phase).toBe('open');
     expect(after.recoveryState).toBeNull();
-    expect(w.gateway.authenticatePackageToken(`Bearer ${w.secrets.control}`).snapshotId).toBe(
-      w.environmentPackage.snapshotId
-    );
+    expect(
+      (await w.gateway.authenticatePackageToken(`Bearer ${w.secrets.control}`)).snapshotId
+    ).toBe(w.environmentPackage.snapshotId);
     await w.f.change(document(), 1);
     expect(
       await w.client.recordHeartbeat({
@@ -726,17 +734,19 @@ describe('E13B2 original allocated private Worker authority', () => {
     const refused = await outcome;
     expect(refused.error).toMatchObject({ status: 403 });
     expect(refused.value).toBeUndefined();
-    expect(w.gateway.authenticatePackageToken(`Bearer ${w.secrets.control}`).snapshotId).toBe(
-      w.environmentPackage.snapshotId
-    );
-    expect(requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId)).toMatchObject({
+    expect(
+      (await w.gateway.authenticatePackageToken(`Bearer ${w.secrets.control}`)).snapshotId
+    ).toBe(w.environmentPackage.snapshotId);
+    expect(await requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId)).toMatchObject({
       phase: 'open',
       recoveryState: null,
     });
-    const sequences = () =>
-      readAdmittedTestNanoHostSettled(w.g.coreDb, (sqlite) =>
+    const sequences = async () => {
+      await readAdmittedTestNanoHostSettled(w.g.coreDb, () => undefined);
+      return readTestEvidence(w.g.coreDb, (sqlite) =>
         listWorkerControlAcceptedEvents({ sqlite }, w.lineage).map((record) => record.sequence)
       );
+    };
     expect(await sequences()).toEqual([0]);
     await w.f.change(document(), 1);
     // Inspect the original durable owner: event gaps are allowed, not an authentication failure.

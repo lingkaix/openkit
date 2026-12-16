@@ -78,7 +78,7 @@ describe('worker Context Package authority reader', () => {
       }
       const environmentPackage = await resolveAgentEnvironmentPackage({
         agentSetup,
-        readNanoHostEnvironment: native.value.owner.read,
+        readNanoHostEnvironment: native.value.owner.readSnapshot,
         launchId: launchId,
         backend: { kind: 'openshell' },
         captureCoverage: { scope: 'server', value: 'off' },

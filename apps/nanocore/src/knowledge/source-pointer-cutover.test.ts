@@ -9,9 +9,11 @@ import { allocateEntityId, ContentReferenceSchema } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import { FsStore } from '../lib/store.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openUserDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { readMemoryUser } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { parseOkfDocument, validateOpenKitKnowledgeProfile } from './okf.js';
 import {
@@ -31,9 +33,10 @@ describe('canonical Source pointer publication', () => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-source-pointer-'));
       let coreDb = openCoreDb(dataRoot);
       let userDb: ReturnType<typeof openUserDb> | undefined;
-      onTestFinished(() => {
+      onTestFinished(async () => {
         userDb?.sqlite.close();
         coreDb.sqlite.close();
+        await shutdownControlStoreWorkerClient();
         rmSync(dataRoot, { recursive: true, force: true });
       });
       applyMigrations(coreDb);
@@ -74,7 +77,10 @@ describe('canonical Source pointer publication', () => {
       };
       const source =
         kind === 'user'
-          ? await registerUserKnowledgeSource({ ...writer, userDb: userDb! }, request)
+          ? await registerUserKnowledgeSource(
+              { ...writer, userDb: await readMemoryUser(dataRoot, userId) },
+              request
+            )
           : await registerServerKnowledgeSource(writer, request);
       const original = Buffer.from(request.content);
       const contentDigest = `sha256:${createHash('sha256').update(original).digest('hex')}`;
@@ -90,11 +96,13 @@ describe('canonical Source pointer publication', () => {
 
       userDb?.sqlite.close();
       coreDb.sqlite.close();
+      await shutdownControlStoreWorkerClient();
       coreDb = openCoreDb(dataRoot);
-      if (kind === 'user') userDb = openUserDb(dataRoot, userId);
+      const reopenedMemoryUser =
+        kind === 'user' ? await readMemoryUser(dataRoot, userId) : undefined;
       const reopened =
         kind === 'user'
-          ? await readUserKnowledgeSource({ coreDb, userDb: userDb!, actor }, source.id)
+          ? await readUserKnowledgeSource({ coreDb, userDb: reopenedMemoryUser!, actor }, source.id)
           : await readServerKnowledgeSource({ coreDb, actor }, source.id);
       expect(reopened).toEqual({ source, content: request.content });
       if (kind === 'user') {
@@ -107,7 +115,11 @@ describe('canonical Source pointer publication', () => {
         await expect(
           Promise.resolve().then(() =>
             readUserKnowledgeSource(
-              { coreDb, userDb: userDb!, actor: { kind: 'session', userId: otherUserId } },
+              {
+                coreDb,
+                userDb: reopenedMemoryUser!,
+                actor: { kind: 'session', userId: otherUserId },
+              },
               source.id
             )
           )

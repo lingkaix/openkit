@@ -254,6 +254,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     requestId: 'observer-names',
   };
   const gateway = createDefaultWorkerControlGateway(f.coreDb, undefined, nanoHostStorage);
+  await gateway.waitForRestore();
   const registration = gateway.registerSession(environmentPackage, {
     sandboxBindingRef: bindingRef,
     workerCapabilityToken: raw.cap,

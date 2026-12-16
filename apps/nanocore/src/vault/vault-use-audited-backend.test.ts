@@ -34,6 +34,7 @@ import {
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
+import { controlWorkerReply } from '../test-support/control-native-transport.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -433,7 +434,7 @@ describe('vault use audited backend', () => {
         event: string | symbol,
         ...args: unknown[]
       ) {
-        const reply = args[0] as
+        const reply = controlWorkerReply(args[0]) as
           | {
               operation?: string;
               status?: string;
@@ -1218,7 +1219,7 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
         event: string | symbol,
         ...args: unknown[]
       ) {
-        const reply = args[0] as
+        const reply = controlWorkerReply(args[0]) as
           | {
               operation?: string;
               status?: string;

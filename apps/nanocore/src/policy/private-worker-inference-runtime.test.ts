@@ -400,6 +400,7 @@ async function workerFixture() {
     gateway = createDefaultWorkerControlGateway(coreDb, undefined, nanoHostStorage);
     return { workerControlGateway: gateway };
   });
+  await gateway.waitForRestore();
   const g = f.graph();
   const workspaceId = f.ordinaryWorkspace.id; // Already created by actual workspace.create/H1 SDK IO and owner membership.
   const thread = await g.store.createThread(
@@ -619,12 +620,12 @@ it('closes the actual trusted Worker inference resource without quarantining its
   expect(group).toBe(GROUP);
   await w.f.change(document(control(w.f.first.userId, 'active', group)));
   expect((await send()).status).toBe(403);
-  const authenticated = w.gateway.authenticatePackageToken(`Bearer ${w.secrets.inference}`, {
+  const authenticated = await w.gateway.authenticatePackageToken(`Bearer ${w.secrets.inference}`, {
     tokenFamily: 'inference',
   });
   expect(authenticated.snapshotId).toBe(w.environmentPackage.snapshotId);
   expect(authenticated.scope).toEqual(w.environmentPackage.scope);
-  expect(requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId)).toMatchObject({
+  expect(await requireNanoHostExecutionAttempt(w.g.coreDb, w.attemptId)).toMatchObject({
     phase: 'open',
     recoveryState: null,
   });

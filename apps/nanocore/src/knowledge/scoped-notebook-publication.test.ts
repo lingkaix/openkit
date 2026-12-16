@@ -13,11 +13,12 @@ import type { Actor } from '../auth/identity.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { openCoreDb, openUserDb, type UserDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
-import { readMemoryPage, recordMemorySuppression } from './memory-lifecycle.js';
+import { readMemoryPage, readMemoryUser, recordMemorySuppression } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import type { NotebookEdit } from './notebook-publication.js';
 import { registerUserKnowledgeSource } from './scoped-knowledge-sources.js';
@@ -40,10 +41,11 @@ async function fixture() {
       .run(userId, userId, `${userId}@example.invalid`, Date.now(), Date.now());
   const userDb = openUserDb(dataRoot, alice);
   applyScopedMigrations(userDb);
-  onTestFinished(() => {
+  onTestFinished(async () => {
     vi.restoreAllMocks();
     userDb.sqlite.close();
     coreDb.sqlite.close();
+    await shutdownControlStoreWorkerClient();
     rmSync(dataRoot, { recursive: true, force: true });
   });
   const actor: Actor = { kind: 'session', userId: alice };
@@ -64,13 +66,24 @@ async function fixture() {
   const store = new FsStore({ dataRoot });
   const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
   const common = { coreDb, store, runtimeConfigManager, inflightCommands: new WeakMap() };
-  const user = { ...common, actor, target: { kind: 'user' } as const, userDb };
   const server = { ...common, actor: administrator, target: { kind: 'server' } as const };
   const initialization = () => ({
     requestId: randomUUID(),
     instructionReference: 'test:fresh-scoped-notebook',
   });
-  const initialUser = initializeScopedNotebook({ ...user, initialization: initialization() });
+  const initialUser = initializeScopedNotebook({
+    ...common,
+    actor,
+    target: { kind: 'user' } as const,
+    userDb,
+    initialization: initialization(),
+  });
+  const user = {
+    ...common,
+    actor,
+    target: { kind: 'user' } as const,
+    userDb: await readMemoryUser(dataRoot, alice),
+  };
   const initialServer = initializeScopedNotebook({ ...server, initialization: initialization() });
   return {
     dataRoot,
@@ -440,8 +453,9 @@ describe('internal direct User and Server Notebook publication', () => {
     applyScopedMigrations(foreignDb);
     try {
       const request = edit(f.initialUser, { kind: 'user', userId: alice });
+      const foreignMemoryUser = await readMemoryUser(f.dataRoot, bob);
       await expect(
-        publishScopedNotebook({ ...f.user, userDb: foreignDb }, request)
+        publishScopedNotebook({ ...f.user, userDb: foreignMemoryUser }, request)
       ).rejects.toMatchObject({ code: 'invalid_request' });
       await expect(
         publishScopedNotebook(f.user, edit(f.initialUser, { kind: 'user', userId: bob }))
@@ -564,6 +578,7 @@ describe('internal direct User and Server Notebook publication', () => {
       title: 'Self Source',
       content: 'Exact self evidence.',
     });
+    f.user.userDb = await readMemoryUser(f.dataRoot, alice);
     const references = [`source:${source.id}@${source.contentDigest}`];
     const request = {
       ...edit(notebook(f.user).publishedRevision(), { kind: 'user', userId: alice }),
@@ -636,7 +651,10 @@ describe('internal direct User and Server Notebook publication', () => {
       });
       const published = notebook(input).publishedRevision();
       expect(published).not.toBe(initial);
-      expect(counts(db)).toEqual({ audit: 4, receipts: 0 });
+      // User publication commits completion audit + receipt atomically in kind='complete'
+      // (notebook-publication.ts:1114-1121), so receipt abort retains init (2) + admit (1) = 3.
+      const expectedAuditsAfterReceiptFailure = kind === 'user' ? 3 : 4;
+      expect(counts(db)).toEqual({ audit: expectedAuditsAfterReceiptFailure, receipts: 0 });
       db.sqlite.exec('DROP TRIGGER refuse_receipt');
       await expect(
         publishScopedNotebook(
@@ -645,7 +663,7 @@ describe('internal direct User and Server Notebook publication', () => {
         )
       ).rejects.toMatchObject({ code: 'recovery_required' });
       expect(notebook(input).publishedRevision()).toBe(published);
-      expect(counts(db)).toEqual({ audit: 4, receipts: 0 });
+      expect(counts(db)).toEqual({ audit: expectedAuditsAfterReceiptFailure, receipts: 0 });
     }
   );
 });

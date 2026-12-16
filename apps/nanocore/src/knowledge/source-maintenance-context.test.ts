@@ -18,6 +18,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 // Actual scoped Git, raw Storage and virtual editor surround only the bounded role double.
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
+import { readMemoryUser } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { parseOkfDocument, stringListFrontmatterField } from './okf.js';
 import { readUserKnowledgeSource } from './scoped-knowledge-sources.js';
@@ -214,7 +215,7 @@ describe('canonical Source inputs to bounded maintenance', () => {
     const f = await fixture('user');
     const dependencies: UserMemoryMaintenanceDependencies = {
       ...f.dependencies,
-      userDb: f.userDb!,
+      userDb: await readMemoryUser(f.dataRoot, f.actor.userId),
       openWorkspace: (workspaceId) => openWorkspaceDb(f.dataRoot, workspaceId),
     };
     const input = {
@@ -229,8 +230,17 @@ describe('canonical Source inputs to bounded maintenance', () => {
     const result = await runUserMemoryMaintenanceCommand(dependencies, input);
     const source = captured(f);
     expect(
-      (await readUserKnowledgeSource({ ...dependencies, actor: f.actor }, source.sourceId, 'model'))
-        ?.content
+      (
+        await readUserKnowledgeSource(
+          {
+            ...dependencies,
+            userDb: await readMemoryUser(f.dataRoot, f.actor.userId),
+            actor: f.actor,
+          },
+          source.sourceId,
+          'model'
+        )
+      )?.content
     ).toBe(original);
     expect(result.outcome).toBe('published');
     expect(f.run).toHaveBeenCalledTimes(1);

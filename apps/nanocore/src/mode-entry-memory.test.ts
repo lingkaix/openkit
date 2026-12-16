@@ -9,9 +9,8 @@ import {
   listWorkspaceUsageRecords,
 } from './capability/usage-ledger.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
-import { readMemoryPage } from './knowledge/memory-lifecycle.js';
+import { readMemoryPage, readMemoryUser } from './knowledge/memory-lifecycle.js';
 import { closeRetrievalServices } from './retrieval-service.js';
-import { openUserDb } from './storage/db.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import {
   assistantWiringFixture,
@@ -158,17 +157,13 @@ describe('#144 real Assistant command wiring', () => {
         answer: 'You prefer green labels.',
         citations: [{ reference: expect.stringContaining(`${citation()}@`) }],
       });
-      const userDb = openUserDb(f.dataRoot, f.actorUserId);
-      try {
-        expect(
-          readMemoryPage(
-            { coreDb: f.coreDb, userDb, actor: { kind: 'local', userId: f.actorUserId } },
-            'labels'
-          )?.content
-        ).toContain('I prefer green labels.');
-      } finally {
-        userDb.sqlite.close();
-      }
+      const userDb = await readMemoryUser(f.dataRoot, f.actorUserId);
+      expect(
+        readMemoryPage(
+          { coreDb: f.coreDb, userDb, actor: { kind: 'local', userId: f.actorUserId } },
+          'labels'
+        )?.content
+      ).toContain('I prefer green labels.');
       const delivery = listWorkspaceCapabilityCalls(
         f.workspaceDb,
         workspaceIdForOwner(f.thread.owner)
