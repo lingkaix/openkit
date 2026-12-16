@@ -245,7 +245,7 @@ export function captureRecoveryOrigin(
 }
 
 /** Rejoins only a validated exact source capture, preserving quarantine and unrelated failures. */
-export function resumeWorkspaceCaptureOwner(
+export async function resumeWorkspaceCaptureOwner(
   core: CoreDb,
   workspaceId: string,
   captureId: string,
