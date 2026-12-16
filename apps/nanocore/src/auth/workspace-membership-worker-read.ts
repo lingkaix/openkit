@@ -3,7 +3,6 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { serverStoragePath } from '../storage/lifecycle-commit-p03.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
-  invalidateWorkspaceMembershipSnapshot,
   resolveWorkspaceMembershipSnapshot,
   runWithWorkspaceMembershipContext,
   type WorkspaceMembershipSelection,
@@ -69,7 +68,7 @@ export async function fetchWorkerWorkspaceMembershipSnapshots(
  * Runs an async HTTP or runtime handler inside Worker-fetched Workspace membership snapshots.
  * Never opens a Workspace DB synchronously on the Main thread; skips the Worker hop when already
  * executing inside the Storage Worker or direct unit test context.
- * A keyed caller can refuse an absent or invalidated snapshot before it infers revocation.
+ * A keyed caller can refuse an absent snapshot before it infers revocation.
  */
 export async function withWorkerWorkspaceMembership<T>(
   coreDb: DataRootOwner | undefined,
@@ -82,18 +81,13 @@ export async function withWorkerWorkspaceMembership<T>(
   }
   const workspaceId = selector.mode === 'workspace' ? selector.workspaceId : undefined;
   let generation: number | null = null;
-  return await runWithWorkspaceMembershipContext(
+  return runWithWorkspaceMembershipContext(
     coreDb.dataRoot,
     workspaceId,
     async () => {
-      try {
-        const snapshots = await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
-        generation = snapshots[0]?.generation ?? null;
-        return snapshots;
-      } catch (cause) {
-        invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
-        throw cause;
-      }
+      const snapshots = await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
+      generation = snapshots[0]?.generation ?? null;
+      return snapshots;
     },
     () => {
       if (
@@ -103,6 +97,7 @@ export async function withWorkerWorkspaceMembership<T>(
       )
         onMissingSnapshot();
       return fn();
-    }
+    },
+    selector
   );
 }

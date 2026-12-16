@@ -373,33 +373,60 @@ export function createWorkspaceOperationImplementations(
             requestActor: actor,
           },
         }));
-        const notebookReads: Awaited<ReturnType<typeof prepareAuthorizedWorkspaceNotebookRead>>[] =
-          [];
+        // Later batches start after an await. Admit only the key about to be prepared.
+        const prepare = async (target: (typeof targets)[number]) => {
+          const { workspaceId } = target;
+          if (
+            !authorizeWorkspace(dependencies.coreDb!, actor, workspaceId, {
+              policyOperation: 'workspace.read',
+              mutating: false,
+            })
+          )
+            return;
+          return { target, notebookRead: await prepareAuthorizedWorkspaceNotebookRead(target) };
+        };
+        const prepared = [];
         // Bound Git children without serializing every Workspace on the request path.
         for (let offset = 0; offset < targets.length; offset += 4) {
-          notebookReads.push(
+          prepared.push(
             ...(await Promise.all(
-              targets.slice(offset, offset + 4).map(prepareAuthorizedWorkspaceNotebookRead)
+              targets.slice(offset, offset + 4).map((target) =>
+                offset === 0
+                  ? prepare(target)
+                  : withWorkerWorkspaceMembership(
+                      dependencies.coreDb,
+                      {
+                        mode: 'workspace',
+                        workspaceId: target.workspaceId,
+                        memberUserIds: [actor.userId],
+                      },
+                      () => prepare(target)
+                    )
+              )
             ))
           );
         }
         await context.recheckAdmission?.();
-        // Recheck live Page/Source authority after all asynchronous content reads.
-        const knowledgeCounts = new Map(
-          targets.map((target, index) => [
-            target.workspaceId,
-            readAuthorizedWorkspaceNotebookPages({
-              ...target,
-              notebookRead: notebookReads[index]!,
-              requirePreparedMatch: true,
-            }).pages.length,
-          ])
+        const current = new Set(
+          context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : []
         );
+        const knowledgeCounts = new Map<string, number>();
+        for (const entry of prepared) {
+          if (!entry || !current.has(entry.target.workspaceId)) continue;
+          knowledgeCounts.set(
+            entry.target.workspaceId,
+            readAuthorizedWorkspaceNotebookPages({
+              ...entry.target,
+              notebookRead: entry.notebookRead,
+              requirePreparedMatch: true,
+            }).pages.length
+          );
+        }
         return readAuthorizedWorkspaces(
           dependencies.coreDb!,
           store,
           actor,
-          workspaceIds,
+          [...knowledgeCounts.keys()],
           knowledgeCounts
         );
       } catch (error) {

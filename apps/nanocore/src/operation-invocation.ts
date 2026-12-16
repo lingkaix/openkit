@@ -144,18 +144,29 @@ export function createOperationEngine<const T extends Partial<OperationImplement
                   try {
                     if (recheckEntry) await recheckEntry();
                     await current.assertExposureAvailable?.();
+                    if ('scope' in context && 'scope' in current.context)
+                      context.scope = current.context.scope;
                   } finally {
                     current.release?.();
                   }
                 });
               },
             };
-            return (await invokeDefinedOperation(definition, () =>
+            // Membership lists project the deciding rows themselves. Other reads can await
+            // additional data, so check their Workspace again immediately before disclosure.
+            const keyedRead =
+              !definition.mutating && 'scope' in context && context.scope.kind === 'workspace';
+            const membershipList =
+              membershipSelector?.listMembers || membershipSelector?.listInvitations;
+            if (keyedRead && membershipList) await context.recheckAdmission();
+            const output = (await invokeDefinedOperation(definition, () =>
               implementation(
                 admitted.input as OperationInput<K>,
                 context as Parameters<OperationImplementations[K]>[1]
               )
             )) as OperationOutput<K>;
+            if (keyedRead && !membershipList) await context.recheckAdmission();
+            return output;
           } finally {
             admitted.release?.();
           }

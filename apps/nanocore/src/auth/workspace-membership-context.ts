@@ -54,10 +54,8 @@ export interface WorkspaceMembershipSelection {
 /** Request-scoped Worker-fetched membership snapshots bound via AsyncLocalStorage. */
 export interface WorkspaceMembershipReadContext {
   readonly dataRoot: string;
-  readonly targetWorkspaceId?: string;
-  readonly snapshots: Map<string, WorkspaceMembershipSnapshot>;
-  readonly parent: WorkspaceMembershipReadContext | undefined;
-  active: boolean;
+  readonly selection: WorkspaceMembershipSelection | undefined;
+  snapshots: ReadonlyMap<string, WorkspaceMembershipSnapshot> | undefined;
 }
 
 /** Worker-side synchronous reader registered only in the Storage Worker or offline test-support. */
@@ -173,6 +171,35 @@ const requestMembershipStorage = new AsyncLocalStorage<WorkspaceMembershipReadCo
 let registeredReader: WorkspaceMembershipSyncReader | null = null;
 let registeredWriter: WorkspaceMembershipSyncWriter | null = null;
 
+/** Bind one Worker result to this decision. A failed recheck cannot fall back to earlier facts. */
+export async function runWithWorkspaceMembershipContext<T>(
+  dataRoot: string,
+  targetWorkspaceId: string | undefined,
+  load: () => Promise<WorkspaceMembershipSnapshot[]>,
+  fn: () => Promise<T> | T,
+  selection?: WorkspaceMembershipSelection
+): Promise<T> {
+  const parent = requestMembershipStorage.getStore();
+  // Nested operations can share a Workspace but have different actors and row selections.
+  const rechecking = selection && parent?.dataRoot === dataRoot && parent.selection === selection;
+  if (rechecking && parent.snapshots) parent.snapshots = new Map();
+  const snapshots = new Map<string, WorkspaceMembershipSnapshot>();
+  for (const snapshot of await load()) {
+    if (
+      snapshot.dataRoot === dataRoot &&
+      (!targetWorkspaceId || snapshot.workspaceId === targetWorkspaceId)
+    )
+      snapshots.set(snapshot.workspaceId, snapshot);
+  }
+  if (rechecking && parent.snapshots) parent.snapshots = snapshots;
+  const context: WorkspaceMembershipReadContext = { dataRoot, selection, snapshots };
+  try {
+    return await requestMembershipStorage.run(context, fn);
+  } finally {
+    context.snapshots = undefined;
+  }
+}
+
 /** Closes the registered Worker read handle on generation switch or mutation. */
 export function invalidateWorkspaceMembershipSnapshot(
   dataRoot: string,
@@ -220,18 +247,9 @@ export function resolveWorkspaceMembershipSnapshot(
   if (generation === null || !Number.isSafeInteger(generation) || generation < 1) {
     return null;
   }
-  for (
-    let requestCtx = requestMembershipStorage.getStore();
-    requestCtx;
-    requestCtx = requestCtx.parent
-  ) {
-    if (
-      !requestCtx.active ||
-      requestCtx.dataRoot !== dataRoot ||
-      (requestCtx.targetWorkspaceId && requestCtx.targetWorkspaceId !== workspaceId)
-    )
-      continue;
-    const fromRequest = requestCtx.snapshots.get(workspaceId);
+  const context = requestMembershipStorage.getStore();
+  if (context?.dataRoot === dataRoot) {
+    const fromRequest = context.snapshots?.get(workspaceId);
     return fromRequest?.generation === generation ? fromRequest : null;
   }
   return (
