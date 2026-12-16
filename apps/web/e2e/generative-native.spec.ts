@@ -69,12 +69,18 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     id: string;
   }>;
   expect(users).toHaveLength(1);
-  const readImageEvidence = (dataRoot: string) =>
-    readFixtureNanoHost(dataRoot, (read) => {
-      const rows = read((sqlite) => sqlite.prepare('SELECT * FROM worker_image_settlements').all());
-      if (rows.state !== 'ready') throw new Error(`Web e2e NanoHost image read: ${rows.reason}.`);
-      return rows.value;
+  const { readTestEvidence } = await import(
+    '../../nanocore/dist/test-support/admitted-nanohost.js'
+  );
+  const readImageEvidence = async (dataRoot: string) => {
+    await readFixtureNanoHost(dataRoot, async (readSnapshot) => {
+      const ready = await readSnapshot('nanohost.available', []);
+      if (ready.state !== 'ready') throw new Error(`Web e2e NanoHost image read: ${ready.reason}.`);
     });
+    return readTestEvidence({ dataRoot }, (sqlite) =>
+      sqlite.prepare('SELECT * FROM worker_image_settlements').all()
+    );
+  };
   const imageEvidence = await readImageEvidence(fixtureRoot);
   expect(imageEvidence).toHaveLength(1);
   await seedDemoWorkspaceDataRoot(fixtureRoot);
@@ -145,7 +151,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       { Hono },
       { loadRuntimeConfig },
       { resolveAgentSetup },
-      { resolveAgentEnvironmentPackageMetadata, resolveSessionCompatibilityKey },
+      { resolveAgentEnvironmentPackageMetadataAsync, resolveSessionCompatibilityKey },
       { requireAgentEnvironmentPackageSnapshot },
       { SimulatedTurnExecutor },
       { createTestQueueEntry },
@@ -201,11 +207,11 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     };
     const { preparedPackage, sessionCompatibilityKey } = await readFixtureNanoHost(
       fixtureRoot,
-      (readNanoHostEnvironment) => {
+      async (readNanoHostEnvironment) => {
         const input = { ...preparation, readNanoHostEnvironment };
         return {
-          preparedPackage: resolveAgentEnvironmentPackageMetadata(input),
-          sessionCompatibilityKey: resolveSessionCompatibilityKey(input),
+          preparedPackage: await resolveAgentEnvironmentPackageMetadataAsync(input),
+          sessionCompatibilityKey: await resolveSessionCompatibilityKey(input),
         };
       }
     );
@@ -263,7 +269,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       workspaceRoots: [],
     });
     await Promise.race([entered.promise, execution]);
-    expect(store.getTurnById(turn.id).launchId).toBe(launchId);
+    expect(store.getTurnLineage(store.getTurnById(turn.id))?.launchId).toBe(launchId);
     const current = attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     const environmentPackage = requireAgentEnvironmentPackageSnapshot(
       workspaceDb,
@@ -279,6 +285,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       undefined,
       nanoHostStorage
     );
+    await workerControlGateway.waitForRestore();
     // The simulator supplies a package but no physical route lease.
     // Check bearer rejection at the relay, then exercise the actual Tool projection at its trusted entry.
     const registration = workerControlGateway.registerSession(environmentPackage, {

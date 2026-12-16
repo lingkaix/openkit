@@ -124,14 +124,16 @@ async function withFixtureNanoHostAdmissionRetry<Value>(
 /** Reads the existing NanoHost owner and releases its opening before returning. */
 export async function readFixtureNanoHost<Value>(
   dataRoot: string,
-  use: (read: AdmittedNanoHostTransportStorage['owner']['read']) => Value
+  use: (
+    readSnapshot: AdmittedNanoHostTransportStorage['owner']['readSnapshot']
+  ) => Value | Promise<Value>
 ): Promise<Value> {
   const { reopenAdmittedTestNanoHost } = await import(
     '../../../nanocore/dist/test-support/admitted-nanohost.js'
   );
   return withFixtureNanoHostAdmissionRetry(dataRoot, async (coreDb) => {
     const { value } = await reopenAdmittedTestNanoHost(coreDb);
-    return use(value.owner.read);
+    return use(value.owner.readSnapshot);
   });
 }
 

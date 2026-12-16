@@ -27,7 +27,6 @@ import { readFixtureNanoHost, syntheticSchedulerEpoch } from './demo-data.js';
 import { startIsolatedWebStack } from './servers.js';
 
 const SYNTHETIC_LOCAL_EPOCH = syntheticSchedulerEpoch(1);
-const SYNTHETIC_RESTARTED_EPOCH = syntheticSchedulerEpoch(2);
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
@@ -531,16 +530,18 @@ test('preserves Material delivery and delivers a durable simulator answer on the
 
 /** Resolves the authored fixture Agent through production digest-bound image admission. */
 async function readFixtureNativeEnvironment(dataRoot: string) {
-  const [{ AuthoredAgentConfigSchema }, { resolvePublicNativeEnvironment }] = await Promise.all([
-    import('../../../nanocore/dist/agents/manifest.js'),
-    import('../../../nanocore/dist/runtime/native-environment.js'),
-  ]);
+  const [{ AuthoredAgentConfigSchema }, { readImageEnvironment, resolvePublicNativeEnvironment }] =
+    await Promise.all([
+      import('../../../nanocore/dist/agents/manifest.js'),
+      import('../../../nanocore/dist/runtime/native-environment.js'),
+    ]);
   const manifest = AuthoredAgentConfigSchema.parse(
     JSON.parse(readFileSync(join(dataRoot, 'config', 'agents', 'codex.agent.jsonc'), 'utf8'))
   );
-  return readFixtureNanoHost(dataRoot, (read) =>
-    resolvePublicNativeEnvironment(undefined, manifest, read)
-  );
+  return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
+    const { defaults } = await readImageEnvironment(undefined, manifest, 'defaults', readSnapshot);
+    return resolvePublicNativeEnvironment(manifest, defaults);
+  });
 }
 
 /**
@@ -550,11 +551,8 @@ async function readFixtureNativeEnvironment(dataRoot: string) {
  * @returns Durable target projection, or null when the row is absent.
  */
 async function readFixtureLocalRuntimeTarget(dataRoot: string) {
-  const { getNanoHostRuntimeTarget } = await import(
-    '../../../nanocore/dist/runtime/nanohost-runtime-target.js'
-  );
-  return readFixtureNanoHost(dataRoot, (read) => {
-    const target = read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, 'target_local'));
+  return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
+    const target = await readSnapshot('nanohost.runtime-target', { targetId: 'target_local' });
     if (target.state !== 'ready')
       throw new Error(`Web e2e NanoHost RuntimeTarget read: ${target.reason}.`);
     return target.value;
@@ -613,7 +611,7 @@ test('restarts Core on the same port and data root before final cleanup', async 
     await expect(fetch(`${coreUrl}/api/health`)).resolves.toMatchObject({ ok: true });
     expect(afterTarget).toMatchObject({
       freshEmpty: true,
-      physicalEpoch: SYNTHETIC_RESTARTED_EPOCH,
+      physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
       predecessorFenced: true,
       ready: true,
       targetId: 'target_local',

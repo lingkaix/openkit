@@ -23,6 +23,7 @@ let publisher: Worker | undefined;
 function setupPublisher() {
   // This fixture has its own channel. Product worker fault gates must count only product workers.
   const { Worker } = process.getBuiltinModule('node:worker_threads');
+  const compiled = new URL('./workspace-membership-worker.js', import.meta.url);
   const source = new URL('./workspace-membership-worker.ts', import.meta.url);
   const worker =
     process.env.VITEST === 'true'
@@ -35,10 +36,12 @@ function setupPublisher() {
             'workspace-membership-worker.js'
           )
         )
-      : new Worker(
-          `import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href)}).then(({register})=>{register();return import(${JSON.stringify(source.href)})})`,
-          { eval: true }
-        );
+      : existsSync(compiled)
+        ? new Worker(compiled)
+        : new Worker(
+            `import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href)}).then(({register})=>{register();return import(${JSON.stringify(source.href)})})`,
+            { eval: true }
+          );
   worker.unref();
   return worker;
 }
