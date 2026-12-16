@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { WorkerCredentialBindingsSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
@@ -25,16 +26,14 @@ import {
 import { PolicyInterception } from '../policy/interception.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import * as dispatch from '../runtime/scheduler-dispatch-loop.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { serverStoragePath } from '../storage/db.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
+import { controlWorkerRequest } from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
@@ -161,7 +160,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
     execution = native.executionFor(turn.id);
     await execution.launched.promise;
     await native.waitForStartup(turn.id);
-    const pkg = native.workerControlGateway.authenticatePackageToken(
+    const pkg = await native.workerControlGateway.authenticatePackageToken(
       `Bearer ${native.executor.capabilityToken}`,
       { tokenFamily: 'capability' }
     );
@@ -257,10 +256,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
     expect(wrong.status).toBe(401);
     expect(runFacts()).toEqual(priorFacts);
     const ownerFile = lstatSync(serverStoragePath(dataRoot, 'nanohost'));
-    const sender = getControlStoreWorkerClient() as unknown as {
-      request(frame: { operation: string; nanoHostPeer?: unknown }): Promise<unknown>;
-    };
-    const requests = vi.spyOn(sender, 'request');
+    const posted = vi.spyOn(Worker.prototype, 'postMessage');
     const refused = await app.request(
       ...operationRequest(
         'workspace.list',
@@ -269,16 +265,19 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
       )
     );
     expect(
-      requests.mock.calls.flatMap(([frame]) =>
-        frame.operation === 'access-token-verification' ? [frame.nanoHostPeer] : []
-      )
+      posted.mock.calls.flatMap(([raw]) => {
+        const frame = controlWorkerRequest(raw) as
+          | { operation?: string; nanoHostPeer?: unknown }
+          | undefined;
+        return frame?.operation === 'access-token-verification' ? [frame.nanoHostPeer] : [];
+      })
     ).toEqual([
       {
         openingRequestId: expect.any(Number),
         ownerIdentity: `${ownerFile.dev}:${ownerFile.ino}`,
       },
     ]);
-    requests.mockRestore();
+    posted.mockRestore();
     expect(refused.status).toBe(401);
     const refusedBody = await refused.clone().text();
     expect(refusedBody.includes(material), 'Plaintext escaped into the bearer refusal.').toBe(

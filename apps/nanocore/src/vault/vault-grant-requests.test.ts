@@ -27,7 +27,6 @@ import {
 import { FsStore } from '../lib/store.js';
 import { WORKSPACE_MEMBER_OPERATIONS } from '../policy/workspace-access.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   createOpenkitGenerativeMcpSupply,
   dispatchOpenkitGenerativeTool,
@@ -48,7 +47,11 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
-import { readAdmittedTestNanoHostSettled } from '../test-support/admitted-nanohost.js';
+import {
+  readAdmittedResidentWorker,
+  readAdmittedTestNanoHostSettled,
+  readTestEvidence,
+} from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -955,7 +958,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
       const first = native.executionFor(turn.id);
       await first.launched.promise;
       await native.waitForStartup(turn.id);
-      const pkg = native.workerControlGateway.authenticatePackageToken(
+      const pkg = await native.workerControlGateway.authenticatePackageToken(
         `Bearer ${native.executor.capabilityToken}`,
         { tokenFamily: 'capability' }
       );
@@ -1158,7 +1161,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         }),
       ]);
       await native.waitForStartup(laterTurn.id);
-      const laterPackage = native.workerControlGateway.authenticatePackageToken(
+      const laterPackage = await native.workerControlGateway.authenticatePackageToken(
         `Bearer ${native.executor.capabilityToken}`,
         { tokenFamily: 'capability' }
       );
@@ -1176,7 +1179,8 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           (command) => command.operation === 'session.open' && command.body.launchId === sessionId
         );
       expect(opened).toHaveLength(1);
-      const [oldAttempt] = (await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
+      await readAdmittedTestNanoHostSettled(f.coreDb, () => undefined);
+      const [oldAttempt] = readTestEvidence(f.coreDb, (sqlite) =>
         sqlite
           .prepare(
             `SELECT w.attempt_id AS attemptId, h.sandbox_runtime_id AS incarnationId
@@ -1184,7 +1188,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
             WHERE w.launch_id=? AND h.harness_instance_id=?`
           )
           .all(sessionId, opened[0]!.harnessInstanceId)
-      )) as { attemptId: string; incarnationId: string }[];
+      ) as { attemptId: string; incarnationId: string }[];
       expect(oldAttempt).toBeDefined();
       const wholeRelease = (
         f.coreDb.sqlite
@@ -1276,7 +1280,9 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           },
         ],
       });
-      expect(observeResidentWorker(f.coreDb, source)?.id).toBe(laterPackage.scope.launchId);
+      expect((await readAdmittedResidentWorker(f.coreDb, source))?.id).toBe(
+        laterPackage.scope.launchId
+      );
       expect(grantRows(f.coreDb, source)).toHaveLength(2);
     } finally {
       try {
@@ -2804,7 +2810,7 @@ it.each(['live', 'revoked-agent'] as const)(
       turnId = turn.id;
       await native.executionFor(turn.id).launched.promise;
       await native.waitForStartup(turn.id);
-      const pkg = native.workerControlGateway.authenticatePackageToken(
+      const pkg = await native.workerControlGateway.authenticatePackageToken(
         `Bearer ${native.executor.capabilityToken}`,
         { tokenFamily: 'capability' }
       );

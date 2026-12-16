@@ -66,7 +66,13 @@ vi.mock('node:worker_threads', async (load) => {
     ...native,
     Worker: class extends native.Worker {
       constructor(filename: string | URL, options?: WorkerOptions) {
-        const bundleUrl = options?.eval ? undefined : String(filename);
+        const rawUrl = options?.eval ? undefined : String(filename);
+        const isReadWorker = rawUrl !== undefined && rawUrl.includes('core-write-c2a-read-worker');
+        if (isReadWorker) {
+          super(filename, options);
+          return;
+        }
+        const bundleUrl = rawUrl;
         let bundle: typeof schemaBoundary.bundle;
         // V8's generator root count includes creation and resumptions. Count the original
         // owner body once on first advancement; retain V8 coverage for exact script identity.
@@ -133,9 +139,12 @@ vi.mock('node:worker_threads', async (load) => {
           parentPort.on=function(event,listener) {
             if(event!=='message') return on.call(this,event,listener);
             return on.call(this,event,function(value,...args) {
-              if(value && value.operation==='schema-application') {
+              const command = value && value.kind==='core-write-command' && value.command
+                ? { ...value.command, id: value.id }
+                : value;
+              if(command && command.operation==='schema-application') {
                 if(activeProof) throw new Error('Overlapping native coverage requests.');
-                activeProof={id:value.id,database:value.database,entries:0};
+                activeProof={id:command.id,database:command.database,entries:0};
                 let started=false;
                 inspector.post('Profiler.startPreciseCoverage',{callCount:true,detailed:false},error=>{
                   if(error) throw error;
@@ -148,8 +157,9 @@ vi.mock('node:worker_threads', async (load) => {
           };
           let forecast;
           parentPort.postMessage=function(value,...args) {
-            if(activeProof && value && value.id===activeProof.id &&
-                (value.status==='ok' || value.status==='error')) {
+            const reply = value && value.kind==='core-write-reply' && value.reply ? value.reply : value;
+            if(activeProof && reply && reply.id===activeProof.id &&
+                (reply.status==='ok' || reply.status==='error')) {
               const owned=activeProof;
               activeProof=undefined;
               let measured=false;
@@ -195,8 +205,17 @@ vi.mock('node:worker_threads', async (load) => {
               });
               if(!stopped) throw new Error('Native coverage stop did not complete synchronously.');
             }
-            if(value && value.status==='physical-forecast' && value.files.some(
-              file=>file.path.includes('/knowledge/schema/history/'))) forecast=value;
+            const forecastSlot =
+              value &&
+              value.kind==='core-write-original-slot' &&
+              value.message &&
+              value.message.slotKind==='forecast'
+                ? value.message
+                : value && value.status==='physical-forecast'
+                  ? value
+                  : undefined;
+            if(forecastSlot && Array.isArray(forecastSlot.files) && forecastSlot.files.some(
+              file=>file.path.includes('/knowledge/schema/history/'))) forecast=forecastSlot;
             return post(value,...args);
           };
           const exec=Database.prototype.exec;
@@ -253,12 +272,29 @@ vi.mock('node:worker_threads', async (load) => {
               // This observation is not a protocol reply and must not reach the production client.
               return true;
             }
+            const slot =
+              row.kind === 'core-write-original-slot' &&
+              row.message !== null &&
+              typeof row.message === 'object'
+                ? (row.message as Record<string, unknown>)
+                : undefined;
+            const reply =
+              row.kind === 'core-write-reply' && row.reply && typeof row.reply === 'object'
+                ? (row.reply as Record<string, unknown>)
+                : slot?.slotKind === 'forecast'
+                  ? {
+                      status: 'physical-forecast',
+                      id: slot.id,
+                      database: slot.database,
+                      files: slot.files,
+                    }
+                  : row;
             if (
-              row.database === schemaBoundary.database &&
-              schemaBoundary.requests.includes(row.id as number) &&
-              row.status === 'physical-forecast'
+              reply.database === schemaBoundary.database &&
+              schemaBoundary.requests.includes(reply.id as number) &&
+              reply.status === 'physical-forecast'
             ) {
-              schemaBoundary.forecasts.push(row.id as number);
+              schemaBoundary.forecasts.push(reply.id as number);
               schemaBoundary.events.push('forecast');
               if (schemaBoundary.beforeForecast) {
                 try {
@@ -269,14 +305,37 @@ vi.mock('node:worker_threads', async (load) => {
                 }
               }
             }
-            if (row.status === 'ok' && schemaBoundary.requests.includes(row.id as number))
+            if (reply.status === 'ok' && schemaBoundary.requests.includes(reply.id as number))
               schemaBoundary.events.push('ack');
           }
           return emit(event, ...args);
         }) as native.Worker['emit'];
         const postMessage = this.postMessage.bind(this);
         this.postMessage = ((...args: Parameters<native.Worker['postMessage']>) => {
-          const row = args[0] as Record<string, unknown> | null;
+          const raw = args[0] as Record<string, unknown> | null;
+          const slot =
+            raw !== null &&
+            typeof raw === 'object' &&
+            raw.kind === 'core-write-original-slot' &&
+            raw.message !== null &&
+            typeof raw.message === 'object'
+              ? (raw.message as Record<string, unknown>)
+              : undefined;
+          const row =
+            raw !== null &&
+            typeof raw === 'object' &&
+            raw.kind === 'core-write-command' &&
+            raw.command &&
+            typeof raw.command === 'object'
+              ? { ...(raw.command as Record<string, unknown>), id: raw.id }
+              : slot?.slotKind === 'forecast-decision'
+                ? {
+                    id: slot.id,
+                    database: slot.database,
+                    operation: 'physical-forecast',
+                    decision: slot.decision,
+                  }
+                : raw;
           if (row !== null && typeof row === 'object' && row.database === schemaBoundary.database) {
             if (row.operation === 'schema-application') {
               schemaBoundary.bundle = bundle;
