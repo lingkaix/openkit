@@ -403,8 +403,14 @@ export function createRealBackedModeledNanoHostExchange(
     }
   };
 
-  /** Simulated Host posting one full-snapshot inventory into the real Core exchange. */
-  const reportHostStatus = async (targetId: string, status: HostObjectStatus): Promise<void> => {
+  /**
+   * Simulated Host posting one full-snapshot inventory into the real Core exchange.
+   * A null status is a plain poll: the Host reports only objects Core has already sent.
+   */
+  const reportHostStatus = async (
+    targetId: string,
+    status: HostObjectStatus | null
+  ): Promise<HostDesiredSet> => {
     await seedHostInventory(targetId);
     // Take the applied reply and the objects it left in one synchronous read. The Host
     // reports exactly these objects: it omits only objects Core never sent (contact 0)
@@ -422,7 +428,7 @@ export function createRealBackedModeledNanoHostExchange(
       const stored = await realExchange.readDesiredObject(targetId, id);
       byId.set(id, stored?.lastStatus ?? { id, kind, phase: 'queued', waitsFor: [] });
     }
-    byId.set(status.id, status);
+    if (status !== null) byId.set(status.id, status);
     let seq: number;
     if (shared && coreDb) {
       seq = readNextSharedSyncSeq(coreDb, targetId, activePhysicalEpoch, connectionGeneration);
@@ -447,6 +453,7 @@ export function createRealBackedModeledNanoHostExchange(
       Buffer.from(JSON.stringify(inventory))
     );
     applySyncReply(targetId, reply);
+    return reply;
   };
 
   const gateOptional = async (request: {
@@ -621,6 +628,14 @@ export function createRealBackedModeledNanoHostExchange(
           ...(request.targetId ? { targetId: request.targetId } : {}),
         });
         admittedTargetId = admitted.targetId;
+        const polled = await reportHostStatus(admittedTargetId, null);
+        if (
+          !polled.objects.some(
+            (object) => object.id === parsedSpec.data.incarnationId && object.want === 'run'
+          )
+        ) {
+          throw new Error('Modeled Host polled before Core sent Run.');
+        }
       }
       const rawSpec = request.spec as Record<string, unknown>;
       const consume = trackConsume(request.consumeResult);

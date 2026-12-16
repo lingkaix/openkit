@@ -12,13 +12,8 @@ import { ProviderRegistry } from '../providers/registry.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import type * as harnessRecords from '../runtime/nanohost-harness.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
 import * as productOwners from '../runtime/product-turn-start.js';
-import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-bindings.js';
-import {
-  currentAdmittedTestNanoHostOwner,
-  readAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { currentAdmittedTestNanoHostOwner } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -41,6 +36,10 @@ import {
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
+import {
+  readSandboxPollContextEvidence,
+  readTurnParticipantEvidence,
+} from './test-support/desired-settle-witness-orders.fixture.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
 
 vi.mock('node:worker_threads', async (load) => {
@@ -241,23 +240,7 @@ describe('desired-settle S6 bridge order', () => {
         }),
       ]);
       const atJoin = cut();
-      const members = readAdmittedTestNanoHost(
-        coreDb,
-        (sqlite) =>
-          sqlite
-            .prepare(
-              `SELECT participant_id AS id, state, run_occurrence_id AS run,
-        sandbox_incarnation AS incarnation, original_launch_ref AS launch
-        FROM sandbox_participants WHERE turn_id=? ORDER BY participant_id`
-            )
-            .all(turnId) as {
-            id: string;
-            state: string;
-            run: string;
-            incarnation: string;
-            launch: string;
-          }[]
-      );
+      const members = readTurnParticipantEvidence(coreDb, turnId);
       expect(members).toMatchObject([{ state: 'claimed', launch: command.operationId }]);
       const [claim] = members;
       expect.soft(atJoin).toMatchObject({
@@ -266,24 +249,10 @@ describe('desired-settle S6 bridge order', () => {
         agent: { state: 'Active', active_turn_id: turnId },
       });
       if (atJoin.turn.status === 'Queued') {
-        const { sandbox, target, storage } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const sandbox = sqlite
-            .prepare(`SELECT runtime_target_id AS targetId, sandbox_binding_ref AS binding,
-            sandbox_integration_binding_ref AS integration FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
-            .get(claim!.incarnation) as {
-            targetId: string;
-            binding: string;
-            integration: string;
-          };
-          return {
-            sandbox,
-            target: getNanoHostRuntimeTarget({ sqlite }, sandbox.targetId),
-            storage: getWorkerStorageBindingForSandbox(
-              { sqlite },
-              { sandboxBindingRef: sandbox.binding }
-            ),
-          };
-        });
+        const { sandbox, target, storage } = readSandboxPollContextEvidence(
+          coreDb,
+          claim!.incarnation
+        );
         if (!target?.physicalEpoch || !storage)
           throw new Error('Missing original Host or Volume readback.');
         const pollPeer = currentPeer().client;

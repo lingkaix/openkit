@@ -84,23 +84,29 @@ async function privateLoginDispatchFixture(
   if (options.withNativeStorage) registerNanoHostSessionEffectRoutes({ app, dispatch });
   const listener = getRequestListener(app.fetch);
   let physicalConnection: object | undefined;
+  let nextGeneration = 1;
+  const admittedConnections = new WeakSet<object>();
   const server = createHttp2Server((request, response) => {
-    if (!physicalConnection) {
-      physicalConnection = readNanoHostPhysicalConnectionContext(request);
-      if (!physicalConnection) throw new Error('Native fixture H2 identity is missing.');
+    const connection = readNanoHostPhysicalConnectionContext(request);
+    if (!connection) throw new Error('Native fixture H2 identity is missing.');
+    if (!admittedConnections.has(connection)) {
+      admittedConnections.add(connection);
+      physicalConnection = connection;
       authority.admit({
-        connectionGeneration: 1,
+        connectionGeneration: nextGeneration,
         identityId: target.identityId,
-        physicalConnection,
+        physicalConnection: connection,
       });
     }
     void listener(request, response);
   });
   let client: ReturnType<typeof connectHttp2> | undefined;
+  const clients: ReturnType<typeof connectHttp2>[] = [];
   let closing: Promise<void> | undefined;
   const close = () => {
     closing ??= (async () => {
-      client?.destroy();
+      for (const session of clients.splice(0)) session.destroy();
+      client = undefined;
       try {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       } finally {
@@ -120,6 +126,7 @@ async function privateLoginDispatchFixture(
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Missing H2 fixture address.');
     client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    clients.push(client);
     const post = async (
       path: string,
       body: string,
@@ -175,6 +182,20 @@ async function privateLoginDispatchFixture(
       },
       post,
       target,
+      reconnect: async () => {
+        const previous = physicalConnection;
+        const previousClient = client;
+        const allocated = await allocateDispatchTarget(nanoHost, {
+          ...target,
+          observedAt: new Date().toISOString(),
+        });
+        nextGeneration = allocated.connectionGeneration;
+        if (previous) await authority.closePhysicalConnection(previous);
+        previousClient?.destroy();
+        client = connectHttp2(`http://127.0.0.1:${address.port}`);
+        clients.push(client);
+        return allocated.connectionGeneration;
+      },
       advanceGeneration: () =>
         allocateDispatchTarget(nanoHost, {
           ...target,
@@ -248,17 +269,21 @@ describe('authoritative NanoHost session dispatch', () => {
     try {
       const path = '/api/nanohost/transport/session/readiness';
       const storeId = 'b'.repeat(64);
-      // The fixture setup consumed hostSequence 1 on this connection: its replay is stale.
-      const stale = await f.post(path, JSON.stringify(testNanoHostReadiness(f.epoch, 1, storeId)));
-      expect(stale[':status']).toBe(409);
-      expect(stale.body).toContain('hostSequence is stale');
-      // The next sequence with a missing liveMounts inventory is refused before consumption.
+      // W1 rule [A-F7] allows at most one Ready claim per physical connection; reconnect on a fresh
+      // allocated generation to test inventory validation and stale hostSequence against sequence 1.
+      await f.reconnect();
+      // The next sequence with a missing liveMounts inventory is refused before Ready claim or consumption.
       const incompleteBody = testNanoHostReadiness(f.epoch, 2, storeId) as Record<string, unknown>;
       delete incompleteBody.liveMounts;
       const incomplete = await f.post(path, JSON.stringify(incompleteBody));
       expect(incomplete[':status']).toBe(409);
       expect(incomplete.body).toContain('inventories');
-      // Neither refusal consumed sequence 2: the complete readiness at the same sequence is accepted.
+      // The fixture setup consumed hostSequence 1 on generation 1: replaying it on generation 2 is stale.
+      const stale = await f.post(path, JSON.stringify(testNanoHostReadiness(f.epoch, 1, storeId)));
+      expect(stale[':status']).toBe(409);
+      expect(stale.body).toContain('hostSequence is stale');
+      // Neither refusal consumed sequence 2: a fresh connection's complete readiness at sequence 2 is accepted.
+      await f.reconnect();
       const complete = await f.post(
         path,
         JSON.stringify(testNanoHostReadiness(f.epoch, 2, storeId))

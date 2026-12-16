@@ -44,6 +44,7 @@ import {
   readScopedNotebookPublicationFacts,
   resolveScopedNotebookOwner,
 } from './scoped-notebook-owner.js';
+import { publishScopedNotebook } from './scoped-notebook-publication.js';
 import {
   prepareUserMemoryMaintenance,
   runUserMemoryMaintenanceCommand,
@@ -804,18 +805,38 @@ describe('User-private bounded Memory maintenance', () => {
     let current = '';
     f.run.mockImplementationOnce(async (run) => {
       const baseRevision = f.notebook().publishedRevision();
-      current = f.notebook().prepare({
-        baseRevision,
-        changes: { 'index.md': '---\nokf_version: "0.2"\n---\n# New human edit\n' },
-        metadata: {
-          summary: 'Human edit',
-          producer: { kind: 'user', id: userId },
-          authority: { kind: 'direct', instructionReference: 'human edit' },
-          sourceReferences: [],
-          changeRequest: { requestId: randomUUID(), inputDigest: commandInputHash('human edit') },
+      const published = await publishScopedNotebook(
+        {
+          coreDb: f.coreDb,
+          userDb: f.userDb,
+          actor: f.input.requestActor,
+          target: { kind: 'user' },
+          store: f.store,
+          runtimeConfigManager: f.dependencies.runtimeConfigManager,
+          inflightCommands: f.dependencies.inflightCommands,
         },
-      });
-      f.notebook().publish({ baseRevision, candidateRevision: current });
+        {
+          requestId: randomUUID(),
+          baseRevision,
+          summary: 'Human edit',
+          changes: [
+            {
+              path: 'human-edit.md',
+              content: serializeKnowledgePageFixture(
+                {
+                  title: 'Human edit',
+                  content: 'New human edit.',
+                  sourceReferences: [],
+                  createdAt: '2026-10-18T00:00:00.000Z',
+                  updatedAt: '2026-10-18T00:00:00.000Z',
+                },
+                { kind: 'user', userId }
+              ),
+            },
+          ],
+        }
+      );
+      current = published.notebookRevision;
       return original(run);
     });
     expect((await runUserMemoryMaintenanceCommand(f.dependencies, f.input)).outcome).toBe('failed');
