@@ -1332,6 +1332,45 @@ export function createNanoHostObjectExchange(
     }
     // Ruling 8 / R9: Never strand a durable waiter on a stale cache; read fresh committed state off Main.
     const initial = await readDesiredObject(targetId, objectId, signal);
+    // The Host can stay healthy while one object stops progressing. Report only closed
+    // classifications, never Host step text, IDs, dependency names or payloads.
+    let lastProgress: string | undefined;
+    let reports = 0;
+    const reportProgress = (record: StoredNanoHostDesiredObject | null) => {
+      if (reports >= 12) return;
+      try {
+        const status = committedStatusOf(record);
+        const operation = record?.spec.operation;
+        const progress = JSON.stringify({
+          event: 'nanohost.object.wait',
+          kind: record?.kind ?? 'missing',
+          operation:
+            operation === 'acquire' ||
+            operation === 'build' ||
+            operation === 'inspect' ||
+            operation === 'import' ||
+            operation === 'export' ||
+            operation === 'collect' ||
+            operation === 'purge'
+              ? operation
+              : undefined,
+          want: record?.want,
+          contact: record?.contactLevel,
+          phase: status?.phase ?? 'unobserved',
+          receiptIndex: status?.phase === 'queued' && status.waitsFor.includes('receipt_index'),
+          bridgeOpen: status?.phase === 'attempting' && status.step === 'bridge_open',
+          handoff: record?.settlementMeta?.pendingNativeHandoff !== undefined,
+          settled: record?.settledAt != null,
+        });
+        if (lastProgress === progress) return;
+        lastProgress = progress;
+        reports++;
+        console.error(progress);
+      } catch {
+        // A diagnostic failure cannot affect admission or completion.
+      }
+    };
+    reportProgress(initial);
     const initialStatus = committedStatusOf(initial);
     if (initial && initialStatus && predicate(initialStatus, initial)) {
       return structuredClone(initialStatus);
@@ -1357,6 +1396,7 @@ export function createNanoHostObjectExchange(
       };
       const onRecord = (record: StoredNanoHostDesiredObject) => {
         if (settled) return;
+        reportProgress(record);
         const observed = committedStatusOf(record);
         if (observed && predicate(observed, record)) {
           cleanup();
