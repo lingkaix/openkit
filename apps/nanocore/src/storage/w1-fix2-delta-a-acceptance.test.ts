@@ -15,8 +15,8 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -96,23 +96,20 @@ it('DA02 identical input over a new connection replays with the original digest'
 });
 
 it('DA03 the public snapshot port refuses caller accessors without evaluating them', async () => {
-  const { f, client, owner } = await setup();
+  const { h } = await setup();
   let calls = 0;
   const read = await observe(
-    client.reader.readSnapshot({
-      commandClass: 'read',
-      databaseKey: f.database,
-      expectedOpeningGeneration: owner.openingGeneration as OpeningGeneration,
-      queryName: 'nanohost.desired-object',
-      params: {
+    h.storage.v2!.readCoreSnapshot(
+      'nanohost.desired-object',
+      {
         get targetId() {
           calls++;
           return targetId;
         },
         objectKey: 'missing',
       },
-      deadline: deadlineFromTimeoutMs(5000),
-    })
+      deadlineFromTimeoutMs(5000)
+    )
   );
   expect({ calls, served: read.ok && read.value.state === 'value' }).toEqual({
     calls: 0,
@@ -263,7 +260,7 @@ it('DA08 two late ACKs for different attempts cannot be merged after ID reuse', 
         expect(dropped.originalKey.key).toBe(id);
       } finally {
         loss.deliverLateReply();
-        await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false));
+        await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false));
         loss.disarm();
       }
     }
@@ -274,7 +271,7 @@ it('DA08 two late ACKs for different attempts cannot be merged after ID reuse', 
 });
 
 it('DA09 a permanently missing ACK leads to actual writer exit without caller intervention', async () => {
-  const { f, client } = await setup();
+  const { f } = await setup();
   const wire = f.observePosts();
   const id = 'no-late-ack';
   const loss = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(id)));
@@ -285,7 +282,7 @@ it('DA09 a permanently missing ACK leads to actual writer exit without caller in
     await vi.waitFor(() => expect(wire.writer(id).threadId).toBe(-1), { timeout: 3000 });
   } finally {
     loss.deliverLateReply();
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     loss.disarm();
@@ -373,7 +370,7 @@ it('DA11 a fresh writer lifetime cannot reuse an unrelated SQL receipt from the 
 
 it('DA12 a committed boot audit with lost reply cannot read back as proved absent', async () => {
   const context = await setup();
-  const { client, h } = context;
+  const { h } = context;
   const cmd = auditCommand(context);
   const kill = arm((s) =>
     s.armKillAfterCommitBeforeReply({
@@ -387,8 +384,8 @@ it('DA12 a committed boot audit with lost reply cannot read back as proved absen
     const ended = await within(kill.killed);
     expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
     const inputDigest = cmd.digest();
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     const count = h.core.sqlite
@@ -396,7 +393,7 @@ it('DA12 a committed boot audit with lost reply cannot read back as proved absen
       .pluck()
       .get(cmd.originalKey.key);
     expect(count).toBe(1);
-    const read = await client.reconciler.readbackByOriginalKey({
+    const read = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: cmd.databaseKey,
       originalKey: cmd.originalKey,
       inputDigest,
@@ -409,7 +406,7 @@ it('DA12 a committed boot audit with lost reply cannot read back as proved absen
 });
 
 it('DA13 an open execution does not prove a different receipt and digest committed', async () => {
-  const { client, f, h } = await setup();
+  const { f, h } = await setup();
   h.core.sqlite
     .prepare(`INSERT INTO control_executions
     (id, schema_version, owner_json, work_id, definition_version, input_fingerprint,
@@ -422,11 +419,11 @@ it('DA13 an open execution does not prove a different receipt and digest committ
     const pending = f.submit('trigger-exit');
     const ended = await within(kill.killed);
     expect(await pending).toMatchObject({ ok: false });
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
-    const read = await client.reconciler.readbackByOriginalKey({
+    const read = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: { kind: 'receipt', scope: f.database, key: 'existing' },
       inputDigest: 'f'.repeat(64),
@@ -610,11 +607,11 @@ it('DA18 receipt readback must compare the entire original key even across colon
     const ended = await within(kill.killed);
     expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
     if (!digest) throw new Error('Missing original SQL post');
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
-    const read = await client.reconciler.readbackByOriginalKey({
+    const read = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: { kind: 'receipt', scope: 'project', key: 'a:b' },
       inputDigest: digest,
@@ -627,21 +624,28 @@ it('DA18 receipt readback must compare the entire original key even across colon
 });
 
 it('DA19 one writer exit is not proof that its replacement has ended', async () => {
-  const { client, f } = await setup();
+  const { h, f } = await setup();
   const kill = arm((s) => s.armKillAfterCommitBeforeReply(f.target('prior-exit')));
   const wire = f.observePosts();
   try {
     const lost = f.submit('prior-exit');
     const ended = await within(kill.killed);
     await lost;
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
-    const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('new-writer')));
+    // A-3: a replacement writer starts without Ready connections; register a fresh physical connection.
+    const replacement = journal(h, randomUUID());
+    h.storage.publicationBarrier?.registerActiveConnection(
+      replacement.admission('session').options.expectedTenure
+    );
+    const pause = arm((s) =>
+      s.pauseWorkerAt('before-deciding-cas', replacement.target('new-writer'))
+    );
     const controller = new AbortController();
     const verify = watchDecision(f.database, 'core-journal');
-    const current = f.submit('new-writer', controller.signal);
+    const current = replacement.submit('new-writer', controller.signal);
     try {
       const reached = await within(pause.reached);
       expect(reached.decisionWord.state).toBe('OPEN');
@@ -773,7 +777,7 @@ it('DA21 Vault admission cannot invoke caller code after entry', async () => {
 });
 
 it('DA22 a missing input digest cannot certify a lost write after writer exit', async () => {
-  const { client, f } = await setup();
+  const { f } = await setup();
   const wire = f.observePosts();
   const key = 'no-digest';
   const kill = arm((s) => s.armKillAfterCommitBeforeReply(f.target(key)));
@@ -781,8 +785,8 @@ it('DA22 a missing input digest cannot certify a lost write after writer exit', 
     const pending = f.submit(key);
     const ended = await within(kill.killed);
     expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     expect(await wire.readback(key)).toMatchObject({ kind: 'committed' });
