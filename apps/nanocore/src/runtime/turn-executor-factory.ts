@@ -47,6 +47,7 @@ import { OperationError } from '../operation-error.js';
 
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { SchedulerAdmissionTransitionError } from '../storage/control-store-admission-codecs.js';
 import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
@@ -7801,7 +7802,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       hash,
       input.attemptId,
     ]);
-    return evidence && commandInputHash(input) === hash ? { ...input, ...evidence } : null;
+    if (!evidence || commandInputHash(input) !== hash) return null;
+    if ('admissionRefusal' in evidence)
+      throw new SchedulerAdmissionTransitionError(
+        'Native inspection requires the original scheduler admission.',
+        evidence.admissionRefusal
+      );
+    return { ...input, ...evidence };
   }
 
   /** Cancels only the same revoked attempt; late native acceptance cannot reopen it. */

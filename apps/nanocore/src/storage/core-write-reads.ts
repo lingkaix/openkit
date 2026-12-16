@@ -180,6 +180,7 @@ import {
 import {
   findSchedulerAdmissionForTurn,
   requireSchedulerExecutionAttemptAdmissionContext,
+  SchedulerAdmissionTransitionError,
 } from '../scheduler-records.js';
 import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
 import { commandInputHash } from './control-store-input.js';
@@ -3454,7 +3455,13 @@ export const pairedQueries = {
     correlationHash: string,
     attemptId: string
   ) => {
-    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    let attempt: SchedulerExecutionAttemptRecord;
+    try {
+      attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    } catch (error) {
+      if (!(error instanceof SchedulerAdmissionTransitionError)) throw error;
+      return { admissionRefusal: error.reason } as const;
+    }
     if (
       attempt.backendId !== backendId ||
       commandInputHash(schedulerExecutionCorrelation(attempt)) !== correlationHash
