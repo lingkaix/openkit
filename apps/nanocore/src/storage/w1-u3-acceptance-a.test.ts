@@ -21,8 +21,8 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -30,6 +30,7 @@ import {
   arm,
   journal,
   observe,
+  observeAcknowledgedNativeFrames,
   watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
@@ -55,7 +56,7 @@ function observeEntries() {
 async function setup() {
   const h = await host();
   const client = getControlStoreWorkerClient();
-  const f = journal(h, randomUUID());
+  const f = journal(h, h.readiness.connectionId);
   await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   const owner = h.storage.v2?.coreOpening;
   if (!owner) throw new Error('Core opening is not admitted.');
@@ -63,28 +64,30 @@ async function setup() {
 }
 
 it('RA01 snapshot entry refuses a request class with an accessor before reading it', async () => {
-  const { f, client, owner } = await setup();
+  const { h } = await setup();
   let calls = 0;
-  class Request {
-    readonly commandClass = 'read' as const;
-    get databaseKey() {
+  class Params {
+    get targetId() {
       calls++;
-      return f.database;
+      return targetId;
     }
-    readonly expectedOpeningGeneration = owner.openingGeneration as OpeningGeneration;
-    readonly queryName = 'nanohost.desired-object' as const;
-    readonly params = { targetId, objectKey: 'missing' };
-    readonly deadline = deadlineFromTimeoutMs(5000);
+    readonly objectKey = 'missing';
   }
-  await observe(client.reader.readSnapshot(new Request()));
+  await observe(
+    h.storage.v2!.readCoreSnapshot(
+      'nanohost.desired-object',
+      new Params(),
+      deadlineFromTimeoutMs(5000)
+    )
+  );
   expect(calls).toBe(0);
 });
 
 it('RA02 readback never evaluates caller getters on the evidence request', async () => {
-  const { f, client } = await setup();
+  const { f } = await setup();
   let calls = 0;
   await observe(
-    client.reconciler.readbackByOriginalKey({
+    getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: f.target('evidence').originalKey,
       get inputDigest() {
@@ -148,7 +151,7 @@ async function sqlSetup(large = false) {
 
 // SUP-W1-RECEIPT-WRITERS-1214: even a proved absence at Main cannot authorize an effect.
 it('the worker rechecks idempotency_requests after a competing commit overtakes Main’s absent read', async () => {
-  const { client, f, h, originalKey, posts, count, insert } = await sqlSetup();
+  const { f, h, originalKey, posts, count, insert } = await sqlSetup();
   const databaseKey = f.database;
   const receipts = () =>
     h.core.sqlite
@@ -178,7 +181,7 @@ it('the worker rechecks idempotency_requests after a competing commit overtakes 
   await verify(post.attemptId);
   const inputDigest = post.inputDigest;
   const read = () =>
-    client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
+    getCoreWriteTestSeams().readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
   const resume = Promise.withResolvers<void>();
   const absent = read();
   const retry = (async () => {
@@ -282,7 +285,7 @@ it('the worker rechecks lifecycle_original_commits after a competing commit over
   await verify(post.attemptId);
   const inputDigest = post.inputDigest;
   const read = () =>
-    client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
+    getCoreWriteTestSeams().readbackByOriginalKey({ databaseKey, originalKey, inputDigest });
   const bound = await client.bindAdmittedNanoHostOwnerV2({
     dataRoot: h.core.dataRoot,
     publicationBarrier: createTargetPublicationBarrier({
@@ -324,7 +327,7 @@ it('the worker rechecks lifecycle_original_commits after a competing commit over
   expect(effects()).toEqual([0]);
   expect(receipts()).toEqual([committedDigest]);
   expect(
-    await client.reconciler.readbackByOriginalKey({
+    await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey,
       originalKey,
       inputDigest: committedDigest,
@@ -343,7 +346,7 @@ it('RA06 an exact replay has its own outcome and does not claim a new product wr
 });
 
 it('a lost SQL ACK replays the same original key without another insert', async () => {
-  const { client, f, originalKey, insert, count, posts } = await sqlSetup();
+  const { f, originalKey, insert, count, posts } = await sqlSetup();
   const kill = arm((s) =>
     s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'write', originalKey })
   );
@@ -352,8 +355,8 @@ it('a lost SQL ACK replays the same original key without another insert', async 
     const ended = await within(kill.killed);
     kill.disarm();
     expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     expect(count()).toBe(1);
@@ -392,8 +395,8 @@ it('a keyless SQL write with a lost ACK stays unknown after COMMITTED', async ()
     const ended = await within(kill.killed);
     kill.disarm();
     expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     expect(count()).toBe(1);
@@ -405,7 +408,7 @@ it('a keyless SQL write with a lost ACK stays unknown after COMMITTED', async ()
     const { originalKey, inputDigest } = posts[0]!;
     expect(originalKey).toEqual(ended.originalKey);
     expect(
-      await client.reconciler.readbackByOriginalKey({
+      await getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: f.database,
         originalKey,
         inputDigest,
@@ -612,11 +615,11 @@ async function allocationData(core: Awaited<ReturnType<typeof host>>['core']) {
 }
 
 it('RA15 concurrent retries of one Turn Sandbox allocation have one receipt digest', async () => {
-  const { f, h, client } = await setup();
+  const { f, h } = await setup();
   const { spec, sandboxId, step } = await allocationData(h.core);
   const wire = observeEntries();
   const resume = await f.pause();
-  const journalEntry = vi.spyOn(client, 'coreJournal');
+  const journalEntry = vi.spyOn(h.storage.v2!.client, 'coreJournalClassified');
   const submit = () => observe(h.exchange.admitSandboxObject({ spec }));
   const first = submit();
   let second: ReturnType<typeof submit>;
@@ -784,6 +787,7 @@ it('RA05 a revoked waiting backup barrier cannot acquire a hold on release', asy
 
 it('RA12 a command minted by a retired client cannot run on a later opening with a reused generation', async () => {
   const { h, f } = await setup();
+  const frames = observeAcknowledgedNativeFrames();
   const start = async () => {
     await shutdownControlStoreWorkerClient();
     const c = getControlStoreWorkerClient();
@@ -791,7 +795,9 @@ it('RA12 a command minted by a retired client cannot run on a later opening with
     return c;
   };
   const old = await start();
-  const owner = old.getOpeningRef(f.database)!;
+  const initialOpens = frames.acknowledgedOpens(f.database);
+  const ownerGeneration = initialOpens.at(-1)?.openingGeneration;
+  if (typeof ownerGeneration !== 'number') throw new Error('Opening generation unavailable');
   // PriorCommand rules out shipping a frozen command to another client.
   // Retain the original public operation with its original receiver instead.
   const write = old.write.bind(
@@ -803,7 +809,10 @@ it('RA12 a command minted by a retired client cannot run on a later opening with
   );
   const current = await start();
   expect(current).not.toBe(old);
-  expect(current.getOpeningRef(f.database)?.openingGeneration).toBe(owner.openingGeneration);
+  const reopenedOpens = frames.acknowledgedOpens(f.database);
+  expect(
+    reopenedOpens.length > initialOpens.length ? reopenedOpens.at(-1)?.openingGeneration : undefined
+  ).toBe(ownerGeneration);
   const result = await observe(write());
   const rows = h.core.sqlite
     .prepare("SELECT count(*) FROM sqlite_schema WHERE name='stale_owner'")
@@ -894,6 +903,7 @@ it('RA21 a root waiter cannot prevent a capture on a different database', async 
 
 it('RA23 revoking a close during drain leaves the original opening usable', async () => {
   const { client, f, owner } = await setup();
+  const frames = observeAcknowledgedNativeFrames();
   const caller = new AbortController();
   const pending = observe(
     client.close(f.database, undefined, undefined, { signal: caller.signal })
@@ -906,7 +916,7 @@ it('RA23 revoking a close during drain leaves the original opening usable', asyn
   expect({
     ok: result.ok,
     followup: followup.ok,
-    original: client.getOpeningRef(f.database)?.openingGeneration,
+    original: frames.liveGeneration(f.database, owner.openingGeneration),
   }).toEqual({ ok: false, followup: true, original: owner.openingGeneration });
 }, 15000);
 
@@ -969,8 +979,8 @@ it('RA08 maintenance cannot discard a receipt whose original ACK was lost', asyn
     expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
     expect(posts()).toHaveLength(1);
     const cmd = posts()[0]!;
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     expect(count()).toBe(1);
@@ -993,7 +1003,7 @@ it('RA08 maintenance cannot discard a receipt whose original ACK was lost', asyn
       scope: { coreId: 'server' },
       referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
     });
-    const evidence = await client.reconciler.readbackByOriginalKey({
+    const evidence = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: cmd.originalKey,
       inputDigest: cmd.inputDigest,
@@ -1039,11 +1049,11 @@ it('RA09 a maintenance-pruned acknowledged SQL write is not proof of non-commit'
     const pending = f.submit('later');
     const ended = await within(kill.killed);
     await pending;
-    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
-    const evidence = await client.reconciler.readbackByOriginalKey({
+    const evidence = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: cmd.originalKey,
       inputDigest: cmd.inputDigest,
@@ -1059,7 +1069,7 @@ it('RA09 a maintenance-pruned acknowledged SQL write is not proof of non-commit'
 });
 
 it('RA22 a committed receipt answers readback while the original caller still needs its own ACK', async () => {
-  const { f, client } = await setup();
+  const { f } = await setup();
   const wire = f.observePosts();
   const id = 'before-deadline';
   const loss = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(id)));
@@ -1075,7 +1085,7 @@ it('RA22 a committed receipt answers readback while the original caller still ne
     const dropped = await within(loss.dropped);
     expect(await Promise.race([pending, delay(20, 'waiting')])).toBe('waiting');
     expect(wire.posted(id)).toHaveLength(1);
-    const evidence = await client.reconciler.readbackByOriginalKey({
+    const evidence = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey: f.target(id).originalKey,
       inputDigest: wire.posted(id)[0]!.inputDigest,
@@ -1124,7 +1134,7 @@ it('receipt/readback matrix uses the original attempt, receipt and connection te
     expect(other).not.toBe(inputDigest);
     const kinds = [];
     for (const digest of [inputDigest, other]) {
-      const evidence = await client.reconciler.readbackByOriginalKey({
+      const evidence = await getCoreWriteTestSeams().readbackByOriginalKey({
         databaseKey: f.database,
         originalKey,
         inputDigest: digest,
@@ -1225,8 +1235,8 @@ it('receipt/readback matrix uses the original attempt, receipt and connection te
   try {
     const { hostIncarnation } = await within(kill.killed);
     await within(ending);
-    await client.reconciler.awaitWorkerExit(hostIncarnation);
-    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+    await getCoreWriteTestSeams().awaitWorkerExit(hostIncarnation);
+    await vi.waitFor(() => expect(getCoreWriteTestSeams().isHostIsolated(0)).toBe(false), {
       timeout: 5000,
     });
     await check(saved, false, committed);

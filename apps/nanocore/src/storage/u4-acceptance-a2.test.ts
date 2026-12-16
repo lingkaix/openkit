@@ -24,7 +24,10 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import type { CommandFinalAck } from './core-write-decision-word.js';
-import { deriveDesiredObjectOriginalKey } from './core-write-operation-table.js';
+import {
+  deriveDesiredObjectOriginalKey,
+  formatCloseOccurrenceKey,
+} from './core-write-operation-table.js';
 import { readbackNanoHostNativeByOriginalKey } from './core-write-readback-worker.js';
 import { armFrozenPayloadRetention, isFrozenPayloadRetained } from './core-write-test-points.js';
 import { getCoreWriteTestSeams } from './core-write-test-seams.js';
@@ -34,6 +37,7 @@ import {
   arm,
   journal,
   observe,
+  observeAcknowledgedNativeFrames,
   whilePayloadIsLive,
   within,
 } from './core-write-witness-journal.fixture.js';
@@ -97,21 +101,49 @@ async function closeSetup() {
       db.close();
     }
   };
-  return { client, owner, originalKey, closeIdentity, inspect, publicationBarrier, f };
+  return { client, owner, originalKey, closeIdentity, inspect, publicationBarrier, f, h };
 }
 
 it('D1 revoking the session still allows its exact close to commit', async () => {
-  const { f, owner, closeIdentity, publicationBarrier, inspect } = await closeSetup();
+  const { f, owner, publicationBarrier, h } = await closeSetup();
   const expectedTenure = f.admission('closing').options.expectedTenure;
   publicationBarrier.registerActiveConnection(expectedTenure);
+  const originalOccurrenceKey = formatCloseOccurrenceKey({
+    form: 'session-close',
+    targetId: expectedTenure.targetId,
+    generation: expectedTenure.connectionGeneration,
+    id: expectedTenure.connectionId,
+  });
+  const closeIdentity = {
+    entry: 'session-close' as const,
+    originalOccurrenceKey,
+    closedGeneration: expectedTenure.connectionGeneration,
+    observedAuthorityGeneration: null,
+  };
+  publicationBarrier.revokeSessionSynchronously(expectedTenure, closeIdentity);
   const pending = owner.submitTargetClose({
     targetId,
     closeIdentity,
-    expectedTenure,
+    expectedTenure: null,
     deadline: deadlineFromTimeoutMs(5000),
   });
   expect(publicationBarrier.isOriginalConnectionCurrent(expectedTenure)).toBe(false);
   const reply = await pending;
+  const inspect = () => {
+    const db = new Database(serverStoragePath(h.core.dataRoot, 'nanohost'), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      return readbackNanoHostNativeByOriginalKey(db, {
+        kind: 'transport-occurrence',
+        scope: targetId,
+        key: originalOccurrenceKey,
+      });
+    } finally {
+      db.close();
+    }
+  };
   expect({ ok: reply.ok, durable: inspect().kind }).toEqual({ ok: true, durable: 'committed' });
 });
 
@@ -176,7 +208,9 @@ it('D4 overlapping conflicting submissions keep the committed command digest', a
 }, 12000);
 
 it('D5 direct journal releases confirmed commands while the database stays open', async () => {
-  const { f, client } = await setup();
+  const { f, client, h } = await setup();
+  const bound = h.storage.v2?.coreOpening;
+  const frames = observeAcknowledgedNativeFrames();
   const disarm = armFrozenPayloadRetention();
   try {
     async function one(key: string) {
@@ -198,7 +232,12 @@ it('D5 direct journal releases confirmed commands while the database stays open'
     }
     expect(witness.deref()).toBeUndefined();
     expect(keys.filter(isFrozenPayloadRetained)).toHaveLength(0);
-    expect(client.getOpeningRef(f.database)).toBeDefined();
+    expect(
+      bound?.databaseKey === f.database &&
+        frames.liveGeneration(f.database, bound.openingGeneration) === bound.openingGeneration
+        ? bound
+        : undefined
+    ).toBeDefined();
   } finally {
     disarm();
   }
