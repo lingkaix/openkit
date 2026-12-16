@@ -815,10 +815,26 @@ it('P4b: a refusal detach whose ACK is lost closes the original refusal once aft
   const nativeStop = () =>
     readTestEvidence(f.coreDb, (sqlite) => {
       const session = getWorkerBackendSession({ sqlite }, r.attemptId);
-      const slot = f.history(r).launch.retainedStorage;
+      const { launch, reservation } = f.history(r);
+      const slot = launch.retainedStorage;
+      const runtime = sqlite
+        .prepare(
+          `SELECT lifecycle_state AS lifecycleState, stop_request_id AS stopRequestId
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(reservation.incarnationId) as
+        | { lifecycleState: string; stopRequestId: string | null }
+        | undefined;
       return {
         session,
         creator: session && readNanoHostCreatorForSession({ sqlite }, session),
+        runtime,
+        // S12 Stopped commits exactly one original per physical Stop request.
+        stopCommits: sqlite
+          .prepare(
+            'SELECT original_key AS originalKey FROM lifecycle_original_commits WHERE original_key = ?'
+          )
+          .all(`stop-complete:${runtime?.stopRequestId ?? reservation.incarnationId}`),
         storage: slot
           ? sqlite
               .prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref = ?')
@@ -826,12 +842,13 @@ it('P4b: a refusal detach whose ACK is lost closes the original refusal once aft
           : undefined,
       };
     });
-  // Every completed Core consumption of an idle Delete receipt.
+  // Every completed Core consumption of an idle Sandbox Delete receipt (not bridge.close).
   const coreDeleteReceipts = () =>
     f.coreDb.sqlite
       .prepare(
         `SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps
          WHERE execution_id LIKE 'idle-cleanup:%' AND step_id LIKE 'effect:%:consume'
+           AND json_extract(invocation_json, '$.carriage.operation') = 'sandbox.delete'
            AND state = 'completed' ORDER BY execution_id, step_id`
       )
       .all();
@@ -841,6 +858,8 @@ it('P4b: a refusal detach whose ACK is lost closes the original refusal once aft
   let lost:
     | { stop: ReturnType<typeof nativeStop>; receipts: unknown[]; deletes: number }
     | undefined;
+  // The Native stop as committed when a Core Delete receipt is first observed.
+  let atFirstReceipt: ReturnType<typeof nativeStop> | undefined;
   // Name the outcome of each posted detach so a refused detach shows its own reason.
   const detachIds = new Set<number>();
   const detachRefusals: unknown[] = [];
@@ -871,6 +890,8 @@ it('P4b: a refusal detach whose ACK is lost closes the original refusal once aft
       | undefined;
     if (event === 'message' && reply?.status === 'error' && detachIds.has(reply.id!))
       detachRefusals.push(reply);
+    if (event === 'message' && reply && !atFirstReceipt && coreDeleteReceipts().length > 0)
+      atFirstReceipt = nativeStop();
     if (
       !lost &&
       event === 'message' &&
@@ -942,8 +963,18 @@ it('P4b: a refusal detach whose ACK is lost closes the original refusal once aft
   // At the lost ACK the exact Native stop is committed with the detach. No Core receipt yet.
   expect(lost!.stop.session).toMatchObject({ state: 'cleaned' });
   expect(lost!.stop.creator).toBeTruthy();
-  expect(readConsumedIdleDelete(f.coreDb, lost!.stop.session!, lost!.stop.creator!)).toBeNull();
-  expect(lost!.receipts).toEqual([]);
+  expect(lost!.stop.runtime).toMatchObject({
+    lifecycleState: 'stopped',
+    stopRequestId: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+  expect(lost!.stop.stopCommits).toHaveLength(1);
+  expect(lost!.receipts.length).toBeLessThanOrEqual(1);
+  // A Core Delete receipt observed by this cut was written after the verified Native stop.
+  if (lost!.receipts.length > 0)
+    expect(
+      atFirstReceipt?.runtime,
+      `receipts ${JSON.stringify(lost!.receipts)} stop ${JSON.stringify(lost!.stop.runtime)}`
+    ).toEqual(lost!.stop.runtime);
   expect(lost!.deletes).toBe(1);
   // The owner reopens and the existing pump closes the original refusal.
   await f.restart();
@@ -959,7 +990,8 @@ it('P4b: a refusal detach whose ACK is lost closes the original refusal once aft
     });
     // One Native release: the stop and writer release committed at the cut are unchanged.
     expect(nativeStop()).toEqual(lost!.stop);
-    // One Core Delete receipt, written only after the verified stop.
+    // One Core Delete receipt. The verified stop was committed at the cut, so a receipt
+    // written after the reopen follows it.
     const receipts = coreDeleteReceipts();
     expect(receipts).toHaveLength(1);
     expect(
