@@ -10,12 +10,8 @@ import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { inspectNanoHostHarnessContinuity } from '../runtime/nanohost-harness-records.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-sessions.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
-import { getWorkerStorageBinding } from '../runtime/worker-storage-bindings.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-records.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -36,6 +32,12 @@ import {
 } from './control-store-worker-client.js';
 import * as databaseOwner from './db.js';
 import { applyMigrations } from './migrate.js';
+import {
+  readBackendSessionSnapshot,
+  readHarnessContinuitySnapshot,
+  readSandboxDrainState,
+  readStorageBindingSnapshot,
+} from './test-support/workspace-capture-factory-owner.fixture.js';
 import { readTurnSandboxRun } from './turn-launch-records.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -134,9 +136,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     expect(endedTurn.status).toBe('completed');
     const endedAttempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
     expect(endedAttempt.phase).toBe('closed');
-    const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, attemptId)
-    )!;
+    const anchor = readBackendSessionSnapshot(coreDb, attemptId)!;
     expect(anchor.packageSnapshotId).toBe(admitted.pkg.snapshotId);
     db = databaseOwner.openWorkspaceDb(root, entry.workspaceId);
     const launch = readTurnSandboxRun(db.sqlite, {
@@ -149,22 +149,14 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       packageSnapshotId: anchor.packageSnapshotId,
     });
     expect(launch.retainedStorage.attachmentGeneration).toBeGreaterThan(0);
-    const binding = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerStorageBinding({ sqlite }, launch.retainedStorage)
-    )!;
+    const binding = readStorageBindingSnapshot(coreDb, launch.retainedStorage)!;
     expect(binding.currentSandboxBindingRef).toBeTruthy();
     expect(
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        inspectNanoHostHarnessContinuity(
-          coreDb,
-          {
-            launchId,
-            threadId: entry.threadId,
-            workspaceId: entry.workspaceId,
-          },
-          { sqlite }
-        )
-      )
+      readHarnessContinuitySnapshot(coreDb, {
+        launchId,
+        threadId: entry.threadId,
+        workspaceId: entry.workspaceId,
+      })
     ).not.toBeNull();
 
     // Publish a separate, incompatible successor through the ordinary Scheduler entry.
@@ -287,13 +279,9 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
         candidateDigest: null,
       },
     });
-    expect(
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite
-          .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
-          .get(binding.currentSandboxBindingRef)
-      )
-    ).toEqual({ drain_state: 'draining' });
+    expect(readSandboxDrainState(coreDb, binding.currentSandboxBindingRef)).toEqual({
+      drain_state: 'draining',
+    });
     expect(store.getTurnById(entry.turnId)).toEqual(endedTurn);
     expect(requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(endedAttempt);
     queryOnly.mockRestore();
