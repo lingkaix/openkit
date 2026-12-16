@@ -417,13 +417,25 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
 });
 
 it('A15 empty capture read is independent of an in-flight Core writer', async () => {
-  const { f, h } = await setup();
+  const { client, f, h } = await setup();
   const read = () =>
     h.storage.owner.verifyCaptureAtGate({ sandboxBindingRef: 'no-resident-or-hint' });
   // The capture read keeps its 1800 ms read deadline, with and without an in-flight writer.
   expect(await within(read(), 1800)).toEqual([]);
-  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('hold')));
-  const pending = f.submit('hold');
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: 'hold' };
+  const pause = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', {
+      databaseKey: f.database,
+      operation: 'write',
+      originalKey,
+    })
+  );
+  const pending = client.write(
+    f.database,
+    [{ mode: 'get', sql: 'SELECT 1 AS n', parameters: [] }],
+    undefined,
+    { originalKey, deadline: deadlineFromTimeoutMs(5000) }
+  );
   try {
     await within(pause.reached);
     expect(await within(read(), 1800)).toEqual([]);
