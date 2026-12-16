@@ -26,6 +26,7 @@ import { nativeProductScope } from './workspace-file-records.js';
 
 const transport = vi.hoisted(() => ({
   workers: [] as NativeWorker[],
+  goalPosts: 0,
   hold: undefined as
     | {
         operation: string;
@@ -44,6 +45,16 @@ vi.mock('node:worker_threads', async (load) => {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
         super(filename, options);
         transport.workers.push(this);
+      }
+
+      override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
+        const frame = args[0] as
+          | { kind?: string; operation?: string; command?: { operation?: string } }
+          | undefined;
+        const op =
+          frame?.kind === 'core-write-command' ? frame.command?.operation : frame?.operation;
+        if (op === 'goal') transport.goalPosts += 1;
+        super.postMessage(...args);
       }
 
       override emit(event: string | symbol, ...args: unknown[]): boolean {
@@ -316,6 +327,7 @@ describe('registered native producer lifetime during shutdown', () => {
 
   it('retains unknown after a committed Goal loses its actual Worker acknowledgement', async () => {
     const f = await fixture();
+    transport.goalPosts = 0;
     const gate = holdReply('goal');
     const admitted = startGoalProducer(f);
     await gate.reached;
@@ -335,8 +347,9 @@ describe('registered native producer lifetime during shutdown', () => {
       error: { code: 'unavailable', commit: 'unknown' },
     });
     await f.client.shutdown();
-    // W1 R6 spawns at most one reattach worker on unexpected exit without replaying the lost Goal.
-    expect(transport.workers.length).toBeLessThanOrEqual(workersBeforeLoss + 1);
+    // W1 R6 spawns exactly one reattach worker on unexpected exit without replaying the lost Goal.
+    expect(transport.workers).toHaveLength(workersBeforeLoss + 1);
+    expect(transport.goalPosts).toBe(1);
     expect(f.db.sqlite.prepare('SELECT request_id FROM idempotency_requests').all()).toEqual([
       { request_id: admitted.requestId },
     ]);

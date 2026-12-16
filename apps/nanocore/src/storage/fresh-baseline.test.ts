@@ -1,10 +1,13 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { WorkerOptions } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
@@ -18,6 +21,67 @@ import {
 } from './db.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { SECURITY_TRIGGER_OWNER } from './security-trigger-port.js';
+
+const serverReadObservations = vi.hoisted(
+  () => [] as Array<{ path: string; readonly: boolean; queryOnly: number }>
+);
+
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  return {
+    ...actual,
+    Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: WorkerOptions) {
+        const name = String(filename);
+        if (name.includes('core-write-c2a-read-worker')) {
+          const require = createRequire(import.meta.url);
+          const entry = name.startsWith('file:') ? name : pathToFileURL(name).href;
+          const prelude = `
+            const { parentPort, workerData } = require('node:worker_threads');
+            const Database = require(workerData.databaseModule);
+            const nativePrepare = Database.prototype.prepare;
+            Database.prototype.prepare = function(...args) {
+              if (this.name && this.name !== ':memory:') {
+                let queryOnly = -1;
+                try { queryOnly = Number(this.pragma('query_only', { simple: true })); } catch {}
+                parentPort.postMessage({
+                  __freshBaselineReadWorkerObserved: true,
+                  path: this.name,
+                  readonly: this.readonly === true,
+                  queryOnly,
+                });
+              }
+              return nativePrepare.apply(this, args);
+            };
+            import(workerData.entry);
+          `;
+          super(prelude, {
+            ...options,
+            eval: true,
+            workerData: {
+              databaseModule: require.resolve('better-sqlite3'),
+              entry,
+            },
+          });
+          return;
+        }
+        super(filename, options);
+      }
+      override emit(event: string | symbol, ...args: unknown[]): boolean {
+        const raw = args[0] as Record<string, unknown> | undefined;
+        if (event === 'message' && raw?.__freshBaselineReadWorkerObserved === true) {
+          serverReadObservations.push({
+            path: String(raw.path),
+            readonly: raw.readonly === true,
+            queryOnly: Number(raw.queryOnly),
+          });
+          return true;
+        }
+        return super.emit(event, ...args);
+      }
+    },
+  };
+});
 
 const journalTags = {
   core: ['0000_baseline'],
@@ -252,7 +316,12 @@ describe('fresh Core and Workspace setup', () => {
         }
       );
       const workspaceThread = await store.createThread(workspace.id, 'Fresh Workspace publication');
+      serverReadObservations.length = 0;
       expect(await store.getServerThread(serverThread.id)).toEqual(serverThread);
+      const serverWorkPath = serverStoragePath(dataRoot, 'server-work');
+      const serverWorkReads = serverReadObservations.filter((row) => row.path === serverWorkPath);
+      expect(serverWorkReads.length).toBeGreaterThan(0);
+      expect(serverWorkReads.every((row) => row.readonly && row.queryOnly === 1)).toBe(true);
       expect(store.getThread(workspace.id, workspaceThread.id)).toEqual(workspaceThread);
       expect(store.getWorkspace(workspace.id)).toMatchObject({
         id: workspace.id,
@@ -264,15 +333,16 @@ describe('fresh Core and Workspace setup', () => {
       databases.push(core);
       const scoped = openWorkspaceReadDb(dataRoot, workspace.id);
       databases.push(scoped);
-      const serverReaderDb = new Database(serverStoragePath(dataRoot, 'server-work'), {
+      for (const sqlite of [core.sqlite, scoped.sqlite]) {
+        expect(sqlite.readonly).toBe(true);
+        expect(sqlite.pragma('query_only', { simple: true })).toBe(1);
+      }
+      const serverReaderDb = new Database(serverWorkPath, {
         readonly: true,
         fileMustExist: true,
       });
-      serverReaderDb.pragma('query_only = ON');
       serverReader = { sqlite: serverReaderDb, close: () => serverReaderDb.close() };
       for (const sqlite of [core.sqlite, scoped.sqlite, serverReaderDb]) {
-        expect(sqlite.readonly).toBe(true);
-        expect(sqlite.pragma('query_only', { simple: true })).toBe(1);
         expect(sqlite.pragma('foreign_key_check')).toEqual([]);
         expect(sqlite.pragma('integrity_check', { simple: true })).toBe('ok');
       }

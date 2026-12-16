@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { expect, it, onTestFinished } from 'vitest';
@@ -123,8 +124,12 @@ it('S1/S4: validates the initial idle deadline and the closed Sandbox state sets
         dbPath,
         now,
         sqlite: require.resolve('better-sqlite3'),
-        nativeModule: new URL('../../dist/storage/sandbox-allocation-native.js', import.meta.url)
-          .href,
+        nativeModule:
+          process.env.VITEST === 'true'
+            ? pathToFileURL(
+                join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'sandbox-allocation-native.js')
+              ).href
+            : new URL('../../dist/storage/sandbox-allocation-native.js', import.meta.url).href,
       },
     }
   );
