@@ -24,6 +24,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import type { CoreWriteEntry } from '../storage/core-write-entry.js';
 import { observeCoreWriteEntry } from '../storage/core-write-test-points.js';
+import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
@@ -33,6 +34,10 @@ import {
   controlWorkerReply,
   controlWorkerRequest,
 } from '../test-support/control-native-transport.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
@@ -52,6 +57,9 @@ const transport = vi.hoisted(() => ({
   workers: [] as NativeWorker[],
   postedItemIds: [] as string[],
   postedItemRpcIds: new Map<number, string>(),
+  /** OPEN requests by RPC id, and the databases whose OPEN the Worker acknowledged, per host. */
+  postedOpenRpcIds: new Map<number, string>(),
+  openAcks: [] as Array<{ database: string; hostIncarnation: string }>,
   beforeExit: undefined as undefined | ((worker: NativeWorker) => void),
   afterRef: undefined as undefined | (() => void),
   hold: undefined as
@@ -61,6 +69,7 @@ const transport = vi.hoisted(() => ({
         deliver?: () => void;
         itemIds?: ReadonlySet<string>;
         worker?: NativeWorker;
+        hostIncarnation?: string;
       }
     | undefined,
 }));
@@ -87,6 +96,9 @@ vi.mock('node:worker_threads', async (load) => {
           operation?: string;
           input?: ObservedItemInput;
         };
+        const opened = observedWorkerCommand(args[0]);
+        if (opened?.operation === 'open' && typeof opened.id === 'number')
+          transport.postedOpenRpcIds.set(opened.id, String(opened.database));
         if (request?.operation === 'item') {
           const id = (request.input?.item ?? request.input?.stagedItem)?.id;
           if (id) {
@@ -100,6 +112,17 @@ vi.mock('node:worker_threads', async (load) => {
         if (event === 'exit') transport.beforeExit?.(this);
         const reply = controlWorkerReply(args[0]),
           hold = transport.hold;
+        const observedReply = event === 'message' ? observedWorkerReply(args[0]) : undefined;
+        const replyEnvelope = args[0] as { id?: unknown; hostIncarnation?: unknown } | null;
+        if (
+          observedReply?.status === 'ok' &&
+          typeof replyEnvelope?.id === 'number' &&
+          transport.postedOpenRpcIds.has(replyEnvelope.id)
+        )
+          transport.openAcks.push({
+            database: transport.postedOpenRpcIds.get(replyEnvelope.id)!,
+            hostIncarnation: String(replyEnvelope.hostIncarnation),
+          });
         // The v101 reply envelope carries the operation and the request id; the inner reply may not.
         const envelope = args[0] as { id?: unknown; operation?: unknown } | null;
         const operation =
@@ -118,6 +141,9 @@ vi.mock('node:worker_threads', async (load) => {
             (typeof id === 'number' && hold.itemIds.has(transport.postedItemRpcIds.get(id) ?? '')))
         ) {
           hold.worker = this;
+          hold.hostIncarnation = String(
+            (args[0] as { hostIncarnation?: unknown } | null)?.hostIncarnation
+          );
           hold.deliver = () => super.emit(event, ...args);
           hold.entered();
           return true;
@@ -1240,6 +1266,9 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
       }),
     ]);
     const worker = transport.hold!.worker;
+    const lostHost = transport.hold!.hostIncarnation!;
+    const lostHostIndex = Number(/^host-(\d+)#/.exec(lostHost)?.[1]) as 0 | 1 | 2 | 3 | 4;
+    expect(Number.isInteger(lostHostIndex)).toBe(true);
     expect(worker).toBeDefined();
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
     // Negative control: while the reply is held, the probe size discriminates. The admission
@@ -1287,6 +1316,17 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     await expect(probe()).resolves.toBe('admitted');
     // W8 permits a fresh submission after replacement, never replay of the lost command.
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
+    // The reattach starts asynchronously after the real exit (core-write-entry.ts:2633-2645) and
+    // the entry refuses work during isolation (:3282-3291). Submit only after the replacement
+    // host acknowledged its OPEN of this database and the lost host is no longer isolated.
+    await vi.waitFor(() => {
+      expect(
+        transport.openAcks.some(
+          (ack) => ack.database === database && ack.hostIncarnation !== lostHost
+        )
+      ).toBe(true);
+      expect(getCoreWriteTestSeams().isHostIsolated(lostHostIndex)).toBe(false);
+    });
     const dependent = message(f.turn, 'New submission after writer replacement');
     expect(await f.store.createItem(dependent)).toEqual(dependent);
     expect(transport.postedItemIds.filter((id) => id === item.id)).toHaveLength(1);
