@@ -23,8 +23,10 @@ import {
 } from './config/knowledge-base.js';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { createWorkerContextPackageAuthorityReader } from './context/worker-context-authorities.js';
-import { readWorkerContextPackageTrace } from './context/worker-context-package.js';
-import { readVerifiedThreadWorkerContextTraces } from './context/worker-context-projection.js';
+import {
+  readCurrentWorkerContextTrace,
+  readVerifiedThreadWorkerContextTraces,
+} from './context/worker-context-projection.js';
 import { readWorkspaceNotebookSelection } from './knowledge/notebook-workspace-selection.js';
 import { FsStore } from './lib/store.js';
 import { createOperationInvocation } from './operation-composition.js';
@@ -750,13 +752,12 @@ async function preparedMaterial(
           preparedContext,
         })
       ),
+    // Main verification with the completed Native backend handoff (worker-context-projection.ts:78).
     verify: () =>
-      readWorkerContextPackageTrace({
-        authorities: createWorkerContextPackageAuthorityReader({
-          coreDb: f.coreDb,
-          store: f.store,
-          workspaceDb: f.db,
-        }),
+      readCurrentWorkerContextTrace({
+        coreDb: f.coreDb,
+        store: f.store,
+        workspaceDb: f.db,
         workspaceId: f.workspace.id,
         threadId: f.thread.id,
         turnId: turn.id,
@@ -810,7 +811,7 @@ it('refuses first strict S39 acceptance until its original native backend handof
   // Session, AEP, Context Package, admission or trace is supplied to the verifier.
   await p.completeBackendHandoff();
   const accepted = await p.accept();
-  expect(p.verify()).toEqual(accepted);
+  expect(await p.verify()).toEqual(accepted);
   expect(accepted).toMatchObject({
     launchId: p.environmentPackage.scope.launchId,
     packageSnapshotId: p.environmentPackage.snapshotId,
@@ -872,13 +873,13 @@ it('requires the real selected Artifact original for first S39 acceptance and pr
   }
   expect(readFileSync(original)).toEqual(originalBytes);
   const accepted = await p.accept();
-  expect(p.verify()).toEqual(accepted);
+  expect(await p.verify()).toEqual(accepted);
   // S39 and File Storage distinguish first admission from historical delivery. Once accepted,
   // exact package bytes and original lineage remain proof even if the source is unavailable.
   renameSync(original, held);
   try {
     expect(authorities.readSourceFile!(selected)).toBeNull();
-    expect(p.verify()).toEqual(accepted);
+    expect(await p.verify()).toEqual(accepted);
   } finally {
     renameSync(held, original);
   }
@@ -951,7 +952,7 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
     const p = await preparedMaterial({ includeArtifact: true });
     const { f } = p;
     const accepted = await p.accept();
-    expect(p.verify()).toEqual(accepted);
+    expect(await p.verify()).toEqual(accepted);
     const { select, selected, candidate, reviewed, requestId, apply, workspaceRoot } =
       await prepareMaterialSchemaApplication(p, fault);
     expect(reviewed.inventoryComplete).toBe(true);
@@ -1053,7 +1054,7 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
   const p = await preparedMaterial({ includeArtifact: true });
   const { f } = p;
   const accepted = await p.accept();
-  expect(p.verify()).toEqual(accepted);
+  expect(await p.verify()).toEqual(accepted);
   expect(accepted.sourceFiles).toContainEqual(
     expect.objectContaining({
       source: expect.objectContaining({
@@ -1084,7 +1085,7 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
       workspaceDb: f.db,
       threadId: f.thread.id,
     });
-  expect(projection()).toEqual([
+  expect(await projection()).toEqual([
     { startedAt: p.turn.startedAt, trace: accepted, verification: 'strict' },
   ]);
 
@@ -1095,7 +1096,7 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
     `${accepted.packageSnapshotId}.json`
   );
   const originalAepBytes = readFileSync(originalAepPath);
-  expect(p.verify()).toEqual(accepted);
+  expect(await p.verify()).toEqual(accepted);
 
   const { select, selected, reviewed, requestId, apply, workspaceRoot } =
     await prepareMaterialSchemaApplication(p, 'Real strict S39 named AEP corruption.');
@@ -1138,8 +1139,8 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
     // changed package is proved, recomputation must refuse before another physical forecast.
     expect(new Set(historyPaths).size).toBe(historyPaths.length);
     expect(namedAep()).toBeNull();
-    expect(() => p.verify()).toThrow(/AEP mismatch/);
-    expect(projection).toThrow();
+    await expect(p.verify()).rejects.toThrow(/AEP mismatch/);
+    await expect(projection()).rejects.toThrow();
     // Intended RED: publishing the pre-fault complete report returns success here. A bare
     // readset-busy refusal also fails: the recomputed current inventory must explain refusal.
     expect(outcome.status).toBe('rejected');
@@ -1179,8 +1180,8 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
   }
   expect(readFileSync(originalAepPath)).toEqual(originalAepBytes);
   expect(namedAep()).toMatchObject({ snapshotId: accepted.packageSnapshotId });
-  expect(p.verify()).toEqual(accepted);
-  expect(projection()).toEqual([
+  expect(await p.verify()).toEqual(accepted);
+  expect(await projection()).toEqual([
     { startedAt: p.turn.startedAt, trace: accepted, verification: 'strict' },
   ]);
 });
@@ -1189,7 +1190,7 @@ it('accepts a Material proposal with revision, pointer, every bound queue, Revie
   const p = await preparedMaterial();
   const { f, materialId, revisionId } = p;
   await p.accept();
-  expect(p.verify().materialSelections).toMatchObject([{ materialId, revisionId }]);
+  expect((await p.verify()).materialSelections).toMatchObject([{ materialId, revisionId }]);
   const second = await f.store.createThread(f.workspace.id, 'Excluded subscriber');
   await f.call('material.bind', {
     materialId,
@@ -1331,7 +1332,7 @@ it('clears the verified Material queue once in the native writer and replays aft
   f.db.sqlite.pragma('query_only = ON');
   const accepted = await Promise.allSettled([p.accept()]);
   // The real strict reader proves publication/verification reached the consumption boundary.
-  expect(p.verify().materialSelections).toMatchObject([
+  expect((await p.verify()).materialSelections).toMatchObject([
     { materialId: p.materialId, revisionId: p.revisionId },
   ]);
   expect(accepted, 'verified queue consumption must need no Main writer').toEqual([
