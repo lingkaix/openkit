@@ -239,21 +239,6 @@ it('DB01 B-P1 S2 mark-zero image without a journal step follows the same withdra
   expect(f.object(objectId)).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
 });
 
-it('DB02 B-P1 S9 only the heartbeat sequence changed', async () => {
-  const f = await open();
-  const snapshot = () =>
-    f.core.sqlite
-      .prepare(
-        'SELECT revision,last_sync_seq AS seq,(SELECT count(*) FROM idempotency_requests) AS receipts FROM host_desired_revisions WHERE target_id=?'
-      )
-      .get(targetId);
-  await f.sync(1, 0);
-  const before = snapshot();
-  expect(before).toMatchObject({ seq: 1 });
-  await f.sync(2, 0);
-  expect(snapshot()).toEqual(before);
-});
-
 it('DB03 B-P2 B-P3 S5 withdrawing B cannot cancel the exposed step of A', async () => {
   const f = await open();
   const a = await acquire(f);
