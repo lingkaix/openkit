@@ -4,7 +4,7 @@ id: w1_core_write_entry
 date: "2026-12-15"
 level: L1
 decider: primary (SUPERVISOR) under ENG-REFRAME-AS-RECOMMENDED-1213 and ENG-RC-DATA-1213
-ruling: W1 clean rooms A + B 2026-12-15 (A-1 through A-7 and B-1 through B-5), SUP-W1-A-MODULE-MAP-1215, SUP-W1-A-RATCHET-DISPOSITION-1215, SUP-W1-A-D2-MOVES-1215, SUP-W1-A-RATCHET-B-1215, SUP-W1-A-AUDIENCE-COMMIT-1215, SUP-W1-A-R1-APPROVE-1215, SUP-W1-A-R1-C127-1215, SUP-W1-A-R2-PORTS-1215, SUP-W1-A-R2-DISPUTES-1215, SUP-W1-A-R2-WRONGDIR-1215, SUP-W1-A-R2-SCHEMA-PORT-1215, SUP-W1-A-R2-D1-TOKEN-1215, SUP-W1-A-CHECKPOINT-REREAD-1215, SUP-W1-A-R3-1215, SUP-W1-A-BOOT-SERVING-1216
+ruling: W1 clean rooms A + B 2026-12-15 (A-1 through A-7 and B-1 through B-5), SUP-W1-A-MODULE-MAP-1215, SUP-W1-A-RATCHET-DISPOSITION-1215, SUP-W1-A-D2-MOVES-1215, SUP-W1-A-RATCHET-B-1215, SUP-W1-A-AUDIENCE-COMMIT-1215, SUP-W1-A-R1-APPROVE-1215, SUP-W1-A-R1-C127-1215, SUP-W1-A-R2-PORTS-1215, SUP-W1-A-R2-DISPUTES-1215, SUP-W1-A-R2-WRONGDIR-1215, SUP-W1-A-R2-SCHEMA-PORT-1215, SUP-W1-A-R2-D1-TOKEN-1215, SUP-W1-A-CHECKPOINT-REREAD-1215, SUP-W1-A-R3-1215, SUP-W1-A-BOOT-SERVING-1216, SUP-W1-A-LAND-PLAN-1216, SUP-W1-A-GOV-PORTS-1216
 discussion: "W1 entry compare 2026-12-14, W1 clean rooms A and B 2026-12-15, Core write coordination 2026-12-15 (12:19Z A-F2 and 22:19Z B-2 and B-5)"
 supersedes: none
 ---
@@ -154,6 +154,7 @@ The following entries change in `docs/core/module-map.json`. The Hosts and Datab
 
 ### Mechanical checks
 
+- `docs/core/convergence-baseline.json` lowers `test-governance.nanoCoreRawSqlWrites` from 892 to 890. The test ports moved setup and evidence to storage owners. The convergence check measured the net change across the merged suite. The scan rules stay the same.
 - `scripts/check-core-write-recut.mjs` retains owner rules a–e and checks A1a and A1b for receipt order and refusal authority, A2i–A2v for the port, frozen input, reader boundary, single ticket and cancellation, A3 for connection replacement and serialized Sync, A4 for close identity, A5 for notices, A6 for registered reads and A7 for trusted keys. The paired cases live in `scripts/check-core-write-recut.entry-samples.mjs`.
 - The same check covers B-1 through B-5 with `scripts/check-core-write-recut.store-samples.mjs`. B-2 follows `canDischargeToForget` through release proof, duty and pending-handoff checks. B-5 follows the same-transaction reload through `resolveImageFacts` and checks `verifyNativeHandoffReceipt` against the pending projection before completion. This removes the obsolete `stepTerminalVerified` branch.
 
