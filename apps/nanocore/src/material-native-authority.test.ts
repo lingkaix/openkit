@@ -98,8 +98,11 @@ vi.mock('node:worker_threads', async (load) => {
           let forecastApproved = false;
           parentPort.on('message', (frame) => {
             if (frame.operation === 'schema-application') schema = frame;
-            if (schema && frame.operation === 'physical-forecast' &&
-                frame.id === schema.id && frame.decision === 'admitted') forecastApproved = true;
+            // The v101 forecast decision arrives as an original-slot frame (core-write-entry.ts:2197).
+            if (schema && frame.kind === 'core-write-original-slot' &&
+                frame.message?.slotKind === 'forecast-decision' &&
+                frame.message.id === schema.id && frame.message.decision === 'admitted')
+              forecastApproved = true;
           });
           const exec = Database.prototype.exec;
           Database.prototype.exec = function(sql) {
