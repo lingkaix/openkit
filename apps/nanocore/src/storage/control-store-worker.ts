@@ -1719,7 +1719,10 @@ function observeRefusal(
 }
 
 /** Classifies a native failure without publishing its message, SQL or parameters. */
-function failureCode(error: unknown, ids: readonly number[] = []): ControlWorkerFailureCode {
+function failureCode(
+  error: unknown,
+  request: ControlWorkerRequest | WriteRequest
+): ControlWorkerFailureCode {
   if (error instanceof ServerOwnerAdmissionError) {
     switch (error.reason) {
       case 'corrupt':
@@ -1755,7 +1758,7 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
     return original;
   const code = controlStoreDriverFailure(error);
   if (code instanceof ControlStoreBusyError) {
-    if (ids.length) observeRefusal(ids, 'checkpoint-pressure');
+    observeRefusal([request.id], 'checkpoint-pressure');
     return 'busy';
   }
   if (code instanceof ControlStoreNoSpaceError || code === 'ENOSPC' || code === 'SQLITE_FULL')
@@ -1763,8 +1766,48 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
   if (code === 'SQLITE_NOTADB' || code?.startsWith('SQLITE_CORRUPT')) return 'integrity';
   if (code?.startsWith('SQLITE_CONSTRAINT')) return 'constraint';
   if (code && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) {
-    if (ids.length) observeRefusal(ids, 'sqlite-lock');
+    observeRefusal([request.id], 'sqlite-lock');
     return 'busy';
+  }
+  // Keep the statement owner and numeric Worker locations for operators. Native text can contain row data.
+  try {
+    const locations: string[] = [];
+    if (error instanceof Error && typeof error.stack === 'string') {
+      for (const match of error.stack.matchAll(
+        /\/control-store-worker(?:\.bundle)?\.mjs:(\d{1,8}:\d{1,8})\)?$/gm
+      )) {
+        locations.push(match[1]!);
+        if (locations.length === 3) break;
+      }
+    }
+    console.error(
+      JSON.stringify({
+        event: 'openkit.control_store.unclassified',
+        operation: request.operation,
+        statement:
+          request.operation === 'nanohost-owner'
+            ? request.mutation.kind
+            : request.operation === 'core-journal'
+              ? request.input.kind
+              : undefined,
+        errorClass:
+          [
+            Database.SqliteError,
+            ZodError,
+            HarnessLifecycleRefusal,
+            NanoHostDesiredObjectsRefusal,
+            CoreJournalRefusal,
+            TypeError,
+            RangeError,
+            SyntaxError,
+            Error,
+          ].find((type) => error instanceof type)?.name ?? 'unknown',
+        driverCode: code && /^SQLITE_[A-Z0-9_]{1,48}$/.test(code) ? code : null,
+        locations,
+      })
+    );
+  } catch {
+    // A diagnostic failure cannot change the original refusal.
   }
   return 'sql-failed';
 }
@@ -6425,7 +6468,7 @@ function flush(owner: OwnedDatabase): void {
     } catch (error) {
       refuseSuccessors(owner, request);
       outcome =
-        request.refusal ?? failure(request.id, failureCode(error, [request.id]), 'not-committed');
+        request.refusal ?? failure(request.id, failureCode(error, request), 'not-committed');
       if (request.v101) {
         finalizeCellPreDecidingNotCommitted(
           request.v101.stagePlan
@@ -6458,7 +6501,7 @@ function flush(owner: OwnedDatabase): void {
     const refuse = (error: unknown) => {
       refuseSuccessors(owner, request);
       releaseContentPublications(owner.publications, request.preparedPublications ?? []);
-      const code = failureCode(error, [request.id]);
+      const code = failureCode(error, request);
       if (code === 'integrity') owner.poisoned = true;
       const domain = domainRefusal(request.operation, error, request);
       if (request.v101) {
@@ -6536,7 +6579,7 @@ function flush(owner: OwnedDatabase): void {
       for (const [, publication] of shared)
         if (publication) publication.directorySynchronized = true;
     } catch (error) {
-      request.refusal ??= failure(request.id, failureCode(error, [request.id]));
+      request.refusal ??= failure(request.id, failureCode(error, request));
       break;
     }
   }
@@ -7075,7 +7118,7 @@ function flush(owner: OwnedDatabase): void {
         txResult.stageOutcome.disposition === 'unknown' ||
         !owner.sqlite.open ||
         owner.sqlite.inTransaction;
-      const code = error ? failureCode(error, [request.id]) : 'precondition';
+      const code = error ? failureCode(error, request) : 'precondition';
       owner.poisoned = unknown || code === 'integrity';
       const domain =
         bodyStarted && !owner.poisoned && error
@@ -7536,7 +7579,7 @@ function maintainDatabase(
             digest = workspaceRecoveryCandidateDigest(root);
           } catch (error) {
             // Closing is proved; an unavailable seal must not resurrect the closed opening.
-            failureCode(error, [request.id]);
+            failureCode(error, request);
           }
           if (v101) {
             sealDecisionFinal(v101.decisionCell, 'DECIDING', 'COMMITTED');
@@ -7610,7 +7653,7 @@ function maintainDatabase(
           v101.decisionState = 'NOT_COMMITTED';
           v101.productWritten = false;
           v101.auditWritten = false;
-          const code = failureCode(error, [request.id]);
+          const code = failureCode(error, request);
           sendMaintainReply(
             failure(request.id, code === 'sql-failed' ? 'unavailable' : code, 'not-committed')
           );
@@ -7683,7 +7726,7 @@ function maintainDatabase(
         });
       }
     } catch (error) {
-      const code = failureCode(error, [request.id]);
+      const code = failureCode(error, request);
       if (request.operation === 'app-kernel') {
         const hasStageCommittedOrUnknown = Boolean(
           v101?.stages.some((s) => s.disposition === 'committed' || s.disposition === 'unknown')
@@ -7802,7 +7845,7 @@ function shutdownWorker(
       });
       port.close();
     } catch (error) {
-      const code = failureCode(error, [id]);
+      const code = failureCode(error, request);
       const failReply = failure(id, code === 'sql-failed' ? 'unavailable' : code, 'unknown');
       v101.decisionState = 'UNKNOWN';
       v101.productWritten = 'unknown';
@@ -8188,7 +8231,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         );
         inspection.close();
       } catch (error) {
-        const code = failureCode(error, [request.id]);
+        const code = failureCode(error, request);
         if (code !== `migration_unsupported_${migrationScope}`) throw error;
         respondOpenEarly(failure(request.id, code, 'not-committed'));
         return;
@@ -8660,7 +8703,7 @@ function receive(value: unknown, privateResultPort = false): void {
       pendingIds.set(request.id, request);
       request.preparation = openDatabase(request);
       void request.preparation.catch((error) => {
-        const code = failureCode(error, [request.id]);
+        const code = failureCode(error, request);
         const commitState =
           request.inspectingApp || (request.serverOwner && code !== 'sql-failed')
             ? 'not-committed'
@@ -8894,7 +8937,7 @@ function receive(value: unknown, privateResultPort = false): void {
           respondEarly(
             domain
               ? { ...failure(value.id, 'precondition'), domain }
-              : failure(value.id, failureCode(error, [value.id])),
+              : failure(value.id, failureCode(error, value)),
             undefined,
             error
           );
@@ -9492,7 +9535,7 @@ function receive(value: unknown, privateResultPort = false): void {
               ? failure(value.id, 'unavailable')
               : domain
                 ? { ...failure(value.id, 'precondition'), domain }
-                : failure(value.id, failureCode(error, [value.id]), 'not-committed');
+                : failure(value.id, failureCode(error, value), 'not-committed');
             if (
               error instanceof ItemDeltaProtocolError &&
               owner.productOwner &&
@@ -9523,11 +9566,7 @@ function receive(value: unknown, privateResultPort = false): void {
                 );
               } catch (auditError) {
                 // A failed diagnostic write retains ordinary request-scoped storage recovery.
-                queued.refusal = failure(
-                  value.id,
-                  failureCode(auditError, [value.id]),
-                  'not-committed'
-                );
+                queued.refusal = failure(value.id, failureCode(auditError, value), 'not-committed');
               }
             }
             refuseSuccessors(owner, queued);
@@ -9543,7 +9582,7 @@ function receive(value: unknown, privateResultPort = false): void {
     }
     maintainDatabase({ ...value, ...(v101 ? { v101 } : {}) }, owner);
   } catch (error) {
-    const code = failureCode(error, [valueReq.id]);
+    const code = failureCode(error, valueReq);
     respondEarly(
       failure(valueReq.id, code === 'sql-failed' ? 'unavailable' : code, 'unknown'),
       undefined,

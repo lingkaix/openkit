@@ -1320,7 +1320,7 @@ export function dispatchWorkerOpenBarrier<
   deps: {
     readonly pendingIds: Map<number, OpenReq | null>;
     readonly openDatabase: (req: OpenReq) => Promise<void>;
-    readonly failureCode: (error: unknown, ids: number[]) => string;
+    readonly failureCode: (error: unknown, request: OpenReq) => string;
     readonly emitBarrierReply: (hostIncarnation: string, replyPayload: WorkerBarrierReply) => void;
   }
 ): void {
@@ -1375,7 +1375,7 @@ export function dispatchWorkerOpenBarrier<
   void openReq.preparation.catch((error) => {
     deps.pendingIds.delete(openId);
     finalizeCellPreDecidingNotCommitted(barrier.decisionCell);
-    const code = deps.failureCode(error, [openId]);
+    const code = deps.failureCode(error, openReq);
     deps.emitBarrierReply(hostIncarnation, {
       ok: false,
       barrierId: barrier.barrierId,
