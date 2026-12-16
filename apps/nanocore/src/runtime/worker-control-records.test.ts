@@ -15,14 +15,24 @@ import { WorkerTranscriptWriter } from '../../../../packages/worker-shim/src/tra
 import { compactWorkspaceEvidenceBundles, readWorkObservationBody } from '../evidence-bundles.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  type CoreWriteReadQueryMap,
+  type NanoHostSnapshotRead,
+  nanoHostQueries,
+} from '../storage/core-write-reads.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import {
+  expireWorkerBackendSessionHeartbeat,
+  readWorkerControlRecordsSchemaAndJson,
+  resolveFinalStatusBindingOnEvidence,
+} from '../storage/test-support/worker-control-records.fixture.js';
 import { readThreadRuntimeActivity, readWorkObservations } from '../storage/work-observations.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
@@ -43,15 +53,12 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { markSchedulerExecutionAttemptClosing } from './execution-attempt-records.js';
 import {
-  allocateNanoHostRuntimeTargetConnectionGeneration as allocateNativeRuntimeTarget,
-  upsertNanoHostRuntimeTarget as upsertNativeRuntimeTarget,
-} from './nanohost-runtime-target-records.js';
-import {
   getWorkerBackendSession,
   recordWorkerBackendSessionMaterializing as recordNativeBackendSessionMaterializing,
 } from './worker-backend-session-records.js';
 import {
   hashWorkerRouteToken,
+  type WorkerBindingProof,
   WorkerControlGateway,
   WorkerControlGatewayError,
   type WorkerControlGatewayOptions,
@@ -63,7 +70,6 @@ import {
   listWorkerControlAcceptedEvents,
   prepareWorkerControlObservation,
   recoverWorkerObservationSource,
-  resolveWorkerControlFinalStatusTokenBinding,
   waitForWorkerControlFinalStatus,
   writeWorkerControlAcceptedRecord,
 } from './worker-control-records.js';
@@ -173,37 +179,62 @@ function writeNativeReceipt(
   native.setup((sqlite) => writeWorkerControlAcceptedRecord({ sqlite }, input));
 }
 
+/** Resolves final-status authority through the admitted named Native snapshot used by production. */
+async function resolveFinalStatusTokenBinding(
+  coreDb: ReturnType<typeof openCoreDb>,
+  input: WorkerBindingProof
+) {
+  return readAdmittedNanoHostNamed(coreDb, 'nanohost.core-final-token', [input]);
+}
+
+/** Runs the product named observation-evidence query on this fixture's independent Native journal. */
+function fixtureNanoHostRead(
+  native: ReturnType<typeof openNanoHostTestOwner>
+): NanoHostSnapshotRead {
+  return (queryName, params, signal) => {
+    if (queryName === 'nanohost.observation-evidence') {
+      const [recordLineage, sequence, fingerprint] =
+        params as CoreWriteReadQueryMap['nanohost.observation-evidence']['params'];
+      return Promise.resolve({
+        state: 'ready' as const,
+        value: nanoHostQueries['nanohost.observation-evidence'](
+          native.sqlite,
+          recordLineage,
+          sequence,
+          fingerprint
+        ),
+      });
+    }
+    return native.storage.owner.readSnapshot(queryName, params, signal);
+  };
+}
+
 describe('worker final-status token binding', () => {
   it('accepts exact live request lineage without projecting a physical owner', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-07-15T00:00:02.000Z'));
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-final-status-binding-live-')));
     applyMigrations(coreDb);
     await createFinalStatusAttempt(coreDb);
 
     try {
-      vi.setSystemTime(new Date('2026-07-15T00:00:10.000Z'));
       expect(
-        resolveWorkerControlFinalStatusTokenBinding(coreDb, {
+        await resolveFinalStatusTokenBinding(coreDb, {
           lineage,
           sandboxBindingRef: 'lease-binding:events-final-status',
         })
       ).toEqual({ replayOnly: false, status: 'accepted' });
       expect(
-        resolveWorkerControlFinalStatusTokenBinding(coreDb, {
+        await resolveFinalStatusTokenBinding(coreDb, {
           lineage: { ...lineage, requestId: 'req_events_other' },
           sandboxBindingRef: 'lease-binding:events-final-status',
         })
       ).toEqual({ reason: 'lineage-mismatch', status: 'rejected' });
     } finally {
-      vi.useRealTimers();
+      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
     }
   });
 
   it('admits closing replay only for an exact durable request id', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-07-15T00:00:02.000Z'));
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-final-status-binding-replay-')));
     applyMigrations(coreDb);
     await createFinalStatusAttempt(coreDb);
@@ -220,17 +251,20 @@ describe('worker final-status token binding', () => {
       now: () => '2026-07-15T00:00:04.000Z',
       cause: 'worker-final-status',
     });
+    await expireWorkerBackendSessionHeartbeat(
+      coreDb,
+      testEntityId('attempt', 'lease_events_final_status')
+    );
 
     try {
-      vi.setSystemTime(new Date('2026-07-15T00:00:10.000Z'));
       expect(
-        resolveWorkerControlFinalStatusTokenBinding(coreDb, {
+        await resolveFinalStatusTokenBinding(coreDb, {
           lineage: { ...lineage, requestId: 'req_events_other' },
           sandboxBindingRef: 'lease-binding:events-final-status',
         })
       ).toEqual({ reason: 'lineage-mismatch', status: 'rejected' });
       expect(
-        resolveWorkerControlFinalStatusTokenBinding(coreDb, {
+        await resolveFinalStatusTokenBinding(coreDb, {
           lineage,
           sandboxBindingRef: 'lease-binding:events-final-status',
         })
@@ -246,13 +280,13 @@ describe('worker final-status token binding', () => {
       });
 
       expect(
-        resolveWorkerControlFinalStatusTokenBinding(coreDb, {
+        await resolveFinalStatusTokenBinding(coreDb, {
           lineage,
           sandboxBindingRef: 'lease-binding:events-final-status',
         })
       ).toEqual({ replayOnly: true, status: 'accepted' });
     } finally {
-      vi.useRealTimers();
+      await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
     }
   });
@@ -416,12 +450,10 @@ describe('durable failure diagnostics', () => {
   });
 
   it('refuses unknown control versions before receipt decode, replay or closing token admission', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-07-15T00:00:02.000Z'));
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-control-version-'));
     const coreDb = openCoreDb(dataRoot);
-    onTestFinished(() => {
-      vi.useRealTimers();
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
       if (coreDb.sqlite.open) coreDb.sqlite.close();
       rmSync(dataRoot, { force: true, recursive: true });
     });
@@ -465,26 +497,23 @@ describe('durable failure diagnostics', () => {
       await expect(seedTestWorkerControlReceipt(coreDb, input)).rejects.toThrow(
         'Unsupported retained record format.'
       );
-      vi.setSystemTime(new Date('2026-07-15T00:00:10.000Z'));
       expect(() =>
-        resolveWorkerControlFinalStatusTokenBinding(coreDb, {
+        resolveFinalStatusBindingOnEvidence(coreDb, {
           lineage,
           sandboxBindingRef: 'lease-binding:events-final-status',
         })
       ).toThrow('Unsupported retained record format.');
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare(`SELECT schema_version AS schemaVersion, record_json
-        FROM worker_control_records ORDER BY sequence`)
-            .all()
-        )
-      ).toEqual([
+      await expect(
+        resolveFinalStatusTokenBinding(coreDb, {
+          lineage,
+          sandboxBindingRef: 'lease-binding:events-final-status',
+        })
+      ).rejects.toThrow();
+      expect(readWorkerControlRecordsSchemaAndJson(coreDb)).toEqual([
         { schemaVersion: 2, record_json: '{' },
         { schemaVersion: 2, record_json: '{' },
       ]);
     } finally {
-      vi.useRealTimers();
       coreDb.sqlite.close();
     }
   });
@@ -914,11 +943,11 @@ function nativeJournalOptions(
 ): WorkerControlGatewayOptions {
   return {
     prepareObservation: (record) =>
-      prepareWorkerControlObservation(coreDb, record, native.storage.owner.read),
+      prepareWorkerControlObservation(coreDb, record, fixtureNanoHostRead(native)),
     publishControlOperation: async ({ lineage, payload, fingerprint }) => {
       if (payload.operation !== 'event_append') throw new Error('Expected an event append.');
       let accepted: { duplicate: boolean; nextExpectedSequence: number } | undefined;
-      native.setup((sqlite) => {
+      await native.setup((sqlite) => {
         const owner = { sqlite };
         const result = acceptWorkerControlSequence(owner, {
           lineage,
@@ -941,7 +970,7 @@ function nativeJournalOptions(
 
 async function splitObservationReceiver(prepare = true) {
   const native = openNanoHostTestOwner();
-  const admitted = native.storage.owner.read;
+  const admitted = fixtureNanoHostRead(native);
   let read = admitted;
   let checked = 0;
   let beforePublication: ((record: WorkerCanonicalEventRecord) => void) | undefined;
@@ -954,7 +983,7 @@ async function splitObservationReceiver(prepare = true) {
       beforePublication?.(payload.record);
       checked += 1;
       let accepted: { duplicate: boolean; nextExpectedSequence: number } | undefined;
-      native.setup((sqlite) => {
+      await native.setup((sqlite) => {
         const owner = { sqlite };
         const result = acceptWorkerControlSequence(owner, {
           lineage,
@@ -985,7 +1014,7 @@ async function splitObservationReceiver(prepare = true) {
         .prepare('SELECT record_json FROM worker_control_records ORDER BY sequence')
         .all(),
     hold: () => {
-      read = () => ({ state: 'unavailable', owner: 'nanohost', reason: 'busy' });
+      read = async () => ({ state: 'unavailable', owner: 'nanohost', reason: 'busy' });
     },
   };
 }
@@ -1142,47 +1171,50 @@ async function nativeImageBinding(
   // The receiver's NanoHost owner holds the RuntimeTarget and backend session (K8 owner);
   // the admitted writer takes that owner and the exact original Core attempt.
   const native = f.native!;
+  const allocated = await native.transition({
+    kind: 'allocate',
+    deploymentId: 'deployment-ret2-image',
+    identityId: 'nanohost-ret2-image',
+    observedAt: now(),
+    targetId: 'runtime-target-ret2-image',
+  });
+  if (!allocated) throw new Error('RET-2 fixture has no RuntimeTarget allocation.');
+  const target = await native.transition({
+    kind: 'ready',
+    ...allocated,
+    connectionGeneration: allocated.connectionGeneration,
+    freshEmpty: true,
+    observedAt: now(),
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    predecessorFenced: true,
+    ready: true,
+  });
+  if (!target) throw new Error('RET-2 fixture has no ready RuntimeTarget.');
   let written: ReturnType<typeof recordNativeBackendSessionMaterializing> | undefined;
   native.setup((sqlite) => {
     const owner = { sqlite };
-    {
-      const target = allocateNativeRuntimeTarget(owner, {
-        deploymentId: 'deployment-ret2-image',
-        identityId: 'nanohost-ret2-image',
-        observedAt: now(),
-        targetId: 'runtime-target-ret2-image',
-      });
-      upsertNativeRuntimeTarget(owner, {
-        ...target,
-        freshEmpty: true,
-        observedAt: now(),
-        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-        predecessorFenced: true,
-        ready: true,
-      });
-      written = recordNativeBackendSessionMaterializing(
-        coreDb,
-        {
-          backendLineage: { kind: 'reference', imageRef },
-          backendVersion: '0.0.99',
-          identity: {
-            launchId: bindingLineage.launchId,
-            backendKind: f.pkg.backend.preferred,
-            backendSessionId: testEntityId('sbxi', 'ret2-image'),
-            deploymentId: target.deploymentId,
-            packageSnapshotId: bindingLineage.packageSnapshotId,
-            runtimeTargetId: target.targetId,
-            stagingDirectoryRef: `server/runtime/worker-backend-sessions/${bindingLineage.packageSnapshotId}`,
-            transientProviderInstanceId: null,
-          },
-          lineage: bindingLineage,
-          now,
-          sandboxBindingRef: 'lease-binding:ret2-image',
+    written = recordNativeBackendSessionMaterializing(
+      coreDb,
+      {
+        backendLineage: { kind: 'reference', imageRef },
+        backendVersion: '0.0.99',
+        identity: {
+          launchId: bindingLineage.launchId,
+          backendKind: f.pkg.backend.preferred,
+          backendSessionId: testEntityId('sbxi', 'ret2-image'),
+          deploymentId: target.deploymentId,
+          packageSnapshotId: bindingLineage.packageSnapshotId,
+          runtimeTargetId: target.targetId,
+          stagingDirectoryRef: `server/runtime/worker-backend-sessions/${bindingLineage.packageSnapshotId}`,
+          transientProviderInstanceId: null,
         },
-        { owner, attempt }
-      );
-    }
+        lineage: bindingLineage,
+        now,
+        sandboxBindingRef: 'lease-binding:ret2-image',
+      },
+      { owner, attempt }
+    );
   });
   const recorded = written!;
   expect(getWorkerBackendSession(native, attemptId)).toEqual(recorded);
@@ -2003,7 +2035,7 @@ it.each([
     ];
     if (fault === 'missing-live-receipt') {
       // Fault between real native preparation and the separate synchronous Core receipt.
-      await prepareWorkerControlObservation(f.coreDb, metadata, f.native!.storage.owner.read);
+      await prepareWorkerControlObservation(f.coreDb, metadata, fixtureNanoHostRead(f.native!));
       expect(f.rows()).toHaveLength(1);
     } else if (fault !== 'missing-live-metadata') {
       expect((await f.send(1, 'observation.recorded', data)).accepted).toBe(true);
