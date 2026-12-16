@@ -1,14 +1,28 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PrepareWorkerEnvironmentResponse } from '@openkit/app-api-schemas';
+import type { HostDesiredSet, HostObjectStatus } from '@openkit/worker-protocol';
 import { afterEach, expect, it, vi } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import {
+  createNanoHostSessionDispatch,
+  type NanoHostSessionDispatch,
+} from '../runtime/nanohost-session-dispatch.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -16,17 +30,16 @@ import {
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   admitTestNativeEnvironmentForRoot,
-  openTestNativeImagePeer,
+  transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import {
-  type FixtureEffect,
-  preparationImagePeer,
-} from '../test-support/preparation-image-peer.js';
+import type { FixtureEffect } from '../test-support/preparation-image-peer.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
@@ -46,12 +59,158 @@ afterEach(async () => {
   for (const { root, coreDb } of fixtures.splice(0)) await disposeTestStore(root, coreDb);
 });
 
+/** Admits one real NanoHost Ready session on Core and models only the Host image effect replies. */
+async function openAdmittedImageDispatch(
+  coreDb: ReturnType<typeof createTestCoreDb>,
+  effect: (request: FixtureEffect) => Promise<unknown>
+) {
+  const target = {
+    deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
+    identityId: 'target_local',
+    targetId: 'target_local',
+  };
+  const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+    ...target,
+    observedAt: new Date().toISOString(),
+  });
+  const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
+  const barrier =
+    nanoHostStorage.value.v2?.publicationBarrier ?? nanoHostStorage.value.publicationBarrier;
+  if (!barrier) throw new Error('Missing publication barrier for image fixture.');
+  const authority = createNanoHostTransportSessionAuthority();
+  authority.bindPublicationBarrier!(barrier);
+  const dispatch = createNanoHostSessionDispatch({
+    coreDb,
+    nativeStorage: nanoHostStorage,
+    sessionAuthority: authority,
+    settlePreparedImage: (input) => settlePreparedNanoHostImage(coreDb, nanoHostStorage, input),
+  });
+  const ready = Promise.withResolvers<object>();
+  const server = createServer((request, response) => {
+    const connection = readNanoHostPhysicalConnectionContext(request);
+    if (connection) ready.resolve(connection);
+    response.writeHead(204).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing H2 loopback endpoint.');
+  const client = connect(`http://127.0.0.1:${address.port}`);
+  client.request({ ':method': 'POST', ':path': '/' }).end();
+  const peer = await ready.promise;
+  const session = {
+    connectionGeneration: allocated.connectionGeneration,
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+  };
+  authority.admit({
+    physicalConnection: peer,
+    identityId: target.identityId,
+    connectionGeneration: session.connectionGeneration,
+  });
+  await dispatch.readiness!(
+    peer,
+    Buffer.from(
+      JSON.stringify(
+        testNanoHostReadiness(
+          session.physicalEpoch,
+          session.connectionGeneration,
+          session.receiptStoreId
+        )
+      )
+    ),
+    { coreDb, ...target, nativeStorage: nanoHostStorage.value }
+  );
+  const exchange = dispatch.objectExchange;
+  let seq = 0;
+  let appliedRevision = 0;
+  const held = new Map<string, HostObjectStatus>();
+  const sync = async (update?: HostObjectStatus): Promise<HostDesiredSet> => {
+    if (update) held.set(update.id, update);
+    const reply = await exchange.exchange(
+      peer,
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session,
+          seq: ++seq,
+          appliedRevision,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [...held.values()],
+        })
+      )
+    );
+    appliedRevision = reply.revision;
+    for (const object of reply.objects) {
+      if (object.want === 'forget') {
+        held.delete(object.id);
+      } else if (!held.has(object.id)) {
+        held.set(object.id, { id: object.id, kind: object.kind, phase: 'queued', waitsFor: [] });
+      }
+    }
+    return reply;
+  };
+  const boundDispatch: NanoHostSessionDispatch = {
+    ...dispatch,
+    objectExchange: {
+      ...exchange,
+      async runImageObject(input) {
+        if (input.operation !== 'image.inspect') return exchange.runImageObject(input);
+        const { objectId: id } = await exchange.admitImageObject(input);
+        await sync();
+        const observed = (await effect({ kind: 'image.inspect' })) as Record<string, unknown>;
+        await sync({ id, kind: 'image', phase: 'succeeded', attempt: 1, result: observed });
+        return exchange.waitForImageObject({ objectId: id, signal: input.signal });
+      },
+      async waitForImageObject(input) {
+        const prior = await exchange.readImageObjectStatus(input.objectId, input.targetId);
+        if (prior?.want === 'run') {
+          const operation = prior.settlementMeta?.operation;
+          if (operation !== 'image.acquire' && operation !== 'image.build') {
+            throw new Error('Missing admission metadata.');
+          }
+          await sync();
+          const start = Date.now();
+          await sync({
+            id: input.objectId,
+            kind: 'image',
+            phase: 'attempting',
+            attempt: 1,
+            step: operation,
+            startedAtMs: start,
+            deadlineMs: start + 900_000,
+          });
+          const result = (await effect({ kind: operation })) as Record<string, unknown>;
+          await sync({
+            id: input.objectId,
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result,
+          });
+        }
+        return exchange.waitForImageObject(input);
+      },
+    },
+  };
+  return {
+    dispatch: boundDispatch,
+    nanoHostStorage,
+    async stop() {
+      await authority.closeAllPhysicalConnections();
+      client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
 /** Uses the actual App, private administration products and image result settlement. */
 async function administrationFixture() {
   const root = mkdtempSync(join(tmpdir(), 'worker-release-public-'));
   const store = await createDemoStore({ dataRoot: root });
   const coreDb = createTestCoreDb(root);
-  fixtures.push({ root, coreDb });
+  const owned: (typeof fixtures)[number] = { root, coreDb };
+  fixtures.push(owned);
   const userId = ensureLocalUser(coreDb);
   await ensureUserQuickChatWorkspace({ coreDb, store, userId });
   const home = await store.ensureQuickChatWorkspace(userId);
@@ -66,33 +225,35 @@ async function administrationFixture() {
     releaseTag: string | null;
   };
   const effects: FixtureEffect[] = [];
-  const dispatch = preparationImagePeer(coreDb, async (request) => {
-    effects.push(request);
-    if (request.kind === 'image.acquire') {
-      return { digest: imageDigest };
+  const { dispatch, nanoHostStorage, stop } = await openAdmittedImageDispatch(
+    coreDb,
+    async (request) => {
+      effects.push(request);
+      if (request.kind === 'image.acquire') {
+        return { digest: imageDigest };
+      }
+      if (request.kind === 'image.inspect')
+        return {
+          digest: imageDigest,
+          releaseIdentity,
+          platform: { architecture: 'amd64', os: 'linux' },
+          storageLayout: {
+            family: 'openkit-worker',
+            gid: 1000,
+            uid: 1000,
+            version: '1',
+            targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+            workingDirectory: '/tmp/openkit-bootstrap',
+          },
+          environmentDefaults: {
+            defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+            values: {},
+          },
+        };
+      throw new Error(`Unexpected release witness effect: ${request.kind}`);
     }
-    if (request.kind === 'image.inspect')
-      return {
-        digest: imageDigest,
-        releaseIdentity,
-        platform: { architecture: 'amd64', os: 'linux' },
-        storageLayout: {
-          family: 'openkit-worker',
-          gid: 1000,
-          uid: 1000,
-          version: '1',
-          targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-          workingDirectory: '/tmp/openkit-bootstrap',
-        },
-        environmentDefaults: {
-          defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-          values: {},
-        },
-      };
-    throw new Error(`Unexpected release witness effect: ${request.kind}`);
-  });
-  // The injected peer is a connected ready target of the admitted NanoHost owner.
-  const nanoHostStorage = await openTestNativeImagePeer(coreDb);
+  );
+  owned.stop = stop;
   const app = createAppWithLocalIdentity({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     coreDb,

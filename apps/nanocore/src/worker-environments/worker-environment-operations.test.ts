@@ -15,13 +15,21 @@ import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
-import { createSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  closeSchedulerExecutionAttemptWithoutEffects,
+  createSchedulerExecutionAttempt as createSchedulerExecutionAttemptAsync,
+  finalizeSchedulerExecutionAttemptInput,
+} from '../runtime/execution-attempts.js';
 import {
   createProductionNanoHostSessionDispatch,
   NanoHostEffectNotEnqueuedError,
 } from '../runtime/nanohost-session-dispatch.js';
+import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
+import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
@@ -34,17 +42,20 @@ import {
   createAndReserveWorkerStorageAttachment,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
+  type WorkerStorageAudienceSelection,
   type WorkerStorageBinding,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   ControlStoreWorkerError,
+  getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   bumpAdmittedTestStorageRevision,
   currentAdmittedTestNanoHostOwner,
@@ -145,57 +156,148 @@ async function releaseFixtureStorageToIdle(
   );
 }
 
-const attachmentOwners = new Map<string, AdmittedWorkerStorageAttachment>();
+const EMPTY_POLICY_DOCUMENT = { schemaVersion: 1, statements: [] } as const;
+const initializedAttachmentRoots = new Set<string>();
+let attachmentAttemptSeq = 0;
+
+interface AdmittedAttachmentContext {
+  readonly owner: AdmittedWorkerStorageAttachment;
+  readonly authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors'];
+}
 
 /**
- * Production reserves Worker storage only inside one open execution attempt on the admitted NanoHost owner.
- * The fixture keeps one such attempt per root for its setup writes.
+ * Production reserves Worker storage only inside one open execution attempt on the admitted NanoHost owner
+ * with published Workspace policy and a real audience snapshot proof.
  */
-async function attachmentOwner(
+async function withAttachmentOwner<T>(
   coreDb: CoreDb,
-  workspaceId: string,
-  threadId: string
-): Promise<AdmittedWorkerStorageAttachment> {
-  const existing = attachmentOwners.get(coreDb.dataRoot);
-  if (existing) return existing;
-  await recordTestNativeRuntimeTarget(coreDb, 'target_1', {
-    deploymentId: 'deployment_1',
-    identityId: 'identity_1',
-    allocationAt: NOW,
-    readyAt: NOW,
-  });
+  opts: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly launchId: string;
+    readonly responsibleUserId?: string;
+  },
+  run: (context: AdmittedAttachmentContext) => Promise<T>
+): Promise<T> {
+  if (!initializedAttachmentRoots.has(coreDb.dataRoot)) {
+    await recordTestNativeRuntimeTarget(coreDb, 'target_1', {
+      deploymentId: 'deployment_1',
+      identityId: 'identity_1',
+      allocationAt: NOW,
+      readyAt: NOW,
+    });
+    const workspaceScope = nativeProductScope(coreDb.dataRoot, {
+      kind: 'workspace',
+      workspaceId: opts.workspaceId,
+    });
+    await getControlStoreWorkerClient().open({
+      database: `workspace:${workspaceScope.path}`,
+      path: workspaceScope.path,
+      dataRoot: coreDb.dataRoot,
+      create: false,
+      initialize: 'workspace',
+      productOwner: workspaceScope.owner,
+      contentMount: workspaceScope.contentMount,
+    });
+    await createRuntimeConfigManager({ dataRoot: coreDb.dataRoot }).bindNativePolicyPublication(
+      coreDb
+    );
+    initializedAttachmentRoots.add(coreDb.dataRoot);
+  }
   const { value } = await openAdmittedTestNanoHost(coreDb);
   const target = await value.owner.readRuntimeTarget('target_1');
   if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
-  const turnId = testEntityId('tu', 'turn-environment-fixture');
-  const entry = createSchedulerAdmissionEntry(coreDb, {
-    backendId: 'nanohost',
-    queueEntryId: 'queue-environment-fixture',
-    requestedAgentId: 'agent-codex',
-    threadId,
-    triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-    turnId,
-    inputRef: schedulerFixtureInput(workspaceId, turnId, 'Prepare the Worker environment.'),
-    workspaceId,
+  const seq = ++attachmentAttemptSeq;
+  const turnId = testEntityId('tu', `turn-environment-fixture-${seq}`);
+  const requestId = randomUUID();
+  const responsibleUserId = opts.responsibleUserId ?? 'usr_00000000-0000-7000-8000-000000000001';
+  const triggerActor = { kind: 'user' as const, id: responsibleUserId };
+  const inputRef = await stageSchedulerStartInput(
+    coreDb.dataRoot,
+    { workspaceId: opts.workspaceId, threadId: opts.threadId, turnId },
+    requestId,
+    'Prepare the Worker environment.'
+  );
+  const admitted = await admitCoreScheduler(coreDb, {
+    mode: 'create',
+    entry: {
+      backendId: 'nanohost',
+      queueEntryId: `queue-environment-fixture-${seq}`,
+      requestId,
+      requestedAgentId: 'agent-codex',
+      timestamp: new Date().toISOString(),
+      triggerActor,
+      workspaceId: opts.workspaceId,
+      threadId: opts.threadId,
+      turnId,
+      inputRef,
+    },
   });
-  const attempt = createSchedulerExecutionAttempt(coreDb, {
-    entry,
-    preparationInput: { admission: entry },
+  if (admitted.kind !== 'queue') throw new Error('Fixture admission did not return queue.');
+  const attempt = await createSchedulerExecutionAttemptAsync(coreDb, {
+    entry: admitted.entry,
+    preparationInput: { admission: admitted.entry },
+    now: () => new Date().toISOString(),
   });
-  const owner: AdmittedWorkerStorageAttachment = {
-    attemptId: attempt.attemptId,
-    target: target.value,
-    readSnapshot: value.owner.readSnapshot,
-    write: value.owner.writeStorageAttachment,
-    authorizeContributor: () => true,
-    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
-  };
-  attachmentOwners.set(coreDb.dataRoot, owner);
-  return owner;
+  try {
+    await bindSchedulerExecutionAttemptSession(coreDb, {
+      attemptId: attempt.attemptId,
+      launchId: opts.launchId,
+      now: () => new Date().toISOString(),
+    });
+    const packageSnapshotId = `aepsnap_${turnId}_${opts.launchId}`;
+    await finalizeSchedulerExecutionAttemptInput(coreDb, {
+      attemptId: attempt.attemptId,
+      inputRef: packageSnapshotId,
+      bindingRef: `attempt-binding:${attempt.attemptId}`,
+      now: () => new Date().toISOString(),
+    });
+    const lineage = {
+      workspaceId: opts.workspaceId,
+      threadId: opts.threadId,
+      turnId,
+      triggerActor,
+      launchId: opts.launchId,
+      packageSnapshotId,
+      agentId: 'agent-codex',
+    };
+    const owner: AdmittedWorkerStorageAttachment = {
+      attemptId: attempt.attemptId,
+      target: target.value,
+      readSnapshot: value.owner.readSnapshot,
+      write: value.owner.writeStorageAttachment,
+      expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
+    };
+    const authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors'] = async (
+      contributors
+    ) => {
+      const result = await value.owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+        opts.workspaceId,
+        lineage,
+        EMPTY_POLICY_DOCUMENT,
+        contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+          workspaceId,
+          threadId,
+          contributorRef,
+        })),
+      ]);
+      if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+      return result.value;
+    };
+    return await run({ owner, authorizeContributors });
+  } finally {
+    await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+      attemptId: attempt.attemptId,
+      noOutstandingEffects: true,
+      cause: 'fixture-setup-complete',
+      requeue: false,
+      now: () => new Date().toISOString(),
+    });
+  }
 }
 
 afterEach(async () => {
-  attachmentOwners.clear();
+  initializedAttachmentRoots.clear();
   await shutdownControlStoreWorkerClient();
   for (const coreDb of openDbs.splice(0)) if (coreDb.sqlite.open) coreDb.sqlite.close();
   for (const root of cleanupRoots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -229,43 +331,50 @@ async function createFixture(
     tokenId: 'token_admin_local',
     workspaceIds: [],
   });
-  const owner = await attachmentOwner(coreDb, workspace.id, thread.id);
-  const allocation = testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_binding_1');
-  const reserved = await createAndReserveWorkerStorageAttachment(
+  const initialLaunchId = testEntityId('launch', 'session_1');
+  const { attached, targetId } = await withAttachmentOwner(
     coreDb,
-    {
-      ...allocation,
-      launchId: testEntityId('launch', 'session_1'),
-      authorizeContributor: () => true,
-      deploymentId: 'deployment_1',
-      layout: LAYOUT,
-      now: NOW,
-      purpose: 'work',
-      responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      runtimeTargetId: 'target_1',
-      threadId: thread.id,
-      workspaceId: workspace.id,
-    },
-    owner
-  );
-  const attached = await activateWorkerStorageAttachment(
-    coreDb,
-    {
-      attachmentGeneration: reserved.attachmentGeneration,
-      expectedRevision: reserved.revision,
-      sandboxBindingRef: 'sandbox_binding_1',
-      storageRef: reserved.storageRef,
-      targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-    },
-    owner
+    { workspaceId: workspace.id, threadId: thread.id, launchId: initialLaunchId },
+    async ({ owner, authorizeContributors }) => {
+      const allocation = testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_binding_1');
+      const reserved = await createAndReserveWorkerStorageAttachment(
+        coreDb,
+        {
+          ...allocation,
+          launchId: initialLaunchId,
+          authorizeContributors,
+          deploymentId: 'deployment_1',
+          layout: LAYOUT,
+          now: NOW,
+          purpose: 'work',
+          responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          runtimeTargetId: 'target_1',
+          threadId: thread.id,
+          workspaceId: workspace.id,
+        },
+        owner
+      );
+      const activated = await activateWorkerStorageAttachment(
+        coreDb,
+        {
+          attachmentGeneration: reserved.attachmentGeneration,
+          expectedRevision: reserved.revision,
+          sandboxBindingRef: 'sandbox_binding_1',
+          storageRef: reserved.storageRef,
+          targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+        },
+        owner
+      );
+      return { attached: activated, targetId: owner.target.targetId };
+    }
   );
   const nativeOwner = (await openAdmittedTestNanoHost(coreDb)).value.owner;
   const binding = await releaseFixtureStorageToIdle(coreDb, nativeOwner.releaseIdleSandboxStorage, {
     attachmentGeneration: attached.attachmentGeneration,
     expectedRevision: attached.revision,
     sandboxBindingRef: 'sandbox_binding_1',
-    storageRef: reserved.storageRef,
-    targetId: owner.target.targetId,
+    storageRef: attached.storageRef,
+    targetId,
   });
   const runtimeEffects: WorkerEnvironmentRuntimeEffects = {
     inspectImage: vi.fn(),
@@ -417,51 +526,68 @@ function addOtherMember(fixture: Fixture): void {
 /** Prepares a live shared attachment so another authorized caller can contribute during inspection. */
 async function prepareConcurrentContributor(fixture: Fixture): Promise<() => Promise<void>> {
   addOtherMember(fixture);
-  const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
-  const reserved = await reserveWorkerStorageAttachment(
+  const statusLaunchId = testEntityId('launch', 'session_status');
+  fixture.binding = await withAttachmentOwner(
     fixture.coreDb,
-    {
-      ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_status'),
-      launchId: testEntityId('launch', 'session_status'),
-      authorizeContributor: () => true,
-      expectedRevision: fixture.binding.revision,
-      layout: LAYOUT,
-      purpose: 'work',
-      responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      runtimeTargetId: 'target_1',
-      storageRef: fixture.binding.storageRef,
-      threadId: fixture.threadId,
-      workspaceId: fixture.workspaceId,
-    },
-    owner
-  );
-  fixture.binding = await activateWorkerStorageAttachment(
-    fixture.coreDb,
-    {
-      attachmentGeneration: reserved.attachmentGeneration,
-      expectedRevision: reserved.revision,
-      sandboxBindingRef: 'sandbox_status',
-      storageRef: reserved.storageRef,
-      targets: reserved.targets,
-    },
-    owner
+    { workspaceId: fixture.workspaceId, threadId: fixture.threadId, launchId: statusLaunchId },
+    async ({ owner, authorizeContributors }) => {
+      const reserved = await reserveWorkerStorageAttachment(
+        fixture.coreDb,
+        {
+          ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_status'),
+          launchId: statusLaunchId,
+          authorizeContributors,
+          expectedRevision: fixture.binding.revision,
+          layout: LAYOUT,
+          purpose: 'work',
+          responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          runtimeTargetId: 'target_1',
+          storageRef: fixture.binding.storageRef,
+          threadId: fixture.threadId,
+          workspaceId: fixture.workspaceId,
+        },
+        owner
+      );
+      return activateWorkerStorageAttachment(
+        fixture.coreDb,
+        {
+          attachmentGeneration: reserved.attachmentGeneration,
+          expectedRevision: reserved.revision,
+          sandboxBindingRef: 'sandbox_status',
+          storageRef: reserved.storageRef,
+          targets: reserved.targets,
+        },
+        owner
+      );
+    }
   );
   const thread = await fixture.store.createThread(fixture.workspaceId, 'Other shared work');
   return async () => {
     // This models another authorized caller's admission, not the status caller's authority.
-    await admitWorkerStorageContributor(
+    await withAttachmentOwner(
       fixture.coreDb,
       {
-        authorizeContributor: () => true,
-        expectedRevision: fixture.binding.revision,
-        layout: LAYOUT,
-        purpose: 'work',
-        responsibleUserId: testEntityId('usr', 'user_other'),
-        storageRef: fixture.binding.storageRef,
-        threadId: thread.id,
         workspaceId: fixture.workspaceId,
+        threadId: thread.id,
+        launchId: testEntityId('launch', 'session_status_other'),
+        responsibleUserId: testEntityId('usr', 'user_other'),
       },
-      owner
+      async ({ owner, authorizeContributors }) => {
+        await admitWorkerStorageContributor(
+          fixture.coreDb,
+          {
+            authorizeContributors,
+            expectedRevision: fixture.binding.revision,
+            layout: LAYOUT,
+            purpose: 'work',
+            responsibleUserId: testEntityId('usr', 'user_other'),
+            storageRef: fixture.binding.storageRef,
+            threadId: thread.id,
+            workspaceId: fixture.workspaceId,
+          },
+          owner
+        );
+      }
     );
   };
 }
@@ -1130,41 +1256,52 @@ describe('Worker environment operations', () => {
       const retainedBytes = 'Retained Volume bytes for the fake Host effect.';
       writeFileSync(retainedFile, retainedBytes);
       const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
-      const attachment = await attachmentOwner(
-        fixture.coreDb,
-        fixture.workspaceId,
-        fixture.threadId
-      );
       const previewRead = Promise.withResolvers<void>();
       // The competing real Native lifecycle continues even when the App refuses before reservation.
       const churn = previewRead.promise.then(async () => {
-        const reserved = await reserveWorkerStorageAttachment(
+        const raceLaunchId = testEntityId('launch', 'purge-revision-race');
+        const attached = await withAttachmentOwner(
           fixture.coreDb,
           {
-            ...testVolumeAllocation(attachment.target.physicalEpoch, NOW, 'purge_revision_race'),
-            launchId: testEntityId('launch', 'purge-revision-race'),
-            authorizeContributor: () => true,
-            expectedRevision: baseline.revision,
-            layout: baseline.layout,
-            purpose: 'work',
-            responsibleUserId: fixture.actor.userId,
-            runtimeTargetId: baseline.runtimeTargetId,
-            storageRef: baseline.storageRef,
-            threadId: fixture.threadId,
             workspaceId: fixture.workspaceId,
+            threadId: fixture.threadId,
+            launchId: raceLaunchId,
+            responsibleUserId: fixture.actor.userId,
           },
-          attachment
-        );
-        const attached = await activateWorkerStorageAttachment(
-          fixture.coreDb,
-          {
-            attachmentGeneration: reserved.attachmentGeneration,
-            expectedRevision: reserved.revision,
-            sandboxBindingRef: 'purge_revision_race',
-            storageRef: reserved.storageRef,
-            targets: reserved.targets,
-          },
-          attachment
+          async ({ owner: attachment, authorizeContributors }) => {
+            const reserved = await reserveWorkerStorageAttachment(
+              fixture.coreDb,
+              {
+                ...testVolumeAllocation(
+                  attachment.target.physicalEpoch,
+                  NOW,
+                  'purge_revision_race'
+                ),
+                launchId: raceLaunchId,
+                authorizeContributors,
+                expectedRevision: baseline.revision,
+                layout: baseline.layout,
+                purpose: 'work',
+                responsibleUserId: fixture.actor.userId,
+                runtimeTargetId: baseline.runtimeTargetId,
+                storageRef: baseline.storageRef,
+                threadId: fixture.threadId,
+                workspaceId: fixture.workspaceId,
+              },
+              attachment
+            );
+            return activateWorkerStorageAttachment(
+              fixture.coreDb,
+              {
+                attachmentGeneration: reserved.attachmentGeneration,
+                expectedRevision: reserved.revision,
+                sandboxBindingRef: 'purge_revision_race',
+                storageRef: reserved.storageRef,
+                targets: reserved.targets,
+              },
+              attachment
+            );
+          }
         );
         return releaseFixtureStorageToIdle(fixture.coreDb, owner.releaseIdleSandboxStorage, {
           attachmentGeneration: attached.attachmentGeneration,
@@ -1583,34 +1720,41 @@ describe('Worker environment operations', () => {
         throw new Error('Pending inspection recovery must never redispatch purgeStorage.');
       },
     });
-    const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
-    const siblingReserved = await createAndReserveWorkerStorageAttachment(
+    const siblingLaunchId = testEntityId('launch', 'session_sibling_hp28');
+    const { siblingReserved, targetId: siblingTargetId } = await withAttachmentOwner(
       fixture.coreDb,
-      {
-        ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox-binding-sibling'),
-        launchId: testEntityId('launch', 'session_sibling_hp28'),
-        authorizeContributor: () => true,
-        deploymentId: 'deployment_1',
-        layout: LAYOUT,
-        now: NOW,
-        purpose: 'work',
-        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        runtimeTargetId: 'target_1',
-        threadId: fixture.threadId,
-        workspaceId: fixture.workspaceId,
-      },
-      owner
-    );
-    await activateWorkerStorageAttachment(
-      fixture.coreDb,
-      {
-        attachmentGeneration: siblingReserved.attachmentGeneration,
-        expectedRevision: siblingReserved.revision,
-        sandboxBindingRef: 'sandbox-binding-sibling',
-        storageRef: siblingReserved.storageRef,
-        targets: siblingReserved.targets.map((target) => ({ ...target, initialized: true })),
-      },
-      owner
+      { workspaceId: fixture.workspaceId, threadId: fixture.threadId, launchId: siblingLaunchId },
+      async ({ owner, authorizeContributors }) => {
+        const reserved = await createAndReserveWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox-binding-sibling'),
+            launchId: siblingLaunchId,
+            authorizeContributors,
+            deploymentId: 'deployment_1',
+            layout: LAYOUT,
+            now: NOW,
+            purpose: 'work',
+            responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+            runtimeTargetId: 'target_1',
+            threadId: fixture.threadId,
+            workspaceId: fixture.workspaceId,
+          },
+          owner
+        );
+        await activateWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            attachmentGeneration: reserved.attachmentGeneration,
+            expectedRevision: reserved.revision,
+            sandboxBindingRef: 'sandbox-binding-sibling',
+            storageRef: reserved.storageRef,
+            targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+          },
+          owner
+        );
+        return { siblingReserved: reserved, targetId: owner.target.targetId };
+      }
     );
     const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
     const siblingBefore = await releaseFixtureStorageToIdle(
@@ -1621,7 +1765,7 @@ describe('Worker environment operations', () => {
         expectedRevision: siblingReserved.revision + 1,
         sandboxBindingRef: 'sandbox-binding-sibling',
         storageRef: siblingReserved.storageRef,
-        targetId: owner.target.targetId,
+        targetId: siblingTargetId,
       }
     );
 
@@ -2016,7 +2160,7 @@ async function runStoppedPurgeProducer(cut: Hp28ProducerCut, expireDelete = fals
   };
   const initialBinding = seed.binding;
   const oldRequestId = randomUUID();
-  attachmentOwners.clear();
+  initializedAttachmentRoots.clear();
   await shutdownControlStoreWorkerClient();
   seed.coreDb.sqlite.close();
 
@@ -2330,34 +2474,46 @@ describe('HP28 pending Worker environment purge recovery', () => {
     cleanupRoots.push(fixture.coreDb.dataRoot);
 
     // Create a second independent idle binding in the same Workspace.
-    const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
-    const secondReserved = await createAndReserveWorkerStorageAttachment(
+    const secondLaunchId = testEntityId('launch', 'session_hp28_second');
+    const { secondAttached, targetId: secondTargetId } = await withAttachmentOwner(
       fixture.coreDb,
       {
-        ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_hp28_second'),
-        launchId: testEntityId('launch', 'session_hp28_second'),
-        authorizeContributor: () => true,
-        deploymentId: 'deployment_1',
-        layout: LAYOUT,
-        now: NOW,
-        purpose: 'work',
-        responsibleUserId: fixture.actor.userId,
-        runtimeTargetId: 'target_1',
-        threadId: fixture.threadId,
         workspaceId: fixture.workspaceId,
+        threadId: fixture.threadId,
+        launchId: secondLaunchId,
+        responsibleUserId: fixture.actor.userId,
       },
-      owner
-    );
-    const secondAttached = await activateWorkerStorageAttachment(
-      fixture.coreDb,
-      {
-        attachmentGeneration: secondReserved.attachmentGeneration,
-        expectedRevision: secondReserved.revision,
-        sandboxBindingRef: 'sandbox_hp28_second',
-        storageRef: secondReserved.storageRef,
-        targets: secondReserved.targets.map((target) => ({ ...target, initialized: true })),
-      },
-      owner
+      async ({ owner, authorizeContributors }) => {
+        const secondReserved = await createAndReserveWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_hp28_second'),
+            launchId: secondLaunchId,
+            authorizeContributors,
+            deploymentId: 'deployment_1',
+            layout: LAYOUT,
+            now: NOW,
+            purpose: 'work',
+            responsibleUserId: fixture.actor.userId,
+            runtimeTargetId: 'target_1',
+            threadId: fixture.threadId,
+            workspaceId: fixture.workspaceId,
+          },
+          owner
+        );
+        const activated = await activateWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            attachmentGeneration: secondReserved.attachmentGeneration,
+            expectedRevision: secondReserved.revision,
+            sandboxBindingRef: 'sandbox_hp28_second',
+            storageRef: secondReserved.storageRef,
+            targets: secondReserved.targets.map((target) => ({ ...target, initialized: true })),
+          },
+          owner
+        );
+        return { secondAttached: activated, targetId: owner.target.targetId };
+      }
     );
     const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
     const secondIdle = await releaseFixtureStorageToIdle(
@@ -2367,8 +2523,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
         attachmentGeneration: secondAttached.attachmentGeneration,
         expectedRevision: secondAttached.revision,
         sandboxBindingRef: 'sandbox_hp28_second',
-        storageRef: secondReserved.storageRef,
-        targetId: owner.target.targetId,
+        storageRef: secondAttached.storageRef,
+        targetId: secondTargetId,
       }
     );
 
@@ -2607,7 +2763,6 @@ describe('HP28 pending Worker environment purge recovery', () => {
     it(`rejects false retention on pending purge recovery for ${defect} without retiring the Deleting volume`, async () => {
       const fixture = await createFixture();
       cleanupRoots.push(fixture.coreDb.dataRoot);
-      const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
       const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
 
       // Narrow the layout in generation 2 so `/sandbox` is an authentic inactive retained target (`active: false, initialized: true`).
@@ -2615,36 +2770,49 @@ describe('HP28 pending Worker environment purge recovery', () => {
         ...LAYOUT,
         targets: [{ target: '/workspace' }],
       };
-      const reserved2 = await reserveWorkerStorageAttachment(
+      const defectLaunchId = testEntityId('launch', `session_hp28_${defect}`);
+      const { attached2, targetId: defectTargetId } = await withAttachmentOwner(
         fixture.coreDb,
         {
-          ...testVolumeAllocation(owner.target.physicalEpoch, NOW, `sandbox_hp28_${defect}`),
-          launchId: testEntityId('launch', `session_hp28_${defect}`),
-          authorizeContributor: () => true,
-          expectedRevision: fixture.binding.revision,
-          layout: narrowedLayout,
-          now: NOW,
-          purpose: 'work',
-          responsibleUserId: fixture.actor.userId,
-          runtimeTargetId: 'target_1',
-          storageRef: fixture.binding.storageRef,
-          threadId: fixture.threadId,
           workspaceId: fixture.workspaceId,
+          threadId: fixture.threadId,
+          launchId: defectLaunchId,
+          responsibleUserId: fixture.actor.userId,
         },
-        owner
-      );
-      const attached2 = await activateWorkerStorageAttachment(
-        fixture.coreDb,
-        {
-          attachmentGeneration: reserved2.attachmentGeneration,
-          expectedRevision: reserved2.revision,
-          sandboxBindingRef: `sandbox_hp28_${defect}`,
-          storageRef: reserved2.storageRef,
-          targets: reserved2.targets
-            .filter((target) => target.active)
-            .map((target) => ({ ...target, initialized: true })),
-        },
-        owner
+        async ({ owner, authorizeContributors }) => {
+          const reserved2 = await reserveWorkerStorageAttachment(
+            fixture.coreDb,
+            {
+              ...testVolumeAllocation(owner.target.physicalEpoch, NOW, `sandbox_hp28_${defect}`),
+              launchId: defectLaunchId,
+              authorizeContributors,
+              expectedRevision: fixture.binding.revision,
+              layout: narrowedLayout,
+              now: NOW,
+              purpose: 'work',
+              responsibleUserId: fixture.actor.userId,
+              runtimeTargetId: 'target_1',
+              storageRef: fixture.binding.storageRef,
+              threadId: fixture.threadId,
+              workspaceId: fixture.workspaceId,
+            },
+            owner
+          );
+          const activated = await activateWorkerStorageAttachment(
+            fixture.coreDb,
+            {
+              attachmentGeneration: reserved2.attachmentGeneration,
+              expectedRevision: reserved2.revision,
+              sandboxBindingRef: `sandbox_hp28_${defect}`,
+              storageRef: reserved2.storageRef,
+              targets: reserved2.targets
+                .filter((target) => target.active)
+                .map((target) => ({ ...target, initialized: true })),
+            },
+            owner
+          );
+          return { attached2: activated, targetId: owner.target.targetId };
+        }
       );
       const idleWithInactive = await releaseFixtureStorageToIdle(
         fixture.coreDb,
@@ -2653,8 +2821,8 @@ describe('HP28 pending Worker environment purge recovery', () => {
           attachmentGeneration: attached2.attachmentGeneration,
           expectedRevision: attached2.revision,
           sandboxBindingRef: `sandbox_hp28_${defect}`,
-          storageRef: reserved2.storageRef,
-          targetId: owner.target.targetId,
+          storageRef: attached2.storageRef,
+          targetId: defectTargetId,
         }
       );
       expect(idleWithInactive.targets).toEqual(
@@ -2672,7 +2840,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         storageRef: idleWithInactive.storageRef,
       });
 
-      attachmentOwners.clear();
+      initializedAttachmentRoots.clear();
       await shutdownControlStoreWorkerClient();
       fixture.coreDb.sqlite.close();
 
