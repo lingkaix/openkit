@@ -80,7 +80,6 @@ import {
   assertCurrentSchedulerRetirementSelection,
   readHarnessLoginThread,
 } from '../runtime/harness-login-selection.js';
-import { commandInputHash } from '../runtime/idempotent-command.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { hasNoWorkerPlacement, readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
@@ -183,6 +182,7 @@ import {
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
 import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
+import { commandInputHash } from './control-store-input.js';
 import { readProduct, readThreadItemPosition } from './control-store-product-records.js';
 import { readSandboxResidentByBindingRefs } from './control-store-read-metadata.js';
 import type {

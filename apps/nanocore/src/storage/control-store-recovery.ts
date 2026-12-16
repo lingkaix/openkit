@@ -36,7 +36,6 @@ import {
   ControlGoalCommandInputSchema,
 } from '../runtime/goal-codecs.js';
 import { readUnsettledWorkspaceGoals } from '../runtime/goal-native.js';
-import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
   applyPendingCloseout,
   type ControlPendingCommandInput,
@@ -58,6 +57,7 @@ import {
   readCommandRequestRecordsFromSqlite,
 } from './command-request-records.js';
 import { ControlProductPreconditionError } from './control-product-writer.js';
+import { commandInputHash } from './control-store-input.js';
 import {
   applyControlPendingTransition,
   type ControlPendingTransition,

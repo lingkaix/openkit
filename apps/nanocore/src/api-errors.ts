@@ -6,13 +6,12 @@ import type { Actor } from './auth/identity.js';
 import { KernelCommandError } from './generative-kernel/errors.js';
 import { KnowledgePageValidationError } from './knowledge/okf.js';
 import type { projectOperationError } from './operation-error.js';
-import { IdempotencyKeyConflictError } from './operation-error.js';
+import { IdempotencyKeyConflictError, TurnStartValidationError } from './operation-error.js';
 import { WorkspaceCaptureAdmissionError } from './operation-error-core.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 } from './runtime/aep-snapshot-ledger.js';
-import { TurnStartValidationError } from './runtime/orchestrator.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 
 /**

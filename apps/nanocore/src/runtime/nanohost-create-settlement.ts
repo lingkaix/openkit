@@ -6,11 +6,13 @@ import { FsStore } from '../lib/store.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
+  borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { currentScopeLifetime } from '../storage/main-read-handles.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 
 import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
@@ -53,7 +55,6 @@ import type {
   readNanoHostOriginalPlacement,
 } from './worker-backend-session-records.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
-import { endWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -804,3 +805,107 @@ export const bindCreateReceiptRecovery =
     }
     return { queries, ackRequestIds };
   };
+
+export async function readWorkerTurnJournal(
+  workspaceDb: WorkspaceDb,
+  turnId: string,
+  selection: import('../storage/core-write-reads.js').CoreWriteReadQueryMap['workspace.worker-turn-journal']['params']['selection'],
+  generation?: number
+) {
+  const opening = currentScopeLifetime(workspaceDb, true);
+  if (!opening) throw new Error('Worker Turn Workspace is unavailable.');
+  const { dataRoot, workspaceId } = workspaceDb;
+  const result = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+    dataRoot,
+    workspaceId,
+    'workspace.worker-turn-journal',
+    { workspaceId, turnId, path: opening.path, selection }
+  );
+  if (
+    result.state !== 'value' ||
+    currentScopeLifetime(workspaceDb, true) !== opening ||
+    (generation !== undefined && result.openingGeneration !== generation)
+  )
+    throw new Error('Worker Turn journal is unavailable.');
+  return { ...result.value, generation: result.openingGeneration };
+}
+
+export async function endWorkerTurnJournalStep(
+  store: FsStore,
+  workspaceScope: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
+  intent: ExecutionJournalIntent,
+  state: 'completed' | 'failed' | 'unknown' | 'cancelled',
+  outputRefs: readonly string[] = [],
+  consumeIntent?: ExecutionJournalIntent
+): Promise<void> {
+  const workspaceDb = borrowAdmittedWorkspaceReadDb(
+    workspaceScope.dataRoot,
+    workspaceScope.workspaceId
+  );
+  const journal = await readWorkerTurnJournal(workspaceDb, intent.execution.workId, {
+    kind: 'root',
+  });
+  if (journal.kind !== 'root') throw new Error('Worker Turn root is unavailable.');
+  const { root } = journal;
+  const { control, parent, carriage, inspectedStep } = intent;
+  const ref = { execution: root.ref, stepId: intent.stepId };
+  // A reservation request advancing after this read makes the settlement revision stale.
+  if (control.kind === 'materialize' && carriage.operation === 'sandbox.create') {
+    const selected = await readWorkerTurnJournal(
+      workspaceDb,
+      intent.execution.workId,
+      { kind: 'invocation', ref },
+      journal.generation
+    );
+    if (
+      selected.kind !== 'invocation' ||
+      !isDeepStrictEqual(control.authorityRefs, selected.invocation.control.authorityRefs)
+    )
+      throw new Error('NanoHost Create reservation changed before settlement.');
+  }
+  const acknowledgedHarnessWait =
+    control.operationId === null &&
+    parent === null &&
+    inspectedStep === null &&
+    state === 'completed' &&
+    outputRefs.length === 1 &&
+    /^worker\.(?:session\.(?:open|inspect|close)|turn\.(?:start|steer|interrupt))\.wait$/.test(
+      carriage.operation
+    );
+  const observedCommand =
+    control.operationId !== null &&
+    [
+      'open-session',
+      'inspect-session',
+      'deliver-start',
+      'deliver-steer',
+      'collect',
+      'consume-receipt',
+    ].includes(control.kind);
+  const observedChild =
+    root.phase === 'open' &&
+    control.attemptId !== null &&
+    (observedCommand || acknowledgedHarnessWait)
+      ? { control, parent, carriage, inspectedStep }
+      : undefined;
+  const settlement: Parameters<FsStore['settleWorkspaceExecutionJournalStep']>[1] = {
+    ref,
+    expectedExecutionRevision: root.revision,
+    state,
+    outputRefs,
+    span: {
+      ...intent.span,
+      endTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+      status: { code: state === 'completed' ? 'OK' : 'ERROR' },
+    },
+    nextPhase: root.phase,
+    terminalCause: root.terminalCause,
+    exclusionRefs: root.exclusionRefs,
+    ...(observedChild ? { observedChild } : {}),
+  };
+  await store.settleWorkspaceExecutionJournalStep(
+    workspaceScope.workspaceId,
+    settlement,
+    consumeIntent
+  );
+}

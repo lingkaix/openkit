@@ -198,10 +198,7 @@ import {
   type WriteNanoHostIdleSandboxLifecycle,
 } from './nanohost-harness.js';
 import { executeTurnImageObject } from './nanohost-image-journal.js';
-import {
-  type PriorEpochQualification,
-  requireReleasedPriorEpochWriter,
-} from './nanohost-prior-epoch.js';
+import type { PriorEpochQualification } from './nanohost-prior-epoch.js';
 import {
   NanoHostCleanupFencePendingError,
   NanoHostHarnessOutageError,
@@ -259,7 +256,10 @@ import {
   requireWorkerCredentialCheckValues,
   type WorkerCredentialCheckValues,
 } from './worker-credential-guard.js';
-import { parseNanoHostImageInspection } from './worker-environment-runtime-effects.js';
+import {
+  parseNanoHostImageInspection,
+  requireReleasedPriorEpochWriter,
+} from './worker-environment-runtime-effects.js';
 import type {
   NanoHostContextPackageImport,
   SandboxTurnWorkspaceAdmission,

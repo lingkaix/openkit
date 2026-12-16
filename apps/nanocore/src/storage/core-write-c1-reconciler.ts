@@ -925,7 +925,13 @@ export class CoreWriteC1ReadWorkerClient {
     if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
       worker = new Worker(
         pathToFileURL(
-          join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'core-write-c2a-read-worker.js')
+          join(
+            tmpdir(),
+            'nanocore-worker',
+            'dist',
+            'storage',
+            'core-write-c2a-read-worker.bundle.mjs'
+          )
         )
       );
     } else if (import.meta.url.endsWith('.ts')) {
@@ -937,7 +943,7 @@ export class CoreWriteC1ReadWorkerClient {
         { eval: true }
       );
     } else {
-      worker = new Worker(new URL('./core-write-c2a-read-worker.js', import.meta.url));
+      worker = new Worker(new URL('./core-write-c2a-read-worker.bundle.mjs', import.meta.url));
     }
     const failAll = (reason: string) => {
       if (this.worker !== worker) return;

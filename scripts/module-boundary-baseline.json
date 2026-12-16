@@ -174,8 +174,7 @@
       "apps/nanocore/src/generative-kernel/errors.ts|KernelCommandError": 1,
       "apps/nanocore/src/knowledge/okf.ts|KnowledgePageValidationError": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentSnapshotPreparationError": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentSnapshotReadError": 1,
-      "apps/nanocore/src/runtime/orchestrator.ts|TurnStartValidationError": 1
+      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentSnapshotReadError": 1
     },
     "apps/nanocore/src/app-dashboard.ts": {
       "apps/nanocore/src/artifact-catalog.ts|listOutputArtifacts": 1,
@@ -4369,7 +4368,6 @@
       "apps/nanocore/src/runtime/goal-owner.ts|applyControlGoalCommand": 1,
       "apps/nanocore/src/runtime/goal-owner.ts|prepareControlGoalCommand": 1,
       "apps/nanocore/src/runtime/goal-retained-v1.ts|StoredGoalCompletionCandidateV1Schema": 1,
-      "apps/nanocore/src/runtime/idempotent-command.ts|IdempotencyKeyConflictError": 1,
       "apps/nanocore/src/runtime/nanohost-harness-records.ts|acknowledgeNanoHostHarnessResult": 1,
       "apps/nanocore/src/runtime/nanohost-harness-records.ts|drainNanoHostSandboxAdmission": 1,
       "apps/nanocore/src/runtime/nanohost-harness-records.ts|inspectNanoHostIdleCloseConsumption": 1,
@@ -8258,7 +8256,6 @@
       "apps/nanocore/src/runtime/goal-native.ts": 1,
       "apps/nanocore/src/runtime/goal-owner.ts": 1,
       "apps/nanocore/src/runtime/goal-retained-v1.ts": 1,
-      "apps/nanocore/src/runtime/idempotent-command.ts": 1,
       "apps/nanocore/src/runtime/nanohost-attempt-records.ts": 1,
       "apps/nanocore/src/runtime/nanohost-attempt-recovery.ts": 1,
       "apps/nanocore/src/runtime/nanohost-harness-records.ts": 1,
@@ -9120,14 +9117,10 @@
     }
   },
   "cycleEdges": {
-    "apps/nanocore/src/api-errors.ts": {
-      "apps/nanocore/src/runtime/orchestrator.ts": 1
-    },
     "apps/nanocore/src/auth/access-token-store.ts": {
       "apps/nanocore/src/auth/run-bound-access-token-native.ts": 1
     },
     "apps/nanocore/src/auth/operation-authorizer.ts": {
-      "apps/nanocore/src/api-errors.ts": 1,
       "apps/nanocore/src/auth/access-token-store.ts": 1
     },
     "apps/nanocore/src/auth/run-bound-access-token-native.ts": {
@@ -9220,19 +9213,11 @@
     "apps/nanocore/src/runtime/goal-task-policy-context.ts": {
       "apps/nanocore/src/runtime/goal-owner.ts": 1
     },
-    "apps/nanocore/src/runtime/harness-login-selection.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts": 1,
-      "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
-      "apps/nanocore/src/runtime/worker-credential-authority.ts": 1
-    },
     "apps/nanocore/src/runtime/idempotent-command.ts": {
       "apps/nanocore/src/lib/store.ts": 1
     },
     "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts": {
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1
-    },
-    "apps/nanocore/src/runtime/orchestrator.ts": {
-      "apps/nanocore/src/runtime/harness-login-selection.ts": 1
     },
     "apps/nanocore/src/runtime/pending-request-disclosure.ts": {
       "apps/nanocore/src/knowledge/memory-forget.ts": 1

@@ -97,7 +97,11 @@ import {
 } from '../knowledge/schema-application.js';
 import { ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
 import { AttentionError } from '../notifications/attention-error.js';
-import { OperationError, projectControlCapabilityFailure } from '../operation-error.js';
+import {
+  IdempotencyKeyConflictError,
+  OperationError,
+  projectControlCapabilityFailure,
+} from '../operation-error.js';
 import {
   findNamedAgentEnvironmentPackageSnapshot,
   recordAgentEnvironmentPackageSnapshot,
@@ -130,7 +134,6 @@ import {
   prepareControlGoalCommand,
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
-import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import { hasNoWorkerPlacement } from '../runtime/nanohost-attempt-records.js';
 import { hasNanoHostAttemptPreEffectProof } from '../runtime/nanohost-attempt-recovery.js';
 import {

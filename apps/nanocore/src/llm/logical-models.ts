@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import type { ProviderModelDiagnostic } from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentLlmModelParameters,
@@ -5,9 +6,6 @@ import {
   type GatewayConfig,
   resolveProviderSubscriptionFamily,
 } from '@openkit/config-schema';
-import modelsDevCatalog from '@openkit/models-dev-catalog/snapshots/2026-10-01/api.json' with {
-  type: 'json',
-};
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import type { ProviderProfile } from '../config/providers-loader.js';
 import { type LocalBackendId, probeLocalSupply } from '../local-ai/supply.js';
@@ -75,7 +73,15 @@ interface ModelsDevProvider {
   readonly models?: Readonly<Record<string, ModelsDevModel>>;
 }
 
-const catalog = modelsDevCatalog as Readonly<Record<string, ModelsDevProvider>>;
+const loadModelsDevCatalogJson = createRequire(import.meta.url);
+let cachedCatalog: Readonly<Record<string, ModelsDevProvider>> | undefined;
+
+function getModelsDevCatalog(): Readonly<Record<string, ModelsDevProvider>> {
+  cachedCatalog ??= loadModelsDevCatalogJson(
+    '@openkit/models-dev-catalog/snapshots/2026-10-01/api.json'
+  ) as Readonly<Record<string, ModelsDevProvider>>;
+  return cachedCatalog;
+}
 
 /** Private route metadata; Gateway supply eligibility never grants native Login authority. */
 export interface ResolvedLogicalModelRoute {
@@ -802,6 +808,7 @@ function providerCatalog(
     profile.id,
     modelNamespace,
   ];
+  const catalog = getModelsDevCatalog();
   return candidates
     .flatMap((candidate) => (candidate ? [candidate, candidate.replaceAll('_', '-')] : []))
     .map((candidate) => catalog[candidate])

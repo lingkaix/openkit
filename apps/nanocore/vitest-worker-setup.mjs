@@ -5,7 +5,10 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { prepareNativeCredentialHelper } from '../../tests/support/native-credential-helper.mjs';
-import { buildControlStoreWorker } from './scripts/build-control-store-worker.mjs';
+import {
+  buildControlStoreWorker,
+  buildCoreWriteReadWorker,
+} from './scripts/build-control-store-worker.mjs';
 
 /** Compile the real source entry and native Workers once per invocation, before any test starts its clock. */
 export default async function setup() {
@@ -70,6 +73,9 @@ export default async function setup() {
       logLevel: 'warning',
     }),
     buildControlStoreWorker(join(root, 'dist', 'storage', 'control-store-worker.bundle.mjs')),
+    buildCoreWriteReadWorker(
+      join(root, 'dist', 'storage', 'core-write-c2a-read-worker.bundle.mjs')
+    ),
     build({
       ...options,
       entryPoints: ['src/storage/workspace-backup-worker.ts'],

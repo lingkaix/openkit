@@ -10,19 +10,19 @@ const nativePackages = ['better-sqlite3', '@napi-rs/canvas'];
 const pdfEntry = 'pdfjs-dist/legacy/build/pdf.mjs';
 
 /**
- * Builds the shipped native entry with one internal module instance, including lazy imports.
+ * Builds one shipped native worker entry with a single internal module instance.
  *
- * The optional output path lets the compiled-entry regression relocate the same artifact.
- * It does not change the production graph or add a runtime setting.
- * @param {string} [outfile] Destination in a dist/storage-shaped directory.
+ * @param {{
+ *   entryPoint: string;
+ *   outfile: string;
+ *   allowPdfDynamicImport?: boolean;
+ * }} options Build parameters.
  * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
  */
-export async function buildControlStoreWorker(
-  outfile = join(storageOutput, 'control-store-worker.bundle.mjs')
-) {
+async function buildNativeWorkerBundle({ entryPoint, outfile, allowPdfDynamicImport = false }) {
   const result = await build({
     absWorkingDir: appRoot,
-    entryPoints: ['src/storage/control-store-worker.ts'],
+    entryPoints: [entryPoint],
     outfile,
     bundle: true,
     platform: 'node',
@@ -45,12 +45,16 @@ export async function buildControlStoreWorker(
       {
         name: 'native-worker-resource-bases',
         setup(builder) {
-          builder.onResolve({ filter: /^pdfjs-dist\// }, (args) => {
-            if (args.kind !== 'dynamic-import' || args.path !== pdfEntry) {
-              throw new Error('The native worker must keep the PDF engine on its dynamic branch.');
-            }
-            return { path: args.path, external: true };
-          });
+          if (allowPdfDynamicImport) {
+            builder.onResolve({ filter: /^pdfjs-dist\// }, (args) => {
+              if (args.kind !== 'dynamic-import' || args.path !== pdfEntry) {
+                throw new Error(
+                  'The native worker must keep the PDF engine on its dynamic branch.'
+                );
+              }
+              return { path: args.path, external: true };
+            });
+          }
           builder.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, (args) => {
             const contents = readFileSync(args.path, 'utf8');
             if (!contents.includes('import.meta.url')) return;
@@ -79,13 +83,20 @@ export async function buildControlStoreWorker(
       },
     ],
   });
+  for (const inputPath of Object.keys(result.metafile.inputs)) {
+    if (inputPath.includes('models-dev-catalog')) {
+      throw new Error(`Native worker bundle must not include models-dev-catalog: ${inputPath}`);
+    }
+  }
   for (const output of Object.values(result.metafile.outputs)) {
     for (const dependency of output.imports) {
       if (
         !dependency.external ||
         isBuiltin(dependency.path) ||
         nativePackages.includes(dependency.path) ||
-        (dependency.kind === 'dynamic-import' && dependency.path === pdfEntry)
+        (allowPdfDynamicImport &&
+          dependency.kind === 'dynamic-import' &&
+          dependency.path === pdfEntry)
       ) {
         continue;
       }
@@ -95,6 +106,39 @@ export async function buildControlStoreWorker(
   return result;
 }
 
+/**
+ * Builds the shipped native writer entry with one internal module instance, including lazy imports.
+ *
+ * The optional output path lets the compiled-entry regression relocate the same artifact.
+ * It does not change the production graph or add a runtime setting.
+ * @param {string} [outfile] Destination in a dist/storage-shaped directory.
+ * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
+ */
+export async function buildControlStoreWorker(
+  outfile = join(storageOutput, 'control-store-worker.bundle.mjs')
+) {
+  return buildNativeWorkerBundle({
+    entryPoint: 'src/storage/control-store-worker.ts',
+    outfile,
+    allowPdfDynamicImport: true,
+  });
+}
+
+/**
+ * Builds the shipped off-Main bounded WAL snapshot read worker bundle.
+ *
+ * @param {string} [outfile] Destination in a dist/storage-shaped directory.
+ * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
+ */
+export async function buildCoreWriteReadWorker(
+  outfile = join(storageOutput, 'core-write-c2a-read-worker.bundle.mjs')
+) {
+  return buildNativeWorkerBundle({
+    entryPoint: 'src/storage/core-write-c2a-read-worker.ts',
+    outfile,
+  });
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  await buildControlStoreWorker();
+  await Promise.all([buildControlStoreWorker(), buildCoreWriteReadWorker()]);
 }
