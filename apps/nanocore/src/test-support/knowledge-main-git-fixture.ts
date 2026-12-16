@@ -23,6 +23,7 @@ import { registerUserKnowledgeSource } from '../knowledge/scoped-knowledge-sourc
 import { initializeScopedNotebook } from '../knowledge/scoped-notebook-owner.js';
 import type { ServerKnowledgeMaintenanceDependencies } from '../knowledge/server-knowledge-maintenance.js';
 import { registerServerKnowledgeSource } from '../knowledge/server-knowledge-owner.js';
+import { FsStore } from '../lib/store.js';
 import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
@@ -32,10 +33,11 @@ import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { serializeKnowledgePageFixture } from './knowledge-page.js';
-import { ensureLocalUser } from './local-user.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from './local-user.js';
 import { openTestServerWork } from './server-work-store.js';
 import { createTestStore } from './store.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from './workspace-notebook.js';
 
 /**
  * Shared real-storage setup for the Main-thread Git launch witnesses. Each fixture owns its
@@ -348,4 +350,36 @@ export async function memoryFixture() {
     memoryPageDigest: `sha256:${createHash('sha256').update(memoryPage).digest('hex')}`,
     askMemory: () => askKnowledgeAgent(dependencies, question),
   };
+}
+
+const roots: string[] = [];
+const databases: ReturnType<typeof openCoreDb>[] = [];
+
+/** Closes the Core handles of each `workspaceNotebookFixture`; the caller runs it before the native writer stops. */
+export function closeWorkspaceNotebookFixtureDatabases() {
+  for (const db of databases.splice(0)) db.sqlite.close();
+}
+
+/** Removes the data root of each `workspaceNotebookFixture`; the caller runs it after the native writer stops. */
+export function removeWorkspaceNotebookFixtureRoots() {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+}
+
+/** Workspace notebook fixture of knowledge-notebook-main-git-launch.test.ts; follows the fixture of knowledge-notebook-reads.test.ts: real storage, membership and Git. */
+export async function workspaceNotebookFixture() {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-main-git-launch-'));
+  roots.push(dataRoot);
+  const coreDb = openCoreDb(dataRoot);
+  databases.push(coreDb);
+  applyMigrations(coreDb);
+  ensureLocalUser(coreDb);
+  const store = new FsStore({ dataRoot });
+  const workspace = await store.createWorkspace('Main git launch witness', {
+    requestId: randomUUID(),
+    producer: { kind: 'user', id: LOCAL_USER_ID },
+    instructionReference: 'test-owned-fresh-workspace',
+  });
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: LOCAL_USER_ID });
+  const notebook = () => readTestWorkspaceNotebookSelection(dataRoot, workspace.id).notebook;
+  return { dataRoot, workspaceId: workspace.id, coreDb, store, notebook };
 }

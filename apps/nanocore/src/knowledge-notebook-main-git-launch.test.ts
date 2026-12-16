@@ -1,23 +1,17 @@
 // openkit-test-platform: posix
 
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FsStore } from './lib/store.js';
 import { closeRetrievalServices } from './retrieval-service.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { openCoreDb } from './storage/db.js';
-import { applyMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
-import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import {
-  ensureLocalUser,
-  FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
-} from './test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
-import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
+  closeWorkspaceNotebookFixtureDatabases,
+  workspaceNotebookFixture as fixture,
+  removeWorkspaceNotebookFixtureRoots,
+} from './test-support/knowledge-main-git-fixture.js';
+import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
+import { FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from './test-support/local-user.js';
 import { corruptTestWorkspaceNotebookCommit } from './test-support/workspace-notebook-corruption.js';
 
 /** Counts git child-process launches made on this test thread, the thread that serves the requests. */
@@ -41,35 +35,13 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
-const roots: string[] = [];
-const databases: ReturnType<typeof openCoreDb>[] = [];
-
 afterEach(async () => {
   await closeRetrievalServices();
   vi.restoreAllMocks();
-  for (const db of databases.splice(0)) db.sqlite.close();
+  closeWorkspaceNotebookFixtureDatabases();
   await shutdownControlStoreWorkerClient();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  removeWorkspaceNotebookFixtureRoots();
 });
-
-/** Follows the fixture of knowledge-notebook-reads.test.ts: real storage, membership and Git. */
-async function fixture() {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-main-git-launch-'));
-  roots.push(dataRoot);
-  const coreDb = openCoreDb(dataRoot);
-  databases.push(coreDb);
-  applyMigrations(coreDb);
-  ensureLocalUser(coreDb);
-  const store = new FsStore({ dataRoot });
-  const workspace = await store.createWorkspace('Main git launch witness', {
-    requestId: randomUUID(),
-    producer: { kind: 'user', id: LOCAL_USER_ID },
-    instructionReference: 'test-owned-fresh-workspace',
-  });
-  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: LOCAL_USER_ID });
-  const notebook = () => readTestWorkspaceNotebookSelection(dataRoot, workspace.id).notebook;
-  return { dataRoot, workspaceId: workspace.id, coreDb, store, notebook };
-}
 
 /** Publishes one revision through the same path as knowledge-notebook-reads.test.ts `publish`. */
 function publish(f: Awaited<ReturnType<typeof fixture>>, changes: Record<string, string>) {
