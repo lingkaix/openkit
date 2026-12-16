@@ -28,13 +28,11 @@ import {
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate';
-import { readNanoHostRecoveryLease } from './storage/nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
-import { resolveAdmittedNanoHostWorkerBinding } from './storage/nanohost-worker-binding.js';
+import { resolveSchedulerWorkerBindingAtTime } from './storage/test-support/scheduler-records.fixture.js';
 import {
   currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   testNanoHostRecoveryJoins,
 } from './test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from './test-support/agent-environment.js';
@@ -801,18 +799,14 @@ describe('scheduler records', () => {
         },
         { attemptId, observedAt: '2026-07-05T00:00:02.000Z' }
       );
-      const placement = owner.readRuntimeTarget(`test-target-${entry.turnId}`);
+      const placement = await owner.readRuntimeTarget(`test-target-${entry.turnId}`);
       if (placement.state !== 'ready' || !placement.value)
         throw new Error('Fixture has no admitted RuntimeTarget.');
       const target = placement.value;
-      const anchor = readAdmittedTestNanoHost(
-        coreDb,
-        (sqlite) =>
-          readNanoHostRecoveryLease(
-            sqlite,
-            readRetainedNanoHostSubmission(coreDb, attemptId)!.lease
-          ).session
-      );
+      const anchor = await readAdmittedNanoHostNamed(coreDb, 'nanohost.backend-session', {
+        attemptId,
+      });
+      if (!anchor) throw new Error('Cleanup barrier fixture has no backend session.');
       const [original] = await prepareWorkerTurnJournalIntents(workspace, pkg, prepared, {
         backendKind: anchor.backendKind,
         targetId: target.targetId,
@@ -871,16 +865,16 @@ describe('scheduler records', () => {
         toState: 'cleanup-pending' | 'physical-cleaned',
         observedAt: string
       ) => {
-        const { lease } = readRetainedNanoHostSubmission(coreDb, prepared.attemptId)!;
-        const { session, proof } = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostRecoveryLease(sqlite, lease)
-        );
+        const current = await readAdmittedNanoHostNamed(coreDb, 'nanohost.core-closeout', [
+          prepared.attemptId,
+        ]);
+        if (!current) throw new Error('Cleanup barrier fixture has no admitted closeout.');
         const result = await owner.classifyRecovery({
           kind: 'transition',
-          lease,
-          target,
-          expectedSession: session,
-          expectedRecovery: proof,
+          lease: current.lease,
+          target: current.target,
+          expectedSession: current.session,
+          expectedRecovery: current.proof,
           toState,
           observedAt,
           ...(toState === 'physical-cleaned'
@@ -1646,9 +1640,7 @@ async function admittedSchedulerCase() {
           sandboxBindingRef: altered.sandboxBindingRef ?? sandboxBindingRef,
           lineage: { ...lineage, threadId: altered.threadId ?? lineage.threadId },
         };
-        return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          resolveAdmittedNanoHostWorkerBinding(coreDb, sqlite, input, now)
-        );
+        return resolveSchedulerWorkerBindingAtTime(coreDb, input, now);
       },
       close(cause: string) {
         return beginOwnedAttemptCloseout(coreDb, {
@@ -1763,12 +1755,12 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R08 refuses expired Native heartbeats without reviving closed attempts or releasing unknown execution', async () => {
     const { coreDb, submit } = await admittedSchedulerCase();
-    const expired = submit('lease_expired');
-    const terminal = submit('lease_terminal', 'pkg_terminal');
+    const expired = await submit('lease_expired');
+    const terminal = await submit('lease_terminal', 'pkg_terminal');
     await expired.heartbeat(1, schedulerHeartbeatOne);
     terminal.close('turn-completed');
     await releaseModeledAttempt(coreDb, terminal.attemptId);
-    expect(expired.resolve('2026-07-05T00:01:00.000Z')).toEqual({
+    expect(await expired.resolve('2026-07-05T00:01:00.000Z')).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1795,7 +1787,7 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R10 classifies NanoHost startup timeout before any accepted process', async () => {
     const f = await (await admittedSchedulerCase()).submit('lease_startup_timeout');
-    expect(f.resolve(schedulerPastStartup)).toEqual({
+    expect(await f.resolve(schedulerPastStartup)).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1804,7 +1796,7 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R11 retains the native fence when an anchored startup times out', async () => {
     const f = await (await admittedSchedulerCase()).submit('lease_anchored_startup_timeout');
-    expect(f.resolve(schedulerPastStartup)).toEqual({
+    expect(await f.resolve(schedulerPastStartup)).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1820,7 +1812,7 @@ describe('admitted NanoHost scheduler replacements', () => {
         new Date(Date.parse(schedulerHeartbeatOne) + (sequence - 1) * 20_000).toISOString()
       );
     }
-    expect(f.resolve(schedulerPastStartup)).toMatchObject({ status: 'accepted' });
+    expect(await f.resolve(schedulerPastStartup)).toMatchObject({ status: 'accepted' });
     expect(['open', 'closing']).toContain(f.core().phase);
   });
 
@@ -1828,7 +1820,7 @@ describe('admitted NanoHost scheduler replacements', () => {
     const f = await (await admittedSchedulerCase()).submit('lease_releasing');
     f.close('worker-final-status');
     expect(f.core().phase).toBe('closing');
-    expect(f.resolve('2026-07-05T00:00:11.000Z')).toEqual({
+    expect(await f.resolve('2026-07-05T00:00:11.000Z')).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1843,11 +1835,11 @@ describe('admitted NanoHost scheduler replacements', () => {
     } finally {
       workspace.sqlite.close();
     }
-    const stale = submit('lease_recovery_stale');
-    const release = submit('lease_recovery_release', 'pkg_release');
-    const startup = submit('lease_recovery_startup', 'pkg_startup');
+    const stale = await submit('lease_recovery_stale');
+    const release = await submit('lease_recovery_release', 'pkg_release');
+    const startup = await submit('lease_recovery_startup', 'pkg_startup');
     await stale.heartbeat(1, schedulerHeartbeatOne);
-    expect(stale.resolve(schedulerPastStartup)).toMatchObject({ status: 'rejected' });
+    expect(await stale.resolve(schedulerPastStartup)).toMatchObject({ status: 'rejected' });
     removeTestNativeWorkerAnchor(coreDb, release.attemptId);
     const closing = release.close('worker-final-status');
     await runSchedulerRecoveryMaintenance(coreDb, {
@@ -1856,7 +1848,7 @@ describe('admitted NanoHost scheduler replacements', () => {
       projectRecoveredTurn: async () => ({ status: 'failed' as const }),
       now: () => schedulerPastStartup,
     });
-    expect(startup.resolve(schedulerPastStartup)).toMatchObject({ status: 'rejected' });
+    expect(await startup.resolve(schedulerPastStartup)).toMatchObject({ status: 'rejected' });
     expect(release.core().phase).toBe('closing');
     await expect(fixture.release(closing)).resolves.toMatchObject({
       state: 'pending',
@@ -1866,7 +1858,7 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R15 resolves live route credentials through the exact durable attempt', async () => {
     const f = await (await admittedSchedulerCase()).submit('lease_binding');
-    expect(f.resolve(schedulerHeartbeatOne)).toMatchObject({ status: 'accepted' });
+    expect(await f.resolve(schedulerHeartbeatOne)).toMatchObject({ status: 'accepted' });
     expect(f.core()).toMatchObject({
       phase: 'open',
       turnId: testEntityId('tu', 'turn_binding'),
@@ -1877,8 +1869,8 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R16 rejects an expired lease token binding at request time', async () => {
     const { coreDb, submit } = await admittedSchedulerCase();
-    const f = submit('lease_binding_expired');
-    expect(f.resolve('2026-07-05T02:01:00.000Z')).toEqual({
+    const f = await submit('lease_binding_expired');
+    expect(await f.resolve('2026-07-05T02:01:00.000Z')).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1889,8 +1881,8 @@ describe('admitted NanoHost scheduler replacements', () => {
       workerSequence: 1,
       now: () => '2026-07-05T01:59:59.000Z',
     });
-    expect(f.resolve('2026-07-05T02:00:01.000Z')).toMatchObject({ status: 'accepted' });
-    expect(f.resolve('2026-07-05T02:00:02.000Z')).toEqual({
+    expect(await f.resolve('2026-07-05T02:00:01.000Z')).toMatchObject({ status: 'accepted' });
+    expect(await f.resolve('2026-07-05T02:00:02.000Z')).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1898,7 +1890,7 @@ describe('admitted NanoHost scheduler replacements', () => {
 
   it('R17 rejects a lease token binding after its startup deadline', async () => {
     const f = await (await admittedSchedulerCase()).submit('lease_binding_startup_timeout');
-    expect(f.resolve(schedulerPastStartup)).toEqual({
+    expect(await f.resolve(schedulerPastStartup)).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1907,7 +1899,7 @@ describe('admitted NanoHost scheduler replacements', () => {
   it('R18 rejects a started lease token binding after its heartbeat deadline', async () => {
     const f = await (await admittedSchedulerCase()).submit('lease_binding_heartbeat_timeout');
     await f.heartbeat(1, schedulerHeartbeatOne);
-    expect(f.resolve('2026-07-05T00:00:41.000Z')).toEqual({
+    expect(await f.resolve('2026-07-05T00:00:41.000Z')).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
@@ -1916,13 +1908,13 @@ describe('admitted NanoHost scheduler replacements', () => {
   it('R19 rejects missing, mismatched, and non-live lease token bindings', async () => {
     const f = await (await admittedSchedulerCase()).submit('lease_binding_rejected');
     expect(
-      f.resolve(schedulerHeartbeatOne, { sandboxBindingRef: 'lease-binding:missing' })
+      await f.resolve(schedulerHeartbeatOne, { sandboxBindingRef: 'lease-binding:missing' })
     ).toEqual({ status: 'rejected', reason: 'binding-not-found' });
     expect(
-      f.resolve(schedulerHeartbeatOne, { threadId: testEntityId('th', 'thread_other') })
+      await f.resolve(schedulerHeartbeatOne, { threadId: testEntityId('th', 'thread_other') })
     ).toEqual({ status: 'rejected', reason: 'lineage-mismatch' });
     f.close('completed');
-    expect(f.resolve('2026-07-05T00:00:11.000Z')).toEqual({
+    expect(await f.resolve('2026-07-05T00:00:11.000Z')).toEqual({
       status: 'rejected',
       reason: 'attempt-not-live',
     });
