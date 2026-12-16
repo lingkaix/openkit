@@ -37,6 +37,7 @@ import type {
   ControlWorkerRequest,
   ControlWorkspaceRestorePublication,
 } from './storage/control-store-worker-protocol.js';
+import { getCoreWriteTestSeams } from './storage/core-write-test-seams.js';
 import { openWorkspaceReadDb, readWorkspaceLifecycleAtRoot } from './storage/db.js';
 import {
   coreDbPath,
@@ -44,6 +45,7 @@ import {
   workspaceDbPath,
   workspaceGenerationPath,
 } from './storage/fs-layout.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
 import { readWorkspaceLifecycleReceipt } from './storage/workspace-lifecycle.js';
@@ -1614,40 +1616,26 @@ describe('C-a composed snapshot App API', () => {
         workspaceGenerationPath(root, workspaceId, 1)
       );
       const input = { workspaceId, backupId, requestId, acknowledgeLostSafety: false };
-      const client = getControlStoreWorkerClient() as unknown as {
-        receive(value: unknown, host: { worker: Worker }): void;
-      };
-      const receive = client.receive.bind(client);
-      const postMessage = Worker.prototype.postMessage;
-      let writeId: number | undefined;
       let lostCommitReply = false;
-      let closedHost: Promise<number> | undefined;
-      const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
-        this: Worker,
-        ...args: Parameters<Worker['postMessage']>
-      ) {
-        const command = args[0] as ControlWorkerRequest;
-        if (command.operation === 'write' && matchesRestoreW1(command.workspaceRestore, requestId))
-          writeId = command.id;
-        return postMessage.apply(this, args);
+      let killedHostIncarnation: string | undefined;
+      const kill = getCoreWriteTestSeams().armKillAfterCommitBeforeReply({
+        operation: 'write',
+        originalKey: {
+          kind: 'receipt',
+          scope: workspaceId,
+          key: JSON.stringify(['workspace.backup-restore', workspaceId, requestId]),
+        },
       });
-      const replies = vi.spyOn(client, 'receive').mockImplementation((value, host) => {
-        const reply = value as { id?: unknown; operation?: string; status?: string };
-        if (
-          writeId !== undefined &&
-          reply.id === writeId &&
-          reply.operation === 'write' &&
-          reply.status === 'ok'
-        ) {
-          lostCommitReply = true;
-          closedHost = host.worker.terminate();
-        } else receive(value, host);
+      void kill.killed.then((observation) => {
+        lostCommitReply = true;
+        killedHostIncarnation = observation.hostIncarnation;
       });
       const interrupted = await request(f.app, 'workspace.backup-restore', input).finally(
         async () => {
-          posts.mockRestore();
-          replies.mockRestore();
-          await closedHost;
+          kill.disarm();
+          if (killedHostIncarnation) {
+            await getCoreWriteTestSeams().awaitWorkerExit(killedHostIncarnation);
+          }
         }
       );
       expect(lostCommitReply).toBe(true);
@@ -2024,15 +2012,20 @@ describe('C-a composed snapshot App API', () => {
       expect(accessTokens.getOpenKitAccessTokenRecord(f.coreDb, issued.tokenId)?.status).toBe(
         'revoked'
       );
-      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-        true
-      );
       expect(
-        getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId, 'capture')
+        isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, workspaceId)
+      ).toBe(true);
+      expect(
+        isWorkspaceMutationGateClosed(
+          getControlStoreWorkerClient(),
+          f.dataRoot,
+          workspaceId,
+          'capture'
+        )
       ).toBe(false);
-      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, sibling.id)).toBe(
-        false
-      );
+      expect(
+        isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, sibling.id)
+      ).toBe(false);
     } finally {
       release();
       if (restoring) await restoring;
@@ -2065,15 +2058,18 @@ describe('C-a composed snapshot App API', () => {
       });
       const server = createAppWithLocalIdentity({ ...f.appOptions, mode: 'server' });
       const requestId = randomUUID();
+      const expectedW1Key = JSON.stringify(['workspace.backup-restore', workspaceId, requestId]);
       const queued = Promise.withResolvers<() => void>();
       const write = client.write.bind(client);
       vi.spyOn(client, 'write').mockImplementation(async (...args) => {
-        const [, , recovery] = args;
+        const [, , recovery, callOptions] = args;
         if (
           !recovery ||
           !('kind' in recovery) ||
           recovery.kind !== 'workspace-lifecycle' ||
-          !matchesRestoreW1(recovery.workspaceRestore, requestId)
+          callOptions?.originalKey?.kind !== 'receipt' ||
+          callOptions.originalKey.scope !== workspaceId ||
+          callOptions.originalKey.key !== expectedW1Key
         )
           return write(...args);
         const release = await client.pauseForDataRootBackup(args[0]);
@@ -2084,9 +2080,13 @@ describe('C-a composed snapshot App API', () => {
       const posts = vi.spyOn(Worker.prototype, 'postMessage');
       const postedW1 = () =>
         posts.mock.calls.some(([raw]) => {
-          const message = raw as ControlWorkerRequest;
+          const message =
+            raw && typeof raw === 'object' && 'command' in raw
+              ? ((raw as { command?: ControlWorkerRequest }).command ??
+                (raw as ControlWorkerRequest))
+              : (raw as ControlWorkerRequest);
           return (
-            message.operation === 'write' && matchesRestoreW1(message.workspaceRestore, requestId)
+            message?.operation === 'write' && matchesRestoreW1(message.workspaceRestore, requestId)
           );
         });
       restoring = server.request('/api/app/operations/workspace.backup-restore', {

@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs, {
   mkdtempSync,
   readdirSync,
@@ -53,7 +53,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import { getCoreWriteTestSeams } from './storage/core-write-test-seams.js';
+import { formatCloseOccurrenceKey } from './storage/core-write-ports.js';
 import {
   type CoreDb,
   openCoreDb,
@@ -71,12 +71,14 @@ import {
 } from './storage/nanohost-epoch-invalidation-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from './storage/runtime-target-codecs.js';
+import {
+  readCleanupBackendSessionState,
+  readCleanupNanoHostTableCensus,
+  readCleanupSandboxRuntimes,
+} from './storage/test-support/administrator-cleanup-operation-projections.fixture.js';
 import { archiveWorkspace } from './storage/workspace-lifecycle.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
-import {
-  openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-} from './test-support/admitted-nanohost.js';
+import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
@@ -96,7 +98,12 @@ import {
 } from './workspace-deletion-request.js';
 import { beginWorkspaceDeletion } from './workspace-sharing.js';
 
-// The reader stays synchronous. This hook wakes it only after the Native SQLite COMMIT returns.
+// The read and write workers coordinate deterministically via SharedArrayBuffer slots:
+// [0] mode (0=off, 1=pause on worker_storage_bindings, 2=fail worker_backend_sessions,
+//           3=pause on harness_residency for concurrent transition)
+// [1] reader paused, [2] reader release, [3] writer COMMIT observed,
+// [4] writer synchronous pragma, [5] native reader inTransaction,
+// [6] core reader inTransaction, [7] once guard for pause modes.
 const snapshotNativeInterception = vi.hoisted(() => ({
   gate: undefined as SharedArrayBuffer | undefined,
 }));
@@ -106,10 +113,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (
-          snapshotNativeInterception.gate === undefined ||
-          typeof options?.workerData?.hostIndex !== 'number'
-        ) {
+        if (snapshotNativeInterception.gate === undefined) {
           super(filename, options);
         } else {
           const require = createRequire(import.meta.url);
@@ -117,6 +121,7 @@ vi.mock('node:worker_threads', async (load) => {
             const {workerData, parentPort} = require('node:worker_threads');
             const Database = require(workerData.databaseModule);
             const originalExec = Database.prototype.exec;
+            const originalPrepare = Database.prototype.prepare;
             const gate = workerData.snapshotGate;
             let crossing = false;
             parentPort.on('message', value => {
@@ -129,11 +134,39 @@ vi.mock('node:worker_threads', async (load) => {
               const result = originalExec.call(this, sql);
               if (crossing && /^COMMIT$/i.test(sql)) {
                 crossing = false;
-                Atomics.store(gate, 1, this.pragma('synchronous', {simple: true}));
-                Atomics.store(gate, 0, 1);
-                Atomics.notify(gate, 0);
+                Atomics.store(gate, 4, this.pragma('synchronous', {simple: true}));
+                Atomics.store(gate, 3, 1);
+                Atomics.notify(gate, 3);
               }
               return result;
+            };
+            Database.prototype.prepare = function(sql) {
+              const text = String(sql);
+              const mode = Atomics.load(gate, 0);
+              if (mode === 1 && /\\bFROM\\s+worker_storage_bindings\\b/i.test(text) &&
+                  Atomics.compareExchange(gate, 7, 0, 1) === 0) {
+                Atomics.store(gate, 1, 1);
+                Atomics.notify(gate, 1);
+                if (Atomics.wait(gate, 2, 0, 10000) === 'timed-out') {
+                  throw new Error('Cleanup revocation pause was not released.');
+                }
+              }
+              if (mode === 2 && /\\bFROM\\s+worker_backend_sessions\\b/i.test(text)) {
+                throw new Database.SqliteError('unavailable_backend_sessions', 'SQLITE_ERROR');
+              }
+              if (mode === 3 && /\\bFROM\\s+scheduler_execution_attempts\\b/i.test(text)) {
+                Atomics.store(gate, 6, this.inTransaction ? 1 : 0);
+              }
+              if (mode === 3 && /\\bFROM\\s+harness_residency\\b/i.test(text) &&
+                  Atomics.compareExchange(gate, 7, 0, 1) === 0) {
+                Atomics.store(gate, 5, this.inTransaction ? 1 : 0);
+                Atomics.store(gate, 1, 1);
+                Atomics.notify(gate, 1);
+                if (Atomics.wait(gate, 2, 0, 10000) === 'timed-out') {
+                  throw new Error('Cleanup snapshot pause was not released.');
+                }
+              }
+              return originalPrepare.apply(this, arguments);
             };
           `;
           const entry = options?.eval
@@ -288,7 +321,25 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 /** Commits a RuntimeTarget transition through the admitted owner. */
 async function transitionTarget(f: Fixture, input: ControlRuntimeTargetInput) {
-  const result = await transitionAdmittedNanoHostRuntimeTarget(f.nanoHostStorage.value, input);
+  const closeIdentity =
+    input.kind === 'close'
+      ? {
+          originalOccurrenceKey: formatCloseOccurrenceKey({
+            form: 'session-fence',
+            targetId: input.targetId,
+            generation: input.closedGeneration,
+            id: randomUUID(),
+          }),
+          closedGeneration: input.closedGeneration,
+          observedAuthorityGeneration: input.authoritativeGeneration,
+          entry: 'session-close' as const,
+        }
+      : undefined;
+  const result = await transitionAdmittedNanoHostRuntimeTarget(
+    f.nanoHostStorage.value,
+    input,
+    closeIdentity ? { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity } : undefined
+  );
   if (result.state !== 'ready') throw new Error(`RuntimeTarget held: ${result.reason}`);
   return result.value;
 }
@@ -463,15 +514,6 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
   });
 }
 
-/** The complete native tables, keyed through the admitted owner. The named read is not on this head. */
-async function readNativeTableCensus(owner: {
-  readSnapshot: Fixture['nanoHostCleanupOwner']['value']['readSnapshot'];
-}) {
-  const result = await owner.readSnapshot('nanohost.native-table-census', {});
-  if (result.state !== 'ready') throw new Error('Native table census is unavailable.');
-  return result.value;
-}
-
 /** Captures every table in one owner to detect writes during observation. */
 function rows(sqlite: Database.Database) {
   const tables = sqlite
@@ -508,6 +550,11 @@ function bounded(value: unknown): AdministratorCleanupReadResponse {
 }
 
 afterEach(async () => {
+  if (snapshotNativeInterception.gate !== undefined) {
+    const gate = new Int32Array(snapshotNativeInterception.gate);
+    Atomics.store(gate, 2, 1);
+    Atomics.notify(gate, 2);
+  }
   await shutdownControlStoreWorkerClient();
   snapshotNativeInterception.gate = undefined;
   vi.restoreAllMocks();
@@ -753,13 +800,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   const oldBinding = `sandbox_binding_${sandboxRuntimeId}`;
   const target = await readyTarget(f);
   await sandbox(f, sandboxRuntimeId);
-  const nativeRuntimes = (coreDb: CoreDb) =>
-    readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      sqlite
-        .prepare(`SELECT sandbox_runtime_id AS runtimeId, sandbox_binding_ref AS bindingRef,
-        origin_physical_epoch AS epoch FROM sandbox_runtime_records`)
-        .all()
-    );
+  const nativeRuntimes = (coreDb: CoreDb) => readCleanupSandboxRuntimes(coreDb.dataRoot);
   expect(nativeRuntimes(f.coreDb)).toEqual([
     { runtimeId: sandboxRuntimeId, bindingRef: oldBinding, epoch: EPOCH },
   ]);
@@ -773,7 +814,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   };
   const snapshot = (coreDb: CoreDb) => ({
     core: rows(coreDb.sqlite),
-    native: readAdmittedTestNanoHost(coreDb, rows),
+    native: readCleanupNanoHostTableCensus(coreDb.dataRoot),
     files: files(f.dataRoot),
   });
   const before = snapshot(f.coreDb);
@@ -1552,14 +1593,26 @@ describe('administrator cleanup public operation composition', () => {
   );
 
   it('denies publication when the administrator is revoked during a real source read', async () => {
+    const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 8));
+    snapshotNativeInterception.gate = gate.buffer as SharedArrayBuffer;
     const f = await fixture();
     await populate(f);
     let revoked = false;
-    getCoreWriteTestSeams().duringCleanupSourceRead('worker_storage_bindings', () => {
-      revoked = true;
+    Atomics.store(gate, 0, 1);
+    const pending = f.native();
+    const settled = expect(pending).rejects.toMatchObject({ status: 403 });
+    try {
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), {
+        timeout: 5000,
+        interval: 5,
+      });
       revokeOpenKitAccessTokenRecord(f.coreDb, f.token.tokenId);
-    });
-    await expect(f.native()).rejects.toMatchObject({ status: 403 });
+      revoked = true;
+    } finally {
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
+    }
+    await settled;
     expect(revoked).toBe(true);
   });
 
@@ -1619,7 +1672,7 @@ describe('administrator cleanup public operation composition', () => {
     writeWorkspaceDeletionRequest(f.dataRoot, { ...request, phase: 'fenced' });
     writeFileSync(join(f.dataRoot, 'orphan-cleanup-canary'), PRIVATE);
     const beforeCoreRows = rows(f.coreDb.sqlite);
-    const beforeNativeRows = await readNativeTableCensus(f.nanoHostCleanupOwner.value);
+    const beforeNativeRows = readCleanupNanoHostTableCensus(f.dataRoot);
     const beforeFiles = files(f.dataRoot);
     f.coreDb.sqlite.pragma('query_only = ON');
     const result = bounded(await f.native());
@@ -1639,13 +1692,18 @@ describe('administrator cleanup public operation composition', () => {
       )
     ).rejects.toMatchObject({ code: 'workspace_access_denied' });
     expect(rows(f.coreDb.sqlite)).toEqual(beforeCoreRows);
-    expect(await readNativeTableCensus(f.nanoHostCleanupOwner.value)).toEqual(beforeNativeRows);
+    expect(readCleanupNanoHostTableCensus(f.dataRoot)).toEqual(beforeNativeRows);
     expect(files(f.dataRoot)).toEqual(beforeFiles);
   });
 
   it.each(['workspace-deletion', 'backend-session'])(
     'preserves other sources when %s becomes unavailable',
     async (source) => {
+      const gate =
+        source === 'backend-session'
+          ? new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 8))
+          : undefined;
+      if (gate) snapshotNativeInterception.gate = gate.buffer as SharedArrayBuffer;
       const f = await fixture();
       await populate(f);
       if (source === 'workspace-deletion') {
@@ -1660,7 +1718,7 @@ describe('administrator cleanup public operation composition', () => {
         );
         writeFileSync(path, PRIVATE);
       } else {
-        await getCoreWriteTestSeams().failCleanupSourceTable('worker_backend_sessions');
+        Atomics.store(gate!, 0, 2);
       }
       const result = bounded(await f.native());
       expect(result.sources.find((entry) => entry.source === source)).toMatchObject({
@@ -1893,7 +1951,7 @@ describe('administrator cleanup public operation composition', () => {
   });
 
   it('preserves coherent current owner facts during a concurrent source transition', async () => {
-    const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
+    const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 8));
     snapshotNativeInterception.gate = gate.buffer as SharedArrayBuffer;
     const f = await fixture();
     const { execution } = await populate(f);
@@ -1902,47 +1960,49 @@ describe('administrator cleanup public operation composition', () => {
     let committedBeforeReaderResumed = false;
     let transition: ReturnType<typeof writer.backendSession> | undefined;
     try {
-      const fault = getCoreWriteTestSeams().duringCleanupSourceRead(
-        'harness_residency',
-        async () => {
-          if (transition) return;
-          // The reader has already observed the original backend row in its Native snapshot.
-          transition = writer.backendSession({
-            kind: 'transition',
-            attemptId: execution.attemptId,
-            fromState: 'materializing',
-            toState: 'cleanup-pending',
-            observedAt: CHANGED,
-          });
-          const wait = Atomics.wait(gate, 0, 0, 5000);
-          const committed = await f.nanoHostCleanupOwner.value.readSnapshot(
-            'nanohost.backend-session',
-            { attemptId: execution.attemptId }
-          );
-          committedBeforeReaderResumed =
-            wait !== 'timed-out' &&
-            Atomics.load(gate, 0) === 1 &&
-            Atomics.load(gate, 1) === 2 &&
-            f.coreDb.sqlite.inTransaction &&
-            getCoreWriteTestSeams().cleanupSnapshotInTransaction() &&
-            committed.state === 'ready' &&
-            committed.value?.state === 'cleanup-pending' &&
-            committed.value.updatedAt === CHANGED;
-        }
-      );
-      const result = bounded(await f.native());
+      Atomics.store(gate, 0, 3);
+      const reading = f.native();
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), {
+        timeout: 5000,
+        interval: 5,
+      });
+      // The reader has already observed the original backend row in its Native snapshot.
+      transition = writer.backendSession({
+        kind: 'transition',
+        attemptId: execution.attemptId,
+        fromState: 'materializing',
+        toState: 'cleanup-pending',
+        observedAt: CHANGED,
+      });
+      await vi.waitFor(() => expect(Atomics.load(gate, 3)).toBe(1), {
+        timeout: 5000,
+        interval: 5,
+      });
+      const committed = readCleanupBackendSessionState(f.dataRoot, execution.attemptId);
+      committedBeforeReaderResumed =
+        Atomics.load(gate, 3) === 1 &&
+        Atomics.load(gate, 4) === 2 &&
+        Atomics.load(gate, 5) === 1 &&
+        Atomics.load(gate, 6) === 1 &&
+        committed?.state === 'cleanup-pending' &&
+        committed.updatedAt === CHANGED;
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
+      const result = bounded(await reading);
       expect(committedBeforeReaderResumed).toBe(true);
       expect(result.items.find((item) => item.source === 'backend-session')).toMatchObject({
         sourceUpdatedAt: CREATED,
         state: { state: 'materializing' },
         evidence: { kind: 'unknown' },
       });
-      fault.release();
       await transition;
       expect(
         bounded(await f.native()).items.find((item) => item.source === 'backend-session')
       ).toMatchObject({ sourceUpdatedAt: CHANGED, state: { state: 'cleanup-pending' } });
     } finally {
+      Atomics.store(gate, 0, 0);
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
       await transition;
     }
   });

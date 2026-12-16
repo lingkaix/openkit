@@ -26,6 +26,7 @@ import {
 } from './auth/access-token-store.js';
 import { createBetterAuth } from './auth/better-auth.js';
 import { isScopeAdmitted, refuseScope, scopeAdmissionFailures } from './bootstrap/readiness.js';
+import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { recordWorkspaceEvidenceBundle } from './evidence-bundles.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { FsStore } from './lib/store.js';
@@ -49,14 +50,18 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { isCoreWriteWireCommandEnvelope } from './storage/core-write-ports.js';
 import * as databases from './storage/db.js';
 import { workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
+import {
+  readRetirementNanoHostTables,
+  readRetirementWorkerStorageStates,
+} from './storage/test-support/workspace-retirement.fixture.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { testEntityId } from './test-support/entity-ids.js';
@@ -214,7 +219,7 @@ async function fixture(
   writeFileSync(join(opaque, 'original.bin'), Buffer.from([0, 255, 1, 128]));
   // Earlier healthy Turns produced the runtime facts; the Workspace authority fails afterwards.
   const runtimeFences = options.runtimeFences
-    ? await retainRuntimeFences({ coreDb, workspaceId })
+    ? await retainRuntimeFences({ coreDb, store, workspaceId })
     : undefined;
   await shutdownControlStoreWorkerClient();
   if (fault === 'missing') rmSync(workspaceDbPath(dataRoot, workspaceId));
@@ -304,6 +309,7 @@ function rows(f: Fixture, table: string) {
 /** Creates existing runtime facts without launching a Worker or claiming an external effect. */
 async function retainRuntimeFences(f: {
   readonly coreDb: databases.CoreDb;
+  readonly store: FsStore;
   readonly workspaceId: string;
 }) {
   const target = await recordTestNativeRuntimeTarget(f.coreDb, 'retirement-target');
@@ -313,6 +319,9 @@ async function retainRuntimeFences(f: {
   );
   const nanoHost = currentAdmittedTestNanoHostOwner(f.coreDb);
   if (!nanoHost) throw new Error('Retirement fixture has no admitted NanoHost owner.');
+  const configManager = createRuntimeConfigManager({ dataRoot: f.coreDb.dataRoot });
+  await configManager.bindNativePolicyPublication(f.coreDb);
+  const emptyPolicy = { schemaVersion: 1, statements: [] } as const;
   const layout = {
     family: 'openkit-worker',
     version: '1',
@@ -325,12 +334,13 @@ async function retainRuntimeFences(f: {
   for (const state of ['allocating', 'attached', 'unknown']) {
     // Each storage association comes from an earlier Turn's own attempt, as production writes it:
     // reservation and activation bound to that attempt, the uncertain-contact fence on the admitted owner.
+    const thread = await f.store.createThread(f.workspaceId, `Earlier Turn ${state}`);
     const entry = await createTestQueueEntry(f.coreDb, {
       backendId: 'nanohost',
       queueEntryId: `retirement-history-${state}`,
       requestedAgentId: 'agent_retirement',
       text: 'Earlier Turn that prepared the retained storage.',
-      threadId: testEntityId('th', `retirement-${state}`),
+      threadId: thread.id,
       triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
       turnId: testEntityId('tu', `retirement-history-${state}`),
       workspaceId: f.workspaceId,
@@ -357,7 +367,6 @@ async function retainRuntimeFences(f: {
         target,
         readSnapshot: nanoHost.readSnapshot,
         write: nanoHost.writeStorageAttachment,
-        authorizeContributor: () => true,
         // The production storageAttachmentAdmission predicate: the open, pre-submission attempt
         // still carries its original non-null binding, exact package input and exact AgentSession.
         expectedAttempt: {
@@ -381,14 +390,44 @@ async function retainRuntimeFences(f: {
           sandboxAllocation,
           sandboxBindingRef,
           launchId,
-          authorizeContributor: () => true,
+          authorizeContributors: async (contributors) => {
+            const policy =
+              configManager
+                .current()
+                .workspaceConfigs.find((entry) => entry.workspaceId === f.workspaceId)?.config
+                .workspace.policy?.mediation ?? emptyPolicy;
+            const audience = await nanoHost.readSnapshot(
+              'nanohost.core-workspace-storage-audience',
+              [
+                f.workspaceId,
+                {
+                  workspaceId: f.workspaceId,
+                  threadId: entry.threadId,
+                  turnId: entry.turnId,
+                  triggerActor: entry.triggerActor,
+                  launchId,
+                  packageSnapshotId: preparation.inputRef,
+                  agentId: entry.requestedAgentId,
+                },
+                policy,
+                contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+                  workspaceId,
+                  threadId,
+                  contributorRef,
+                })),
+              ]
+            );
+            if (audience.state !== 'ready')
+              throw new Error(`NanoHost audience read: ${audience.reason}`);
+            return audience.value;
+          },
           deploymentId: target.deploymentId,
           layout,
           now: NOW,
           purpose: 'work',
           responsibleUserId: FIXTURE_LOCAL_USER_ID,
           runtimeTargetId: target.targetId,
-          threadId: testEntityId('th', `retirement-${state}`),
+          threadId: thread.id,
           workspaceId: f.workspaceId,
         },
         owner
@@ -453,17 +492,9 @@ async function retainRuntimeFences(f: {
     now: () => NOW,
   });
   const coreTables = ['scheduler_execution_attempts', 'scheduler_admission_entries'];
-  // Storage associations and RuntimeTargets live in the NanoHost file since K8.
-  const nanoHostTables = [
-    'worker_storage_bindings',
-    'worker_storage_contributors',
-    'nanohost_runtime_targets',
-  ];
   const all = (sqlite: { prepare(sql: string): { all(): unknown[] } }, table: string) =>
     sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
-  const states = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-    sqlite.prepare('SELECT state FROM worker_storage_bindings ORDER BY rowid').pluck().all()
-  );
+  const states = readRetirementWorkerStorageStates(f.coreDb.dataRoot);
   // Create publishes the Volume Attached with its Sandbox Allocating (S1/V1); activation opens the
   // Sandbox; the third association is fenced unknown.
   expect(states, 'precondition: the actual allocating, attached and unknown associations').toEqual([
@@ -473,10 +504,19 @@ async function retainRuntimeFences(f: {
   ]);
   return () => ({
     ...Object.fromEntries(coreTables.map((table) => [table, all(f.coreDb.sqlite, table)])),
-    ...readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      Object.fromEntries(nanoHostTables.map((table) => [table, all(sqlite, table)]))
-    ),
+    ...readRetirementNanoHostTables(f.coreDb.dataRoot),
   });
+}
+
+function postedCommand(frame: unknown) {
+  return (isCoreWriteWireCommandEnvelope(frame) ? frame.command : frame) as
+    | {
+        id?: number;
+        database?: string;
+        operation?: string;
+        input?: { command?: string; request?: { requestId?: string } };
+      }
+    | undefined;
 }
 
 /** Refusal must come from a registered operation, never from its absent route. */
@@ -530,7 +570,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
     expect(ordinaryCoreRefusals).toEqual([]);
     await expectRetired(f, response);
     const frames = post.mock.calls
-      .map(([frame]) => frame)
+      .map(([frame]) => postedCommand(frame))
       .filter((frame) => frame?.operation === 'core-sharing' && frame.input?.command === OPERATION);
     expect(frames).toHaveLength(1);
     expect(frames[0]!.database).toBe(`core:${f.coreDb.sqlite.name}`);
@@ -609,9 +649,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
           }),
         ]);
         expect(
-          post.mock.calls.filter(
-            ([frame]) => frame?.operation === 'core-sharing' && frame.input?.command === OPERATION
-          )
+          post.mock.calls.filter(([frame]) => {
+            const command = postedCommand(frame);
+            return command?.operation === 'core-sharing' && command.input?.command === OPERATION;
+          })
         ).toHaveLength(0);
         if (loss === 'quarantine') {
           refuseScope(f.dataRoot, { scope: 'workspace', id: f.workspaceId, check: 'retired' });
@@ -636,9 +677,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
           getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)
         ).toBe(true);
         expect(
-          post.mock.calls.filter(
-            ([frame]) => frame?.operation === 'core-sharing' && frame.input?.command === OPERATION
-          )
+          post.mock.calls.filter(([frame]) => {
+            const command = postedCommand(frame);
+            return command?.operation === 'core-sharing' && command.input?.command === OPERATION;
+          })
         ).toHaveLength(loss === 'quarantine' ? 0 : 1);
       } finally {
         release();
@@ -662,18 +704,31 @@ describe('retained-only quarantine retirement: native operation and Core authori
       event: string | symbol,
       ...args: unknown[]
     ) {
-      const reply = args[0] as { id?: number; status?: string; operation?: string } | undefined;
-      const request = post.mock.calls.find(
-        ([frame]) =>
-          frame?.operation === 'core-sharing' &&
-          frame.input?.command === OPERATION &&
-          frame.input?.request?.requestId === f.request.requestId
-      )?.[0];
+      const raw = args[0] as
+        | {
+            kind?: string;
+            id?: number;
+            reply?: { id?: number; status?: string; operation?: string };
+            status?: string;
+            operation?: string;
+          }
+        | undefined;
+      const reply = raw?.kind === 'core-write-reply' ? raw.reply : raw;
+      const replyId = raw?.kind === 'core-write-reply' ? (raw.id ?? reply?.id) : reply?.id;
+      const matchedFrame = post.mock.calls.find(([frame]) => {
+        const command = postedCommand(frame);
+        return (
+          command?.operation === 'core-sharing' &&
+          command.input?.command === OPERATION &&
+          command.input?.request?.requestId === f.request.requestId
+        );
+      })?.[0] as { id?: number } | undefined;
       if (
         event === 'message' &&
         reply?.status === 'ok' &&
         reply.operation === 'core-sharing' &&
-        request?.id === reply.id &&
+        matchedFrame?.id !== undefined &&
+        matchedFrame.id === replyId &&
         !selectedWorker
       ) {
         selectedWorker = this;
@@ -717,12 +772,14 @@ describe('retained-only quarantine retirement: native operation and Core authori
       await selectedWorker!.terminate();
       await expectRefused(await pending, 409, 'recovery_required');
       expect(
-        post.mock.calls.filter(
-          ([frame]) =>
-            frame?.operation === 'core-sharing' &&
-            frame.input?.command === OPERATION &&
-            frame.input?.request?.requestId === f.request.requestId
-        )
+        post.mock.calls.filter(([frame]) => {
+          const command = postedCommand(frame);
+          return (
+            command?.operation === 'core-sharing' &&
+            command.input?.command === OPERATION &&
+            command.input?.request?.requestId === f.request.requestId
+          );
+        })
       ).toHaveLength(1);
       expect(registry(f)).toEqual(tuple.registry);
       expect(rows(f, 'audit_events')).toEqual(tuple.audit);
@@ -1041,16 +1098,18 @@ describe('retained-only quarantine retirement: native operation and Core authori
       expect(rows(f, 'audit_events')).toEqual(audit);
       expect(rows(f, 'idempotency_requests')).toEqual(receipts);
       expect(
-        post.mock.calls.filter(
-          ([frame]) => frame?.operation === 'core-sharing' && frame.input?.command === OPERATION
-        )
+        post.mock.calls.filter(([frame]) => {
+          const command = postedCommand(frame);
+          return command?.operation === 'core-sharing' && command.input?.command === OPERATION;
+        })
       ).toHaveLength(1);
       f.coreDb.sqlite.exec('DROP TRIGGER refuse_retirement_insert');
       await expectRetired(f, await f.call(OPERATION, f.request));
       expect(
-        post.mock.calls.filter(
-          ([frame]) => frame?.operation === 'core-sharing' && frame.input?.command === OPERATION
-        )
+        post.mock.calls.filter(([frame]) => {
+          const command = postedCommand(frame);
+          return command?.operation === 'core-sharing' && command.input?.command === OPERATION;
+        })
       ).toHaveLength(2);
     }
   );

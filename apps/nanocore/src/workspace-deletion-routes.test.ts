@@ -68,6 +68,14 @@ import {
 import { workspaceDbPath } from './storage/fs-layout.js';
 import { retrieveWorkspaceKnowledge } from './storage/index-rebuild.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
+import {
+  readDeletionBackendCleanupStates,
+  readDeletionBackendRecoveryState,
+  readDeletionFirstHarnessResidency,
+  readDeletionHarnessResidencyByRun,
+  readDeletionStorageCensusWithTableFault,
+} from './storage/test-support/workspace-deletion-routes.fixture.js';
 import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
   WORKSPACE_BACKUP_MANIFEST_FILE,
@@ -78,7 +86,6 @@ import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from './test-support/agent-environment.js';
@@ -93,6 +100,7 @@ import { operationRequest } from './test-support/operation-request.js';
 import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from './test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { TEST_NANOHOST_PHYSICAL_EPOCH } from './test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   admitPlacementTestMember,
@@ -274,7 +282,7 @@ it.each(['workspace', 'server-admin'] as const)(
       expect(readFileSync(selected)).toEqual(before);
       expect(deletionReceipts(f)).toEqual([]);
       expect(
-        getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
+        isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, f.workspace.id)
       ).toBe(true);
       expect(
         readdirSync(join(f.dataRoot, 'server/backups/workspaces', f.workspace.id))
@@ -360,7 +368,7 @@ it('replays only the exact W8 owner request after restart without ordinary membe
     expect(stagedDeletionBytes(backup)).toEqual(backupBytes);
     expect(existsSync(source)).toBe(false);
     expect(
-      getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, f.workspace.id)
     ).toBe(true);
   } finally {
     remove.mockRestore();
@@ -663,15 +671,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
     expect(lstatSync(sourceRoot).ino).toBe(sourceInode);
     expect(store.getThread(workspace.id, thread.id)).toEqual(thread);
 
-    expect(
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT participant_state, occupied_turn_id, occupied_attempt_id FROM harness_residency WHERE launch_id=? AND run_occurrence_id=?'
-          )
-          .get(sessionId, attemptId)
-      )
-    ).toEqual({
+    expect(readDeletionHarnessResidencyByRun(coreDb.dataRoot, sessionId, attemptId)).toEqual({
       participant_state: 'claimed',
       occupied_turn_id: turnId,
       occupied_attempt_id: attemptId,
@@ -884,15 +884,7 @@ it.each([
         `${environmentPackage.snapshotId}.json`
       );
       retainedPackage = { path, bytes: readFileSync(path) };
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare(
-              'SELECT participant_state, occupied_turn_id, native_handle_state FROM harness_residency'
-            )
-            .get()
-        )
-      ).toEqual({
+      expect(readDeletionFirstHarnessResidency(coreDb.dataRoot)).toEqual({
         participant_state: 'claimed',
         occupied_turn_id: null,
         native_handle_state: 'ready',
@@ -1038,14 +1030,7 @@ async function retainDeletionQuiescenceBackend(
 }
 
 function deletionFixtureRecoveryState(coreDb: ReturnType<typeof openCoreDb>, attemptId: string) {
-  return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    sqlite
-      .prepare(
-        "SELECT json_extract(worker_recovery_json, '$.recoveryState') FROM worker_backend_sessions WHERE attempt_id = ?"
-      )
-      .pluck()
-      .get(attemptId)
-  );
+  return readDeletionBackendRecoveryState(coreDb.dataRoot, attemptId);
 }
 
 /**
@@ -1151,15 +1136,9 @@ it('keeps W5 closed for five cleaned legacy attempts without Workspace generatio
       }))
     );
     expect(
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite
-          .prepare(
-            `SELECT state, physical_cleaned_at AS physicalCleanedAt
-           FROM worker_backend_sessions
-           WHERE attempt_id IN (${suffixes.map(() => '?').join(', ')})
-           ORDER BY rowid`
-          )
-          .all(...suffixes.map((suffix) => testEntityId('attempt', `lease_${suffix}`)))
+      readDeletionBackendCleanupStates(
+        coreDb.dataRoot,
+        suffixes.map((suffix) => testEntityId('attempt', `lease_${suffix}`))
       )
     ).toEqual(suffixes.map(() => ({ physicalCleanedAt, state: 'cleaned' })));
   } finally {
@@ -1594,7 +1573,7 @@ it('terminates a pre-transition deletion request when its owner is disabled in t
     expect(terminalFacts()).toEqual(before);
     expect(terminalBytes()).toEqual(retained);
     expect(
-      getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, deletingWorkspace.id)
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), dataRoot, deletingWorkspace.id)
     ).toBe(true);
   } finally {
     coreDb.sqlite.close();
@@ -1729,7 +1708,7 @@ it('restores registry-owned boot fences without relying on a nonterminal request
     });
 
     expect(
-      getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, deletingWorkspace.id)
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), dataRoot, deletingWorkspace.id)
     ).toBe(true);
     expect(
       getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, deletedWorkspace.id)
@@ -2860,7 +2839,7 @@ function deletionStorageFixture(
     target_id, identity_id, deployment_id, connection_generation,
     predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state
   ) VALUES ('delete-target', 'delete-identity', 'delete-deployment', 1, 1, 1, 1, ?, ?, 1, 'Online')`)
-    .run('a'.repeat(64), '2026-11-18T00:00:00.000Z');
+    .run(TEST_NANOHOST_PHYSICAL_EPOCH, '2026-11-18T00:00:00.000Z');
   const binding = createWorkerStorageBinding(db, {
     workspaceId: f.workspace.id,
     runtimeTargetId: 'delete-target',
@@ -2906,8 +2885,8 @@ function deletionStoragePurgeFixture(f: Awaited<ReturnType<typeof nativeDeletion
     throw new Error('Not exercised.');
   };
   const purgeStorage = vi.fn(
-    async (input: { authorize: () => boolean; binding: { storageRef: string } }) => {
-      expect(input.authorize()).toBe(true);
+    async (input: { authorize: () => Promise<boolean>; binding: { storageRef: string } }) => {
+      expect(await input.authorize()).toBe(true);
       return { state: 'purged' as const, storageRef: input.binding.storageRef };
     }
   );
@@ -2969,23 +2948,20 @@ function unavailableDeletionStorageRead(
   table: 'bindings' | 'contributors'
 ): () => void {
   const worker = getControlStoreWorkerClient();
-  const readAdmitted = worker.readAdmittedNanoHost.bind(worker);
-  const read = vi.spyOn(worker, 'readAdmittedNanoHost').mockImplementation((dataRoot, query) => {
-    if (dataRoot !== f.dataRoot) return readAdmitted(dataRoot, query);
-    return readAdmitted(dataRoot, (sqlite) => {
-      const prepare = sqlite.prepare.bind(sqlite);
-      const fault = vi.spyOn(sqlite, 'prepare').mockImplementation((sql) => {
-        if (sql.includes(`worker_storage_${table}`))
-          throw new Error('Injected Worker storage ledger read failure.');
-        return prepare(sql);
-      });
-      try {
-        return query(sqlite);
-      } finally {
-        fault.mockRestore();
+  const readSnapshot = worker.readNanoHostSnapshot.bind(worker);
+  const read = vi
+    .spyOn(worker, 'readNanoHostSnapshot')
+    .mockImplementation(async (dataRoot, queryName, params) => {
+      if (dataRoot === f.dataRoot && queryName === 'nanohost.workspace-deletion-volumes') {
+        const value = readDeletionStorageCensusWithTableFault(
+          f.dataRoot,
+          String((params as readonly unknown[])[0]),
+          table
+        );
+        return { state: 'ready', value } as Awaited<ReturnType<typeof readSnapshot>>;
       }
+      return readSnapshot(dataRoot, queryName, params);
     });
-  });
   return () => read.mockRestore();
 }
 
@@ -3104,7 +3080,7 @@ it.each([
     expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(before);
     expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(true);
     expect(
-      getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, f.workspace.id)
     ).toBe(true);
     expect(
       existsSync(

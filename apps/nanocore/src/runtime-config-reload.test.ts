@@ -12,7 +12,6 @@ import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { runtimeConfigCandidateRequiresRestart } from './config/runtime-config-files.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { ProviderRegistry } from './providers/registry.js';
-import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from './storage/db.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
@@ -20,7 +19,7 @@ import { applyMigrations } from './storage/migrate.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority as createApp } from './test-support/app.js';
@@ -105,9 +104,7 @@ function writeServerConfig(dataRoot: string, model: string): void {
 
 /** Reads the RuntimeTarget from the admitted NanoHost owner of the fixture root. */
 function readAdmittedTarget(coreDb: CoreDb, targetId: string) {
-  return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    getNanoHostRuntimeTarget({ sqlite }, targetId)
-  );
+  return readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', { targetId });
 }
 
 describe('NanoHost restart-required reload fencing', () => {
@@ -213,7 +210,7 @@ describe('NanoHost restart-required reload fencing', () => {
         const first = await admit();
         expect(first.status).toBe(200);
         expect(first.body.role).toBe('authoritative');
-        const target = readAdmittedTarget(coreDb, host.identityId)!;
+        const target = (await readAdmittedTarget(coreDb, host.identityId))!;
         await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
           ...target,
           freshEmpty: true,
@@ -222,7 +219,7 @@ describe('NanoHost restart-required reload fencing', () => {
           predecessorFenced: true,
           ready: true,
         });
-        expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
+        expect(await readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
           ready: true,
           physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         });
@@ -236,7 +233,7 @@ describe('NanoHost restart-required reload fencing', () => {
 
         // Direct callers and public operations must cross the same reload fence.
         if (mode === 'read-failed') {
-          const targetBeforeReload = readAdmittedTarget(coreDb, host.identityId);
+          const targetBeforeReload = await readAdmittedTarget(coreDb, host.identityId);
           // W6: force the actual read worker to reject only this target's snapshot as stale.
           const post = Worker.prototype.postMessage;
           let injected = false;
@@ -246,8 +243,9 @@ describe('NanoHost restart-required reload fencing', () => {
               const request = frame?.request;
               if (
                 frame?.kind === 'read-snapshot' &&
-                request?.queryName === 'nanohost.runtime-target' &&
-                request.params.targetId === host.identityId
+                request?.queryName === 'nanohost.fencing-target' &&
+                Array.isArray(request.params) &&
+                request.params[0] === host.identityId
               ) {
                 injected = true;
                 return post.call(
@@ -280,7 +278,7 @@ describe('NanoHost restart-required reload fencing', () => {
             readFailure.mockRestore();
           }
           // Failed durable observation stays unchanged; process fencing does not claim a committed readiness update.
-          expect(readAdmittedTarget(coreDb, host.identityId)).toEqual(targetBeforeReload);
+          expect(await readAdmittedTarget(coreDb, host.identityId)).toEqual(targetBeforeReload);
         } else if (mode === 'safe') {
           const result = await manager.reload({ mode: 'safe' });
           expect(result.status).toBe('applied');
@@ -308,7 +306,7 @@ describe('NanoHost restart-required reload fencing', () => {
         if (mode === 'strict' || mode === 'dry-run') expect(manager.current()).toBe(initial);
         if (mode === 'dry-run') {
           expect(authority.mayCarryWork(sessions[0]!)).toBe(true);
-          expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
+          expect(await readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
             ready: true,
             physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
           });
@@ -316,7 +314,7 @@ describe('NanoHost restart-required reload fencing', () => {
         }
         expect(authority.mayCarryWork(sessions[0]!)).toBe(false);
         expect(authority.authoritativeGeneration(host.identityId)).toBeNull();
-        expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
+        expect(await readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
           ready: false,
           freshEmpty: false,
           physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',

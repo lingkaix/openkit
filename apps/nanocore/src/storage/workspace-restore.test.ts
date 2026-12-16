@@ -97,6 +97,8 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { formatCoreWriteReceiptKey } from './core-write-original-key.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { inventoryRegularFiles, writeHotDataRootBackup } from './data-root-backup.js';
 import {
   openCoreDb,
@@ -107,6 +109,7 @@ import {
 } from './db.js';
 import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
+import { isWorkspaceMutationGateClosed } from './server-owner-bindings.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import {
   createWorkspaceBackup,
@@ -139,7 +142,7 @@ import {
   readSignedMoveW1Receipt,
   restoreRequestHash,
 } from './workspace-restore.js';
-import { restoreStagePath } from './workspace-restore-inventory.js';
+import { restoreInventoryCommand, restoreStagePath } from './workspace-restore-inventory.js';
 
 const restoreCommitInterception = vi.hoisted(() => ({
   selected: undefined as
@@ -202,11 +205,19 @@ vi.mock('node:worker_threads', async (load) => {
           },
         });
         const post = this.postMessage.bind(this);
+        const expectedRestoreKey = JSON.stringify([
+          'workspace.backup-restore',
+          selected.workspaceId,
+          selected.requestId,
+        ]);
         this.postMessage = (message, ...args) => {
           if (
+            isCoreWriteWireCommandEnvelope(message) &&
             message.operation === 'write' &&
-            message.database === `core:${selected.corePath}` &&
-            message.workspaceRestore?.requestId === selected.requestId
+            (message.command as { database?: string }).database === `core:${selected.corePath}` &&
+            message.originalKey.kind === 'receipt' &&
+            message.originalKey.scope === selected.workspaceId &&
+            message.originalKey.key === expectedRestoreKey
           ) {
             if (restoreCommitInterception.worker) throw new Error('Duplicate selected W1 post.');
             restoreCommitInterception.worker = this;
@@ -790,6 +801,21 @@ it.each(['overwrite W7', 'fresh MOVE'] as const)(
         commit: 'unknown',
       });
     };
+    let w7Posting: unknown;
+    const bindWrite = client.bindWorkspaceLifecycleWrite.bind(client);
+    const bindSpy = move
+      ? undefined
+      : vi.spyOn(client, 'bindWorkspaceLifecycleWrite').mockImplementation((...args) => {
+          const token = bindWrite(...args);
+          const responseJson = args[6]?.insert?.responseJson;
+          if (
+            typeof responseJson === 'string' &&
+            responseJson.includes(requestId) &&
+            responseJson.includes('"stageIdentity"')
+          )
+            w7Posting = token;
+          return token;
+        });
     const restore = move
       ? vi.spyOn(client, 'privateWorkspace').mockImplementation(async (...args) => {
           const result = await register(...args);
@@ -799,17 +825,7 @@ it.each(['overwrite W7', 'fresh MOVE'] as const)(
         })
       : vi.spyOn(client, 'write').mockImplementation(async (...args) => {
           const result = await write(...args);
-          if (
-            args[1].some(({ parameters }) =>
-              parameters?.some(
-                (value) =>
-                  typeof value === 'string' &&
-                  value.includes(requestId) &&
-                  value.includes('"stageIdentity"')
-              )
-            )
-          )
-            dropReply();
+          if (w7Posting !== undefined && args[2] === w7Posting) dropReply();
           return result;
         });
     try {
@@ -818,6 +834,7 @@ it.each(['overwrite W7', 'fresh MOVE'] as const)(
       ).rejects.toThrow();
     } finally {
       restore.mockRestore();
+      bindSpy?.mockRestore();
     }
     expect(commitObserved).toBe(true);
     await shutdownControlStoreWorkerClient();
@@ -1332,15 +1349,15 @@ describe('D0-2 same-deployment restore', () => {
     const client = getControlStoreWorkerClient();
     const write = client.write.bind(client);
     let nativeFailure: unknown;
+    const expectedW1Key = JSON.stringify(['workspace.backup-restore', workspaceId, f.requestId]);
     const writer = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
       try {
         return await write(...args);
       } catch (error) {
         if (
-          args[2] &&
-          'kind' in args[2] &&
-          args[2].kind === 'workspace-lifecycle' &&
-          args[2].workspaceRestore?.requestId === f.requestId
+          args[3]?.originalKey?.kind === 'receipt' &&
+          args[3].originalKey.scope === workspaceId &&
+          args[3].originalKey.key === expectedW1Key
         )
           nativeFailure = error;
         throw error;
@@ -1449,14 +1466,13 @@ describe('D0-2 same-deployment restore', () => {
       const write = client.write.bind(client);
       const queued = Promise.withResolvers<() => void>();
       let paused = false;
+      const expectedW1Key = JSON.stringify(['workspace.backup-restore', workspaceId, f.requestId]);
       const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
         if (
           paused ||
-          !args[1].some(
-            ({ sql, parameters }) =>
-              sql.includes('SELECT 1 FROM idempotency_requests') &&
-              parameters?.includes(f.requestId)
-          )
+          args[3]?.originalKey?.kind !== 'receipt' ||
+          args[3].originalKey.scope !== workspaceId ||
+          args[3].originalKey.key !== expectedW1Key
         )
           return write(...args);
         paused = true;
@@ -1469,7 +1485,11 @@ describe('D0-2 same-deployment restore', () => {
       const postedW1 = () =>
         posts.mock.calls.filter(
           ([message]) =>
-            message?.operation === 'write' && message.workspaceRestore?.requestId === f.requestId
+            isCoreWriteWireCommandEnvelope(message) &&
+            message.operation === 'write' &&
+            message.originalKey.kind === 'receipt' &&
+            message.originalKey.scope === workspaceId &&
+            message.originalKey.key === expectedW1Key
         );
       const outcome = runCli(f.argv, () => {}, f).then(
         (result) => ({ result }),
@@ -1675,15 +1695,38 @@ describe('D0-2 same-deployment restore', () => {
       );
     };
     assertRegistry(failed, 'archived', 1, 2);
-    expect({ ...failed, workspace_registry: before.workspace_registry }).toEqual(before);
+    const beforeRevision = Number(
+      before.workspace_registry!.find((row) => row.workspace_id === workspaceId)!.revision
+    );
+    const expectedW7Key = formatCoreWriteReceiptKey({
+      kind: 'receipt',
+      scope: workspaceId,
+      key: JSON.stringify([restoreInventoryCommand, workspaceId, 'W7', beforeRevision]),
+    });
+    const addedW7Receipts = (failed.idempotency_requests as Array<Record<string, unknown>>).filter(
+      (row) => row.request_key === expectedW7Key
+    );
+    expect(addedW7Receipts).toHaveLength(1);
+    expect(addedW7Receipts[0]).toMatchObject({
+      command_name: 'core-write.receipt',
+      request_key: expectedW7Key,
+      request_id: JSON.stringify([restoreInventoryCommand, workspaceId, 'W7', beforeRevision]),
+    });
+    expect({
+      ...failed,
+      workspace_registry: before.workspace_registry,
+      idempotency_requests: (failed.idempotency_requests as Array<Record<string, unknown>>).filter(
+        (row) => row.request_key !== expectedW7Key
+      ),
+    }).toEqual(before);
     expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
     expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
     expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', siblingWorkspace.id))).toEqual(
       sibling
     );
-    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-      true
-    );
+    expect(
+      isWorkspaceMutationGateClosed(getControlStoreWorkerClient(), f.dataRoot, workspaceId)
+    ).toBe(true);
     await expect(f.store.createThread(workspaceId, 'Still archived')).rejects.toBeInstanceOf(Error);
     predecessorReader.sqlite.close();
     core.sqlite.exec('DROP TRIGGER restore_terminal_failure');
@@ -1801,6 +1844,30 @@ describe('D0-2 same-deployment restore', () => {
     const bytes = readFileSync(predecessor);
     const registry = () => rows(coreDbPath(f.dataRoot), 'workspace_registry');
     const receipts = () => rows(coreDbPath(f.dataRoot), 'idempotency_requests');
+    const expectOnlyW7ReceiptDelta = (
+      after: Array<Record<string, unknown>>,
+      previous: Array<Record<string, unknown>>,
+      predecessorRevision: number
+    ) => {
+      const expectedKey = formatCoreWriteReceiptKey({
+        kind: 'receipt',
+        scope: workspaceId,
+        key: JSON.stringify([restoreInventoryCommand, workspaceId, 'W7', predecessorRevision]),
+      });
+      const added = after.filter((row) => row.request_key === expectedKey);
+      expect(added).toHaveLength(1);
+      expect(added[0]).toMatchObject({
+        command_name: 'core-write.receipt',
+        request_key: expectedKey,
+        request_id: JSON.stringify([
+          restoreInventoryCommand,
+          workspaceId,
+          'W7',
+          predecessorRevision,
+        ]),
+      });
+      expect(after.filter((row) => row.request_key !== expectedKey)).toEqual(previous);
+    };
     const before = registry();
     const receipt = receipts();
     expect(before).toContainEqual(
@@ -1840,23 +1907,30 @@ describe('D0-2 same-deployment restore', () => {
         : entry
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
+    const beforeCorruptRevision = Number(
+      registry().find((row) => row.workspace_id === workspaceId)!.revision
+    );
     await expect(runCli(argv, () => {}, f)).rejects.toBeInstanceOf(WorkspaceRecoveryError);
     expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
     expect(readFileSync(predecessor)).toEqual(bytes);
-    expect(receipts()).toEqual(receipt);
+    const afterCorruptReceipts = receipts();
+    expectOnlyW7ReceiptDelta(afterCorruptReceipts, receipt, beforeCorruptRevision);
 
     writeFileSync(portable, portableBytes);
     f.writeManifest();
     const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
     const config = readFileSync(configPath);
     writeFileSync(configPath, '{ invalid restored config');
+    const beforeInvalidConfigRevision = Number(
+      registry().find((row) => row.workspace_id === workspaceId)!.revision
+    );
     await expect(runCli(argv, () => {}, f)).rejects.toBeInstanceOf(WorkspaceRecoveryError);
     expect(readFileSync(configPath, 'utf8')).toBe('{ invalid restored config');
     writeFileSync(configPath, config);
     const after = registry().find((row) => row.workspace_id === workspaceId);
     expect(after).toMatchObject({ lifecycle_state: 'archived', active_db_generation: 2 });
     expect(readFileSync(predecessor)).toEqual(bytes);
-    expect(receipts()).toEqual(receipt);
+    expectOnlyW7ReceiptDelta(receipts(), afterCorruptReceipts, beforeInvalidConfigRevision);
     await expect(
       f.store.createThread(workspaceId, 'Invalid candidate opened nothing')
     ).rejects.toBeInstanceOf(Error);
@@ -2745,9 +2819,15 @@ describe('D0-2 same-deployment restore', () => {
       const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
       const checkpoints = rows(predecessor, 'worker_turn_checkpoints');
       expect(checkpoints).toHaveLength(1);
-      expect(getControlStoreWorkerClient().readAdmittedNanoHost(f.dataRoot, () => true).state).toBe(
-        'unavailable'
-      );
+      expect(
+        (
+          await getControlStoreWorkerClient().readNanoHostSnapshot(
+            f.dataRoot,
+            'nanohost.available',
+            []
+          )
+        ).state
+      ).toBe('unavailable');
       const dataRoot = mode === 'relative' ? relative(process.cwd(), f.dataRoot) : f.dataRoot;
       const argv = f.argv.map((value) =>
         value === f.dataRoot ? dataRoot : value === f.bundleRoot ? bundleRoot : value

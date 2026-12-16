@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import {
   existsSync,
   linkSync,
+  mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
@@ -27,10 +28,10 @@ import {
   canonicalJsonText,
   deriveEntityId,
   type Item,
-  KernelAuditEventSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { HostObjectInventorySchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { prepareCommunicationOwner, prepareNanoHostOwner } from '../app.js';
@@ -45,6 +46,7 @@ import type { ControlNanoHostTransportInput } from '../auth/nanohost-transport-c
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
 import { openCommunicationDiscordChannel } from '../channels/discord-owner.js';
 import { initializeDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import {
   createLightApp,
   createRecord,
@@ -71,9 +73,11 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import {
+  harnessSlotRequest,
   hasQueuedNanoHostHarnessOperation,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
+import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
@@ -119,6 +123,7 @@ import {
 } from './control-store-worker-protocol.js';
 import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
 import * as dataRootBackup from './data-root-backup.js';
 import {
@@ -152,7 +157,6 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
-import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import { initializeUserStorage } from './server-owner-bindings.js';
@@ -170,6 +174,18 @@ import {
 import type { ServerCallAdmission, ServerWorkIntent } from './server-work-port.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 import { storageReceipt, storageRequestId } from './storage-owner.js';
+import {
+  readCommunicationPairingAuditEvents,
+  readNanoHostAdmittedAttemptEvidence,
+  readNanoHostBackendSessionAttemptIds,
+  readNanoHostHarnessInstanceIds,
+  readNanoHostImageSettlementDigestRow,
+  readNanoHostImageSettlements,
+  readNanoHostRawBackendSession,
+  readNanoHostRejectedEvidenceIds,
+  readNanoHostStorageAndSandboxRows,
+  readNanoHostWorkerControlRecords,
+} from './test-support/control-store-worker-client.fixture.js';
 import { advanceThreadReadReceipt, readThreadReadReceipt } from './thread-read-receipts.js';
 import type { ControlVaultMainInputMap } from './vault-native-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
@@ -323,10 +339,10 @@ function observeLostWrite(databaseKey: string) {
         posts.push(event);
     })
   );
-  return async (writer: ReturnType<typeof getControlStoreWorkerClient>, committed: boolean) => {
+  return async (_writer: ReturnType<typeof getControlStoreWorkerClient>, committed: boolean) => {
     expect(posts).toHaveLength(1);
     const { originalKey, inputDigest } = posts[0]!;
-    const evidence = await writer.reconciler.readbackByOriginalKey({
+    const evidence = await getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey,
       originalKey,
       inputDigest,
@@ -682,14 +698,14 @@ async function signedCommunicationFixture(holdCoreCommit = false) {
 }
 
 it('pairs and unbinds a signed DM through both native owners and relays each original Audit once', async () => {
-  const { actor, binding, channel, coreDb, externalAccountId, pair, run, userId } =
+  const { actor, binding, channel, coreDb, externalAccountId, pair, root, run, userId } =
     await signedCommunicationFixture();
 
   await expect(pair()).resolves.toMatchObject({
     data: { content: expect.stringContaining('paired') },
   });
   expect(
-    requireChannelStorage(binding.owners.communication.storage.readBinding(userId))
+    requireChannelStorage(await binding.owners.communication.storage.readBinding(userId))
   ).toMatchObject({
     externalAccountId,
   });
@@ -698,19 +714,9 @@ it('pairs and unbinds a signed DM through both native owners and relays each ori
   });
   await run(() => channel.revoke(actor));
   expect(
-    requireChannelStorage(binding.owners.communication.storage.readBinding(userId))
+    requireChannelStorage(await binding.owners.communication.storage.readBinding(userId))
   ).toBeNull();
-  const originalEvents = requireChannelStorage(
-    binding.owners.attention.read((sqlite) =>
-      sqlite
-        .prepare(
-          "SELECT event_json FROM communication_intents WHERE kind = 'relay-pairing-audit' ORDER BY sequence"
-        )
-        .pluck()
-        .all()
-        .map((json) => KernelAuditEventSchema.parse(JSON.parse(json as string)))
-    )
-  );
+  const originalEvents = readCommunicationPairingAuditEvents(root);
   expect(originalEvents).toHaveLength(2);
   await vi.waitFor(() => {
     const entries = coreDb.sqlite
@@ -742,7 +748,7 @@ it('keeps a signed DM read-only on replay after the Core FULL reservation ACK is
     expect(reservations()).toBe(1);
     expect(
       requireChannelStorage(
-        fixture.binding.owners.communication.storage.readBinding(fixture.userId)
+        await fixture.binding.owners.communication.storage.readBinding(fixture.userId)
       )
     ).toBeNull();
     await interception.workers[0]!.terminate();
@@ -784,7 +790,7 @@ it('keeps a signed DM read-only on replay after the Core FULL reservation ACK is
   }
   expect(reservations()).toBe(1);
   expect(
-    requireChannelStorage(reopened.owners.communication.storage.readBinding(fixture.userId))
+    requireChannelStorage(await reopened.owners.communication.storage.readBinding(fixture.userId))
   ).toBeNull();
   expect(
     fixture.coreDb.sqlite
@@ -848,7 +854,9 @@ it('joins the Communication producer before the common cut and refuses a closed 
   await expect(binding.withProducer(probe)).resolves.toMatchObject({ state: 'ready' });
   expect(probe).toHaveBeenCalledOnce();
   await writer.closeServerOwner(root, 'communication');
-  expect(attention.read(() => true)).toEqual(held);
+  await expect(attention.readSnapshot('communication.pending-pairing-audit', [])).resolves.toEqual(
+    held
+  );
   expect(existsSync(serverStoragePath(root, 'communication'))).toBe(true);
 });
 
@@ -1884,11 +1892,15 @@ describe('admitted NanoHost owner worker', () => {
       commit: 'not-committed',
     });
     await expect(f.writer.workerControlEvidence(f.coreKey, row)).resolves.toBeUndefined();
+    const rejectedEvidence = await f.owner.readSnapshot('nanohost.rejected-evidence', [
+      row.workspaceId,
+    ]);
     expect(
-      f.owner.read((sqlite) =>
-        sqlite.prepare('SELECT rejection_id FROM worker_control_rejected_evidence').pluck().all()
-      )
+      rejectedEvidence.state === 'ready'
+        ? { state: 'ready', value: rejectedEvidence.value.map((entry) => entry.rejectionId) }
+        : rejectedEvidence
     ).toEqual({ state: 'ready', value: [row.rejectionId] });
+    expect(readNanoHostRejectedEvidenceIds(f.path)).toEqual([row.rejectionId]);
     expectNanoHostTablesAbsent(f.corePath, 'worker_control_rejected_evidence');
     await f.writer.closeServerOwner(f.root, 'nanohost');
     await expect(f.writer.workerControlEvidence(f.coreKey, row)).rejects.toMatchObject({
@@ -1906,15 +1918,20 @@ describe('admitted NanoHost owner worker', () => {
         const f = await nanoHostWorkerFixture();
         const core = openCoreDb(f.root);
         nativeHandles.push(core);
-        const workspaceId = DEMO_WORKSPACE_ID;
         const ownerUserId = ensureLocalUser(core);
-        recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
         const triggerActor = { kind: 'user' as const, id: ownerUserId };
-        if (!selfCheck) ensureWorkspaceLayout(f.root, workspaceId);
+        const store = selfCheck ? null : new FsStore({ dataRoot: f.root });
+        const createdWorkspace = store
+          ? await store.createWorkspace('Live Native materialization')
+          : null;
+        const workspaceId = createdWorkspace?.id ?? DEMO_WORKSPACE_ID;
+        recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
+        const createdThread = store
+          ? await store.createThread(workspaceId, 'Live Native materialization thread')
+          : null;
         const workspace = selfCheck ? null : openWorkspaceDb(f.root, workspaceId);
         if (workspace) {
           nativeHandles.push(workspace);
-          applyScopedMigrations(workspace);
           const scope = nativeProductScope(f.root, { kind: 'workspace', workspaceId });
           await f.writer.open({
             database: `workspace:${scope.path}`,
@@ -1931,6 +1948,7 @@ describe('admitted NanoHost owner worker', () => {
               suffix: 'worker_submission',
               triggerActor,
               workspaceInputIds: ['repo'],
+              ...(createdThread ? { threadId: createdThread.id } : {}),
             })
           : null;
         const turnId = pkg?.scope.turnId ?? allocateEntityId('tu');
@@ -2012,25 +2030,25 @@ describe('admitted NanoHost owner worker', () => {
                 },
               }
         );
-        expect(
-          f.owner.read((sqlite) =>
-            sqlite.prepare('SELECT attempt_id FROM worker_backend_sessions').all()
-          )
-        ).toEqual({ state: 'ready', value: [] });
+        await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+          state: 'ready',
+          value: true,
+        });
+        expect(readNanoHostBackendSessionAttemptIds(f.path)).toEqual([]);
         if (!selfCheck) Atomics.store(f.gate, 0, 0);
         const materialized = f.writer.backendSession(f.coreKey, materializing);
         try {
           if (!selfCheck) {
             await waitForHold(f.gate);
-            expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
-              state: 'ready',
-              value: { connectionGeneration: 1, ready: true, deploymentId },
-            });
-            expect(
-              f.owner.read((sqlite) =>
-                sqlite.prepare('SELECT attempt_id FROM worker_backend_sessions').all()
-              )
-            ).toEqual({ state: 'ready', value: [{ attempt_id: attempt.attemptId }] });
+            await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject(
+              {
+                state: 'ready',
+                value: { connectionGeneration: 1, ready: true, deploymentId },
+              }
+            );
+            expect(readNanoHostBackendSessionAttemptIds(f.path)).toEqual([
+              { attempt_id: attempt.attemptId },
+            ]);
           }
         } finally {
           release(f.gate);
@@ -2039,11 +2057,13 @@ describe('admitted NanoHost owner worker', () => {
           attemptId: attempt.attemptId,
           state: 'materializing',
         });
-        expect(
-          f.owner.read((sqlite) =>
-            sqlite.prepare('SELECT attempt_id FROM worker_backend_sessions').all()
-          )
-        ).toEqual({ state: 'ready', value: [{ attempt_id: attempt.attemptId }] });
+        await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+          state: 'ready',
+          value: true,
+        });
+        expect(readNanoHostBackendSessionAttemptIds(f.path)).toEqual([
+          { attempt_id: attempt.attemptId },
+        ]);
         const backend = { attemptId: attempt.attemptId, observedAt: when };
         if (!selfCheck) {
           const attachment = {
@@ -2080,12 +2100,48 @@ describe('admitted NanoHost owner worker', () => {
             expectedRevision: 1,
             now: when,
           };
+          const emptyPolicy = { schemaVersion: 1, statements: [] } as const;
+          mkdirSync(join(f.root, 'workspaces', workspaceId, 'config'), { recursive: true });
+          writeFileSync(
+            join(f.root, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
+            JSON.stringify({
+              schemaVersion: 1,
+              workspace: {
+                name: 'Live Native materialization',
+                policy: { mediation: emptyPolicy },
+              },
+            })
+          );
+          const configManager = createRuntimeConfigManager({ dataRoot: f.root });
+          await configManager.bindNativePolicyPublication(core);
           const contributor = prepareWorkerStorageContributor(
             { storageRef: attachment.storageRef, workspaceId, contributors: [] },
             { ...attachment, authorizeContributor: () => true },
             when,
             1
           );
+          const audience = await f.owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+            workspaceId,
+            {
+              workspaceId,
+              threadId,
+              turnId,
+              triggerActor,
+              launchId,
+              packageSnapshotId,
+              agentId: entry.requestedAgentId,
+            },
+            emptyPolicy,
+            [
+              {
+                workspaceId: contributor.workspaceId,
+                threadId: contributor.threadId,
+                contributorRef: contributor.contributorRef,
+              },
+            ],
+          ]);
+          if (audience.state !== 'ready')
+            throw new Error(`NanoHost audience read: ${audience.reason}`);
           const post = vi.fn();
           const stop = observeCoreWriteEntry((event) => {
             if (
@@ -2099,7 +2155,7 @@ describe('admitted NanoHost owner worker', () => {
           Atomics.store(f.gate, 1, 0);
           Atomics.store(f.gate, 0, 0);
           const reserving = f.owner.writeStorageAttachment(
-            { ...attachment, authorizedContributorRefs: [contributor.contributorRef] },
+            { ...attachment, authorizedContributorRefs: audience.value.authorizedContributorRefs },
             {
               attemptId: attempt.attemptId,
               precondition: {
@@ -2108,21 +2164,25 @@ describe('admitted NanoHost owner worker', () => {
                 expectedAttemptInputRef: packageSnapshotId,
                 expectedAttemptBackendId: 'nanohost',
                 expectedPriorRevision: null,
+                expectedContributors: {
+                  contributors: [contributor],
+                  proof: audience.value.proof,
+                },
               },
             }
           );
           try {
             await Promise.race([waitForHold(f.gate), reserving]);
             expect(Atomics.load(f.gate, 0)).toBe(1);
-            expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
-              state: 'ready',
-              value: { connectionGeneration: 1, ready: true, deploymentId },
-            });
-            expect(
-              f.owner.read((sqlite) =>
-                sqlite.prepare('SELECT attempt_id FROM worker_backend_sessions').all()
-              )
-            ).toEqual({ state: 'ready', value: [{ attempt_id: attempt.attemptId }] });
+            await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject(
+              {
+                state: 'ready',
+                value: { connectionGeneration: 1, ready: true, deploymentId },
+              }
+            );
+            expect(readNanoHostBackendSessionAttemptIds(f.path)).toEqual([
+              { attempt_id: attempt.attemptId },
+            ]);
           } finally {
             release(f.gate);
           }
@@ -2232,7 +2292,7 @@ describe('admitted NanoHost owner worker', () => {
           });
           expectNanoHostTablesAbsent(f.corePath, 'worker_backend_sessions');
           await f.writer.closeServerOwner(f.root, 'nanohost');
-          expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
+          await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject({
             state: 'unavailable',
           });
           return;
@@ -2278,11 +2338,13 @@ describe('admitted NanoHost owner worker', () => {
           code: 'owner-recovery-required',
           commit: 'not-committed',
         });
-        expect(
-          f.owner.read((sqlite) =>
-            sqlite.prepare('SELECT operation, record_key FROM worker_control_records').all()
-          )
-        ).toEqual({ state: 'ready', value: [{ operation: 'final_status', record_key: '1' }] });
+        await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+          state: 'ready',
+          value: true,
+        });
+        expect(readNanoHostWorkerControlRecords(f.path)).toEqual([
+          { operation: 'final_status', record_key: '1' },
+        ]);
         expectNanoHostTablesAbsent(f.corePath, 'worker_backend_sessions', 'worker_control_records');
       } finally {
         vi.unstubAllEnvs();
@@ -2407,11 +2469,12 @@ describe('admitted NanoHost owner worker', () => {
     seed();
     const selected = await prepareNanoHostOwner(core, f.serving);
     if (selected.state !== 'ready') throw new Error('Expected the acknowledged NanoHost owner.');
-    const readCurrent = (owner: typeof selected.value.owner) =>
-      owner.read((sqlite) =>
-        readAdmittedNanoHostAttempt(core, sqlite, requireSchedulerExecutionAttempt(core, attemptId))
-      );
-    expect(readCurrent(selected.value.owner)).toEqual(nanoHostHeld);
+    const readCurrent = async (owner: typeof selected.value.owner) => {
+      const available = await owner.readSnapshot('nanohost.available', []);
+      if (available.state !== 'ready') return available;
+      return readNanoHostAdmittedAttemptEvidence(core, f.path, attemptId);
+    };
+    await expect(readCurrent(selected.value.owner)).resolves.toEqual(nanoHostHeld);
 
     const rootSpan = {
       traceId: '1'.repeat(32),
@@ -2471,7 +2534,7 @@ describe('admitted NanoHost owner worker', () => {
         admitKernelSchedulerGrantInDb(core, proposal, grant, () => true, true)
       )()
     ).toMatchObject({ state: 'settled', receipt: grant });
-    const observed = readCurrent(selected.value.owner);
+    const observed = await readCurrent(selected.value.owner);
     if (observed.state !== 'ready') throw new Error('Expected the exact Native observation.');
     expect(observed.value.lease.grant).toEqual(grant);
     const { lease, session, proof } = observed.value;
@@ -2503,8 +2566,8 @@ describe('admitted NanoHost owner worker', () => {
     expect(await preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
     const reopened = await prepareNanoHostOwner(core, f.serving);
     if (reopened.state !== 'ready') throw new Error('Expected the original NanoHost owner.');
-    expect(readCurrent(selected.value.owner)).toEqual(nanoHostHeld);
-    const pending = readCurrent(reopened.value.owner);
+    await expect(readCurrent(selected.value.owner)).resolves.toEqual(nanoHostHeld);
+    const pending = await readCurrent(reopened.value.owner);
     if (pending.state !== 'ready') throw new Error('Expected the original recovery observation.');
     expect(pending.value.lease.grant).toEqual(grant);
     expect(await preflight()).toMatchObject({ state: 'busy', counts: { closingAttempts: 1 } });
@@ -2521,11 +2584,11 @@ describe('admitted NanoHost owner worker', () => {
     } finally {
       native.close();
     }
-    expect(readCurrent(reopened.value.owner)).toMatchObject({
+    await expect(readCurrent(reopened.value.owner)).resolves.toMatchObject({
       state: 'ready',
       value: { proof: { recoveryState: 'needs-evidence' } },
     });
-    expect(preflight()).toMatchObject({ state: 'idle', counts: { closingAttempts: 0 } });
+    expect(await preflight()).toMatchObject({ state: 'idle', counts: { closingAttempts: 0 } });
   });
 
   it('keeps the Online Host and Sandbox without a fence receipt on Core-only restart', async () => {
@@ -2770,7 +2833,7 @@ describe('admitted NanoHost owner worker', () => {
           state: 'ready',
           value: { ready: false, connectionGeneration: 2 },
         });
-        expect(owner.readRuntimeTarget(target.targetId)).toMatchObject({
+        await expect(owner.readRuntimeTarget(target.targetId)).resolves.toMatchObject({
           state: 'ready',
           value: { ready: false, connectionGeneration: 2 },
         });
@@ -3074,9 +3137,11 @@ describe('admitted NanoHost owner worker', () => {
     ).rejects.toMatchObject(precondition);
 
     await expectServingRefusal(f, () => f.owner.workerImage(image));
-    expect(
-      f.owner.read((sqlite) => sqlite.prepare('SELECT * FROM worker_image_settlements').all())
-    ).toEqual({ state: 'ready', value: [] });
+    await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+      state: 'ready',
+      value: true,
+    });
+    expect(readNanoHostImageSettlements(f.path)).toEqual([]);
     const allocation = await prepareNanoHostTarget(f.owner, nanoHostTarget);
     await expect(
       f.owner.transitionRuntimeTarget(nanoHostUnknownKernel, allocation)
@@ -3090,44 +3155,110 @@ describe('admitted NanoHost owner worker', () => {
 
     const { deploymentId, identityId, targetId, connectionGeneration, physicalEpoch } =
       nanoHostReady;
-    Atomics.store(f.gate, 0, 0);
-    // RB04/RB05: the Native writer needs the exact retained Core decision.
+    // RB04/RB05: admit the image and deliver real Sync evidence so Core owns the pending handoff.
     const core = openCoreDb(f.root);
     nativeHandles.push(core);
     const { requestId, operation, outcome } = image.value;
-    const spec = { imageRef: 'fixture-image' };
-    const now = nanoHostReady.observedAt;
-    core.sqlite
-      .prepare(`INSERT INTO host_desired_objects
-      (target_id,object_id,kind,want,spec_json,spec_digest,desired_revision,ever_contacted,
-      settlement_meta_json,created_at,updated_at,schema_version)
-      VALUES (?,?,'image','run',?,?,1,2,?,?,?,1)`)
-      .run(
-        targetId,
-        requestId,
-        JSON.stringify(spec),
-        sha256CanonicalJson(spec),
-        JSON.stringify({
-          ...activation.candidate,
-          operation,
-          pendingNativeHandoff: {
-            handoffKind: 'image-prepared',
-            originalKey: requestId,
-            resultDigest: outcome.imageDigest,
+    const dockerfileBody = Buffer.from('FROM scratch\n');
+    const spec = {
+      operation: 'build' as const,
+      contextRef: 'fixture-context',
+      contextDigest: `sha256:${'1'.repeat(64)}`,
+      dockerfileDigest: `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`,
+      dockerfileByteLength: dockerfileBody.byteLength,
+      arguments: {},
+      argumentsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+      egress: [],
+      layerLimit: 16,
+      outputLimitBytes: 1_048_576,
+      timeLimitSeconds: 60,
+    };
+    const readiness = {
+      connectionId: randomUUID(),
+      deploymentId,
+      identityId,
+      targetId,
+      connectionGeneration,
+      physicalEpoch,
+      receiptStoreId: nanoHostReady.receiptStoreId,
+    };
+    const nativeStorage = await prepareNanoHostOwner(core, { enabled: () => enabled });
+    if (nativeStorage.state !== 'ready') {
+      throw new Error(`Expected admitted NanoHost storage: ${nativeStorage.reason}`);
+    }
+    nativeStorage.value.publicationBarrier?.registerActiveConnection(readiness);
+    const peer = {};
+    const exchange = createNanoHostObjectExchange({
+      requireExchangeReadiness: () => readiness,
+      readCurrentReadiness: () => readiness,
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => nativeStorage.value,
+      readCoreDb: () => core,
+      onHealthySync: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {
+        throw new Error('defer Native settlement until worker gate is armed');
+      },
+      createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      now: () => nanoHostReady.observedAt,
+    });
+    const admitted = await exchange.admitImageObject({
+      objectId: requestId,
+      operation,
+      targetId,
+      dockerfileBody,
+      spec,
+      settlementMeta: {
+        operation,
+        authoredArtifactId: activation.candidate.authoredArtifactId,
+        authoredArtifactVersion: activation.candidate.authoredArtifactVersion,
+        authoredContentDigest: activation.candidate.authoredContentDigest,
+        inputDigest: activation.candidate.inputDigest,
+      },
+    });
+    const syncBody = (seq: number, appliedRevision: number, objects: readonly unknown[]) =>
+      Buffer.from(
+        JSON.stringify(
+          HostObjectInventorySchema.parse({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch,
+              connectionGeneration,
+              receiptStoreId: nanoHostReady.receiptStoreId,
+            },
+            seq,
+            appliedRevision,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects,
+          })
+        )
+      );
+    const emitted = await exchange.exchange(peer, syncBody(1, 0, []));
+    expect(emitted.revision).toBe(admitted.revision);
+    await expect(
+      exchange.exchange(
+        peer,
+        syncBody(2, emitted.revision, [
+          {
+            id: requestId,
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: outcome.imageDigest },
           },
-        }),
-        now,
-        now
-      );
+        ])
+      )
+    ).rejects.toThrow('defer Native settlement until worker gate is armed');
+    Atomics.store(f.gate, 0, 0);
     const acknowledged = vi.fn();
-    const readImage = () =>
-      f.owner.read((sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT image_digest,native_environment_json FROM worker_image_settlements WHERE request_id=?'
-          )
-          .get(requestId)
-      );
+    const readImage = async () => {
+      const available = await f.owner.readSnapshot('nanohost.available', []);
+      if (available.state !== 'ready') return available;
+      return {
+        state: 'ready' as const,
+        value: readNanoHostImageSettlementDigestRow(f.path, requestId),
+      };
+    };
     const imageWrite = f.owner.settlePreparedImage({
       settlement: image.value,
       target: { deploymentId, identityId, targetId, connectionGeneration, physicalEpoch },
@@ -3137,7 +3268,7 @@ describe('admitted NanoHost owner worker', () => {
       await Promise.race([waitForHold(f.gate), published]);
       expect(Atomics.load(f.gate, f.gate.length - 1)).toBe(2);
       expect(acknowledged).not.toHaveBeenCalled();
-      expect(readImage()).toEqual({
+      await expect(readImage()).resolves.toEqual({
         state: 'ready',
         value: { image_digest: outcome.imageDigest, native_environment_json: null },
       });
@@ -3145,14 +3276,13 @@ describe('admitted NanoHost owner worker', () => {
       release(f.gate);
     }
     await expect(imageWrite).resolves.toBeUndefined();
-    expect(
-      f.owner.read((sqlite) =>
-        sqlite
-          .prepare('SELECT image_digest FROM worker_image_settlements WHERE request_id = ?')
-          .pluck()
-          .get(image.value.requestId)
-      )
-    ).toEqual({ state: 'ready', value: image.value.outcome.imageDigest });
+    await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+      state: 'ready',
+      value: true,
+    });
+    expect(readNanoHostImageSettlementDigestRow(f.path, image.value.requestId)?.image_digest).toBe(
+      image.value.outcome.imageDigest
+    );
 
     Atomics.store(f.gate, 1, 0);
     Atomics.store(f.gate, 0, 0);
@@ -3160,13 +3290,13 @@ describe('admitted NanoHost owner worker', () => {
     const activated = activating.then(acknowledged);
     try {
       await Promise.race([waitForHold(f.gate), activated]);
-      expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
+      await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject({
         state: 'ready',
         value: { ready: true, physicalEpoch: nanoHostReady.physicalEpoch, connectionGeneration: 1 },
       });
       expect(Atomics.load(f.gate, f.gate.length - 1)).toBe(2);
       expect(acknowledged).toHaveBeenCalledTimes(1);
-      expect(readImage()).toEqual({
+      await expect(readImage()).resolves.toEqual({
         state: 'ready',
         value: {
           image_digest: outcome.imageDigest,
@@ -3178,14 +3308,45 @@ describe('admitted NanoHost owner worker', () => {
     }
     await expect(activating).resolves.toBeUndefined();
     expect(acknowledged).toHaveBeenCalledTimes(2);
-    enabled = false;
-    const query = vi.fn();
-    expect(f.owner.read(query)).toEqual({
-      state: 'unavailable',
-      owner: 'nanohost',
-      reason: 'disabled',
+    const post = Worker.prototype.postMessage;
+    let availableSnapshotPosts = 0;
+    const observeReadPosts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: NativeWorker,
+      frame,
+      transferList
+    ) {
+      if (
+        frame &&
+        typeof frame === 'object' &&
+        'kind' in frame &&
+        frame.kind === 'read-snapshot' &&
+        'request' in frame &&
+        frame.request &&
+        typeof frame.request === 'object' &&
+        'queryName' in frame.request &&
+        frame.request.queryName === 'nanohost.available'
+      ) {
+        availableSnapshotPosts += 1;
+      }
+      return post.call(this, frame, transferList);
     });
-    expect(query).not.toHaveBeenCalled();
+    try {
+      await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+        state: 'ready',
+        value: true,
+      });
+      expect(availableSnapshotPosts).toBe(1);
+      availableSnapshotPosts = 0;
+      enabled = false;
+      await expect(f.owner.readSnapshot('nanohost.available', [])).resolves.toEqual({
+        state: 'unavailable',
+        owner: 'nanohost',
+        reason: 'disabled',
+      });
+      expect(availableSnapshotPosts).toBe(0);
+    } finally {
+      observeReadPosts.mockRestore();
+    }
     await expect(f.owner.workerImage(image)).rejects.toMatchObject({
       code: 'unavailable',
       commit: 'not-committed',
@@ -3237,18 +3398,18 @@ describe('admitted NanoHost owner worker', () => {
       1
     );
 
-    const snapshot = () =>
-      f.owner.read((sqlite) => ({
-        storage: sqlite.prepare('SELECT * FROM worker_storage_bindings').all(),
-        sandbox: sqlite.prepare('SELECT * FROM sandbox_runtime_records').all(),
-      }));
+    const snapshot = async () => {
+      const available = await f.owner.readSnapshot('nanohost.available', []);
+      if (available.state !== 'ready') return available;
+      return { state: 'ready' as const, value: readNanoHostStorageAndSandboxRows(f.path) };
+    };
     const empty = { state: 'ready', value: { storage: [], sandbox: [] } };
-    expect(snapshot()).toEqual(empty);
+    await expect(snapshot()).resolves.toEqual(empty);
     for (const authorizedContributorRefs of [[], [contributor.contributorRef]]) {
       await expectServingRefusal(f, () =>
         f.owner.workerStorageBinding({ ...storage, authorizedContributorRefs })
       );
-      expect(snapshot()).toEqual(empty);
+      await expect(snapshot()).resolves.toEqual(empty);
     }
   });
 
@@ -3289,13 +3450,15 @@ describe('admitted NanoHost owner worker', () => {
         }
       });
 
-      const session = () =>
-        f.owner.read((sqlite) =>
-          sqlite
-            .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id=?')
-            .get('attempt-original')
-        );
-      const before = session();
+      const session = async () => {
+        const available = await f.owner.readSnapshot('nanohost.available', []);
+        if (available.state !== 'ready') return available;
+        return {
+          state: 'ready' as const,
+          value: readNanoHostRawBackendSession(f.path, 'attempt-original'),
+        };
+      };
+      const before = await session();
       expect(before).toMatchObject({
         state: 'ready',
         value: { [field]: '', workspace_handoff_state: 'pending' },
@@ -3303,7 +3466,7 @@ describe('admitted NanoHost owner worker', () => {
       await expectServingRefusal(f, () =>
         f.owner.backendSession({ kind: 'handoff', attemptId: 'attempt-original' })
       );
-      expect(session()).toEqual(before);
+      await expect(session()).resolves.toEqual(before);
     }
   );
 
@@ -3509,15 +3672,11 @@ describe('admitted NanoHost owner worker', () => {
     try {
       await Promise.race([waitForHold(f.gate), observed]);
       expect(completed).not.toHaveBeenCalled();
-      expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
+      await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject({
         state: 'ready',
         value: { connectionGeneration: 1, ready: true },
       });
-      expect(
-        f.owner.read((sqlite) =>
-          sqlite.prepare('SELECT harness_instance_id FROM harness_instance_records').pluck().all()
-        )
-      ).toEqual({ state: 'ready', value: ['harness-original'] });
+      expect(readNanoHostHarnessInstanceIds(f.path)).toEqual(['harness-original']);
       await expect(poll()).resolves.toBeNull();
       expect(completed).not.toHaveBeenCalled();
     } finally {
@@ -3602,11 +3761,12 @@ describe('admitted NanoHost owner worker', () => {
         },
         timestamp,
       };
-      const prepared = owner.read((sqlite) =>
-        prepareNanoHostHarnessOperation(core, request, { sqlite })
-      );
-      if (prepared.state !== 'ready') throw new Error('Expected the original idle close.');
-      await lifecycle.queue({ ...request, prepared: prepared.value });
+      const slot = await owner.readSnapshot('nanohost.core-harness-slot', [
+        harnessSlotRequest(request),
+      ]);
+      if (slot.state !== 'ready') throw new Error('Expected the original idle close.');
+      const prepared = prepareNanoHostHarnessOperation(request, slot.value);
+      await lifecycle.queue({ ...request, prepared });
       const dispatched = await lifecycle.dispatch({ sandboxIntegrationBindingRef });
       expect(dispatched).toMatchObject({ operation: 'session.close' });
       if (!dispatched) throw new Error('Expected the original idle close dispatch.');
@@ -3669,7 +3829,7 @@ describe('admitted NanoHost owner worker', () => {
     const settlement = f.owner.settleEpochInvalidation(nanoHostReceipt);
     try {
       await waitForHold(f.gate);
-      expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
+      await expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).resolves.toMatchObject({
         state: 'ready',
         value: { ready: false, connectionGeneration: 1 },
       });
