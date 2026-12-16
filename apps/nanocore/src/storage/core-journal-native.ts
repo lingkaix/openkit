@@ -4403,26 +4403,33 @@ function requireReleaseRefusalHandoff(
     !isEntityId('hepoch', target.physicalEpoch)
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
+  let deletion:
+    | {
+        creator: NanoHostCreatorSession;
+        release: NonNullable<ReturnType<typeof readIdleReleaseAuthorization>>;
+      }
+    | undefined;
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
     const creator = readNanoHostCreatorForSession({ sqlite: native }, anchor);
     if (!creator) throw new CoreJournalRefusal('Sandbox handoff has no original Sandbox creator.');
-    const request = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
-      attemptId: creator.attemptId,
-      sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
-    });
+    const release = readIdleReleaseAuthorization(db, anchor, creator);
+    if (
+      !release ||
+      release.result.proofKind !== 'exact' ||
+      release.result.incarnationId !== order.runtimeId
+    )
+      throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
+    const request = release.result;
     const original = readExecutionJournalInvocation(db, {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
       stepId: `effect:${request.requestId}`,
     });
     if (
-      original.state !== 'completed' ||
-      original.carriage.operation !== 'sandbox.delete' ||
       original.carriage.bindingRef !== order.bindingRef ||
-      original.control.attemptId !== attempt.attemptId ||
-      !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch]) ||
-      !readConsumedIdleDelete(db, anchor, creator)
+      !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch])
     )
       throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
+    deletion = { creator, release };
   }
   const entry = requireSchedulerAdmissionEntry(db, attempt.queueEntryId, {
     workspaceId: attempt.workspaceId,
@@ -4438,7 +4445,7 @@ function requireReleaseRefusalHandoff(
     throw new CoreJournalRefusal(
       'Sandbox handoff lacks its original Workspace fence and admission.'
     );
-  return { state: 'ready', attempt, anchor } as const;
+  return { state: 'ready', attempt, anchor, deletion } as const;
 }
 
 /** The only writer of the linked backend's terminal edge also clears the exact attachment. */
@@ -4447,7 +4454,8 @@ export function detachSandboxReleaseRefusalInDb(
   native: CoreDb['sqlite'],
   workspace: WorkspaceDb,
   input: ReleaseRefusalHandoff,
-  expected: z.output<typeof SandboxReleaseRefusalAttachmentSchema> | null
+  expected: z.output<typeof SandboxReleaseRefusalAttachmentSchema> | null,
+  participantOwner: NanoHostParticipantOwner
 ): void {
   assertControlProductWriter(native);
   const proof = requireReleaseRefusalHandoff(db, native, workspace, input);
@@ -4500,13 +4508,44 @@ export function detachSandboxReleaseRefusalInDb(
     )
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact attached writer.');
-  releaseWorkerStorageAttachment(owner, {
-    cleanupProved: true,
-    storageRef: expected.storageRef,
-    sandboxBindingRef: anchor.sandboxBindingRef,
-    attachmentGeneration: expected.attachmentGeneration,
-    expectedRevision: expected.revision,
-  });
+  if (proof.deletion) {
+    const { requestId, ...stop } = proof.deletion.release.result;
+    const writer = stop.writerObservation;
+    if (
+      writer &&
+      (writer.storageRef !== storage.storageRef ||
+        writer.scopeDigest !== storage.scopeDigest ||
+        writer.attachmentGeneration !== storage.attachmentGeneration)
+    )
+      throw new CoreJournalRefusal('Sandbox handoff conflicts with the stopped writer.');
+    // The checked terminal fence and exact Host result authorize one Native stop and detach.
+    participantOwner.completeSandboxStop(native, {
+      sandboxBindingRef: anchor.sandboxBindingRef,
+      sandboxRuntimeId: stop.incarnationId,
+      heldIncarnationId: stop.incarnationId,
+      originPhysicalEpoch: anchor.originPhysicalEpoch,
+      workspaceCleanupReadbackVerified: true,
+      proofKind: 'stopped_ack',
+      stopRequestId: requestId,
+      receiptDigest: commandInputHash(stop),
+      workspaceStopJournalVerified: true,
+      storageSettlement: {
+        storageRef: expected.storageRef,
+        attachmentGeneration: expected.attachmentGeneration,
+        expectedRevision: expected.revision,
+        outcome: 'available',
+      },
+      timestamp: new Date().toISOString(),
+    });
+  } else {
+    releaseWorkerStorageAttachment(owner, {
+      cleanupProved: true,
+      storageRef: expected.storageRef,
+      sandboxBindingRef: anchor.sandboxBindingRef,
+      attachmentGeneration: expected.attachmentGeneration,
+      expectedRevision: expected.revision,
+    });
+  }
   let { state } = anchor;
   const transition = (toState: typeof state) =>
     transitionWorkerBackendSessionState(owner, {
@@ -4527,13 +4566,34 @@ export function handoffSandboxReleaseRefusalInDb(
   db: CoreDb,
   native: CoreDb['sqlite'],
   workspace: WorkspaceDb,
-  input: ReleaseRefusalHandoff
+  input: ReleaseRefusalHandoff,
+  desiredBridge: CoreJournalDesiredBridge,
+  hooks: CoreJournalWorkerHooks,
+  nanoHost: NanoHostCoreReads
 ): void {
   assertControlProductWriter(db.sqlite);
   const proof = requireReleaseRefusalHandoff(db, native, workspace, input);
   if (proof.state === 'replayed') return;
   if (proof.anchor.state !== 'cleaned')
     throw new CoreJournalRefusal('Exact Native refusal detach proof is unavailable.');
+  if (proof.deletion?.release.pending) {
+    // Consume the verified Native stop in the same Core transaction as the scheduler handoff.
+    applyControlCoreJournal(
+      db,
+      {
+        kind: '__internal-pump-native-handoff-outbox',
+        targetId: proof.anchor.runtimeTargetId,
+        objectId: proof.deletion.release.result.incarnationId,
+        handoffKind: 'sandbox-runtime',
+      },
+      desiredBridge,
+      hooks,
+      undefined,
+      nanoHost
+    );
+    if (!readConsumedIdleDelete(db, proof.anchor, proof.deletion.creator))
+      throw new CoreJournalRefusal('Sandbox handoff has no completed Delete receipt.');
+  }
   const { attempt } = proof;
   closeSchedulerExecutionAttemptWithFence(db, {
     correlation: schedulerExecutionCorrelation(attempt),

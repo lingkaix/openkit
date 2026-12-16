@@ -2718,7 +2718,8 @@ function applyNanoHostOwnerMutation(
               sqlite,
               bindWorkspaceSqlite(workspace, core.dataRoot, workspaceId),
               mutation.input,
-              mutation.attachment
+              mutation.attachment,
+              PARTICIPANT_OWNER
             );
             return { kind: mutation.kind, value: null };
           }
@@ -5161,7 +5162,10 @@ const transactionHandlers: {
                         db,
                         sqlite,
                         bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId),
-                        input
+                        input,
+                        desiredBridge,
+                        buildJournalHooks(sqlite),
+                        nanoHostReads
                       );
                       return null;
                     }
@@ -6804,6 +6808,18 @@ function flush(owner: OwnedDatabase): void {
                 ? mutation.input.input
                 : null;
           if (close) {
+            // A close can follow revocation, but it cannot name a different connection.
+            const expected = v101.expectedTenure;
+            if (expected) {
+              const issuedId = owner.activeConnectionByTarget.get(close.targetId);
+              const issued = issuedId && owner.connectionSlots.get(issuedId)?.issuedBinding;
+              if (!isDeepStrictEqual(issued, expected)) {
+                throw new HostTenureCheckRefusalError(
+                  'tenure_mismatch',
+                  'Close does not match the original Host connection.'
+                );
+              }
+            }
             const occurrence = parseCloseOccurrenceKey(v101.originalKey.key);
             if (
               !occurrence ||

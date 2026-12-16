@@ -15,11 +15,10 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
+import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import type { NanoHostHarnessResult } from './nanohost-harness.js';
 import type { AllocateNanoHostRuntimeTargetConnectionGenerationInput } from './nanohost-runtime-target.js';
 import {
@@ -55,7 +54,7 @@ async function privateLoginDispatchFixture(
 ) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-private-login-dispatch-'));
   const nanoHost = openNanoHostTestOwner();
-  const coreDb = openCoreDb(root);
+  const coreDb = createTestCoreDb(root);
   const nativeStorage = options.withNativeStorage?.(nanoHost.storage) ?? nanoHost.storage;
   const authority = createNanoHostTransportSessionAuthority();
   const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
@@ -105,14 +104,13 @@ async function privateLoginDispatchFixture(
       try {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       } finally {
-        coreDb.sqlite.close();
+        closeTestCoreDb(coreDb);
         rmSync(root, { recursive: true, force: true });
       }
     })();
     return closing;
   };
   try {
-    applyMigrations(coreDb);
     await allocateDispatchTarget(nanoHost, {
       ...target,
       observedAt: new Date().toISOString(),

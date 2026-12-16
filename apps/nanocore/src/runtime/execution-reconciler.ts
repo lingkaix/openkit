@@ -362,7 +362,9 @@ export function selectIdleCleanup(
   db: CoreDb,
   nanoHost: NanoHostCoreReads,
   candidate: ExecutionCandidate,
-  releaseState: (session: WorkerBackendSessionRecord) => 'release' | 'pump' | null
+  releaseState: (
+    session: WorkerBackendSessionRecord
+  ) => { stopped: boolean; pending: boolean } | null
 ): (IdleCleanupSelection & { readonly attemptId: string }) | undefined {
   const root = readExecutionJournalRoot(db, candidate.ref.execution);
   const original = readExecutionJournalInvocation(db, candidate.ref);
@@ -431,8 +433,9 @@ export function selectIdleCleanup(
     sandboxBindingRef: original.carriage.bindingRef,
   } as const;
   const release = operation === NANOHOST_SANDBOX_DELETE_OPERATION ? releaseState(session) : null;
-  // A crash after Native commit leaves no live resident. Only Core reconciliation remains.
-  if (release === 'pump') return { ...selected, action: release };
+  // A stopped refusal still owes its scheduler handoff even if Sync already pumped the receipt.
+  if (release?.stopped && !refusal)
+    return release.pending ? { ...selected, action: 'pump' } : undefined;
   const observed = nanoHost.readResident(original.carriage.bindingRef);
   if (observed.state !== 'ready') throw new NanoHostCleanupFencePendingError();
   const resident = observed.value;
@@ -463,7 +466,7 @@ export function selectIdleCleanup(
   if (target.physicalEpoch !== session.originPhysicalEpoch)
     throw new NanoHostCleanupFencePendingError();
   if (startsRefusal) return { ...selected, action: 'retire-refusal' };
-  if (release) return { ...selected, action: release };
+  if (release) return { ...selected, action: 'release' };
   const consumed = hasCoreIdleCleanupConsumption(db, original);
   if (original.state === 'completed' && consumed) {
     if (operation === NANOHOST_SANDBOX_DELETE_OPERATION)

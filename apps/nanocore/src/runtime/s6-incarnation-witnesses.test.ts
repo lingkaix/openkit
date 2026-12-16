@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { createApp, prepareNanoHostOwner } from '../app.js';
+import { createApp } from '../app.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
 import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
@@ -26,14 +26,14 @@ import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-toke
 import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
+  currentAdmittedTestNanoHostStorage,
   openAdmittedTestNanoHost,
   readAdmittedBackendSession,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -74,12 +74,10 @@ import {
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
-import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import {
   listWorkerBackendSessions,
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
-import { listWorkerStorageBindings } from './worker-storage-binding-records.js';
 
 const SBXI_PATTERN = /^sbxi_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HEPOCH_PATTERN =
@@ -111,15 +109,15 @@ async function createCoreProducerFixture() {
     workspaceId: DEMO_WORKSPACE_ID,
   });
   const setup = createTestAgentSetup({ requiredCapabilities: [] });
-  await openAdmittedTestNanoHost(coreDb);
   await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
 
   let native = await createNativeTaskAdmissionFixture(coreDb, store);
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
-  const nanoHostStorage = await prepareNanoHostOwner(coreDb, { enabled: () => true });
-  if (nanoHostStorage.state !== 'ready') {
-    throw new Error(`NanoHost admission unavailable: ${nanoHostStorage.reason}`);
+  const admittedStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!admittedStorage) {
+    throw new Error('NanoHost admission unavailable: fixture has no admitted NanoHost owner.');
   }
+  const nanoHostStorage = { state: 'ready' as const, value: admittedStorage };
   const app = createApp({
     coreDb,
     dataRoot,
@@ -482,26 +480,28 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
       `sandbox.create payload lacked canonical sbxi_: ${JSON.stringify(createInput)}`
     ).toMatch(SBXI_PATTERN);
 
-    const beforeReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
-      sessions: listWorkerBackendSessions({ sqlite }),
-      storage: listWorkerStorageBindings(
-        { sqlite },
-        { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
-      ),
-      target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
-    }));
+    const beforeReopen = {
+      sessions: readTestEvidence(fixture.coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })),
+      storage: await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.worker-storage-binding', {
+        workspaceId: DEMO_WORKSPACE_ID,
+      }),
+      target: await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.runtime-target', {
+        targetId: 'target_local',
+      }),
+    };
     expect(beforeReopen.target?.physicalEpoch).toMatch(HEPOCH_PATTERN);
 
     // Reopen Core cold and verify the persisted incarnation binding is unchanged.
     await fixture.coldReopen();
-    const afterReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
-      sessions: listWorkerBackendSessions({ sqlite }),
-      storage: listWorkerStorageBindings(
-        { sqlite },
-        { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
-      ),
-      target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
-    }));
+    const afterReopen = {
+      sessions: readTestEvidence(fixture.coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })),
+      storage: await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.worker-storage-binding', {
+        workspaceId: DEMO_WORKSPACE_ID,
+      }),
+      target: await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.runtime-target', {
+        targetId: 'target_local',
+      }),
+    };
     expect(afterReopen.sessions).toEqual(beforeReopen.sessions);
     expect(afterReopen.storage).toEqual(beforeReopen.storage);
   });
@@ -587,7 +587,10 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
         minimumGeneration: firstGeneration,
       };
       expect(
-        readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, null),
+        await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.physical-epoch-fence', [
+          original,
+          null,
+        ]),
         'the original Epoch must have no successor proof before the close is published'
       ).toBeNull();
       // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
@@ -598,29 +601,35 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
       ).toBe(204);
 
       // Verify M7 retains the applied Epoch-fence receipt for S5 while O18 stays held (not released by S6).
-      const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
+      const targetAfter = await readAdmittedNanoHostNamed(
+        fixture.coreDb,
+        'nanohost.runtime-target',
+        { targetId: fixture.target.targetId }
       );
       expect(targetAfter?.physicalEpoch).toBe(HEPOCH_TWO);
-      const sessionAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, fixture.leaseId)
-      );
+      const sessionAfter = await readAdmittedBackendSession(fixture.coreDb, fixture.leaseId);
       expect(sessionAfter?.state).toBe('cleanup-pending');
-      const fence = readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, null);
+      const fence = await readAdmittedNanoHostNamed(
+        fixture.coreDb,
+        'nanohost.physical-epoch-fence',
+        [original, null]
+      );
       expect(fence).toEqual({
         coveredGeneration: firstGeneration,
         fencedByEpoch: HEPOCH_TWO,
         receipt: { receiptDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
       });
       expect(
-        readAppliedNanoHostPhysicalEpochFence(
-          fixture.coreDb,
+        await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.physical-epoch-fence', [
           original,
-          fence!.receipt.receiptDigest
-        )
+          fence!.receipt.receiptDigest,
+        ])
       ).toEqual(fence);
       expect(
-        readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, 'f'.repeat(64))
+        await readAdmittedNanoHostNamed(fixture.coreDb, 'nanohost.physical-epoch-fence', [
+          original,
+          'f'.repeat(64),
+        ])
       ).toBeNull();
     }
   );

@@ -43,7 +43,7 @@ import {
 import * as harness from '../runtime/nanohost-harness.js';
 import {
   currentAdmittedTestNanoHostStorage,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -190,9 +190,9 @@ async function fixture() {
     );
   const proof = () => read((db) => readThreadResumeProof(db.sqlite, workspaceId, threadId));
   const nativeRun = (attemptId: string) =>
-    readAdmittedTestNanoHost(coreDb, (db) => readParticipantRunReservation(db, attemptId));
+    readTestEvidence(coreDb, (db) => readParticipantRunReservation(db, attemptId));
   const live = (attemptId: string) =>
-    readAdmittedTestNanoHost(coreDb, (db) =>
+    readTestEvidence(coreDb, (db) =>
       db
         .prepare(
           "SELECT participant_id,state,turn_occupied FROM sandbox_participants WHERE attempt_id=? AND state IN ('claimed','closing')"
@@ -305,7 +305,7 @@ it('A1: release refusal leaves a terminal Turn or an explicitly owned durable re
   // Model a retained refusal order (as in worker-first-release-faults), not a new poll.
   // Keep the peer asleep until the real fence, drain, Delete and Workspace handoff finish.
   f.queued(async () => {
-    const t = owner.readRuntimeTarget('target_local');
+    const t = await owner.readRuntimeTarget('target_local');
     if (t.state !== 'ready' || !t.value?.physicalEpoch) throw new Error('Missing Host readiness.');
     const { targetId, physicalEpoch } = t.value;
     const bindingRef = attempt().bindingRef!;
@@ -425,7 +425,7 @@ it('A1: release refusal leaves a terminal Turn or an explicitly owned durable re
     const sent = f.wires.filter(
       (w) => w.operation === 'session.open' || w.operation === 'turn.start'
     );
-    const occupied = readAdmittedTestNanoHost(f.coreDb, (db) =>
+    const occupied = readTestEvidence(f.coreDb, (db) =>
       db
         .prepare(
           'SELECT participant_id FROM sandbox_participants WHERE turn_id=? AND turn_occupied=1'
@@ -685,7 +685,8 @@ async function measureJoin(samples: number[]) {
   const f = await fixture();
   const { r: first, h } = await f.first();
   await prepareSandboxFixtureWorker();
-  const proof = readAdmittedTestNanoHost(f.coreDb, (db) =>
+  // Test evidence feeds only the modeled peer's own report below.
+  const proof = readTestEvidence(f.coreDb, (db) =>
     readSandboxTurnSession(db, h.reservation, digest)
   )!;
   expect(proof).toBeDefined();

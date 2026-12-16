@@ -447,6 +447,8 @@ For user-facing `DATA_ROOT/config` documentation, see [NanoCore DATA_ROOT Config
 
 Workspace config is loaded from `DATA_ROOT/workspaces/<workspaceId>/config/workspace.jsonc`. V1 configured roots remain workspace-relative `host-dir` roots under the Workspace directory. A selected Agent may additionally bind one read-write input to a credential-free HTTPS Git source in the Workspace data-source catalog; Turn admission captures its exact commit without a NanoCore host path, and the Worker Shim materializes it at `/workspace/openkit/worktrees/main` before native start. The declared `access` field is enforced by the selected worker runtime. Authored Assistant inspection settings remain loadable as inert data; they do not authorize host reads.
 
+Before serving requests, NanoCore closes the Core migration writer and transfers the registered read-only connection to the Core handle retained by boot services. Both handles must be idle and refer to the same Core file.
+
 NanoCore provisions `data/server/db/core.sqlite` only for a fresh Data Root. An existing root must carry the shipped Core baseline and the current layout marker. The SQLite schemas use Drizzle definitions under `src/storage/schema` and native per-scope journals under `drizzle/{core,user,workspace,app}`. Each v0.2.0 journal starts with its own `0000_baseline.sql`. See [Native Drizzle SQL](./drizzle/README.md).
 
 During normal shutdown the control-store client drains Main and Worker readers before any native writer closes. For a User database read only through Vault, one Worker checks the original file identity and gives SQLite the final writable close.

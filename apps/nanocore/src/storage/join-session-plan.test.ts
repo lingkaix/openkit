@@ -21,17 +21,26 @@ import {
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
+import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import * as harness from '../runtime/nanohost-harness.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostCreatorForSession,
+} from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import {
   currentAdmittedTestNanoHostStorage,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -183,9 +192,9 @@ async function fixture() {
     );
   const proof = () => read((db) => readThreadResumeProof(db.sqlite, workspaceId, threadId));
   const nativeRun = (attemptId: string) =>
-    readAdmittedTestNanoHost(coreDb, (db) => readParticipantRunReservation(db, attemptId));
+    readTestEvidence(coreDb, (db) => readParticipantRunReservation(db, attemptId));
   const live = (attemptId: string) =>
-    readAdmittedTestNanoHost(coreDb, (db) =>
+    readTestEvidence(coreDb, (db) =>
       db
         .prepare(
           "SELECT participant_id,state,turn_occupied FROM sandbox_participants WHERE attempt_id=? AND state IN ('claimed','closing')"
@@ -797,11 +806,215 @@ it('P4: after a release refusal the scheduler must not prepare the predecessor l
     await peer.restore();
   }
 });
+it('P4b: a refusal detach whose ACK is lost closes the original refusal once after reopen', async () => {
+  const f = await fixture();
+  const r = await f.publish('refused-lost-detach');
+  const attempt = () => requireSchedulerExecutionAttempt(f.coreDb, r.attemptId);
+  const owner = currentAdmittedTestNanoHostStorage(f.coreDb)!.owner;
+  // Native evidence of the stop and its writer release, read from the committed file.
+  const nativeStop = () =>
+    readTestEvidence(f.coreDb, (sqlite) => {
+      const session = getWorkerBackendSession({ sqlite }, r.attemptId);
+      const { launch, reservation } = f.history(r);
+      const slot = launch.retainedStorage;
+      const runtime = sqlite
+        .prepare(
+          `SELECT lifecycle_state AS lifecycleState, stop_request_id AS stopRequestId
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(reservation.incarnationId) as
+        | { lifecycleState: string; stopRequestId: string | null }
+        | undefined;
+      return {
+        session,
+        creator: session && readNanoHostCreatorForSession({ sqlite }, session),
+        runtime,
+        // S12 Stopped commits exactly one original per physical Stop request.
+        stopCommits: sqlite
+          .prepare(
+            'SELECT original_key AS originalKey FROM lifecycle_original_commits WHERE original_key = ?'
+          )
+          .all(`stop-complete:${runtime?.stopRequestId ?? reservation.incarnationId}`),
+        storage: slot
+          ? sqlite
+              .prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref = ?')
+              .get(slot.storageRef)
+          : undefined,
+      };
+    });
+  // Every completed Core consumption of an idle Sandbox Delete receipt (not bridge.close).
+  const coreDeleteReceipts = () =>
+    f.coreDb.sqlite
+      .prepare(
+        `SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps
+         WHERE execution_id LIKE 'idle-cleanup:%' AND step_id LIKE 'effect:%:consume'
+           AND json_extract(invocation_json, '$.carriage.operation') = 'sandbox.delete'
+           AND state = 'completed' ORDER BY execution_id, step_id`
+      )
+      .all();
+  const physicalDeletes = (effects: readonly { kind: string }[]) =>
+    effects.filter((e) => e.kind === 'sandbox.delete').length;
+  // The Worker commits the checked detach; its ACK never reaches the owner, then the Worker exits.
+  let lost:
+    | { stop: ReturnType<typeof nativeStop>; receipts: unknown[]; deletes: number }
+    | undefined;
+  // The Native stop as committed when a Core Delete receipt is first observed.
+  let atFirstReceipt: ReturnType<typeof nativeStop> | undefined;
+  // Name the outcome of each posted detach so a refused detach shows its own reason.
+  const detachIds = new Set<number>();
+  const detachRefusals: unknown[] = [];
+  const post = Worker.prototype.postMessage;
+  const posted = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+    this: InstanceType<typeof Worker>,
+    ...args: Parameters<typeof post>
+  ) {
+    const request = controlWorkerRequest(args[0]) as
+      | { id: number; operation?: string; mutation?: { kind?: string } }
+      | undefined;
+    if (
+      request?.operation === 'nanohost-owner' &&
+      request.mutation?.kind === 'sandbox-release-refusal-detach'
+    )
+      detachIds.add(request.id);
+    return post.apply(this, args);
+  });
+  onTestFinished(() => posted.mockRestore());
+  const emit = Worker.prototype.emit;
+  const fault = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+    this: InstanceType<typeof Worker>,
+    event: string | symbol,
+    ...args: unknown[]
+  ) {
+    const reply = controlWorkerReply(args[0]) as
+      | { id?: number; operation?: string; status?: string; result?: { kind?: string } }
+      | undefined;
+    if (event === 'message' && reply?.status === 'error' && detachIds.has(reply.id!))
+      detachRefusals.push(reply);
+    if (event === 'message' && reply && !atFirstReceipt && coreDeleteReceipts().length > 0)
+      atFirstReceipt = nativeStop();
+    if (
+      !lost &&
+      event === 'message' &&
+      reply?.operation === 'nanohost-owner' &&
+      reply.status === 'ok' &&
+      reply.result?.kind === 'sandbox-release-refusal-detach'
+    ) {
+      lost = {
+        stop: nativeStop(),
+        receipts: coreDeleteReceipts(),
+        deletes: physicalDeletes(f.native.effects),
+      };
+      void this.terminate();
+      return true;
+    }
+    return emit.call(this, event, ...args);
+  });
+  onTestFinished(() => fault.mockRestore());
+  f.queued(async () => {
+    const t = await owner.readRuntimeTarget('target_local');
+    if (t.state !== 'ready' || !t.value?.physicalEpoch) throw new Error('Missing Host readiness.');
+    const { targetId, physicalEpoch } = t.value;
+    const bindingRef = attempt().bindingRef!;
+    const runtimeId = f.history(r).reservation.incarnationId;
+    const executionId = sandboxReleaseRefusalExecutionId(targetId, physicalEpoch!, bindingRef);
+    const requestId = executionId.slice('sandbox-release-refusal:'.length);
+    const intent = localCoreJournalIntent({
+      definitionVersion: CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+      executionId,
+      stepId: 'fence',
+      workId: bindingRef,
+      fingerprint: requestId,
+      kind: 'fence',
+      actorId: 'nanohost-release-refusal',
+      inputRefs: [],
+      authorityRefs: [runtimeId],
+      carriage: { operation: 'sandbox.release-refusal', requestId, sequence: null, bindingRef },
+      timestamp: new Date().toISOString(),
+    });
+    f.coreDb.sqlite.transaction(() => {
+      writeExecutionJournalIntent(f.coreDb, {
+        ...intent,
+        control: {
+          ...intent.control,
+          attemptId: r.attemptId,
+          target: { backendKind: 'openshell', targetId, allocationRef: bindingRef },
+          physicalFenceRefs: [physicalEpoch!],
+        },
+      });
+      markSchedulerExecutionAttemptClosing(f.coreDb, {
+        attemptId: r.attemptId,
+        cause: 'sandbox-release-refusal',
+        requireUnsubmitted: true,
+      });
+    })();
+    expect(await owner.releaseRefusal.reconcile()).toHaveLength(1);
+    // The refusal handoff runs here; the lost ACK may surface as a failure of this pass.
+    await f.native.runtime.executionReconciler.runOnce().catch(() => undefined);
+    throw new Error('Lost detach ACK at retained refusal.');
+  });
+  await expect(f.start(r)).rejects.toThrow();
+  fault.mockRestore();
+  posted.mockRestore();
+  expect(detachIds.size, 'The refusal handoff must post its checked detach').toBeGreaterThan(0);
+  expect(
+    lost,
+    `The checked refusal detach must commit before the Core handoff; refusals: ${JSON.stringify(detachRefusals)}`
+  ).toBeDefined();
+  // At the lost ACK the exact Native stop is committed with the detach. No Core receipt yet.
+  expect(lost!.stop.session).toMatchObject({ state: 'cleaned' });
+  expect(lost!.stop.creator).toBeTruthy();
+  expect(lost!.stop.runtime).toMatchObject({
+    lifecycleState: 'stopped',
+    stopRequestId: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+  expect(lost!.stop.stopCommits).toHaveLength(1);
+  expect(lost!.receipts.length).toBeLessThanOrEqual(1);
+  // A Core Delete receipt observed by this cut was written after the verified Native stop.
+  if (lost!.receipts.length > 0)
+    expect(
+      atFirstReceipt?.runtime,
+      `receipts ${JSON.stringify(lost!.receipts)} stop ${JSON.stringify(lost!.stop.runtime)}`
+    ).toEqual(lost!.stop.runtime);
+  expect(lost!.deletes).toBe(1);
+  // The owner reopens and the existing pump closes the original refusal.
+  await f.restart();
+  const peer = await f.newPeer();
+  try {
+    const reopened = currentAdmittedTestNanoHostStorage(f.coreDb)!.owner;
+    await reopened.releaseRefusal.reconcile();
+    await peer.runtime.executionReconciler.runOnce();
+    expect(attempt()).toMatchObject({
+      phase: 'closed',
+      terminalCause: 'sandbox-release-refusal',
+      launchId: r.launchId,
+    });
+    // One Native release: the stop and writer release committed at the cut are unchanged.
+    expect(nativeStop()).toEqual(lost!.stop);
+    // One Core Delete receipt. The verified stop was committed at the cut, so a receipt
+    // written after the reopen follows it.
+    const receipts = coreDeleteReceipts();
+    expect(receipts).toHaveLength(1);
+    expect(
+      readConsumedIdleDelete(f.coreDb, lost!.stop.session!, lost!.stop.creator!)
+    ).toMatchObject({ kind: 'idle-deleted' });
+    // No second physical Delete on either owner generation.
+    expect(physicalDeletes(f.native.effects) + physicalDeletes(peer.effects)).toBe(1);
+    // A further pass is a readback: no second release, Delete or receipt.
+    await reopened.releaseRefusal.reconcile();
+    await peer.runtime.executionReconciler.runOnce();
+    expect(nativeStop()).toEqual(lost!.stop);
+    expect(coreDeleteReceipts()).toEqual(receipts);
+    expect(physicalDeletes(f.native.effects) + physicalDeletes(peer.effects)).toBe(1);
+  } finally {
+    await peer.restore();
+  }
+});
 it('P6: control-loop p99 during queued JOIN, slow AEP and Vault and concurrent reports is at most 20 ms', async () => {
   const f = await fixture();
   const { r: first, h } = await f.first();
   await prepareSandboxFixtureWorker();
-  const proof = readAdmittedTestNanoHost(f.coreDb, (db) =>
+  // Test evidence feeds only the modeled peer's own report below.
+  const proof = readTestEvidence(f.coreDb, (db) =>
     readSandboxTurnSession(db, h.reservation, digest)
   )!;
   expect(proof).toBeDefined();

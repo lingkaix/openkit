@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
@@ -32,7 +33,12 @@ import {
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
-import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import {
+  controlWorkerRequest,
+  expectOnlyReattachAndReads,
+  heldCommit,
+  releaseCommit,
+} from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
@@ -46,7 +52,6 @@ import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js'
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
@@ -203,18 +208,50 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     inputRef: pkg.snapshotId,
     bindingRef: 'capture-owner-binding',
     sessionCompatibilityKey: 'fixture',
-    now: () => timestamp,
+    now: () => new Date().toISOString(),
   });
   await openNativeWorkspace(db);
+  const policy = { schemaVersion: 1, statements: [] };
+  const workspaceConfigRoot = join(root, 'workspaces', db.workspaceId, 'config');
+  mkdirSync(workspaceConfigRoot, { recursive: true });
+  writeFileSync(
+    join(workspaceConfigRoot, 'workspace.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workspace: {
+        name: store.getWorkspace(db.workspaceId).name,
+        policy: { mediation: policy },
+      },
+    })
+  );
+  await createRuntimeConfigManager({ dataRoot: root }).bindNativePolicyPublication(coreDb);
   const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
-  const authorizeContributor: NonNullable<
-    Parameters<typeof createAndReserveWorkerStorageAttachment>[2]
-  >['authorizeContributor'] = (contributor) =>
-    resolveWorkspaceMembershipRelation(
-      coreDb,
-      contributor.workspaceId,
-      contributor.responsibleUserId
-    ) !== null;
+  // Admitted attachment writes obtain the ordered contributor prefix and audience proof from the
+  // real NanoHost audience snapshot before posting the Worker write.
+  const authorizeContributors: Parameters<
+    typeof createAndReserveWorkerStorageAttachment
+  >[1]['authorizeContributors'] = async (contributors) => {
+    const result = await owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+      db.workspaceId,
+      {
+        workspaceId: db.workspaceId,
+        threadId: pkg.scope.threadId,
+        turnId: pkg.scope.turnId,
+        triggerActor: pkg.scope.triggerActor,
+        launchId: pkg.scope.launchId,
+        packageSnapshotId: pkg.snapshotId,
+        agentId: pkg.agent.agentId,
+      },
+      policy,
+      contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+        workspaceId,
+        threadId,
+        contributorRef,
+      })),
+    ]);
+    if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+    return result.value;
+  };
   const binding = await createAndReserveWorkerStorageAttachment(
     coreDb,
     {
@@ -241,14 +278,13 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
         platform: { architecture: 'arm64', os: 'linux' },
         targets: [{ target: '/workspace' }],
       },
-      authorizeContributor,
+      authorizeContributors,
     },
     {
       attemptId: attempt.attemptId,
       target: readyTarget,
       readSnapshot: owner.readSnapshot,
       write: owner.writeStorageAttachment,
-      authorizeContributor,
       expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     }
   );
@@ -634,16 +670,19 @@ it('retains the exact large source through native admission BUSY and discovers r
 });
 
 it('retains unknown delivery after actual capture FULL commit loses its real Worker reply', async () => {
+  // Record the original OPEN too: fixture() already opens the native Workspace, and a reattach
+  // OPEN must match that original opening.
+  const posted = vi.spyOn(Worker.prototype, 'postMessage');
   const f = await fixture();
   const raw = rawBytes(f);
   await openNative(f);
+  const afterOpen = posted.mock.calls.length;
   const database = `workspace:${
     nativeProductScope(f.root, {
       kind: 'workspace',
       workspaceId: f.db.workspaceId,
     }).path
   }`;
-  const posted = vi.spyOn(Worker.prototype, 'postMessage');
   let reachedFull = false;
   let beforeFullFailure: unknown;
   try {
@@ -680,7 +719,9 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     // Existing worker-client test method: each real postMessage call records its actual host.
     // Opening finished before the spy; this scope has only this capture's in-flight operation.
     const capturePosts = posted.mock.calls.flatMap(([request], index) =>
-      isNonForecastPost(request, database) ? [posted.mock.contexts[index]] : []
+      index >= afterOpen && isNonForecastPost(request, database)
+        ? [posted.mock.contexts[index]]
+        : []
     );
     expect(
       posted.mock.calls.filter(([request]) => isWorkspaceCapturePost(request, database)).length
@@ -688,13 +729,27 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     expect(capturePosts.length).toBeGreaterThan(0);
     expect(new Set(capturePosts).size).toBe(1);
     const failedHost = capturePosts[0] as Worker;
+    const since = posted.mock.calls.length;
     await failedHost.terminate();
     const failure = await held.result.catch((error: unknown) => error);
     expect(failure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
     expect(failure).not.toBeInstanceOf(PreservedWorkspaceCaptureRefusal);
+    // After the lost FULL ACK only a reattach OPEN of this file may follow (Codex 23:43Z): it
+    // matches the original opening, and the exact count is the original non-forecast posts plus
+    // one OPEN per reattached file. No read, mutation or capture replay reaches a Worker.
+    const frames = posted.mock.calls.map(([request]) => request as unknown);
+    const lateFrames = frames
+      .slice(since)
+      .filter((request) => isNonForecastPost(request, database));
+    expectOnlyReattachAndReads([...frames.slice(0, since), ...lateFrames], since);
+    const reattached = lateFrames.filter(
+      (request) => controlWorkerRequest(request)?.operation === 'open'
+    );
+    expect(reattached).toHaveLength(lateFrames.length);
+    expect(reattached.length).toBeLessThanOrEqual(1);
     expect(
-      posted.mock.calls.filter(([request]) => isNonForecastPost(request, database))
-    ).toHaveLength(capturePosts.length);
+      frames.slice(afterOpen).filter((request) => isNonForecastPost(request, database))
+    ).toHaveLength(capturePosts.length + reattached.length);
     expect(rows(f.db)).toEqual(committed);
     expect(await readRawWorkspaceCapture(f.root, f.identity)).toEqual(f.source);
     expect(rawBytes(f)).toEqual(raw);

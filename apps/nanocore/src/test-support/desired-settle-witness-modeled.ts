@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type HostDesiredSet,
   type HostObjectStatus,
   type HostSandboxObjectSpec,
   HostSandboxObjectSpecSchema,
@@ -281,6 +282,32 @@ export function createRealBackedModeledNanoHostExchange(
   let connectionGeneration = shared?.connectionGeneration ?? 1;
   const sessionReceiptStoreId = shared?.receiptStoreId ?? MODELED_RECEIPT_STORE_ID;
   let syncSeq = 0;
+  // The Host side of each target: the last Sync reply it received and applied, and the
+  // objects it holds after applying it. Only received replies change this state.
+  const hostInventoryByTarget = new Map<
+    string,
+    {
+      applied: { readonly epoch: string; readonly revision: number } | null;
+      readonly held: Map<string, HostDesiredSet['objects'][number]['kind']>;
+    }
+  >();
+  /** Applies one received Sync reply on every exchange path, in receipt order. */
+  const applySyncReply = (targetId: string, reply: HostDesiredSet) => {
+    const inventory = hostInventoryByTarget.get(targetId) ?? { applied: null, held: new Map() };
+    hostInventoryByTarget.set(targetId, inventory);
+    const replied = new Set<string>();
+    for (const object of reply.objects) {
+      replied.add(object.id);
+      // A Host executes a received Forget and then omits the object.
+      if (object.want === 'forget') inventory.held.delete(object.id);
+      else inventory.held.set(object.id, object.kind);
+    }
+    // The reply is the complete desired set: an object outside it is closed in Core.
+    for (const id of [...inventory.held.keys()]) {
+      if (!replied.has(id)) inventory.held.delete(id);
+    }
+    inventory.applied = { epoch: reply.session.physicalEpoch, revision: reply.revision };
+  };
   if (shared) allocatedTargets.add(shared.targetId);
 
   const setSessionEpoch = (epoch: string, pin: boolean) => {
@@ -358,23 +385,42 @@ export function createRealBackedModeledNanoHostExchange(
     return parsed.success ? parsed.data : undefined;
   };
 
+  /**
+   * A modeled Host that has received no reply for this target in this process continues the
+   * same Host: it still holds each object Core exposed and has not sent Forget for.
+   */
+  const seedHostInventory = async (targetId: string) => {
+    if (hostInventoryByTarget.has(targetId)) return;
+    const held = new Map<string, HostDesiredSet['objects'][number]['kind']>();
+    for (const obj of (await realExchange.readDesiredSet(targetId)).objects) {
+      const stored = await realExchange.readDesiredObject(targetId, obj.id);
+      if (!stored || stored.contactLevel === 0) continue;
+      if (typeof stored.settlementMeta?.forgetSentRevision === 'number') continue;
+      held.set(obj.id, obj.kind);
+    }
+    if (!hostInventoryByTarget.has(targetId)) {
+      hostInventoryByTarget.set(targetId, { applied: null, held });
+    }
+  };
+
   /** Simulated Host posting one full-snapshot inventory into the real Core exchange. */
   const reportHostStatus = async (targetId: string, status: HostObjectStatus): Promise<void> => {
-    const desired = await realExchange.readDesiredSet(targetId);
+    await seedHostInventory(targetId);
+    // Take the applied reply and the objects it left in one synchronous read. The Host
+    // reports exactly these objects: it omits only objects Core never sent (contact 0)
+    // and objects whose received Forget it applied. Core's current want is not read.
+    const hostInventory = hostInventoryByTarget.get(targetId)!;
+    // Core accepts appliedRevision only up to the revision it sent in a Sync reply
+    // for this Epoch. The first report in an Epoch has received nothing, so it is 0.
+    const appliedRevision =
+      hostInventory.applied !== null && hostInventory.applied.epoch === activePhysicalEpoch
+        ? hostInventory.applied.revision
+        : 0;
+    const held = [...hostInventory.held];
     const byId = new Map<string, HostObjectStatus>();
-    for (const obj of desired.objects) {
-      if (obj.want === 'forget') continue;
-      const stored = await realExchange.readDesiredObject(targetId, obj.id);
-      if (stored?.lastStatus) {
-        byId.set(obj.id, stored.lastStatus);
-      } else {
-        byId.set(obj.id, {
-          id: obj.id,
-          kind: obj.kind,
-          phase: 'queued',
-          waitsFor: [],
-        });
-      }
+    for (const [id, kind] of held) {
+      const stored = await realExchange.readDesiredObject(targetId, id);
+      byId.set(id, stored?.lastStatus ?? { id, kind, phase: 'queued', waitsFor: [] });
     }
     byId.set(status.id, status);
     let seq: number;
@@ -392,11 +438,15 @@ export function createRealBackedModeledNanoHostExchange(
         receiptStoreId: sessionReceiptStoreId,
       },
       seq,
-      appliedRevision: desired.revision,
+      appliedRevision,
       health: { status: 'healthy' as const, ownerReviewLagMs: 0 },
       objects: [...byId.values()],
     };
-    await realExchange.exchange(physicalConnection, Buffer.from(JSON.stringify(inventory)));
+    const reply = await realExchange.exchange(
+      physicalConnection,
+      Buffer.from(JSON.stringify(inventory))
+    );
+    applySyncReply(targetId, reply);
   };
 
   const gateOptional = async (request: {
@@ -415,7 +465,11 @@ export function createRealBackedModeledNanoHostExchange(
     },
     async exchange(conn, body) {
       await ensureStorage();
-      return realExchange.exchange(conn, body);
+      const targetId = activeTargetId;
+      const reply = await realExchange.exchange(conn, body);
+      // The same Host receives this reply, so it applies it like its own.
+      applySyncReply(targetId, reply);
+      return reply;
     },
     async fetchBuildInput(conn, request, recheckAdmission, send) {
       await ensureStorage();

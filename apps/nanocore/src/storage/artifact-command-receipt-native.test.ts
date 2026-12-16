@@ -17,6 +17,7 @@ import { createApp, createAppWithLocalIdentity } from '../test-support/app.js';
 import {
   controlWorkerReply,
   controlWorkerRequest,
+  expectOnlyReattachAndReads,
 } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -229,6 +230,22 @@ vi.mock('node:worker_threads', async (load) => {
     },
   };
 });
+
+/**
+ * After a lost FULL ACK the only frames are the reattach OPENs after the real exit: each matches an
+ * original opening (create=false, next generation), at most one per file, and no read, mutation or
+ * Ready frame. The exact count is the original count plus one OPEN per reattached file.
+ */
+function expectOnlyReattachment(posts: readonly unknown[], since: number) {
+  expectOnlyReattachAndReads(posts, since);
+  const after = posts.slice(since).map((frame) => controlWorkerRequest(frame));
+  const opens = after.filter((request) => request?.operation === 'open');
+  expect(opens).toHaveLength(after.length);
+  expect(new Set(opens.map((request) => (request as { database: string }).database)).size).toBe(
+    opens.length
+  );
+  return opens.length;
+}
 
 type Kind = 'import' | 'version-commit' | 'version-file-commit' | 'introduce';
 const kinds = ['import', 'version-commit', 'version-file-commit', 'introduce'] as const;
@@ -747,12 +764,10 @@ it.each(kinds.flatMap((kind) => ([1, 2] as const).map((stage) => ({ kind, stage 
     release();
     expect((await pending).status).toBeGreaterThanOrEqual(400);
     expect(f.retained()).toEqual(retained);
-    // No post after the lost ACK: no reopen, read or mutation replay reaches a worker.
-    expect(faults.posts).toHaveLength(count);
+    expectOnlyReattachment(faults.posts, count);
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);
-    // No post after the lost ACK: no reopen, read or mutation replay reaches a worker.
-    expect(faults.posts).toHaveLength(count);
+    expectOnlyReattachment(faults.posts, count);
     await f.cold();
     expect((await f.call()).status).toBe(201);
     expect(f.retained()).toEqual(retained);

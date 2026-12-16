@@ -1,36 +1,54 @@
-import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads';
-import { isRecord } from '@openkit/protocol';
+import { isRecord, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   isWorkspaceOperationAuthorized,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { FsStore } from '../lib/store.js';
 import {
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { readProduct } from '../storage/control-store-product-records.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { arm, observe, within } from '../storage/core-write-witness-journal.fixture.js';
-import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
+import {
+  type CoreDb,
+  openCoreDb,
+  openWorkspaceDb,
+  openWorkspaceReadDb,
+  serverStoragePath,
+} from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
-import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { requireTestNanoHostOwner } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
-  createSchedulerExecutionAttempt,
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  closeSchedulerExecutionAttemptWithoutEffects,
+  createSchedulerExecutionAttempt as createSchedulerExecutionAttemptAsync,
+  finalizeSchedulerExecutionAttemptInput,
+} from './execution-attempts.js';
 import { admitCoreScheduler } from './scheduler-admission-operations.js';
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
 import { workerStorageWorkSlotRef } from './worker-governance-turn-executor.js';
@@ -55,6 +73,7 @@ import {
   type SandboxVolumeAllocationInput,
   selectWorkerStorageBinding,
   settleWorkerStoragePurge,
+  type WorkerStorageAudienceSelection,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
@@ -222,14 +241,29 @@ async function closeCoreDb(coreDb: CoreDb): Promise<void> {
   if (coreDb.sqlite.open) coreDb.sqlite.close();
 }
 
-/** Gives the attachment operation a real pending Core attempt and its acknowledged Workspace. */
+const EMPTY_POLICY_DOCUMENT = { schemaVersion: 1, statements: [] } as const;
+
+/** Canonical Thread id derived from a readable fixture label. */
+function fixtureThreadId(seed: string): string {
+  return testEntityId('th', seed);
+}
+
+/** Canonical Launch id derived from a readable fixture label. */
+function fixtureLaunchId(seed: string): string {
+  return testEntityId('launch', seed);
+}
+
+/** Gives the attachment operation a real pending Core attempt, acknowledged Workspace, and active native Policy publication. */
 async function admitAttachmentFixture(
   coreDb: CoreDb,
-  input: { workspaceId: string; threadId: string; responsibleUserId: string }
+  input: {
+    workspaceId: string;
+    threadId: string;
+    responsibleUserId: string;
+    launchId?: string;
+    storageRef?: string;
+  }
 ) {
-  const { value } = await openAdmittedTestNanoHost(coreDb);
-  const target = await value.owner.readRuntimeTarget('target_1');
-  if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
   const ownerUserId = ensureLocalUser(coreDb);
   const contributors = [
     ...new Set([input.responsibleUserId, reservation().responsibleUserId]),
@@ -238,63 +272,268 @@ async function admitAttachmentFixture(
     coreDb.sqlite
       .prepare(`INSERT INTO users (id,kind,display_name,email,email_verified,created_at,updated_at,status)
       VALUES (?,'human','Storage contributor',?,0,0,0,'active') ON CONFLICT(id) DO NOTHING`)
-      .run(userId, userId + '@example.invalid');
+      .run(userId, `${userId}@example.invalid`);
   }
+  const existingContributors = input.storageRef
+    ? (getWorkerStorageBinding(bindingDb(coreDb), { storageRef: input.storageRef })?.contributors ??
+      [])
+    : [];
+  const seededThreadIds = [
+    ...new Set([input.threadId, ...existingContributors.map((c) => c.threadId)]),
+  ];
+  await shutdownControlStoreWorkerClient();
+  const bootstrapStore = new FsStore({ dataRoot: coreDb.dataRoot });
+  await bootstrapStore.importWorkspaceSnapshot({
+    workspace: {
+      id: input.workspaceId,
+      name: 'Storage binding fixture',
+      kind: 'code',
+      status: 'active',
+      counts: { threadCount: seededThreadIds.length, artifactCount: 0, knowledgeEntryCount: 0 },
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    threads: seededThreadIds.map((threadId) => ({
+      id: threadId,
+      owner: { kind: 'workspace' as const, workspaceId: input.workspaceId },
+      name: `Fixture thread ${threadId}`,
+      preview: 'Storage attachment fixture thread.',
+      status: 'active' as const,
+      entryPath: 'conversation' as const,
+      visibility: 'workspace' as const,
+      createdAt: NOW,
+      updatedAt: NOW,
+    })),
+    knowledge: [],
+    turns: [],
+    itemRevisions: [],
+    artifacts: [],
+    turnEvents: [],
+    notebookInitialization: {
+      requestId: randomUUID(),
+      producer: { kind: 'user', id: ownerUserId },
+      instructionReference: 'test-fixture:worker-storage-bindings',
+    },
+    initialNotebookFiles: {},
+  });
+  await shutdownControlStoreWorkerClient();
   recordWorkspaceOwnerMembership({
     coreDb,
     workspaceId: input.workspaceId,
     ownerUserId,
     memberUserIds: contributors,
   });
-  const workspace = openWorkspaceDb(coreDb.dataRoot, input.workspaceId);
-  try {
-    applyScopedMigrations(workspace);
-  } finally {
-    workspace.sqlite.close();
-  }
-  const entry = await createTestQueueEntry(coreDb, {
+  await shutdownControlStoreWorkerClient();
+  const store = new FsStore({ dataRoot: coreDb.dataRoot });
+  const knownThreads = new Set(seededThreadIds);
+  const { value } = await openAdmittedTestNanoHost(coreDb);
+  const target = await value.owner.readRuntimeTarget('target_1');
+  if (target.state !== 'ready' || !target.value) throw new Error('Fixture target is unavailable.');
+  const workspaceScope = nativeProductScope(coreDb.dataRoot, {
+    kind: 'workspace',
     workspaceId: input.workspaceId,
-    threadId: testEntityId('th', input.threadId),
-    backendId: 'nanohost',
-    queueEntryId: 'queue-attachment-fixture',
-    requestedAgentId: 'agent_worker',
-    text: 'Prepare an attachment for the original Workspace.',
-    triggerActor: { kind: 'user', id: ownerUserId },
-    turnId: testEntityId('tu', 'attachment-fixture'),
   });
-  const attempt = createSchedulerExecutionAttempt(coreDb, {
-    entry,
-    preparationInput: { admission: entry },
+  await getControlStoreWorkerClient().open({
+    database: `workspace:${workspaceScope.path}`,
+    path: workspaceScope.path,
+    dataRoot: coreDb.dataRoot,
+    create: false,
+    initialize: 'workspace',
+    productOwner: workspaceScope.owner,
+    contentMount: workspaceScope.contentMount,
   });
-  const owner: AdmittedWorkerStorageAttachment = {
-    attemptId: attempt.attemptId,
-    target: target.value,
-    readSnapshot: value.owner.readSnapshot,
-    write: value.owner.writeStorageAttachment,
-    authorizeContributor: allowContributor,
-    expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
+  const workspaceConfigRoot = join(coreDb.dataRoot, 'workspaces', input.workspaceId, 'config');
+  mkdirSync(workspaceConfigRoot, { recursive: true });
+  writeFileSync(
+    join(workspaceConfigRoot, 'workspace.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workspace: {
+        name: 'Storage binding fixture',
+        policy: { mediation: EMPTY_POLICY_DOCUMENT },
+      },
+    })
+  );
+  const configManager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
+  await configManager.bindNativePolicyPublication(coreDb);
+
+  interface AdmittedAttempt {
+    readonly attemptId: string;
+    readonly threadId: string;
+    readonly launchId: string;
+    readonly owner: AdmittedWorkerStorageAttachment;
+    readonly authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors'];
+  }
+  const attemptsByKey = new Map<string, AdmittedAttempt>();
+  const openAttemptByThread = new Map<string, AdmittedAttempt>();
+  let attemptCounter = 0;
+
+  const admitAttempt = async (opts: {
+    readonly threadId: string;
+    readonly launchId: string;
+    readonly responsibleUserId: string;
+  }): Promise<AdmittedAttempt> => {
+    const key = `${opts.threadId}:${opts.launchId}`;
+    const existing = attemptsByKey.get(key);
+    if (existing) return existing;
+    const busyOnThread = openAttemptByThread.get(opts.threadId);
+    if (busyOnThread) return busyOnThread;
+    if (!knownThreads.has(opts.threadId)) {
+      await store.createThread(
+        input.workspaceId,
+        `Fixture thread ${opts.threadId}`,
+        opts.threadId,
+        'conversation',
+        { visibility: 'workspace' }
+      );
+      knownThreads.add(opts.threadId);
+    }
+    const seq = ++attemptCounter;
+    const turnId = testEntityId('tu', `attachment-fixture-${seq}`);
+    const queueEntryId = `queue-attachment-fixture-${seq}`;
+    const requestId = randomUUID();
+    const triggerActor = { kind: 'user' as const, id: opts.responsibleUserId };
+    const text = 'Prepare an attachment for the original Workspace.';
+    const inputRef = await stageSchedulerStartInput(
+      coreDb.dataRoot,
+      { workspaceId: input.workspaceId, threadId: opts.threadId, turnId },
+      requestId,
+      text
+    );
+    const admitted = await admitCoreScheduler(coreDb, {
+      mode: 'create',
+      entry: {
+        backendId: 'nanohost',
+        queueEntryId,
+        requestId,
+        requestedAgentId: 'agent_worker',
+        timestamp: new Date().toISOString(),
+        triggerActor,
+        workspaceId: input.workspaceId,
+        threadId: opts.threadId,
+        turnId,
+        inputRef,
+      },
+    });
+    if (admitted.kind !== 'queue') throw new Error('Fixture admission did not return queue.');
+    const created = await createSchedulerExecutionAttemptAsync(coreDb, {
+      entry: admitted.entry,
+      preparationInput: { admission: admitted.entry },
+      now: () => new Date().toISOString(),
+    });
+    await bindSchedulerExecutionAttemptSession(coreDb, {
+      attemptId: created.attemptId,
+      launchId: opts.launchId,
+      now: () => new Date().toISOString(),
+    });
+    const packageSnapshotId = `aepsnap_${turnId}_${opts.launchId}`;
+    await finalizeSchedulerExecutionAttemptInput(coreDb, {
+      attemptId: created.attemptId,
+      inputRef: packageSnapshotId,
+      bindingRef: `attempt-binding:${created.attemptId}`,
+      now: () => new Date().toISOString(),
+    });
+    const lineage = {
+      workspaceId: input.workspaceId,
+      threadId: opts.threadId,
+      turnId,
+      triggerActor,
+      launchId: opts.launchId,
+      packageSnapshotId,
+      agentId: 'agent_worker',
+    };
+    const attemptOwner: AdmittedWorkerStorageAttachment = {
+      attemptId: created.attemptId,
+      target: target.value!,
+      readSnapshot: value.owner.readSnapshot,
+      write: value.owner.writeStorageAttachment,
+      expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
+    };
+    const authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors'] = async (
+      listed
+    ) => {
+      const policy =
+        configManager
+          .current()
+          .workspaceConfigs.find((entry) => entry.workspaceId === input.workspaceId)?.config
+          .workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT;
+      const result = await value.owner.readSnapshot('nanohost.core-workspace-storage-audience', [
+        input.workspaceId,
+        lineage,
+        policy,
+        listed.map(({ workspaceId, threadId, contributorRef }) => ({
+          workspaceId,
+          threadId,
+          contributorRef,
+        })),
+      ]);
+      if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+      return result.value;
+    };
+    const record: AdmittedAttempt = {
+      attemptId: created.attemptId,
+      threadId: opts.threadId,
+      launchId: opts.launchId,
+      owner: attemptOwner,
+      authorizeContributors,
+    };
+    attemptsByKey.set(key, record);
+    openAttemptByThread.set(opts.threadId, record);
+    return record;
   };
+
+  let active = await admitAttempt({
+    threadId: input.threadId,
+    launchId: input.launchId ?? fixtureLaunchId('1'),
+    responsibleUserId: input.responsibleUserId,
+  });
+
   return {
-    owner,
-    reserve: (input: Parameters<typeof reserveWorkerStorageAttachment>[1]) =>
-      reserveWorkerStorageAttachment(coreDb, input, owner),
-    activate: (input: Parameters<typeof activateWorkerStorageAttachment>[1]) =>
-      activateWorkerStorageAttachment(coreDb, input, owner),
-    release: async (input: Parameters<typeof releaseWorkerStorageAttachment>[1]) => {
+    owner: active.owner,
+    authorizeContributors: active.authorizeContributors,
+    configManager,
+    ownerUserId,
+    reserve: async (reserveInput: Parameters<typeof reserveWorkerStorageAttachment>[1]) => {
+      const attempt = await admitAttempt({
+        threadId: reserveInput.threadId,
+        launchId: reserveInput.launchId,
+        responsibleUserId: reserveInput.responsibleUserId,
+      });
+      const result = await reserveWorkerStorageAttachment(
+        coreDb,
+        { ...reserveInput, authorizeContributors: attempt.authorizeContributors },
+        attempt.owner
+      );
+      active = attempt;
+      return result;
+    },
+    activate: (activateInput: Parameters<typeof activateWorkerStorageAttachment>[1]) =>
+      activateWorkerStorageAttachment(coreDb, activateInput, active.owner),
+    release: async (releaseInput: Parameters<typeof releaseWorkerStorageAttachment>[1]) => {
       // The current release owner requires the stop-atomic proof: the admitted Sandbox first
       // records its Stop, then the release carries the verified cleanup proof.
-      if (input.sandboxBindingRef) {
+      if (releaseInput.sandboxBindingRef) {
         await requireTestNanoHostOwner(coreDb).harnessLifecycle({
           kind: 'sandbox.fence',
-          sandboxBindingRef: input.sandboxBindingRef,
+          sandboxBindingRef: releaseInput.sandboxBindingRef,
           timestamp: NOW,
         });
       }
-      return releaseWorkerStorageAttachment(
+      const released = await releaseWorkerStorageAttachment(
         coreDb,
-        { ...input, proofKind: 'stopped_ack', workspaceCleanupReadbackVerified: true },
+        { ...releaseInput, proofKind: 'stopped_ack', workspaceCleanupReadbackVerified: true },
         requireTestNanoHostOwner(coreDb).releaseIdleSandboxStorage
       );
+      await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+        attemptId: active.attemptId,
+        noOutstandingEffects: true,
+        cause: 'turn-completed',
+      });
+      attemptsByKey.delete(`${active.threadId}:${active.launchId}`);
+      if (openAttemptByThread.get(active.threadId) === active) {
+        openAttemptByThread.delete(active.threadId);
+      }
+      return released;
     },
   };
 }
@@ -302,15 +541,15 @@ async function admitAttachmentFixture(
 /** Supplies the original reservation tuple for either a fixture seed or the API under test. */
 function reservation(workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201', seed = 'fixture') {
   return {
-    launchId: `session_${seed}`,
-    authorizeContributor: allowContributor,
+    launchId: fixtureLaunchId(seed),
+    authorizeContributors: authorizeWithNullProof(allowContributor),
     deploymentId: 'deployment_1',
     layout: LAYOUT,
     now: NOW,
     purpose: 'work' as const,
     responsibleUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
     runtimeTargetId: 'target_1',
-    threadId: `thread_${seed}`,
+    threadId: fixtureThreadId(seed),
     workspaceId,
   };
 }
@@ -323,9 +562,9 @@ function seedReservation(
   const owner = bindingDb(coreDb);
   return owner.sqlite
     .transaction(() => {
-      const binding = seedStorageBinding(owner, input);
+      const binding = seedStorageBinding(owner, nativeAudience(input));
       return seedReservedStorage(owner, {
-        ...input,
+        ...nativeAudience(input),
         sandboxBindingRef,
         expectedRevision: binding.revision,
         storageRef: binding.storageRef,
@@ -351,16 +590,44 @@ function allowContributor(_contributor: WorkerStorageContributor): boolean {
   return true;
 }
 
-/** Builds the exact selection facts for one binding revision. */
+/**
+ * Fixture-only audience read for writes with no admitted owner (proof: null; a null proof never
+ * admits on an admitted write). Checks contributors in stored order up to the first denial.
+ */
+function authorizeWithNullProof(
+  authorize: (contributor: WorkerStorageContributor) => boolean
+): WorkerStorageAudienceSelection['authorizeContributors'] {
+  return async (contributors) => {
+    const authorizedContributorRefs: string[] = [];
+    for (const contributor of contributors) {
+      if (!authorize(contributor)) break;
+      authorizedContributorRefs.push(contributor.contributorRef);
+    }
+    return { authorizedContributorRefs, proof: null };
+  };
+}
+
+/** Native record seeds and selections keep their synchronous per-contributor predicate. */
+function nativeAudience<T extends { readonly authorizeContributors: unknown }>(
+  input: T,
+  authorizeContributor: (contributor: WorkerStorageContributor) => boolean = allowContributor
+): Omit<T, 'authorizeContributors'> & {
+  readonly authorizeContributor: (contributor: WorkerStorageContributor) => boolean;
+} {
+  const { authorizeContributors: _main, ...facts } = input;
+  return { ...facts, authorizeContributor };
+}
+
+/** Builds the exact Main selection facts for one binding revision. */
 function selection(binding: Awaited<ReturnType<typeof createBinding>>) {
   return {
-    authorizeContributor: allowContributor,
+    authorizeContributors: authorizeWithNullProof(allowContributor),
     expectedRevision: binding.revision,
     layout: LAYOUT,
     purpose: 'work' as const,
     responsibleUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
     storageRef: binding.storageRef,
-    threadId: 'thread_1',
+    threadId: fixtureThreadId('1'),
     workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
   };
 }
@@ -542,15 +809,19 @@ describe('Worker storage bindings', () => {
       sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
     };
-    const { owner, activate } = await admitAttachmentFixture(coreDb, input);
+    const { owner, activate, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
     coreDb.sqlite.exec('PRAGMA query_only = ON');
-    const allocated = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
+    const allocated = await createAndReserveWorkerStorageAttachment(
+      coreDb,
+      { ...input, authorizeContributors },
+      owner
+    );
 
     expect(allocated).toMatchObject({
       attachmentGeneration: 1,
-      reservationLaunchId: 'session_atomic',
+      reservationLaunchId: fixtureLaunchId('atomic'),
       currentSandboxBindingRef: allocation.sandboxBindingRef,
-      contributors: [{ attachmentGeneration: 1, threadId: 'thread_atomic' }],
+      contributors: [{ attachmentGeneration: 1, threadId: fixtureThreadId('atomic') }],
       revision: 2,
       state: 'attached',
     });
@@ -591,7 +862,7 @@ describe('Worker storage bindings', () => {
     const allocation = sandboxAllocation('native_owner');
     const input = {
       ...selection(binding),
-      launchId: 'session_native_owner',
+      launchId: fixtureLaunchId('native_owner'),
       runtimeTargetId: 'target_1',
       sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
@@ -610,13 +881,13 @@ describe('Worker storage bindings', () => {
     const allocated = await reserve(input);
     expect(allocated).toMatchObject({
       attachmentGeneration: binding.attachmentGeneration + 1,
-      reservationLaunchId: 'session_native_owner',
+      reservationLaunchId: fixtureLaunchId('native_owner'),
       currentSandboxBindingRef: allocation.sandboxBindingRef,
       revision: binding.revision + 1,
       state: 'attached',
       storageRef: binding.storageRef,
     });
-    expect(allocated.contributors.at(-1)).toMatchObject({ threadId: 'thread_1' });
+    expect(allocated.contributors.at(-1)).toMatchObject({ threadId: fixtureThreadId('1') });
     expect(getWorkerStorageBinding(bindingDb(coreDb), binding)).toEqual(allocated);
     expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toMatchObject({
       createRequestId: allocation.createRequestId,
@@ -627,10 +898,14 @@ describe('Worker storage bindings', () => {
   it('A1 (V1/SC-36): refuses a Volume attachment without Sandbox(Allocating)', async () => {
     const coreDb = await createCoreDb();
     const input = { ...reservation(undefined, 'half_volume'), storageRef: 'storage_half_volume' };
-    const { owner } = await admitAttachmentFixture(coreDb, input);
+    const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
     // Deliberately exercise the runtime boundary with the allocation field omitted.
     const outcome = await Promise.allSettled([
-      Reflect.apply(createAndReserveWorkerStorageAttachment, undefined, [coreDb, input, owner]),
+      Reflect.apply(createAndReserveWorkerStorageAttachment, undefined, [
+        coreDb,
+        { ...input, authorizeContributors },
+        owner,
+      ]),
     ]);
     expect.soft(outcome[0]?.status).toBe('rejected');
     expect(getWorkerStorageBinding(bindingDb(coreDb), input)).toBeNull();
@@ -650,9 +925,9 @@ describe('Worker storage bindings', () => {
         sandboxBindingRef: allocation.sandboxBindingRef,
         sandboxAllocation: allocation,
       };
-      const { owner } = await admitAttachmentFixture(coreDb, input);
+      const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
       const [outcome] = await Promise.allSettled([
-        createAndReserveWorkerStorageAttachment(coreDb, input, owner),
+        createAndReserveWorkerStorageAttachment(coreDb, { ...input, authorizeContributors }, owner),
       ]);
       expect(Atomics.load(dropped, 0)).toBe(1);
       expect(
@@ -683,7 +958,7 @@ describe('Worker storage bindings', () => {
       sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
     };
-    const { owner } = await admitAttachmentFixture(coreDb, input);
+    const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
     const independent = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
       fileMustExist: true,
       readonly: true,
@@ -699,7 +974,11 @@ describe('Worker storage bindings', () => {
       throw new Error('The original owner is offline.');
     });
     const [outcome] = await Promise.allSettled([
-      createAndReserveWorkerStorageAttachment(coreDb, input, { ...owner, readSnapshot, write }),
+      createAndReserveWorkerStorageAttachment(
+        coreDb,
+        { ...input, authorizeContributors },
+        { ...owner, readSnapshot, write }
+      ),
     ]);
     expect(write).toHaveBeenCalledTimes(1);
     expect(readSnapshot).not.toHaveBeenCalled();
@@ -718,8 +997,12 @@ describe('Worker storage bindings', () => {
       sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
     };
-    const { owner } = await admitAttachmentFixture(coreDb, input);
-    const allocated = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
+    const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
+    const allocated = await createAndReserveWorkerStorageAttachment(
+      coreDb,
+      { ...input, authorizeContributors },
+      owner
+    );
     const pause = arm((s) => s.pauseWorkerAt('before-dequeue', { operation: 'nanohost-owner' }));
     expect(requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe('open');
     const activation = observe(
@@ -767,16 +1050,20 @@ describe('Worker storage bindings', () => {
       sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
     };
-    const { owner } = await admitAttachmentFixture(coreDb, input);
-    const original = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
+    const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
+    const original = await createAndReserveWorkerStorageAttachment(
+      coreDb,
+      { ...input, authorizeContributors },
+      owner
+    );
     markSchedulerExecutionAttemptClosing(coreDb, {
       attemptId: owner.attemptId,
       cause: 'test-replay-after-closing',
     });
     expect(requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe('closing');
-    await expect(createAndReserveWorkerStorageAttachment(coreDb, input, owner)).resolves.toEqual(
-      original
-    );
+    await expect(
+      createAndReserveWorkerStorageAttachment(coreDb, { ...input, authorizeContributors }, owner)
+    ).resolves.toEqual(original);
     expect(getWorkerStorageBinding(bindingDb(coreDb), input)).toEqual(original);
   });
 
@@ -801,12 +1088,19 @@ describe('Worker storage bindings', () => {
         ...selection(attached),
         responsibleUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
         reuseWorkSlotRef: originalWorkSlotRef,
-        threadId: 'thread_shared_contributor',
+        threadId: fixtureThreadId('shared_contributor'),
       };
-      const { owner } = await admitAttachmentFixture(coreDb, sharedContributor);
+      const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, {
+        ...sharedContributor,
+        launchId: fixtureLaunchId('shared_contributor'),
+      });
       coreDb.sqlite.exec('PRAGMA query_only = ON');
 
-      const admitted = await admitWorkerStorageContributor(coreDb, sharedContributor, owner);
+      const admitted = await admitWorkerStorageContributor(
+        coreDb,
+        { ...sharedContributor, authorizeContributors },
+        owner
+      );
 
       expect(admitted.currentWorkSlotRef).toBe(originalWorkSlotRef);
       expect(admitted.contributors).toHaveLength(2);
@@ -828,11 +1122,11 @@ describe('Worker storage bindings', () => {
       let authorityChecks = 0;
       const input = {
         ...selection(binding),
-        launchId: 'session_revoked',
-        authorizeContributor: () => {
+        launchId: fixtureLaunchId('revoked'),
+        authorizeContributors: authorizeWithNullProof(() => {
           authorityChecks += 1;
           return false;
-        },
+        }),
         runtimeTargetId: 'target_1',
       };
       const { owner } = await admitAttachmentFixture(coreDb, input);
@@ -846,6 +1140,202 @@ describe('Worker storage bindings', () => {
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef })
       ).toEqual(before);
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  it('refuses an admitted attachment when authorizeContributors returns a null proof', async () => {
+    // Ruling SUP-W1-A-AUDIENCE-COMMIT-1215: fixture-only writes with no admitted owner pass
+    // proof: null; an admitted write with proof: null never admits and attaches nothing.
+    // Expected failure if a null proof could admit: reserve resolves with an attached binding
+    // instead of rejecting with ControlStoreWorkerError(precondition, not-committed).
+    const coreDb = await createCoreDb();
+    try {
+      const binding = createBinding(coreDb, undefined, 'null_proof');
+      const before = getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef });
+      const allocation = sandboxAllocation('null_proof');
+      const reads: string[][] = [];
+      const input = {
+        ...selection(binding),
+        launchId: fixtureLaunchId('null_proof'),
+        runtimeTargetId: 'target_1',
+        sandboxBindingRef: allocation.sandboxBindingRef,
+        sandboxAllocation: allocation,
+        authorizeContributors: async (contributors: readonly WorkerStorageContributor[]) => {
+          const authorizedContributorRefs = contributors.map(
+            (contributor) => contributor.contributorRef
+          );
+          reads.push(authorizedContributorRefs);
+          return { authorizedContributorRefs, proof: null };
+        },
+      };
+      const { owner } = await admitAttachmentFixture(coreDb, input);
+      coreDb.sqlite.exec('PRAGMA query_only = ON');
+
+      const refused = await reserveWorkerStorageAttachment(coreDb, input, owner).then(
+        () => null,
+        (error: unknown) => error
+      );
+
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toHaveLength(binding.contributors.length + 1);
+      expect(refused).toBeInstanceOf(ControlStoreWorkerError);
+      expect(refused).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef })
+      ).toEqual(before);
+      expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toBeUndefined();
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  it('refuses an attachment after a Thread audience change between the async audience read and the writer commit', async () => {
+    // Rulings SUP-W1-A-AUDIENCE-WRITER-RECHECK-1215 and SUP-W1-A-AUDIENCE-COMMIT-1215:
+    // the writer re-runs readWorkerStorageAudience at commit with the original lineage; a Thread
+    // visibility change after the async authorizeContributors read refuses and attaches nothing.
+    // Expected failure if the writer did not recheck Thread audience at commit: the stale proof
+    // commits the reservation and attaches the Volume and Sandbox allocation.
+    const coreDb = await createCoreDb();
+    try {
+      const binding = createBinding(coreDb, undefined, 'visibility_race');
+      const before = getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef });
+      const priorThreadId = binding.contributors[0]!.threadId;
+      const allocation = sandboxAllocation('visibility_race');
+      const baseInput = {
+        ...selection(binding),
+        launchId: fixtureLaunchId('visibility_race'),
+        runtimeTargetId: 'target_1',
+        sandboxBindingRef: allocation.sandboxBindingRef,
+        sandboxAllocation: allocation,
+      };
+      const { owner, authorizeContributors, ownerUserId } = await admitAttachmentFixture(
+        coreDb,
+        baseInput
+      );
+      coreDb.sqlite.exec('PRAGMA query_only = ON');
+
+      let readProofDigest: string | null = null;
+      const scope = nativeProductScope(coreDb.dataRoot, {
+        kind: 'workspace',
+        workspaceId: baseInput.workspaceId,
+      });
+      const refused = await reserveWorkerStorageAttachment(
+        coreDb,
+        {
+          ...baseInput,
+          authorizeContributors: async (contributors) => {
+            const audience = await authorizeContributors(contributors);
+            // Prove the real NanoHost audience read admitted all contributors before the drift.
+            expect(audience.authorizedContributorRefs).toHaveLength(contributors.length);
+            expect(audience.proof).not.toBeNull();
+            readProofDigest = audience.proof!.digest;
+            // Hold before the Worker post and narrow the earlier contributor Thread to private for
+            // another User through the real Workspace product writer.
+            const wsRead = openWorkspaceReadDb(coreDb.dataRoot, baseInput.workspaceId);
+            const currentThread = (() => {
+              try {
+                return readProduct(wsRead.sqlite, scope.owner, 'thread', priorThreadId);
+              } finally {
+                wsRead.sqlite.close();
+              }
+            })();
+            if (!currentThread) throw new Error('Expected prior contributor Thread record.');
+            await getControlStoreWorkerClient().products(`workspace:${scope.path}`, {
+              products: [
+                {
+                  kind: 'thread',
+                  expectedRevision: currentThread.revision,
+                  record: writeRetainedV1({
+                    ...(currentThread.record as Record<string, unknown>),
+                    visibility: 'private',
+                    privateOwnerUserId: ownerUserId,
+                  }),
+                },
+              ],
+              entries: [],
+            });
+            return audience;
+          },
+        },
+        owner
+      ).then(
+        () => null,
+        (error: unknown) => error
+      );
+
+      expect(readProofDigest).toEqual(expect.any(String));
+      expect(refused).toBeInstanceOf(ControlStoreWorkerError);
+      expect(refused).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef })
+      ).toEqual(before);
+      expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toBeUndefined();
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  it('refuses an attachment after a policy-only change between the async audience read and the writer commit', async () => {
+    // Ruling SUP-W1-A-AUDIENCE-COMMIT-1215: a policy-only change (with no Thread row change)
+    // between the async authorizeContributors read and the writer commit refuses with nothing
+    // attached because the writer checks the active Workspace policy revision on Core.
+    // Expected failure if the writer did not recheck the installed policy revision at commit:
+    // the stale proof commits the reservation and attaches the Volume and Sandbox allocation.
+    const coreDb = await createCoreDb();
+    try {
+      const binding = createBinding(coreDb, undefined, 'policy_race');
+      const before = getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef });
+      const priorThreadId = binding.contributors[0]!.threadId;
+      const allocation = sandboxAllocation('policy_race');
+      const baseInput = {
+        ...selection(binding),
+        launchId: fixtureLaunchId('policy_race'),
+        runtimeTargetId: 'target_1',
+        sandboxBindingRef: allocation.sandboxBindingRef,
+        sandboxAllocation: allocation,
+      };
+      const { owner, authorizeContributors, configManager, ownerUserId } =
+        await admitAttachmentFixture(coreDb, baseInput);
+      coreDb.sqlite.exec('PRAGMA query_only = ON');
+
+      let readProofDigest: string | null = null;
+      const refused = await reserveWorkerStorageAttachment(
+        coreDb,
+        {
+          ...baseInput,
+          authorizeContributors: async (contributors) => {
+            const audience = await authorizeContributors(contributors);
+            // Prove the real NanoHost audience read admitted all contributors before the policy reload.
+            expect(audience.authorizedContributorRefs).toHaveLength(contributors.length);
+            expect(audience.proof).not.toBeNull();
+            readProofDigest = audience.proof!.digest;
+            // Hold before the Worker post and publish a policy-only change (no Thread mutation).
+            writeManagedThreadPolicyFixture({
+              dataRoot: coreDb.dataRoot,
+              workspaceId: baseInput.workspaceId,
+              threadId: priorThreadId,
+              userId: ownerUserId,
+            });
+            const reloaded = await configManager.reload({ mode: 'safe', dryRun: false });
+            expect(reloaded.status).toBe('applied');
+            return audience;
+          },
+        },
+        owner
+      ).then(
+        () => null,
+        (error: unknown) => error
+      );
+
+      expect(readProofDigest).toEqual(expect.any(String));
+      expect(refused).toBeInstanceOf(ControlStoreWorkerError);
+      expect(refused).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef })
+      ).toEqual(before);
+      expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toBeUndefined();
     } finally {
       await closeCoreDb(coreDb);
     }
@@ -903,7 +1393,7 @@ describe('Worker storage bindings', () => {
       await expect(
         reserveWorkerStorageAttachment(coreDb, {
           ...selection(original),
-          launchId: 'session_unknown_version',
+          launchId: fixtureLaunchId('unknown_version'),
           runtimeTargetId: original.runtimeTargetId,
         })
       ).rejects.toThrow('Unsupported retained record format.');
@@ -973,13 +1463,13 @@ describe('Worker storage bindings', () => {
       const input = {
         ...selection(binding),
         ...testVolumeAllocation(HOST_EPOCH, NOW, 'sandbox_exhausted'),
-        launchId: 'session_1',
+        launchId: fixtureLaunchId('1'),
         runtimeTargetId: 'target_1',
       };
-      const { owner } = await admitAttachmentFixture(coreDb, input);
-      await expect(reserveWorkerStorageAttachment(coreDb, input, owner)).rejects.toThrow(
-        'attachment generation is exhausted'
-      );
+      const { owner, authorizeContributors } = await admitAttachmentFixture(coreDb, input);
+      await expect(
+        reserveWorkerStorageAttachment(coreDb, { ...input, authorizeContributors }, owner)
+      ).rejects.toThrow('attachment generation is exhausted');
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: initial.storageRef })
       ).toEqual(binding);
@@ -993,7 +1483,7 @@ describe('Worker storage bindings', () => {
     try {
       const binding = createBinding(coreDb);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
-        ...selection(binding),
+        ...nativeAudience(selection(binding)),
         launchId: 'session_1',
         sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
@@ -1008,26 +1498,26 @@ describe('Worker storage bindings', () => {
 
       expect(
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...nativeAudience(selection(attached)),
           sandboxBindingRef: 'sandbox_1',
         })
       ).toMatchObject({ revision: attached.revision, state: 'attached' });
       expect(() =>
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...nativeAudience(selection(attached)),
           expectedRevision: attached.revision - 1,
           sandboxBindingRef: 'sandbox_1',
         })
       ).toThrow('revision changed');
       expect(() =>
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...nativeAudience(selection(attached)),
           sandboxBindingRef: 'sandbox_other',
         })
       ).toThrow('not attached to the Sandbox being replaced');
       expect(() =>
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...nativeAudience(selection(attached)),
           reuseWorkSlotRef: 'wsl_unrelated',
           sandboxBindingRef: 'sandbox_1',
         })
@@ -1055,7 +1545,7 @@ describe('Worker storage bindings', () => {
         contributors: [
           expect.objectContaining({
             attachmentGeneration: 1,
-            threadId: 'thread_fixture',
+            threadId: fixtureThreadId('fixture'),
           }),
         ],
         layoutDigest: `sha256:${createHash('sha256').update(canonical).digest('hex')}`,
@@ -1071,7 +1561,7 @@ describe('Worker storage bindings', () => {
       ]);
 
       const reserved = seedReservedStorage(bindingDb(coreDb), {
-        ...selection(binding),
+        ...nativeAudience(selection(binding)),
         launchId: 'session_1',
         sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
@@ -1099,7 +1589,7 @@ describe('Worker storage bindings', () => {
     try {
       const binding = createBinding(coreDb);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
-        ...selection(binding),
+        ...nativeAudience(selection(binding)),
         launchId: 'session_1',
         sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
@@ -1121,20 +1611,20 @@ describe('Worker storage bindings', () => {
 
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
+          ...nativeAudience(selection(idle)),
           workspaceId: 'ws_00000000-0000-7fee-b878-266b367d3b31',
         })
       ).toThrow('cannot cross Workspaces');
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
+          ...nativeAudience(selection(idle)),
           authorizeContributor: () => false,
         })
       ).toThrow('audience is no longer authorized');
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
-          adjudicatedThreadIds: ['thread_1'],
+          ...nativeAudience(selection(idle)),
+          adjudicatedThreadIds: [fixtureThreadId('1')],
           purpose: 'independent-review',
           threadId: 'review_thread',
         })
@@ -1142,7 +1632,7 @@ describe('Worker storage bindings', () => {
       for (const adjudicatedThreadIds of [[], ['unrelated_thread']]) {
         expect(() =>
           selectWorkerStorageBinding(bindingDb(coreDb), {
-            ...selection(idle),
+            ...nativeAudience(selection(idle)),
             adjudicatedThreadIds,
             purpose: 'independent-review',
             threadId: 'review_thread',
@@ -1159,7 +1649,7 @@ describe('Worker storage bindings', () => {
     try {
       const binding = createBinding(coreDb);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
-        ...selection(binding),
+        ...nativeAudience(selection(binding)),
         launchId: 'session_1',
         sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
@@ -1181,11 +1671,11 @@ describe('Worker storage bindings', () => {
 
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
+          ...nativeAudience(selection(idle)),
           authorizeContributor: (contributor) =>
             contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
           responsibleUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
-          threadId: 'thread_2',
+          threadId: fixtureThreadId('2'),
         })
       ).toThrow('audience is no longer authorized');
       expect(
@@ -1209,14 +1699,14 @@ describe('Worker storage bindings', () => {
       const first = await attachment.reserve({
         ...selection(binding),
         ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_1'),
-        launchId: 'session_1',
+        launchId: fixtureLaunchId('1'),
         runtimeTargetId: 'target_1',
       });
       await expect(
         attachment.reserve({
           ...selection(binding),
           ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_competing'),
-          launchId: 'session_competing',
+          launchId: fixtureLaunchId('competing'),
           runtimeTargetId: 'target_1',
         })
       ).rejects.toThrow();
@@ -1280,9 +1770,9 @@ describe('Worker storage bindings', () => {
       const successor = await attachment.reserve({
         ...selection(idle),
         ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_2'),
-        launchId: 'session_2',
+        launchId: fixtureLaunchId('2'),
         runtimeTargetId: 'target_1',
-        threadId: 'thread_2',
+        threadId: fixtureThreadId('2'),
       });
       expect(successor.attachmentGeneration).toBe(first.attachmentGeneration + 1);
       expect(successor.contributors).toHaveLength(first.contributors.length + 1);
@@ -1291,10 +1781,10 @@ describe('Worker storage bindings', () => {
         attachment.reserve({
           ...selection(successor),
           ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_3_busy'),
-          launchId: 'session_3',
+          launchId: fixtureLaunchId('3'),
           reuseWorkSlotRef: first.currentWorkSlotRef!,
           runtimeTargetId: 'target_1',
-          threadId: 'thread_3',
+          threadId: fixtureThreadId('3'),
         })
       ).rejects.toThrow('already has an attachment');
       const successorAttached = await attachment.activate({
@@ -1314,10 +1804,10 @@ describe('Worker storage bindings', () => {
       const transferred = await attachment.reserve({
         ...selection(successorIdle),
         ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_3'),
-        launchId: 'session_3',
+        launchId: fixtureLaunchId('3'),
         reuseWorkSlotRef: first.currentWorkSlotRef!,
         runtimeTargetId: 'target_1',
-        threadId: 'thread_3',
+        threadId: fixtureThreadId('3'),
       });
       expect(transferred.currentWorkSlotRef).toBe(first.currentWorkSlotRef);
       expect(
@@ -1331,7 +1821,7 @@ describe('Worker storage bindings', () => {
             taskId: null,
           },
           'ws_00000000-0000-73c3-900f-8d310e4ba201',
-          'thread_3',
+          fixtureThreadId('3'),
           coreDb,
           'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b'
         )
@@ -1345,7 +1835,10 @@ describe('Worker storage bindings', () => {
     const coreDb = await createCoreDb();
     try {
       const binding = createBinding(coreDb);
-      const attachment = await admitAttachmentFixture(coreDb, selection(binding));
+      const attachment = await admitAttachmentFixture(coreDb, {
+        ...selection(binding),
+        launchId: fixtureLaunchId('before_image_change'),
+      });
       const firstReservation = await attachment.reserve({
         ...selection(binding),
         ...testVolumeAllocation(
@@ -1353,7 +1846,7 @@ describe('Worker storage bindings', () => {
           NOW,
           'sandbox_before_image_change'
         ),
-        launchId: 'session_before_image_change',
+        launchId: fixtureLaunchId('before_image_change'),
         runtimeTargetId: 'target_1',
       });
       const firstAttachment = await attachment.activate({
@@ -1382,7 +1875,7 @@ describe('Worker storage bindings', () => {
           NOW,
           'sandbox_after_image_change'
         ),
-        launchId: 'session_after_image_change',
+        launchId: fixtureLaunchId('after_image_change'),
         expectedRevision: idle.revision,
         layout: changedLayout,
         runtimeTargetId: 'target_1',
@@ -1426,7 +1919,7 @@ describe('Worker storage bindings', () => {
       const reserved = await attachment.reserve({
         ...selection(binding),
         ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW),
-        launchId: 'session_1',
+        launchId: fixtureLaunchId('1'),
         runtimeTargetId: 'target_1',
       });
       const owner = requireTestNanoHostOwner(coreDb);
@@ -1441,7 +1934,7 @@ describe('Worker storage bindings', () => {
       );
       expect(unknown.state).toBe('unknown');
       expect(() =>
-        selectWorkerStorageBinding(bindingDb(coreDb), { ...selection(unknown) })
+        selectWorkerStorageBinding(bindingDb(coreDb), { ...nativeAudience(selection(unknown)) })
       ).toThrow('storage is fenced');
       // A9 / V2: a fenced terminal Lost Volume never returns to idle. Its release refuses and
       // the association stays unknown; reclaiming the capacity takes a fresh Volume.

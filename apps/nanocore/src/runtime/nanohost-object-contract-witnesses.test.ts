@@ -4,15 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openCoreDb } from '../storage/db.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
-import {
-  readNanoHostDesiredObject,
-  readNanoHostObjectBlob,
-} from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { countHostDesiredObjects } from '../storage/test-support/nanohost-object-contract-witnesses.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import {
   createNanoHostObjectExchange,
   NanoHostObjectExchangeError,
@@ -27,8 +24,7 @@ const tempDirs: string[] = [];
 async function openTestStorage(restartRoot?: string) {
   const dir = restartRoot ?? mkdtempSync(join(tmpdir(), 'openkit-contract-witness-'));
   if (!restartRoot) tempDirs.push(dir);
-  const coreDb = openCoreDb(dir);
-  applyMigrations(coreDb);
+  const coreDb = createTestCoreDb(dir);
   const { deploymentId } = readDataRootLayoutMarker(dir);
   const nativeStorage = await openAdmittedTestNanoHost(coreDb);
   const allocated = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
@@ -70,6 +66,32 @@ afterEach(() => {
 });
 
 type TestStorage = Awaited<ReturnType<typeof openTestStorage>>;
+
+async function readDesiredObjectViaOwner(
+  storage: TestStorage['storage'],
+  targetId: string,
+  objectId: string
+) {
+  const observed = await storage.v2!.readCoreSnapshot(
+    'nanohost.desired-object',
+    { targetId, objectKey: objectId },
+    deadlineFromTimeoutMs(10_000)
+  );
+  if (observed.state === 'proved-absent') return null;
+  if (observed.state === 'value') return observed.value;
+  throw new Error(`Desired object snapshot unavailable (${observed.state}).`);
+}
+
+async function readObjectBlobViaOwner(storage: TestStorage['storage'], digest: string) {
+  const observed = await storage.v2!.readCoreSnapshot(
+    'nanohost.object-blob',
+    { digest },
+    deadlineFromTimeoutMs(10_000)
+  );
+  if (observed.state === 'proved-absent') return null;
+  if (observed.state === 'value') return observed.value;
+  throw new Error(`Object blob snapshot unavailable (${observed.state}).`);
+}
 
 function makeReadiness(storage: TestStorage['storage'], deploymentId: string) {
   return {
@@ -215,16 +237,16 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(sync3.objects).toHaveLength(1);
       expect(sync3.objects[0]).toMatchObject({ id: objectId, want: 'run' });
 
-      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+      const stored = await readDesiredObjectViaOwner(storage, targetId, objectId);
       expect(stored?.desiredRevision).toBe(firstRevision);
       expect(stored?.lastStatus?.phase).toBe('attempting');
       expect(stored?.lastStatus).toMatchObject({ attempt: 1 });
 
       // Build input blob survived and matches the admitted bytes exactly once (FORMAT-03).
-      const blob = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
+      const blob = await readObjectBlobViaOwner(storage, dockerfileDigest);
       expect(blob).not.toBeNull();
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -321,17 +343,17 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       });
 
       // Build input bytes survive the restart in durable host_object_blobs.
-      const blob = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
+      const blob = await readObjectBlobViaOwner(storage, dockerfileDigest);
       expect(blob).not.toBeNull();
 
       // No repeated non-idempotent effect: the durable record still tracks the original attempt,
       // and the restarted Core never re-issues the object with a fresh revision.
-      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+      const stored = await readDesiredObjectViaOwner(storage, targetId, objectId);
       expect(stored?.desiredRevision).toBe(1);
       expect(stored?.lastStatus).toMatchObject({ attempt: 1 });
       expect(stored?.settledAt).toBeNull();
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -447,7 +469,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(staleSync.objects[0]).toMatchObject({ id: incarnationId, want: 'absent' });
       // No capacity release, no settlement on a stale presence report.
       expect(
-        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+        await readDesiredObjectViaOwner(storage, readiness.targetId, incarnationId)
       ).toMatchObject({
         want: 'absent',
         settledAt: null,
@@ -462,15 +484,15 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         exchange.exchange(physicalConnection, makeSync(4, staleSync.revision, []))
       ).rejects.toThrow(/omitted desired object/);
       expect(
-        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+        await readDesiredObjectViaOwner(storage, readiness.targetId, incarnationId)
       ).toMatchObject({
         want: 'absent',
         settledAt: null,
         forgottenAt: null,
         spec: { deleteRequestId: deleteReqId },
       });
-      const afterOmission = readNanoHostDesiredObject(
-        coreDb.sqlite,
+      const afterOmission = await readDesiredObjectViaOwner(
+        storage,
         readiness.targetId,
         incarnationId
       );
@@ -515,7 +537,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         },
       };
       expect(
-        readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, incarnationId)
+        await readDesiredObjectViaOwner(storage, readiness.targetId, incarnationId)
       ).toMatchObject({
         want: 'forget',
         spec: { deleteRequestId: deleteReqId },
@@ -524,7 +546,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(proofSync.objects[0]).toMatchObject({ id: incarnationId, want: 'forget' });
       expect(await stopPromise).toMatchObject({ state: 'deleted', proofKind: 'exact', ...exact });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -604,11 +626,11 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
 
       // No terminal status was ever reported, and the durable record shows no settlement:
       // the slow pull simply continues, with the lease alive.
-      const stored = readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, objectId);
+      const stored = await readDesiredObjectViaOwner(storage, readiness.targetId, objectId);
       expect(stored?.settledAt).toBeNull();
       expect(stored?.lastStatus?.phase).toBe('attempting');
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -725,7 +747,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         exchange.fetchTransferImportBytes(physicalConnection, bytesRequest(), () => {}, passiveSend)
       ).rejects.toThrow(/unavailable/);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -801,7 +823,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       ).rejects.toThrow(/unavailable/);
 
       // No re-admit and no re-run: exactly one durable object exists, still the original spec.
-      const stored = readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, objectId);
+      const stored = await readDesiredObjectViaOwner(storage, readiness.targetId, objectId);
       expect(stored?.want).toBe('run');
       expect(stored?.settledAt).toBeNull();
 
@@ -822,12 +844,12 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       );
       expect(sync1.objects[0]).toMatchObject({ id: objectId });
 
-      const terminal = readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, objectId);
+      const terminal = await readDesiredObjectViaOwner(storage, readiness.targetId, objectId);
       // Explicit terminal: settled with the failed status — never reported success.
       expect(terminal?.settledAt).not.toBeNull();
       expect(terminal?.lastStatus?.phase).toBe('failed');
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -924,7 +946,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       );
       expect(delivered?.equals(secretBody)).toBe(true);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -998,7 +1020,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       await expect(run).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
       expect(secretBody.every((byte) => byte === 0)).toBe(true);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -1073,7 +1095,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         desiredRevision: before?.desiredRevision,
       });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -1154,7 +1176,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       // successor snapshot can never be mistaken for the pre-close set at the same revision.
       expect(revisionAfterClose).toBeGreaterThan(revisionBeforeClose);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -1201,9 +1223,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(evidence?.untrackedObjects[0]).not.toHaveProperty('want');
       expect(await exchange.readDesiredObject(targetId, untracked.id)).toBeNull();
       expect((await exchange.readDesiredSet(targetId)).objects).toEqual([]);
-      expect(
-        initial.coreDb.sqlite.prepare('SELECT count(*) FROM host_desired_objects').pluck().get()
-      ).toBe(0);
+      expect(countHostDesiredObjects(initial.coreDb)).toBe(0);
 
       const successor = { ...untracked, id: 'd25'.padEnd(64, '0') };
       expect((await sync(2, [successor])).objects).toEqual([]);
@@ -1213,7 +1233,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect((await sync(4, [])).objects).toEqual([]);
       expect((await exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([]);
     } finally {
-      initial.coreDb.sqlite.close();
+      closeTestCoreDb(initial.coreDb);
     }
   });
 
@@ -1226,7 +1246,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect((await exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([untracked]);
     } finally {
       await shutdownControlStoreWorkerClient();
-      first.coreDb.sqlite.close();
+      closeTestCoreDb(first.coreDb);
     }
     const next = await openTestStorage(root);
     try {
@@ -1241,7 +1261,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         untrackedObjects: [],
       });
     } finally {
-      next.coreDb.sqlite.close();
+      closeTestCoreDb(next.coreDb);
     }
   });
 });

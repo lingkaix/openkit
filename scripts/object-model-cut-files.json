@@ -28,9 +28,9 @@
     "apps/nanocore/src/storage/vault-native.ts",
     "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
     "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
-    "apps/nanohost/src/epoch_coordinator.rs",
-    "apps/nanohost/src/persistent_volume.rs",
-    "apps/nanohost/src/receipt_store.rs",
+    "apps/nanohost/src/epoch_runtime/epoch_coordinator.rs",
+    "apps/nanohost/src/durable_store/persistent_volume.rs",
+    "apps/nanohost/src/exec_core/receipt_store.rs",
     "apps/nanocore/src/runtime/pending-requests.ts",
     "apps/nanocore/src/artifact-reviews.ts",
     "apps/nanocore/src/runtime/goal-owner.ts",
@@ -39,8 +39,8 @@
   "replacementFiles": [
     "apps/nanocore/src/runtime/execution-attempt-checkpoint-proof.ts",
     "apps/nanocore/src/storage/workspace-lifecycle.ts",
-    "apps/nanohost/src/docker_ingress.rs",
-    "apps/nanohost/src/runtime_identity.rs",
-    "apps/nanohost/src/sandbox_stop.rs"
+    "apps/nanohost/src/epoch_runtime/docker_ingress.rs",
+    "apps/nanohost/src/contract/runtime_identity.rs",
+    "apps/nanohost/src/epoch_runtime/stop_verifier.rs"
   ]
 }
