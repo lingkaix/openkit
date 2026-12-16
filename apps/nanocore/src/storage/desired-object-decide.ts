@@ -2262,10 +2262,19 @@ function decideApplySync(
         }
       }
       const hasPending = nextHandoff.state === 'pending';
-      // A locked outcome keeps its status; a prepared image whose handoff is still pending
-      // records the accepted proof as its status (the outcome stays derived from the outbox).
+      // Bridge close can prove absence before Delete proves the original writer detached.
+      // Keep the outcome locked while completing that same exact Stop for Native release.
+      const completesWriterObservation =
+        existing.lastStatus?.phase === 'absent' &&
+        existing.lastStatus.proof.kind === 'exact_stop' &&
+        Object.keys(existing.lastStatus.proof.writerObservation).length === 0 &&
+        status.proof.kind === 'exact_stop' &&
+        status.proof.writerObservation.state === 'detached';
+      // A pending prepared image keeps its outcome in the outbox.
       const keepsLockedStatus =
-        locked && !(existing.meta.metaKind === 'image-prepared' && hasPending);
+        locked &&
+        !completesWriterObservation &&
+        !(existing.meta.metaKind === 'image-prepared' && hasPending);
       const candidate: DesiredObjectRecordState = {
         ...existing,
         contactLevel: 2,
