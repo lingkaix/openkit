@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isMainThread, parentPort } from 'node:worker_threads';
+import type { MessagePort } from 'node:worker_threads';
 import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, inArray, sql } from 'drizzle-orm';
@@ -1063,6 +1063,50 @@ function executeSnapshot(
   );
 }
 
+type CoreWriteReadMembershipReader = Parameters<typeof registerWorkspaceMembershipReader>[0];
+
+function createCoreWriteReadMembershipReader(): CoreWriteReadMembershipReader {
+  return {
+    readWorkspaceSnapshot(dataRoot, workspaceId, generation, selection) {
+      const peer = membershipPeer;
+      const keys = selection?.memberUserIds;
+      if (
+        !peer ||
+        peer.dataRoot !== dataRoot ||
+        peer.workspaceId !== workspaceId ||
+        peer.sqlite.name !==
+          workspaceGenerationPath(
+            join(dataRoot, 'workspaces', workspaceId),
+            workspaceId,
+            generation
+          ) ||
+        !selection ||
+        !keys?.length ||
+        keys.length > 2 ||
+        selection.listMembers ||
+        selection.listInvitations ||
+        selection.invitationId !== undefined ||
+        selection.inviteeUserId !== undefined
+      )
+        return null;
+      const members = drizzle(peer.sqlite)
+        .select(workspaceMemberReadColumns)
+        .from(workspaceMembers)
+        .where(
+          and(
+            eq(workspaceMembers.workspaceId, workspaceId),
+            inArray(workspaceMembers.userId, [...keys])
+          )
+        )
+        .all();
+      return { dataRoot, workspaceId, generation, members, invitations: [] };
+    },
+    closeHandle() {
+      /* The enclosing verified snapshot owns the handle. */
+    },
+  };
+}
+
 /** Maximum concurrent in-flight bounded reads tracked by one read worker before returning `reader-pool-exhausted`. */
 export const CORE_WRITE_READ_WORKER_MAX_INFLIGHT = 64;
 
@@ -1294,48 +1338,8 @@ export function createCoreWriteReadWorkerState(
   };
 }
 
-// Run as dedicated off-Main read worker only when launched as a worker thread entrypoint.
-if (!isMainThread && parentPort !== null) {
-  const port = parentPort;
-  registerWorkspaceMembershipReader({
-    readWorkspaceSnapshot(dataRoot, workspaceId, generation, selection) {
-      const peer = membershipPeer;
-      const keys = selection?.memberUserIds;
-      if (
-        !peer ||
-        peer.dataRoot !== dataRoot ||
-        peer.workspaceId !== workspaceId ||
-        peer.sqlite.name !==
-          workspaceGenerationPath(
-            join(dataRoot, 'workspaces', workspaceId),
-            workspaceId,
-            generation
-          ) ||
-        !selection ||
-        !keys?.length ||
-        keys.length > 2 ||
-        selection.listMembers ||
-        selection.listInvitations ||
-        selection.invitationId !== undefined ||
-        selection.inviteeUserId !== undefined
-      )
-        return null;
-      const members = drizzle(peer.sqlite)
-        .select(workspaceMemberReadColumns)
-        .from(workspaceMembers)
-        .where(
-          and(
-            eq(workspaceMembers.workspaceId, workspaceId),
-            inArray(workspaceMembers.userId, [...keys])
-          )
-        )
-        .all();
-      return { dataRoot, workspaceId, generation, members, invitations: [] };
-    },
-    closeHandle() {
-      /* The enclosing verified snapshot owns the handle. */
-    },
-  });
+export function wireCoreWriteReadWorker(port: MessagePort): void {
+  registerWorkspaceMembershipReader(createCoreWriteReadMembershipReader());
   const state = createCoreWriteReadWorkerState();
   port.on('message', (value: CoreWriteReadWorkerRequest) => {
     const reply = state.handleMessage(value);

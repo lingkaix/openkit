@@ -937,7 +937,7 @@ export class CoreWriteC1ReadWorkerClient {
     } else if (import.meta.url.endsWith('.ts')) {
       const require = createRequire(import.meta.url);
       const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
-      const entry = new URL('./core-write-c2a-read-worker.ts', import.meta.url).href;
+      const entry = new URL('./core-write-c2a-read-worker-entry.ts', import.meta.url).href;
       worker = new Worker(
         `import(${JSON.stringify(loader)}).then(({register}) => { register(); return import(${JSON.stringify(entry)}); });`,
         { eval: true }

@@ -134,7 +134,7 @@ export async function buildCoreWriteReadWorker(
   outfile = join(storageOutput, 'core-write-c2a-read-worker.bundle.mjs')
 ) {
   return buildNativeWorkerBundle({
-    entryPoint: 'src/storage/core-write-c2a-read-worker.ts',
+    entryPoint: 'src/storage/core-write-c2a-read-worker-entry.ts',
     outfile,
   });
 }

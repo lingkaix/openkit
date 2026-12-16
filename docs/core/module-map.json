@@ -197,6 +197,7 @@
         "apps/nanocore/src/storage/control-store.ts",
         "apps/nanocore/src/storage/core-write-c1-reconciler.ts",
         "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
+        "apps/nanocore/src/storage/core-write-c2a-read-worker-entry.ts",
         "apps/nanocore/src/storage/core-write-readback-worker.ts",
         "apps/nanocore/src/storage/core-write-command.ts",
         "apps/nanocore/src/storage/core-write-decision-word.ts",
