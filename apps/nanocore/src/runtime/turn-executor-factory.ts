@@ -9854,7 +9854,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
           ...(attachment ? { attachment } : {}),
           transition: this.storageTransitionWriter(),
-          ...(this.sharedStore ? { store: this.sharedStore } : {}),
         }).catch((error) => {
           consumption = undefined;
           throw error;

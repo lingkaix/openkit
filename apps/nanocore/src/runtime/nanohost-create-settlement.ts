@@ -20,6 +20,7 @@ import {
   listOpenSchedulerExecutionAttempts,
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttemptAsync,
   type SchedulerExecutionAttemptRecord,
   schedulerExecutionCorrelation,
 } from './execution-attempts.js';
@@ -33,7 +34,6 @@ import {
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import {
   createStorageReceiptMatches,
-  prepareCreateJournalConsumption,
   readConsumption,
   readCreateOccurrence,
   readCreateOrReservationOccurrence,
@@ -153,41 +153,6 @@ export function readJournalCreateSubject(
 
 export type CreateReceiptSubject = NonNullable<ReturnType<typeof readJournalCreateSubject>>;
 
-/** Settles the original Create journal entry before any scheduler or Volume write. */
-async function settleCreateJournal(
-  coreDb: CoreDb,
-  create: CreateOccurrence,
-  outcome: CreateReceiptOutcome,
-  sharedStore?: FsStore
-): Promise<void> {
-  const { ref } = create.original;
-  if (ref.execution.owner.kind !== 'workspace')
-    throw new Error('NanoHost Create journal scope conflicts.');
-  const scope = { dataRoot: coreDb.dataRoot, workspaceId: ref.execution.owner.workspaceId };
-  const store = sharedStore ?? new FsStore({ dataRoot: coreDb.dataRoot });
-  const workspace = openAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
-  let prepared: ReturnType<typeof prepareCreateJournalConsumption>;
-  try {
-    prepared = prepareCreateJournalConsumption(workspace, create, outcome);
-  } finally {
-    workspace.sqlite.close();
-  }
-  const { original, invocation, existing, consume, state } = prepared;
-  if (invocation.state === 'intent') {
-    await endWorkerTurnJournalStep(store, scope, original, state, [outcome.outcomeDigest], consume);
-  } else if (invocation.state === 'unknown' && invocation.control.outputRefs.length === 0) {
-    if (!existing) await store.writeWorkspaceExecutionJournalIntent(scope.workspaceId, consume);
-  } else if (
-    invocation.state !== state ||
-    invocation.control.outputRefs[0] !== outcome.outcomeDigest
-  ) {
-    throw new Error('NanoHost Create receipt conflicts with its original journal entry.');
-  }
-  if (existing?.state !== 'completed') {
-    await endWorkerTurnJournalStep(store, scope, consume, 'completed', [outcome.outcomeDigest]);
-  }
-}
-
 type NativeCreateSubject = Pick<CreateReceiptSubject, 'anchor' | 'sandboxId'> & {
   readonly create: Pick<
     CreateOccurrence,
@@ -205,15 +170,66 @@ type NativeCreateSettlement = {
   readonly attachment?: AdmittedWorkerStorageAttachment;
   readonly transition?: WriteNanoHostStorageTransition | undefined;
   readonly recoveryStorage?: CreateRecoveryStorage;
-  readonly store?: FsStore | undefined;
 };
 
 /** Settles the exact receipt on the original owners. Scope stays held on successor Epochs. */
 export async function settleCreateReceipt(
   input: NativeCreateSettlement & { readonly subject: CreateReceiptSubject }
 ): Promise<void> {
-  await settleCreateJournal(input.coreDb, input.subject.create, input.outcome, input.store);
-  return applyAcknowledgedCreate(input);
+  const { create, anchor } = input.subject;
+  await settleOriginalCreate(
+    input,
+    create.requestId,
+    { identityId: create.identityId, deploymentId: anchor.deploymentId, targetId: create.targetId },
+    (scope, command) => getControlStoreWorkerClient().journal(scope, command)
+  );
+}
+
+type JournalOriginalCreate = (
+  scope: { dataRoot: string; attempt: SchedulerExecutionAttemptRecord },
+  input: Extract<ControlExecutionJournalInput, { kind: 'retain-original-create' }>
+) => Promise<string>;
+
+const applyingCreate = new Map<string, Promise<void>>();
+
+/** Both the live waiter and Sync can observe the same commit. Only the Workspace writer selects the current journal revision. */
+async function settleOriginalCreate(
+  input: Omit<NativeCreateSettlement, 'subject'>,
+  requestId: string,
+  target: Parameters<ReadCreateReceiptRecovery>[0]['target'],
+  journal: JournalOriginalCreate
+): Promise<void> {
+  const { coreDb, attemptId, outcome } = input;
+  const attempt = await requireSchedulerExecutionAttemptAsync(coreDb, attemptId);
+  const committed = await journal(
+    { dataRoot: coreDb.dataRoot, attempt },
+    {
+      kind: 'retain-original-create',
+      attemptId,
+      turnId: attempt.turnId,
+      requestId,
+      target: {
+        identityId: target.identityId,
+        deploymentId: target.deploymentId,
+        targetId: target.targetId,
+      },
+      outcome,
+    }
+  );
+  const subject = JSON.parse(committed) as NativeCreateSubject;
+
+  // Do not let two acknowledged deliveries race the same Volume revision. Each uses its own authority.
+  const key = JSON.stringify([coreDb.dataRoot, requestId]);
+  const prior = applyingCreate.get(key);
+  const turn = Promise.withResolvers<void>();
+  applyingCreate.set(key, turn.promise);
+  try {
+    await prior;
+    await applyAcknowledgedCreate({ ...input, subject });
+  } finally {
+    if (applyingCreate.get(key) === turn.promise) applyingCreate.delete(key);
+    turn.resolve();
+  }
 }
 
 async function applyAcknowledgedCreate(input: NativeCreateSettlement): Promise<void> {
@@ -602,10 +618,7 @@ export const bindCreateReceiptRecovery =
   (
     storageOwner: () => CreateRecoveryStorage | undefined,
     isRestartHeld?: (attemptId: string) => boolean,
-    journalOriginalCreate?: (
-      scope: { dataRoot: string; attempt: SchedulerExecutionAttemptRecord },
-      input: Extract<ControlExecutionJournalInput, { kind: 'retain-original-create' }>
-    ) => Promise<string>
+    journalOriginalCreate?: JournalOriginalCreate
   ): ReadCreateReceiptRecovery =>
   async ({
     coreDb,
@@ -646,32 +659,12 @@ export const bindCreateReceiptRecovery =
             async accept(outcome) {
               const recoveryStorage = storageOwner();
               if (!recoveryStorage) throw new Error('NanoHost Create Volume owner is unavailable.');
-              const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-              const committed = await journalOriginalCreate(
-                { dataRoot: coreDb.dataRoot, attempt },
-                {
-                  kind: 'retain-original-create',
-                  attemptId,
-                  turnId: attempt.turnId,
-                  requestId: exactRequestId,
-                  target: {
-                    identityId: target.identityId,
-                    deploymentId: target.deploymentId,
-                    targetId: target.targetId,
-                  },
-                  outcome,
-                }
+              await settleOriginalCreate(
+                { coreDb, attemptId, outcome, currentPhysicalEpoch, recoveryStorage },
+                exactRequestId,
+                target,
+                journalOriginalCreate
               );
-              const subject = JSON.parse(committed) as NativeCreateSubject;
-              await applyAcknowledgedCreate({
-                coreDb,
-                attemptId,
-                subject,
-                outcome,
-                currentPhysicalEpoch,
-
-                recoveryStorage,
-              });
             },
           },
         ],
