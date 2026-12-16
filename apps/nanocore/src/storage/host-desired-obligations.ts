@@ -209,6 +209,15 @@ export interface CoreHostJournalWriters {
   readonly verifyOperatorFenceAttestation?: HostDesiredSyncObligationHooks['verifyOperatorFenceAttestation'];
 }
 
+type CoreHostJournalReaders = Omit<
+  CoreHostJournalWriters,
+  | 'settleIdleDelete'
+  | 'writeInspectionStep'
+  | 'settleInspectionResult'
+  | 'writeAllocationStep'
+  | 'settleImageResult'
+>;
+
 /** Settles one open retirement-inspection step and its linked consumption inside the Core tx. */
 export function commitRetirementInspectionSettlementInDb(
   core: CoreDb,
@@ -739,6 +748,35 @@ function resolveImageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObjectFa
   };
 }
 
+/** Use the original Create binding because later operations can replace the attempt's operationId. */
+export function withdrawClosingAttemptAllocation(
+  db: CoreDb,
+  attemptId: string,
+  bindingRef: string,
+  observedAt: string,
+  obligationHooks: HostDesiredSyncObligationHooks
+): void {
+  const allocations = drizzle(db.sqlite).all<{ createRequestId: string; targetId: string }>(sql`
+    SELECT r.work_id AS createRequestId, json_extract(s.control_json, '$.inputRefs[6]') AS targetId
+    FROM control_execution_steps s JOIN control_executions r ON r.id = s.execution_id
+    WHERE json_extract(s.invocation_json, '$.carriage.bindingRef') = ${bindingRef}
+      AND json_extract(s.control_json, '$.definitionVersion') = ${CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION}
+      AND json_extract(s.invocation_json, '$.carriage.operation') = ${NANOHOST_SANDBOX_OBJECT_OPERATIONS[0]}
+      AND json_extract(s.control_json, '$.inputRefs[0]') = ${attemptId}
+      AND r.phase <> 'closed'
+  `);
+  for (const { createRequestId, targetId } of allocations) {
+    applyNanoHostDesiredObjectsMutation(
+      db.sqlite,
+      { kind: 'withdraw-core-sandbox-allocation', targetId, createRequestId },
+      obligationHooks,
+      null,
+      observedAt,
+      attemptId
+    );
+  }
+}
+
 /** A withdrawal locates the original before reload checks its full binding against the Sandbox. */
 function resolveSandboxAllocation(
   db: CoreDb,
@@ -796,7 +834,7 @@ function resolveSandboxAllocation(
 function resolveSandboxFacts(
   db: CoreDb,
   query: DesiredFactQuery,
-  writers: CoreHostJournalWriters
+  writers: CoreHostJournalReaders
 ): DesiredObjectFacts {
   const { object, meta, targetId } = query;
   if (object.kind !== 'sandbox' || meta.metaKind !== 'sandbox') {
@@ -1111,7 +1149,7 @@ function readJournalOrCoreRefusal<T>(read: () => T): T {
  */
 export function resolveDesiredObjectFactsInDb(
   db: CoreDb,
-  writers: CoreHostJournalWriters,
+  writers: CoreHostJournalReaders,
   query: DesiredFactQuery
 ): DesiredObjectFacts {
   if (query.object.kind === 'image') return resolveImageFacts(db, query);
@@ -1242,7 +1280,7 @@ function prepareRetirementResult(
 /** Creates the Core fact resolver, report preparation and write-only journal port for half B. */
 export function createCoreHostObligationHooks(
   db: CoreDb,
-  writers: CoreHostJournalWriters
+  writers: CoreHostJournalReaders | CoreHostJournalWriters
 ): HostDesiredSyncObligationHooks {
   return {
     readAuthoritativeReadyFacts(targetId: string) {
@@ -1273,6 +1311,7 @@ export function createCoreHostObligationHooks(
         facts.acquireStep !== null &&
         meta.metaKind === 'image-prepared' &&
         observer !== null &&
+        'settleImageResult' in writers &&
         writers.settleImageResult !== undefined &&
         (status.phase === 'succeeded' || status.phase === 'failed')
       ) {
@@ -1360,13 +1399,16 @@ export function createCoreHostObligationHooks(
       };
     },
     writeJournal(write) {
+      if (write.kind === 'settle-step' && write.writer === 'journal') {
+        settleExecutionJournalStep(db, write.settlement);
+        return;
+      }
+      if (!('writeAllocationStep' in writers)) {
+        throw factRefusal('Attempt failure close only permits Core journal settlement.');
+      }
       switch (write.kind) {
         case 'settle-step':
-          if (write.writer === 'inspection') {
-            writers.settleInspectionResult(db, write.settlement);
-          } else {
-            settleExecutionJournalStep(db, write.settlement);
-          }
+          writers.settleInspectionResult(db, write.settlement);
           return;
         case 'write-allocation-intent':
           writers.writeAllocationStep(db, write.intent, executionJournalProcessWitness());

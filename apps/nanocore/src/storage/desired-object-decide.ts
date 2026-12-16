@@ -191,6 +191,12 @@ export type DesiredObjectDecideEvent =
       readonly observedAt: string;
     }
   | {
+      readonly kind: 'abort-allocation';
+      readonly attemptId: string;
+      readonly createRequestId: string;
+      readonly observedAt: string;
+    }
+  | {
       readonly kind: 'withdraw';
       readonly objectId: string;
       readonly advanceRequestId: string;
@@ -1023,6 +1029,13 @@ function validateDecisionInputs(
       }
       return null;
     }
+    case 'abort-allocation':
+      return typeof event.attemptId === 'string' &&
+        event.attemptId.length > 0 &&
+        typeof event.createRequestId === 'string' &&
+        event.createRequestId.length > 0
+        ? null
+        : 'Allocation abort requires the original attempt and Create request.';
     case 'withdraw': {
       if (
         typeof event.objectId !== 'string' ||
@@ -1103,7 +1116,8 @@ function decideWithdrawRecord(
   explicitObligation: DesiredBoundObligation | null,
   sandboxWithdrawPatch: ParsedSandboxWithdrawPatch | null,
   observedAt: string,
-  replyKind: 'upsert' | 'advance-want'
+  replyKind: 'upsert' | 'advance-want',
+  abortCreateRequestId: string | null
 ): DesiredObjectDecideOutput {
   // Exact retries replay their receipt before this decision. A new withdrawal cannot regress Forget.
   if (existing.want === 'forget') {
@@ -1225,6 +1239,7 @@ function decideWithdrawRecord(
   }
 
   if (
+    abortCreateRequestId === null &&
     existing.want === 'absent' &&
     mergedObligations.length === existing.obligations.length &&
     !patchResult.changed
@@ -1238,6 +1253,11 @@ function decideWithdrawRecord(
     );
   }
 
+  // Aborting the Core allocation cannot discharge an exposed Sandbox's exact Stop.
+  const allocationTransitions: DesiredAllocationTransition[] =
+    abortCreateRequestId === null
+      ? []
+      : [{ createRequestId: abortCreateRequestId, nextState: 'closed-failed', observedAt }];
   // Exposed withdrawal (`contactLevel >= 1` or pending handoff): advance `want -> 'absent'`, keep duties open.
   const nextRevision =
     existing.want === 'run' ? state.targetRevision.revision + 1 : state.targetRevision.revision;
@@ -1247,6 +1267,7 @@ function decideWithdrawRecord(
     desiredRevision: existing.want === 'run' ? nextRevision : existing.desiredRevision,
     meta: patchResult.meta,
     obligations: mergedObligations,
+    allocationState: abortCreateRequestId === null ? existing.allocationState : 'closed-failed',
     updatedAt: observedAt,
   };
   const stored = toStoredRecord(nextRecord);
@@ -1268,9 +1289,13 @@ function decideWithdrawRecord(
     objectOps: [{ kind: 'update', record: nextRecord }],
     outboxOps: [],
     stepTransitions: [],
-    allocationTransitions: [],
+    allocationTransitions,
     journalStepOps: [],
-    journalAllocationOps: [],
+    journalAllocationOps: allocationTransitions.map((transition) => ({
+      targetId: nextRecord.targetId,
+      incarnationId: nextRecord.objectId,
+      transition,
+    })),
     reply:
       replyKind === 'upsert'
         ? { kind: 'upsert', revision: nextRevision, record: stored }
@@ -1505,7 +1530,15 @@ function decideAdmit(
         break;
       }
     }
-    return decideWithdrawRecord(state, existing, explicitIdle, withdrawPatch, observedAt, 'upsert');
+    return decideWithdrawRecord(
+      state,
+      existing,
+      explicitIdle,
+      withdrawPatch,
+      observedAt,
+      'upsert',
+      null
+    );
   }
 
   // New row admission.
@@ -2922,6 +2955,29 @@ export function decideDesiredObjectTransition(
   switch (event.kind) {
     case 'admit':
       return decideAdmit(state, event);
+    case 'abort-allocation':
+      if (
+        state.subject?.kind !== 'sandbox' ||
+        state.subject.allocationState !== 'open' ||
+        state.subject.spec.attemptId !== event.attemptId ||
+        state.subject.spec.createRequestId !== event.createRequestId
+      ) {
+        return refusedOutput(
+          state,
+          'protocol_fault',
+          'nanohost_object_protocol_fault',
+          `Attempt ${event.attemptId} has no matching open Sandbox allocation ${event.createRequestId}.`
+        );
+      }
+      return decideWithdrawRecord(
+        state,
+        state.subject,
+        null,
+        null,
+        event.observedAt,
+        'advance-want',
+        event.createRequestId
+      );
     case 'withdraw':
       if (state.subject === null) {
         return noChangeOutput(state, {
@@ -2936,7 +2992,8 @@ export function decideDesiredObjectTransition(
         event.explicitObligation,
         event.sandboxWithdrawPatch,
         event.observedAt,
-        'advance-want'
+        'advance-want',
+        null
       );
     case 'stage-transfer':
       return decideStageTransfer(state, event);

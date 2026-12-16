@@ -471,6 +471,7 @@ import {
   buildReplyNotRetainedOkReply,
   type CoreWriteV101Context,
   createCoreJournalHandoffHooks,
+  createHostReadyFactsReader,
   createVerifiedNoWritePredicate,
   createWorkerSeamRuntime,
   dispatchWorkerOpenBarrier,
@@ -537,7 +538,6 @@ import {
 import {
   createNanoHostCoreReads,
   isAdmittedWorkerStorageContributorAuthorized,
-  readCurrentHostReadyFactsFromNative,
   readWorkerStorageAudience,
 } from './nanohost-core-reads.js';
 import {
@@ -4978,7 +4978,6 @@ const transactionHandlers: {
   'core-journal'(owner, _sqlite, request) {
     if (!request.v101) throw new ControlProductPreconditionError();
     const desiredBridge = createCoreJournalDesiredBridge(request.v101.expectedTenure);
-    // Native owns the durable Ready tuple. Only the worker's live slot can add the physical ID.
     const journalPeers = (native?: Database.Database) => ({
       verifyNativeHandoffReceipt: createCoreJournalHandoffHooks(openCurrentPeerRead, native)
         .verifyNativeHandoffReceipt,
@@ -5010,43 +5009,12 @@ const transactionHandlers: {
           withCurrentPeerRead(path, peer.identity, verify)
         );
       },
-      readAuthoritativeReadyFacts(dataRoot: string, targetId: string): HostTenureBinding | null {
-        const connectionId = owner.activeConnectionByTarget.get(targetId);
-        const slot = connectionId ? owner.connectionSlots.get(connectionId) : undefined;
-        if (!slot || slot.state !== 'active') return null;
-        const issued = slot.issuedBinding;
-        const read = (sqlite: Database.Database) =>
-          readCurrentHostReadyFactsFromNative(sqlite, targetId);
-        const path = serverStoragePath(dataRoot, 'nanohost');
-        const peer = databases.get(`server-owner:${path}`);
-        const facts = native
-          ? read(native)
-          : peer?.identity && peer.serverOwner === 'nanohost' && !peer.closing && !peer.poisoned
-            ? withCurrentPeerRead(path, peer.identity, read)
-            : null;
-        if (
-          !facts?.ready ||
-          !facts.physicalEpoch ||
-          !facts.receiptStoreId ||
-          facts.targetId !== targetId ||
-          issued.targetId !== targetId ||
-          issued.physicalEpoch !== facts.physicalEpoch ||
-          issued.connectionGeneration !== facts.connectionGeneration ||
-          issued.receiptStoreId !== facts.receiptStoreId ||
-          issued.identityId !== facts.identityId ||
-          issued.deploymentId !== facts.deploymentId
-        )
-          return null;
-        return {
-          targetId: facts.targetId,
-          deploymentId: facts.deploymentId,
-          identityId: facts.identityId,
-          physicalEpoch: facts.physicalEpoch,
-          receiptStoreId: facts.receiptStoreId,
-          connectionGeneration: facts.connectionGeneration,
-          connectionId: issued.connectionId,
-        };
-      },
+      readAuthoritativeReadyFacts: createHostReadyFactsReader(
+        owner,
+        databases,
+        withCurrentPeerRead,
+        native
+      ),
     });
     if (request.input.kind === 'sandbox-release-refusal')
       throw new ServerOwnerAdmissionError('recovery-required');
@@ -5689,7 +5657,12 @@ const transactionHandlers: {
       }
       result = request.nanoHostRecoveryClose
         ? applyNanoHostRecoveryClose(owner, request)
-        : applyControlExecutionAttempt(owner.scopeDb, input, request.content);
+        : applyControlExecutionAttempt(
+            owner.scopeDb,
+            input,
+            request.content,
+            createHostReadyFactsReader(owner, databases, withCurrentPeerRead)
+          );
     }
     return {
       version: CONTROL_WORKER_VERSION,

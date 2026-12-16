@@ -10,14 +10,20 @@ import {
   assertControlProductWriter,
   ControlProductPreconditionError,
 } from './control-product-writer.js';
-import type { CoreDb } from './db.js';
+import type { CoreJournalWorkerHooks } from './core-journal-codecs.js';
+import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import type { ControlExecutionAttemptInput } from './execution-attempt-codecs.js';
+import {
+  createCoreHostObligationHooks,
+  withdrawClosingAttemptAllocation,
+} from './host-desired-obligations.js';
 
 /** Applies one original attempt tuple within the existing Core savepoint and FULL acknowledgement. */
 export function applyControlExecutionAttempt(
   db: CoreDb,
   input: ControlExecutionAttemptInput,
-  content?: ArrayBuffer
+  content?: ArrayBuffer,
+  readReady?: CoreJournalWorkerHooks['readAuthoritativeReadyFacts']
 ) {
   assertControlProductWriter(db.sqlite);
   const now =
@@ -97,14 +103,40 @@ export function applyControlExecutionAttempt(
       return records.acceptSchedulerExecutionObservation(db, input.observation);
     case 'observe-closing-fence':
       return records.commitClosingSchedulerAttemptFenceInDb(db, { ...input, ...now });
-    case 'closing':
+    case 'closing': {
+      const timestamp = input.observedAt ?? new Date().toISOString();
+      // Both decisions share this Core savepoint. B-R5 requires the original scheduling
+      // authority to remain open while the failure close withdraws its Sandbox.
+      if (input.cause === 'execution-failed' || input.cause === 'preparation-or-execution-failed') {
+        const attempt = records.requireSchedulerExecutionAttempt(db, input.attemptId);
+        if (
+          attempt.phase === 'open' &&
+          attempt.backendId === 'nanohost' &&
+          attempt.bindingRef !== null &&
+          (!input.requireUnsubmitted || attempt.deadline === null)
+        ) {
+          if (!readReady) throw new ControlProductPreconditionError();
+          const hooks = createCoreHostObligationHooks(db, {
+            readWorkspaceLifecycle,
+            readAuthoritativeReadyFacts: (targetId) => readReady(db.dataRoot, targetId),
+          });
+          withdrawClosingAttemptAllocation(
+            db,
+            attempt.attemptId,
+            attempt.bindingRef,
+            timestamp,
+            hooks
+          );
+        }
+      }
       return records.markSchedulerExecutionAttemptClosing(db, {
         attemptId: input.attemptId,
         cause: input.cause,
         ...(input.requireUnsubmitted ? { requireUnsubmitted: true } : {}),
         ...(input.outcomeRef === undefined ? {} : { outcomeRef: input.outcomeRef }),
-        ...now,
+        now: () => timestamp,
       });
+    }
     case 'close-without-effects':
       return records.closeSchedulerExecutionAttemptWithoutEffects(db, {
         attemptId: input.attemptId,

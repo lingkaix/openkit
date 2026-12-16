@@ -882,6 +882,70 @@ export function enforceWorkspaceLifecycleInTxHelper(
   }
 }
 
+// Native owns the durable Ready tuple. Only the worker's live slot can add the physical ID.
+export function createHostReadyFactsReader(
+  owner: {
+    readonly activeConnectionByTarget: ReadonlyMap<string, string>;
+    readonly connectionSlots: ReadonlyMap<
+      string,
+      { readonly state: 'active' | 'closed'; readonly issuedBinding: HostTenureBinding }
+    >;
+  },
+  databases: ReadonlyMap<
+    string,
+    {
+      readonly identity: string;
+      readonly serverOwner?: string | undefined;
+      readonly closing: boolean;
+      readonly poisoned: boolean;
+    }
+  >,
+  withCurrentPeerRead: <Value>(
+    path: string,
+    identity: string,
+    read: (peerSqlite: Database.Database) => Value
+  ) => Value,
+  native?: Database.Database
+) {
+  return (dataRoot: string, targetId: string): HostTenureBinding | null => {
+    const connectionId = owner.activeConnectionByTarget.get(targetId);
+    const slot = connectionId ? owner.connectionSlots.get(connectionId) : undefined;
+    if (!slot || slot.state !== 'active') return null;
+    const issued = slot.issuedBinding;
+    const read = (sqlite: Database.Database) =>
+      readCurrentHostReadyFactsFromNative(sqlite, targetId);
+    const path = serverStoragePath(dataRoot, 'nanohost');
+    const peer = databases.get(`server-owner:${path}`);
+    const facts = native
+      ? read(native)
+      : peer?.identity && peer.serverOwner === 'nanohost' && !peer.closing && !peer.poisoned
+        ? withCurrentPeerRead(path, peer.identity, read)
+        : null;
+    if (
+      !facts?.ready ||
+      !facts.physicalEpoch ||
+      !facts.receiptStoreId ||
+      facts.targetId !== targetId ||
+      issued.targetId !== targetId ||
+      issued.physicalEpoch !== facts.physicalEpoch ||
+      issued.connectionGeneration !== facts.connectionGeneration ||
+      issued.receiptStoreId !== facts.receiptStoreId ||
+      issued.identityId !== facts.identityId ||
+      issued.deploymentId !== facts.deploymentId
+    )
+      return null;
+    return {
+      targetId: facts.targetId,
+      deploymentId: facts.deploymentId,
+      identityId: facts.identityId,
+      physicalEpoch: facts.physicalEpoch,
+      receiptStoreId: facts.receiptStoreId,
+      connectionGeneration: facts.connectionGeneration,
+      connectionId: issued.connectionId,
+    };
+  };
+}
+
 export function enforceHostTenureInTxHelper(
   owner: WorkerOwnerLike,
   sqlite: Database.Database,

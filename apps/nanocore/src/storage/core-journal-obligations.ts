@@ -31,6 +31,7 @@ import type {
 } from './core-write-ports.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import {
+  type CoreHostJournalWriters,
   commitRetirementInspectionSettlementInDb,
   createCoreHostObligationHooks,
   evaluateRetainedExactStopForIdleDelete,
@@ -279,17 +280,10 @@ export function applyCoreImageResultInDb(
 /** Single Core obligation hook factory used by every internal Core journal desired-object write (B-P1). */
 export function buildCoreHostObligationHooksForJournal(
   db: CoreDb,
-  callbacks: {
-    readonly settleIdleDelete: Parameters<
-      typeof createCoreHostObligationHooks
-    >[1]['settleIdleDelete'];
-    readonly writeInspectionStep: Parameters<
-      typeof createCoreHostObligationHooks
-    >[1]['writeInspectionStep'];
-    readonly settleInspectionResult: Parameters<
-      typeof createCoreHostObligationHooks
-    >[1]['settleInspectionResult'];
-  },
+  callbacks: Pick<
+    CoreHostJournalWriters,
+    'settleIdleDelete' | 'writeInspectionStep' | 'settleInspectionResult'
+  >,
   hooks: CoreJournalWorkerHooks,
   nanoHost?: NanoHostCoreReads
 ) {

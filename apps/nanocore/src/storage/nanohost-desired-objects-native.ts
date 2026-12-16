@@ -1413,7 +1413,8 @@ export function applyNanoHostDesiredObjectsMutation(
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   pinnedReady: DesiredAuthoritativeReadyContext | null,
-  observedAt: string
+  observedAt: string,
+  closingAttemptId: string | null = null
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   return withExactRowRefusal(() =>
@@ -1422,7 +1423,8 @@ export function applyNanoHostDesiredObjectsMutation(
       rawInput,
       obligationHooks,
       pinnedReady,
-      observedAt
+      observedAt,
+      closingAttemptId
     )
   );
 }
@@ -1432,7 +1434,8 @@ function applyNanoHostDesiredObjectsMutationInner(
   rawInput: ControlNanoHostDesiredObjectsInput,
   obligationHooks: HostDesiredSyncObligationHooks,
   rawPinnedReady: DesiredAuthoritativeReadyContext | null,
-  rawObservedAt: string
+  rawObservedAt: string,
+  closingAttemptId: string | null
 ): ControlNanoHostDesiredObjectsResult {
   const input = parseRawDesiredObjectsCommand(rawInput);
   const pinnedReady = parseAuthoritativeReadyPin(rawPinnedReady);
@@ -1611,15 +1614,22 @@ function applyNanoHostDesiredObjectsMutationInner(
     const reply = runDesiredTransaction(
       sqlite,
       state,
-      {
-        kind: 'withdraw',
-        objectId,
-        advanceRequestId: `withdraw-allocation:${input.createRequestId}`,
-        pinnedReady,
-        explicitObligation: null,
-        sandboxWithdrawPatch: null,
-        observedAt,
-      },
+      closingAttemptId !== null
+        ? {
+            kind: 'abort-allocation',
+            attemptId: closingAttemptId,
+            createRequestId: input.createRequestId,
+            observedAt,
+          }
+        : {
+            kind: 'withdraw',
+            objectId,
+            advanceRequestId: `withdraw-allocation:${input.createRequestId}`,
+            pinnedReady,
+            explicitObligation: null,
+            sandboxWithdrawPatch: null,
+            observedAt,
+          },
       obligationHooks,
       prep
     );
