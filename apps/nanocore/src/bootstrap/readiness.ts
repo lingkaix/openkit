@@ -56,6 +56,15 @@ export function scopeAdmissionFailures(dataRoot: string): readonly ScopeAdmissio
   return [...(scopeFailures.get(resolve(dataRoot))?.values() ?? [])];
 }
 
+/** Returns the current authority refusal for one scope by its exact key, ignoring index diagnostics. */
+export function scopeAuthorityFailure(
+  dataRoot: string,
+  scope: ScopeAdmissionFailure['scope'],
+  id: string
+): ScopeAdmissionFailure | undefined {
+  return scopeFailures.get(resolve(dataRoot))?.get(`${scope}:${id}:authority`);
+}
+
 /**
  * Removes only the exact recovery diagnosis after its owner validates the target.
  * The caller proves its current native freeze first; this leaf module never loads the native client.

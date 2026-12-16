@@ -15,7 +15,7 @@ import type { NanoHostTransportSessionAuthority } from './auth/nanohost-transpor
 import { createAutomationOperationImplementations } from './automation-operations.js';
 import {
   refuseScope,
-  scopeAdmissionFailures,
+  scopeAuthorityFailure,
   settleWorkspaceRecoveryScope,
 } from './bootstrap/readiness.js';
 import { createCallerOperationImplementations } from './caller-operation-implementations.js';
@@ -279,7 +279,7 @@ export function createOperationImplementations(dependencies: OperationInvocation
     },
     createWorkspaceRestoreOperationImplementations(dependencies, {
       refuseScope,
-      scopeAdmissionFailures,
+      scopeAuthorityFailure,
       settleWorkspaceRecoveryScope,
     }),
     createCallerOperationImplementations(dependencies),

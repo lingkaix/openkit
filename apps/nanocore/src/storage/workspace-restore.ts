@@ -1296,7 +1296,7 @@ export interface WorkspaceRecoveryScopePort<
     dataRoot: string,
     failure: { readonly scope: 'workspace'; readonly id: string; readonly check: 'recovery' }
   ): void;
-  scopeAdmissionFailures(dataRoot: string): readonly TFailure[];
+  scopeAuthorityFailure(dataRoot: string, scope: 'workspace', id: string): TFailure | undefined;
   settleWorkspaceRecoveryScope(input: {
     readonly dataRoot: string;
     readonly failure: TFailure;
@@ -1351,19 +1351,16 @@ async function abandonLiveWorkspaceCapture<
     refuseRecovery('recovery-required');
 
   const client = getControlStoreWorkerClient();
-  const authorityFailures = owned.recoveryScope
-    ? owned.recoveryScope
-        .scopeAdmissionFailures(dataRoot)
-        .filter(
-          (row) => row.scope === 'workspace' && row.id === workspaceId && row.check !== 'index'
-        )
-    : [];
+  const recoveryFailure = owned.recoveryScope?.scopeAuthorityFailure(
+    dataRoot,
+    'workspace',
+    workspaceId
+  );
   if (
-    authorityFailures.length > 1 ||
-    authorityFailures.some((row) => row.check !== 'recovery' || row.stage !== undefined)
+    recoveryFailure !== undefined &&
+    (recoveryFailure.check !== 'recovery' || recoveryFailure.stage !== undefined)
   )
     refuseRecovery('recovery-required');
-  const recoveryFailure = authorityFailures[0];
   const wasClosed = client.isWorkspaceMutationClosed(dataRoot, workspaceId);
   const requiresReadmission = wasClosed || recoveryFailure !== undefined;
 
@@ -1458,15 +1455,15 @@ async function abandonLiveWorkspaceCapture<
       assertCurrent();
 
       if (requiresReadmission) {
-        const currentFailures = owned
-          .recoveryScope!.scopeAdmissionFailures(dataRoot)
-          .filter(
-            (row) => row.scope === 'workspace' && row.id === workspaceId && row.check !== 'index'
-          );
+        const currentFailure = owned.recoveryScope!.scopeAuthorityFailure(
+          dataRoot,
+          'workspace',
+          workspaceId
+        );
         if (
-          currentFailures.length > 1 ||
-          currentFailures.some((row) => row.check !== 'recovery' || row.stage !== undefined) ||
-          (recoveryFailure !== undefined && currentFailures[0] !== recoveryFailure)
+          currentFailure !== recoveryFailure ||
+          (currentFailure !== undefined &&
+            (currentFailure.check !== 'recovery' || currentFailure.stage !== undefined))
         )
           refuseRecovery('recovery-required');
       }
@@ -1498,6 +1495,12 @@ async function abandonLiveWorkspaceCapture<
       )
         refuseRecovery('recovery-required');
       assertCurrent();
+      if (
+        owned.recoveryScope &&
+        owned.recoveryScope.scopeAuthorityFailure(dataRoot, 'workspace', workspaceId) !==
+          recoveryFailure
+      )
+        refuseRecovery('recovery-required');
 
       if (owned.store && (requiresReadmission || owned.runtimeConfigManager)) {
         owned.store.settleRecoveredWorkspacePublication(workspaceId, freeze);

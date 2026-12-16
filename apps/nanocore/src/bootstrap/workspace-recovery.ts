@@ -3,18 +3,25 @@ import { dirname, join } from 'node:path';
 import { isEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { syncCanonicalDirectory } from '@openkit/storage';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { workspaceRecoveryCandidateDigest } from '../storage/data-root-backup.js';
-import type { CoreDb } from '../storage/db.js';
+import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { bindWorkspaceSqlite, openWorkspaceReadDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { abandonCapture, inspectCapture } from '../storage/workspace-capture-protection.js';
 import {
+  isUnresolvedRecoveryExecution,
   listRecoveryExecutions,
   openRecoveryDatabase,
   type RecoveryExecution,
   readFinishedDeletedWorkspaceRecovery,
+  readRecoveryExecution,
 } from '../storage/workspace-recovery-journal.js';
-import { listAllWorkspaceDeletionRequests } from '../workspace-deletion-request.js';
+import {
+  hasActiveWorkspaceDeletionRequest,
+  listAllWorkspaceDeletionRequests,
+} from '../workspace-deletion-request.js';
 import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
 import { isScopeAdmitted, refuseScope, scopeAdmissionFailures } from './readiness.js';
 
@@ -23,7 +30,8 @@ function captureSealIsAbsent(
   dataRoot: string,
   workspaceId: string,
   captureId: string,
-  synchronizeAbsence = false
+  synchronizeAbsence = false,
+  options?: { readonly refuseOnSyncFailure?: boolean }
 ) {
   const absent = (parent: string) => {
     if (synchronizeAbsence) {
@@ -31,7 +39,9 @@ function captureSealIsAbsent(
         syncCanonicalDirectory(parent);
       } catch {
         // Unproved absence stays pending so the normal census retains its exact retry origin.
-        refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
+        if (options?.refuseOnSyncFailure ?? true) {
+          refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
+        }
         return false;
       }
     }
@@ -114,13 +124,7 @@ export function restoreWorkspaceRecoveryAdmission(core: CoreDb): void {
       refuseScope(core.dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
     }
   }
-  const unresolved = rows.filter(
-    (row) =>
-      row.state === 'prepared' ||
-      (row.admission_id.startsWith('wsbak_') && row.state === 'finished') ||
-      (row.state === 'abandoned' &&
-        ['moved-out', 'quarantined'].includes(row.proof.result.disposition))
-  );
+  const unresolved = rows.filter(isUnresolvedRecoveryExecution);
   for (const row of unresolved)
     refuseScope(core.dataRoot, { scope: 'workspace', id: row.workspace_id, check: 'recovery' });
   const captureOrigins = new Map<string, string>();
@@ -277,5 +281,155 @@ export function restoreWorkspaceRecoveryAdmission(core: CoreDb): void {
         failure.id,
         failure.check === 'retired' ? 'ordinary' : 'capture'
       );
+  }
+}
+
+/**
+ * Evaluates all history-sized live capture-abandon preconditions off Main using the owners'
+ * single predicates (shared with boot) and returns only a bounded verdict.
+ */
+export function evaluateLiveWorkspaceCaptureAbandonState(
+  core: CoreDb,
+  workspaceId: string,
+  captureId: string,
+  withWorkspace: <T>(inspect: (wsDb: WorkspaceDb) => T) =>
+    | {
+        readonly ok: true;
+        readonly workspaceRevision: number;
+        readonly workspace: { readonly id: string; readonly createdAt: string };
+        readonly value: T;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: 'recovery-required' | 'workspace-unavailable' | 'workspace-moved-out';
+      }
+):
+  | {
+      readonly ok: true;
+      readonly workspaceRevision: number;
+      readonly workspace: { readonly id: string; readonly createdAt: string };
+      readonly capture: {
+        readonly captureId: string;
+        readonly state: 'active' | 'abandoned';
+        readonly origin: 'manual' | 'automatic';
+      };
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | 'recovery-required'
+        | 'request-conflict'
+        | 'workspace-unavailable'
+        | 'workspace-moved-out';
+    } {
+  try {
+    const coreDrizzle = drizzle(core.sqlite);
+    const exactRecovery = coreDrizzle.get<{ found: number }>(sql`
+      SELECT 1 AS found
+      FROM control_execution_steps s
+      JOIN control_executions e ON e.id = s.execution_id
+      WHERE (e.definition_version GLOB 'core-workspace-recovery/*'
+        OR json_extract(s.control_json, '$.definitionVersion') GLOB 'core-workspace-recovery/*')
+        AND json_extract(s.invocation_json, '$.carriage.requestId') = ${captureId}
+      LIMIT 1
+    `);
+    if (exactRecovery) return { ok: false, reason: 'recovery-required' };
+
+    // LEFT JOIN keeps zero-step recovery roots (for example core-workspace-recovery/v2 without steps)
+    // visible as a null id so unsupported recovery definitions always fail closed.
+    const scopedRecoveryIds = coreDrizzle.all<{ id: unknown }>(sql`
+      SELECT DISTINCT json_extract(s.invocation_json, '$.carriage.requestId') AS id
+      FROM control_executions e
+      LEFT JOIN control_execution_steps s ON s.execution_id = e.id
+      WHERE (e.definition_version GLOB 'core-workspace-recovery/*'
+        OR json_extract(s.control_json, '$.definitionVersion') GLOB 'core-workspace-recovery/*')
+        AND e.work_id = ${workspaceId}
+    `);
+    for (const row of scopedRecoveryIds) {
+      if (typeof row.id !== 'string' || row.id.length === 0) {
+        return { ok: false, reason: 'recovery-required' };
+      }
+      const execution = readRecoveryExecution(core, row.id);
+      if (
+        !execution ||
+        execution.admission_id === captureId ||
+        execution.workspace_id !== workspaceId ||
+        isUnresolvedRecoveryExecution(execution)
+      ) {
+        return { ok: false, reason: 'recovery-required' };
+      }
+    }
+
+    const inspected = withWorkspace((wsDb) => {
+      const wsDrizzle = drizzle(wsDb.sqlite);
+      const table = wsDrizzle.get<{ found: number }>(sql`
+        SELECT 1 AS found
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'workspace_capture_records'
+      `);
+      if (!table) return { ok: false as const, reason: 'recovery-required' as const };
+      const rows = wsDrizzle.all<{ captureId: unknown }>(sql`
+        SELECT capture_id AS captureId
+        FROM workspace_capture_records
+        WHERE capture_id = ${captureId} OR state IS NOT 'finished'
+      `);
+      let target:
+        | {
+            readonly captureId: string;
+            readonly state: 'active' | 'abandoned';
+            readonly origin: 'manual' | 'automatic';
+          }
+        | undefined;
+      const otherAbandonedCaptureIds: string[] = [];
+      for (const row of rows) {
+        if (typeof row.captureId !== 'string' || row.captureId.trim().length === 0) {
+          return { ok: false as const, reason: 'recovery-required' as const };
+        }
+        const record = inspectCapture(wsDb, workspaceId, row.captureId);
+        if (!record) return { ok: false as const, reason: 'recovery-required' as const };
+        if (record.captureId === captureId) {
+          if (target) return { ok: false as const, reason: 'recovery-required' as const };
+          if (record.state === 'finished') {
+            return { ok: false as const, reason: 'request-conflict' as const };
+          }
+          target = {
+            captureId: record.captureId,
+            state: record.state,
+            origin: record.origin,
+          };
+        } else if (record.state === 'active') {
+          return { ok: false as const, reason: 'recovery-required' as const };
+        } else if (record.state === 'abandoned') {
+          otherAbandonedCaptureIds.push(record.captureId);
+        } else {
+          return { ok: false as const, reason: 'recovery-required' as const };
+        }
+      }
+      if (!target) return { ok: false as const, reason: 'recovery-required' as const };
+      return { ok: true as const, target, otherAbandonedCaptureIds };
+    });
+    if (!inspected.ok) return inspected;
+    if (!inspected.value.ok) return inspected.value;
+
+    for (const id of [captureId, ...inspected.value.otherAbandonedCaptureIds]) {
+      if (
+        !captureSealIsAbsent(core.dataRoot, workspaceId, id, true, { refuseOnSyncFailure: false })
+      ) {
+        return { ok: false, reason: 'recovery-required' };
+      }
+    }
+
+    if (hasActiveWorkspaceDeletionRequest(core.dataRoot, workspaceId)) {
+      return { ok: false, reason: 'recovery-required' };
+    }
+
+    return {
+      ok: true,
+      workspaceRevision: inspected.workspaceRevision,
+      workspace: inspected.workspace,
+      capture: inspected.value.target,
+    };
+  } catch {
+    return { ok: false, reason: 'recovery-required' };
   }
 }

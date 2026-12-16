@@ -129,19 +129,35 @@ export function isTerminalWorkspaceDeletionRequest(
   return record.phase === 'blocked' || record.phase === 'cleaned';
 }
 
-/** Reads every strict deletion request for one Workspace in request-id order. */
+/** Reads strict deletion requests for one Workspace; optional early exit skips sorting for existence checks. */
 export function listWorkspaceDeletionRequests(
   dataRoot: string,
-  workspaceId: string
+  workspaceId: string,
+  options?: { readonly stopOnNonTerminal?: boolean }
 ): WorkspaceDeletionRequestRecord[] {
   const workspaceRoot = workspaceDeletionWorkspaceRoot(dataRoot, workspaceId);
   if (!existsSync(workspaceRoot)) {
     return [];
   }
   assertCanonicalDirectory(workspaceRoot);
-  return readdirSync(workspaceRoot)
+  const entries = readdirSync(workspaceRoot);
+  if (options?.stopOnNonTerminal) {
+    for (const requestId of entries) {
+      const record = readWorkspaceDeletionRequest(dataRoot, workspaceId, requestId);
+      if (!isTerminalWorkspaceDeletionRequest(record)) return [record];
+    }
+    return [];
+  }
+  return entries
     .sort()
     .map((requestId) => readWorkspaceDeletionRequest(dataRoot, workspaceId, requestId));
+}
+
+/** Returns whether any non-terminal Workspace deletion request exists, failing closed on corrupt records. */
+export function hasActiveWorkspaceDeletionRequest(dataRoot: string, workspaceId: string): boolean {
+  return (
+    listWorkspaceDeletionRequests(dataRoot, workspaceId, { stopOnNonTerminal: true }).length > 0
+  );
 }
 
 /** Reads every strict deletion request across Workspaces in durable path order. */

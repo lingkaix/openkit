@@ -1774,6 +1774,11 @@
             "beginWorkspaceInitialization",
             "quickChatWorkspaceIdForUser"
           ]
+        },
+        {
+          "id": "P165",
+          "path": "apps/nanocore/src/bootstrap/workspace-recovery.ts",
+          "exports": ["evaluateLiveWorkspaceCaptureAbandonState"]
         }
       ]
     },
@@ -2927,6 +2932,12 @@
       "to": "Workspace",
       "importers": ["apps/nanocore/src/storage/core-write-entry.ts"],
       "targets": ["apps/nanocore/src/storage/workspace-file-records.ts"]
+    },
+    {
+      "from": "Database",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/storage/core-write-c2a-read-worker.ts"],
+      "targets": ["apps/nanocore/src/bootstrap/workspace-recovery.ts"]
     },
     {
       "from": "Entry",

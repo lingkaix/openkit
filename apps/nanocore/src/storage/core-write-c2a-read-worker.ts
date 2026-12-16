@@ -3,12 +3,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
 import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   registerWorkspaceMembershipReader,
   workspaceMemberReadColumns,
 } from '../auth/workspace-membership-context.js';
+import { evaluateLiveWorkspaceCaptureAbandonState } from '../bootstrap/workspace-recovery.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import {
   getAttentionForRecipientInDb,
@@ -900,6 +901,135 @@ function executeSnapshot(
           readerGeneration,
           value: releaseSteps(db, params),
         };
+      }
+    );
+  }
+  if (request.queryName === 'core.workspace-capture-abandon-state') {
+    const params =
+      request.params as CoreWriteReadQueryMap['core.workspace-capture-abandon-state']['params'];
+    if (
+      !opening.dataRoot ||
+      opening.path !== coreDbPath(opening.dataRoot) ||
+      typeof params?.workspaceId !== 'string' ||
+      params.workspaceId.length === 0 ||
+      typeof params?.captureId !== 'string' ||
+      params.captureId.length === 0
+    ) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid capture abandon Core snapshot binding.',
+      };
+    }
+    const root = opening.dataRoot;
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const reply = (
+          value: CoreWriteReadQueryMap['core.workspace-capture-abandon-state']['result']
+        ) => ({
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value,
+        });
+        const coreDrizzle = drizzle(sqlite);
+        const registry = coreDrizzle.get<{
+          status: string;
+          revision: number;
+          ownerUserId: string;
+          lifecycleState: string;
+          generation: number | null;
+        }>(sql`
+          SELECT status, revision, owner_user_id AS ownerUserId,
+                 lifecycle_state AS lifecycleState, active_db_generation AS generation
+          FROM workspace_registry
+          WHERE workspace_id = ${params.workspaceId}
+        `);
+        if (
+          !registry ||
+          registry.status !== 'active' ||
+          (registry.lifecycleState !== 'active' &&
+            registry.lifecycleState !== 'archiving' &&
+            registry.lifecycleState !== 'archived') ||
+          registry.generation === null ||
+          !Number.isSafeInteger(registry.generation) ||
+          registry.generation <= 0 ||
+          !Number.isSafeInteger(registry.revision) ||
+          registry.revision < 0 ||
+          typeof registry.ownerUserId !== 'string' ||
+          registry.ownerUserId.length === 0
+        ) {
+          return reply({ ok: false, reason: 'recovery-required' });
+        }
+
+        const generationPath = workspaceGenerationPath(
+          join(root, 'workspaces', params.workspaceId),
+          params.workspaceId,
+          registry.generation
+        );
+        const verdict = evaluateLiveWorkspaceCaptureAbandonState(
+          bindCoreSqlite(sqlite, root),
+          params.workspaceId,
+          params.captureId,
+          (inspect) => {
+            let wsReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+            try {
+              wsReader = openControlStoreProductReadHandle(generationPath, {
+                kind: 'workspace',
+                workspaceId: params.workspaceId,
+              });
+              const workspaceRow = readProduct(
+                wsReader.sqlite,
+                { kind: 'workspace', workspaceId: params.workspaceId },
+                'workspace',
+                params.workspaceId
+              );
+              if (!workspaceRow) return { ok: false, reason: 'workspace-unavailable' };
+              if (workspaceRow.record.movedOut !== undefined)
+                return { ok: false, reason: 'workspace-moved-out' };
+              const workspaceIdField = workspaceRow.record.id;
+              const workspaceCreatedAt = workspaceRow.record.createdAt;
+              if (
+                workspaceIdField !== params.workspaceId ||
+                typeof workspaceCreatedAt !== 'string' ||
+                workspaceCreatedAt.length === 0 ||
+                !Number.isSafeInteger(workspaceRow.revision) ||
+                workspaceRow.revision < 0
+              ) {
+                return { ok: false, reason: 'recovery-required' };
+              }
+              return {
+                ok: true,
+                workspaceRevision: workspaceRow.revision,
+                workspace: {
+                  id: workspaceIdField,
+                  createdAt: workspaceCreatedAt,
+                },
+                value: inspect(bindWorkspaceSqlite(wsReader.sqlite, root, params.workspaceId)),
+              };
+            } catch {
+              return { ok: false, reason: 'recovery-required' };
+            } finally {
+              wsReader?.close();
+            }
+          }
+        );
+        if (!verdict.ok) return reply(verdict);
+        return reply({
+          ok: true,
+          registry: {
+            status: registry.status,
+            revision: registry.revision,
+            ownerUserId: registry.ownerUserId,
+            lifecycle: registry.lifecycleState,
+            generation: registry.generation,
+          },
+          workspaceRevision: verdict.workspaceRevision,
+          workspace: verdict.workspace,
+          capture: verdict.capture,
+        });
       }
     );
   }

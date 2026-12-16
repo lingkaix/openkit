@@ -96,7 +96,7 @@ export interface RecoveryExecution {
 }
 
 /** Single unresolved-owner predicate shared across boot rejoin, offline recovery, and live abandon. */
-function isUnresolvedRecoveryExecution(row: RecoveryExecution): boolean {
+export function isUnresolvedRecoveryExecution(row: RecoveryExecution): boolean {
   return (
     row.state === 'prepared' ||
     (row.admission_id.startsWith('wsbak_') && row.state === 'finished') ||
