@@ -26,6 +26,9 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 HELPER_PATH = Path(__file__).with_name("app-update-helper.py")
 REPO_ROOT = HELPER_PATH.resolve().parents[2]
+HOST_ENV = dict(os.environ)
+NODE_BIN = shutil.which("node") or "node"
+PNPM_BIN = shutil.which("pnpm") or "pnpm"
 COMMIT = "a" * 40
 PREV_COMMIT = "c" * 40
 HOST_OUTPUT_SCHEMA_PARSE = """
@@ -806,8 +809,9 @@ def _ensure_fresh_app_api_schemas() -> None:
     if _SCHEMA_BUILT:
         return
     completed = subprocess.run(
-        ["pnpm", "--filter", "@openkit/app-api-schemas...", "build"],
+        [PNPM_BIN, "--filter", "@openkit/app-api-schemas...", "build"],
         cwd=str(REPO_ROOT),
+        env=HOST_ENV,
         capture_output=True,
         text=True,
         check=False,
@@ -836,9 +840,10 @@ def assert_operation_contract(url: str, request_body: Any, response_body: Any) -
         return
     _ensure_fresh_app_api_schemas()
     completed = subprocess.run(
-        ["node", "--input-type=module", "-e", OPERATION_CONTRACT_PARSE],
+        [NODE_BIN, "--input-type=module", "-e", OPERATION_CONTRACT_PARSE],
         input=json.dumps(payload),
         cwd=str(REPO_ROOT),
+        env=HOST_ENV,
         capture_output=True,
         text=True,
         check=False,
@@ -853,9 +858,10 @@ def assert_closed_host_output(module, body: dict) -> None:
         raise AssertionError("host output leaked a raw secret shape")
     _ensure_fresh_app_api_schemas()
     completed = subprocess.run(
-        ["node", "--input-type=module", "-e", HOST_OUTPUT_SCHEMA_PARSE],
+        [NODE_BIN, "--input-type=module", "-e", HOST_OUTPUT_SCHEMA_PARSE],
         input=json.dumps(body),
         cwd=str(REPO_ROOT),
+        env=HOST_ENV,
         capture_output=True,
         text=True,
         check=False,
