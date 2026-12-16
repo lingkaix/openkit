@@ -426,6 +426,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -444,7 +445,6 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const delId = 'b'.repeat(64);
       const attemptId = 'attempt_01950000-0000-7000-8000-000000000302';
       const spec = makeSandboxSpec(s1, delId, attemptId);
-      await exchange.admitSandboxObject({ spec });
       // The idle-delete step is open before the mark-zero withdrawal, so that withdrawal can settle it.
       await writeOpenCoreIdleDeleteIntent(coreDb, {
         physicalEpoch: TEST_EPOCH,
@@ -455,6 +455,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         attemptId,
         sandboxBindingRef: spec.sandboxBindingRef,
       });
+      finishSandboxAttempt(coreDb, attemptId, {
+        packageSnapshotId: spec.packageSnapshotId,
+        sandboxBindingRef: spec.sandboxBindingRef,
+      });
+      await exchange.admitSandboxObject({ spec });
       // Withdraw WITHOUT setting idleDeleteReceiptRequired in settlementMeta (R5 A5 #2 + A6).
       await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
@@ -466,8 +471,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         'cancelled'
       );
 
-      // never_started does not fail the exchange, does not Forget again, and renews once.
-      const forgedNeverStarted = HostObjectInventorySchema.parse({
+      // Sync 1: Emit revBefore (want=forget) so appliedRevision=revBefore is within the Epoch sent bound (B-R3).
+      // Sending Forget for a mark-0 object keeps everContacted=false and stamps forgetSentRevision.
+      const emitForget = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
           physicalEpoch: TEST_EPOCH,
@@ -475,6 +481,30 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           receiptStoreId: TEST_STORE,
         },
         seq: 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      const emittedForget = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(emitForget), 'utf8')
+      );
+      expect(emittedForget.revision).toBe(revBefore);
+      expect(leaseRenewals).toBe(1);
+      const beforeLate = readU3DesiredObject(coreDb, targetId, s1);
+      expect(beforeLate?.everContacted).toBe(false);
+      expect(beforeLate?.want).toBe('forget');
+
+      // Sync 2: Late never_started on a Forget row does not fail the exchange, leaves the whole Forget row
+      // completely unchanged (SUP-MAIN-RED-HDO-P-1216 / W1 7799200a3), and renews once.
+      const forgedNeverStarted = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [{ id: s1, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
@@ -484,20 +514,18 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         Buffer.from(JSON.stringify(forgedNeverStarted), 'utf8')
       );
       expect(refused.revision).toBe(revBefore);
-      // B-P2 preserves the cancellation even when the Host sends a late non-proof.
       const afterRefusal = readU3DesiredObject(coreDb, targetId, s1);
-      expect(afterRefusal?.settlementMeta?.refusedEvidence).toMatchObject([
-        { seq: 1, reason: expect.any(String) },
-      ]);
-      expect(afterRefusal?.lastStatus).toEqual(withdrawn?.lastStatus);
+      expect(afterRefusal).toEqual(beforeLate);
+      expect(afterRefusal?.settlementMeta).toEqual(beforeLate?.settlementMeta);
+      expect(afterRefusal?.lastStatus).toEqual(beforeLate?.lastStatus);
       expect(afterRefusal?.want).toBe('forget');
       expect(readU3ExecutionStepState(coreDb, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
         'cancelled'
       );
       expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
-      // S6: the object was never emitted, so this late exact_stop is decided from retained evidence.
+      // S6: the object was never emitted as Run, so this late exact_stop leaves the Forget row untouched.
       // It must not consume a receipt on the step the withdrawal already cancelled, or bump the revision.
       const lateExactStop = HostObjectInventorySchema.parse({
         schemaVersion: 1,
@@ -506,7 +534,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 2,
+        seq: 3,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -530,11 +558,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         Buffer.from(JSON.stringify(lateExactStop), 'utf8')
       );
       expect(decided.revision).toBe(revBefore);
-      expect(readU3DesiredObject(coreDb, targetId, s1)?.want).toBe('forget');
+      expect(readU3DesiredObject(coreDb, targetId, s1)).toEqual(beforeLate);
       expect(readU3ExecutionStepState(coreDb, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
         'cancelled'
       );
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(3);
       const originalStep = readExecutionJournalInvocation(coreDb, {
         execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${delId}` },
         stepId: `effect:${delId}`,
@@ -789,6 +817,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -862,7 +891,32 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
 
-      // Forged storageRef in inspect result MUST reject atomically with zero trace and zero H1 renewal.
+      // Sync 1: Emit revBefore (want=run) so appliedRevision=revBefore is within the Epoch sent bound (B-R3).
+      await exchange.exchange(
+        conn,
+        Buffer.from(
+          JSON.stringify(
+            HostObjectInventorySchema.parse({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: runtimeTarget.connectionGeneration,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 1,
+              appliedRevision: 0,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [],
+            })
+          ),
+          'utf8'
+        )
+      );
+      expect(leaseRenewals).toBe(1);
+
+      // Sync 2: SUP-W1-B-SIBLING-ISOLATION-1215 / SUP-MAIN-RED-HDO-P-1216: mismatched storageRef is a
+      // per-object non-proof; exchange resolves, inspection obligation stays open with zero receipt and
+      // unchanged desired revision, per-object refusedEvidence is recorded, and healthy Sync renews H1.
       const forgedInspect = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -870,7 +924,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 1,
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -893,18 +947,32 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           },
         ],
       });
-      await expect(
-        exchange.exchange(conn, Buffer.from(JSON.stringify(forgedInspect), 'utf8'))
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-      expect(readU3DesiredObject(coreDb, targetId, requestId)?.want).toBe('run');
-      expect(readU3DesiredObject(coreDb, targetId, requestId)?.lastStatus).toBeNull();
+      const refused = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(forgedInspect), 'utf8')
+      );
+      expect(refused.revision).toBe(revBefore);
+      expect(refused.objects).toEqual([expect.objectContaining({ id: requestId, want: 'run' })]);
+      const afterWrongRef = readU3DesiredObject(coreDb, targetId, requestId);
+      expect(afterWrongRef?.want).toBe('run');
+      expect(afterWrongRef?.lastStatus).toBeNull();
+      expect(afterWrongRef?.settledAt).toBeNull();
+      expect(afterWrongRef?.settlementMeta?.refusedEvidence).toEqual([
+        {
+          seq: 2,
+          epoch: TEST_EPOCH,
+          reason: `Storage inspect ${requestId} result names storageRef wst_wrong_ref, not the requested ${storageRef}.`,
+        },
+      ]);
+      expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore);
       expect(readExecutionJournalRoot(coreDb, ref.execution).phase).toBe('open');
-      expect(leaseRenewals).toBe(0);
+      expect(readExecutionJournalLinkedInspections(coreDb, ref)).toHaveLength(0);
+      expect(leaseRenewals).toBe(2);
 
       const workerClient = getControlStoreWorkerClient();
       const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
 
-      // Valid inspect result settles Core retirement inspection receipt + advances want->forget + bumps rev ONCE.
+      // Sync 3: Valid inspect result settles Core retirement inspection receipt + advances want->forget + bumps rev ONCE.
       const validInspect = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -912,7 +980,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 1,
+        seq: 3,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -948,7 +1016,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(txCalls).toHaveLength(1);
       expect(readExecutionJournalRoot(coreDb, ref.execution).phase).toBe('closed');
       expect(readExecutionJournalLinkedInspections(coreDb, ref)).toHaveLength(1);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(3);
     } finally {
       closeTestCoreDb(coreDb);
     }
@@ -1380,6 +1448,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
         nativeStorage,
       };
+      admitReadyConnection(nativeStorage, readiness);
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
@@ -1400,10 +1469,39 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       })) as unknown as Parameters<typeof exchange.registerStatusConsumer>[1]);
 
       const s1 = 'sbxi_01950000-0000-7000-8000-000000000304';
-      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, '9'.repeat(64)) });
+      const { attemptId } = await openSandboxAttempt(coreDb, {
+        packageSnapshotId: 'pkg_u3',
+        sandboxBindingRef: `bind-${s1}`,
+      });
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(s1, '9'.repeat(64), attemptId) });
       const revBefore = readU3DesiredSet(coreDb, targetId).revision;
 
-      // Reporting absent while want is still 'run' is rejected atomically.
+      // Sync 1: Emit revBefore (want=run) so appliedRevision=revBefore is within the Epoch sent bound (B-R3).
+      await exchange.exchange(
+        conn,
+        Buffer.from(
+          JSON.stringify(
+            HostObjectInventorySchema.parse({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: runtimeTarget.connectionGeneration,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 1,
+              appliedRevision: 0,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [],
+            })
+          ),
+          'utf8'
+        )
+      );
+      expect(leaseRenewals).toBe(1);
+
+      // Sync 2: SUP-W1-B-SIBLING-ISOLATION-1215 / SUP-MAIN-RED-HDO-P-1216: reporting absent while want is
+      // still 'run' is a per-object non-proof; exchange resolves, nothing is discharged (want stays 'run',
+      // settledAt null, revision unchanged), per-object refusedEvidence is recorded, and healthy Sync renews H1.
       const prematureAbsent = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -1411,18 +1509,32 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 1,
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [{ id: s1, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
       });
-      await expect(
-        exchange.exchange(conn, Buffer.from(JSON.stringify(prematureAbsent), 'utf8'))
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-      expect(readU3DesiredObject(coreDb, targetId, s1)?.want).toBe('run');
-      expect(leaseRenewals).toBe(0);
+      const refused = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(prematureAbsent), 'utf8')
+      );
+      expect(refused.revision).toBe(revBefore);
+      expect(refused.objects).toEqual([expect.objectContaining({ id: s1, want: 'run' })]);
+      const afterPremature = readU3DesiredObject(coreDb, targetId, s1);
+      expect(afterPremature?.want).toBe('run');
+      expect(afterPremature?.lastStatus).toBeNull();
+      expect(afterPremature?.settledAt).toBeNull();
+      expect(afterPremature?.settlementMeta?.refusedEvidence).toEqual([
+        {
+          seq: 2,
+          epoch: TEST_EPOCH,
+          reason: `Host reported absent for ${s1} while its want is run.`,
+        },
+      ]);
+      expect(readU3DesiredSet(coreDb, targetId).revision).toBe(revBefore);
+      expect(leaseRenewals).toBe(2);
 
-      // Running sandbox stays want='run' despite rogue consumer returning markSettledAndForget.
+      // Sync 3: Running sandbox stays want='run' despite rogue consumer returning markSettledAndForget.
       const runningSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -1430,7 +1542,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
-        seq: 1,
+        seq: 3,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -1449,7 +1561,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       expect(desired.objects[0]).toMatchObject({ id: s1, want: 'run' });
       expect(readU3DesiredObject(coreDb, targetId, s1)?.settledAt).toBeNull();
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(3);
 
       // Internal discharge schema kind is rejected by ControlNanoHostDesiredObjectsInputSchema.
       expect(
@@ -1461,6 +1573,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         }).success
       ).toBe(false);
     } finally {
+      await disposeTestStore(dir);
       closeTestCoreDb(coreDb);
     }
   });
