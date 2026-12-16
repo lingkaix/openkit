@@ -1296,7 +1296,8 @@ export type WorkspaceRecoveryFreezeOrigin =
 
 /** Source recovery binds only canonical bytes; target recovery also binds its owned candidate. */
 interface CaptureClosure {
-  owner: WorkspaceFrozenAdmission | null;
+  // Acquisition owns the mutation fence. Only a successful inspection grants a freeze token.
+  owner: 'acquiring' | WorkspaceFrozenAdmission | null;
   preparing?: true;
   origin?: WorkspaceRecoveryFreezeOrigin;
   recovery?: ReadonlyMap<object, ControlRecoveryNativeBinding>;
@@ -1571,15 +1572,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const owner = this.#workspaceMutations(dataRoot);
     const state = this.#workspaceGate(owner, workspaceId);
     if (this.#isScopeClosed(owner, workspaceId) || state.admitted !== 0) return { status: 'busy' };
-    const closure: CaptureClosure = { owner: null };
+    const closure: CaptureClosure = { owner: 'acquiring' };
     state.captureClosed = closure;
     const blockers = await freezeBlockers(readBlockers);
-    if (blockers.length !== 0) {
+    if (
+      blockers.length ||
+      state.captureClosed !== closure ||
+      state.closed ||
+      state.admitted !== 0
+    ) {
       if (state.captureClosed === closure) state.captureClosed = null;
-      return { status: 'blocked', blockers };
+      return blockers.length ? { status: 'blocked', blockers } : { status: 'busy' };
     }
-    if (state.captureClosed !== closure || state.closed || state.admitted !== 0)
-      return { status: 'busy' };
     return this.#ownFreeze(owner, workspaceId, state, closure);
   }
 
@@ -1593,7 +1597,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const owner = this.#workspaceMutations(dataRoot);
     const state = this.#workspaceGate(owner, workspaceId);
     if (this.#isScopeClosed(owner, workspaceId)) return { status: 'busy' };
-    const closure: CaptureClosure = { owner: null, preparing: true };
+    const closure: CaptureClosure = { owner: 'acquiring', preparing: true };
     state.captureClosed = closure;
     const drain = async () => {
       while (state.admitted !== 0) await new Promise<void>((resolve) => state.waiters.add(resolve));
@@ -1609,6 +1613,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     } catch {
       // Unknown physical stop must not reopen admission. All original prepare calls are joined.
       delete closure.preparing;
+      closure.owner = null;
       return {
         status: 'blocked',
         blockers: [{ kind: 'unavailable', reason: 'unavailable', actions: [] }],
@@ -1620,12 +1625,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }
     delete closure.preparing;
     const blockers = await freezeBlockers(readBlockers);
-    if (blockers.length) {
+    if (
+      blockers.length ||
+      state.captureClosed !== closure ||
+      state.closed ||
+      state.admitted !== 0
+    ) {
       if (state.captureClosed === closure) state.captureClosed = null;
-      return { status: 'blocked', blockers };
+      return blockers.length ? { status: 'blocked', blockers } : { status: 'busy' };
     }
-    if (state.captureClosed !== closure || state.closed || state.admitted !== 0)
-      return { status: 'busy' };
     return this.#ownFreeze(owner, workspaceId, state, closure);
   }
 
@@ -1698,6 +1706,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (
       'admissionId' in origin &&
       current?.owner &&
+      current.owner !== 'acquiring' &&
       !state.closed &&
       (!current.origin || isDeepStrictEqual(current.origin, origin))
     ) {
@@ -1741,7 +1750,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     owner: WorkspaceFrozenAdmission
   ): boolean {
     const state = this.#workspaceMutations(dataRoot).gates.get(workspaceId);
-    return !!state && !state.closed && state.captureClosed?.owner === owner;
+    const current = state?.captureClosed?.owner;
+    return !state?.closed && current != null && current !== 'acquiring' && current === owner;
   }
 
   /** A resumed owner must match its retained origin; a fresh freeze has no predecessor origin. */
@@ -1938,10 +1948,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     );
   }
 
-  /** A live capture owner can release its fence; retained recovery and deletion closures cannot. */
-  public isWorkspaceCaptureActive(dataRoot: string, workspaceId: string): boolean {
+  /** Mutation retries include acquisition. App reads join only a granted capture. */
+  public isWorkspaceCaptureActive(
+    dataRoot: string,
+    workspaceId: string,
+    purpose: 'mutation' | 'capture-read' = 'mutation'
+  ): boolean {
     const state = this.#workspaceMutations(dataRoot).gates.get(workspaceId);
-    return !!state && !state.closed && state.captureClosed?.owner != null;
+    const owner = state?.captureClosed?.owner;
+    return !state?.closed && owner != null && (purpose === 'mutation' || owner !== 'acquiring');
   }
 
   /**
@@ -2786,7 +2801,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         capture.root.retirement ||
         this.#entry.isOpeningHostFailed(capture.root) ||
         !dataRoot ||
-        !this.isWorkspaceCaptureActive(dataRoot, capture.workspaceId) ||
+        !this.isWorkspaceCaptureActive(dataRoot, capture.workspaceId, 'capture-read') ||
         command.operation !== 'open' ||
         command.create !== false ||
         command.initialize !== undefined ||
@@ -3164,7 +3179,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       }
       const parent = this.#openings.get(`workspace:${workspaceDbPath(dataRoot, workspaceId)}`);
       const capture = parent?.captureReads;
-      if (!this.isWorkspaceCaptureActive(dataRoot, workspaceId)) {
+      if (!this.isWorkspaceCaptureActive(dataRoot, workspaceId, 'capture-read')) {
         await this.#openFrozen(command);
         await this.#assertExistingAppReadReadyAsync(dataRoot, workspaceId, appId);
         return;
