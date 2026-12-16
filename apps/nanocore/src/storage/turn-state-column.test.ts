@@ -2,13 +2,18 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { projectTurnStatus, TurnStateSchema } from './retained-work-metadata-v1.js';
 import { controlThreads, controlTurns, controlWorkspaces } from './schema/work-product.js';
 import {
   admitTurnWithThreadBindingInTransaction,
   transitionTurnLifecycleInTransaction,
 } from './work-lifecycle-native.js';
+
+vi.mock('node:worker_threads', async (load) => ({
+  ...(await load<typeof import('node:worker_threads')>()),
+  isMainThread: false,
+}));
 
 const metadata = { schemaVersion: 1, revision: 1, recordJson: '{}' };
 function baseline(kind: 'workspace' | 'services/server-work') {

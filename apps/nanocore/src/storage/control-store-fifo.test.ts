@@ -46,6 +46,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { prepareImmutableProductJson } from './immutable-content.js';
 import {
@@ -873,12 +874,14 @@ function observePublicationTraffic(client: PolicyClient) {
     ...args: Parameters<Worker['postMessage']>
   ) {
     const call = calls.getStore();
-    const request = args[0] as {
+    const raw = args[0];
+    const request = (isCoreWriteWireCommandEnvelope(raw) ? raw.command : raw) as {
       id?: number;
       database?: string;
       operation?: string;
       input?: RuntimePolicyPublicationInput;
     };
+    const frameId = isCoreWriteWireCommandEnvelope(raw) ? raw.id : request?.id;
     if (
       !call ||
       request?.operation !== 'runtime-policy-publication' ||
@@ -890,13 +893,13 @@ function observePublicationTraffic(client: PolicyClient) {
     const scope = nativeProductScope(call.db.dataRoot, { kind: 'server' });
     // Match the actual closed family, original input kind and canonical Core target.
     // Opening, capacity work and unrelated native commands cannot select the ACK.
-    if (request?.database !== `core:${scope.path}` || typeof request.id !== 'number') {
+    if (request?.database !== `core:${scope.path}` || typeof frameId !== 'number') {
       post.apply(this, args);
       return;
     }
     const frame: (typeof frames)[number] = {
       worker: this,
-      id: request.id,
+      id: frameId,
       action: structuredClone(call.action),
       forwarded: false,
       acknowledged: false,
@@ -911,11 +914,21 @@ function observePublicationTraffic(client: PolicyClient) {
       emission.add(this);
       const emit = this.emit;
       vi.spyOn(this, 'emit').mockImplementation((event, ...eventArgs) => {
-        const reply = eventArgs[0] as { id?: number; status?: string } | undefined;
+        const rawReply = eventArgs[0] as
+          | {
+              kind?: string;
+              id?: number;
+              status?: string;
+              reply?: { id?: number; status?: string };
+            }
+          | undefined;
+        const reply = rawReply?.kind === 'core-write-reply' ? rawReply.reply : rawReply;
+        const replyId =
+          rawReply?.kind === 'core-write-reply' ? (rawReply.id ?? reply?.id) : reply?.id;
         const selected =
           event === 'message'
             ? frames.find(
-                (candidate) => candidate.worker === frame.worker && candidate.id === reply?.id
+                (candidate) => candidate.worker === frame.worker && candidate.id === replyId
               )
             : undefined;
         if (selected && reply?.status === 'ok') events.push(`${selected.action.kind}-native-ack`);

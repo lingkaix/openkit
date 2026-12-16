@@ -3,12 +3,11 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -20,7 +19,8 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
-import { harnessHandles, harnessInstanceRecords } from './schema/nanohost-harness-runtime.js';
+import { harnessInstanceRecords } from './schema/nanohost-harness-runtime.js';
+import { readThreadDrainHarnessCounts } from './test-support/thread-drain.fixture.js';
 import {
   initialWorkspaceAgentScope,
   stoppedChatAgentScopes,
@@ -28,6 +28,26 @@ import {
 } from './workspace-agent-native.js';
 import { drainWorkspaceAgents } from './workspace-agent-transitions.js';
 import { readWorkspaceDrainCensus } from './workspace-lifecycle.js';
+
+const workerThread = vi.hoisted(() => ({ inKernel: false }));
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  return {
+    ...actual,
+    get isMainThread() {
+      return !workerThread.inKernel && actual.isMainThread;
+    },
+  };
+});
+
+function runInWorkerContext<T>(fn: () => T): T {
+  workerThread.inKernel = true;
+  try {
+    return fn();
+  } finally {
+    workerThread.inKernel = false;
+  }
+}
 
 it('W5 counts an idle chat Agent with no launch and replays its A1 exactly once', async () => {
   const root = mkdtempSync(join(tmpdir(), 'thread-drain-'));
@@ -48,8 +68,10 @@ it('W5 counts an idle chat Agent with no launch and replays its A1 exactly once'
     );
     writeAgentScopes(db.sqlite, threadId, db.workspaceId, { [key]: fact });
     expect(readWorkspaceDrainCensus(db)).toContain(`agent:${key}`);
-    drainWorkspaceAgents(db.sqlite, db.workspaceId);
-    drainWorkspaceAgents(db.sqlite, db.workspaceId);
+    runInWorkerContext(() => {
+      drainWorkspaceAgents(db.sqlite, db.workspaceId);
+      drainWorkspaceAgents(db.sqlite, db.workspaceId);
+    });
     expect(readWorkspaceDrainCensus(db)).not.toContain(`agent:${key}`);
     expect(stoppedChatAgentScopes(db.sqlite, db.workspaceId)).toContainEqual({
       scopeKey: key,
@@ -105,15 +127,8 @@ it('S12 clears both Harness counts with the last binding and replays the same St
       const native = drizzle(sqlite);
       native.update(harnessInstanceRecords).set({ activeTurnCount: 1 }).run();
     });
-    const read = () =>
-      readAdmittedTestNanoHost(core, (sqlite) => {
-        const native = drizzle(sqlite);
-        return {
-          harness: native.select().from(harnessInstanceRecords).get(),
-          bindings: native.select().from(harnessHandles).all().length,
-        };
-      });
-    expect(read()).toMatchObject({
+    const read = () => readThreadDrainHarnessCounts(core);
+    expect(await read()).toMatchObject({
       harness: { openSessionCount: 1, activeTurnCount: 1 },
       bindings: 1,
     });
@@ -132,7 +147,7 @@ it('S12 clears both Harness counts with the last binding and replays the same St
       },
       repeat: true,
     });
-    expect(read()).toMatchObject({
+    expect(await read()).toMatchObject({
       harness: { openSessionCount: 0, activeTurnCount: 0 },
       bindings: 0,
     });

@@ -12,7 +12,7 @@ import {
 const subject = {
   workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   dbGeneration: 7,
-  sandboxId: 'nh-keplbp5c6sa3ohuf',
+  sandboxId: 'sbxi_019af584-0000-7abc-8123-456789abcdef',
   incarnationId: 'sbxi_019af584-1234-7abc-8123-456789abcdef',
   participantId: 'sp_019af584-1000-7abc-8123-456789abcdef',
   runOccurrenceId: 'run_019af584-1000-7abc-8123-456789abcdef',
