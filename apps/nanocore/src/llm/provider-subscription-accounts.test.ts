@@ -5630,9 +5630,9 @@ describe('inference route same-credential rejection', () => {
             // Codex native admission excludes public metadata; Worker scope supplies its durable attribution.
             if (!route.worker && subscriptionProviderId === 'openai-codex') {
               expect(calls).toHaveLength(0);
-              const serverCalls = listServerCapabilityCalls(
+              const serverCalls = await listServerCapabilityCalls(
                 f.fixture.coreDb,
-                f.server?.serverWorkReader
+                f.server?.serverWorkProducts
               );
               expect(serverCalls).toHaveLength(2);
               expect(serverCalls.map(({ status }) => status)).toEqual(['failed', 'failed']);

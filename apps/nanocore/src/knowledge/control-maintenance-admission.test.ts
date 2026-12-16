@@ -20,7 +20,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
+import { openCoreDb, openUserDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { settleStagedServerWorkCommand } from '../storage/server-work-command.js';
@@ -195,9 +195,18 @@ async function serverFixture() {
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
   const userId = ensureLocalUser(coreDb);
-  const { binding, reader } = await openTestServerWork(coreDb);
+  const { binding } = await openTestServerWork(coreDb);
+  const serverWorkDbPath = serverStoragePath(root, 'server-work');
+  const queryServerWork = <T>(fn: (sqlite: Database.Database) => T): T => {
+    const db = new Database(serverWorkDbPath, { readonly: true, fileMustExist: true });
+    db.pragma('query_only = ON');
+    try {
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  };
   onTestFinished(async () => {
-    if (reader.sqlite.open) reader.sqlite.close();
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
     rmSync(root, { recursive: true, force: true });
@@ -245,9 +254,11 @@ async function serverFixture() {
       settleStagedServerWorkCommand(intent, binding.owner, binding.kernel)
     );
   const retained = () => ({
-    threads: reader.sqlite.prepare('SELECT * FROM control_threads ORDER BY id').all(),
-    turns: reader.sqlite.prepare('SELECT * FROM control_turns ORDER BY id').all(),
-    intents: reader.sqlite.prepare('SELECT * FROM server_work_intents ORDER BY request_id').all(),
+    ...queryServerWork((sqlite) => ({
+      threads: sqlite.prepare('SELECT * FROM control_threads ORDER BY id').all(),
+      turns: sqlite.prepare('SELECT * FROM control_turns ORDER BY id').all(),
+      intents: sqlite.prepare('SELECT * FROM server_work_intents ORDER BY request_id').all(),
+    })),
     requests: coreDb.sqlite
       .prepare(
         "SELECT * FROM idempotency_requests WHERE command_name = 'knowledge.server.maintain'"
@@ -257,7 +268,7 @@ async function serverFixture() {
       .prepare("SELECT * FROM idempotency_requests WHERE response_kind = 'storage-receipt'")
       .all(),
   });
-  return { coreDb, input, stage, settle, retained, reader, userId };
+  return { coreDb, input, stage, settle, retained, queryServerWork, userId };
 }
 
 describe('native Knowledge maintenance admission', () => {
@@ -279,9 +290,12 @@ describe('native Knowledge maintenance admission', () => {
       state: 'ready',
       value: { state: 'settled', receipt: { disposition: 'applied' } },
     });
-    const rows = f.reader.sqlite.prepare('SELECT record_json FROM control_turns').all() as {
-      record_json: string;
-    }[];
+    const rows = f.queryServerWork(
+      (sqlite) =>
+        sqlite.prepare('SELECT record_json FROM control_turns').all() as {
+          record_json: string;
+        }[]
+    );
     expect(rows).toHaveLength(1);
     expect(JSON.parse(rows[0]!.record_json)).toMatchObject({
       owner: { kind: 'server' },

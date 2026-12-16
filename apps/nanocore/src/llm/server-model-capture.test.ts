@@ -11,7 +11,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { openServerWorkProductReadHandle } from '../storage/server-work-product-reads.js';
+import { readServerWorkProducts } from '../storage/server-work-product-reads.js';
 import { serverWorkStorageDescriptor } from '../storage/server-work-schema.js';
 import {
   applyControlWorkObservation,
@@ -58,8 +58,16 @@ it.each(['on', 'off'] as const)(
   async (value) => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'server-capture-'));
     let coreDb = openCoreDb(dataRoot);
-    let reader: Awaited<ReturnType<typeof openTestServerWork>>['reader'] | undefined;
     const path = serverStoragePath(dataRoot, 'server-work');
+    const readServerDb = <T>(fn: (sqlite: Database.Database) => T): T => {
+      const db = new Database(path, { readonly: true, fileMustExist: true });
+      db.pragma('query_only = ON');
+      try {
+        return fn(db);
+      } finally {
+        db.close();
+      }
+    };
     const mutate = (sql: string, value: string) => {
       const db = new Database(path, { fileMustExist: true });
       try {
@@ -72,7 +80,6 @@ it.each(['on', 'off'] as const)(
       applyMigrations(coreDb);
       const userId = ensureLocalUser(coreDb);
       const owner = await openTestServerWork(coreDb);
-      reader = owner.reader;
       const { store } = owner;
       const thread = await store.createServerThread('Maintenance', undefined, undefined, {
         actor: { kind: 'user', id: userId },
@@ -87,12 +94,11 @@ it.each(['on', 'off'] as const)(
       );
       const target = { threadId: thread.id, turnId: turn.id };
       const observations = () =>
-        readControlWorkObservations(reader!.sqlite, { kind: 'server' }, target);
-      const observationDb = () => ({
-        scope: 'server-work' as const,
-        dataRoot,
-        sqlite: reader!.sqlite,
-      });
+        readServerDb((sqlite) => readControlWorkObservations(sqlite, { kind: 'server' }, target));
+      const readObservationBody = (query: Parameters<typeof readWorkObservationBody>[1]) =>
+        readServerDb((sqlite) =>
+          readWorkObservationBody({ scope: 'server-work', dataRoot, sqlite }, query)
+        );
       mutate(
         "UPDATE control_turns SET record_json=json_set(record_json, '$.annotation', 'retained') WHERE id=?",
         turn.id
@@ -148,7 +154,7 @@ it.each(['on', 'off'] as const)(
         ).toThrow('CHECK constraint failed');
       for (const { row, ref } of published) {
         expect(
-          readWorkObservationBody(observationDb(), {
+          readObservationBody({
             bundleId: ref.locator,
             threadId: thread.id,
             turnId: turn.id,
@@ -160,15 +166,15 @@ it.each(['on', 'off'] as const)(
       expect(readdirSync(join(dataRoot, 'workspaces'))).toEqual([]);
       expect(
         JSON.parse(
-          (
-            reader.sqlite
-              .prepare('SELECT record_json FROM control_turns WHERE id=?')
-              .get(turn.id) as { record_json: string }
+          readServerDb(
+            (sqlite) =>
+              sqlite.prepare('SELECT record_json FROM control_turns WHERE id=?').get(turn.id) as {
+                record_json: string;
+              }
           ).record_json
         ).annotation
       ).toBe('retained');
       expect(JSON.stringify(rows)).not.toContain('workspaceId');
-      reader.close();
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
       coreDb = openCoreDb(dataRoot);
@@ -178,12 +184,15 @@ it.each(['on', 'off'] as const)(
       ).resolves.toMatchObject({
         state: 'ready',
       });
-      const reopened = await openServerWorkProductReadHandle(dataRoot, worker);
+      const reopened = await readServerWorkProducts(dataRoot, worker);
       if (reopened.state !== 'ready') throw new Error('Server capture fixture did not reopen.');
-      reader = reopened.value;
       expect(observations()).toEqual(rows);
       expect(
-        new FsStore({ dataRoot, serverWorkReader: reader }).getServerTurnById(turn.id).owner
+        (
+          await new FsStore({ dataRoot, serverWorkProducts: reopened.value }).getServerTurnById(
+            turn.id
+          )
+        ).owner
       ).toEqual({
         kind: 'server',
       });
@@ -194,7 +203,7 @@ it.each(['on', 'off'] as const)(
           ref.locator
         );
         expect(
-          readWorkObservationBody(observationDb(), {
+          readObservationBody({
             bundleId: ref.locator,
             threadId: thread.id,
             turnId: turn.id,
@@ -204,7 +213,6 @@ it.each(['on', 'off'] as const)(
         ).toBeNull();
       }
     } finally {
-      reader?.close();
       await shutdownControlStoreWorkerClient();
       if (coreDb.sqlite.open) coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
@@ -215,11 +223,9 @@ it.each(['on', 'off'] as const)(
 it('keeps an over-budget Server body out of preparation and completes an earlier reservation', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'server-observation-budget-'));
   const coreDb = createTestCoreDb(dataRoot);
-  let reader: Awaited<ReturnType<typeof openTestServerWork>>['reader'] | undefined;
   try {
     const userId = ensureLocalUser(coreDb);
-    const { store, binding, reader: opened } = await openTestServerWork(coreDb);
-    reader = opened;
+    const { store, binding } = await openTestServerWork(coreDb);
     const actor = { kind: 'user' as const, id: userId };
     const thread = await store.createServerThread('Maintenance', undefined, undefined, {
       actor,
@@ -229,7 +235,7 @@ it('keeps an over-budget Server body out of preparation and completes an earlier
       captureCoverage: { scope: 'server', value: 'on' },
     });
     const input = { threadId: thread.id, turnId: turn.id };
-    const admission = store.getServerTurnAdmission(turn.id);
+    const admission = await store.getServerTurnAdmission(turn.id);
     const draft = (id: string): WorkObservationDraft => ({
       id,
       ts: '2026-09-29T00:00:00.000Z',
@@ -340,7 +346,6 @@ it('keeps an over-budget Server body out of preparation and completes an earlier
       sqlite.close();
     }
   } finally {
-    reader?.close();
     await shutdownControlStoreWorkerClient();
     closeTestCoreDb(coreDb);
     rmSync(dataRoot, { recursive: true, force: true });

@@ -33,7 +33,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
-import { retainTestServerWorkReader, shutdownTestStoreWorker } from '../test-support/store.js';
+import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { AdministrationEnvironmentTools } from './administration-tools.js';
@@ -1259,7 +1259,6 @@ async function reopenAdministrationRoot(dataRoot: string, actor: Actor, workspac
   });
   const manager = createRuntimeConfigManager({ dataRoot });
   const serverWork = await openTestServerWork(coreDb, manager);
-  cleanup.push(retainTestServerWorkReader(serverWork.reader));
   const store = serverWork.store;
   const files = new RuntimeConfigFileService({
     dataRoot,

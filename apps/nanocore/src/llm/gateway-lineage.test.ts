@@ -30,12 +30,12 @@ import { listServerPermissionDecisions } from '../policy/permission-decisions.js
 import { EMPTY_POLICY_DOCUMENT, preparePolicyDocument } from '../policy/statements.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { type ProviderCredentialResolver, ProviderRegistry } from '../providers/registry.js';
-import type { ControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import type { ServerWorkCommandBinding } from '../storage/server-work-command.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from '../storage/server-work-port.js';
+import type { ServerWorkProducts } from '../storage/server-work-product-reads.js';
 import { storageReceipt } from '../storage/storage-owner.js';
 import { type CreateAppOptions, createApp } from '../test-support/app.js';
 import {
@@ -202,13 +202,13 @@ async function fixture(missingKey = false, enabled = true, managedConfiguration 
       db.sqlite.close();
     }
   };
-  let serverWorkReader: ControlStoreProductReadHandle | undefined;
+  let serverWorkProducts: ServerWorkProducts | undefined;
   const admitServerLedger = async () => {
     const owner = await openTestServerWork(coreDb, {
       gatewayConfig: options.gatewayConfig!,
       providerRegistry: options.providerRegistry!,
     });
-    serverWorkReader = owner.reader;
+    serverWorkProducts = owner.products;
     // Faux providers have no HTTP serializer. Exercise the real Server contact claim at their boundary.
     const chat = dispatcher.createChatCompletion.bind(dispatcher);
     vi.spyOn(dispatcher, 'createChatCompletion').mockImplementation(
@@ -247,10 +247,9 @@ async function fixture(missingKey = false, enabled = true, managedConfiguration 
     post,
     read,
     admitServerLedger,
-    readServerCalls: () => listServerCapabilityCalls(coreDb, serverWorkReader),
-    readServerUsage: () => listServerUsageRecords(coreDb, serverWorkReader),
+    readServerCalls: () => listServerCapabilityCalls(coreDb, serverWorkProducts),
+    readServerUsage: () => listServerUsageRecords(coreDb, serverWorkProducts),
     async close() {
-      serverWorkReader?.close();
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
@@ -505,7 +504,7 @@ describe('public Gateway decision Audit call linkage', () => {
           if (!attributed) await f.admitServerLedger();
           const response = await f.post(endpoint, false, attributed);
           expect(response.status, await response.text()).toBe(200);
-          const calls = attributed ? f.read().calls : f.readServerCalls();
+          const calls = attributed ? f.read().calls : await f.readServerCalls();
           expect(calls).toHaveLength(1);
           expect(calls[0]).toMatchObject({ status: 'succeeded' });
           const decisions = listServerPermissionDecisions(f.coreDb);
@@ -560,7 +559,7 @@ describe('public Gateway decision Audit call linkage', () => {
           expect.soft(f.credentialResolver.mock.calls.filter(([, context]) => context)).toEqual([]);
           expect.soft(f.primary.state.callCount).toBe(0);
           expect.soft(f.backup.state.callCount).toBe(0);
-          const calls = attributed ? f.read().calls : f.readServerCalls();
+          const calls = attributed ? f.read().calls : await f.readServerCalls();
           expect(calls.length).toBeLessThanOrEqual(1);
           for (const call of calls) expect.soft(call.status).toBe('failed');
           expect(listServerPermissionDecisions(f.coreDb)).toEqual([]);
@@ -617,8 +616,8 @@ describe('public Gateway decision Audit call linkage', () => {
         const workspace = f.read();
         expect(workspace.calls).toEqual([]);
         expect(workspace.usage).toEqual([]);
-        expect(listServerCapabilityCalls(f.coreDb, owner.reader)).toEqual([]);
-        expect(listServerUsageRecords(f.coreDb, owner.reader)).toEqual([]);
+        expect(await listServerCapabilityCalls(f.coreDb, owner.products)).toEqual([]);
+        expect(await listServerUsageRecords(f.coreDb, owner.products)).toEqual([]);
         expect(response.status, responseBody).toBe(400);
         expect(
           [...workspace.audits, ...listServerAuditEvents(f.coreDb)].filter(
@@ -637,11 +636,11 @@ describe('public Gateway decision Audit call linkage', () => {
         });
         expect(control.status).toBe(403);
         await control.text();
-        const calls = listServerCapabilityCalls(f.coreDb, owner.reader);
+        const calls = await listServerCapabilityCalls(f.coreDb, owner.products);
         expect(calls).toEqual([expect.objectContaining({ status: 'denied' })]);
         expect(f.read().calls).toEqual([]);
         expect(f.read().usage).toEqual([]);
-        expect(listServerUsageRecords(f.coreDb, owner.reader)).toEqual([]);
+        expect(await listServerUsageRecords(f.coreDb, owner.products)).toEqual([]);
         expect(
           listServerAuditEvents(f.coreDb).filter(
             (event) =>
@@ -653,7 +652,6 @@ describe('public Gateway decision Audit call linkage', () => {
         expect(f.primary.state.callCount).toBe(0);
         expect(f.backup.state.callCount).toBe(0);
       } finally {
-        owner.reader.close();
         await f.close();
       }
     });
@@ -670,11 +668,11 @@ describe('public Gateway decision Audit call linkage', () => {
           expect(f.primary.state.callCount).toBe(0);
           expect(f.backup.state.callCount).toBe(0);
           const workspace = f.read();
-          const calls = attributed ? workspace.calls : f.readServerCalls();
+          const calls = attributed ? workspace.calls : await f.readServerCalls();
           // Audit/Usage Evidence Records, Failure And Recovery: pre-contact policy refusal
           // finishes one attributable call as denied, with linked Audit and no measured usage.
-          expect(attributed ? workspace.usage : f.readServerUsage()).toEqual([]);
-          expect(attributed ? f.readServerCalls() : workspace.calls).toEqual([]);
+          expect(attributed ? workspace.usage : await f.readServerUsage()).toEqual([]);
+          expect(attributed ? await f.readServerCalls() : workspace.calls).toEqual([]);
           expect(calls).toHaveLength(1);
           const call = calls[0]!;
           expect(call).toMatchObject({
@@ -732,8 +730,8 @@ describe('public Gateway decision Audit call linkage', () => {
           // GatewayCallContext requires current authority before attribution, even on refusal.
           expect(f.read().calls).toEqual([]);
           expect(f.read().usage).toEqual([]);
-          expect(f.readServerCalls()).toEqual([]);
-          expect(f.readServerUsage()).toEqual([]);
+          expect(await f.readServerCalls()).toEqual([]);
+          expect(await f.readServerUsage()).toEqual([]);
           for (const event of [...f.read().audits, ...listServerAuditEvents(f.coreDb)])
             expect(event.capabilityCallId).toBeNull();
           for (const decision of listServerPermissionDecisions(f.coreDb))
@@ -765,7 +763,7 @@ describe('public Gateway decision Audit call linkage', () => {
         expect(response.status).toBe(403);
         expect(await response.json()).toMatchObject({ code: 'workspace_access_denied' });
         expect(f.read().calls).toEqual([]);
-        expect(f.readServerCalls()).toEqual([]);
+        expect(await f.readServerCalls()).toEqual([]);
         for (const event of listServerAuditEvents(f.coreDb))
           expect(event.capabilityCallId).toBeNull();
         for (const decision of listServerPermissionDecisions(f.coreDb))
@@ -929,8 +927,8 @@ describe('conversation.submit pre-contact policy refusal', () => {
         )
       ).toEqual([expect.objectContaining({ outcome: 'denied', requestId })]);
       expect(usage).toEqual([]);
-      expect(f.readServerCalls()).toEqual([]);
-      expect(f.readServerUsage()).toEqual([]);
+      expect(await f.readServerCalls()).toEqual([]);
+      expect(await f.readServerUsage()).toEqual([]);
       expect(f.credentialResolver).not.toHaveBeenCalled();
       expect(f.primary.state.callCount).toBe(0);
       expect(f.backup.state.callCount).toBe(0);
@@ -1035,8 +1033,8 @@ describe('conversation.submit pre-contact policy refusal', () => {
         expect(f.credentialResolver).not.toHaveBeenCalled();
         expect(f.primary.state.callCount).toBe(0);
         expect(f.backup.state.callCount).toBe(0);
-        expect(f.readServerCalls()).toEqual([]);
-        expect(f.readServerUsage()).toEqual([]);
+        expect(await f.readServerCalls()).toEqual([]);
+        expect(await f.readServerUsage()).toEqual([]);
         const { calls, usage, audits } = f.read();
         expect(usage).toEqual([]);
         // Failure And Recovery requires a denied call, but GatewayCallContext forbids
@@ -1118,10 +1116,10 @@ describe('public durable logical Gateway lineage', () => {
         body: JSON.stringify({ model: 'tier', messages: [{ role: 'user', content: 'hello' }] }),
       });
       expect(response.status, await response.text()).toBe(200);
-      expect(f.readServerCalls()).toEqual([
+      expect(await f.readServerCalls()).toEqual([
         expect.objectContaining({ owner: { kind: 'server' }, status: 'succeeded' }),
       ]);
-      const [call] = f.readServerCalls();
+      const [call] = await f.readServerCalls();
       const audits = listServerAuditEvents(f.coreDb).filter(
         (event) => event.capabilityCallId === call!.id || event.resource === `call:${call!.id}`
       );
@@ -1150,7 +1148,9 @@ describe('public durable logical Gateway lineage', () => {
           capabilityCallId: call!.id,
         })
       );
-      const usage = f.readServerUsage().filter((record) => record.capabilityCallId === call!.id);
+      const usage = (await f.readServerUsage()).filter(
+        (record) => record.capabilityCallId === call!.id
+      );
       expect(
         usage
           .filter((record) => record.unit === 'tokens')
