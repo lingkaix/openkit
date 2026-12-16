@@ -4,7 +4,7 @@ id: w1_core_write_entry
 date: "2026-12-15"
 level: L1
 decider: primary (SUPERVISOR) under ENG-REFRAME-AS-RECOMMENDED-1213 and ENG-RC-DATA-1213
-ruling: W1 clean rooms A + B 2026-12-15 (A-1 through A-7 and B-1 through B-5), SUP-W1-A-MODULE-MAP-1215, SUP-W1-A-RATCHET-DISPOSITION-1215, SUP-W1-A-D2-MOVES-1215, SUP-W1-A-RATCHET-B-1215, SUP-W1-A-AUDIENCE-COMMIT-1215, SUP-W1-A-R1-APPROVE-1215, SUP-W1-A-R1-C127-1215, SUP-W1-A-R2-PORTS-1215, SUP-W1-A-R2-DISPUTES-1215, SUP-W1-A-R2-WRONGDIR-1215, SUP-W1-A-R2-SCHEMA-PORT-1215, SUP-W1-A-R2-D1-TOKEN-1215, SUP-W1-A-CHECKPOINT-REREAD-1215, SUP-W1-A-R3-1215
+ruling: W1 clean rooms A + B 2026-12-15 (A-1 through A-7 and B-1 through B-5), SUP-W1-A-MODULE-MAP-1215, SUP-W1-A-RATCHET-DISPOSITION-1215, SUP-W1-A-D2-MOVES-1215, SUP-W1-A-RATCHET-B-1215, SUP-W1-A-AUDIENCE-COMMIT-1215, SUP-W1-A-R1-APPROVE-1215, SUP-W1-A-R1-C127-1215, SUP-W1-A-R2-PORTS-1215, SUP-W1-A-R2-DISPUTES-1215, SUP-W1-A-R2-WRONGDIR-1215, SUP-W1-A-R2-SCHEMA-PORT-1215, SUP-W1-A-R2-D1-TOKEN-1215, SUP-W1-A-CHECKPOINT-REREAD-1215, SUP-W1-A-R3-1215, SUP-W1-A-BOOT-SERVING-1216
 discussion: "W1 entry compare 2026-12-14, W1 clean rooms A and B 2026-12-15, Core write coordination 2026-12-15 (12:19Z A-F2 and 22:19Z B-2 and B-5)"
 supersedes: none
 ---
@@ -57,10 +57,11 @@ The reader Worker obtains the admitted database set together. A caller timeout e
 
 - SUP-W1-A-CHECKPOINT-REREAD-1215 restores the replay checkpoint check after the asynchronous Native proof in `mode-entry-routes.ts`. A collected checkpoint leaves verification to the receipt and terminal Turn. A changed checkpoint refuses repair.
 - SUP-W1-A-R3-1215 restores the original short circuit in `knowledge/source-publication.ts`. Only a missing Notebook without a root or captures can require the initialization query on Main. The User reader materializes both fields while holding the verified database.
+- SUP-W1-A-BOOT-SERVING-1216 keeps the Core object captured during boot. Copying the reader fields alone left the object bound to the closed migration connection. Weakening the identity check would accept a substituted connection. The Database owner instead checks both issued lifetimes, closes the idle writer and transfers the same-file reader registration before policy publication. The temporary reader object loses its registration.
 
 ### Module owners and ports
 
-The following entries change in `docs/core/module-map.json`. The Hosts row of `docs/core/module-map.md` follows P07. The operation registry drops `nanohost-owner/capture-gate` and adds `user-notebook-stage` under Knowledge for the User file. Allowed directions stay unchanged. Short paths start at `apps/nanocore/src/`.
+The following entries change in `docs/core/module-map.json`. The Hosts and Database rows of `docs/core/module-map.md` follow P07 and P65. The operation registry drops `nanohost-owner/capture-gate` and adds `user-notebook-stage` under Knowledge for the User file. Allowed directions stay unchanged. Short paths start at `apps/nanocore/src/`.
 
 - P137 `runtime/workspace-reconciliation-records.ts`. Add `readAbandonedWorkspaceCapture`.
 - P138 `runtime/workspace-snapshot-chain.ts`. Add `WorkspaceCollectionIdentity`, `WorkspaceCollectionIdentitySchema`, `WorkspaceSnapshotCursor`, `readWorkspaceBaselineIdentity`, `readWorkspaceCollection`, `readWorkspaceSnapshotCursor`, `requireWorkspaceBaselineInitialization`.
@@ -77,7 +78,7 @@ The following entries change in `docs/core/module-map.json`. The Hosts row of `d
 - P153 `storage/schema/index.ts`. Add `schedulerExecutionAttempts`.
 - P162 `storage/user-memory-records.ts`. Add `MemoryUser`, `UserScope`, `readNotebookAdmissionRows`, `readPriorSourceAdmission`, `readProposalDecisionRows`, `readSourceEvidence`, `userProductQueries`.
 - P40 `storage/fs-layout.ts`. Add `coreDbPath`, `ensureUserLayout`, `userDbPath`.
-- P65 `storage/db.ts`. Add `WorkspaceDb`, `openCoreReadDb`, `readWorkspaceRegistryStatus`.
+- P65 `storage/db.ts`. Add `WorkspaceDb`, `openCoreReadDb`, `readWorkspaceRegistryStatus` and `finishCoreBoot`. Only `index.ts` calls `finishCoreBoot`.
 - P70 `storage/command-request-records.ts`. Add `readAppliedNanoHostPhysicalEpochFence`.
 - P71 `storage/nanohost-desired-objects-native.ts`. Add `readNanoHostLastSync`.
 - P74 `storage/command-request-codecs.ts`. Add `commandRequestOwner`.

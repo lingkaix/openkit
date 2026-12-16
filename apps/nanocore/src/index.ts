@@ -131,6 +131,7 @@ import {
 import {
   admitDataRootForBoot,
   type CoreDb,
+  finishCoreBoot,
   openAdmittedWorkspaceReadDb,
   openCoreDbWithIntegrityCheck,
   openCoreReadDb,
@@ -825,13 +826,7 @@ coreDb = requireBootValue(coreDb, 'Core database was not initialized.');
 // Boot owns migration authority. Preserve the Core object captured by boot services,
 // but release its writer before any serving adapter can retain a database view.
 const servingCoreDb = openCoreReadDb(dataRoot);
-try {
-  coreDb.sqlite.close();
-} catch (error) {
-  servingCoreDb.sqlite.close();
-  throw error;
-}
-Object.assign(coreDb, servingCoreDb);
+finishCoreBoot(coreDb, servingCoreDb);
 const activeCoreDb = coreDb;
 const activeVaultUnlockState = requireBootValue(
   vaultUnlockState,

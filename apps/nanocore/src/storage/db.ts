@@ -43,6 +43,7 @@ import {
   workspaceDbPath,
 } from './fs-layout.js';
 import {
+  adoptServingCoreReader,
   bindWorkspaceProductReaderResetHook,
   ownMainScopeReadHandle,
   registerScopeLifetime,
@@ -439,6 +440,16 @@ export async function recordDataRootDeploymentMove(
 export function openCoreReadDb(dataRoot: string): CoreDb {
   const reader = openControlStoreProductReadHandle(coreDbPath(dataRoot), { kind: 'server' });
   return bindCoreSqlite(reader.sqlite, dataRoot);
+}
+
+/** Transfer the serving connection to the Core handle retained by boot services. */
+export function finishCoreBoot(boot: CoreDb, serving: CoreDb): void {
+  try {
+    adoptServingCoreReader(boot, serving);
+  } catch (error) {
+    serving.sqlite.close();
+    throw error;
+  }
 }
 
 /** Durable Workspace state owned by the Core Instance Manager. */

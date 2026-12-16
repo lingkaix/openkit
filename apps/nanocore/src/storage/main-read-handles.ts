@@ -52,6 +52,29 @@ export function currentScopeLifetime(db: object, requireIdle = false): ScopeLife
   return binding.descriptor;
 }
 
+/** Preserve the Core object captured by boot services while retiring its migration authority. */
+export function adoptServingCoreReader(boot: CoreDb, serving: CoreDb): void {
+  const writer = currentScopeLifetime(boot, true);
+  const reader = currentScopeLifetime(serving, true);
+  const binding = scopeLifetimes.get(serving);
+  if (
+    !writer ||
+    !reader ||
+    !binding ||
+    boot.scope !== 'core' ||
+    serving.scope !== 'core' ||
+    boot.dataRoot !== serving.dataRoot ||
+    writer.path !== reader.path ||
+    boot.sqlite.readonly ||
+    !serving.sqlite.readonly
+  )
+    throw new ControlProductPreconditionError();
+  boot.sqlite.close();
+  Object.assign(boot, serving);
+  scopeLifetimes.delete(serving);
+  scopeLifetimes.set(boot, binding);
+}
+
 /** Main-owned physical readers must release before the matching native writer's final close. */
 const ownedMainReadHandles = new Map<
   Database.Database,
