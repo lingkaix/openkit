@@ -3829,194 +3829,203 @@ export class FsStore {
     rule: 'R1' | 'R8' | 'E12';
     sourceAuditEventId?: string;
   }): Promise<'published' | 'busy'> {
-    const { requestId, workspaceId, threadId, recipientUserId, rule } = input;
-    this.assertWorkspacePublicationAcknowledged(workspaceId);
-    const thread = this.getThread(workspaceId, threadId);
-    if (
-      !this.dataRoot ||
-      thread.status !== 'active' ||
-      thread.entryPath !== 'administration' ||
-      thread.visibility !== 'private' ||
-      thread.privateOwnerUserId !== recipientUserId
-    )
-      throw new ArtifactAuthorityError(
-        'recovery_required',
-        'Security publication requires its original private destination.'
-      );
-    const ids = securityPublicationIds(requestId);
-    const artifactId = securityReportArtifactId(requestId);
-    if (
-      this.artifacts.has(artifactId) ||
-      (await this.findNativeOwner('turn', ids.raiseTurnId)) ||
-      (await this.findNativeOwner('item', ids.reportItemId)) ||
-      (await this.findNativeOwner('item', ids.requestItemId))
-    )
-      throw new ArtifactAuthorityError(
-        'recovery_required',
-        'Security publication has an existing original tuple.'
-      );
-    if (this.readThreadNavigationFacts(workspaceId, threadId).activeTurn) return 'busy';
-    const now = new Date().toISOString();
-    const actor = pendingRequestSystemActor(recipientUserId);
-    const title =
-      rule === 'E12'
-        ? 'Security activity requires review'
-        : rule === 'R1'
-          ? 'Security monitoring stopped'
-          : 'Security monitoring authority lost';
-    if (rule === 'E12') AuditEventIdSchema.parse(input.sourceAuditEventId);
-    const body =
-      rule === 'E12'
-        ? `# Security activity requires review\n\nA security sensor or containment gap requires review. Inspect the original Audit and its evidence: ${input.sourceAuditEventId}. Restriction and stop outcomes may be unknown. Acknowledgement never releases quarantine or restores credentials.\n`
-        : rule === 'R1'
-          ? '# Security monitoring stopped\n\nMonitoring is stopping. Confirm whether this change was expected.\n'
-          : '# Security monitoring authority lost\n\nThe original enabling delegation is unavailable. Review this loss or start a response.\n';
-    const artifact = ArtifactSchema.parse({
-      id: artifactId,
-      workspaceId,
-      threadId,
-      turnId: ids.raiseTurnId,
-      kind: 'report',
-      title,
-      status: 'ready',
-      summary: null,
-      version: 1,
-      content: { format: 'markdown', body },
-      contentDigest: `sha256:${createHash('sha256').update(body, 'utf8').digest('hex')}`,
-      lastMutationRequestId: requestId,
-      origin: { kind: 'turn-output', threadId, turnId: ids.raiseTurnId, requestId },
-      createdAt: now,
-      updatedAt: now,
-    });
-    const version = ArtifactVersionRecordSchema.parse({
-      artifact,
-      version: { actor, threadId, turnId: ids.raiseTurnId },
-    });
-    const labels = rule === 'R1' ? ['Expected', 'Not expected'] : ['Reviewed', 'Start a response'];
-    const questions = [
-      {
-        id: 'acknowledgement',
-        header: rule === 'E12' ? 'Security review' : 'Security monitoring',
-        question: title,
-        options: labels.map((label) => ({ label, description: label })),
-        isOther: false,
-        isSecret: false,
-      },
-    ];
-    const reference = ItemSchema.parse({
-      id: artifactReferenceItemId(artifactId, ids.raiseTurnId),
-      owner: { kind: 'workspace', workspaceId },
-      threadId,
-      turnId: ids.raiseTurnId,
-      type: 'artifact-reference',
-      status: 'completed',
-      artifactId,
-      artifactVersion: 1,
-      title,
-      summary: null,
-      lastMutationRequestId: requestId,
-      createdAt: now,
-      completedAt: now,
-    });
-    const question = ItemSchema.parse({
-      id: ids.requestItemId,
-      owner: { kind: 'workspace', workspaceId },
-      threadId,
-      turnId: ids.raiseTurnId,
-      type: 'user-input-request',
-      status: 'completed',
-      userInputRequestId: requestId,
-      responsibleUserId: recipientUserId,
-      prompt: title,
-      questions,
-      createdAt: now,
-      completedAt: now,
-    });
-    const pendingInput = {
-      requestId,
-      workspaceId,
-      threadId,
-      raisingTurnId: ids.raiseTurnId,
-      requestItemId: ids.requestItemId,
-      kind: 'user-input' as const,
-      requesterKind: 'automation' as const,
-      agentId: null,
-      responsibleUserId: recipientUserId,
-      questions,
-      now,
-    };
-    const scope = this.nativeScope({ kind: 'workspace', workspaceId });
-    const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
-    try {
-      preflightPendingRequest(reader.sqlite, pendingInput);
-    } catch (error) {
-      if (error instanceof PendingRequestCommandError && error.code === 'request_limit_reached')
-        return 'busy';
-      throw error;
-    } finally {
-      reader.close();
-    }
-    // The native Pending owner repeats this preflight after all asynchronous publication work.
-    let submitted = false;
-    this.pendingArtifactSubmissions.add(artifactId);
-    try {
-      await this.protectArtifactReference(workspaceId, artifactId, async () => {
-        // The full existing owner inventory, not a one-Artifact adapter, publishes the real initial version.
-        this.artifacts.set(artifactId, artifact);
-        this.refreshWorkspaceCounts(workspaceId);
-        this.persist(workspaceId, false, { record: version });
-        this.artifactVersions.set(artifactId, [version]);
-        submitted = true;
-        await this.publishPendingRequestServiceTurn(workspaceId, threadId, {
-          turnId: ids.raiseTurnId,
-          summary: title,
-          actor,
-          now,
-          triggerSource: { kind: 'automation', summary: title },
-          items: [reference, question],
-          pending: [
-            {
-              action: 'raise',
-              workspaceId,
-              threadId,
-              input: pendingInput,
-            },
-          ],
-        });
+    const ids = securityPublicationIds(input.requestId);
+    const publish = async (owned: typeof input): Promise<'published' | 'busy'> => {
+      const { requestId, workspaceId, threadId, recipientUserId, rule, sourceAuditEventId } = owned;
+      this.assertWorkspacePublicationAcknowledged(workspaceId);
+      const thread = this.getThread(workspaceId, threadId);
+      if (
+        !this.dataRoot ||
+        thread.status !== 'active' ||
+        thread.entryPath !== 'administration' ||
+        thread.visibility !== 'private' ||
+        thread.privateOwnerUserId !== recipientUserId
+      )
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'Security publication requires its original private destination.'
+        );
+      const artifactId = securityReportArtifactId(requestId);
+      if (
+        this.artifacts.has(artifactId) ||
+        (await this.findNativeOwner('turn', ids.raiseTurnId)) ||
+        (await this.findNativeOwner('item', ids.reportItemId)) ||
+        (await this.findNativeOwner('item', ids.requestItemId))
+      )
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'Security publication has an existing original tuple.'
+        );
+      if (this.readThreadNavigationFacts(workspaceId, threadId).activeTurn) return 'busy';
+      const now = new Date().toISOString();
+      const actor = pendingRequestSystemActor(recipientUserId);
+      const title =
+        rule === 'E12'
+          ? 'Security activity requires review'
+          : rule === 'R1'
+            ? 'Security monitoring stopped'
+            : 'Security monitoring authority lost';
+      if (rule === 'E12') AuditEventIdSchema.parse(sourceAuditEventId);
+      const body =
+        rule === 'E12'
+          ? `# Security activity requires review\n\nA security sensor or containment gap requires review. Inspect the original Audit and its evidence: ${sourceAuditEventId}. Restriction and stop outcomes may be unknown. Acknowledgement never releases quarantine or restores credentials.\n`
+          : rule === 'R1'
+            ? '# Security monitoring stopped\n\nMonitoring is stopping. Confirm whether this change was expected.\n'
+            : '# Security monitoring authority lost\n\nThe original enabling delegation is unavailable. Review this loss or start a response.\n';
+      const artifact = ArtifactSchema.parse({
+        id: artifactId,
+        workspaceId,
+        threadId,
+        turnId: ids.raiseTurnId,
+        kind: 'report',
+        title,
+        status: 'ready',
+        summary: null,
+        version: 1,
+        content: { format: 'markdown', body },
+        contentDigest: `sha256:${createHash('sha256').update(body, 'utf8').digest('hex')}`,
+        lastMutationRequestId: requestId,
+        origin: { kind: 'turn-output', threadId, turnId: ids.raiseTurnId, requestId },
+        createdAt: now,
+        updatedAt: now,
       });
-      this.pendingArtifactSubmissions.delete(artifactId);
-      return 'published';
-    } catch (error) {
-      const limited =
-        error instanceof PendingRequestCommandError && error.code === 'request_limit_reached';
-      const refused =
-        limited || (error instanceof ControlStoreWorkerError && error.commit === 'not-committed');
-      // Native Pending capacity is a definite no-write refusal; unknown settlement retains recovery.
-      if ((refused || !submitted) && !this.unacknowledgedWorkspaces.has(workspaceId)) {
-        const key = JSON.stringify([
-          await realpath(this.nativeScope({ kind: 'workspace', workspaceId }).path),
-          artifactId,
-        ]);
-        if (this.unacknowledgedWorkspaces.has(workspaceId) || pendingArtifactReferences.has(key))
-          throw error;
-        this.pendingArtifactSubmissions.delete(artifactId);
-        this.artifacts.delete(artifactId);
-        this.artifactVersions.delete(artifactId);
-        this.refreshWorkspaceCounts(workspaceId);
-        try {
-          this.persist(workspaceId);
-        } catch (cleanupError) {
-          this.pendingArtifactSubmissions.add(artifactId);
-          throw new ArtifactPayloadCleanupError([error, cleanupError]);
-        }
-        if (
-          refused &&
-          (limited || this.readThreadNavigationFacts(workspaceId, threadId).activeTurn)
-        )
+      const version = ArtifactVersionRecordSchema.parse({
+        artifact,
+        version: { actor, threadId, turnId: ids.raiseTurnId },
+      });
+      const labels =
+        rule === 'R1' ? ['Expected', 'Not expected'] : ['Reviewed', 'Start a response'];
+      const questions = [
+        {
+          id: 'acknowledgement',
+          header: rule === 'E12' ? 'Security review' : 'Security monitoring',
+          question: title,
+          options: labels.map((label) => ({ label, description: label })),
+          isOther: false,
+          isSecret: false,
+        },
+      ];
+      const reference = ItemSchema.parse({
+        id: artifactReferenceItemId(artifactId, ids.raiseTurnId),
+        owner: { kind: 'workspace', workspaceId },
+        threadId,
+        turnId: ids.raiseTurnId,
+        type: 'artifact-reference',
+        status: 'completed',
+        artifactId,
+        artifactVersion: 1,
+        title,
+        summary: null,
+        lastMutationRequestId: requestId,
+        createdAt: now,
+        completedAt: now,
+      });
+      const question = ItemSchema.parse({
+        id: ids.requestItemId,
+        owner: { kind: 'workspace', workspaceId },
+        threadId,
+        turnId: ids.raiseTurnId,
+        type: 'user-input-request',
+        status: 'completed',
+        userInputRequestId: requestId,
+        responsibleUserId: recipientUserId,
+        prompt: title,
+        questions,
+        createdAt: now,
+        completedAt: now,
+      });
+      const pendingInput = {
+        requestId,
+        workspaceId,
+        threadId,
+        raisingTurnId: ids.raiseTurnId,
+        requestItemId: ids.requestItemId,
+        kind: 'user-input' as const,
+        requesterKind: 'automation' as const,
+        agentId: null,
+        responsibleUserId: recipientUserId,
+        questions,
+        now,
+      };
+      const scope = this.nativeScope({ kind: 'workspace', workspaceId });
+      const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+      try {
+        preflightPendingRequest(reader.sqlite, pendingInput);
+      } catch (error) {
+        if (error instanceof PendingRequestCommandError && error.code === 'request_limit_reached')
           return 'busy';
+        throw error;
+      } finally {
+        reader.close();
       }
-      throw error;
-    }
+      // The native Pending owner repeats this preflight after all asynchronous publication work.
+      let submitted = false;
+      this.pendingArtifactSubmissions.add(artifactId);
+      try {
+        await this.protectArtifactReference(workspaceId, artifactId, async () => {
+          // The full existing owner inventory, not a one-Artifact adapter, publishes the real initial version.
+          this.artifacts.set(artifactId, artifact);
+          this.refreshWorkspaceCounts(workspaceId);
+          this.persist(workspaceId, false, { record: version });
+          this.artifactVersions.set(artifactId, [version]);
+          submitted = true;
+          await this.publishPendingRequestServiceTurnPublication(workspaceId, threadId, {
+            turnId: ids.raiseTurnId,
+            summary: title,
+            actor,
+            now,
+            triggerSource: { kind: 'automation', summary: title },
+            items: [reference, question],
+            pending: [
+              {
+                action: 'raise',
+                workspaceId,
+                threadId,
+                input: pendingInput,
+              },
+            ],
+          });
+        });
+        this.pendingArtifactSubmissions.delete(artifactId);
+        return 'published';
+      } catch (error) {
+        const limited =
+          error instanceof PendingRequestCommandError && error.code === 'request_limit_reached';
+        const refused =
+          limited || (error instanceof ControlStoreWorkerError && error.commit === 'not-committed');
+        // Native Pending capacity is a definite no-write refusal; unknown settlement retains recovery.
+        if ((refused || !submitted) && !this.unacknowledgedWorkspaces.has(workspaceId)) {
+          const key = JSON.stringify([
+            await realpath(this.nativeScope({ kind: 'workspace', workspaceId }).path),
+            artifactId,
+          ]);
+          if (this.unacknowledgedWorkspaces.has(workspaceId) || pendingArtifactReferences.has(key))
+            throw error;
+          this.pendingArtifactSubmissions.delete(artifactId);
+          this.artifacts.delete(artifactId);
+          this.artifactVersions.delete(artifactId);
+          this.refreshWorkspaceCounts(workspaceId);
+          try {
+            this.persist(workspaceId);
+          } catch (cleanupError) {
+            this.pendingArtifactSubmissions.add(artifactId);
+            throw new ArtifactPayloadCleanupError([error, cleanupError]);
+          }
+          if (
+            refused &&
+            (limited || this.readThreadNavigationFacts(workspaceId, threadId).activeTurn)
+          )
+            return 'busy';
+        }
+        throw error;
+      }
+    };
+    return this.publishTurn(
+      { kind: 'workspace', workspaceId: input.workspaceId },
+      [ids.raiseTurnId],
+      input,
+      publish
+    );
   }
 
   /** Publishes an actual Core-local Pending Turn, its row associations, Items and terminal event in one native tuple. */
@@ -5191,18 +5200,22 @@ export class FsStore {
   }
 
   /** Updates a Server Item through the same immutable identity and append boundary as creation. */
-  public async updateServerItem(
-    ...args: Parameters<FsStore['updateServerItemPublication']>
-  ): Promise<Item> {
-    const item = await this.getServerItemById(args[0]);
-    return this.publishTurn({ kind: 'server' }, [item.turnId], args, (owned) =>
-      this.updateServerItemPublication(...owned)
-    );
+  public async updateServerItem(itemId: string, input: Partial<Item>): Promise<Item> {
+    const prepare = async () => {
+      const item = await this.getServerItemById(itemId);
+      return this.withItemDeltaRefusalAudit(item.owner, item.turnId, () =>
+        this.updateServerItemPublication(item, input)
+      );
+    };
+    if (!this.dataRoot) return prepare();
+    const binding = this.getServerWorkBinding();
+    if (!binding?.owner.publishTurnProgress) throw serverWorkUnavailable();
+    return withServerWorkProducer(binding, prepare);
   }
 
   /** Applies the original checks inside the admitted same-Turn boundary. */
-  private async updateServerItemPublication(itemId: string, input: Partial<Item>): Promise<Item> {
-    const item = await this.getServerItemById(itemId);
+  private async updateServerItemPublication(item: Item, input: Partial<Item>): Promise<Item> {
+    const itemId = item.id;
     const native = this.dataRoot
       ? await this.getServerWorkProducts().read('server-work.turn-history', [
           this.dataRoot,
@@ -6428,24 +6441,37 @@ export class FsStore {
    * @throws When lineage, terminal outcome or conditional native publication cannot be proved.
    */
   public async completeTurn(
-    ...args: Parameters<FsStore['completeTurnPublication']>
+    ...args: [
+      turnId: string,
+      patch: Parameters<FsStore['updateTurn']>[1],
+      publication?: TerminalTurnPublication,
+    ]
   ): Promise<Turn> {
+    // Select the publication boundary before yielding. Only a Workspace miss can belong to Server.
     const owner = this.dataRoot
-      ? (await this.findNativeOwner('turn', args[0]))?.owner
+      ? (completeProductRead(this.findNativeOwnerSteps('turn', args[0]))?.owner ??
+        (this.serverWorkProducts ? { kind: 'server' as const } : undefined))
       : (this.serverTurns.get(args[0])?.owner ?? this.turns.get(args[0])?.owner);
     if (!owner) throw new StoreRecordNotFoundError(`Turn not found: ${args[0]}`);
     if (args[2] === undefined) args[2] = {};
+    const prepare = async ([turnId, patch, publication]: typeof args) => {
+      if (this.dataRoot) {
+        const current = await this.findNativeOwner('turn', turnId);
+        if (!current) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
+        if (!isDeepStrictEqual(current.owner, owner))
+          throw new Error('Conflicting native product owner; recovery_required.');
+      }
+      return this.completeTurnPublication(turnId, patch, publication, owner);
+    };
     if (this.dataRoot && owner.kind === 'server') {
       const binding = this.getServerWorkBinding();
       if (!binding) throw serverWorkUnavailable();
       const result = await withServerWorkProducer(binding, () =>
-        this.withItemDeltaRefusalAudit(owner, args[0], () => this.completeTurnPublication(...args))
+        this.withItemDeltaRefusalAudit(owner, args[0], () => prepare(args))
       );
       return result.turn;
     }
-    const ended = await this.publishTurnMutation(owner, args[0], args, (owned) =>
-      this.completeTurnPublication(...owned)
-    );
+    const ended = await this.publishTurnMutation(owner, args[0], args, prepare);
     await hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
       getControlStoreWorkerClient().journal({ dataRoot }, input)
     );
@@ -6568,7 +6594,7 @@ export class FsStore {
     turnId: string,
     patch: Parameters<FsStore['updateTurn']>[1],
     publication: TerminalTurnPublication,
-    knownOwner?: Extract<ControlProductOwner, { kind: 'workspace' }>,
+    knownOwner?: ControlProductOwner,
     planned?: PlannedTurnHistory
   ) {
     // A Boot walk carries the Workspace whose own records named this Turn.
@@ -6888,7 +6914,7 @@ export class FsStore {
     turnId: string,
     patch: Parameters<FsStore['updateTurn']>[1],
     publication: TerminalTurnPublication = {},
-    knownOwner?: Extract<ControlProductOwner, { kind: 'workspace' }>
+    knownOwner?: ControlProductOwner
   ): Promise<{ turn: Turn; notify: boolean }> {
     const { owner, scope, history, before, turn, prior, precedingEvents, event, serverHistory } =
       await this.prepareTurnCompletion(turnId, patch, publication, knownOwner);
@@ -8005,39 +8031,45 @@ export class FsStore {
       turnId: reference.turnId,
       referenceId: reference.id,
     };
-    return publishWorkspaceArtifactVersion({
-      workspaceRoot,
-      record: versionRecord,
-      commit,
-      ...(filePayload && { payloadPath: filePayload.path }),
-      readAccepted: () => {
-        const { sqlite } = getWorkspaceProductReadHandle(
-          scope.path,
-          { kind: 'workspace', workspaceId: artifact.workspaceId },
-          scope.sqlite
-        );
-        const accepted = readArtifactVersionCommit(sqlite, commandKey);
-        if (accepted) return accepted;
-        // Older outputs share a command key. Only its exact Artifact can reuse it.
-        const prior = readArtifactVersionCommit(
-          sqlite,
-          commandRequestKey('artifact.submit', requestId, receiptScope)
-        );
-        return prior?.artifactId === artifact.id ? prior : undefined;
-      },
-      beforeCommit: () => {
-        const turn = this.getTurn(artifact.workspaceId, reference.threadId, reference.turnId);
-        checkControlItemAppend(reference, turn, undefined, turn.items, admission?.category);
-      },
-      accept: async () => {
-        await this.createItem(reference, undefined, undefined, commit, admission);
-      },
-    }).then(({ artifact: accepted }) => {
-      this.artifacts.set(accepted.id, accepted);
-      this.artifactVersions.set(accepted.id, [versionRecord]);
-      this.refreshWorkspaceCounts(accepted.workspaceId);
-      return accepted;
-    });
+    const payloadPath = filePayload?.path;
+    const publication = { versionRecord, reference, commit, ...(admission && { admission }) };
+    const publish = ({ versionRecord, reference, commit, admission }: typeof publication) =>
+      publishWorkspaceArtifactVersion({
+        workspaceRoot,
+        record: versionRecord,
+        commit,
+        ...(payloadPath && { payloadPath }),
+        readAccepted: () => {
+          const { sqlite } = getWorkspaceProductReadHandle(
+            scope.path,
+            { kind: 'workspace', workspaceId: artifact.workspaceId },
+            scope.sqlite
+          );
+          const accepted = readArtifactVersionCommit(sqlite, commandKey);
+          if (accepted) return accepted;
+          // Older outputs share a command key. Only its exact Artifact can reuse it.
+          const prior = readArtifactVersionCommit(
+            sqlite,
+            commandRequestKey('artifact.submit', requestId, receiptScope)
+          );
+          return prior?.artifactId === artifact.id ? prior : undefined;
+        },
+        beforeCommit: () => {
+          const turn = this.getTurn(artifact.workspaceId, reference.threadId, reference.turnId);
+          checkControlItemAppend(reference, turn, undefined, turn.items, admission?.category);
+        },
+        accept: async () => {
+          await this.createItemPublication(reference, admission, undefined, undefined, commit);
+        },
+      }).then(({ artifact: accepted }) => {
+        this.artifacts.set(accepted.id, accepted);
+        this.artifactVersions.set(accepted.id, [versionRecord]);
+        this.refreshWorkspaceCounts(accepted.workspaceId);
+        return accepted;
+      });
+    return this.protectArtifactReference(artifact.workspaceId, artifact.id, () =>
+      this.publishTurn(reference.owner, [reference.turnId], publication, publish)
+    );
   }
 
   /** Publishes no process-local Artifact or event before the complete native submission acknowledges. */
