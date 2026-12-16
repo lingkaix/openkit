@@ -161,6 +161,11 @@ export function scheduledHistoryPublicationIssue(
   return recurringCanonicalTurnPublicationIssue(entry, turn);
 }
 
+/** The original poll backend determines whether a NanoHost launch can authorize delivery. */
+function readPollWorker(coreDb: AutomationStore['coreDb'], entry: CoreSchedulerQueueEntry) {
+  return entry.backendId === 'nanohost' ? readOccupiedWorker(coreDb, entry) : null;
+}
+
 /** Check the original poll, including its exact live launch and package, on both delivery and recovery. */
 export async function validatePollSource(
   input: Pick<Dependencies, 'store' | 'schedules'>,
@@ -169,7 +174,7 @@ export async function validatePollSource(
   occurrence: RecurringOccurrence
 ) {
   const coreDb = input.schedules.coreDb;
-  const session = await readOccupiedWorker(coreDb, source);
+  const session = await readPollWorker(coreDb, entry);
   const turn = readScheduledTurn(input.store, entry);
   if (
     occurrence.snapshot.threadId !== source.threadId ||
@@ -297,7 +302,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
     const originalPoll = await readOriginalEventPoll(schedules, r);
     if (originalPoll) {
       const { pollEntry, poll } = originalPoll;
-      const resident = input.pollSource ? null : await readOccupiedWorker(db, pollEntry);
+      const resident = input.pollSource ? null : await readPollWorker(db, pollEntry);
       const source =
         input.pollSource ??
         (resident?.environmentPackageSnapshotId
