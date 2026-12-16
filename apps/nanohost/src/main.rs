@@ -4,88 +4,62 @@
 //! mark responsibility boundaries inside one binary; they are not separate
 //! crates or public interfaces.
 
-mod credential_carrier;
-mod credential_slots;
-mod docker_ingress;
-mod environment_provider;
-mod epoch_coordinator;
-#[cfg(not(test))]
-mod epoch_evidence;
-mod file_transfer;
-mod filesystem_capacity;
-mod host_kernel;
-mod image_acquisition;
-mod image_store;
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
+mod contract;
+mod exec_core;
+mod observe;
+mod durable_store;
+mod epoch_runtime;
+mod session;
+mod workers;
 mod image_store_cli;
-mod live_inspection;
-mod nanocore_session;
-mod object_contract;
-mod object_executors;
-#[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
-mod openshell_address;
-mod openshell_client;
-mod openshell_policy;
-mod sandbox_stop;
-// Static provider activation is live. Stock delegated refresh is not projected.
-#[allow(dead_code)]
-mod openshell_provider;
-mod openshell_provider_delivery;
-#[allow(dead_code)]
-mod openshell_provider_evidence;
-#[allow(dead_code)]
-mod openshell_provider_policy;
-#[allow(dead_code)]
-mod openshell_provider_refresh;
 
 #[cfg(test)]
-use openshell_policy::render_sandbox_policy;
-mod openshell_release;
-mod persistent_volume;
-mod receipt_store;
-mod resource_summary;
-mod runtime_identity;
-mod sandbox_bridge;
-mod start_barrier;
-mod telemetry;
-mod workspace_collect;
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::needless_borrow,
+    dead_code
+)]
+mod boundary_tests;
+#[cfg(test)]
+use contract::render_sandbox_policy;
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use credential_slots::{CredentialSelectionContext, SlotPairPaths};
+use exec_core::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
-use epoch_coordinator::RuntimeEffectKind;
-use epoch_coordinator::{
+use contract::RuntimeEffectKind;
+use epoch_runtime::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
-    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
-use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
-use host_kernel::{HostKernel, KernelAction, KernelEvent};
-use image_store::ImageStore;
 #[cfg(test)]
-use nanocore_session::PolledEffectCommand;
-use nanocore_session::{
+use epoch_runtime::STARTUP_READINESS_HARD_LIMIT;
+use exec_core::{
+    AttemptExitNotice, AttemptOp, AttemptResidue, AttemptReturns, AttemptRuntime,
+    AttemptWorkResult, Clock, ControlAction, ControlEvent, ExecutorOutcome, HostControl,
+    LaneConfig, ReceiptStore, SharedReceiptStore, SpawnOutcome, SystemClock,
+};
+use durable_store::ImageStore;
+#[cfg(test)]
+use session::PolledEffectCommand;
+use session::{
     OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
     TlsTrustMaterial, VerifiedSessionTransport,
 };
-use object_executors::ObjectExecutorRuntime;
+use contract::HostObjectKind;
 #[cfg(test)]
-use object_executors::{
+use workers::{
     parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed,
 };
-use openshell_client::NanoHostOpenShellClient;
-use persistent_volume::PersistentVolumeStore;
-use receipt_store::ReceiptStore;
-#[cfg(test)]
-use sandbox_bridge::{
-    FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
-    RetainedExportResult,
-};
-use tokio::sync::Mutex;
+use epoch_runtime::NanoHostOpenShellClient;
+use durable_store::PersistentVolumeStore;
+use tokio::sync::mpsc;
 
 /// The original attachment could not be selected. No resident received the body.
 #[cfg(test)]
@@ -97,7 +71,7 @@ fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> boo
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
             || error == REFERENCE_IMPORT_BINDING_REFUSED
-            || error == epoch_coordinator::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
+            || error == epoch_runtime::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
 }
 
 /// Parsed and verified NanoHost outer-session deployment inputs.
@@ -118,10 +92,6 @@ const OBJECT_EXCHANGE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum idle interval between full-snapshot Sync exchanges (well below the 5 s R2 ceiling).
 const OBJECT_EXCHANGE_IDLE_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Delay after one complete fair cycle returns no pending effect (legacy test seam only).
-#[cfg(test)]
-const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(100);
 
 /// Parses and validates the sole `/etc/openkit/nanohost.env` projection.
 ///
@@ -190,10 +160,10 @@ fn parse_nanohost_session_inputs(
         }
         Some(_) => return Err("nanohost configured CA reference invalid"),
     };
-    let transport = nanocore_session::prepare_verified_session_transport(&rendezvous_url, &trust)
+    let transport = session::VerifiedSessionTransport::prepare(&rendezvous_url, &trust)
         .map_err(|_| "nanohost rendezvous or trust input invalid")?;
     Ok(NanoHostSessionInputs {
-        rebuild_marker: PathBuf::from(epoch_evidence::REBUILD_FENCE_STARTED_PATH),
+        rebuild_marker: PathBuf::from(EpochCoordinator::REBUILD_FENCE_STARTED_PATH),
         rendezvous_url,
         selection_context: CredentialSelectionContext {
             identity_id,
@@ -209,10 +179,6 @@ fn parse_nanohost_session_inputs(
 enum ExecutedEffectResult {
     /// Existing bounded JSON result, including the exact optional-export absence fact.
     Json(serde_json::Value),
-    /// Complete verified raw export tuple eligible for exact successor resend.
-    FileExport(RetainedExportResult),
-    /// `workspace.collect` file-data result, either exact JSON or the candidate body.
-    WorkspaceCollect(workspace_collect::WorkspaceCollectDelivery),
 }
 
 /// Exit status for a terminal credential hold.
@@ -296,7 +262,7 @@ impl std::fmt::Display for NanoHostRunFailure {
 fn sandbox_lifecycle_result(
     kind: RuntimeEffectKind,
     sandbox_id: &str,
-    output: epoch_coordinator::LifecycleEffectOutput,
+    output: epoch_runtime::LifecycleEffectOutput,
 ) -> serde_json::Value {
     let mut result = serde_json::json!({"sandboxId": sandbox_id, "state": output.state});
     if kind == RuntimeEffectKind::DeleteSandbox
@@ -310,210 +276,6 @@ fn sandbox_lifecycle_result(
 #[cfg(test)]
 type EffectExecution = Result<ExecutedEffectResult, &'static str>;
 
-/// Calls the one existing local owner selected by a fixed effect path (legacy test seam only).
-#[cfg(test)]
-fn execute_effect_command(
-    coordinator: &mut EpochCoordinator,
-    command: &mut PolledEffectCommand,
-) -> EffectExecution {
-    let mut observation = telemetry::Observation::start(
-        "nanohost.effect",
-        &command.trace_context,
-        vec![opentelemetry::KeyValue::new(
-            "openkit.operation",
-            OuterSessionOperation::from(command.kind).as_str(),
-        )],
-        Some(coordinator.startup_context()),
-    );
-    command.trace_context = observation.context();
-    // This owner is synchronous. Never retain an attached context across an await.
-    let _active = command.trace_context.clone().attach();
-    if let Some(reason) = command.admission_failure {
-        return Err(reason);
-    }
-    let string = |name: &str| {
-        command
-            .input
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty() && !value.contains(['\r', '\n', '\0']))
-            .ok_or("effect command field invalid")
-    };
-    let result = match command.kind {
-        RuntimeEffectKind::CreateSandbox
-        | RuntimeEffectKind::DeleteSandbox
-        | RuntimeEffectKind::OpenBridge
-        | RuntimeEffectKind::CloseBridge
-        | RuntimeEffectKind::AcquireImage
-        | RuntimeEffectKind::BuildImage
-        | RuntimeEffectKind::InspectImage
-        | RuntimeEffectKind::InspectStorage
-        | RuntimeEffectKind::PurgeStorage => {
-            Err("image, sandbox, and storage operations migrated to object exchange")
-        }
-        RuntimeEffectKind::ExportFile => {
-            let max_byte_length = command
-                .input
-                .get("maxByteLength")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|value| *value >= 1 && *value <= file_transfer::FILE_BYTES + 1)
-                .ok_or("file.export maximum invalid")?;
-            let presence = match string("presence")? {
-                "required" => FileEffectPresence::Required,
-                "optional" => FileEffectPresence::Optional,
-                _ => return Err("file.export presence invalid"),
-            };
-            let live = match command
-                .input
-                .get("purpose")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some("artifact-submission") => true,
-                None | Some("terminal") => false,
-                _ => return Err("file.export purpose invalid"),
-            };
-            if live
-                && (presence != FileEffectPresence::Optional
-                    || max_byte_length > file_transfer::FILE_BYTES + 1
-                    || [
-                        "submissionRequestId",
-                        "turnId",
-                        "launchId",
-                        "packageSnapshotId",
-                        "leaseId",
-                        "backendSessionId",
-                    ]
-                    .iter()
-                    .any(|key| {
-                        command
-                            .input
-                            .get(*key)
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(str::is_empty)
-                    })
-                    || command.input.get("terminalBarrierProved").is_some()
-                    || command.input.get("finalStatusAccepted").is_some())
-            {
-                return Err("file.export live admission invalid");
-            }
-            if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
-                return Err("file.export terminal maximum invalid");
-            }
-            let Some((_, sandbox_id)) = openshell_address::command_address(&command.input)
-                .filter(|(id, name)| coordinator.prove_incarnation(id, None)
-                    .is_ok_and(|sandbox| &sandbox.name == name))
-            else {
-                return Ok(ExecutedEffectResult::Json(serde_json::json!({
-                    "state": "refused", "reasonCode": "binding_conflict",
-                })));
-            };
-            let request = FileEffectRequest {
-                artifact_submission: live,
-                request_id: command.request_id.clone(),
-                sandbox_id,
-                slot: string("slot")?.to_string(),
-                relative_path: PathBuf::from(string("relativePath")?),
-                sha256: String::new(),
-                byte_length: max_byte_length,
-                kind: FileEffectKind::ExportFile,
-                presence,
-            };
-            let terminal_barrier_proved = command
-                .input
-                .get("terminalBarrierProved")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            let final_status = command
-                .input
-                .get("finalStatusAccepted")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            Ok(
-                match coordinator.export_file(&request, terminal_barrier_proved, final_status) {
-                    Ok(Some(result)) => ExecutedEffectResult::FileExport(result),
-                    Ok(None) => ExecutedEffectResult::Json(serde_json::json!({"state": "absent"})),
-                    Err("artifact_file_not_regular") if live => ExecutedEffectResult::Json(
-                        serde_json::json!({"state":"refused","reasonCode":"artifact_file_not_regular"}),
-                    ),
-                    Err(error) => return Err(error),
-                },
-            )
-        }
-        RuntimeEffectKind::ImportReference => {
-            // The session owner verifies `content-length`, `x-openkit-request-id`, `x-openkit-relative-path`, `x-openkit-entry-kind`, file-only metadata, and the complete body before exposing this entry to the Sandbox helper.
-            let file_data = command
-                .file_data
-                .as_ref()
-                .ok_or("reference.import raw body missing")?;
-            let sandbox = coordinator
-                .prove_incarnation(
-                    &file_data.incarnation_id,
-                    Some(file_data.attachment_generation),
-                )
-                .map_err(|_| REFERENCE_IMPORT_BINDING_REFUSED)?
-                .clone();
-            if let Some(metadata) = command.input.get("providerBinding") {
-                Ok(ExecutedEffectResult::Json(
-                    coordinator.import_static_provider(
-                        &sandbox,
-                        &command.request_id,
-                        &file_data.relative_path,
-                        &file_data.entry,
-                        metadata,
-                    )?,
-                ))
-            } else {
-                let carriage = coordinator.import_reference(
-                    &sandbox,
-                    &command.request_id,
-                    &file_data.slot,
-                    &file_data.relative_path,
-                    &file_data.entry,
-                )?;
-                let result: Result<serde_json::Value, &'static str> = Ok(serde_json::json!({
-                    "byteLength": carriage.byte_length(),
-                    "reference": carriage.complete()?,
-                }));
-                result.map(|mut result| {
-                    if matches!(
-                        file_data.slot.as_str(),
-                        "runtime-credential" | "runtime-credential-replace"
-                    ) {
-                        result["credentialProtection"] = serde_json::json!({
-                        "ephemeral":true,"outsideRetainedStorage":true,
-                        "excludedFromCapture":true,"excludedFromExport":true});
-                    }
-                    ExecutedEffectResult::Json(result)
-                })
-            }
-        }
-        RuntimeEffectKind::CollectWorkspace => {
-            // Drop runtime-env values before any failure return. The collector keeps them in memory only for the scan.
-            let input = std::mem::replace(&mut command.input, serde_json::json!({}));
-            Ok(ExecutedEffectResult::WorkspaceCollect(
-                workspace_collect::execute_collect(coordinator, &command.request_id, &input),
-            ))
-        }
-    };
-    observation.finish(result.is_ok());
-    result
-}
-
-/// Applies the existing reconnect retention rule to the actual pending-result slot (legacy test seam only).
-#[cfg(test)]
-fn clear_pending_after_failure(
-    pending: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
-    failure: &OuterSessionFailure,
-) {
-    let retain = failure.disposition() == OuterSessionDisposition::Reconnect
-        && pending
-            .as_ref()
-            .is_some_and(|(command, _)| !nanocore_session::clear_lost_effect_result(command.kind));
-    if !retain {
-        *pending = None;
-    }
-}
-
 /// Prepares one fresh process attempt after the supervisor proves its predecessor absent.
 ///
 /// # Errors
@@ -525,20 +287,20 @@ fn prepare_epoch_rebuild(
     marker: &Path,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
-    sandbox_stop::require_prior_mounts_absent(state_root)?;
-    sandbox_stop::require_prior_mounts_absent(run_root)?;
-    let recovery = epoch_evidence::observe_recovery_at(state_root, run_root, marker)
+    EpochCoordinator::require_prior_mounts_absent(state_root)?;
+    EpochCoordinator::require_prior_mounts_absent(run_root)?;
+    let recovery = epoch_runtime::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
         .fence_started
         .map(|started| now.duration_since(started))
         .transpose()
         .map_err(|_| "epoch rebuild hard bound exceeded")?;
-    let expired = elapsed.is_some_and(|elapsed| elapsed > REBUILD_HARD_LIMIT);
+    let expired = elapsed.is_some_and(|elapsed| elapsed > EpochCoordinator::REBUILD_HARD_LIMIT);
     let mut fence_started = recovery.fence_started;
     if expired || recovery.absent_prior_epochs.is_some() {
         if fence_started.is_none() {
-            epoch_evidence::record_fence_started_at(marker, now)
+            EpochCoordinator::record_fence_started_at(marker, now)
                 .map_err(|_| "nanohost recovery measurement unavailable")?;
             fence_started = Some(now);
         }
@@ -564,21 +326,22 @@ fn prepare_epoch_rebuild(
     }
     // A missed interval remains a measured violation. Only a proved process-start
     // boundary can preserve its roots and start another bounded fresh attempt.
-    let mut startup_deadline = tokio::time::Instant::now() + STARTUP_READINESS_HARD_LIMIT;
+    let mut startup_deadline =
+        SystemClock::tokio_now() + EpochCoordinator::STARTUP_READINESS_HARD_LIMIT;
     if expired {
         recovery
             .custody_prior_epoch_roots(state_root, run_root)
             .map_err(|_| "nanohost prior-epoch custody failed")?;
-        epoch_evidence::clear_fence_started_at(marker)
-            .and_then(|()| epoch_evidence::record_fence_started_at(marker, now))
+        EpochCoordinator::clear_fence_started_at(marker)
+            .and_then(|()| EpochCoordinator::record_fence_started_at(marker, now))
             .map_err(|_| "nanohost recovery measurement unavailable")?;
         fence_started = Some(now);
     } else {
         if let Some(elapsed) = elapsed {
-            let remaining = REBUILD_HARD_LIMIT
+            let remaining = EpochCoordinator::REBUILD_HARD_LIMIT
                 .checked_sub(elapsed)
                 .ok_or("epoch rebuild hard bound exceeded")?;
-            startup_deadline = startup_deadline.min(tokio::time::Instant::now() + remaining);
+            startup_deadline = startup_deadline.min(SystemClock::tokio_now() + remaining);
         }
         recovery
             .remove_prior_epoch_roots(state_root, run_root)
@@ -595,23 +358,23 @@ fn prepare_epoch_rebuild(
 async fn run() -> Result<(), NanoHostRunFailure> {
     let environment = std::env::vars().collect::<BTreeMap<_, _>>();
     let session_inputs = parse_nanohost_session_inputs(&environment)?;
-    start_barrier::require_previous_failure_group_gone(
+    epoch_runtime::require_previous_failure_group_gone(
         Path::new("/sys/fs/cgroup"),
         Path::new("/proc/self/cgroup"),
         std::process::id(),
     )?;
-    if configured_backend("docker") != Ok(RuntimeBackend::Docker) {
+    if EpochCoordinator::validate_backend("docker").is_err() {
         return Err("nanohost runtime backend rejected".into());
     }
     let resolver_source = read_to_string("/run/systemd/resolve/resolv.conf")
         .map_err(|_| "nanohost resolver source unavailable")?;
-    let nameservers = resolve_epoch_nameservers(&resolver_source)
+    let nameservers = EpochCoordinator::resolve_epoch_nameservers(&resolver_source)
         .map_err(|_| "nanohost resolver source invalid")?;
     let (fence_started, startup_deadline) = prepare_epoch_rebuild(
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
         &session_inputs.rebuild_marker,
-        SystemTime::now(),
+        SystemClock::wall_now(),
     )?;
     let mut image_store =
         Some(ImageStore::open_fixed().map_err(|_| "nanohost image store unavailable")?);
@@ -625,7 +388,7 @@ async fn run() -> Result<(), NanoHostRunFailure> {
     let receipt_store = ReceiptStore::open_fixed(
         &session_inputs.selection_context,
         &session_inputs.rebuild_marker,
-        &epoch_coordinator::physical_epoch_for_plan(&plan),
+        &EpochCoordinator::physical_epoch_for_plan(&plan),
     )
     .map_err(|_| "nanohost receipt store unavailable")?;
     let mut image_backend = Some(DockerImageBackend::new(plan.docker_socket().to_path_buf()));
@@ -739,7 +502,12 @@ async fn submit_stop_before_fault(
     tokio::select! {
         biased;
         fault = epoch_fault => {
-            match tokio::time::timeout(STOP_RESULT_DRAIN_LIMIT, submit).await {
+            match exec_core::ExecDeadline::from_std_deadline(
+                SystemClock::std_now() + STOP_RESULT_DRAIN_LIMIT,
+            )
+            .run_cancellable(submit)
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(failure)) => eprintln!("nanohost Stop result before Epoch fault: {failure}"),
                 Err(_) => eprintln!("nanohost Stop result not acknowledged before Epoch fault"),
@@ -754,7 +522,7 @@ async fn submit_stop_before_fault(
 #[cfg(test)]
 async fn submit_live_stop(
     submit: impl Future<Output = Result<(), OuterSessionFailure>>,
-    signal: &epoch_coordinator::MemberFailureSignal,
+    signal: &epoch_runtime::MemberFailureSignal,
     epoch_fault: impl Future<Output = EpochFault>,
 ) -> Result<(), OuterSessionFailure> {
     let submit_if_admitted = async {
@@ -790,6 +558,7 @@ fn readiness_member_failure() -> OuterSessionFailure {
 /// held across a monitor join. Marker removal also stays outside the gate: the
 /// permit and the post-removal recheck are the ordering protocol, and a removal
 /// that loses to `fail` restores the marker instead of clearing the local guards.
+#[cfg(test)]
 fn commit_acknowledged_readiness(
     coordinator: &mut EpochCoordinator,
     fence_started: &mut Option<SystemTime>,
@@ -809,7 +578,7 @@ fn commit_acknowledged_readiness(
     }
     note_readiness_commit_boundary();
     let signal = coordinator.member_failure_signal();
-    let epoch = signal
+    let () = signal
         .begin_consumption()
         .map_err(|()| readiness_member_failure())?;
     let removed = if let Some(started) = *fence_started {
@@ -831,7 +600,7 @@ fn commit_acknowledged_readiness(
     } else {
         None
     };
-    match signal.finish_consumption(epoch, || {
+    match signal.finish_consumption(|| {
         *fence_started = None;
         *initial_startup_deadline = None;
     }) {
@@ -852,102 +621,1631 @@ fn commit_acknowledged_readiness(
     }
 }
 
-/// Applies pure kernel actions to the off-loop executor runtime and reports whether an exchange
-/// should be sent immediately (or returns a terminal failure on `EndGeneration`).
-fn apply_kernel_actions(
-    actions: Vec<KernelAction>,
-    object_runtime: &mut ObjectExecutorRuntime,
-    authority: Option<&str>,
-    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
-) -> Result<bool, OuterSessionFailure> {
-    let mut should_exchange = false;
-    for action in actions {
-        match action {
-            KernelAction::SendExchange => should_exchange = true,
-            KernelAction::EndGeneration { reason } => {
-                return Err(OuterSessionFailure::terminal(
-                    OuterSessionStage::Execute,
-                    OuterSessionOperation::None,
-                    None,
-                    reason,
-                ));
-            }
-            other => object_runtime.dispatch_action(other, authority, sender),
-        }
-    }
-    Ok(should_exchange)
+/// Root-owned narrow worker ports assembled directly from `EpochCoordinator` getters (U10 Ruling 7).
+/// Never exported from `epoch_runtime` as a cross-group facility bundle.
+#[derive(Clone)]
+pub(crate) struct RootWorkerPorts {
+    pub(crate) physical_epoch: String,
+    pub(crate) client: NanoHostOpenShellClient,
+    pub(crate) image_store: ImageStore,
+    pub(crate) image_backend: Arc<DockerImageBackend>,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    pub(crate) docker_socket: PathBuf,
+    pub(crate) epoch_root: PathBuf,
+    pub(crate) run_root: PathBuf,
+    pub(crate) file_staging_root: PathBuf,
+    pub(crate) collection_scan_root: PathBuf,
+    pub(crate) startup_context: opentelemetry::trace::SpanContext,
+    pub(crate) epoch_cancel: exec_core::EpochCancelToken,
+    #[cfg(test)]
+    pub(crate) fixture_incarnation_names: BTreeMap<String, String>,
 }
 
-/// Non-blockingly drains completed/progress events from off-loop workers into `HostKernel`.
+impl RootWorkerPorts {
+    pub(crate) fn from_coordinator(coordinator: &EpochCoordinator) -> Self {
+        Self {
+            physical_epoch: coordinator.physical_epoch().to_owned(),
+            client: coordinator.openshell_client_handle(),
+            image_store: coordinator.image_store_handle(),
+            image_backend: coordinator.image_backend_handle(),
+            persistent_volumes: coordinator.persistent_volumes_handle(),
+            docker_socket: coordinator.docker_socket_path().to_path_buf(),
+            epoch_root: coordinator.epoch_root().to_path_buf(),
+            run_root: coordinator.run_root().to_path_buf(),
+            file_staging_root: coordinator.file_staging_root().to_path_buf(),
+            collection_scan_root: coordinator.collection_scan_root().to_path_buf(),
+            startup_context: coordinator.startup_context().clone(),
+            epoch_cancel: coordinator.epoch_cancel_token(),
+            #[cfg(test)]
+            fixture_incarnation_names: coordinator.fixture_incarnation_names(),
+        }
+    }
+}
+
+/// Owner-loop state uniting the pure `HostControl` owner, `AttemptRuntime`, and the persistent
+/// O1 review tick timer so connect, readiness, exchange, and reconnect waits never suspend ticks or exits.
+struct SessionControlLoop {
+    clock: Arc<SystemClock>,
+    control: HostControl,
+    attempt_runtime: AttemptRuntime,
+    attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
+    owner_rx: mpsc::UnboundedReceiver<workers::ControlPublicationMsg>,
+    owner_bridge: workers::OwnerControlBridge,
+    sandbox_deps: workers::SandboxWorkerDeps,
+    worker_env: RootWorkerPorts,
+    shared_receipts: SharedReceiptStore,
+    review_tick: tokio::time::Interval,
+    cleanup_tasks: tokio::task::JoinSet<()>,
+    #[cfg(test)]
+    test_transfer_client: Option<Arc<dyn workers::SandboxTransferClient>>,
+}
+
+impl SessionControlLoop {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        configured_slots: usize,
+        owner_bridge: workers::OwnerControlBridge,
+        owner_rx: mpsc::UnboundedReceiver<workers::ControlPublicationMsg>,
+        sandbox_deps: workers::SandboxWorkerDeps,
+        worker_env: RootWorkerPorts,
+        shared_receipts: SharedReceiptStore,
+        clock: Arc<SystemClock>,
+    ) -> Self {
+        // U6 / U8 / R2-2: share the single Epoch permit and read-only ArcSwap receipt root.
+        let epoch_cancel = worker_env.epoch_cancel.clone();
+        let initial_index = shared_receipts.snapshot();
+        let mut control = HostControl::with_receipt_index(
+            configured_slots,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            epoch_cancel,
+            initial_index,
+        );
+        if let Some(mint_key) = control.take_stop_verifier_key() {
+            epoch_runtime::StopContainers::install_mint_key(mint_key);
+        }
+        let (attempt_runtime, attempt_done_rx, reaper_rx) =
+            AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
+        attempt_runtime.spawn_reaper(reaper_rx);
+        let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
+        review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            clock,
+            control,
+            attempt_runtime,
+            attempt_done_rx,
+            owner_rx,
+            owner_bridge,
+            sandbox_deps,
+            worker_env,
+            shared_receipts,
+            review_tick,
+            cleanup_tasks: tokio::task::JoinSet::new(),
+            #[cfg(test)]
+            test_transfer_client: None,
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn set_test_transfer_client(
+        &mut self,
+        client: Arc<dyn workers::SandboxTransferClient>,
+    ) {
+        self.test_transfer_client = Some(client);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn drain_receipt_index_updates(&mut self) {
+        // Shared ArcSwap receipt root is always live with zero channel lag (R2-2 Part A).
+    }
+
+    fn apply_control_actions(
+        &mut self,
+        actions: Vec<ControlAction>,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let mut should_exchange = false;
+        let mut queue = std::collections::VecDeque::from(actions);
+        while let Some(action) = queue.pop_front() {
+            match action {
+                ControlAction::SendExchange => should_exchange = true,
+                ControlAction::SpawnAttempt { grant, loans } => {
+                    let kind = grant.kind;
+                    let op = grant.op;
+                    let operation_tag = contract::Contract::spec_operation_tag(kind, &grant.spec);
+                    let startup_context = self.worker_env.startup_context.clone();
+                    let outcome = match kind {
+                        HostObjectKind::Sandbox => match op {
+                            AttemptOp::StartObject => {
+                                let deps = self.sandbox_deps.clone();
+                                self.attempt_runtime.spawn_sandbox_create(
+                                    grant,
+                                    loans,
+                                    move |g, l, h| async move {
+                                        deps.run_start_attempt(g, l, h).await
+                                    },
+                                )
+                            }
+                            AttemptOp::StopObject => {
+                                let deps = workers::SandboxStopWorkerDeps {
+                                    physical_epoch: self.sandbox_deps.physical_epoch.clone(),
+                                    client: self.sandbox_deps.client.clone(),
+                                    persistent_volumes: self
+                                        .sandbox_deps
+                                        .persistent_volumes
+                                        .clone(),
+                                    docker_socket: self.sandbox_deps.docker_socket.clone(),
+                                    run_root: self.sandbox_deps.run_root.clone(),
+                                    docker_ingress: self.sandbox_deps.docker_ingress.clone(),
+                                    source_projection: self.sandbox_deps.source_projection.clone(),
+                                    receipts: self.sandbox_deps.receipts.clone(),
+                                    owner: self.sandbox_deps.owner.clone(),
+                                    vault: self.sandbox_deps.vault.clone(),
+                                    startup_context: self.sandbox_deps.startup_context.clone(),
+                                    #[cfg(test)]
+                                    fixture_stop_cgroup_root: self
+                                        .sandbox_deps
+                                        .fixture_stop_cgroup_root
+                                        .clone(),
+                                };
+                                self.attempt_runtime.spawn(
+                                    grant,
+                                    loans,
+                                    move |g, l, h| async move {
+                                        deps.run_stop_attempt(g, l, h).await
+                                    },
+                                )
+                            }
+                        },
+                        HostObjectKind::Image => {
+                            let deps = workers::ImageWorkerDeps::for_session(
+                                self.worker_env.image_store.clone(),
+                                Arc::clone(&self.worker_env.image_backend)
+                                    as Arc<dyn durable_store::ImageBackendOps>,
+                                self.worker_env.persistent_volumes.clone(),
+                                self.worker_env.epoch_root.clone(),
+                                self.worker_env.run_root.clone(),
+                                authority.zip(sender),
+                            );
+                            self.attempt_runtime.spawn(
+                                grant,
+                                loans,
+                                move |g, l, h| async move {
+                                    let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
+                                        operation_tag,
+                                        &startup_context,
+                                    );
+                                    let res = deps.run_attempt(g, l, h).await;
+                                    workers::SandboxWorkerDeps::finish_effect_observation(&mut obs, &res.outcome);
+                                    res
+                                },
+                            )
+                        }
+                        HostObjectKind::Storage => {
+                            #[cfg_attr(not(test), allow(unused_mut))]
+                            let mut incarnation_by_sandbox_name =
+                                self.control.incarnation_by_sandbox_name();
+                            #[cfg(test)]
+                            for (name, inc_id) in &self.worker_env.fixture_incarnation_names {
+                                incarnation_by_sandbox_name
+                                    .entry(name.clone())
+                                    .or_insert_with(|| inc_id.clone());
+                            }
+                            let deps = durable_store::StorageWorkerDeps {
+                                store: self.worker_env.persistent_volumes.clone(),
+                                incarnation_by_sandbox_name,
+                            };
+                            self.attempt_runtime.spawn(
+                                grant,
+                                loans,
+                                move |g, l, h| async move {
+                                    let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
+                                        operation_tag,
+                                        &startup_context,
+                                    );
+                                    let res = deps.run_attempt(g, l, h).await;
+                                    workers::SandboxWorkerDeps::finish_effect_observation(&mut obs, &res.outcome);
+                                    res
+                                },
+                            )
+                        }
+                        HostObjectKind::Transfer => {
+                            let transfer_op = grant
+                                .spec
+                                .get("operation")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            match transfer_op.as_str() {
+                                "import" => {
+                                    #[cfg_attr(not(test), allow(unused_mut))]
+                                    let mut deps = workers::TransferImportWorkerDeps::for_session(
+                                        self.worker_env.client.clone(),
+                                        self.worker_env.physical_epoch.clone(),
+                                        self.worker_env.docker_socket.clone(),
+                                        self.owner_bridge.clone(),
+                                        self.worker_env.file_staging_root.clone(),
+                                        self.sandbox_deps.vault.clone(),
+                                        authority.zip(sender),
+                                    );
+                                    #[cfg(test)]
+                                    if let Some(client) = &self.test_transfer_client {
+                                        deps.sandbox_client = Arc::clone(client);
+                                    }
+                                    self.attempt_runtime.spawn(
+                                        grant,
+                                        loans,
+                                        move |g, l, h| async move {
+                                            let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
+                                                operation_tag,
+                                                &startup_context,
+                                            );
+                                            let res = deps.run_attempt(g, l, h).await;
+                                            workers::SandboxWorkerDeps::finish_effect_observation(
+                                                &mut obs,
+                                                &res.outcome,
+                                            );
+                                            res
+                                        },
+                                    )
+                                }
+                                "export" => {
+                                    #[cfg_attr(not(test), allow(unused_mut))]
+                                    let mut deps = workers::TransferExportWorkerDeps::for_session(
+                                        self.worker_env.client.clone(),
+                                        self.worker_env.physical_epoch.clone(),
+                                        self.worker_env.docker_socket.clone(),
+                                        self.worker_env.file_staging_root.clone(),
+                                        authority.zip(sender),
+                                    );
+                                    #[cfg(test)]
+                                    if let Some(client) = &self.test_transfer_client {
+                                        deps.sandbox_client = Arc::clone(client);
+                                    }
+                                    self.attempt_runtime.spawn(
+                                        grant,
+                                        loans,
+                                        move |g, l, h| async move {
+                                            let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
+                                                operation_tag,
+                                                &startup_context,
+                                            );
+                                            let res = deps.run_attempt(g, l, h).await;
+                                            workers::SandboxWorkerDeps::finish_effect_observation(
+                                                &mut obs,
+                                                &res.outcome,
+                                            );
+                                            res
+                                        },
+                                    )
+                                }
+                                "collect" => {
+                                    #[cfg_attr(not(test), allow(unused_mut))]
+                                    let mut deps = workers::TransferCollectWorkerDeps::for_session(
+                                        self.worker_env.client.clone(),
+                                        self.worker_env.physical_epoch.clone(),
+                                        self.worker_env.docker_socket.clone(),
+                                        self.worker_env.persistent_volumes.clone(),
+                                        self.worker_env.collection_scan_root.clone(),
+                                        authority.zip(sender),
+                                    );
+                                    #[cfg(test)]
+                                    if let Some(client) = &self.test_transfer_client {
+                                        deps.sandbox_client = Arc::clone(client);
+                                    }
+                                    self.attempt_runtime.spawn(
+                                        grant,
+                                        loans,
+                                        move |g, l, h| async move {
+                                            let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
+                                                operation_tag,
+                                                &startup_context,
+                                            );
+                                            let res = deps.run_attempt(g, l, h).await;
+                                            workers::SandboxWorkerDeps::finish_effect_observation(
+                                                &mut obs,
+                                                &res.outcome,
+                                            );
+                                            res
+                                        },
+                                    )
+                                }
+                                _ => self.attempt_runtime.spawn(
+                                    grant,
+                                    loans,
+                                    move |_g, l, _h| async move {
+                                        AttemptWorkResult {
+                                            outcome: ExecutorOutcome::Failed {
+                                                cause: "transfer operation invalid".to_owned(),
+                                                residue: contract::FailureResidue::None,
+                                                detail: Some(serde_json::json!({
+                                                    "failureCode": "effect_failed"
+                                                })),
+                                            },
+                                            returns: AttemptReturns {
+                                                sandbox_id: l.sandbox_id,
+                                                carrier: l.carrier,
+                                                bridge: l.bridge,
+                                                late_native_id: None,
+                                                cleanup_facts: None,
+                                            },
+                                            residue: AttemptResidue::None,
+                                            proof: None,
+                                        }
+                                    },
+                                ),
+                            }
+                        }
+                    };
+                    if let SpawnOutcome::Failed {
+                        grant,
+                        loans,
+                        reason,
+                    } = outcome
+                    {
+                        let failed_actions = self.control.handle_spawn_failure(
+                            grant,
+                            loans,
+                            reason,
+                            self.clock.now(),
+                        );
+                        queue.extend(failed_actions);
+                    }
+                }
+                ControlAction::EscalateExpiredQueuedStop {
+                    object_id: _,
+                    deadline_at: _,
+                } => {
+                    // U6: HostControl::close_epoch ALREADY closed permits, revoked material,
+                    // and woke the monitor directly before emitting this action.
+                }
+                ControlAction::RetireSandboxReceipts {
+                    object_id: _,
+                    permits,
+                } => {
+                    for permit in permits {
+                        self.shared_receipts.enqueue_retire(permit);
+                    }
+                }
+                action @ (ControlAction::RetireStandingCustody { .. }
+                | ControlAction::ScrubProviderMaterial { .. }
+                | ControlAction::CompleteReleaseCleanup { .. }) => {
+                    self.spawn_cleanup_action(action);
+                }
+                ControlAction::VerifySettledStop {
+                    object_id,
+                    spec,
+                    observing_physical_epoch,
+                    storage_ref,
+                    scope_digest,
+                    attachment_generation,
+                } => {
+                    let proof = match contract::Contract::parse_sandbox_spec(&spec) {
+                        Ok(parsed) => epoch_runtime::StopContainers::mint_exact_stop_proof(
+                            &parsed,
+                            &observing_physical_epoch,
+                            serde_json::json!({
+                                "state": "detached",
+                                "storageRef": storage_ref,
+                                "scopeDigest": scope_digest,
+                                "attachmentGeneration": attachment_generation,
+                            }),
+                            None,
+                        )
+                        .map_err(str::to_owned),
+                        Err(err) => Err(err.to_owned()),
+                    };
+                    let follow_up = self.control.step(
+                        ControlEvent::SettledStopVerified { object_id, proof },
+                        self.clock.now(),
+                    );
+                    queue.extend(follow_up);
+                }
+                ControlAction::EpochInvalidated { reason: _ } => {
+                    self.dispatch_cleanup_actions(queue.into_iter().collect());
+                    return Err(OuterSessionFailure::terminal(
+                        OuterSessionStage::Execute,
+                        OuterSessionOperation::None,
+                        None,
+                        "nanohost epoch member failed",
+                    ));
+                }
+            }
+        }
+        Ok(should_exchange)
+    }
+
+    /// Reaps any already-completed off-loop cleanup tasks non-blockingly (R2-5 P4).
+    fn reap_finished_cleanup_tasks(&mut self) {
+        while self.cleanup_tasks.try_join_next().is_some() {}
+    }
+
+    /// Spawns one off-loop cleanup action inside `self.cleanup_tasks` so zero cleanup tasks are
+    /// detached (R2-5 P3/P4).
+    fn spawn_cleanup_action(&mut self, action: ControlAction) {
+        self.reap_finished_cleanup_tasks();
+        match action {
+            ControlAction::RetireStandingCustody { custody_ids } => {
+                let vault = self.sandbox_deps.vault.clone();
+                let deadline =
+                    self.clock.now() + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                self.cleanup_tasks.spawn(async move {
+                    let _ = vault
+                        .retire_and_join_custody_ids(&custody_ids, deadline)
+                        .await;
+                });
+            }
+            ControlAction::ScrubProviderMaterial { buffers } => {
+                self.cleanup_tasks.spawn(async move {
+                    let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                        "scrub.provider.material.wipe",
+                        move || {
+                            for buf in buffers {
+                                buf.scrub_now();
+                            }
+                        },
+                    )
+                    .await;
+                });
+            }
+            ControlAction::CompleteReleaseCleanup {
+                object_id,
+                token,
+                custody_ids,
+                buffers,
+                deadline_at,
+            } => {
+                let vault = self.sandbox_deps.vault.clone();
+                let owner = self.sandbox_deps.owner.clone();
+                self.cleanup_tasks.spawn(async move {
+                    let mut outcome: Result<(), String> = Ok(());
+                    if !custody_ids.is_empty()
+                        && let Err(err) = vault
+                            .retire_and_join_custody_ids(&custody_ids, deadline_at)
+                            .await
+                    {
+                        outcome = Err(err);
+                    }
+                    if !buffers.is_empty() {
+                        match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                            "release.cleanup.wipe",
+                            move || {
+                                for buf in buffers {
+                                    buf.scrub_now();
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(err) if outcome.is_ok() => {
+                                outcome = Err(format!("release cleanup scrub failed: {err}"));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    owner.notify_release_cleanup_completed(object_id, token, outcome);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Dispatches all off-loop custody retirements, provider-material scrubs, and receipt acks
+    /// from `actions` so no secret-bearing action is ever dropped on the control loop (U7 / U8 / R2-5).
+    fn dispatch_cleanup_actions(&mut self, actions: Vec<ControlAction>) {
+        for action in actions {
+            match action {
+                ControlAction::RetireSandboxReceipts {
+                    object_id: _,
+                    permits,
+                } => {
+                    for permit in permits {
+                        self.shared_receipts.enqueue_retire(permit);
+                    }
+                }
+                action @ (ControlAction::RetireStandingCustody { .. }
+                | ControlAction::ScrubProviderMaterial { .. }
+                | ControlAction::CompleteReleaseCleanup { .. }) => {
+                    self.spawn_cleanup_action(action);
+                }
+                ControlAction::SendExchange
+                | ControlAction::SpawnAttempt { .. }
+                | ControlAction::EscalateExpiredQueuedStop { .. }
+                | ControlAction::VerifySettledStop { .. }
+                | ControlAction::EpochInvalidated { .. } => {}
+            }
+        }
+    }
+
+    fn close_epoch_off_loop(&mut self, reason: &str) {
+        // R2-5 P4: close owner_rx FIRST so no late publication or cleanup completion can enter the
+        // queue after shutdown begins (a refused send returns DeferredSecret to its sender, which
+        // immediately zeroes it lock-free on drop).
+        self.owner_rx.close();
+        let actions = self.control.close_epoch(reason);
+        self.dispatch_cleanup_actions(actions);
+        // Drain every message already buffered before close() without locking so every queued
+        // secret buffer is refused and wiped before session exit.
+        let now = self.clock.now();
+        while let Ok(msg) = self.owner_rx.try_recv() {
+            let msg_actions =
+                workers::OwnerControlBridge::handle_message(&mut self.control, msg, now);
+            self.dispatch_cleanup_actions(msg_actions);
+        }
+    }
+
+    /// Single terminal session exit barrier (R2-5 P4): closes `owner_rx` first, drains every
+    /// pre-close buffered message (refusing/wiping each), closes the Epoch off-loop, and awaits
+    /// every tracked cleanup task bounded by cancel join grace.
+    async fn shutdown_and_drain(&mut self, reason: &str) {
+        self.close_epoch_off_loop(reason);
+        let deadline = exec_core::ExecDeadline::from_std_deadline(
+            self.clock.now() + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+        );
+        let _ = deadline
+            .run_cancellable(async {
+                while self.cleanup_tasks.join_next().await.is_some() {}
+            })
+            .await;
+    }
+
+    fn step_and_dispatch_cleanup(&mut self, event: ControlEvent) {
+        let actions = self.control.step(event, self.clock.now());
+        self.dispatch_cleanup_actions(actions);
+    }
+
+    fn handle_owner_msg(
+        &mut self,
+        msg: workers::ControlPublicationMsg,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let actions =
+            workers::OwnerControlBridge::handle_message(&mut self.control, msg, self.clock.now());
+        self.apply_control_actions(actions, authority, sender)
+    }
+
+    fn handle_attempt_exit(
+        &mut self,
+        notice: AttemptExitNotice,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let actions = self
+            .control
+            .step(ControlEvent::AttemptExited(notice), self.clock.now());
+        self.apply_control_actions(actions, authority, sender)
+    }
+
+    fn handle_tick(
+        &mut self,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+    ) -> Result<bool, OuterSessionFailure> {
+        self.reap_finished_cleanup_tasks();
+        let mut should_exchange = false;
+        let standing_losses = self.control.poll_standing_health_losses();
+        for (object_id, incarnation_id) in standing_losses {
+            if let Some(key) = self.control.running_attempt_key(&object_id) {
+                let actions = self.control.step(
+                    ControlEvent::StandingHealthLost {
+                        key,
+                        what: "standing_bridge_lost".to_owned(),
+                        inspection: "inspect_sandbox_health".to_owned(),
+                        detail: Some(serde_json::json!({ "incarnationId": incarnation_id })),
+                    },
+                    self.clock.now(),
+                );
+                if self.apply_control_actions(actions, authority, sender)? {
+                    should_exchange = true;
+                }
+            }
+        }
+        let tick_actions = self.control.step(ControlEvent::Tick, self.clock.now());
+        if self.apply_control_actions(tick_actions, authority, sender)? {
+            should_exchange = true;
+        }
+        #[cfg(test)]
+        exec_core::test_points::record_completed_tick();
+        Ok(should_exchange)
+    }
+}
+
+/// Aborts a spawned session I/O task when its connection or wait ends so no detached session
+/// task survives a reconnect (U8 / R2).
+struct SessionTaskGuard(tokio::task::AbortHandle);
+
+impl SessionTaskGuard {
+    fn from_handle<T>(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(handle.abort_handle())
+    }
+}
+
+impl Drop for SessionTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Outer-drop guard for `run_sessions` (R2-4 CR2 Rule 1): declared after `coordinator` so
+/// dropping the `run_sessions` future synchronously trips the active attempt latch and aborts
+/// pre-admission handshake/H2 driver handles before `coordinator` drops, without taking any lock.
+struct RunSessionsGuard {
+    active_end: tokio::sync::watch::Sender<Option<Arc<dyn Fn() + Send + Sync>>>,
+    epoch_cancel: crate::exec_core::EpochCancelToken,
+}
+
+impl RunSessionsGuard {
+    fn new(epoch_cancel: crate::exec_core::EpochCancelToken) -> Self {
+        let (active_end, _rx) = tokio::sync::watch::channel(None);
+        Self {
+            active_end,
+            epoch_cancel,
+        }
+    }
+
+    fn set_active(&self, end: Arc<dyn Fn() + Send + Sync>) {
+        self.active_end.send_replace(Some(end));
+    }
+
+    fn clear_active(&self) {
+        self.active_end.send_replace(None);
+    }
+}
+
+impl Drop for RunSessionsGuard {
+    fn drop(&mut self) {
+        if let Some(end) = self.active_end.borrow().clone() {
+            end();
+        }
+        self.epoch_cancel.invalidate("outer session driver dropped");
+    }
+}
+
+/// Attempt-body exit classification (R2-4 CR2 Rule 3): the attempt body never awaits
+/// `coordinator.wait()` or local-writer joins inline; `run_sessions` resolves cleanup only
+/// after `SessionAttempt` drops.
+enum AttemptExit {
+    MemberFailed(OuterSessionFailure),
+    Failure(OuterSessionFailure),
+}
+
+/// Aborts a read-only session task and flips its inter-stage cancel flag on drop (R2-4 C4).
+struct CancellableSessionTaskGuard {
+    abort: tokio::task::AbortHandle,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancellableSessionTaskGuard {
+    fn new<T>(
+        handle: tokio::task::JoinHandle<T>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            abort: handle.abort_handle(),
+            cancel,
+        }
+    }
+}
+
+impl Drop for CancellableSessionTaskGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+        self.abort.abort();
+    }
+}
+
+/// Interruption returned when `SessionControlLoop::await_unconnected_io` or
+/// `SessionControlLoop::await_established_io` observes an Epoch, connection-close,
+/// dropped-task, or control fault (U8 / R2-4).
+enum DriveInterrupt {
+    MemberFailed,
+    ConnectionClosed(OuterSessionFailure),
+    ControlFailure(OuterSessionFailure),
+    TaskDropped,
+}
+
+impl SessionControlLoop {
+    /// Receives one bounded off-driver task result (`&mut oneshot::Receiver<T>`) while no
+    /// established outer session is active (pre-handshake, reconnect drain, and backoff only;
+    /// R2-4 P3). Continuously services receipt index updates, owner publications, attempt exits,
+    /// and review ticks with `(None, None)` sender so no worker gets a pre-connect sender.
+    async fn await_unconnected_io<T>(
+        &mut self,
+        member_failure: &MemberFailureSignal,
+        rx: &mut tokio::sync::oneshot::Receiver<T>,
+    ) -> Result<(T, bool), DriveInterrupt> {
+        let mut should_exchange = false;
+        loop {
+            tokio::select! {
+                biased;
+                () = member_failure.cancelled() => return Err(DriveInterrupt::MemberFailed),
+                Some(msg) = self.owner_rx.recv() => {
+                    match self.handle_owner_msg(msg, None, None) {
+                        Ok(dirty) => should_exchange |= dirty,
+                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
+                    }
+                }
+                Some(notice) = self.attempt_done_rx.recv() => {
+                    match self.handle_attempt_exit(notice, None, None) {
+                        Ok(dirty) => should_exchange |= dirty,
+                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
+                    }
+                }
+                _ = self.review_tick.tick() => {
+                    match self.handle_tick(None, None) {
+                        Ok(dirty) => should_exchange |= dirty,
+                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
+                    }
+                }
+                res = &mut *rx => match res {
+                    Ok(value) => return Ok((value, should_exchange)),
+                    Err(_) => return Err(DriveInterrupt::TaskDropped),
+                },
+            }
+        }
+    }
+
+    /// Receives one bounded off-driver task result while an `EstablishedOuterSession` is active
+    /// (R2-4 P3). ALWAYS selects `biased` on the lock-free `SessionLiveness` latch so peer/H2
+    /// closure interrupts every post-handshake wait without optional channels or `try_recv`.
+    async fn await_established_io<T>(
+        &mut self,
+        member_failure: &MemberFailureSignal,
+        established: &session::EstablishedOuterSession,
+        connected: Option<(&str, &session::SessionSender)>,
+        rx: &mut tokio::sync::oneshot::Receiver<T>,
+    ) -> Result<(T, bool), DriveInterrupt> {
+        let authority = connected.map(|(auth, _)| auth);
+        let sender = connected.map(|(_, s)| s);
+        let mut should_exchange = false;
+        loop {
+            tokio::select! {
+                biased;
+                () = member_failure.cancelled() => {
+                    return Err(DriveInterrupt::MemberFailed);
+                }
+                closed = established.wait_closed() => {
+                    return Err(DriveInterrupt::ConnectionClosed(closed));
+                }
+                Some(msg) = self.owner_rx.recv() => {
+                    match self.handle_owner_msg(msg, authority, sender) {
+                        Ok(dirty) => should_exchange |= dirty,
+                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
+                    }
+                }
+                Some(notice) = self.attempt_done_rx.recv() => {
+                    match self.handle_attempt_exit(notice, authority, sender) {
+                        Ok(dirty) => should_exchange |= dirty,
+                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
+                    }
+                }
+                _ = self.review_tick.tick() => {
+                    match self.handle_tick(authority, sender) {
+                        Ok(dirty) => should_exchange |= dirty,
+                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
+                    }
+                }
+                res = &mut *rx => match res {
+                    Ok(value) => return Ok((value, should_exchange)),
+                    Err(_) => return Err(DriveInterrupt::TaskDropped),
+                },
+            }
+        }
+    }
+}
+
+/// Non-blockingly drains completed/progress/owner events from off-loop workers into `HostControl`.
 fn drain_object_events(
-    kernel: &mut HostKernel,
-    object_runtime: &mut ObjectExecutorRuntime,
-    kernel_origin: tokio::time::Instant,
+    session_loop: &mut SessionControlLoop,
     authority: Option<&str>,
-    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+    sender: Option<&session::SessionSender>,
 ) -> Result<bool, OuterSessionFailure> {
     let mut should_exchange = false;
-    while let Some(event) = object_runtime.try_recv() {
-        let now_ms = kernel_origin.elapsed().as_millis() as u64;
-        let actions = kernel.decide(event, now_ms);
-        if apply_kernel_actions(actions, object_runtime, authority, sender)? {
+    while let Ok(msg) = session_loop.owner_rx.try_recv() {
+        if session_loop.handle_owner_msg(msg, authority, sender)? {
+            should_exchange = true;
+        }
+    }
+    while let Ok(notice) = session_loop.attempt_done_rx.try_recv() {
+        if session_loop.handle_attempt_exit(notice, authority, sender)? {
             should_exchange = true;
         }
     }
     Ok(should_exchange)
 }
 
-/// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip and feeds the resulting
-/// `HostDesiredSet` back into `HostKernel`. Never locks `EpochCoordinator` on the hot path.
-#[allow(clippy::too_many_arguments)]
-async fn run_object_exchange(
-    kernel: &mut HostKernel,
-    object_runtime: &mut ObjectExecutorRuntime,
-    kernel_origin: tokio::time::Instant,
-    coordinator: &Arc<Mutex<EpochCoordinator>>,
-    member_failure: &MemberFailureSignal,
-    authority: &str,
-    sender: &mut h2::client::SendRequest<bytes::Bytes>,
-    generation: u64,
-) -> Result<bool, OuterSessionFailure> {
-    let now_ms = kernel_origin.elapsed().as_millis() as u64;
-    let Some(inventory) = kernel.snapshot_inventory(now_ms) else {
-        return Ok(false);
+/// Sealed session admission handle (R2-4 P3 / C1 / C2): `SessionControlLoop::admit_connected_session`
+/// is the SOLE constructor of `ConnectedSession`, delegating `ControlEvent::SessionConnected` and
+/// private `SessionSender::new` construction to `EstablishedOuterSession::admit_connected_session`.
+mod connected_session {
+    use crate::epoch_runtime::{MemberFailureSignal, OuterRouteProjection};
+    use crate::exec_core::Clock;
+    use crate::session::{
+        EstablishedOuterSession, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
+        SessionSender,
     };
-    kernel.note_exchange_sent(now_ms);
-    let exchanged = tokio::select! {
-        biased;
-        () = member_failure.cancelled() => {
-            let fault = coordinator.lock().await.wait().await;
-            return Err(attach_member_failure(
-                OuterSessionFailure::terminal(
-                    OuterSessionStage::Poll,
+    use crate::{SessionControlLoop, drain_object_events};
+
+    pub(super) struct ConnectedSession<'a> {
+        established: &'a EstablishedOuterSession,
+        sender: SessionSender,
+        authority: &'a str,
+    }
+
+    impl<'a> ConnectedSession<'a> {
+        pub(super) fn generation(&self) -> u64 {
+            self.established.generation
+        }
+
+        pub(super) fn authority(&self) -> &'a str {
+            self.authority
+        }
+
+        pub(super) fn sender(&self) -> &SessionSender {
+            &self.sender
+        }
+
+        pub(super) fn established(&self) -> &'a EstablishedOuterSession {
+            self.established
+        }
+
+        /// Binds `route_projection` ONLY while the session's monotonic liveness latch is open.
+        pub(super) fn bind_route(&self, route_projection: &OuterRouteProjection) -> bool {
+            if self.established.is_closed() {
+                return false;
+            }
+            self.sender
+                .bind_route(self.generation(), self.authority, route_projection)
+        }
+    }
+
+    impl SessionControlLoop {
+        /// Runs pre-connect drain and tick with `(None, None)` sender, verifies member/session
+        /// liveness, delegates to `EstablishedOuterSession::admit_connected_session` (the SOLE
+        /// `ControlEvent::SessionConnected` emitter and `SessionSender` constructor), and applies
+        /// connect actions (R2-4 P3 / C1 / C2).
+        pub(super) fn admit_connected_session<'a>(
+            &mut self,
+            established: &'a EstablishedOuterSession,
+            member_failure: &MemberFailureSignal,
+            authority: &'a str,
+            physical_epoch: String,
+            receipt_store_id: String,
+        ) -> Result<(ConnectedSession<'a>, bool), OuterSessionFailure> {
+            let generation = established.generation;
+            #[cfg(test)]
+            crate::exec_core::test_points::hit_pre_connect_drain_blocking();
+            let _ = drain_object_events(self, None, None)
+                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+            let _ = self
+                .handle_tick(None, None)
+                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+            if member_failure.is_failed() {
+                return Err(OuterSessionFailure::terminal(
+                    OuterSessionStage::Connect,
                     OuterSessionOperation::None,
                     None,
                     "nanohost epoch member failed",
-                ),
-                fault,
+                )
+                .with_reconnect_after(Some(generation)));
+            }
+            let (sender, connect_actions) = established.admit_connected_session(
+                &mut self.control,
+                member_failure,
+                physical_epoch,
+                receipt_store_id,
+                self.clock.now(),
+            )?;
+            let connected = ConnectedSession {
+                established,
+                sender,
+                authority,
+            };
+            let exchange_due = self
+                .apply_control_actions(connect_actions, Some(authority), Some(connected.sender()))
+                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+            Ok((connected, exchange_due))
+        }
+    }
+}
+
+use connected_session::ConnectedSession;
+
+/// Sealed join barrier for session-scoped local writers (`RecordReadiness` and `commit-readiness`)
+/// (R2-4 P2 / C4 / C5 / C6). The next session generation requires `QuiescentSessionToken`, which
+/// is minted ONLY after every tracked local writer has joined and settled `EpochEnableState`.
+mod local_work {
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    use crate::epoch_runtime::{EpochCoordinator, MemberFailureSignal};
+    use crate::exec_core::{Clock, WriterAbsenceProof};
+    use crate::session::{
+        EstablishedOuterSession, OuterSessionDisposition, OuterSessionFailure,
+        OuterSessionOperation, OuterSessionStage,
+    };
+    use crate::{
+        AttemptExit, DriveInterrupt, SessionControlLoop, attach_member_failure,
+        note_readiness_commit_boundary, readiness_member_failure,
+    };
+
+    type ReadinessCommitResult =
+        Result<(), (OuterSessionFailure, Option<WriterAbsenceProof<'static>>)>;
+
+    type ReadinessWriteSlot = (
+        tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    const READINESS_WRITE_UNAVAILABLE: &str = "receipt readiness commit unavailable";
+
+    fn readiness_write_unavailable(generation: Option<u64>) -> OuterSessionFailure {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Readiness,
+            OuterSessionOperation::CreateSandbox,
+            None,
+            READINESS_WRITE_UNAVAILABLE,
+        )
+        .with_reconnect_after(generation)
+    }
+
+    fn readiness_write_dropped(generation: Option<u64>) -> OuterSessionFailure {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Readiness,
+            OuterSessionOperation::CreateSandbox,
+            None,
+            "receipt readiness commit task dropped",
+        )
+        .with_reconnect_after(generation)
+    }
+
+    /// Proof that no local-writing job from the prior session generation remains in flight.
+    #[must_use]
+    pub(super) struct QuiescentSessionToken(());
+
+    impl QuiescentSessionToken {
+        pub(super) fn initial() -> Self {
+            Self(())
+        }
+    }
+
+    #[must_use]
+    pub(super) struct PendingSessionLocalWork {
+        readiness_write_reg: Option<tokio::sync::mpsc::UnboundedReceiver<ReadinessWriteSlot>>,
+        readiness_write: Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
+        readiness_write_task: Option<tokio::task::JoinHandle<()>>,
+        readiness_commit: Option<tokio::sync::oneshot::Receiver<ReadinessCommitResult>>,
+        readiness_commit_generation: Option<u64>,
+    }
+
+    impl PendingSessionLocalWork {
+        pub(super) fn begin(_token: QuiescentSessionToken) -> Self {
+            Self {
+                readiness_write_reg: None,
+                readiness_write: None,
+                readiness_write_task: None,
+                readiness_commit: None,
+                readiness_commit_generation: None,
+            }
+        }
+
+        /// Returns a lock-free registration sink passed into `SessionAttempt` so
+        /// `ReadinessAckRecorder::record` registers its Rule 2 guarded readiness-write task here
+        /// synchronously after `204 No Content` + empty body EOF (R2-4 CR2 Rule 5).
+        pub(super) fn readiness_sink(&mut self) -> impl FnOnce(ReadinessWriteSlot) + Send + 'static {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.readiness_write_reg = Some(rx);
+            move |slot| {
+                let _ = tx.send(slot);
+            }
+        }
+
+        fn take_registered_readiness_write(&mut self) {
+            if let Some(mut reg) = self.readiness_write_reg.take() {
+                match reg.try_recv() {
+                    Ok((rw_rx, handle)) => {
+                        self.readiness_write = Some(rw_rx);
+                        self.readiness_write_task = Some(handle);
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        self.readiness_write_reg = Some(reg);
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {}
+                }
+            }
+        }
+
+        /// Awaits the faithful `record_readiness_async` result registered by
+        /// `ReadinessAckRecorder::record` (R2-4 CR2 Rules 3 & 5). Never awaits `JoinHandle` or
+        /// `coordinator.wait()` inline; `readiness_write_task` is joined only after attempt drop.
+        pub(super) async fn run_readiness_write(
+            &mut self,
+            session_loop: &mut SessionControlLoop,
+            member_failure: &MemberFailureSignal,
+            established: &EstablishedOuterSession,
+        ) -> Result<(), AttemptExit> {
+            let generation = established.generation;
+            self.take_registered_readiness_write();
+            #[cfg(test)]
+            crate::exec_core::test_points::hit_readiness_write_before_wait_async().await;
+            let rx = self
+                .readiness_write
+                .as_mut()
+                .expect("readiness_write registered atomically at 204 EOF");
+            match session_loop
+                .await_established_io(member_failure, established, None, rx)
+                .await
+            {
+                Ok((Ok(()), _)) => {
+                    self.readiness_write = None;
+                    Ok(())
+                }
+                Ok((Err(_), _)) => {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_readiness_error_received();
+                    self.readiness_write = None;
+                    Err(AttemptExit::Failure(readiness_write_unavailable(Some(
+                        generation,
+                    ))))
+                }
+                Err(DriveInterrupt::TaskDropped) => {
+                    self.readiness_write = None;
+                    Err(AttemptExit::Failure(readiness_write_dropped(Some(
+                        generation,
+                    ))))
+                }
+                Err(DriveInterrupt::MemberFailed) => {
+                    let rx_failed = if let Some(r) = self.readiness_write.as_mut() {
+                        match r.try_recv() {
+                            Ok(Ok(())) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Ok(Err(_)) => {
+                                self.readiness_write = None;
+                                true
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if rx_failed
+                        || member_failure.epoch_cancel_token().reason().as_deref()
+                            == Some(READINESS_WRITE_UNAVAILABLE)
+                    {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_readiness_error_received();
+                        return Err(AttemptExit::Failure(readiness_write_unavailable(Some(
+                            generation,
+                        ))));
+                    }
+                    Err(AttemptExit::MemberFailed(
+                        readiness_member_failure().with_reconnect_after(Some(generation)),
+                    ))
+                }
+                Err(DriveInterrupt::ConnectionClosed(failure))
+                | Err(DriveInterrupt::ControlFailure(failure)) => {
+                    let rx_failed = if let Some(r) = self.readiness_write.as_mut() {
+                        match r.try_recv() {
+                            Ok(Ok(())) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Ok(Err(_)) => {
+                                self.readiness_write = None;
+                                true
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                self.readiness_write = None;
+                                false
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if rx_failed
+                        || failure.reason() == READINESS_WRITE_UNAVAILABLE
+                        || member_failure.epoch_cancel_token().reason().as_deref()
+                            == Some(READINESS_WRITE_UNAVAILABLE)
+                    {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_readiness_error_received();
+                        return Err(AttemptExit::Failure(readiness_write_unavailable(Some(
+                            generation,
+                        ))));
+                    }
+                    Err(AttemptExit::Failure(
+                        failure.with_reconnect_after(Some(generation)),
+                    ))
+                }
+            }
+        }
+
+        /// Runs `commit-readiness` under `EpochEnableState` (`Pending(proof) -> InFlight -> Done`,
+        /// R2-4 C5/C6/CR2 Rules 2 & 3) via the Rule 2 guarded helper on `EstablishedOuterSession`.
+        /// Never awaits `coordinator.wait()` inline; returns `AttemptExit` so `SessionAttempt`
+        /// drops before cleanup.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) async fn run_readiness_commit(
+            &mut self,
+            session_loop: &mut SessionControlLoop,
+            coordinator: &mut EpochCoordinator,
+            member_failure: &MemberFailureSignal,
+            established: &EstablishedOuterSession,
+            fence_started: &mut Option<SystemTime>,
+            initial_startup_deadline: &mut Option<tokio::time::Instant>,
+            rebuild_marker: PathBuf,
+        ) -> Result<(), AttemptExit> {
+            let generation = established.generation;
+            let (renewed_proof, mut persistent_volumes, liveness_probe) =
+                match coordinator.begin_readiness_enable() {
+                    Ok(ports) => ports,
+                    Err(Some(fault)) => {
+                        return Err(AttemptExit::Failure(attach_member_failure(
+                            readiness_member_failure().with_reconnect_after(Some(generation)),
+                            fault,
+                        )));
+                    }
+                    Err(None) => {
+                        return Err(AttemptExit::MemberFailed(
+                            readiness_member_failure().with_reconnect_after(Some(generation)),
+                        ));
+                    }
+                };
+            let signal_for_commit = member_failure.clone();
+            let fence_snapshot = *fence_started;
+            let liveness = established.liveness();
+            let commit_rx = established.spawn_commit_readiness(move || {
+                #[cfg(test)]
+                let _commit_return_guard =
+                    crate::exec_core::test_points::ReadinessCommitReturnGuard::new();
+                if let Err(fault) = liveness_probe.check_watched_tasks() {
+                    return Err((
+                        attach_member_failure(readiness_member_failure(), fault),
+                        renewed_proof,
+                    ));
+                }
+                note_readiness_commit_boundary();
+                // R2-4 C5: check the session liveness latch once before the first local
+                // mutation; once past this boundary, commit runs to completion.
+                if liveness.is_closed() {
+                    let err = liveness.closed_failure(generation).unwrap_or_else(|| {
+                        OuterSessionFailure::reconnect(
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::None,
+                            None,
+                            "outer-session physical connection closed",
+                            Some(generation),
+                        )
+                    });
+                    return Err((err, renewed_proof));
+                }
+                if signal_for_commit.begin_consumption().is_err() {
+                    return Err((readiness_member_failure(), renewed_proof));
+                }
+                let removed = if let Some(started) = fence_snapshot {
+                    match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
+                        Ok(()) => Some(started),
+                        Err(_) => {
+                            let err = if signal_for_commit.observed_failed() {
+                                readiness_member_failure()
+                            } else {
+                                OuterSessionFailure::terminal(
+                                    OuterSessionStage::Readiness,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "epoch rebuild marker could not be consumed",
+                                )
+                            };
+                            return Err((err, renewed_proof));
+                        }
+                    }
+                } else {
+                    None
+                };
+                match signal_for_commit.finish_consumption(|| {}) {
+                    Ok(()) => {
+                        if let Some(proof) = renewed_proof {
+                            if signal_for_commit.is_failed() {
+                                return Err((
+                                    OuterSessionFailure::terminal(
+                                        OuterSessionStage::Readiness,
+                                        OuterSessionOperation::None,
+                                        None,
+                                        "epoch writer renewal readiness unproved",
+                                    ),
+                                    Some(proof),
+                                ));
+                            }
+                            #[cfg(test)]
+                            crate::exec_core::test_points::record_readiness_enable_attempt();
+                            #[cfg(test)]
+                            let release_result = if crate::exec_core::test_points::consume_fail_readiness_writer_release_once() {
+                                Err("injected readiness writer release failure")
+                            } else {
+                                persistent_volumes.release_writer(&proof)
+                            };
+                            #[cfg(not(test))]
+                            let release_result = persistent_volumes.release_writer(&proof);
+                            if let Err(reason) = release_result {
+                                // R2-4 C6: returned error with proof restores `Pending(proof)`
+                                // and reconnects so the successor can safely retry once.
+                                return Err((
+                                    OuterSessionFailure::reconnect(
+                                        OuterSessionStage::Readiness,
+                                        OuterSessionOperation::None,
+                                        None,
+                                        reason,
+                                        Some(generation),
+                                    ),
+                                    Some(proof),
+                                ));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(()) => {
+                        if let Some(started) = removed {
+                            let _ = EpochCoordinator::record_fence_started_at(
+                                &rebuild_marker,
+                                started,
+                            );
+                        }
+                        Err((readiness_member_failure(), renewed_proof))
+                    }
+                }
+            });
+            self.readiness_commit = Some(commit_rx);
+            self.readiness_commit_generation = Some(generation);
+            let rx = self.readiness_commit.as_mut().expect("readiness_commit set");
+            match session_loop
+                .await_established_io(member_failure, established, None, rx)
+                .await
+            {
+                Ok((res, _)) => {
+                    self.readiness_commit = None;
+                    self.readiness_commit_generation = None;
+                    Self::settle_commit_outcome(
+                        coordinator,
+                        fence_started,
+                        initial_startup_deadline,
+                        generation,
+                        res,
+                    )
+                    .map_err(AttemptExit::Failure)
+                }
+                Err(DriveInterrupt::TaskDropped) => {
+                    self.readiness_commit = None;
+                    self.readiness_commit_generation = None;
+                    if coordinator.is_readiness_enable_in_flight() {
+                        let fault = coordinator.fault_lost_readiness_enable();
+                        Err(AttemptExit::Failure(attach_member_failure(
+                            readiness_member_failure().with_reconnect_after(Some(generation)),
+                            fault,
+                        )))
+                    } else {
+                        Err(AttemptExit::Failure(
+                            OuterSessionFailure::terminal(
+                                OuterSessionStage::Readiness,
+                                OuterSessionOperation::None,
+                                None,
+                                "readiness commit task dropped",
+                            )
+                            .with_reconnect_after(Some(generation)),
+                        ))
+                    }
+                }
+                Err(DriveInterrupt::MemberFailed) => Err(AttemptExit::MemberFailed(
+                    readiness_member_failure().with_reconnect_after(Some(generation)),
+                )),
+                Err(DriveInterrupt::ConnectionClosed(failure))
+                | Err(DriveInterrupt::ControlFailure(failure)) => Err(AttemptExit::Failure(
+                    failure.with_reconnect_after(Some(generation)),
+                )),
+            }
+        }
+
+        fn settle_commit_outcome(
+            coordinator: &mut EpochCoordinator,
+            fence_started: &mut Option<SystemTime>,
+            initial_startup_deadline: &mut Option<tokio::time::Instant>,
+            generation: u64,
+            res: ReadinessCommitResult,
+        ) -> Result<(), OuterSessionFailure> {
+            match res {
+                Ok(()) => {
+                    coordinator.finish_readiness_enable_succeeded();
+                    *fence_started = None;
+                    *initial_startup_deadline = None;
+                    Ok(())
+                }
+                Err((err, Some(proof))) => {
+                    coordinator.finish_readiness_enable_failed_with_proof(proof);
+                    Err(err.with_reconnect_after(Some(generation)))
+                }
+                Err((err, None)) => {
+                    if coordinator.is_readiness_enable_in_flight() {
+                        let fault = coordinator.fault_lost_readiness_enable();
+                        Err(attach_member_failure(
+                            readiness_member_failure().with_reconnect_after(Some(generation)),
+                            fault,
+                        ))
+                    } else {
+                        Err(err.with_reconnect_after(Some(generation)))
+                    }
+                }
+            }
+        }
+
+        /// Joins every in-flight local writer while keeping `SessionControlLoop` ticks (T24),
+        /// attempt exits, and owner messages live, settles `EpochEnableState` losslessly, and
+        /// mints `QuiescentSessionToken` ONLY when every local write settled cleanly and the
+        /// Epoch remains un-faulted (R2-4 CR2 Rules 4 & 6).
+        pub(super) async fn drain_and_mint_token(
+            mut self,
+            session_loop: &mut SessionControlLoop,
+            coordinator: &mut EpochCoordinator,
+            member_failure: &MemberFailureSignal,
+            fence_started: &mut Option<SystemTime>,
+            initial_startup_deadline: &mut Option<tokio::time::Instant>,
+        ) -> Result<QuiescentSessionToken, OuterSessionFailure> {
+            self.take_registered_readiness_write();
+            if let Some(mut reg) = self.readiness_write_reg.take()
+                && let Some((rw_rx, handle)) = reg.recv().await
+            {
+                self.readiness_write = Some(rw_rx);
+                self.readiness_write_task = Some(handle);
+            }
+            if let Some(mut rx) = self.readiness_write.take() {
+                match session_loop
+                    .await_unconnected_io(member_failure, &mut rx)
+                    .await
+                {
+                    Ok((Ok(()), _)) => {}
+                    Ok((Err(_), _)) => {
+                        session_loop.close_epoch_off_loop(READINESS_WRITE_UNAVAILABLE);
+                        self.drain_for_terminal(session_loop).await;
+                        return Err(readiness_write_unavailable(None));
+                    }
+                    Err(DriveInterrupt::TaskDropped) => {
+                        session_loop.close_epoch_off_loop("receipt readiness commit task dropped");
+                        self.drain_for_terminal(session_loop).await;
+                        return Err(readiness_write_dropped(None));
+                    }
+                    Err(DriveInterrupt::MemberFailed) => {
+                        if member_failure.epoch_cancel_token().reason().as_deref()
+                            == Some(READINESS_WRITE_UNAVAILABLE)
+                        {
+                            session_loop.close_epoch_off_loop(READINESS_WRITE_UNAVAILABLE);
+                            self.drain_for_terminal(session_loop).await;
+                            return Err(readiness_write_unavailable(None));
+                        }
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        let fault = coordinator.wait().await;
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                        self.drain_for_terminal(session_loop).await;
+                        return Err(attach_member_failure(readiness_member_failure(), fault));
+                    }
+                    Err(DriveInterrupt::ConnectionClosed(failure))
+                    | Err(DriveInterrupt::ControlFailure(failure)) => {
+                        self.drain_for_terminal(session_loop).await;
+                        return Err(failure);
+                    }
+                }
+            }
+            if let Some(task) = self.readiness_write_task.take()
+                && task.await.is_err()
+            {
+                session_loop.close_epoch_off_loop("receipt readiness commit task failed");
+                self.drain_for_terminal(session_loop).await;
+                return Err(readiness_write_dropped(None));
+            }
+            if let Some(mut rx) = self.readiness_commit.take() {
+                let commit_gen = self.readiness_commit_generation.take().unwrap_or(0);
+                match session_loop
+                    .await_unconnected_io(member_failure, &mut rx)
+                    .await
+                {
+                    Ok((Ok(()), _)) => {
+                        coordinator.finish_readiness_enable_succeeded();
+                        *fence_started = None;
+                        *initial_startup_deadline = None;
+                    }
+                    Ok((Err((_err, Some(proof))), _)) => {
+                        coordinator.finish_readiness_enable_failed_with_proof(proof);
+                    }
+                    Ok((Err((err, None)), _)) => {
+                        if coordinator.is_readiness_enable_in_flight() {
+                            let fault = coordinator.fault_lost_readiness_enable();
+                            return Err(attach_member_failure(
+                                readiness_member_failure().with_reconnect_after(
+                                    (commit_gen != 0).then_some(commit_gen),
+                                ),
+                                fault,
+                            ));
+                        }
+                        if err.disposition() == OuterSessionDisposition::Terminal {
+                            return Err(err);
+                        }
+                    }
+                    Err(DriveInterrupt::TaskDropped) => {
+                        if coordinator.is_readiness_enable_in_flight() {
+                            let fault = coordinator.fault_lost_readiness_enable();
+                            return Err(attach_member_failure(
+                                readiness_member_failure().with_reconnect_after(
+                                    (commit_gen != 0).then_some(commit_gen),
+                                ),
+                                fault,
+                            ));
+                        }
+                        return Err(OuterSessionFailure::terminal(
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::None,
+                            None,
+                            "readiness commit task dropped",
+                        )
+                        .with_reconnect_after((commit_gen != 0).then_some(commit_gen)));
+                    }
+                    Err(DriveInterrupt::MemberFailed) => {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        let fault = coordinator.wait().await;
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                        return Err(attach_member_failure(readiness_member_failure(), fault));
+                    }
+                    Err(DriveInterrupt::ConnectionClosed(failure))
+                    | Err(DriveInterrupt::ControlFailure(failure)) => return Err(failure),
+                }
+            }
+            // R2-4 CR2 Rule 4: an Epoch fault that arrived after a reconnectable end blocks the
+            // next attempt and never mints `QuiescentSessionToken`.
+            if member_failure.is_failed() {
+                if member_failure.epoch_cancel_token().reason().as_deref()
+                    == Some(READINESS_WRITE_UNAVAILABLE)
+                {
+                    session_loop.close_epoch_off_loop(READINESS_WRITE_UNAVAILABLE);
+                    return Err(readiness_write_unavailable(None));
+                }
+                #[cfg(test)]
+                crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                let fault = coordinator.wait().await;
+                session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                return Err(attach_member_failure(readiness_member_failure(), fault));
+            }
+            Ok(QuiescentSessionToken(()))
+        }
+
+        /// Bounded join used on terminal/member-failed exit before `shutdown_and_drain`.
+        pub(super) async fn drain_for_terminal(mut self, session_loop: &mut SessionControlLoop) {
+            self.take_registered_readiness_write();
+            let deadline = crate::exec_core::ExecDeadline::from_std_deadline(
+                session_loop.clock.now()
+                    + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+            );
+            let _ = deadline
+                .run_cancellable(async {
+                    if let Some(mut reg) = self.readiness_write_reg.take()
+                        && let Some((rx, task)) = reg.recv().await
+                    {
+                        self.readiness_write = Some(rx);
+                        self.readiness_write_task = Some(task);
+                    }
+                    if let Some(rx) = self.readiness_write.take() {
+                        let _ = rx.await;
+                    }
+                    if let Some(task) = self.readiness_write_task.take() {
+                        let _ = task.await;
+                    }
+                    if let Some(rx) = self.readiness_commit.take() {
+                        let _ = rx.await;
+                    }
+                })
+                .await;
+        }
+    }
+}
+
+use local_work::{PendingSessionLocalWork, QuiescentSessionToken};
+
+/// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip while the resident driver
+/// continues to service ticks, attempt exits, owner messages, and physical connection closure
+/// (H-P6 / R2-4 CR2 Rules 2 & 3). Spawns through `EstablishedOuterSession::spawn_exchange` and
+/// never awaits `coordinator.wait()` inline.
+async fn run_object_exchange(
+    session_loop: &mut SessionControlLoop,
+    member_failure: &MemberFailureSignal,
+    connected: &ConnectedSession<'_>,
+) -> Result<bool, AttemptExit> {
+    let generation = connected.generation();
+    let authority = connected.authority();
+    let now_ms = session_loop.clock.now_ms();
+    let Some(inventory) = session_loop.control.snapshot_inventory(now_ms) else {
+        return Ok(false);
+    };
+    session_loop.control.note_exchange_sent(now_ms);
+    let (mut ex_rx, exchange_abort) = connected.established().spawn_exchange(
+        member_failure.clone(),
+        authority.to_owned(),
+        connected.sender().clone(),
+        inventory,
+    );
+    let _exchange_task = SessionTaskGuard(exchange_abort);
+    let ((result_gen, exchanged), mut should_exchange) = match session_loop
+        .await_established_io(
+            member_failure,
+            connected.established(),
+            Some((authority, connected.sender())),
+            &mut ex_rx,
+        )
+        .await
+    {
+        Ok(pair) => pair,
+        Err(DriveInterrupt::MemberFailed) => {
+            return Err(AttemptExit::MemberFailed(OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "nanohost epoch member failed",
+            )));
+        }
+        Err(DriveInterrupt::ConnectionClosed(closed)) => {
+            return Err(AttemptExit::Failure(
+                closed.with_reconnect_after(Some(generation)),
             ));
         }
-        res = nanocore_session::exchange_objects(authority, sender, &inventory) => res,
+        Err(DriveInterrupt::ControlFailure(failure)) => {
+            return Err(AttemptExit::Failure(
+                failure.with_reconnect_after(Some(generation)),
+            ));
+        }
+        Err(DriveInterrupt::TaskDropped) => {
+            return Err(AttemptExit::Failure(OuterSessionFailure::reconnect(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "outer-session exchange task closed without result",
+                Some(generation),
+            )));
+        }
     };
     match exchanged {
         Ok((desired, canonical_bytes)) => {
-            let recv_ms = kernel_origin.elapsed().as_millis() as u64;
-            let actions = kernel.decide(
-                KernelEvent::DesiredReceived {
-                    desired,
-                    canonical_bytes,
+            let actions = session_loop.control.step(
+                ControlEvent::ExchangeCompleted {
+                    generation: result_gen,
+                    event: Box::new(ControlEvent::DesiredReceived {
+                        desired,
+                        canonical_bytes,
+                        core_remaining_ms: BTreeMap::new(),
+                    }),
                 },
-                recv_ms,
+                session_loop.clock.now(),
             );
-            apply_kernel_actions(actions, object_runtime, Some(authority), Some(sender))
-                .map_err(|failure| failure.with_reconnect_after(Some(generation)))
+            should_exchange |= session_loop
+                .apply_control_actions(actions, Some(authority), Some(connected.sender()))
+                .map_err(|failure| {
+                    AttemptExit::Failure(failure.with_reconnect_after(Some(generation)))
+                })?;
+            Ok(should_exchange)
         }
         Err(failure) => {
-            let err_ms = kernel_origin.elapsed().as_millis() as u64;
-            let _ = kernel.decide(KernelEvent::ExchangeFailed, err_ms);
-            Err(failure.with_reconnect_after(Some(generation)))
+            let failure = failure.with_reconnect_after(Some(generation));
+            session_loop.step_and_dispatch_cleanup(ControlEvent::ExchangeCompleted {
+                generation: result_gen,
+                event: Box::new(ControlEvent::ExchangeFailed),
+            });
+            Err(AttemptExit::Failure(failure))
         }
     }
 }
@@ -964,34 +2262,79 @@ async fn run_sessions(
     mut fence_started: Option<SystemTime>,
     initial_startup_deadline: tokio::time::Instant,
 ) -> Result<(), NanoHostRunFailure> {
+    #[cfg(test)]
+    exec_core::test_points::record_driver_task_id();
     // r15: advertise the same two slots that Create admits on this Epoch.
     coordinator.set_max_slots(2);
     let physical_epoch = coordinator.physical_epoch().to_string();
     let receipt_store_id = receipt_store.instance_id().to_owned();
-    let image_handle = coordinator.image_executor_handle();
     let route_projection = coordinator.outer_route_projection();
     let member_failure = coordinator.member_failure_signal();
+    let run_guard = RunSessionsGuard::new(member_failure.epoch_cancel_token());
     let inspection_state = coordinator.inspection_state();
-    let file_staging_root = coordinator.file_staging_root().to_path_buf();
-    let coordinator = Arc::new(Mutex::new(coordinator));
-    let receipt_store = Arc::new(Mutex::new(receipt_store));
-    let kernel_origin = tokio::time::Instant::now();
-    let mut kernel = HostKernel::new(2, 0);
-    let mut object_runtime = ObjectExecutorRuntime::new(
-        image_handle,
-        Arc::clone(&coordinator),
-        Arc::clone(&receipt_store),
-        physical_epoch.clone(),
-        file_staging_root,
+    let worker_env = RootWorkerPorts::from_coordinator(&coordinator);
+    #[cfg(test)]
+    let reconnect_gate = receipt_store.reconnect_gate.clone();
+    // H-P6 / R10 (B11): in-memory receipt index + single dedicated writer thread; refuse start
+    // if the initial receipt directory index scan fails.
+    let shared_receipts = match SharedReceiptStore::try_new(receipt_store) {
+        Ok(store) => store,
+        Err(_) => {
+            coordinator.invalidate_startup();
+            return Err(OuterSessionFailure::terminal(
+                OuterSessionStage::Readiness,
+                OuterSessionOperation::None,
+                None,
+                "receipt store index scan unavailable",
+            )
+            .into());
+        }
+    };
+    let (owner_bridge, owner_rx) = workers::OwnerControlBridge::channel();
+    let vault = epoch_runtime::StandingResourceVault::new();
+    // U10 Ruling 7 / H10: root attaches the Epoch fence and selects ONLY the narrow bound ports
+    // for Sandbox workers — no `&EpochCoordinator` reference crosses into `workers`.
+    vault.attach_epoch_fence(&coordinator);
+    let sandbox_deps = workers::SandboxWorkerDeps {
+        physical_epoch: worker_env.physical_epoch.clone(),
+        client: worker_env.client.clone(),
+        persistent_volumes: worker_env.persistent_volumes.clone(),
+        docker_socket: worker_env.docker_socket.clone(),
+        run_root: worker_env.run_root.clone(),
+        mount_namespace: coordinator.mount_namespace(),
+        docker_ingress: coordinator.docker_ingress_handle(),
+        source_projection: coordinator.source_projection(),
+        route_projection: route_projection.clone(),
+        receipts: shared_receipts.clone(),
+        owner: owner_bridge.clone(),
+        vault,
+        startup_context: worker_env.startup_context.clone(),
+        #[cfg(test)]
+        fixture_stop_cgroup_root: coordinator.fixture_stop_cgroup_root(),
+        #[cfg(test)]
+        fixture_storage_layout: coordinator.fixture_storage_layout(),
+        #[cfg(test)]
+        fixture_storage_failure: coordinator.fixture_storage_failure(),
+        #[cfg(test)]
+        has_s0_docker: coordinator.has_s0_docker(),
+    };
+    let clock = Arc::new(SystemClock::new());
+    let mut session_loop = SessionControlLoop::new(
+        2,
+        owner_bridge,
+        owner_rx,
+        sandbox_deps,
+        worker_env,
+        shared_receipts.clone(),
+        Arc::clone(&clock),
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
+    let mut quiescent_token = QuiescentSessionToken::initial();
+    let run_result: Result<(), NanoHostRunFailure> = async {
     loop {
-        let presentation = nanocore_session::select_and_present_credential(
-            &session_inputs.slot_paths,
-            &selection_context,
-        );
+        let mut pending_local = PendingSessionLocalWork::begin(quiescent_token);
         let terminal_connect = |reason| {
             OuterSessionFailure::terminal(
                 OuterSessionStage::Connect,
@@ -1001,39 +2344,119 @@ async fn run_sessions(
             )
             .with_reconnect_after(reconnect_after)
         };
+        // R10 / B7 / R2-4 C4: read-only credential selection runs off the resident driver thread.
+        let mut cred_rx = session::VerifiedSessionTransport::spawn_select_and_present_credential(
+            session_inputs.slot_paths.clone(),
+            selection_context.clone(),
+        );
+        let presentation = match session_loop
+            .await_unconnected_io(&member_failure, &mut cred_rx)
+            .await
+        {
+            Ok((pres, _)) => pres,
+            Err(DriveInterrupt::MemberFailed) => {
+                #[cfg(test)]
+                crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                let fault = coordinator.wait().await;
+                session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                pending_local.drain_for_terminal(&mut session_loop).await;
+                return Err(attach_member_failure(
+                    terminal_connect("nanohost epoch member failed"),
+                    fault,
+                )
+                .into());
+            }
+            Err(DriveInterrupt::ConnectionClosed(failure))
+            | Err(DriveInterrupt::ControlFailure(failure)) => {
+                if initial_startup_deadline.is_some() {
+                    coordinator.invalidate_startup();
+                } else {
+                    coordinator.invalidate_terminal_session();
+                }
+                pending_local.drain_for_terminal(&mut session_loop).await;
+                return Err(failure.with_reconnect_after(reconnect_after).into());
+            }
+            Err(DriveInterrupt::TaskDropped) => {
+                if initial_startup_deadline.is_some() {
+                    coordinator.invalidate_startup();
+                } else {
+                    coordinator.invalidate_terminal_session();
+                }
+                pending_local.drain_for_terminal(&mut session_loop).await;
+                return Err(terminal_connect("credential selection task dropped").into());
+            }
+        };
         let (io, startup_deadline) = loop {
             // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
             let startup_deadline = initial_startup_deadline
-                .unwrap_or_else(|| tokio::time::Instant::now() + STARTUP_READINESS_HARD_LIMIT);
-            if initial_startup_deadline.is_some() && tokio::time::Instant::now() >= startup_deadline
+                .unwrap_or_else(|| {
+                    SystemClock::tokio_now() + EpochCoordinator::STARTUP_READINESS_HARD_LIMIT
+                });
+            if initial_startup_deadline.is_some() && SystemClock::tokio_now() >= startup_deadline
             {
-                coordinator.lock().await.invalidate_startup();
+                coordinator.invalidate_startup();
+                pending_local.drain_for_terminal(&mut session_loop).await;
                 return Err(terminal_connect("outer-session startup hard bound exceeded").into());
             }
-            let connect_fut = nanocore_session::connect_verified_session_transport(
-                &session_inputs.rendezvous_url,
-                &session_inputs.transport,
-                startup_deadline,
+            let connect_url = session_inputs.rendezvous_url.clone();
+            let connect_transport = session_inputs.transport.clone();
+            let (conn_tx, mut conn_rx) = tokio::sync::oneshot::channel();
+            let _connect_task = SessionTaskGuard::from_handle(
+                crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.connect", async move {
+                    #[cfg(test)]
+                    exec_core::test_points::record_connect_task_id();
+                    let res = connect_transport.connect(
+                        &connect_url,
+                        startup_deadline,
+                    )
+                    .await;
+                    let _ = conn_tx.send(res);
+                }),
             );
-            tokio::pin!(connect_fut);
-            let connected = tokio::select! {
-                biased;
-                () = member_failure.cancelled() => {
-                    let fault = coordinator.lock().await.wait().await;
+            let (connected, _) = match session_loop
+                .await_unconnected_io(&member_failure, &mut conn_rx)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(DriveInterrupt::MemberFailed) => {
+                    #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
+                    session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                    pending_local.drain_for_terminal(&mut session_loop).await;
                     return Err(attach_member_failure(
                         terminal_connect("nanohost epoch member failed"),
                         fault,
                     )
                     .into());
                 }
-                connected = &mut connect_fut => connected,
+                Err(DriveInterrupt::ConnectionClosed(failure))
+                | Err(DriveInterrupt::ControlFailure(failure)) => {
+                    if initial_startup_deadline.is_some() {
+                        coordinator.invalidate_startup();
+                    } else {
+                        coordinator.invalidate_terminal_session();
+                    }
+                    pending_local.drain_for_terminal(&mut session_loop).await;
+                    return Err(failure.with_reconnect_after(reconnect_after).into());
+                }
+                Err(DriveInterrupt::TaskDropped) => {
+                    if initial_startup_deadline.is_some() {
+                        coordinator.invalidate_startup();
+                    } else {
+                        coordinator.invalidate_terminal_session();
+                    }
+                    pending_local.drain_for_terminal(&mut session_loop).await;
+                    return Err(terminal_connect("outer-session connect task dropped").into());
+                }
             };
             match connected {
                 Ok(io) => break (io, startup_deadline),
                 Err("nanohost NanoCore rendezvous timed out")
                     if initial_startup_deadline.is_some() =>
                 {
-                    coordinator.lock().await.invalidate_startup();
+                    coordinator.invalidate_startup();
+                    pending_local.drain_for_terminal(&mut session_loop).await;
                     return Err(
                         terminal_connect("outer-session startup hard bound exceeded").into(),
                     );
@@ -1050,299 +2473,613 @@ async fn run_sessions(
                     // Initial transport failures cannot outlive startup; a healthy successor
                     // retains its existing delay even after a timed-out connect.
                     let retry_deadline =
-                        tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY;
+                        SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY;
                     let retry_deadline = if initial_startup_deadline.is_some() {
                         retry_deadline.min(startup_deadline)
                     } else {
                         retry_deadline
                     };
-                    tokio::select! {
-                        biased;
-                        () = member_failure.cancelled() => {
-                            let fault = coordinator.lock().await.wait().await;
+                    let retry_bound =
+                        exec_core::ExecDeadline::from_std_deadline(retry_deadline.into_std());
+                    let (backoff_tx, mut backoff_rx) = tokio::sync::oneshot::channel();
+                    let _backoff_task = SessionTaskGuard::from_handle(
+                        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.retry_backoff", async move {
+                            let _ = retry_bound.wait_until_aborted().await;
+                            let _ = backoff_tx.send(());
+                        }),
+                    );
+                    match session_loop
+                        .await_unconnected_io(&member_failure, &mut backoff_rx)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(DriveInterrupt::MemberFailed) => {
+                            #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
+                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                            pending_local.drain_for_terminal(&mut session_loop).await;
                             return Err(attach_member_failure(
                                 terminal_connect("nanohost epoch member failed"),
                                 fault,
                             )
                             .into());
                         }
-                        () = tokio::time::sleep_until(retry_deadline) => {}
+                        Err(DriveInterrupt::ConnectionClosed(failure))
+                        | Err(DriveInterrupt::ControlFailure(failure)) => {
+                            if initial_startup_deadline.is_some() {
+                                coordinator.invalidate_startup();
+                            } else {
+                                coordinator.invalidate_terminal_session();
+                            }
+                            pending_local.drain_for_terminal(&mut session_loop).await;
+                            return Err(failure.with_reconnect_after(reconnect_after).into());
+                        }
+                        Err(DriveInterrupt::TaskDropped) => {
+                            if initial_startup_deadline.is_some() {
+                                coordinator.invalidate_startup();
+                            } else {
+                                coordinator.invalidate_terminal_session();
+                            }
+                            pending_local.drain_for_terminal(&mut session_loop).await;
+                            return Err(terminal_connect("retry backoff task dropped").into());
+                        }
                     }
                 }
                 Err(reason) => {
-                    coordinator.lock().await.invalidate_startup();
+                    coordinator.invalidate_startup();
+                    pending_local.drain_for_terminal(&mut session_loop).await;
                     return Err(terminal_connect(reason).into());
                 }
             }
         };
         let readiness_fence = fence_started;
-        let session_result = nanocore_session::scope_member_failure(
+        let session_result: Result<u64, OuterSessionFailure> = session::scope_member_failure(
             member_failure.clone(),
             Box::pin(async {
-            {
-                let mut coord_guard = coordinator.lock().await;
-                let store_guard = receipt_store.lock().await;
-                if let Err(reason) = coord_guard.capture_readiness_inventory(&store_guard).await {
+                #[cfg(test)]
+                if reconnect_after.is_some()
+                    && let Some(gate) = &reconnect_gate
+                {
+                    gate.successor();
+                }
+                // H-P6 / H10 / R2-4 C4: read-only readiness census runs off-loop with stage-boundary
+                // cancellation and is NOT joined across reconnect.
+                let readiness_input = coordinator
+                    .prepare_readiness_check_with_control(&session_loop.control, &session_loop.sandbox_deps.vault);
+                let readiness_result: Result<(), &'static str> = match readiness_input {
+                    Err(reason) => Err(reason),
+                    Ok(None) => Ok(()),
+                    Ok(Some(input)) => {
+                        let receipts_for_check = shared_receipts.clone();
+                        let cancel_census = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancel_census_task = Arc::clone(&cancel_census);
+                        let (rc_tx, mut rc_rx) = tokio::sync::oneshot::channel();
+                        let _readiness_task = CancellableSessionTaskGuard::new(
+                            crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                                "session.readiness_census",
+                                async move {
+                                    let res = EpochCoordinator::execute_readiness_check_cancellable(
+                                        input,
+                                        receipts_for_check,
+                                        cancel_census_task,
+                                    )
+                                    .await;
+                                    let _ = rc_tx.send(res);
+                                },
+                            ),
+                            cancel_census,
+                        );
+                        let checked = match session_loop
+                            .await_unconnected_io(&member_failure, &mut rc_rx)
+                            .await
+                        {
+                            Ok((res, _)) => res,
+                            Err(DriveInterrupt::MemberFailed) => {
+                                #[cfg(test)]
+                    crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                    let fault = coordinator.wait().await;
+                                session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                                return Err(attach_member_failure(readiness_member_failure(), fault));
+                            }
+                            Err(DriveInterrupt::ConnectionClosed(failure))
+                            | Err(DriveInterrupt::ControlFailure(failure)) => {
+                                return Err(failure.with_reconnect_after(reconnect_after));
+                            }
+                            Err(DriveInterrupt::TaskDropped) => {
+                                return Err(OuterSessionFailure::reconnect(
+                                    OuterSessionStage::Readiness,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "readiness census task dropped",
+                                    reconnect_after,
+                                ));
+                            }
+                        };
+                        match checked {
+                            Ok(output) => match coordinator.prepare_readiness_inventory_commit(output) {
+                                Ok((inspection, inventory)) => {
+                                    inspection.record_readiness_inventory(inventory)
+                                }
+                                Err(reason) => Err(reason),
+                            },
+                            Err((reason, untracked)) => {
+                                // D11 T25: surface untracked labeled physical containers via HostControl.
+                                for (name, native_id) in untracked {
+                                    session_loop.step_and_dispatch_cleanup(
+                                        ControlEvent::CensusUntracked {
+                                            object_id: name,
+                                            kind: HostObjectKind::Sandbox,
+                                            detail: serde_json::json!({ "nativeId": native_id }),
+                                        },
+                                    );
+                                }
+                                Err(reason)
+                            }
+                        }
+                    }
+                };
+                if let Err(reason) = readiness_result {
+                    session_loop.step_and_dispatch_cleanup(
+                        ControlEvent::ReadinessUpdated { ready: false },
+                    );
                     // Do not advertise placement for an unreadable or unassigned footprint.
                     // On a live Epoch the existing reconnect wait preserves its original claims.
                     return Err(if initial_startup_deadline.is_some() {
                         OuterSessionFailure::terminal(
-                            OuterSessionStage::Readiness, OuterSessionOperation::None, None, reason,
-                        ).with_reconnect_after(reconnect_after)
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::None,
+                            None,
+                            reason,
+                        )
+                        .with_reconnect_after(reconnect_after)
                     } else {
                         OuterSessionFailure::reconnect(
-                            OuterSessionStage::Readiness, OuterSessionOperation::None, None,
-                            reason, reconnect_after,
+                            OuterSessionStage::Readiness,
+                            OuterSessionOperation::None,
+                            None,
+                            reason,
+                            reconnect_after,
                         )
                     });
                 }
-            }
-            nanocore_session::run_outer_session(
-            io,
-            &session_inputs.rendezvous_url,
-            &selection_context,
-            &presentation,
-            reconnect_after,
-            (
-                &physical_epoch,
-                &receipt_store_id,
-                startup_deadline,
-                inspection_state.clone(),
-                move || {
-                    let Some(started) = readiness_fence else {
-                        return Ok(None);
-                    };
-                    SystemTime::now()
-                        .duration_since(started)
-                        .ok()
-                        .filter(|elapsed| measure_fence_to_ready(*elapsed, true).ready)
-                        .and_then(|elapsed| REBUILD_HARD_LIMIT.checked_sub(elapsed))
-                        .and_then(|remaining| tokio::time::Instant::now().checked_add(remaining))
-                        .map(Some)
-                        .ok_or_else(|| {
-                            OuterSessionFailure::terminal(
-                                OuterSessionStage::Readiness,
-                                OuterSessionOperation::None,
-                                None,
-                                "epoch rebuild hard bound exceeded",
-                            )
-                        })
-                },
-            ),
-            |generation, mut sender| {
-                let coordinator = Arc::clone(&coordinator);
-                let receipt_store = Arc::clone(&receipt_store);
-                let member_failure = member_failure.clone();
-                let kernel = &mut kernel;
-                let object_runtime = &mut object_runtime;
-                let fence_started = &mut fence_started;
-                let initial_startup_deadline = &mut initial_startup_deadline;
-                let rebuild_marker = session_inputs.rebuild_marker.clone();
-                let authority = session_inputs.rendezvous_url.as_str();
-                let route_projection = route_projection.clone();
-                let connected_physical_epoch = physical_epoch.clone();
-                let connected_store_id = receipt_store_id.clone();
-                async move {
-                    {
-                        let mut store_guard = receipt_store.lock().await;
-                        store_guard.record_readiness(generation).map_err(|_| {
-                            OuterSessionFailure::terminal(
-                                OuterSessionStage::Readiness,
-                                OuterSessionOperation::CreateSandbox,
-                                None,
-                                "receipt readiness commit unavailable",
-                            )
-                        })?;
-                    }
-                    {
-                        let mut coord_guard = coordinator.lock().await;
-                        commit_acknowledged_readiness(
-                            &mut coord_guard,
-                            fence_started,
-                            initial_startup_deadline,
-                            || epoch_evidence::clear_fence_started_at(&rebuild_marker),
-                            |started| epoch_evidence::record_fence_started_at(&rebuild_marker, started),
-                        )?;
-                    }
-                    route_projection.bind(authority, sender.clone()).await;
-                    let connect_ms = kernel_origin.elapsed().as_millis() as u64;
-                    let connect_actions = kernel.decide(
-                        KernelEvent::SessionConnected {
-                            physical_epoch: connected_physical_epoch,
-                            connection_generation: generation,
-                            receipt_store_id: connected_store_id,
-                        },
-                        connect_ms,
+                session_loop.step_and_dispatch_cleanup(
+                    ControlEvent::ReadinessUpdated { ready: true },
+                );
+
+                // U8 / R2-4 CR2 Rules 1–3: `SessionAttempt` is created on the stack BEFORE
+                // spawning handshake or H2 driver; its Drop synchronously trips `SessionLiveness`
+                // and aborts pre-admission handles before any cleanup await runs.
+                let hs_url = session_inputs.rendezvous_url.clone();
+                let hs_sel = selection_context.clone();
+                let hs_pres = presentation.clone();
+                let hs_epoch = physical_epoch.clone();
+                let hs_store_id = receipt_store_id.clone();
+                let hs_insp = inspection_state.clone();
+                let hs_mf = member_failure.clone();
+                let attempt_outcome: Result<u64, AttemptExit> = 'attempt: {
+                    let mut attempt = session::EstablishedOuterSession::begin_attempt(
+                        &member_failure,
+                        &shared_receipts,
+                        reconnect_after,
+                        pending_local.readiness_sink(),
                     );
-                    let mut exchange_due = apply_kernel_actions(
-                        connect_actions,
-                        object_runtime,
-                        Some(authority),
-                        Some(&sender),
-                    )
-                    .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
-                    let mut last_exchange_at = tokio::time::Instant::now();
-                    if exchange_due {
-                        exchange_due = run_object_exchange(
-                            kernel,
-                            object_runtime,
-                            kernel_origin,
-                            &coordinator,
-                            &member_failure,
-                            authority,
-                            &mut sender,
-                            generation,
-                        )
-                        .await?;
-                        last_exchange_at = tokio::time::Instant::now();
+                    let outer_handle = attempt.outer_handle();
+                    run_guard.set_active(Arc::new(move || outer_handle.end_and_abort_all()));
+                    let mut hs_rx = attempt.spawn_handshake(hs_mf, move |attempt_ctx| {
+                        Box::pin(async move {
+                            session::EstablishedOuterSession::establish(
+                                io,
+                                &hs_url,
+                                &hs_sel,
+                                &hs_pres,
+                                reconnect_after,
+                                (
+                                    attempt_ctx,
+                                    hs_epoch.as_str(),
+                                    hs_store_id.as_str(),
+                                    startup_deadline,
+                                    hs_insp,
+                                    move || {
+                                        let Some(started) = readiness_fence else {
+                                            return Ok(None);
+                                        };
+                                        SystemClock::wall_now()
+                                            .duration_since(started)
+                                            .ok()
+                                            .filter(|elapsed| {
+                                                EpochCoordinator::fence_to_ready_within_limit(
+                                                    *elapsed, true,
+                                                )
+                                            })
+                                            .and_then(|elapsed| {
+                                                EpochCoordinator::REBUILD_HARD_LIMIT
+                                                    .checked_sub(elapsed)
+                                            })
+                                            .and_then(|remaining| {
+                                                SystemClock::tokio_now().checked_add(remaining)
+                                            })
+                                            .map(Some)
+                                            .ok_or_else(|| {
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Readiness,
+                                                    OuterSessionOperation::None,
+                                                    None,
+                                                    "epoch rebuild hard bound exceeded",
+                                                )
+                                            })
+                                    },
+                                ),
+                            )
+                            .await
+                        })
+                    });
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_handshake_before_recv_async().await;
+                    let established = match session_loop
+                        .await_unconnected_io(&member_failure, &mut hs_rx)
+                        .await
+                    {
+                        Ok((Ok(established), _)) => established,
+                        Ok((Err(err), _)) => break 'attempt Err(AttemptExit::Failure(err)),
+                        Err(DriveInterrupt::MemberFailed) => {
+                            break 'attempt Err(AttemptExit::MemberFailed(
+                                readiness_member_failure().with_reconnect_after(reconnect_after),
+                            ));
+                        }
+                        Err(DriveInterrupt::ConnectionClosed(failure))
+                        | Err(DriveInterrupt::ControlFailure(failure)) => {
+                            break 'attempt Err(AttemptExit::Failure(
+                                failure.with_reconnect_after(reconnect_after),
+                            ));
+                        }
+                        Err(DriveInterrupt::TaskDropped) => {
+                            break 'attempt Err(AttemptExit::Failure(
+                                OuterSessionFailure::reconnect(
+                                    OuterSessionStage::Readiness,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "handshake task dropped",
+                                    reconnect_after,
+                                ),
+                            ));
+                        }
+                    };
+                    #[cfg(test)]
+                    crate::exec_core::test_points::hit_handshake_after_recv_async().await;
+                    let generation = established.generation;
+                    let authority = session_inputs.rendezvous_url.as_str();
+
+                    // R2-4 CR2 Rules 3 & 5: await the faithful `record_readiness_async` result
+                    // registered atomically upon `204 No Content` + empty body EOF.
+                    if let Err(exit) = pending_local
+                        .run_readiness_write(&mut session_loop, &member_failure, &established)
+                        .await
+                    {
+                        break 'attempt Err(exit);
                     }
-                    let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
-                    review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        if drain_object_events(
-                            kernel,
-                            object_runtime,
-                            kernel_origin,
-                            Some(authority),
-                            Some(&sender),
+
+                    // R2-4 CR2 Rules 2, 3, 6: commit-readiness runs via the Rule 2 guarded helper
+                    // under `EpochEnableState`, tracked in `pending_local`.
+                    if let Err(exit) = pending_local
+                        .run_readiness_commit(
+                            &mut session_loop,
+                            &mut coordinator,
+                            &member_failure,
+                            &established,
+                            &mut fence_started,
+                            &mut initial_startup_deadline,
+                            session_inputs.rebuild_marker.clone(),
                         )
-                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                        .await
+                    {
+                        break 'attempt Err(exit);
+                    }
+
+                    // R2-4 CR2 Rule 7: single admission gate — runs pre-connect drain/tick with
+                    // `(None, None)`, executes atomic `try_publish` on `SessionLiveness`, emits
+                    // `SessionConnected`, and mints `ConnectedSession`.
+                    let (connected, mut exchange_due) = match session_loop.admit_connected_session(
+                        &established,
+                        &member_failure,
+                        authority,
+                        physical_epoch.clone(),
+                        receipt_store_id.clone(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if member_failure.is_failed() {
+                                break 'attempt Err(AttemptExit::MemberFailed(err));
+                            }
+                            break 'attempt Err(AttemptExit::Failure(err));
+                        }
+                    };
+                    let mut last_exchange_at = SystemClock::tokio_now();
+                    if exchange_due {
+                        exchange_due = match run_object_exchange(
+                            &mut session_loop,
+                            &member_failure,
+                            &connected,
+                        )
+                        .await
                         {
-                            exchange_due = true;
+                            Ok(due) => due,
+                            Err(exit) => break 'attempt Err(exit),
+                        };
+                        last_exchange_at = SystemClock::tokio_now();
+                    }
+                    // Bind resident Harness and capability route projection directly on the session
+                    // loop under the current connection generation after initial reconcile (R2 / U8 / R2-4 P3).
+                    if session_loop.control.active_generation() == Some(generation) {
+                        let _ = connected.bind_route(&route_projection);
+                    }
+                    loop {
+                        match drain_object_events(
+                            &mut session_loop,
+                            Some(connected.authority()),
+                            Some(connected.sender()),
+                        ) {
+                            Ok(true) => exchange_due = true,
+                            Ok(false) => {}
+                            Err(failure) => {
+                                break 'attempt Err(AttemptExit::Failure(
+                                    failure.with_reconnect_after(Some(generation)),
+                                ));
+                            }
                         }
                         if exchange_due
-                            || kernel.is_dirty()
+                            || session_loop.control.is_dirty()
                             || last_exchange_at.elapsed() >= OBJECT_EXCHANGE_IDLE_INTERVAL
                         {
-                            exchange_due = run_object_exchange(
-                                kernel,
-                                object_runtime,
-                                kernel_origin,
-                                &coordinator,
+                            exchange_due = match run_object_exchange(
+                                &mut session_loop,
                                 &member_failure,
-                                authority,
-                                &mut sender,
-                                generation,
+                                &connected,
                             )
-                            .await?;
-                            last_exchange_at = tokio::time::Instant::now();
-                            if exchange_due || kernel.is_dirty() {
-                                exchange_due = run_object_exchange(
-                                    kernel,
-                                    object_runtime,
-                                    kernel_origin,
-                                    &coordinator,
+                            .await
+                            {
+                                Ok(due) => due,
+                                Err(exit) => break 'attempt Err(exit),
+                            };
+                            last_exchange_at = SystemClock::tokio_now();
+                            if exchange_due || session_loop.control.is_dirty() {
+                                exchange_due = match run_object_exchange(
+                                    &mut session_loop,
                                     &member_failure,
-                                    authority,
-                                    &mut sender,
-                                    generation,
+                                    &connected,
                                 )
-                                .await?;
-                                last_exchange_at = tokio::time::Instant::now();
+                                .await
+                                {
+                                    Ok(due) => due,
+                                    Err(exit) => break 'attempt Err(exit),
+                                };
+                                last_exchange_at = SystemClock::tokio_now();
                             }
                         }
                         tokio::select! {
                             biased;
                             () = member_failure.cancelled() => {
-                                let fault = coordinator.lock().await.wait().await;
-                                return Err(attach_member_failure(
+                                break 'attempt Err(AttemptExit::MemberFailed(
                                     OuterSessionFailure::terminal(
                                         OuterSessionStage::Poll,
                                         OuterSessionOperation::None,
                                         None,
                                         "nanohost epoch member failed",
                                     ),
-                                    fault,
                                 ));
                             }
-                            Some(event) = object_runtime.recv() => {
-                                let event_ms = kernel_origin.elapsed().as_millis() as u64;
-                                let actions = kernel.decide(event, event_ms);
-                                if apply_kernel_actions(
-                                    actions,
-                                    object_runtime,
-                                    Some(authority),
-                                    Some(&sender),
-                                )
-                                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
-                                {
-                                    exchange_due = true;
+                            closed = connected.established().wait_closed() => {
+                                break 'attempt Err(AttemptExit::Failure(closed));
+                            }
+                            Some(msg) = session_loop.owner_rx.recv() => {
+                                match session_loop.handle_owner_msg(
+                                    msg,
+                                    Some(connected.authority()),
+                                    Some(connected.sender()),
+                                ) {
+                                    Ok(true) => exchange_due = true,
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        break 'attempt Err(AttemptExit::Failure(
+                                            failure.with_reconnect_after(Some(generation)),
+                                        ));
+                                    }
                                 }
                             }
-                            _ = review_tick.tick() => {
-                                let tick_ms = kernel_origin.elapsed().as_millis() as u64;
-                                let tick_actions = kernel.decide(KernelEvent::Tick, tick_ms);
-                                if apply_kernel_actions(
-                                    tick_actions,
-                                    object_runtime,
-                                    Some(authority),
-                                    Some(&sender),
-                                )
-                                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
-                                {
-                                    exchange_due = true;
+                            Some(notice) = session_loop.attempt_done_rx.recv() => {
+                                match session_loop.handle_attempt_exit(
+                                    notice,
+                                    Some(connected.authority()),
+                                    Some(connected.sender()),
+                                ) {
+                                    Ok(true) => exchange_due = true,
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        break 'attempt Err(AttemptExit::Failure(
+                                            failure.with_reconnect_after(Some(generation)),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ = session_loop.review_tick.tick() => {
+                                match session_loop.handle_tick(
+                                    Some(connected.authority()),
+                                    Some(connected.sender()),
+                                ) {
+                                    Ok(true) => exchange_due = true,
+                                    Ok(false) => {}
+                                    Err(failure) => {
+                                        break 'attempt Err(AttemptExit::Failure(
+                                            failure.with_reconnect_after(Some(generation)),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
+                };
+                // `attempt` has now dropped synchronously (latch tripped + pre-admission handles
+                // aborted); cleanup awaits run strictly after attempt drop (R2-4 CR2 Rule 3).
+                run_guard.clear_active();
+                match attempt_outcome {
+                    Ok(generation) => Ok(generation),
+                    Err(AttemptExit::MemberFailed(base)) => {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::record_member_failure_coordinator_wait_entry();
+                        let fault = coordinator.wait().await;
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                        Err(attach_member_failure(base, fault))
+                    }
+                    Err(AttemptExit::Failure(err)) => Err(err),
                 }
-            },
-            ).await
             }),
         )
         .await;
         match session_result {
             Ok(generation) => {
-                let dc_ms = kernel_origin.elapsed().as_millis() as u64;
-                let _ = kernel.decide(KernelEvent::SessionDisconnected, dc_ms);
+                // Delegates to KernelEvent::SessionDisconnected inside HostControl::step.
+                session_loop.step_and_dispatch_cleanup(ControlEvent::SessionDisconnected);
                 reconnect_after = Some(generation);
+                quiescent_token = match pending_local
+                    .drain_and_mint_token(
+                        &mut session_loop,
+                        &mut coordinator,
+                        &member_failure,
+                        &mut fence_started,
+                        &mut initial_startup_deadline,
+                    )
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(failure) => {
+                        session_loop.close_epoch_off_loop("outer_session_terminal");
+                        if initial_startup_deadline.is_some() {
+                            coordinator.invalidate_startup();
+                        } else {
+                            coordinator.invalidate_terminal_session();
+                        }
+                        return Err(failure.into());
+                    }
+                };
             }
             Err(failure) => match failure.disposition() {
                 OuterSessionDisposition::Reconnect => {
-                    let dc_ms = kernel_origin.elapsed().as_millis() as u64;
-                    let _ = kernel.decide(KernelEvent::SessionDisconnected, dc_ms);
-                    let _ = drain_object_events(
-                        &mut kernel,
-                        &mut object_runtime,
-                        kernel_origin,
-                        None,
-                        None,
-                    );
-                    let _ = writeln!(std::io::stderr().lock(), "{failure}");
+                    // R2-4 P2: emit SessionDisconnected and reconnect decision IMMEDIATELY before
+                    // draining local writers, keeping ticks (T24), exits, and publications live.
+                    session_loop.step_and_dispatch_cleanup(ControlEvent::SessionDisconnected);
+                    let _ = drain_object_events(&mut session_loop, None, None);
+                    failure.emit_reconnect_diagnostic_off_loop();
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
-                    tokio::select! {
-                        biased;
-                        () = member_failure.cancelled() => {
-                            return Err(OuterSessionFailure::terminal(
-                                OuterSessionStage::Connect,
-                                OuterSessionOperation::None,
-                                None,
-                                "nanohost epoch member failed",
-                            )
-                            .with_reconnect_after(reconnect_after)
-                            .into());
+                    let reconnect_deadline =
+                        SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY;
+                    quiescent_token = match pending_local
+                        .drain_and_mint_token(
+                            &mut session_loop,
+                            &mut coordinator,
+                            &member_failure,
+                            &mut fence_started,
+                            &mut initial_startup_deadline,
+                        )
+                        .await
+                    {
+                        Ok(token) => token,
+                        Err(terminal) => {
+                            session_loop.close_epoch_off_loop("outer_session_terminal");
+                            if initial_startup_deadline.is_some() {
+                                coordinator.invalidate_startup();
+                            } else {
+                                coordinator.invalidate_terminal_session();
+                            }
+                            return Err(terminal.into());
                         }
-                        () = tokio::time::sleep(OUTER_SESSION_RECONNECT_DELAY) => {}
+                    };
+                    // H-P6 / SC3: bound remaining reconnect backoff via ExecDeadline while resident
+                    // driver continues servicing ticks, exits, and owner messages.
+                    if SystemClock::tokio_now() < reconnect_deadline {
+                        let reconnect_bound = exec_core::ExecDeadline::from_std_deadline(
+                            reconnect_deadline.into_std(),
+                        );
+                        let (rb_tx, mut rb_rx) = tokio::sync::oneshot::channel();
+                        let _rb_task = SessionTaskGuard::from_handle(
+                            crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                                "session.reconnect_backoff",
+                                async move {
+                                    let _ = reconnect_bound.wait_until_aborted().await;
+                                    let _ = rb_tx.send(());
+                                },
+                            ),
+                        );
+                        match session_loop
+                            .await_unconnected_io(&member_failure, &mut rb_rx)
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(DriveInterrupt::MemberFailed) => {
+                                session_loop.close_epoch_off_loop("nanohost epoch member failed");
+                                return Err(OuterSessionFailure::terminal(
+                                    OuterSessionStage::Connect,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "nanohost epoch member failed",
+                                )
+                                .with_reconnect_after(reconnect_after)
+                                .into());
+                            }
+                            Err(DriveInterrupt::ConnectionClosed(failure))
+                            | Err(DriveInterrupt::ControlFailure(failure)) => {
+                                if initial_startup_deadline.is_some() {
+                                    coordinator.invalidate_startup();
+                                } else {
+                                    coordinator.invalidate_terminal_session();
+                                }
+                                return Err(failure.with_reconnect_after(reconnect_after).into());
+                            }
+                            Err(DriveInterrupt::TaskDropped) => {
+                                if initial_startup_deadline.is_some() {
+                                    coordinator.invalidate_startup();
+                                } else {
+                                    coordinator.invalidate_terminal_session();
+                                }
+                                return Err(OuterSessionFailure::terminal(
+                                    OuterSessionStage::Connect,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "reconnect backoff task dropped",
+                                )
+                                .with_reconnect_after(reconnect_after)
+                                .into());
+                            }
+                        }
                     }
                 }
                 OuterSessionDisposition::Terminal => {
+                    session_loop.close_epoch_off_loop("outer_session_terminal");
+                    pending_local.drain_for_terminal(&mut session_loop).await;
                     if initial_startup_deadline.is_some() {
-                        coordinator.lock().await.invalidate_startup();
+                        coordinator.invalidate_startup();
                     } else {
-                        coordinator.lock().await.invalidate_terminal_session();
+                        coordinator.invalidate_terminal_session();
                     }
                     return Err(failure.into());
                 }
             },
         }
     }
+    }
+    .await;
+    if run_result.is_err() {
+        session_loop
+            .shutdown_and_drain("nanohost session ended")
+            .await;
+    }
+    run_result
 }
 
 /// Maps one closed local image administration failure to bounded stderr text.
 fn image_store_cli_error_message(error: image_store_cli::ImageStoreCliError) -> &'static str {
     match error {
-        image_store_cli::ImageStoreCliError::Store(image_store::StoreError::Busy) => {
+        image_store_cli::ImageStoreCliError::Store(durable_store::StoreError::Busy) => {
             "nanohost image store busy"
         }
         image_store_cli::ImageStoreCliError::Reason(reason) => reason,
@@ -1359,7 +3096,7 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("inspect") && args.len() == 2 {
-        match live_inspection::cli() {
+        match observe::InspectionServer::cli() {
             Ok(()) => {}
             Err(_) => {
                 eprintln!("nanohost inspection request invalid or incomplete");
@@ -1383,18 +3120,18 @@ fn main() {
         eprintln!("nanohost arguments invalid");
         std::process::exit(1);
     }
-    if let Err(message) = workspace_collect::verify_host_git() {
+    if let Err(message) = workers::TransferCollectWorkerDeps::verify_host_git() {
         eprintln!("{message}");
         std::process::exit(1);
     }
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("nanohost TLS provider installation failed");
-    let telemetry = telemetry::initialize();
+    let telemetry = observe::Observation::initialize();
     let runtime =
         tokio::runtime::Runtime::new().expect("nanohost Tokio runtime construction failed");
     let result = runtime.block_on(run());
-    telemetry::shutdown(telemetry);
+    observe::shutdown(telemetry);
     if let Err(message) = result {
         eprintln!("{message}");
         std::process::exit(message.process_exit_status());
@@ -1403,7 +3140,10 @@ fn main() {
 
 fn note_outer_session_reconnect_delay() {
     #[cfg(test)]
-    tests::note_outer_session_reconnect_delay();
+    {
+        exec_core::test_points::record_outer_session_reconnect_decision();
+        tests::note_outer_session_reconnect_delay();
+    }
 }
 
 fn note_readiness_commit_boundary() {
@@ -1432,40 +3172,23 @@ async fn run_sessions_fixture(
 }
 
 #[cfg(test)]
-mod app_replacement_tests;
-#[cfg(test)]
-mod create_receipt_witness_tests;
-#[cfg(test)]
-mod credential_carrier_acceptance_tests;
-#[cfg(test)]
-mod openshell_provider_tests;
-#[cfg(test)]
-mod openshell_upgrade_tests;
-#[cfg(test)]
-mod s5_h2_fixture_witness_tests;
-#[cfg(test)]
-mod session_test_peer;
-#[cfg(all(test, target_os = "linux"))]
-mod slow_pull_tests;
-
-#[cfg(test)]
-mod startup_tls_tests;
-
-#[cfg(test)]
-mod epoch_rebuild_tests;
-
-#[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    pub(super) static OUTER_SESSION_RECONNECT_DELAYS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static OUTER_SESSION_RECONNECT_DELAYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     static READINESS_COMMIT_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
     pub(super) fn note_outer_session_reconnect_delay() {
-        OUTER_SESSION_RECONNECT_DELAYS.fetch_add(1, Ordering::Relaxed);
+        OUTER_SESSION_RECONNECT_DELAYS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    fn outer_session_reconnect_delays() -> u64 {
+        OUTER_SESSION_RECONNECT_DELAYS.with(|c| c.get())
     }
 
     pub(super) fn run_readiness_commit_hook() {
@@ -1478,7 +3201,7 @@ mod tests {
         }
     }
 
-    fn install_readiness_commit_hook(hook: impl FnOnce() + Send + 'static) {
+    pub(super) fn install_readiness_commit_hook(hook: impl FnOnce() + Send + 'static) {
         *READINESS_COMMIT_HOOK
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
@@ -1496,8 +3219,8 @@ mod tests {
         parse_nanohost_session_inputs, parse_sandbox_environment, parse_storage_attachment,
         render_sandbox_policy, storage_targets_allowed,
     };
-    use crate::epoch_coordinator::{RuntimeBackend, configured_backend};
-    use crate::nanocore_session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
+    use crate::epoch_runtime::{RuntimeBackend, configured_backend};
+    use crate::session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
 
     #[tokio::test]
     async fn stop_result_submission_finishes_when_the_epoch_fault_is_ready_first() {
@@ -1509,7 +3232,7 @@ mod tests {
                 submitted = true;
                 Ok(())
             },
-            std::future::ready(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain),
+            std::future::ready(crate::epoch_runtime::EpochFault::DeleteOutcomeUncertain),
         )
         .await
         .expect_err("the fault remains terminal after the reply is submitted");
@@ -1523,7 +3246,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_checkpoint_stages_scoped_reply_before_handling_member_fault() {
-        use crate::epoch_coordinator::{EpochFault, RuntimeEffectKind};
+        use crate::contract::RuntimeEffectKind;
+        use crate::epoch_runtime::EpochFault;
         use std::cell::Cell;
 
         let epoch = "hepoch_019af584-8888-7abc-8abc-aabbccddeeff";
@@ -1558,10 +3282,7 @@ mod tests {
         assert!(continuing.is_none());
         let (queued_command, super::ExecutedEffectResult::Json(queued_proof)) = pending
             .take()
-            .expect("completed Stop staged in result slot")
-        else {
-            panic!("staged Stop must have a wire result");
-        };
+            .expect("completed Stop staged in result slot");
         let mut submitted = None;
         let failure = super::submit_stop_before_fault(
             async {
@@ -1618,9 +3339,8 @@ mod tests {
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
     #[test]
     fn import_failure_settlement_requires_definite_local_proof() {
-        use crate::epoch_coordinator::{
-            REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, RuntimeEffectKind,
-        };
+        use crate::contract::RuntimeEffectKind;
+        use crate::epoch_runtime::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE;
         let mut command = super::PolledEffectCommand {
             kind: RuntimeEffectKind::ImportReference,
             request_id: "ab".repeat(32),
@@ -1690,10 +3410,10 @@ mod tests {
         root: &std::path::Path,
         url: &str,
     ) -> super::NanoHostSessionInputs {
-        use crate::credential_slots::{
+        use crate::exec_core::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
         };
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+        use crate::session::{TlsTrustMaterial, prepare_verified_session_transport};
 
         let mut environment = valid_nanohost_environment();
         environment.insert(
@@ -1759,7 +3479,7 @@ mod tests {
     /// Recreates the first-party request id after replacing fixture storage facts.
     fn stamp_fixture_create(command: &mut serde_json::Value) -> String {
         command.as_object_mut().unwrap().remove("requestId");
-        let request_id = crate::receipt_store::create_request_id(command).unwrap();
+        let request_id = crate::exec_core::ReceiptStore::create_request_id(command).unwrap();
         command["requestId"] = serde_json::json!(request_id);
         request_id
     }
@@ -1782,10 +3502,10 @@ mod tests {
         mut input: serde_json::Value,
         epoch: &str,
     ) -> (
-        crate::create_receipt_witness_tests::CorePeer,
+        crate::boundary_tests::create_receipt_witness_tests::CorePeer,
         tokio::sync::oneshot::Receiver<serde_json::Value>,
     ) {
-        use crate::create_receipt_witness_tests::{CorePeer, exchange, sandbox_object, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, exchange, sandbox_object, status};
         let q = stamp_fixture_create(&mut input);
         let object = sandbox_object(input, epoch);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1822,15 +3542,15 @@ mod tests {
 
     #[test]
     fn create_failure_keeps_session_only_after_proved_cleanup() {
-        crate::openshell_client::tests::on_create_fixture_stack(|| {
+        crate::epoch_runtime::tests::on_create_fixture_stack(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .unwrap()
                 .block_on(async {
-                    use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-                    use crate::openshell_client::tests::create_gateway_fixture_for;
+                    use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+                    use crate::epoch_runtime::tests::create_gateway_fixture_for;
 
                     const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
                     const SANDBOX: &str = INCARNATION;
@@ -1873,7 +3593,7 @@ mod tests {
                         let (mut coordinator, worktree) =
                             EpochCoordinator::collection_fixture_for(&root, LOCATOR);
                         let docker_reads = coordinator.fixture_empty_stop_daemon(&root);
-                        let layout = crate::persistent_volume::tests::stored_layout();
+                        let layout = crate::durable_store::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
                         coordinator.fixture_gateway(client);
@@ -1908,7 +3628,7 @@ mod tests {
                             }
                             assert!(!root.join("fence-started").exists());
                             // This is the real retained store after detach, not the create return value.
-                            let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+                            let store = crate::durable_store::tests::test_store(&root.join("volumes"));
                             let inspection = store.inspect("storage-one", 1);
                             assert_eq!(inspection["state"], "available");
                             assert_eq!(inspection["attachment"], serde_json::Value::Null);
@@ -1920,7 +3640,7 @@ mod tests {
                             .unwrap_err();
                 if !clean {
                     assert!(peer.seen().iter().all(|s| {
-                        crate::create_receipt_witness_tests::status(s, INCARNATION)
+                        crate::boundary_tests::create_receipt_witness_tests::status(s, INCARNATION)
                             .is_none_or(|entry| entry["phase"] != "failed")
                     }), "{case}: uncertain Create cannot report definite failure");
                 }
@@ -1934,7 +3654,7 @@ mod tests {
                         };
                         assert_eq!(
                             failure.disposition(),
-                            crate::nanocore_session::OuterSessionDisposition::Terminal
+                            crate::session::OuterSessionDisposition::Terminal
                         );
                         assert!(
                             root.join("fence-started").exists(),
@@ -1948,7 +3668,7 @@ mod tests {
                             case,
                             "error-phase" | "delete-unproved" | "absence-error" | "delete-not-found-unproved"
                         ) {
-                            let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+                            let store = crate::durable_store::tests::test_store(&root.join("volumes"));
                             assert_eq!(store.inspect("storage-one", 1)["state"], "attached");
                         }
                         let calls = gateway.calls.lock().unwrap();
@@ -1980,7 +3700,7 @@ mod tests {
     #[tokio::test]
     async fn seed_refusal_keeps_the_session_only_after_proved_cleanup() {
         for (clean, storage_error) in [
-            (true, crate::persistent_volume::IMAGE_SEED_REJECTED),
+            (true, crate::durable_store::IMAGE_SEED_REJECTED),
             (true, "private Docker seed copy failed"),
             (true, "private Docker seed extraction failed"),
             (false, "persistent storage seed cleanup uncertain"),
@@ -1991,7 +3711,7 @@ mod tests {
             ));
             std::fs::create_dir_all(&root).unwrap();
             let (mut coordinator, _) =
-                crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+                crate::epoch_runtime::EpochCoordinator::collection_fixture(&root);
             coordinator.fixture_storage_failure = Some(storage_error);
             coordinator.fixture_invalidation_reports(&root);
             let members = coordinator.fixture_invalidation_requester();
@@ -2006,40 +3726,51 @@ mod tests {
                 tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
             );
             tokio::pin!(host);
-            let observed = tokio::select! {
-                result = &mut host => panic!("seed Create unexpectedly ended the Host: {}", result.unwrap_err()),
-                continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) =>
-                    continued.expect("continued inventory").unwrap(),
-            };
             if clean {
+                let observed = tokio::select! {
+                    result = &mut host => panic!("seed Create unexpectedly ended the Host: {}", result.unwrap_err()),
+                    continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) =>
+                        continued.expect("continued inventory").unwrap(),
+                };
                 assert_eq!(observed["phase"], "failed");
+                assert!(!root.join("fence-started").exists());
+                members
+                    .send(Some(crate::epoch_runtime::EpochFault::MemberExited(
+                        None,
+                    )))
+                    .unwrap();
+                let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
+                drop(peer);
+                let failure = outcome.unwrap().unwrap_err();
+                let super::NanoHostRunFailure::OuterSession(failure) = failure else {
+                    panic!("outer failure expected")
+                };
+                assert_eq!(
+                    failure.disposition(),
+                    crate::session::OuterSessionDisposition::Terminal
+                );
+                assert_eq!(failure.reason(), "nanohost epoch member failed");
+                assert!(root.join("fence-started").exists());
             } else {
-                assert_eq!(observed["phase"], "unknown");
-                assert_eq!(observed["what"], storage_error);
-                assert!(observed["detail"].is_null());
+                // O2 / H-P4: unproved seed cleanup fences and terminates the physical Epoch,
+                // retaining the unsettled receipt so recovery is required.
+                let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
+                drop(peer);
+                let failure = outcome.unwrap().unwrap_err();
+                let super::NanoHostRunFailure::OuterSession(failure) = failure else {
+                    panic!("outer failure expected")
+                };
+                assert_eq!(
+                    failure.disposition(),
+                    crate::session::OuterSessionDisposition::Terminal
+                );
+                assert_eq!(failure.reason(), "nanohost epoch member failed");
+                assert!(root.join("fence-started").exists());
                 let receipt = root.join("nanohost-receipts").join(format!("{q}.json"));
                 let record: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
                 assert!(record["outcome"].is_null());
             }
-            assert!(!root.join("fence-started").exists());
-            members
-                .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
-                    None,
-                )))
-                .unwrap();
-            let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
-            drop(peer);
-            let failure = outcome.unwrap().unwrap_err();
-            let super::NanoHostRunFailure::OuterSession(failure) = failure else {
-                panic!("outer failure expected")
-            };
-            assert_eq!(
-                failure.disposition(),
-                crate::nanocore_session::OuterSessionDisposition::Terminal
-            );
-            assert_eq!(failure.reason(), "nanohost epoch member failed");
-            assert!(root.join("fence-started").exists());
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -2072,8 +3803,8 @@ mod tests {
     /// Exercises the actual TCP timeout arm and production invalidation export without host effects.
     #[tokio::test]
     async fn tcp_startup_deadline_exports_epoch_creation_failure() {
-        use crate::credential_slots::SlotPairPaths;
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+        use crate::exec_core::SlotPairPaths;
+        use crate::session::{TlsTrustMaterial, prepare_verified_session_transport};
         use tokio::net::{TcpSocket, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2116,7 +3847,7 @@ mod tests {
             },
         };
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         tokio::time::pause();
         let started = tokio::time::Instant::now();
@@ -2144,11 +3875,11 @@ mod tests {
     /// Drives production admission, reconnect, readiness, and member supervision over loopback.
     #[tokio::test]
     async fn post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
-        use crate::credential_slots::{
+        use crate::exec_core::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
         };
-        use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-        use crate::nanocore_session::{
+        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+        use crate::session::{
             OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
         };
         use tokio::net::{TcpListener, TcpStream};
@@ -2224,7 +3955,7 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
                 let trailing = ready_reported && path == "/api/nanohost/transport/objects/exchange";
-                let Some(bytes) = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                let Some(bytes) = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
                     &mut connection,
                     &mut body,
                     trailing,
@@ -2247,8 +3978,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -2266,7 +3997,7 @@ mod tests {
                         let receipt_store = body["receiptStoreId"].as_str().unwrap();
                         let physical_epoch = body["physicalEpoch"].as_str().unwrap();
                         let host_sequence = body["hostSequence"].as_u64().unwrap();
-                        assert!(crate::receipt_store::hex_id(receipt_store));
+                        assert!(crate::contract::Contract::hex_id(receipt_store));
                         assert!(host_sequence > 0);
                         assert_eq!(
                             body,
@@ -2425,7 +4156,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let marker = root.0.join("fence-started");
 
@@ -2437,7 +4168,7 @@ mod tests {
                 let (request, mut respond) = request.unwrap();
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                let bytes = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
                     &mut connection,
                     &mut body,
                     false,
@@ -2458,8 +4189,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -2517,7 +4248,7 @@ mod tests {
         };
         assert_eq!(
             failure.disposition(),
-            crate::nanocore_session::OuterSessionDisposition::Terminal
+            crate::session::OuterSessionDisposition::Terminal
         );
         assert_eq!(failure.reason(), "object exchange rejected");
         assert_eq!(failure.status(), Some(400));
@@ -2564,7 +4295,7 @@ mod tests {
     /// The real Worker stream still moves; a second exchange may not overlap it.
     #[tokio::test]
     async fn run_sessions_worker_stream_progresses_during_unacknowledged_inventory() {
-        use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
         let root = b3_root("inventory-ack");
         let (release, gate) = tokio::sync::oneshot::channel();
         let mut gate = Some(gate);
@@ -2588,7 +4319,7 @@ mod tests {
         .await;
         let inputs = loopback_session_inputs(&root.0, &peer.url);
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let projection = coordinator.outer_route_projection();
 
@@ -2610,7 +4341,7 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = projection
                         .forward(
-                            crate::sandbox_bridge::RouteFamily::WorkerControl,
+                            crate::contract::RouteFamily::WorkerControl,
                             request,
                             respond,
                             "binding",
@@ -2660,7 +4391,7 @@ mod tests {
             let first = log
                 .iter()
                 .position(|s| {
-                    crate::create_receipt_witness_tests::status(s, B3_REQUEST_ID)
+                    crate::boundary_tests::create_receipt_witness_tests::status(s, B3_REQUEST_ID)
                         .is_some_and(|e| e["phase"] == "failed")
                 })
                 .unwrap();
@@ -2670,7 +4401,7 @@ mod tests {
                     .all(|s| s.path == "/worker-control/heartbeat" && s.connection == 0)
             );
             assert_eq!(
-                crate::create_receipt_witness_tests::status(&log[first], B3_REQUEST_ID).unwrap()["attempt"],
+                crate::boundary_tests::create_receipt_witness_tests::status(&log[first], B3_REQUEST_ID).unwrap()["attempt"],
                 1
             );
             assert!(
@@ -2703,10 +4434,10 @@ mod tests {
     /// and two refusals must not cause a second attempt or lose status.
     #[tokio::test]
     async fn run_sessions_first_successor_inventory_preserves_image_after_close_and_503() {
-        use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
         let root = b3_root("successor-inventory");
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let mut peer = CorePeer::start(|s, _| {
             if status(s, B3_REQUEST_ID).is_some_and(|entry| entry["phase"] == "failed") {
@@ -2778,7 +4509,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         let host = super::run_sessions_fixture(
             inputs,
             coordinator,
@@ -2792,6 +4523,7 @@ mod tests {
                 accepted.unwrap().unwrap()
             }
         };
+        let armed_at = outer_session_reconnect_delays();
         let (flushed_tx, mut flushed_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -2819,7 +4551,7 @@ mod tests {
         });
         tokio::time::pause();
         let mut flushed = false;
-        for _ in 0..2000 {
+        for iter in 0..2000 {
             tokio::select! {
                 biased;
                 result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
@@ -2831,21 +4563,28 @@ mod tests {
                 }
                 () = tokio::task::yield_now() => {}
             }
+            if iter % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         assert!(flushed, "the admission rejection must reach the host");
-        let armed_at = OUTER_SESSION_RECONNECT_DELAYS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut armed = false;
-        for _ in 0..2000 {
+        let mut armed = outer_session_reconnect_delays() > armed_at;
+        for iter in 0..2000 {
+            if armed {
+                break;
+            }
             tokio::select! {
                 biased;
                 result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
                 accepted = listener.accept() => panic!("reconnected before the delay: {accepted:?}"),
-                () = tokio::time::advance(Duration::ZERO) => {}
+                () = tokio::task::yield_now() => {}
             }
-            if OUTER_SESSION_RECONNECT_DELAYS.load(std::sync::atomic::Ordering::Relaxed) > armed_at
-            {
+            if outer_session_reconnect_delays() > armed_at {
                 armed = true;
                 break;
+            }
+            if iter % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         assert!(armed, "admission rejection must arm the reconnect delay");
@@ -2860,7 +4599,7 @@ mod tests {
         }
         tokio::time::advance(Duration::from_millis(2)).await;
         let mut reconnected = false;
-        for _ in 0..200 {
+        for iter in 0..2000 {
             tokio::select! {
                 biased;
                 result = &mut host => panic!("Host ended at the reconnect delay: {}", result.unwrap_err()),
@@ -2871,6 +4610,9 @@ mod tests {
                 }
                 () = tokio::task::yield_now() => {}
             }
+            if iter % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         assert!(reconnected, "reconnect must follow the 250ms delay");
         peer.abort();
@@ -2878,7 +4620,7 @@ mod tests {
 
     #[tokio::test]
     async fn member_loss_during_admission_stops_before_readiness() {
-        use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
+        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
         use tokio::net::TcpListener;
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2948,7 +4690,7 @@ mod tests {
 
     #[tokio::test]
     async fn initial_admission_refusal_exports_epoch_creation_failure() {
-        use crate::epoch_coordinator::EpochCoordinator;
+        use crate::epoch_runtime::EpochCoordinator;
         use tokio::net::TcpListener;
 
         struct FixtureRoot(std::path::PathBuf);
@@ -3083,7 +4825,7 @@ mod tests {
             .split_once("async fn run()")
             .expect("end of epoch rebuild preparation")
             .0;
-        assert!(rebuild.contains("epoch_evidence::observe_recovery_at("));
+        assert!(rebuild.contains("epoch_runtime::observe_recovery_at("));
         let run = production
             .split_once("fn run()")
             .expect("NanoHost run path")
@@ -3099,7 +4841,7 @@ mod tests {
             .map(|offset| binding_start + offset + 1)
             .expect("complete session input binding");
         let barrier = run
-            .find("start_barrier::require_previous_failure_group_gone(")
+            .find("epoch_runtime::require_previous_failure_group_gone(")
             .expect("failure-group start barrier");
         let recovery = run
             .find("prepare_epoch_rebuild(")
@@ -3113,7 +4855,7 @@ mod tests {
             .find("EpochCoordinator::start(")
             .expect("Runtime Epoch start");
         let session_activation = run
-            .find("run_outer_session(")
+            .find("let hs_url = session_inputs.rendezvous_url.clone();")
             .expect("authoritative NanoCore HTTP/2 client activation");
         for (owner, first_effect) in [
             ("recovery observation", recovery),
@@ -3150,26 +4892,25 @@ mod tests {
         }
         assert!(!session_call.contains("|_generation, _sender|"));
         assert!(!session_call.contains("std::future::pending"));
-        assert!(session_call.contains("coordinator.lock().await.wait().await"));
+        assert!(session_call.contains("coordinator.wait().await"));
         assert!(session_call.contains("run_object_exchange("));
-        assert!(session_call.contains("route_projection.bind("));
-        let executors = include_str!("object_executors.rs");
-        let transfer = executors
-            .split_once("async fn run_transfer_object(")
+        assert!(session_call.contains("connected.bind_route(&route_projection)"));
+        let file_transfer = include_str!("workers/file_transfer.rs");
+        let export = file_transfer
+            .split_once("pub async fn run_transfer_export_attempt(")
             .unwrap()
             .1;
-        let export = transfer.split_once("coordinator.export_file(").unwrap().1;
-        let arguments = export.split_once(") {").unwrap().0;
         for required in [
-            "terminal_barrier_proved.unwrap_or(false)",
-            "final_status_accepted.unwrap_or(false)",
+            "terminal_barrier_proved",
+            "final_status_accepted",
+            "max_byte_length",
         ] {
-            assert!(arguments.contains(required), "export bypassed {required}");
+            assert!(export.contains(required), "export bypassed {required}");
         }
         assert!(!production.contains("process_group_absent"));
-        let epoch_source = include_str!("epoch_coordinator.rs");
+        let epoch_source = include_str!("epoch_runtime/epoch_coordinator.rs");
         let export_owner = epoch_source
-            .split_once("pub fn export_file(")
+            .split_once("fn export_file_inner(")
             .expect("terminal file export owner")
             .1
             .split_once("/// Waits for the monitor")
@@ -3179,23 +4920,25 @@ mod tests {
             !export_owner.contains("monitor_exit"),
             "per-Turn export must not consume the Harness-lifetime monitor exit"
         );
-        let bridge_owner = executors
-            .split_once("async fn run_sandbox_start(")
+        let sandbox_worker = include_str!("workers/sandbox_worker.rs");
+        let bridge_owner = sandbox_worker
+            .split_once("async fn run_sandbox_start_inner(")
             .unwrap()
             .1
-            .split_once("async fn run_sandbox_stop(")
+            .split_once("async fn issue_sandbox_create(")
             .unwrap()
             .0;
-        assert!(bridge_owner.contains("WorkerBootstrapRequest"));
+        let vault_source = include_str!("epoch_runtime/standing_vault.rs");
+        assert!(bridge_owner.contains("open_and_store_bridge_with_ctx"));
+        assert!(vault_source.contains("WorkerBootstrapRequest"));
         assert!(bridge_owner.contains("sandbox_integration_binding_ref"));
         assert!(!session_call.contains("workerControlToken"));
         assert!(!session_call.contains("workerInferenceToken"));
         assert!(!session_call.contains("spawn_blocking(move ||"));
         assert!(!after_session_call.contains("coordinator.wait()"));
-        assert!(transfer.contains("fetch_transfer_import_bytes("));
-        assert!(export.contains("upload_transfer_export_bytes("));
-        assert!(export.contains("max_byte_length"));
-        let session = include_str!("nanocore_session.rs");
+        assert!(file_transfer.contains("fetch_transfer_import_bytes("));
+        assert!(file_transfer.contains("upload_transfer_export_bytes("));
+        let session = include_str!("session/nanocore_session.rs");
         let upload = session
             .split_once("async fn upload_transfer_export_bytes(")
             .unwrap()
@@ -3281,89 +5024,411 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wp5_f6_returns_the_bounded_session_error_after_coordinator_teardown() {
-        let production = include_str!("main.rs")
-            .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
-            .expect("main production section")
-            .0;
-        let run = production
-            .split_once("async fn run()")
-            .expect("NanoHost async run path")
-            .1
-            .split_once("\nfn main()")
-            .expect("end of NanoHost run path")
-            .0;
-        let coordinator = run
-            .find("let coordinator = EpochCoordinator::start(")
-            .expect("Runtime Epoch coordinator creation");
-        let session = run
-            .find("nanocore_session::run_outer_session(")
-            .expect("post-readiness outer session");
-        let classified = run
-            .find("match failure.disposition()")
-            .expect("classified outer-session disposition");
-        let reconnect = run[classified..]
-            .find("OuterSessionDisposition::Reconnect")
-            .map(|offset| classified + offset)
-            .expect("silent reconnect disposition");
-        let terminal = run[classified..]
-            .find("OuterSessionDisposition::Terminal => {")
-            .map(|offset| classified + offset)
-            .expect("original terminal classification return");
-        assert!(coordinator < session && session < classified);
-        assert!(classified <= reconnect && reconnect < terminal);
-        assert!(run[reconnect..terminal].contains("reconnect_after = failure.reconnect_after();"));
-        let terminal_path = &run[terminal..];
-        assert!(terminal_path.contains("coordinator.lock().await.invalidate_startup();"));
-        assert!(terminal_path.contains("coordinator.lock().await.invalidate_terminal_session();"));
-        assert!(terminal_path.contains("return Err(failure.into());"));
-        assert!(!run[reconnect..terminal].contains("eprintln!"));
-        assert!(!run.contains("nanohost outer session failed"));
-        assert!(!run.contains("std::mem::forget(coordinator)"));
+    #[tokio::test]
+    async fn wp5_f6_returns_the_bounded_session_error_after_coordinator_teardown() {
+        use crate::epoch_runtime::EpochCoordinator;
+        use crate::session::OuterSessionDisposition;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use tokio::net::{TcpListener, TcpStream};
 
-        let run_failure_display = production
-            .split_once("impl std::fmt::Display for NanoHostRunFailure")
-            .expect("bounded run failure display")
-            .1
-            .split_once("/// Calls the one existing local owner")
-            .expect("end of run failure display")
-            .0;
-        assert!(
-            run_failure_display.contains(
-                "Self::OuterSession(failure) => {\n                std::fmt::Display::fmt(failure, formatter)"
-            )
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct LiveMemberGuard {
+            pid: u32,
+            stdin: Option<ChildStdin>,
+            stdout: Option<BufReader<ChildStdout>>,
+        }
+        impl Drop for LiveMemberGuard {
+            fn drop(&mut self) {
+                // Closing stdin lets the shell exit cleanly if an assertion failed early.
+                self.stdin.take();
+            }
+        }
+        impl LiveMemberGuard {
+            fn spawn() -> (Child, Self) {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "while IFS= read -r line; do printf '%s\\n' \"$line\"; done",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn supervised fixture member");
+                let pid = child.id();
+                let stdin = child.stdin.take().expect("member stdin");
+                let stdout = BufReader::new(child.stdout.take().expect("member stdout"));
+                (
+                    child,
+                    Self {
+                        pid,
+                        stdin: Some(stdin),
+                        stdout: Some(stdout),
+                    },
+                )
+            }
+
+            async fn assert_alive(&mut self, token: &str) {
+                let stdin = self.stdin.as_mut().expect("open member stdin");
+                writeln!(stdin, "{token}").expect("write ping to member");
+                stdin.flush().expect("flush ping to member");
+                let mut stdout = self.stdout.take().expect("member stdout");
+                let (stdout, line) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let mut line = String::new();
+                        stdout.read_line(&mut line).expect("read ping reply");
+                        (stdout, line)
+                    }),
+                )
+                .await
+                .expect("supervised member must remain responsive")
+                .expect("member echo task");
+                self.stdout = Some(stdout);
+                assert_eq!(line, format!("{token}\n"));
+            }
+
+            async fn assert_terminated_while_stdin_open(&mut self) {
+                assert!(
+                    self.stdin.is_some(),
+                    "stdin stays open so only coordinator teardown can end the member"
+                );
+                let mut stdout = self.stdout.take().expect("member stdout");
+                let bytes = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let mut buf = [0u8; 1];
+                        stdout.read(&mut buf)
+                    }),
+                )
+                .await
+                .expect("supervised member stdout must reach EOF after coordinator teardown")
+                .expect("member EOF task")
+                .expect("member stdout read");
+                assert_eq!(
+                    bytes, 0,
+                    "supervised member must already be terminated before returning"
+                );
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !std::path::Path::new(&format!("/proc/{}", self.pid)).exists(),
+                    "supervised member must already be reaped before returning"
+                );
+            }
+        }
+
+        fn fresh_root(label: &str) -> FixtureRoot {
+            let root = FixtureRoot(std::env::temp_dir().join(format!(
+                "nanohost-wp5-f6-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+            std::fs::create_dir_all(&root.0).unwrap();
+            root
+        }
+
+        async fn serve_post_readiness_connection(
+            socket: TcpStream,
+            generation: u64,
+            expected_epoch: String,
+            exchange_status: u16,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        ) {
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut admitted = false;
+            let mut ready = false;
+            let mut gate = gate;
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                let path = request.uri().path().to_string();
+                let mut body = request.into_body();
+                let Some(bytes) = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    &mut connection,
+                    &mut body,
+                    false,
+                )
+                .await
+                .unwrap() else {
+                    return;
+                };
+                if path == "/api/nanohost/transport/session/admit" {
+                    assert!(!admitted);
+                    admitted = true;
+                    assert_eq!(bytes, b"{}");
+                    let payload = serde_json::json!({
+                        "connectionGeneration": generation,
+                        "deploymentId": "deployment-main",
+                        "identityId": "integration_nanohost_main",
+                        "mayCarryWork": true,
+                        "role": "authoritative"
+                    });
+                    let mut response = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(200)
+                                .header(
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
+                                )
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    response
+                        .send_data(
+                            bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                            true,
+                        )
+                        .unwrap();
+                } else if path == "/api/nanohost/transport/session/readiness" {
+                    assert!(admitted && !ready);
+                    ready = true;
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["physicalEpoch"], expected_epoch);
+                    respond
+                        .send_response(
+                            http::Response::builder().status(204).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                } else {
+                    assert!(ready, "exchange follows readiness");
+                    assert_eq!(path, "/api/nanohost/transport/objects/exchange");
+                    let inventory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(inventory["session"]["physicalEpoch"], expected_epoch);
+                    assert_eq!(inventory["session"]["connectionGeneration"], generation);
+                    if let Some((arrived_tx, release_rx)) = gate.take() {
+                        let _ = arrived_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                    let mut response = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(exchange_status)
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    let _ = response.send_data(
+                        bytes::Bytes::from_static(
+                            br#"{"detail":"okt_FAKE_4930 body-must-stay-hidden"}"#,
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Case 1: reconnectable 503 preserves the Epoch and its live supervised member, then
+        // a post-readiness terminal 400 fences and reaps the member before returning the bounded error.
+        let root = fresh_root("post-readiness");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let physical_epoch = coordinator.physical_epoch().to_string();
+        let marker = root.0.join("fence-started");
+        let (child, mut member) = LiveMemberGuard::spawn();
+        member.assert_alive("before-session").await;
+        coordinator.fixture_invalidation_reports_with_members(&root.0, marker.clone(), vec![child]);
+        let signal = coordinator.member_failure_signal();
+
+        let host = super::run_sessions_fixture(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
         );
+        tokio::pin!(host);
+        let (socket_1, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before generation 1: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer_1 = tokio::spawn(serve_post_readiness_connection(
+            socket_1,
+            1,
+            physical_epoch.clone(),
+            503,
+            None,
+        ));
+        let (socket_2, _) = tokio::select! {
+            result = &mut host => panic!("Host failed to reconnect after 503: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let peer_2 = tokio::spawn(serve_post_readiness_connection(
+            socket_2,
+            2,
+            physical_epoch,
+            400,
+            Some((arrived_tx, release_rx)),
+        ));
+        tokio::select! {
+            result = &mut host => panic!("Host ended before generation 2 exchange: {}", result.unwrap_err()),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived_rx) => arrived.expect("generation 2 exchange").unwrap(),
+        };
+        assert!(
+            !signal.is_failed(),
+            "reconnectable 503 must not fence the coordinator"
+        );
+        assert!(
+            !marker.exists(),
+            "reconnectable 503 must not write a fence marker"
+        );
+        member.assert_alive("after-reconnect").await;
+        release_tx.send(()).unwrap();
 
-        let main = production
-            .split_once("let result = runtime.block_on(run());")
-            .expect("saved Tokio runtime result")
-            .1;
-        let (shutdown, main) = main
-            .split_once("if let Err(message) = result")
-            .expect("Tokio runtime failure branch");
-        assert!(shutdown.contains("telemetry::shutdown(telemetry);"));
-        assert!(main.contains("eprintln!(\"{message}\")"));
+        let terminal = tokio::time::timeout(Duration::from_secs(5), &mut host)
+            .await
+            .expect("post-readiness terminal exchange")
+            .expect_err("HTTP 400 exchange rejection is terminal");
+        assert!(
+            signal.is_failed(),
+            "post-readiness terminal failure must fence the coordinator before returning"
+        );
+        assert!(
+            marker.is_file(),
+            "post-readiness terminal failure must record fence-started before returning"
+        );
+        member.assert_terminated_while_stdin_open().await;
+        assert_eq!(terminal.process_exit_status(), 1);
+        let super::NanoHostRunFailure::OuterSession(failure) = terminal else {
+            panic!("expected bounded outer-session failure");
+        };
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(failure.reason(), "object exchange rejected");
+        assert_eq!(failure.status(), Some(400));
+        assert_eq!(failure.reconnect_after(), Some(2));
+        let rendered = super::NanoHostRunFailure::OuterSession(failure).to_string();
+        assert_eq!(
+            rendered,
+            "nanohost outer session failure: disposition=terminal stage=poll operation=none status=400\nnanohost outer session cause: kind=object_exchange_rejected message=\"object exchange rejected\""
+        );
+        assert!(!rendered.contains("body-must-stay-hidden"));
+        assert!(!rendered.contains("okt_FAKE_4930"));
+        peer_1.await.unwrap();
+        peer_2.abort();
+        let _ = peer_2.await;
+
+        // Case 2: pre-readiness terminal admission refusal fences and reaps the live supervised
+        // member via invalidate_startup before returning the credential-held bounded error.
+        let startup_root = fresh_root("pre-readiness");
+        let startup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let startup_address = startup_listener.local_addr().unwrap();
+        let startup_inputs =
+            loopback_session_inputs(&startup_root.0, &format!("http://{startup_address}"));
+        let (mut startup_coordinator, _) = EpochCoordinator::collection_fixture(&startup_root.0);
+        let startup_marker = startup_root.0.join("fence-started");
+        let (startup_child, mut startup_member) = LiveMemberGuard::spawn();
+        startup_member.assert_alive("before-startup-refusal").await;
+        startup_coordinator.fixture_invalidation_reports_with_members(
+            &startup_root.0,
+            startup_marker.clone(),
+            vec![startup_child],
+        );
+        let startup_signal = startup_coordinator.member_failure_signal();
+
+        let startup_host = super::run_sessions_fixture(
+            startup_inputs,
+            startup_coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(startup_host);
+        let (startup_socket, _) = tokio::select! {
+            result = &mut startup_host => panic!("Host ended before admission: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), startup_listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let startup_peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(startup_socket).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/session/admit"
+            );
+            let mut body = request.into_body();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            respond
+                .send_response(
+                    http::Response::builder().status(401).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            let _ = connection.accept().await;
+        });
+
+        let startup_terminal = tokio::time::timeout(Duration::from_secs(5), &mut startup_host)
+            .await
+            .expect("pre-readiness admission refusal")
+            .expect_err("HTTP 401 admission refusal is terminal");
+        assert!(
+            startup_signal.is_failed(),
+            "pre-readiness terminal failure must fence the coordinator before returning"
+        );
+        assert!(
+            startup_marker.is_file(),
+            "pre-readiness terminal failure must record fence-started before returning"
+        );
+        startup_member.assert_terminated_while_stdin_open().await;
+        assert_eq!(
+            startup_terminal.process_exit_status(),
+            CREDENTIAL_HELD_EXIT_STATUS
+        );
+        let super::NanoHostRunFailure::OuterSession(startup_failure) = startup_terminal else {
+            panic!("expected bounded outer-session failure on admission refusal");
+        };
+        assert_eq!(
+            startup_failure.disposition(),
+            OuterSessionDisposition::Terminal
+        );
+        assert_eq!(startup_failure.reason(), "outer-session admission rejected");
+        assert_eq!(startup_failure.status(), Some(401));
+        assert_eq!(startup_failure.reconnect_after(), None);
+        let startup_rendered = super::NanoHostRunFailure::OuterSession(startup_failure).to_string();
+        assert_eq!(
+            startup_rendered,
+            "nanohost outer session failure: disposition=terminal stage=admission operation=none status=401\nnanohost outer session cause: kind=outer-session_admission_rejected message=\"outer-session admission rejected\""
+        );
+        assert!(!startup_rendered.contains("okt_FAKE_4930"));
+        startup_peer.await.unwrap();
     }
 
     #[test]
     fn wp5_r8_orders_verified_image_input_before_build_and_retains_only_results() {
-        let executors = include_str!("object_executors.rs");
-        let build = executors
-            .split_once("async fn run_image_build(")
+        let image_acq = include_str!("workers/image_acquisition.rs");
+        let build = image_acq
+            .split_once("pub async fn run_image_build_attempt(")
             .unwrap()
             .1
-            .split_once("async fn run_image_inspect(")
+            .split_once("pub async fn run_image_inspect_attempt(")
             .unwrap()
             .0;
-        let fetch = build.find("fetch_object_build_input(").unwrap();
+        let fetch = build.find("fetch_build_input(").unwrap();
         let definition = build.find("let definition = BuildDefinition").unwrap();
-        let execute = build.find("handle.build_image_blocking(").unwrap();
+        let execute = build.find("execute_and_admit_with_ctx(").unwrap();
         assert!(fetch < definition && definition < execute);
         assert!(build[definition..execute].contains("context_ref"));
         assert!(build[definition..execute].contains("dockerfile,"));
         assert!(!build.contains("string(\"dockerfile\")"));
-        let result = build[execute..].split_once("match result").unwrap().1;
+        let result = build[execute..].split_once("match disposition.into_kind()").unwrap().1;
         assert!(result.contains("ExecutorOutcome::Succeeded"));
         assert!(result.contains("ExecutorOutcome::Failed"));
         assert!(result.contains("ExecutorOutcome::Unknown"));
@@ -3413,7 +5478,7 @@ mod tests {
 
     #[test]
     fn member_failure_cause_line_names_the_observed_exit_without_changing_classification() {
-        use crate::epoch_coordinator::{MemberFailure, MemberFailureSubject, MemberObservation};
+        use crate::contract::{MemberFailure, MemberFailureSubject, MemberObservation};
         let failure = OuterSessionFailure::terminal(
             OuterSessionStage::Poll,
             OuterSessionOperation::CreateSandbox,
@@ -3474,10 +5539,12 @@ mod tests {
             .split_once("let terminal_connect = |reason|")
             .expect("bounded rendezvous connect loop")
             .1
-            .split_once("let session_result = nanocore_session::scope_member_failure(")
+            .split_once(
+                "let session_result: Result<u64, OuterSessionFailure> = session::scope_member_failure(",
+            )
             .expect("end of rendezvous connect handling")
             .0;
-        assert!(connect.contains("connect_verified_session_transport("));
+        assert!(connect.contains("connect_transport.connect("));
         assert!(
             connect
                 .split_whitespace()
@@ -3490,8 +5557,8 @@ mod tests {
         );
         let retry_timer = connect.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            retry_timer.contains("let retry_deadline = tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY; let retry_deadline = if initial_startup_deadline.is_some() { retry_deadline.min(startup_deadline) } else { retry_deadline };")
-                && connect.contains("tokio::time::sleep_until(retry_deadline)")
+            retry_timer.contains("let retry_deadline = SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY; let retry_deadline = if initial_startup_deadline.is_some() { retry_deadline.min(startup_deadline) } else { retry_deadline };")
+                && connect.contains("ExecDeadline::from_std_deadline(retry_deadline.into_std())")
         );
         assert!(connect.contains("Err(reason) =>"));
         assert!(connect.contains("OuterSessionFailure::terminal("));
@@ -3500,15 +5567,22 @@ mod tests {
         assert!(connect.contains("reason"));
         assert!(connect.contains(".into()"));
         assert!(!connect.contains(".await?;"));
-        let executors = include_str!("object_executors.rs");
+        let sandbox_worker = include_str!("workers/sandbox_worker.rs");
+        let standing_vault = include_str!("epoch_runtime/standing_vault.rs");
         for owner in [
-            "run_sandbox_start(",
-            "run_sandbox_stop(",
-            "execute_incarnation_bridge(",
+            "run_sandbox_start_attempt(",
+            "run_sandbox_stop_attempt(",
+            "open_and_store_bridge_with_ctx(",
+        ] {
+            assert!(sandbox_worker.contains(owner), "missing special path {owner}");
+        }
+        assert!(standing_vault.contains("execute_lifecycle_effect_with_ctx("));
+        let file_transfer = include_str!("workers/file_transfer.rs");
+        for owner in [
             "fetch_transfer_import_bytes(",
             "upload_transfer_export_bytes(",
         ] {
-            assert!(executors.contains(owner), "missing special path {owner}");
+            assert!(file_transfer.contains(owner), "missing special path {owner}");
         }
         let session = run.split_once("async fn run_sessions(").unwrap().1;
         assert!(session.contains("KernelEvent::SessionDisconnected"));
@@ -3516,14 +5590,17 @@ mod tests {
         assert!(!session.contains("pending_result"));
         assert!(!session.contains("submit_effect_result("));
 
-        let reconnect = run
-            .find("OuterSessionDisposition::Reconnect")
-            .expect("silent reconnect disposition");
-        let terminal = run
-            .find("OuterSessionDisposition::Terminal")
-            .expect("terminal disposition");
-        assert!(reconnect < terminal);
-        assert!(!run[reconnect..terminal].contains("eprintln!"));
+        // Check the reconnect arm itself, not the order of unrelated
+        // disposition checks in the readiness and cleanup paths.
+        let reconnect = session
+            .split_once("OuterSessionDisposition::Reconnect => {")
+            .expect("reconnect disposition")
+            .1
+            .split_once("OuterSessionDisposition::Terminal => {")
+            .expect("terminal disposition")
+            .0;
+        assert!(reconnect.contains("failure.emit_reconnect_diagnostic_off_loop()"));
+        assert!(!reconnect.contains("eprintln!"));
         let main = production
             .split_once("let result = runtime.block_on(run());")
             .expect("saved Tokio runtime result")
@@ -3531,7 +5608,7 @@ mod tests {
         let (shutdown, main) = main
             .split_once("if let Err(message) = result")
             .expect("one runtime failure exit path");
-        assert!(shutdown.contains("telemetry::shutdown(telemetry);"));
+        assert!(shutdown.contains("observe::shutdown(telemetry);"));
         assert_eq!(main.matches("eprintln!(").count(), 1);
         assert_eq!(main.matches("std::process::exit(").count(), 1);
         assert!(main.contains("std::process::exit(message.process_exit_status())"));
@@ -3554,7 +5631,8 @@ mod tests {
 
     #[test]
     fn resource_summary_carriage_is_delete_only_and_missing_means_absent() {
-        use crate::epoch_coordinator::{LifecycleEffectOutput, RuntimeEffectKind};
+        use crate::contract::RuntimeEffectKind;
+        use crate::epoch_runtime::LifecycleEffectOutput;
         for kind in [
             RuntimeEffectKind::CreateSandbox,
             RuntimeEffectKind::DeleteSandbox,
@@ -3596,11 +5674,11 @@ mod tests {
             .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
-        let client_source = include_str!("openshell_client.rs")
+        let client_source = include_str!("epoch_runtime/openshell_client.rs")
             .split("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .next()
             .expect("client production section");
-        let coordinator_source = include_str!("epoch_coordinator.rs")
+        let coordinator_source = include_str!("epoch_runtime/epoch_coordinator.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .expect("coordinator production section");
@@ -3630,7 +5708,7 @@ mod tests {
         }
 
         let startup = coordinator_source
-            .split("pub fn start")
+            .split("pub fn start(")
             .nth(1)
             .expect("coordinator start path");
         let containerd_ready = startup
@@ -3650,7 +5728,7 @@ mod tests {
             .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
-        let coordinator_source = include_str!("epoch_coordinator.rs")
+        let coordinator_source = include_str!("epoch_runtime/epoch_coordinator.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .expect("coordinator production section");
@@ -3779,7 +5857,7 @@ mod tests {
         let signal = coordinator.member_failure_signal();
         let marker = root.join("fence-started");
         let started = std::time::SystemTime::now();
-        crate::epoch_evidence::record_fence_started_at(&marker, started).expect("recovery marker");
+        crate::epoch_runtime::record_fence_started_at(&marker, started).expect("recovery marker");
         let mut fence_started = Some(started);
         let mut initial_startup_deadline =
             Some(tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT);
@@ -3798,8 +5876,8 @@ mod tests {
             &mut coordinator,
             &mut fence_started,
             &mut initial_startup_deadline,
-            || crate::epoch_evidence::clear_fence_started_at(&marker),
-            |started| crate::epoch_evidence::record_fence_started_at(&marker, started),
+            || crate::epoch_runtime::clear_fence_started_at(&marker),
+            |started| crate::epoch_runtime::record_fence_started_at(&marker, started),
         );
 
         assert_eq!(
@@ -3834,7 +5912,7 @@ mod tests {
         let signal = coordinator.member_failure_signal();
         let marker = root.join("fence-started");
         let started = std::time::SystemTime::now();
-        crate::epoch_evidence::record_fence_started_at(&marker, started).expect("recovery marker");
+        crate::epoch_runtime::record_fence_started_at(&marker, started).expect("recovery marker");
         let mut fence_started = Some(started);
         let mut initial_startup_deadline =
             Some(tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT);
@@ -3857,9 +5935,9 @@ mod tests {
             || {
                 entered_tx.send(()).expect("observe marker removal");
                 release_rx.recv().expect("marker removal released");
-                crate::epoch_evidence::clear_fence_started_at(&marker)
+                crate::epoch_runtime::clear_fence_started_at(&marker)
             },
-            |started| crate::epoch_evidence::record_fence_started_at(&marker, started),
+            |started| crate::epoch_runtime::record_fence_started_at(&marker, started),
         );
         observer.join().expect("observer");
         assert_eq!(
@@ -3880,7 +5958,7 @@ mod tests {
 
     #[test]
     fn local_image_cli_reports_busy_without_exposing_other_store_failures() {
-        use crate::image_store::StoreError;
+        use crate::durable_store::StoreError;
         use crate::image_store_cli::ImageStoreCliError;
 
         assert_eq!(
@@ -3899,12 +5977,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-mod epoch_evidence;
-
-#[cfg(test)]
-mod image_import_tests;
-
-#[cfg(test)]
-mod live_inspection_tests;

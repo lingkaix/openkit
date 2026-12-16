@@ -1,11 +1,12 @@
 //! Local administrator command surface for the fixed NanoHost Image Store.
 
+// Owner of image-store CLI command deadline clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::image_store::{
-    ImageStore, StoreEntryStatus, StoreError, StoreLineage, open_archive_nofollow,
-};
+use crate::durable_store::{ImageStore, StoreEntryStatus, StoreError, StoreLineage};
 
 /// Result of inspecting process arguments before service initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +67,7 @@ pub fn dispatch(args: &[String]) -> Result<ImageStoreCliOutcome, ImageStoreCliEr
         _ => return Err(ImageStoreCliError::Usage),
     };
     let archive = match command {
-        Command::Import(path, _) => Some(open_archive_nofollow(Path::new(path))?),
+        Command::Import(path, _) => Some(ImageStore::open_archive_nofollow(Path::new(path))?),
         _ => None,
     };
     let store = ImageStore::open_fixed()?;
@@ -80,10 +81,10 @@ pub fn dispatch(args: &[String]) -> Result<ImageStoreCliOutcome, ImageStoreCliEr
             let admitted = store
                 .admit_local_archive(digest, archive_file, acquired_at)
                 .map_err(|error| match error {
-                    crate::image_store::LocalArchiveError::Store(error) => {
+                    crate::durable_store::LocalArchiveError::Store(error) => {
                         ImageStoreCliError::Store(error)
                     }
-                    crate::image_store::LocalArchiveError::Acquisition(error) => {
+                    crate::durable_store::LocalArchiveError::Acquisition(error) => {
                         cli_acquisition_error(error)
                     }
                 })?;
@@ -144,8 +145,8 @@ fn canonical_digest(value: &str) -> bool {
 }
 
 /// Maps index selection failures to printable reasons and other failures to store classes.
-fn cli_acquisition_error(error: crate::image_acquisition::AcquisitionError) -> ImageStoreCliError {
-    use crate::image_acquisition::AcquisitionError;
+fn cli_acquisition_error(error: crate::durable_store::AcquisitionError) -> ImageStoreCliError {
+    use crate::durable_store::AcquisitionError;
     match error {
         AcquisitionError::UnsupportedManifest
         | AcquisitionError::NoHostPlatform

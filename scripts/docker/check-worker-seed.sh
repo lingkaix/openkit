@@ -39,7 +39,7 @@ while IFS= read -r target; do
     runner=(sudo -n env)
   fi
   "${runner[@]}" "OPENKIT_WORKER_SEED_ARCHIVE=${scratch}/seed.tar" \
-    "${extractor}" --exact persistent_volume::tests::worker_image_volume_seed --nocapture \
+    "${extractor}" --exact durable_store::persistent_volume::tests::worker_image_volume_seed --nocapture \
     | tee "${scratch}/result"
   grep -q 'test result: ok. 1 passed;' "${scratch}/result"
   echo "Worker seed passed: ${target}"
