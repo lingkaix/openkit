@@ -41,11 +41,13 @@ import { createDefaultWorkerMcpGateway } from './src/runtime/worker-mcp-gateway.
 import { listSchedulerAdmissionEntriesForWorkspace } from './src/scheduler-records.js';
 import { FileStorageAdmission } from './src/storage/artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from './src/storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from './src/storage/db.js';
+import { openCoreDb, openWorkspaceDb, readDataRootDeploymentId } from './src/storage/db.js';
 import { applyMigrations } from './src/storage/migrate.js';
 import { readThreadResumeProof } from './src/storage/work-turn-admission-read.js';
 import {
+  currentAdmittedTestNanoHostStorage,
   readAdmittedTestNanoHostSettled,
+  readTestEvidence,
   testNanoHostRecoveryJoins,
 } from './src/test-support/admitted-nanohost.js';
 import {
@@ -68,6 +70,7 @@ import { observeNativeTaskStartup } from './src/test-support/native-task-admissi
 import { operationRequest } from './src/test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './src/test-support/release-identity.js';
 import {
+  createModeledNanoHostObjectExchange,
   createStockDetachedWriterHost,
   stockCreateReceipt,
   TEST_NANOHOST_PHYSICAL_EPOCH,
@@ -140,7 +143,25 @@ export async function assertCapturedOutcome(
     requiredCapabilities: ['trusted-worker-inference-relay'],
     mcpIds: ['echo'],
   });
-  const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
+  await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
+  const target = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+    deploymentId: readDataRootDeploymentId(dataRoot),
+    identityId: 'identity_mcp_lifecycle',
+    observedAt: '2026-09-03T00:00:00.000Z',
+    targetId: 'target_local',
+  });
+  const readyTarget = await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+    ...target,
+    freshEmpty: true,
+    observedAt: '2026-09-03T00:00:01.000Z',
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    predecessorFenced: true,
+    ready: true,
+  });
+  const nanoHostStorage = {
+    state: 'ready' as const,
+    value: currentAdmittedTestNanoHostStorage(coreDb)!,
+  };
   const harness = nanoHostStorage.value.owner.harnessTurnLifecycle;
   let repositoryApprovalId: string | null = null;
   const catalog = parseWorkspaceMcpServerCatalog({
@@ -228,20 +249,7 @@ export async function assertCapturedOutcome(
       ],
     }),
   });
-  const target = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-    deploymentId: 'deployment_mcp_lifecycle',
-    identityId: 'identity_mcp_lifecycle',
-    observedAt: '2026-09-03T00:00:00.000Z',
-    targetId: 'target_local',
-  });
-  await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
-    ...target,
-    freshEmpty: true,
-    observedAt: '2026-09-03T00:00:01.000Z',
-    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-    predecessorFenced: true,
-    ready: true,
-  });
+  await runtimeConfigManager.bindNativePolicyPublication(coreDb);
   const terminalEvents = new Map<string, Buffer>();
   let liveCaptureCount = 0;
   const sandboxSessionRoot = join(dataRoot, 'sandbox-sessions');
@@ -348,8 +356,26 @@ export async function assertCapturedOutcome(
     undefined,
     nanoHostStorage
   );
+  await workerControlGateway.waitForRestore();
   const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
   const startup = observeNativeTaskStartup(store);
+  const peerObjectExchange = createModeledNanoHostObjectExchange({
+    effect: (request) => nanoHostSessionDispatch.effect(request),
+    sharedLifecycle: {
+      coreDb,
+      storage: nanoHostStorage.value,
+      targetId: readyTarget.targetId,
+      identityId: readyTarget.identityId,
+      deploymentId: readyTarget.deploymentId,
+      physicalEpoch: readyTarget.physicalEpoch!,
+      connectionGeneration: readyTarget.connectionGeneration,
+      receiptStoreId: readyTarget.receiptStoreId!,
+    },
+  });
+  const idleAwareDispatch = withStockIdleDeleteReception(coreDb, {
+    ...nanoHostSessionDispatch,
+    objectExchange: peerObjectExchange,
+  });
   const workerLifecycleRuntime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     fileAdmission,
@@ -357,7 +383,7 @@ export async function assertCapturedOutcome(
     readRuntimeConfig: () => runtimeConfigManager.current(),
     env: {},
     nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
-    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, nanoHostSessionDispatch),
+    nanoHostSessionDispatch: idleAwareDispatch,
     store,
     workerControlGateway,
   });
@@ -387,7 +413,7 @@ export async function assertCapturedOutcome(
     coreDb,
     dataRoot,
     nanoHostStorage,
-    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, nanoHostSessionDispatch),
+    nanoHostSessionDispatch: idleAwareDispatch,
     runtimeConfigManager,
     store,
     workerControlGateway,
@@ -404,7 +430,8 @@ export async function assertCapturedOutcome(
       | 'session.close'
   ) => {
     while (!caseSignal.aborted) {
-      const bindings = await readAdmittedTestNanoHostSettled(
+      await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+      const bindings = readTestEvidence(
         coreDb,
         (sqlite) =>
           sqlite
@@ -501,7 +528,7 @@ export async function assertCapturedOutcome(
     const commandBody = started.command.body as Record<string, unknown>;
     const capabilityToken = String(commandBody.capabilityToken);
     const workerControlToken = String(commandBody.workerControlToken);
-    const environmentPackage = workerControlGateway.authenticatePackageToken(
+    const environmentPackage = await workerControlGateway.authenticatePackageToken(
       `Bearer ${capabilityToken}`,
       { tokenFamily: 'capability' }
     );
