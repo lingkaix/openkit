@@ -670,6 +670,35 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       readonly generation: number | null;
     } | null;
   };
+  readonly 'core.workspace-capture-abandon-state': {
+    readonly params: { readonly workspaceId: string; readonly captureId: string };
+    readonly result:
+      | {
+          readonly ok: true;
+          readonly registry: {
+            readonly status: string;
+            readonly revision: number;
+            readonly ownerUserId: string;
+            readonly lifecycle: string;
+            readonly generation: number;
+          };
+          readonly workspaceRevision: number;
+          readonly capture: {
+            readonly captureId: string;
+            readonly state: 'active' | 'abandoned';
+            readonly origin: 'manual' | 'automatic';
+          };
+          readonly otherAbandonedCaptureIds: readonly string[];
+        }
+      | {
+          readonly ok: false;
+          readonly reason:
+            | 'recovery-required'
+            | 'request-conflict'
+            | 'workspace-unavailable'
+            | 'workspace-moved-out';
+        };
+  };
   readonly 'core.scheduler-attempt': {
     readonly params: { readonly attemptId: string; readonly path: string };
     readonly result: SchedulerExecutionAttemptRecord;

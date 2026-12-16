@@ -2932,7 +2932,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }
     try {
       const { binding, freeze } = recovery;
-      if (command.operation === 'goal' || command.operation === 'pending')
+      if (
+        command.operation === 'goal' ||
+        command.operation === 'pending' ||
+        command.operation === 'recovery-capture'
+      )
         this.#assertFrozenWorkspaceWriter(recovery);
       if (recovery.pin || command.operation === 'recovery-capture-pin') {
         if (

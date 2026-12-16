@@ -1000,6 +1000,213 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           return valueResult(result) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
 
+        case 'core.workspace-capture-abandon-state': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.workspace-capture-abandon-state']['params'];
+          type AbandonState =
+            CoreWriteReadQueryMap['core.workspace-capture-abandon-state']['result'];
+          const reply = (value: AbandonState) =>
+            valueResult(value) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+          if (!opening.dataRoot) {
+            return {
+              state: 'unavailable',
+              kind: 'recovery-required',
+              reason: 'Missing dataRoot for capture abandon inspection.',
+            };
+          }
+          const coreDrizzle = drizzle(sqlite);
+          const registry = coreDrizzle.get<{
+            status: string;
+            revision: number;
+            ownerUserId: string;
+            lifecycleState: string;
+            generation: number | null;
+          }>(sql`
+            SELECT status, revision, owner_user_id AS ownerUserId,
+                   lifecycle_state AS lifecycleState, active_db_generation AS generation
+            FROM workspace_registry
+            WHERE workspace_id = ${params.workspaceId}
+          `);
+          if (
+            !registry ||
+            registry.status !== 'active' ||
+            registry.lifecycleState === 'deleted' ||
+            registry.generation === null
+          )
+            return reply({ ok: false, reason: 'recovery-required' });
+
+          // Uses control_execution_steps_recovery_stage_idx without scanning unrelated steps.
+          const exactRecovery = coreDrizzle.get<{ found: number }>(sql`
+            SELECT 1 AS found
+            FROM control_execution_steps
+            WHERE json_extract(control_json, '$.definitionVersion') = 'core-workspace-recovery/v1'
+              AND json_extract(invocation_json, '$.carriage.requestId') = ${params.captureId}
+            LIMIT 1
+          `);
+          if (exactRecovery) return reply({ ok: false, reason: 'recovery-required' });
+
+          // Uses control_executions_recovery_scope_idx without scanning unrelated Core roots.
+          const recoveryRows = coreDrizzle.all<{
+            phase: string;
+            terminalCause: string | null;
+            stepState: string | null;
+            stepDefinitionVersion: string | null;
+            requestId: string | null;
+            sequence: number | null;
+          }>(sql`
+            SELECT e.phase, e.terminal_cause AS terminalCause,
+                   s.state AS stepState,
+                   json_extract(s.control_json, '$.definitionVersion') AS stepDefinitionVersion,
+                   json_extract(s.invocation_json, '$.carriage.requestId') AS requestId,
+                   json_extract(s.invocation_json, '$.carriage.sequence') AS sequence
+            FROM control_executions e
+            LEFT JOIN control_execution_steps s ON s.execution_id = e.id
+            WHERE e.definition_version = 'core-workspace-recovery/v1'
+              AND e.work_id = ${params.workspaceId}
+          `);
+          const latestByRequest = new Map<
+            string,
+            { phase: string; terminalCause: string | null; stepState: string; sequence: number }
+          >();
+          for (const row of recoveryRows) {
+            if (
+              row.stepState === null ||
+              typeof row.requestId !== 'string' ||
+              row.requestId.length === 0 ||
+              typeof row.sequence !== 'number' ||
+              !Number.isSafeInteger(row.sequence) ||
+              row.sequence < 1 ||
+              row.stepDefinitionVersion !== 'core-workspace-recovery/v1'
+            )
+              return reply({ ok: false, reason: 'recovery-required' });
+            if (row.requestId === params.captureId)
+              return reply({ ok: false, reason: 'recovery-required' });
+            const previous = latestByRequest.get(row.requestId);
+            if (!previous || row.sequence > previous.sequence) {
+              latestByRequest.set(row.requestId, {
+                phase: row.phase,
+                terminalCause: row.terminalCause,
+                stepState: row.stepState,
+                sequence: row.sequence,
+              });
+            }
+          }
+          for (const [requestId, latest] of latestByRequest) {
+            const abandoned = latest.terminalCause?.startsWith('abandoned:') ?? false;
+            if (
+              latest.phase === 'open' ||
+              latest.phase === 'closing' ||
+              latest.stepState !== 'completed' ||
+              (requestId.startsWith('wsbak_') && !abandoned) ||
+              latest.terminalCause === 'abandoned:moved-out' ||
+              latest.terminalCause === 'abandoned:quarantined'
+            )
+              return reply({ ok: false, reason: 'recovery-required' });
+          }
+
+          const generationPath = workspaceGenerationPath(
+            join(opening.dataRoot, 'workspaces', params.workspaceId),
+            params.workspaceId,
+            registry.generation
+          );
+          let wsReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+          try {
+            wsReader = openControlStoreProductReadHandle(generationPath, {
+              kind: 'workspace',
+              workspaceId: params.workspaceId,
+            });
+            const workspaceRow = readProduct(
+              wsReader.sqlite,
+              { kind: 'workspace', workspaceId: params.workspaceId },
+              'workspace',
+              params.workspaceId
+            );
+            if (!workspaceRow) return reply({ ok: false, reason: 'workspace-unavailable' });
+            if (workspaceRow.record.movedOut !== undefined)
+              return reply({ ok: false, reason: 'workspace-moved-out' });
+
+            const wsDrizzle = drizzle(wsReader.sqlite);
+            const columns = wsDrizzle.all<{ name: string }>(
+              sql`SELECT name FROM pragma_table_info('workspace_capture_records')`
+            );
+            if (!columns.length) return reply({ ok: false, reason: 'recovery-required' });
+            const hasOrigin = columns.some((column) => column.name === 'origin');
+            const captureRows = wsDrizzle.all<{
+              captureId: unknown;
+              workspaceId: unknown;
+              state: unknown;
+              origin: unknown;
+              createdAt: unknown;
+              endedAt: unknown;
+            }>(
+              hasOrigin
+                ? sql`
+                    SELECT capture_id AS captureId, workspace_id AS workspaceId, state, origin,
+                           created_at AS createdAt, ended_at AS endedAt
+                    FROM workspace_capture_records
+                    WHERE capture_id = ${params.captureId} OR state <> 'finished'
+                  `
+                : sql`
+                    SELECT capture_id AS captureId, workspace_id AS workspaceId, state,
+                           'manual' AS origin, created_at AS createdAt, ended_at AS endedAt
+                    FROM workspace_capture_records
+                    WHERE capture_id = ${params.captureId} OR state <> 'finished'
+                  `
+            );
+            const isIsoTimestamp = (value: unknown): value is string =>
+              typeof value === 'string' &&
+              Number.isFinite(Date.parse(value)) &&
+              new Date(value).toISOString() === value;
+            let target:
+              | {
+                  readonly captureId: string;
+                  readonly state: 'active' | 'abandoned';
+                  readonly origin: 'manual' | 'automatic';
+                }
+              | undefined;
+            const otherAbandonedCaptureIds: string[] = [];
+            for (const row of captureRows) {
+              if (
+                typeof row.captureId !== 'string' ||
+                row.captureId.trim().length === 0 ||
+                row.workspaceId !== params.workspaceId ||
+                (row.state !== 'active' && row.state !== 'finished' && row.state !== 'abandoned') ||
+                (row.origin !== 'manual' && row.origin !== 'automatic') ||
+                !isIsoTimestamp(row.createdAt) ||
+                (row.state === 'active' ? row.endedAt !== null : !isIsoTimestamp(row.endedAt))
+              )
+                return reply({ ok: false, reason: 'recovery-required' });
+              if (row.captureId === params.captureId) {
+                if (row.state === 'finished')
+                  return reply({ ok: false, reason: 'request-conflict' });
+                target = { captureId: row.captureId, state: row.state, origin: row.origin };
+              } else if (row.state === 'active') {
+                return reply({ ok: false, reason: 'recovery-required' });
+              } else if (row.state === 'abandoned') {
+                otherAbandonedCaptureIds.push(row.captureId);
+              }
+            }
+            if (!target) return reply({ ok: false, reason: 'recovery-required' });
+            return reply({
+              ok: true,
+              registry: {
+                status: registry.status,
+                revision: registry.revision,
+                ownerUserId: registry.ownerUserId,
+                lifecycle: registry.lifecycleState,
+                generation: registry.generation,
+              },
+              workspaceRevision: workspaceRow.revision,
+              capture: target,
+              otherAbandonedCaptureIds,
+            });
+          } catch {
+            return reply({ ok: false, reason: 'recovery-required' });
+          } finally {
+            wsReader?.close();
+          }
+        }
+
         case 'core.attempt-workspace-id': {
           const params =
             request.params as CoreWriteReadQueryMap['core.attempt-workspace-id']['params'];

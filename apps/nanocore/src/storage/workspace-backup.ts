@@ -1464,6 +1464,19 @@ let captureWorkerActive:
     }
   | undefined;
 
+/** Reports whether this process currently owns a live capture publisher for the Workspace or capture. */
+export function isWorkspaceCapturePublisherActive(
+  dataRoot: string,
+  workspaceId: string,
+  captureId?: string
+): boolean {
+  if (!captureWorkerActive || captureWorkerActive.dataRoot !== resolve(dataRoot)) return false;
+  return (
+    captureWorkerActive.workspaceId === workspaceId ||
+    (captureId !== undefined && captureWorkerActive.captureId === captureId)
+  );
+}
+
 /** Enumerates sealed generation metadata only; attempts and mutable filesystem times spend no UTC day. */
 async function snapshotGenerations(
   dataRoot: string,
