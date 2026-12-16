@@ -159,14 +159,16 @@ export function createOperationEngine<const T extends Partial<OperationImplement
             const membershipList =
               membershipSelector?.listMembers || membershipSelector?.listInvitations;
             if (keyedRead && membershipList) await context.recheckAdmission();
-            const output = (await invokeDefinedOperation(definition, () =>
-              implementation(
+            return (await invokeDefinedOperation(definition, async () => {
+              const result = implementation(
                 admitted.input as OperationInput<K>,
                 context as Parameters<OperationImplementations[K]>[1]
-              )
-            )) as OperationOutput<K>;
-            if (keyedRead && !membershipList) await context.recheckAdmission();
-            return output;
+              );
+              if (!keyedRead || !(result instanceof Promise)) return result;
+              const output = await result;
+              await context.recheckAdmission();
+              return output;
+            })) as OperationOutput<K>;
           } finally {
             admitted.release?.();
           }
