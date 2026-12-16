@@ -1202,6 +1202,114 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
+  // Stop or resume the real publisher at an existing acknowledgement boundary.
+  function pauseCapture(
+    app: Parameters<typeof request>[0],
+    backupId: string,
+    phase: 'pin-end' | 'post-cut-validation'
+  ) {
+    const paused = Promise.withResolvers<{ worker: Worker; resume: () => void }>();
+    const emit = Worker.prototype.emit;
+    const intercept = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+      this: Worker,
+      event,
+      ...args
+    ) {
+      const message = args[0];
+      if (
+        event === 'message' &&
+        message !== null &&
+        typeof message === 'object' &&
+        message.kind === 'phase' &&
+        message.phase === phase
+      ) {
+        intercept.mockRestore();
+        paused.resolve({ worker: this, resume: () => Reflect.apply(emit, this, [event, ...args]) });
+        return true;
+      }
+      return Reflect.apply(emit, this, [event, ...args]);
+    });
+    const result = request(app, 'workspace.backup-capture', {
+      workspaceId,
+      backupId,
+      purpose: 'backup',
+    });
+    return Promise.race([
+      paused.promise.then((pause) => ({ ...pause, result })),
+      result.then((response) => {
+        throw new Error(`Capture ended before ${phase} with HTTP ${response.status}`);
+      }),
+    ]);
+  }
+
+  function captureState(root: string, backupId: string) {
+    const db = openWorkspaceReadDb(root, workspaceId);
+    try {
+      return captureProtection.inspectCapture(db, workspaceId, backupId)?.state;
+    } finally {
+      closeTestCoreDb(db);
+    }
+  }
+
+  it('leaves the SQL pin active if abandon authority ends after the recovery writer opens', async () => {
+    const { abandonWorkspaceRecoveryAtCore } = await import('./storage/workspace-restore.js');
+    const { app, dataRoot, coreDb } = await fixture();
+    const backupId = allocateEntityId('wsbak');
+    try {
+      const { worker, result } = await pauseCapture(app, backupId, 'pin-end');
+      await worker.terminate();
+      expect((await result).ok).toBe(false);
+      expect(captureState(dataRoot, backupId)).toBe('active');
+      const client = getControlStoreWorkerClient();
+      const open = client.open.bind(client);
+      let current = true;
+      vi.spyOn(client, 'open').mockImplementation(async (...args) => {
+        await open(...args);
+        if (args[1]?.binding.capture?.id === backupId) current = false;
+      });
+      const currentAuthority = () => {
+        if (!current) throw new Error('Abandon authority ended');
+      };
+      await expect(
+        abandonWorkspaceRecoveryAtCore(
+          { coreDb, dataRoot, currentAuthority },
+          { workspaceId, selection: { kind: 'capture', backupId } }
+        )
+      ).rejects.toThrow();
+      expect(current).toBe(false);
+      expect(captureState(dataRoot, backupId)).toBe('active');
+    } finally {
+      closeTestCoreDb(coreDb);
+    }
+  }, 120_000);
+
+  it('refuses abandon while the publisher can still seal and lets that backup finish', async () => {
+    const { app, dataRoot, coreDb } = await fixture();
+    const backupId = allocateEntityId('wsbak');
+    const seal = join(dataRoot, 'server/backups/workspaces', workspaceId, backupId, 'seal.json');
+    try {
+      const { resume, result } = await pauseCapture(app, backupId, 'post-cut-validation');
+      try {
+        expect(captureState(dataRoot, backupId)).toBe('active');
+        expect(existsSync(seal)).toBe(false);
+        const response = await request(app, 'workspace.recovery-abandon', {
+          workspaceId,
+          selection: { kind: 'capture', backupId },
+        });
+        expect(response.status).toBe(409);
+        expect(captureState(dataRoot, backupId)).toBe('active');
+      } finally {
+        resume();
+        await result;
+      }
+      expect((await result).status).toBe(200);
+      expect(existsSync(seal)).toBe(true);
+      expect(captureState(dataRoot, backupId)).toBe('finished');
+    } finally {
+      closeTestCoreDb(coreDb);
+    }
+  }, 120_000);
+
   it('refuses a MOVE capture on an active Workspace before exclusion', async () => {
     const f = await fixture();
     try {
