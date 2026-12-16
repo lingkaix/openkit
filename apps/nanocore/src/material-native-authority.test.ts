@@ -956,8 +956,19 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
     const { f } = p;
     const accepted = await p.accept();
     expect(await p.verify()).toEqual(accepted);
+    // A fresh unique candidate: its history file cannot exist from any earlier publication.
     const { select, selected, candidate, reviewed, requestId, apply, workspaceRoot } =
-      await prepareMaterialSchemaApplication(p, fault);
+      await prepareMaterialSchemaApplication(
+        p,
+        fault === 'late Native handoff change' ? `${fault} ${randomUUID()}` : fault
+      );
+    const candidateHistory = join(
+      workspaceRoot,
+      'knowledge',
+      'schema',
+      'history',
+      `${digest(candidate).slice(7)}.yaml`
+    );
     expect(reviewed.inventoryComplete).toBe(true);
     let observedCut = false;
     const client = getControlStoreWorkerClient();
@@ -978,18 +989,10 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
       schemaHandoffCut.error = undefined;
       schemaHandoffCut.mutate = async () => {
         observedCut = true;
-        // The cut is after writing the original forecasted history but before its SQL reference.
-        expect(
-          existsSync(
-            join(
-              workspaceRoot,
-              'knowledge',
-              'schema',
-              'history',
-              `${digest(candidate).slice(7)}.yaml`
-            )
-          )
-        ).toBe(true);
+        // The cut is the writer's BEGIN IMMEDIATE after the admitted forecast. The writer
+        // revalidates after BEGIN and only then publishes history, so the candidate history file
+        // is still absent here (control-store-worker.ts:6845-6857).
+        expect(existsSync(candidateHistory)).toBe(false);
         await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
           expect(
             sqlite
@@ -1034,6 +1037,8 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
       expect(schemaHandoffCut.error).toBeUndefined();
       expect(observedCut).toBe(true);
       expect(outcome.state).toBe('refused');
+      // The refused late drift publishes no history for the candidate.
+      if (fault === 'late Native handoff change') expect(existsSync(candidateHistory)).toBe(false);
       expect(select().head).toEqual(selected.head);
       expect(audit()).toEqual([]);
       expect(receipt()).toBeNull();
