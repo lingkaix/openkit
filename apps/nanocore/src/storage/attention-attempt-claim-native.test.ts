@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker } from 'node:worker_threads';
@@ -48,12 +49,66 @@ const fault = vi.hoisted(() => ({
   requests: [] as number[],
   acknowledgements: 0,
   refusals: [] as unknown[],
+  readProbe: new Int32Array(new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT)),
+  readTarget: new Uint8Array(new SharedArrayBuffer(4096)),
 }));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
+  const require = createRequire(import.meta.url);
   return {
     ...actual,
     Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (String(filename).includes('core-write-c2a-read-worker')) {
+          const entry = options?.eval
+            ? String(filename)
+            : `import(${JSON.stringify(String(filename))});`;
+          const prelude = String.raw`
+            const { workerData } = require('node:worker_threads');
+            const Database = require(workerData.databaseModule);
+            const originalExec = Database.prototype.exec;
+            const originalPrepare = Database.prototype.prepare;
+            const probe = workerData.readProbe;
+            const targetBuf = workerData.readTarget;
+            Database.prototype.exec = function(sql) {
+              const result = originalExec.call(this, sql);
+              if (Atomics.load(probe, 0) === 1 && /^BEGIN\s+DEFERRED$/i.test(sql.trim())) {
+                const targetPath = Buffer.from(targetBuf).toString('utf8').replace(/\0.*$/s, '');
+                if (this.name === targetPath) {
+                  Atomics.add(probe, 1, 1);
+                  Atomics.store(probe, 2, this.readonly ? 1 : 0);
+                  Atomics.store(probe, 3, this.pragma('query_only', { simple: true }) ? 1 : 0);
+                  try {
+                    originalPrepare
+                      .call(
+                        this,
+                        "UPDATE notification_attention SET channel = 'discord' WHERE id = (SELECT id FROM notification_attention LIMIT 1)"
+                      )
+                      .run();
+                  } catch (error) {
+                    if (String(error && error.code).startsWith('SQLITE_READONLY')) {
+                      Atomics.store(probe, 4, 1);
+                    }
+                  }
+                }
+              }
+              return result;
+            };
+          `;
+          super(prelude + entry, {
+            ...options,
+            eval: true,
+            workerData: {
+              ...options?.workerData,
+              databaseModule: require.resolve('better-sqlite3'),
+              readProbe: fault.readProbe,
+              readTarget: fault.readTarget,
+            },
+          });
+          return;
+        }
+        super(filename, options);
+      }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
         const message = controlWorkerRequest(args[0]);
         if (isControlWorkerRequest(message)) {
@@ -919,12 +974,25 @@ it('rejects a malformed claim and an unadmitted producer before any native frame
   await expect(f.current().owners.attention.claim(input)).resolves.toMatchObject({
     state: 'unavailable',
   });
-  // W1 replaced raw SQLite read callbacks with readSnapshot; verify no raw callback exists and query_only still refuses writes.
+  // W1 replaced raw SQLite read callbacks with readSnapshot; verify the retired raw callback is
+  // absent and prove read-only enforcement on the actual admitted Communication reader handle.
   expect('read' in f.current().owners.attention).toBe(false);
-  f.sqlite.pragma('query_only = ON');
-  expect(() => claimCommunicationAttentionInDb(f.sqlite, input, () => startedAt)).toThrow(
-    expect.objectContaining({ code: 'SQLITE_READONLY' })
-  );
+  fault.readProbe.fill(0);
+  fault.readTarget.fill(0);
+  fault.readTarget.set(new TextEncoder().encode(f.path));
+  Atomics.store(fault.readProbe, 0, 1);
+  try {
+    const observed = await f
+      .current()
+      .owners.attention.readSnapshot('communication.delivery', [f.delivery.id, recipientUserId]);
+    expect(observed).toMatchObject({
+      state: 'ready',
+      value: { id: f.delivery.id, status: 'queued' },
+    });
+    expect(Array.from(fault.readProbe.slice(1, 5))).toEqual([1, 1, 1, 1]);
+  } finally {
+    Atomics.store(fault.readProbe, 0, 0);
+  }
   expect(fault.posts).toHaveLength(0);
   expectUnclaimed(f);
 });
