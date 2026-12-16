@@ -8,17 +8,17 @@ import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import {
-  countControlExecutionsById,
-  dropFailDesiredInsertTrigger,
-  inspectMigratedCoreAndExtensionSchemas,
-  installFailDesiredInsertTrigger,
-} from '../storage/host-desired-objects-u2.fixture.js';
 import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
 import {
   type AdmittedNanoHostTransportStorage,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import {
+  countControlExecutionsById,
+  dropFailDesiredInsertTrigger,
+  inspectMigratedCoreAndExtensionSchemas,
+  installFailDesiredInsertTrigger,
+} from '../storage/test-support/host-desired-objects-u2.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { imageContext } from '../test-support/image-intent-context.js';
 import { ensureLocalUser } from '../test-support/local-user.js';

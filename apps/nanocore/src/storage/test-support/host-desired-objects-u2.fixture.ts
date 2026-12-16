@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
-import type { CoreDb } from './db.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+import type { CoreDb } from '../db.js';
+import { applyNativeScopeMigrations } from '../migrate.js';
 
 export function inspectMigratedCoreAndExtensionSchemas() {
   const core = new Database(':memory:');

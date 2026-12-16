@@ -18,13 +18,13 @@ import {
   ControlNanoHostDesiredObjectsResultSchema,
   NanoHostDesiredObjectsRefusal,
 } from '../storage/nanohost-desired-objects-codecs.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   countHostObjectBlobs,
   readDesiredObjectSecretEvidenceRow,
   readDesiredObjectSpecJson,
   seedStoppedSandboxRuntimeRecord,
-} from '../storage/nanohost-object-exchange.fixture.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+} from '../storage/test-support/nanohost-object-exchange.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   acquire,

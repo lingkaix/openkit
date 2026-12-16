@@ -1,5 +1,5 @@
-import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
-import type { CoreDb } from './db.js';
+import { mutateAdmittedTestNanoHost } from '../../test-support/admitted-nanohost.js';
+import type { CoreDb } from '../db.js';
 
 export function readDesiredObjectSecretEvidenceRow(coreDb: CoreDb, objectId: string) {
   return coreDb.sqlite
