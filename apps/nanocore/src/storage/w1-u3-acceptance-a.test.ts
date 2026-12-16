@@ -30,6 +30,7 @@ import {
   arm,
   journal,
   observe,
+  observeAcknowledgedNativeFrames,
   watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
@@ -784,6 +785,7 @@ it('RA05 a revoked waiting backup barrier cannot acquire a hold on release', asy
 
 it('RA12 a command minted by a retired client cannot run on a later opening with a reused generation', async () => {
   const { h, f } = await setup();
+  const frames = observeAcknowledgedNativeFrames();
   const start = async () => {
     await shutdownControlStoreWorkerClient();
     const c = getControlStoreWorkerClient();
@@ -791,7 +793,7 @@ it('RA12 a command minted by a retired client cannot run on a later opening with
     return c;
   };
   const old = await start();
-  const owner = old.getOpeningRef(f.database)!;
+  const ownerGeneration = frames.acknowledgedOpens(f.database).at(-1)?.openingGeneration;
   // PriorCommand rules out shipping a frozen command to another client.
   // Retain the original public operation with its original receiver instead.
   const write = old.write.bind(
@@ -803,7 +805,7 @@ it('RA12 a command minted by a retired client cannot run on a later opening with
   );
   const current = await start();
   expect(current).not.toBe(old);
-  expect(current.getOpeningRef(f.database)?.openingGeneration).toBe(owner.openingGeneration);
+  expect(frames.acknowledgedOpens(f.database).at(-1)?.openingGeneration).toBe(ownerGeneration);
   const result = await observe(write());
   const rows = h.core.sqlite
     .prepare("SELECT count(*) FROM sqlite_schema WHERE name='stale_owner'")
@@ -894,6 +896,7 @@ it('RA21 a root waiter cannot prevent a capture on a different database', async 
 
 it('RA23 revoking a close during drain leaves the original opening usable', async () => {
   const { client, f, owner } = await setup();
+  const frames = observeAcknowledgedNativeFrames();
   const caller = new AbortController();
   const pending = observe(
     client.close(f.database, undefined, undefined, { signal: caller.signal })
@@ -906,7 +909,7 @@ it('RA23 revoking a close during drain leaves the original opening usable', asyn
   expect({
     ok: result.ok,
     followup: followup.ok,
-    original: client.getOpeningRef(f.database)?.openingGeneration,
+    original: frames.liveGeneration(f.database, owner.openingGeneration),
   }).toEqual({ ok: false, followup: true, original: owner.openingGeneration });
 }, 15000);
 

@@ -2,6 +2,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { expect, onTestFinished, vi } from 'vitest';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+} from '../test-support/control-native-transport.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { ControlCoreJournalInput } from './core-journal-codecs.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
@@ -24,6 +28,86 @@ import {
   receiptStoreId,
   targetId,
 } from './core-write-witness-host.fixture.js';
+
+/**
+ * Read-only OPEN, close, and worker-exit frames.
+ * A binding-time opening is not a generation observed after replacement.
+ */
+export function observeAcknowledgedNativeFrames() {
+  const post = vi.spyOn(Worker.prototype, 'postMessage');
+  const emit = vi.spyOn(Worker.prototype, 'emit');
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    post.mockRestore();
+    emit.mockRestore();
+  };
+  onTestFinished(stop);
+  function snapshot() {
+    const requests = post.mock.calls.flatMap((args, index) => {
+      const request = controlWorkerRequest(args[0]);
+      const worker = post.mock.contexts[index];
+      return request && worker instanceof Worker ? [{ request, worker }] : [];
+    });
+    const replies: {
+      reply: NonNullable<ReturnType<typeof controlWorkerReply>>;
+      worker: Worker;
+    }[] = [];
+    const exited = new Set<Worker>();
+    emit.mock.calls.forEach((args, index) => {
+      const worker = emit.mock.contexts[index];
+      if (!(worker instanceof Worker)) return;
+      if (args[0] === 'exit') exited.add(worker);
+      if (args[0] !== 'message') return;
+      const reply = controlWorkerReply(args[1]);
+      if (reply) replies.push({ reply, worker });
+    });
+    return { requests, replies, exited };
+  }
+  function acknowledged(database: string, operation: 'open' | 'close') {
+    const { requests, replies } = snapshot();
+    return requests.flatMap((row) => {
+      const request = row.request;
+      if (!('database' in request) || request.database !== database) return [];
+      if (operation === 'open' && request.operation !== 'open') return [];
+      if (operation === 'close' && request.operation !== 'close') return [];
+      const ack = replies.find(
+        (reply) =>
+          reply.worker === row.worker &&
+          reply.reply.id === request.id &&
+          reply.reply.status === 'ok' &&
+          reply.reply.operation === operation
+      );
+      if (!ack) return [];
+      return [
+        {
+          id: request.id,
+          openingGeneration: request.operation === 'open' ? request.openingGeneration : undefined,
+          worker: row.worker,
+        },
+      ];
+    });
+  }
+  function liveGeneration(database: string, bound: number): number | undefined {
+    const opens = acknowledged(database, 'open');
+    const closes = acknowledged(database, 'close');
+    const { exited } = snapshot();
+    const lastOpen = opens.at(-1);
+    const lastClose = closes.at(-1);
+    if (lastClose && (!lastOpen || lastClose.id > lastOpen.id)) return undefined;
+    if (lastOpen && exited.has(lastOpen.worker)) return undefined;
+    if (typeof lastOpen?.openingGeneration === 'number') return lastOpen.openingGeneration;
+    return bound;
+  }
+  return {
+    stop,
+    acknowledgedOpens(database: string) {
+      return acknowledged(database, 'open');
+    },
+    liveGeneration,
+  };
+}
 
 /** A missing C0 cutpoint is a failed entry contract, never evidence about the guarded SQL. */
 export function arm<T>(install: (seams: CoreWriteTestSeams) => T): T {

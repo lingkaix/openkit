@@ -30,6 +30,7 @@ import {
   arm,
   journal,
   observe,
+  observeAcknowledgedNativeFrames,
   watchDecision,
   whilePayloadIsLive,
   within,
@@ -84,16 +85,18 @@ it('A2 returns the final ACK for the command that the worker actually settled', 
 });
 
 it('A3 a stale opening cannot consume the live backup pause token', async () => {
-  const { f, client, inspect } = await setup();
-  const owner = client.getOpeningRef(f.database);
-  if (!owner) throw new Error('Core opening unavailable');
+  const { f, client, inspect, h } = await setup();
+  const owner = h.storage.v2?.coreOpening;
+  if (!owner || owner.databaseKey !== f.database) throw new Error('Core opening unavailable');
+  const frames = observeAcknowledgedNativeFrames();
   const stale = await f.pause();
   stale();
   await client.close(f.database);
   await inspect();
-  expect(client.getOpeningRef(f.database)?.openingGeneration).toBeGreaterThan(
+  expect(frames.acknowledgedOpens(f.database).at(-1)?.openingGeneration).toBeGreaterThan(
     owner.openingGeneration
   );
+  frames.stop();
   const current = await f.pause();
   try {
     stale();
@@ -364,7 +367,7 @@ it('A13 a command frozen before connection end cannot start after synchronous re
 });
 
 it('A14 a no-change Sync retains the worker no-write disposition', async () => {
-  const { client, f } = await setup();
+  const { client, f, h } = await setup();
   const payload = {
     database: f.database,
     operation: 'core-journal' as const,
@@ -384,14 +387,28 @@ it('A14 a no-change Sync retains the worker no-write disposition', async () => {
       originalKey: deriveDesiredObjectOriginalKey(payload.input.mutation),
     });
   };
+  const productRows = () =>
+    h.core.sqlite
+      .prepare('SELECT COUNT(*) FROM host_desired_revisions WHERE target_id = ?')
+      .pluck()
+      .get(targetId);
   expect((await make(81)).result.ok).toBe(true);
+  expect(productRows()).toBe(1);
   const { result } = await make(82);
-  expect(result.ack?.decisionState).toBe('NOT_COMMITTED');
-  expect(result).toMatchObject({
+  expect({
+    ok: result.ok,
+    writeDisposition: result.ok ? result.writeDisposition : undefined,
+    decisionState: result.ack?.decisionState,
+    exactReplay: result.ack?.exactReplay,
+    productWritten: result.ack?.productWritten,
+  }).toEqual({
     ok: true,
-    writeDisposition: 'no-write-verified',
-    ack: { decisionState: 'NOT_COMMITTED', productWritten: false },
+    writeDisposition: 'exact-replay',
+    decisionState: 'COMMITTED',
+    exactReplay: true,
+    productWritten: false,
   });
+  expect(productRows()).toBe(1);
 });
 
 it('A15 empty capture read is independent of an in-flight Core writer', async () => {

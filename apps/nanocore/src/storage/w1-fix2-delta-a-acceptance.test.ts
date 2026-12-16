@@ -24,6 +24,7 @@ import {
   arm,
   journal,
   observe,
+  observeAcknowledgedNativeFrames,
   watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
@@ -37,7 +38,8 @@ async function setup() {
   const f = journal(h, randomUUID());
   const inspect = () => client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   await inspect();
-  const owner = client.getOpeningRef(f.database)!;
+  const owner = h.storage.v2?.coreOpening;
+  if (!owner || owner.databaseKey !== f.database) throw new Error('Core opening unavailable');
   return { client, f, h, owner, inspect };
 }
 
@@ -117,7 +119,8 @@ it('DA03 the public snapshot port refuses caller accessors without evaluating th
 // DA04 and DA05 cannot select a retired writer or checkpoint generation.
 // See PriorCommand, PriorHost and OldCheckpoint in w1-u3-entry-contract.
 it('DA06 revoking close before entry cannot retire the live opening', async () => {
-  const { client, f } = await setup();
+  const { client, f, owner } = await setup();
+  const frames = observeAcknowledgedNativeFrames();
   const controller = new AbortController();
   controller.abort();
   const result = await observe(
@@ -126,7 +129,10 @@ it('DA06 revoking close before entry cannot retire the live opening', async () =
   await abortPending(f, f.database, 'close', (signal) =>
     client.close(f.database, undefined, undefined, { signal })
   );
-  expect({ ok: result.ok, retired: !client.getOpeningRef(f.database) }).toEqual({
+  expect({
+    ok: result.ok,
+    retired: frames.liveGeneration(f.database, owner.openingGeneration) !== owner.openingGeneration,
+  }).toEqual({
     ok: false,
     retired: false,
   });

@@ -177,7 +177,8 @@ it('UA07 Workspace claim waiting for Native cannot hold Core', async () => {
     },
   });
   const native = `server-owner:${serverStoragePath(dataRoot, 'nanohost')}`;
-  expect(client.getOpeningRef(native)).not.toBeNull();
+  const admitted = h.storage.v2?.nanoHostOpening;
+  expect(admitted?.databaseKey === native ? admitted : null).not.toBeNull();
   const resume = await client.pauseForDataRootBackup(native);
   // Claim needs Core and Native before it can check the anchor in the worker.
   const waiting = observe(client.workspaceCapture(database, claim));
