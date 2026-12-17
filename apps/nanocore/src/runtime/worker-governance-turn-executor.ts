@@ -5130,10 +5130,39 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         task.parent.kind === 'standalone' &&
         task.stopObligations
       ) {
-        await this.backend.cleanupSession(await this.backend.planSession(environmentPackage), {
-          failedCloseout: false,
-          wholeSandbox: true,
-        });
+        // Release already proved quiescence. Task retirement can seal the member without
+        // deleting its Sandbox. A successor still needs its own admission and handoff.
+        const resident =
+          task.target_terminal === 'Completed' &&
+          task.terminalReason === 'completed' &&
+          original.outcomeRef === `turn:${original.turnId}:completed` &&
+          original.inputRef === environmentPackage.snapshotId &&
+          environmentPackage.credentials.declarations.length === 0 &&
+          !task.stopObligations.workspace.some(({ kind }) =>
+            ['mount', 'secret', 'grant', 'volume'].includes(kind)
+          )
+            ? await requireNanoHostSnapshot(
+                this.coreDb!,
+                'nanohost.resident-worker',
+                [{ workspaceId: original.workspaceId, threadId: original.threadId }],
+                this.readNanoHostEnvironment
+              )
+            : null;
+        if (
+          !resident?.nativeHandleDigest ||
+          resident.id !== original.launchId ||
+          resident.runId !== original.attemptId ||
+          resident.turnId !== original.turnId ||
+          resident.dbGeneration !== task.dbGeneration ||
+          resident.environmentPackageSnapshotId !== original.inputRef ||
+          resident.occupiedTurnId !== null ||
+          (resident.state !== 'claimed' && resident.state !== 'closing')
+        ) {
+          await this.backend.cleanupSession(await this.backend.planSession(environmentPackage), {
+            failedCloseout: false,
+            wholeSandbox: true,
+          });
+        }
         await getControlStoreWorkerClient().journal(
           { dataRoot: this.coreDb!.dataRoot },
           {
@@ -5146,7 +5175,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           }
         );
       }
-      // Scope release wakes the FIFO. Finish whole-sandbox cleanup before offering its slot.
+      // Scope release wakes the FIFO. Finish any required cleanup before offering its slot.
       if (
         this.readNanoHostEnvironment &&
         original.backendId === 'nanohost' &&
