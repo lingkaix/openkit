@@ -22,8 +22,8 @@ export class AdminRecoveryError extends Error {
   public readonly code: string;
 
   /** Creates one secret-free operator failure. */
-  public constructor(code: string, message: string) {
-    super(message);
+  public constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'AdminRecoveryError';
     this.code = code;
   }

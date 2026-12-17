@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type {
   CoreWriteReadWorkerReply,
   CoreWriteReadWorkerRequest,
@@ -1136,9 +1137,19 @@ export class CoreWriteC1ReadWorkerClient {
       return reply.result as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
     } catch (error) {
       if (signal?.aborted) {
+        try {
+          logRedactedErrorCause('replaced_error', error);
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         return { state: 'unavailable', kind: 'closing', reason: 'Read signal aborted.' };
       }
       if (!hasRemainingTime(request.deadline, nowMonotonicMs())) {
+        try {
+          logRedactedErrorCause('replaced_error', error);
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         return { state: 'unavailable', kind: 'busy-timeout', reason: 'Read deadline expired.' };
       }
       return {

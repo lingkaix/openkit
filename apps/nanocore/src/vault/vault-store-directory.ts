@@ -64,7 +64,9 @@ export function ensureEncryptedFileVaultStoreDirectory(
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw invalidStoreDirectoryError('Vault store directory could not be validated securely.');
+    throw invalidStoreDirectoryError('Vault store directory could not be validated securely.', {
+      cause: error,
+    });
   }
 }
 
@@ -92,7 +94,9 @@ export function assertEncryptedFileVaultDirectory(directoryPath: string): string
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw invalidStoreDirectoryError('Vault directory could not be validated securely.');
+    throw invalidStoreDirectoryError('Vault directory could not be validated securely.', {
+      cause: error,
+    });
   }
 }
 
@@ -121,7 +125,9 @@ export function ensureEncryptedFileVaultChildDirectory(input: {
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw invalidStoreDirectoryError('Vault child directory could not be created securely.');
+    throw invalidStoreDirectoryError('Vault child directory could not be created securely.', {
+      cause: error,
+    });
   }
 }
 
@@ -131,6 +137,6 @@ export function ensureEncryptedFileVaultChildDirectory(input: {
  * @param message Redacted diagnostic message.
  * @returns Typed vault backend error.
  */
-function invalidStoreDirectoryError(message: string): VaultBackendError {
-  return new VaultBackendError('backend-unavailable', message);
+function invalidStoreDirectoryError(message: string, options?: ErrorOptions): VaultBackendError {
+  return new VaultBackendError('backend-unavailable', message, options);
 }

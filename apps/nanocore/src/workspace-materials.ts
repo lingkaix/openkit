@@ -758,7 +758,8 @@ export function applyControlMaterialCommand(
       if (prior)
         throw materialError(
           'recovery_required',
-          'The Material binding receipt has no matching Thread owner.'
+          'The Material binding receipt has no matching Thread owner.',
+          { cause: error }
         );
       throw error;
     }

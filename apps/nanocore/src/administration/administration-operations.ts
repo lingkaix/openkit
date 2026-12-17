@@ -31,7 +31,7 @@ import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-p
 import { type AgentMessage, runInternalAgentLoop } from '../internal-agents/internal-agent-loop.js';
 import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause, redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
   internalContextFailure,
   prepareInternalAgentContext,
@@ -851,12 +851,18 @@ export function createAdministrationOperationImplementations(input: Administrati
                   controller.signal.reason.message,
                   'interrupted'
                 );
-              if (controller.signal.aborted)
+              if (controller.signal.aborted) {
+                try {
+                  logRedactedErrorCause('replaced_error', error);
+                } catch {
+                  // A cause log cannot replace the fixed result.
+                }
                 return await fail(
                   'internal_agent_aborted',
                   'Administration was explicitly interrupted.',
                   'interrupted'
                 );
+              }
               const contextFailure = internalContextFailure(error);
               const answerDeadline =
                 answerStarted && contextFailure?.code === 'internal_agent_context_deadline';

@@ -145,7 +145,8 @@ export async function cleanCancelledAdmissionTaskCheckpoints(
   } catch (error) {
     if (error instanceof DataRootLockError) {
       throw new Error(
-        'Cancelled-admission checkpoint cleanup requires a stopped NanoCore with an exclusive data-root lock.'
+        'Cancelled-admission checkpoint cleanup requires a stopped NanoCore with an exclusive data-root lock.',
+        { cause: error }
       );
     }
     throw error;

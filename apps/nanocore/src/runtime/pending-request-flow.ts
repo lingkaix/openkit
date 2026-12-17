@@ -2078,7 +2078,8 @@ async function admitNextOutcome(
       throw new PendingRequestCommandError(
         'recovery_required',
         'Pending outcome admission lost a race without complete winner proof. Retry pending delivery reconciliation.',
-        409
+        409,
+        { cause: error }
       );
     throw error;
   }

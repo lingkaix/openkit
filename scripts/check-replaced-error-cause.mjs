@@ -136,7 +136,8 @@ function catches(text) {
     const end = matchCloser(text, j, '{', '}');
     const line = text.slice(0, at).split('\n').length;
     found.push({ line, binding, body: text.slice(j + 1, end - 1), bodyStart: j + 1 });
-    i = end;
+    // Keep scanning inside the body so a nested catch is its own replacement path.
+    i = j + 1;
   }
   return found;
 }
@@ -267,7 +268,7 @@ function fixedSentences(statement) {
     const raw = statement.slice(i + 1, end - 1);
     const parts = c === '`' ? raw.split(/\$\{[\s\S]*\}/) : [raw];
     for (const part of parts) {
-      if (part.length < 12 || part.length > 160 || !part.includes(' ')) continue;
+      if (!part.includes(' ')) continue;
       if (part.startsWith('http') || part.startsWith('./') || part.includes('SELECT ')) continue;
       if (part.includes('=>')) continue;
       const pre = statement.slice(Math.max(0, i - 40), i);
@@ -343,30 +344,211 @@ function outerText(body) {
   return out;
 }
 
-/** The catch keeps the caught value when any outer statement rethrows it, forwards its message, attaches it, or logs it. */
-function bodyKeeps(text, name) {
+/** Code with string and comment text removed, so a sentence cannot impersonate a binding. */
+function stripLiterals(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const end = skipString(text, i);
+      out += ' ';
+      i = end;
+      continue;
+    }
+    if (text.startsWith('//', i)) {
+      const nl = text.indexOf('\n', i);
+      i = nl < 0 ? text.length : nl + 1;
+      out += '\n';
+      continue;
+    }
+    if (text.startsWith('/*', i)) {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += ' ';
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * This statement keeps its own catch binding. A sibling rethrow, a `.message` read,
+ * a callee in another statement, or an enumerable `.cause =` assignment does not.
+ */
+function statementKeeps(statement, name, body) {
   if (!name) return false;
+  const code = stripLiterals(statement);
   const ident = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (new RegExp(`\\b(?:throw|return)\\s+${ident}\\b(?!\\s*\\.)`).test(text)) return true;
-  if (new RegExp(`\\b${ident}\\.message\\b`).test(text)) return true;
-  if (new RegExp(`\\bcause\\s*:\\s*${ident}\\b`).test(text)) return true;
-  if (name === 'cause' && /[{,]\s*cause\s*[,}]/.test(text)) return true;
-  if (new RegExp(`\\.cause\\s*=\\s*${ident}\\b`).test(text)) return true;
-  if (new RegExp(`new\\s+[A-Za-z0-9_.]+\\(\\s*${ident}\\b`).test(text)) return true;
+  if (new RegExp(`\\b(?:throw|return)\\s+${ident}\\b(?!\\s*\\.)`).test(code)) return true;
+  if (new RegExp(`\\bcause\\s*:\\s*${ident}\\b`).test(code)) return true;
+  if (name === 'cause' && /[{,]\s*cause\s*[,}]/.test(code)) return true;
+  if (body && derivedCauseKeeps(code, body, name)) return true;
+  if (callEncloses(code, 'Object\\.defineProperty', name) && /['"]cause['"]/.test(statement))
+    return true;
+  if (callEncloses(code, 'AggregateError', name)) return true;
   for (const callee of [
     'logRedactedErrorCause',
     'directTaskModeRecoveryError',
     'taskCheckpointRecoveryRefusal',
     'rethrowNanoHostOperationError',
+    'vaultPathDiagnostic',
     'failure',
     'vaultFailure',
-    'Object\\.assign',
-    'Object\\.defineProperty',
-    'AggregateError',
   ]) {
-    if (callEncloses(text, callee, name)) return true;
+    if (callEncloses(code, callee, name)) return true;
   }
   return false;
+}
+
+/** `cause: alias` keeps the path when this catch assigned that alias from the binding. */
+function derivedCauseKeeps(code, body, name) {
+  const match = code.match(/\bcause\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\b/);
+  if (!match || match[1] === name) return false;
+  const alias = match[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const ident = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const source = stripLiterals(body);
+  if (new RegExp(`\\b(?:let|const|var)\\s+${alias}\\s*=\\s*${ident}\\b`).test(source)) return true;
+  if (new RegExp(`\\b${alias}\\s*=\\s*${ident}\\b`).test(source)) return true;
+  return (
+    new RegExp(`\\b${alias}\\s*=\\s*new\\s+AggregateError\\s*\\(`).test(source) &&
+    callEncloses(source, 'AggregateError', name)
+  );
+}
+
+/** Word immediately before a brace, skipping one condition's parentheses. */
+function keywordBefore(text, braceIndex) {
+  let k = braceIndex - 1;
+  while (k >= 0 && /\s/.test(text[k])) k -= 1;
+  if (k >= 0 && text[k] === ')') {
+    let depth = 0;
+    for (; k >= 0; k -= 1) {
+      const c = text[k];
+      if (c === "'" || c === '"' || c === '`') {
+        const quote = c;
+        k -= 1;
+        while (k >= 0) {
+          if (text[k] === '\\') {
+            k -= 2;
+            continue;
+          }
+          if (text[k] === quote) break;
+          k -= 1;
+        }
+        continue;
+      }
+      if (c === ')') depth += 1;
+      else if (c === '(') {
+        depth -= 1;
+        if (depth === 0) {
+          k -= 1;
+          break;
+        }
+      }
+    }
+    while (k >= 0 && /\s/.test(text[k])) k -= 1;
+  }
+  const end = k;
+  while (k >= 0 && /[A-Za-z0-9_$]/.test(text[k])) k -= 1;
+  return text.slice(k + 1, end + 1);
+}
+
+/** Drops completed if/else/loop/switch blocks. try and bare blocks stay; they are this path. */
+function stripCompletedBlocks(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const end = skipString(text, i);
+      out += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (text.startsWith('//', i)) {
+      const nl = text.indexOf('\n', i);
+      i = nl < 0 ? text.length : nl + 1;
+      out += '\n';
+      continue;
+    }
+    if (text.startsWith('/*', i)) {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += ' ';
+      continue;
+    }
+    if (c === '{') {
+      const end = matchCloser(text, i, '{', '}');
+      const closed = end < text.length || text[end - 1] === '}';
+      if (closed) {
+        const keyword = keywordBefore(text, i);
+        if (
+          keyword === 'if' ||
+          keyword === 'else' ||
+          keyword === 'for' ||
+          keyword === 'while' ||
+          keyword === 'switch'
+        ) {
+          out += ' ';
+        } else {
+          out += stripCompletedBlocks(text.slice(i + 1, end - 1));
+        }
+        i = end;
+        continue;
+      }
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * A returned response keeps the binding when that same path logs it or copies it into the record.
+ * A throw is never kept this way: the thrown error has to carry the binding itself.
+ */
+function returnKeeps(body, statement, name) {
+  if (!name) return false;
+  const ident = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\b${ident}\\b`).test(stripLiterals(statement))) return true;
+  const at = body.indexOf(statement);
+  if (at < 0) return false;
+  const prefix = stripCompletedBlocks(outerText(body.slice(0, at)));
+  return (
+    callEncloses(prefix, 'logRedactedErrorCause', name) ||
+    callEncloses(prefix, 'projectOperationError', name)
+  );
+}
+
+/** Direct `x.cause =` writes an enumerable cause. Comparisons are not assignments. */
+function enumerableCauseLines(text) {
+  const lines = [];
+  const re = /\.cause\s*=(?!=)/g;
+  for (let match = re.exec(text); match; match = re.exec(text)) {
+    const line = text.slice(0, match.index).split('\n').length;
+    const lineText = text.split('\n')[line - 1] ?? '';
+    lines.push({ line, lineText });
+  }
+  return lines;
+}
+
+function routedEnumerableCause(rel, lineText) {
+  if (
+    rel.endsWith('apps/nanocore/src/runtime/worker-governance-turn-executor.ts') &&
+    lineText.includes('refusal.cause = error')
+  )
+    return true;
+  if (
+    rel.endsWith('apps/nanocore/src/llm/gateway-execution.ts') &&
+    lineText.includes('this.cause =')
+  )
+    return true;
+  return (
+    rel.endsWith('apps/nanocore/src/runtime/workspace-collect-wire.ts') &&
+    lineText.includes('this.cause =')
+  );
 }
 
 function isBareStringReturn(statement) {
@@ -472,6 +654,7 @@ function assignCauseLines(text) {
 
 const violations = [];
 const assignCauses = [];
+const enumerableCauses = [];
 for (const path of walk(root, [])) {
   let text;
   try {
@@ -488,6 +671,12 @@ for (const path of walk(root, [])) {
   }
   const rel = relative(join(root, '..', '..', '..'), path);
   for (const line of assignCauseLines(text)) assignCauses.push(`${rel}:${line}`);
+  for (const hit of enumerableCauseLines(text)) {
+    if (routedEnumerableCause(rel, hit.lineText)) continue;
+    enumerableCauses.push(`${rel}:${hit.line}`);
+  }
+  // The governance executor owner is routed separately, including its replacement catches.
+  if (rel.endsWith('apps/nanocore/src/runtime/worker-governance-turn-executor.ts')) continue;
   for (const block of blocks) {
     const name = bindingName(block.binding);
     let statements;
@@ -497,19 +686,20 @@ for (const path of walk(root, [])) {
       violations.push(`${rel}:${block.line} catch scan failed`);
       continue;
     }
-    const offending = statements.find(
-      (statement) => fixedSentences(statement).length > 0 && !isBareStringReturn(statement)
-    );
-    if (!offending) continue;
-    if (bodyKeeps(outerText(block.body), name)) continue;
-    const offset = block.body.indexOf(offending);
-    const line =
-      offset < 0 ? block.line : block.line + block.body.slice(0, offset).split('\n').length - 1;
-    violations.push(`${rel}:${line}`);
+    for (const statement of statements) {
+      if (fixedSentences(statement).length === 0 || isBareStringReturn(statement)) continue;
+      if (statementKeeps(statement, name, block.body)) continue;
+      if (statement.trimStart().startsWith('return') && returnKeeps(block.body, statement, name))
+        continue;
+      const offset = block.body.indexOf(statement);
+      const line =
+        offset < 0 ? block.line : block.line + block.body.slice(0, offset).split('\n').length - 1;
+      violations.push(`${rel}:${line}`);
+    }
   }
 }
 
-if (violations.length > 0 || assignCauses.length > 0) {
+if (violations.length > 0 || assignCauses.length > 0 || enumerableCauses.length > 0) {
   if (violations.length > 0) {
     console.error(
       `check-replaced-error-cause: ${violations.length} replaced errors drop their cause`
@@ -521,6 +711,12 @@ if (violations.length > 0 || assignCauses.length > 0) {
       `check-replaced-error-cause: ${assignCauses.length} Object.assign calls set cause`
     );
     for (const item of assignCauses) console.error(item);
+  }
+  if (enumerableCauses.length > 0) {
+    console.error(
+      `check-replaced-error-cause: ${enumerableCauses.length} enumerable cause assignments`
+    );
+    for (const item of enumerableCauses) console.error(item);
   }
   process.exit(1);
 }

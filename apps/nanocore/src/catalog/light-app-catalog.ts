@@ -380,7 +380,8 @@ function inputValue<T>(read: () => T): T {
     return read();
   } catch (error) {
     throw new CatalogInputError(
-      `Invalid Light App definition catalog input: ${error instanceof Error ? error.message : String(error)}`
+      `Invalid Light App definition catalog input: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error }
     );
   }
 }

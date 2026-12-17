@@ -108,12 +108,14 @@ export function createKnowledgeProposalPreviewOperationImplementations(
           throw new OperationError(
             'workspace_access_denied',
             'Proposal or Source is unavailable.',
-            403
+            403,
+            { cause: error }
           );
         throw new OperationError(
           'recovery_required',
           'Saved Proposal evidence is unavailable.',
-          503
+          503,
+          { cause: error }
         );
       } finally {
         workspaceDb?.sqlite.close();

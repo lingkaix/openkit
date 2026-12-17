@@ -18,9 +18,10 @@ export class BootWorkspaceConflict extends Error {
    */
   constructor(
     readonly check: Extract<ScopeAdmissionFailure['check'], 'records' | 'recovery'>,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'BootWorkspaceConflict';
   }
 }
@@ -113,7 +114,9 @@ export async function bootWorkspaceWrite<Value>(write: () => Promise<Value>): Pr
       error.code === 'precondition' &&
       error.commit === 'not-committed'
     )
-      throw new BootWorkspaceConflict('records', 'The Workspace writer refused Boot recovery.');
+      throw new BootWorkspaceConflict('records', 'The Workspace writer refused Boot recovery.', {
+        cause: error,
+      });
     throw error;
   }
 }

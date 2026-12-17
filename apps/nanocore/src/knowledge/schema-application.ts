@@ -169,7 +169,9 @@ export function prepareSchemaApplicationHistory(input: {
       if (!(error instanceof Error) || !('code' in error) || error.code !== 'EEXIST') throw error;
       const winner = measureCanonicalFile(destinationPath);
       if (winner.byteLength !== bytes.length || winner.contentDigest !== digest)
-        throw new Error('Immutable content winner does not match its exact bytes.');
+        throw new Error('Immutable content winner does not match its exact bytes.', {
+          cause: error,
+        });
       syncCanonicalTree(destinationPath);
       syncCanonicalDirectory(directory);
     }

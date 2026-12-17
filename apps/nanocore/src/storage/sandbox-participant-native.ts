@@ -947,7 +947,8 @@ export function joinSandboxParticipantInTransaction(
       error.message.includes('lifecycle_original_commits')
     ) {
       throw new Error(
-        'Participant run reservation conflicts with an existing or closed launch identity.'
+        'Participant run reservation conflicts with an existing or closed launch identity.',
+        { cause: error }
       );
     }
     throw error;

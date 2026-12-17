@@ -382,7 +382,10 @@ function parseAgentEnvironmentPlanningFields(
   } catch (error) {
     if (error instanceof ZodError) {
       throw new DeterministicAgentPreparationError(
-        'The Agent Environment Package could not be prepared.'
+        'The Agent Environment Package could not be prepared.',
+        undefined,
+        undefined,
+        { cause: error }
       );
     }
     throw error;

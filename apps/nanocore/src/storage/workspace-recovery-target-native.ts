@@ -435,7 +435,8 @@ function assertTargetAuthority(
         throw new OperationError(
           'deployment_admin_required',
           'Current deployment administrator authority is required.',
-          403
+          403,
+          { cause: error }
         );
       }
     }

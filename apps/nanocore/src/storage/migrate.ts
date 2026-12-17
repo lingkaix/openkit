@@ -245,11 +245,13 @@ export function assertCurrentCoreBaseline(
     if (error.reason === 'migration-failed')
       throw new BootConfigError(
         'migration_failed',
-        'Cannot verify the shipped Core baseline schema.'
+        'Cannot verify the shipped Core baseline schema.',
+        { cause: error }
       );
     throw new BootConfigError(
       'migration_unsupported_core',
-      'Unsupported Core schema. A fresh v0.2.0 installation is required.'
+      'Unsupported Core schema. A fresh v0.2.0 installation is required.',
+      { cause: error }
     );
   }
 }
@@ -291,10 +293,13 @@ export function hasPendingUserMigrations(sqlite: SetupDb['sqlite']): boolean {
       (error instanceof BootConfigError && error.code === 'migration_missing') ||
       isMissingNativeSqlError(message)
     )
-      throw new BootConfigError('migration_missing', 'Missing user native Drizzle SQL.');
+      throw new BootConfigError('migration_missing', 'Missing user native Drizzle SQL.', {
+        cause: error,
+      });
     throw new BootConfigError(
       'migration_failed',
-      `Failed to apply user native Drizzle migrations: ${failure ?? `sqlite_code=${migrationSqliteCode(error)}; migration=unavailable; statement_index=unavailable`}`
+      `Failed to apply user native Drizzle migrations: ${failure ?? `sqlite_code=${migrationSqliteCode(error)}; migration=unavailable; statement_index=unavailable`}`,
+      { cause: error }
     );
   }
 }
@@ -457,11 +462,14 @@ export function applyNativeScopeMigrations(
       (error instanceof BootConfigError && error.code === 'migration_missing') ||
       isMissingNativeSqlError(message)
     ) {
-      throw new BootConfigError('migration_missing', `Missing ${scope} native Drizzle SQL.`);
+      throw new BootConfigError('migration_missing', `Missing ${scope} native Drizzle SQL.`, {
+        cause: error,
+      });
     }
     throw new BootConfigError(
       'migration_failed',
-      `Failed to apply ${scope} native Drizzle migrations: ${failure ?? `sqlite_code=${migrationSqliteCode(error)}; migration=unavailable; statement_index=unavailable`}${rollbackCode ? `; rollback_code=${rollbackCode}` : ''}`
+      `Failed to apply ${scope} native Drizzle migrations: ${failure ?? `sqlite_code=${migrationSqliteCode(error)}; migration=unavailable; statement_index=unavailable`}${rollbackCode ? `; rollback_code=${rollbackCode}` : ''}`,
+      { cause: error }
     );
   }
 }
@@ -609,7 +617,8 @@ function readJournal(migrationsFolder: string): { entries: NativeJournalEntry[] 
     const message = error instanceof Error ? error.message : String(error);
     throw new BootConfigError(
       'migration_failed',
-      `Corrupt native Drizzle journal ${journalPath}: ${message}`
+      `Corrupt native Drizzle journal ${journalPath}: ${message}`,
+      { cause: error }
     );
   }
 

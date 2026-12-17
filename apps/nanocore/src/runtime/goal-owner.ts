@@ -2395,7 +2395,9 @@ export async function executeGoalOperation<K extends GoalOperationId>(
     } catch (error) {
       throw new GoalCommandError(
         'goal_domain_publication_failed',
-        error instanceof Error ? error.message : 'Goal-domain publication failed.'
+        error instanceof Error ? error.message : 'Goal-domain publication failed.',
+        undefined,
+        { cause: error }
       );
     }
   }

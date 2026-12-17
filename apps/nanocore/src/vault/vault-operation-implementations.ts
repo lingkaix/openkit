@@ -1122,7 +1122,8 @@ export function createVaultOperationImplementations(
     message: string,
     errorCode: string,
     status: 400 | 404 | 409 | 423,
-    outcome: 'failed' | 'denied' = 'failed'
+    outcome: 'failed' | 'denied' = 'failed',
+    cause?: unknown
   ): Promise<never> {
     await recordVaultAdminAudit(c, {
       action: 'vault.set_provider_api_key',
@@ -1133,7 +1134,7 @@ export function createVaultOperationImplementations(
           ? 'Provider API-key configuration denied.'
           : 'Provider API-key configuration failed.',
     });
-    return vaultFailure(message, errorCode, status);
+    return vaultFailure(message, errorCode, status, cause);
   }
 
   /** Same actual-caller User Policy/decision/Audit owner for personal Vault lifecycle actions. */
@@ -1879,7 +1880,9 @@ export function createVaultOperationImplementations(
           c,
           'Provider profile configuration is invalid.',
           'provider_configuration_invalid',
-          409
+          409,
+          'failed',
+          error
         );
       }
       const matchingProfiles = loaded.profiles.filter((candidate) => candidate.id === providerId);
@@ -2159,7 +2162,7 @@ export function createVaultOperationImplementations(
           summary: 'Vault unlock failed.',
         });
 
-        return vaultFailure('Vault unlock failed.', 'vault_unlock_failed', 400);
+        return vaultFailure('Vault unlock failed.', 'vault_unlock_failed', 400, error);
       } finally {
         masterKey?.fill(0);
       }
@@ -2340,7 +2343,8 @@ export function createVaultOperationImplementations(
         return vaultFailure(
           'Workspace vault reference rebind failed.',
           'vault_reference_rebind_failed',
-          400
+          400,
+          error
         );
       }
     },
@@ -2499,12 +2503,14 @@ export function createVaultOperationImplementations(
           return vaultFailure(
             error.message,
             error.status === 400 ? 'invalid_request' : 'vault_grant_not_active',
-            error.status
+            error.status,
+            error
           );
         return vaultFailure(
           'Vault grant narrowing failed; inspect inventory before a new request.',
           'vault_mutation_failed',
-          409
+          409,
+          error
         );
       }
     },

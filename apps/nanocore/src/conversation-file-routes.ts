@@ -142,7 +142,8 @@ export async function submitConversationFiles(
                 throw new TurnStartValidationError(
                   'file_submission_aborted',
                   'Conversation file transfer was aborted.',
-                  499
+                  499,
+                  { cause: error }
                 );
               if (error instanceof OperationError)
                 throw new TurnStartValidationError(error.code, error.message, error.status);
@@ -190,7 +191,8 @@ export async function submitConversationFiles(
                 throw new TurnStartValidationError(
                   'file_submission_aborted',
                   'Conversation file transfer was aborted.',
-                  499
+                  499,
+                  { cause: error }
                 );
               if (error instanceof OperationError)
                 throw new TurnStartValidationError(error.code, error.message, error.status);

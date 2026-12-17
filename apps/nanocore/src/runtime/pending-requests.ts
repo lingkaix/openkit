@@ -1775,7 +1775,8 @@ function* usablePendingRequestSteps(
     throw new PendingRequestCommandError(
       'recovery_required',
       'The pending request cannot be read.',
-      409
+      409,
+      { cause: error }
     );
   }
   if (!record || record.workspaceId !== workspaceId || record.threadId !== threadId) {

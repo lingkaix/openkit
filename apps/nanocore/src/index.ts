@@ -64,6 +64,7 @@ import {
 } from './config/runtime-config.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from './http-server-options.js';
+import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import { NotebookError } from './knowledge/notebook-error.js';
 import {
   admitServerKnowledgeBoot,
@@ -389,6 +390,11 @@ const bootResult = await runBootPhases({
           admitServerKnowledgeBoot(coreDb);
         } catch (error) {
           if (!(error instanceof NotebookError)) throw error;
+          try {
+            logRedactedErrorCause('replaced_error', error);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           return {
             status: 'failed',
             reason: {

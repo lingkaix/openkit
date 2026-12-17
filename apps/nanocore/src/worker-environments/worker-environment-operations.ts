@@ -455,7 +455,8 @@ export function createWorkerEnvironmentOperations(
               if (!(error instanceof ZodError)) throw error;
               throw new WorkerEnvironmentOperationError(
                 'unavailable',
-                'The complete Worker environment summary cannot be represented safely.'
+                'The complete Worker environment summary cannot be represented safely.',
+                { cause: error }
               );
             }
             if (!dependencies.purgeDecisions) throw purgeDecisionError();

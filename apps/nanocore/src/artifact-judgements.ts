@@ -105,7 +105,9 @@ function admit(access: ArtifactJudgementAccess, input: ArtifactJudgementInput) {
     return { judgement: parsed.data, version, turn };
   } catch (error) {
     if (error instanceof StoreRecordNotFoundError)
-      throw new OperationError('not_found', 'The exact Artifact source was not found.', 404);
+      throw new OperationError('not_found', 'The exact Artifact source was not found.', 404, {
+        cause: error,
+      });
     if (error instanceof ArtifactAuthorityError)
       throw new OperationError(error.code, error.message, error.status, { cause: error });
     throw error;
@@ -124,7 +126,7 @@ function review(access: ArtifactJudgementAccess, admitted: ReturnType<typeof adm
   } catch (error) {
     if (!(error instanceof ArtifactReviewError) || error.code !== 'stale') throw error;
     if (admitted.turn?.agentId || (admitted.turn !== null && admitted.turn.status !== 'completed'))
-      throw recovery('The producing Artifact Review authority is missing.');
+      throw recovery('The producing Artifact Review authority is missing.', { cause: error });
     return null;
   }
   if (
@@ -210,6 +212,6 @@ function assertSameAssessment(previous: JudgementRecord, expected: JudgementReco
 }
 
 /** Missing or contradictory retained owner proof is not repaired by an annotation command. */
-function recovery(message: string) {
-  return new OperationError('recovery_required', message, 409);
+function recovery(message: string, options?: ErrorOptions) {
+  return new OperationError('recovery_required', message, 409, options);
 }

@@ -219,7 +219,8 @@ export function readWorkerEnvironmentTargetManifest(
   } catch (error) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
-      error instanceof Error ? error.message : 'Agent configuration is unavailable.'
+      error instanceof Error ? error.message : 'Agent configuration is unavailable.',
+      { cause: error }
     );
   }
   if (
@@ -1080,7 +1081,8 @@ export function createWorkerEnvironmentPreparation(
         } catch (error) {
           if (error instanceof WorkerEnvironmentOperationError) throw error;
           throw recoveryRequired(
-            error instanceof Error ? error.message : 'Prepared image settlement is unavailable.'
+            error instanceof Error ? error.message : 'Prepared image settlement is unavailable.',
+            { cause: error }
           );
         }
       }
@@ -1252,7 +1254,8 @@ export function createWorkerEnvironmentPreparation(
         throw error;
       throw new WorkerEnvironmentOperationError(
         'effect_failed',
-        error instanceof Error ? error.message : 'Worker image preparation failed.'
+        error instanceof Error ? error.message : 'Worker image preparation failed.',
+        { cause: error }
       );
     }
 
@@ -1777,6 +1780,9 @@ function candidateConflict(
 }
 
 /** Creates one stable incomplete-preparation failure. */
-function recoveryRequired(message: string): WorkerEnvironmentOperationError {
-  return new WorkerEnvironmentOperationError('recovery_required', message);
+function recoveryRequired(
+  message: string,
+  options?: ErrorOptions
+): WorkerEnvironmentOperationError {
+  return new WorkerEnvironmentOperationError('recovery_required', message, options);
 }

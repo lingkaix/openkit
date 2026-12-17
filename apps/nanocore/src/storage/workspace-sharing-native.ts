@@ -586,7 +586,8 @@ export function applyControlCoreSharing(
       throw new OperationError(
         'deployment_admin_required',
         'Current deployment administrator authority is required.',
-        403
+        403,
+        { cause: error }
       );
     }
   } else if (
@@ -849,7 +850,8 @@ export function applyControlCoreSharing(
         throw new OperationError(
           'deployment_admin_required',
           'Current deployment administrator authority is required.',
-          403
+          403,
+          { cause: error }
         );
       }
       const action = `workspace.access.recover.${input.request.action}`;

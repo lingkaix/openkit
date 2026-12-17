@@ -80,7 +80,7 @@ export function readArtifactVersionRecord(
         stagedRequestId
       );
       if (record.artifact.id !== artifactId || record.artifact.version !== version)
-        throw new Error('Staged Artifact does not match the requested version.');
+        throw new Error('Staged Artifact does not match the requested version.', { cause: cause });
       return record;
     } catch {
       return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);

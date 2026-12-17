@@ -816,14 +816,18 @@ export function recordWorkerRuntimeProvenanceMetadata(
       error.message ===
         `Runtime evidence replay conflict: ${createWorkerRuntimeProvenanceEvidenceId(input.runtimeEvidence.packageSnapshotId)}`
     )
-      throw new OperationError('conflict', 'Runtime evidence replay conflict.', 409);
+      throw new OperationError('conflict', 'Runtime evidence replay conflict.', 409, {
+        cause: error,
+      });
     if (
       error instanceof Error &&
       [input.rawBundle.id, input.indexBundle?.id].some(
         (id) => id !== undefined && error.message === `Evidence bundle replay conflict: ${id}`
       )
     )
-      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
+      throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409, {
+        cause: error,
+      });
     throw error;
   }
 }

@@ -5737,7 +5737,9 @@ export class FsStore {
             this.getWorkspace(workspaceId);
           } catch (workspaceError) {
             if (!(workspaceError instanceof StoreRecordNotFoundError)) throw workspaceError;
-            throw new StoreRecordNotFoundError(`Thread not found: ${threadId}`);
+            throw new StoreRecordNotFoundError(`Thread not found: ${threadId}`, {
+              cause: workspaceError,
+            });
           }
         }
         throw error;
@@ -8411,7 +8413,9 @@ export class FsStore {
       thread = this.getThread(input.workspaceId, input.threadId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError)) throw error;
-      throw new ArtifactAuthorityError('stale', 'The requested Workspace or Thread is absent.');
+      throw new ArtifactAuthorityError('stale', 'The requested Workspace or Thread is absent.', {
+        cause: error,
+      });
     }
     const artifact = this.artifacts.get(input.artifactId);
     if (!artifact || artifact.workspaceId !== input.workspaceId) {

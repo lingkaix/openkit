@@ -1770,8 +1770,12 @@ export function registerNanoHostSessionSemanticRoutes(
                   sandboxIntegrationBindingRef,
                   sandboxBindingRef
                 );
-              } catch {
-                throw effectTransportError(503, 'NanoHost Sandbox release refusal is unavailable.');
+              } catch (refusalError) {
+                throw effectTransportError(
+                  503,
+                  'NanoHost Sandbox release refusal is unavailable.',
+                  { cause: refusalError }
+                );
               }
             }
             throw error;
@@ -2906,7 +2910,7 @@ async function stageFileExport(
     if (status === 400 || status === 409 || status === 413) {
       throw error;
     }
-    throw effectTransportError(500, 'NanoHost file export staging failed.');
+    throw effectTransportError(500, 'NanoHost file export staging failed.', { cause: error });
   } finally {
     if (safeToRelease) reservation.release();
   }

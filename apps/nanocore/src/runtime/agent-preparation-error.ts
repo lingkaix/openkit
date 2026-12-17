@@ -13,8 +13,13 @@ export class DeterministicAgentPreparationError extends TurnStartValidationError
    * @param code Existing command error code.
    * @param status Existing command response status.
    */
-  public constructor(message: string, code = 'turn_start_failed', status = 404) {
-    super(code, message, status);
+  public constructor(
+    message: string,
+    code = 'turn_start_failed',
+    status = 404,
+    options?: ErrorOptions
+  ) {
+    super(code, message, status, options);
     this.name = 'DeterministicAgentPreparationError';
   }
 }

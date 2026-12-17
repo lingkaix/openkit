@@ -502,7 +502,8 @@ export async function runWorkspaceRecoveryCli(
     if (error instanceof WorkspaceRecoveryError) throw error;
     throw new WorkspaceRecoveryError(
       'invalid-bundle',
-      'Workspace recovery refused: invalid-bundle.'
+      'Workspace recovery refused: invalid-bundle.',
+      { cause: error }
     );
   } finally {
     if (temporary) rmSync(temporary, { recursive: true, force: true });

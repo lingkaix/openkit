@@ -214,7 +214,7 @@ export function createAutomationOperationImplementations(
       for (const workspaceId of workspaceIds) dependencies.store!.getWorkspace(workspaceId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError)) throw error;
-      throw new OperationError('internal_error', 'Internal Server Error', 500);
+      throw new OperationError('internal_error', 'Internal Server Error', 500, { cause: error });
     }
   }
   /** Reuses the same minimum record selector after invocation has admitted its Workspace. */

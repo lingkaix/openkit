@@ -182,14 +182,20 @@ export function createArtifactOperationImplementations(
       assertAuthorized();
       try {
         verifyArtifactFilePayload({ ...source, version: source.artifactVersion });
-      } catch {
-        throw new OperationError('recovery_required', 'The Artifact original is unavailable.', 503);
+      } catch (verificationError) {
+        throw new OperationError(
+          'recovery_required',
+          'The Artifact original is unavailable.',
+          503,
+          { cause: verificationError }
+        );
       }
       if (error instanceof ArtifactPayloadCleanupError)
         throw new OperationError(
           'recovery_required',
           'Folder extraction cleanup is unproved; the original is retained.',
-          503
+          503,
+          { cause: error }
         );
       if (error instanceof FileAdmissionError)
         throw new OperationError(error.code, error.message, 507);
@@ -906,7 +912,7 @@ function assertArtifactWorkspaceLineage(
       )
     )
       throw error;
-    throw new OperationError('not_found', 'Artifact not found.', 404);
+    throw new OperationError('not_found', 'Artifact not found.', 404, { cause: error });
   }
   if (!isArtifactVisible(store, artifact, userId, administratorEligible)) {
     throw new OperationError('not_found', 'Artifact not found.', 404);

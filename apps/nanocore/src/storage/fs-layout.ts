@@ -765,7 +765,8 @@ function verifyCanonicalRecordEnvelopeSupport(root: string): void {
       const owner = /^(workspaces|users)\/([^/]+)\//.exec(reportPath);
       if (!owner) {
         throw new Error(
-          `DATA_ROOT unsupported requiredFeatures or canonical record family in ${reportPath}: ${errorMessage(error)}`
+          `DATA_ROOT unsupported requiredFeatures or canonical record family in ${reportPath}: ${errorMessage(error)}`,
+          { cause: error }
         );
       }
       // Carry only a canonical feature identifier, never parser text or other retained content.

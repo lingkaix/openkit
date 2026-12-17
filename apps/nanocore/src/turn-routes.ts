@@ -213,7 +213,8 @@ export async function startTurn(
         throw new TurnStartValidationError(
           'recovery_required',
           'The original Turn receipt owner is missing or contradictory.',
-          409
+          409,
+          { cause: error }
         );
       }
     },

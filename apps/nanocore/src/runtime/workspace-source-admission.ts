@@ -199,7 +199,8 @@ export function assertCurrentWorkspaceSources(
   } catch (error) {
     if (error instanceof TurnStartValidationError) throw error;
     throw blockedWorkspaceSource(
-      `${error instanceof Error ? error.message : 'Current workspace source authority is unavailable.'} Reload source configuration and submit a new request, or remove this source input.`
+      `${error instanceof Error ? error.message : 'Current workspace source authority is unavailable.'} Reload source configuration and submit a new request, or remove this source input.`,
+      { cause: error }
     );
   }
 }

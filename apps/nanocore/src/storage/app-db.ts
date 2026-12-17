@@ -73,9 +73,9 @@ export function openExistingAppDb(dataRoot: string, workspaceId: string, appId: 
   try {
     assertExistingAppReadReady(dataRoot, workspaceId, appId);
   } catch (error) {
-    const unavailable = new KernelCommandError('unavailable', 'App read authority is unavailable.');
-    unavailable.cause = error;
-    throw unavailable;
+    throw new KernelCommandError('unavailable', 'App read authority is unavailable.', undefined, {
+      cause: error,
+    });
   }
   const sqlite = openAppDbReadOnly(path);
   const db: AppDb = { scope: 'app', sqlite, dataRoot, workspaceId, appId };
@@ -103,12 +103,9 @@ export async function withExistingAppRead<T>(
     } catch (error) {
       // Native admission must preserve the preflight's unsupported-history refusal.
       if (error instanceof ControlStoreWorkerError && error.code === 'migration_unsupported_app') {
-        const refusal = new BootConfigError(
-          error.code,
-          'Unsupported app native Drizzle ledger identity.'
-        );
-        refusal.cause = error;
-        throw refusal;
+        throw new BootConfigError(error.code, 'Unsupported app native Drizzle ledger identity.', {
+          cause: error,
+        });
       }
       if (
         error instanceof BootConfigError ||
@@ -116,12 +113,9 @@ export async function withExistingAppRead<T>(
         error instanceof KernelCommandError
       )
         throw error;
-      const unavailable = new KernelCommandError(
-        'unavailable',
-        'App read authority is unavailable.'
-      );
-      unavailable.cause = error;
-      throw unavailable;
+      throw new KernelCommandError('unavailable', 'App read authority is unavailable.', undefined, {
+        cause: error,
+      });
     }
     await recheckAdmission?.();
     assertExistingAppReadReady(dataRoot, workspaceId, appId);
@@ -262,7 +256,9 @@ export function openAppDbReadOnly(path: string): Database.Database {
     if (error instanceof KernelCommandError || error instanceof BootConfigError) {
       throw error;
     }
-    throw new KernelCommandError('unavailable', 'App database failed integrity check.');
+    throw new KernelCommandError('unavailable', 'App database failed integrity check.', undefined, {
+      cause: error,
+    });
   }
 }
 

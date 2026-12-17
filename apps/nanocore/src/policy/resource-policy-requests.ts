@@ -507,7 +507,8 @@ export async function applyResourcePolicyRequest(
       throw new PendingRequestCommandError(
         'recovery_required',
         'The execution disposition requires inspection.',
-        409
+        409,
+        { cause: error }
       );
     throw error;
   }

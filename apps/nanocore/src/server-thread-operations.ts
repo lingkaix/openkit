@@ -31,13 +31,16 @@ async function serverOperation<T>(invoke: () => Promise<T> | T): Promise<T> {
       throw new OperationError(
         'deployment_admin_required',
         'Current Server administration authority is required.',
-        403
+        403,
+        { cause: error }
       );
     if (
       error instanceof StoreRecordNotFoundError ||
       (error instanceof Error && 'code' in error && error.code === 'ENOENT')
     )
-      throw new OperationError('server_record_not_found', 'Server work is unavailable.', 404);
+      throw new OperationError('server_record_not_found', 'Server work is unavailable.', 404, {
+        cause: error,
+      });
     if (error instanceof NotebookError)
       throw new OperationError(
         error.code,

@@ -902,7 +902,7 @@ function readActivationResult(
     }
   } catch (error) {
     if (error instanceof WorkerEnvironmentOperationError) throw error;
-    throw recoveryRequired('Activation result Turn is unavailable.');
+    throw recoveryRequired('Activation result Turn is unavailable.', { cause: error });
   }
   let value: unknown;
   try {

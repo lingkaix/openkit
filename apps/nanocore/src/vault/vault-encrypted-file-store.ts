@@ -251,7 +251,9 @@ export function initializeOrVerifyEncryptedFileVaultStore(input: {
         throw error;
       }
 
-      throw invalidStoreFormatError('Encrypted-file vault header could not be initialized.');
+      throw invalidStoreFormatError('Encrypted-file vault header could not be initialized.', {
+        cause: error,
+      });
     } finally {
       nonce.fill(0);
     }
@@ -525,7 +527,9 @@ export function openEncryptedFileVaultEntry(input: OpenEncryptedFileVaultEntryIn
       throw error;
     }
 
-    throw invalidStoreFormatError('Encrypted-file vault entry failed authentication.');
+    throw invalidStoreFormatError('Encrypted-file vault entry failed authentication.', {
+      cause: error,
+    });
   } finally {
     dataKey?.fill(0);
   }
@@ -674,7 +678,9 @@ export function writeEncryptedFileVaultJsonAtomically(path: string, value: unkno
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw invalidStoreFormatError('Encrypted-file vault file could not be written securely.');
+    throw invalidStoreFormatError('Encrypted-file vault file could not be written securely.', {
+      cause: error,
+    });
   } finally {
     if (fileDescriptor !== undefined) {
       try {
@@ -727,7 +733,9 @@ export function readEncryptedFileVaultText(path: string): string {
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw invalidStoreFormatError('Encrypted-file vault file could not be read securely.');
+    throw invalidStoreFormatError('Encrypted-file vault file could not be read securely.', {
+      cause: error,
+    });
   } finally {
     if (fileDescriptor !== undefined) {
       try {
@@ -758,7 +766,9 @@ export function assertEncryptedFileVaultRegularFile(path: string): void {
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw invalidStoreFormatError('Encrypted-file vault file could not be validated securely.');
+    throw invalidStoreFormatError('Encrypted-file vault file could not be validated securely.', {
+      cause: error,
+    });
   } finally {
     if (fileDescriptor !== undefined) {
       try {

@@ -257,7 +257,8 @@ export function createLightAppDefinitionOperationImplementations(
     } catch (error) {
       if (published)
         throw new CatalogIntegrityError(
-          'Definition publication completed but its command outcome is unavailable. Inspect the catalog before a new request.'
+          'Definition publication completed but its command outcome is unavailable. Inspect the catalog before a new request.',
+          { cause: error }
         );
       throw error;
     } finally {

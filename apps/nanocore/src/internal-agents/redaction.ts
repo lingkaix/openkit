@@ -1,6 +1,10 @@
 const REDACTED_VALUE = '[redacted]';
 const SENSITIVE_KEY_PATTERN =
-  /prompt|token|authorization|auth|api[-_]?key|envKey|secret|password|account|codexOAuthAccountSlotId/i;
+  /prompt|token|authorization|auth|api[-_]?key|envKey|secret|password|account|cookie|codexOAuthAccountSlotId/i;
+const ASSIGNMENT_KEY =
+  'codexOAuthAccountSlotId|refresh[-_]?token|access[-_]?token|api[-_]?key|authorization|password|account[-_]?id|envKey|secret|prompt|cookie|token|auth';
+const SAFE_CLASS_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,80}$/;
+const SAFE_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 
 /**
  * Redacts a diagnostics value recursively.
@@ -43,28 +47,271 @@ export function redactInternalAgentText(value: string): string {
     if (error instanceof SyntaxError) return redactOpaqueText(value);
     throw error;
   }
-  // Decode string tokens, including property names, without rebuilding JSON or changing other bytes.
-  // Capture and evidence readers detect redaction by byte inequality; safe JSON stays byte-identical.
-  return value.replace(/"(?:\\.|[^"\\])*"/g, (literal) => {
-    const decoded = JSON.parse(literal) as string;
-    const redacted = redactInternalAgentText(decoded);
-    return redacted === decoded ? literal : JSON.stringify(redacted);
+  try {
+    return redactJsonText(value);
+  } catch (error) {
+    if (error instanceof SyntaxError) return redactOpaqueText(value);
+    throw error;
+  }
+}
+
+/** Applies credential filters to one non-JSON text value. Secrets are removed before any later length cap. */
+function redactOpaqueText(value: string): string {
+  const assignment = new RegExp(
+    `\\b(${ASSIGNMENT_KEY})\\s*[:=]\\s*(?!bearer\\b)["']?[^,\\s"'}]+`,
+    'gi'
+  );
+  const query = new RegExp(`([?&](?:${ASSIGNMENT_KEY})\\s*=\\s*)[^&#\\s]*`, 'gi');
+  return redactHighEntropy(
+    value
+      .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+(?::[^\s/@]*)?@/gi, `$1${REDACTED_VALUE}@`)
+      .replace(query, `$1${REDACTED_VALUE}`)
+      .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, `$1${REDACTED_VALUE}`)
+      .replace(/\bbearer\s+[a-z0-9._~+/-]+=*/gi, `Bearer ${REDACTED_VALUE}`)
+      .replace(/\bbasic\s+[a-z0-9+/=_-]{8,}/gi, `Basic ${REDACTED_VALUE}`)
+      .replace(assignment, `$1=${REDACTED_VALUE}`)
+      .replace(
+        /\b(?:sk-[a-z0-9_-]+|hf_[a-z0-9_-]+|ghp_[a-z0-9_-]+|okt_[a-z0-9_-]+)\b/gi,
+        REDACTED_VALUE
+      )
+      .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, REDACTED_VALUE)
+  );
+}
+
+/** Masks a long unmarked token whose alphabet is denser than hex. */
+function redactHighEntropy(value: string): string {
+  return value.replace(/[A-Za-z0-9+/_=-]{32,}/g, (token) => {
+    if (/^[0-9a-f]+$/i.test(token)) return token;
+    const freq = new Map<string, number>();
+    for (const char of token) freq.set(char, (freq.get(char) ?? 0) + 1);
+    let entropy = 0;
+    for (const count of freq.values()) {
+      const p = count / token.length;
+      entropy -= p * Math.log2(p);
+    }
+    return entropy > 3.5 ? REDACTED_VALUE : token;
   });
 }
 
-/** Applies the existing common credential filters to one non-JSON text value. */
-function redactOpaqueText(value: string): string {
-  return value
-    .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, `$1${REDACTED_VALUE}`)
-    .replace(/\bbearer\s+[a-z0-9._~+/-]+=*/gi, `Bearer ${REDACTED_VALUE}`)
-    .replace(
-      /\b(token|secret|account[_-]?id|api[_-]?key)\s*[:=]\s*["']?[^,\s"'}]+/gi,
-      `$1=${REDACTED_VALUE}`
-    )
-    .replace(/\b(?:sk-[a-z0-9_-]+|hf_[a-z0-9_-]+|ghp_[a-z0-9_-]+)\b/gi, REDACTED_VALUE);
+/**
+ * Walks JSON text so sensitive keys lose their values and safe bytes stay identical.
+ * A scanner failure falls back to per-string redaction rather than publishing the raw text.
+ */
+function redactJsonText(text: string): string {
+  let index = 0;
+  let out = '';
+  const copyWs = () => {
+    while (index < text.length && /\s/.test(text[index] ?? '')) {
+      out += text[index];
+      index += 1;
+    }
+  };
+  const skipWs = () => {
+    while (index < text.length && /\s/.test(text[index] ?? '')) index += 1;
+  };
+  const takeString = (): string => {
+    const start = index;
+    if (text[index] !== '"') throw new SyntaxError('JSON string expected.');
+    index += 1;
+    while (index < text.length) {
+      if (text[index] === '\\') {
+        index += 2;
+        continue;
+      }
+      if (text[index] === '"') {
+        index += 1;
+        return text.slice(start, index);
+      }
+      index += 1;
+    }
+    throw new SyntaxError('Unterminated JSON string.');
+  };
+  const emitRaw = (pattern: RegExp) => {
+    const match = pattern.exec(text.slice(index));
+    if (!match) throw new SyntaxError('JSON literal expected.');
+    out += match[0];
+    index += match[0].length;
+  };
+  const skipRaw = (pattern: RegExp) => {
+    const match = pattern.exec(text.slice(index));
+    if (!match) throw new SyntaxError('JSON literal expected.');
+    index += match[0].length;
+  };
+  const numberPattern = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/;
+  const word = (literal: string): boolean =>
+    text.startsWith(literal, index) && !/[A-Za-z0-9_]/.test(text[index + literal.length] ?? '');
+  function skipValue(): void {
+    skipWs();
+    if (text[index] === '"') {
+      takeString();
+      return;
+    }
+    if (text[index] === '{') {
+      skipObject();
+      return;
+    }
+    if (text[index] === '[') {
+      skipArray();
+      return;
+    }
+    if (word('true') || word('false') || word('null')) {
+      index += text.startsWith('true', index) ? 4 : text.startsWith('false', index) ? 5 : 4;
+      return;
+    }
+    skipRaw(numberPattern);
+  }
+  function skipObject(): void {
+    index += 1;
+    skipWs();
+    if (text[index] === '}') {
+      index += 1;
+      return;
+    }
+    while (index < text.length) {
+      skipWs();
+      takeString();
+      skipWs();
+      if (text[index] !== ':') throw new SyntaxError('JSON colon expected.');
+      index += 1;
+      skipValue();
+      skipWs();
+      if (text[index] === ',') {
+        index += 1;
+        continue;
+      }
+      if (text[index] === '}') {
+        index += 1;
+        return;
+      }
+      throw new SyntaxError('JSON object expected.');
+    }
+    throw new SyntaxError('Unterminated JSON object.');
+  }
+  function skipArray(): void {
+    index += 1;
+    skipWs();
+    if (text[index] === ']') {
+      index += 1;
+      return;
+    }
+    while (index < text.length) {
+      skipValue();
+      skipWs();
+      if (text[index] === ',') {
+        index += 1;
+        continue;
+      }
+      if (text[index] === ']') {
+        index += 1;
+        return;
+      }
+      throw new SyntaxError('JSON array expected.');
+    }
+    throw new SyntaxError('Unterminated JSON array.');
+  }
+  function emitValue(mask: boolean): void {
+    copyWs();
+    if (mask) {
+      skipValue();
+      out += JSON.stringify(REDACTED_VALUE);
+      return;
+    }
+    if (text[index] === '"') {
+      const literal = takeString();
+      const decoded = JSON.parse(literal) as string;
+      const redacted = redactInternalAgentText(decoded);
+      out += redacted === decoded ? literal : JSON.stringify(redacted);
+      return;
+    }
+    if (text[index] === '{') {
+      emitObject();
+      return;
+    }
+    if (text[index] === '[') {
+      emitArray();
+      return;
+    }
+    if (word('true') || word('false') || word('null')) {
+      const literal = text.startsWith('true', index)
+        ? 'true'
+        : text.startsWith('false', index)
+          ? 'false'
+          : 'null';
+      out += literal;
+      index += literal.length;
+      return;
+    }
+    emitRaw(numberPattern);
+  }
+  function emitObject(): void {
+    out += text[index];
+    index += 1;
+    copyWs();
+    if (text[index] === '}') {
+      out += text[index];
+      index += 1;
+      return;
+    }
+    while (index < text.length) {
+      copyWs();
+      const literal = takeString();
+      const decoded = JSON.parse(literal) as string;
+      const redacted = redactInternalAgentText(decoded);
+      out += redacted === decoded ? literal : JSON.stringify(redacted);
+      copyWs();
+      if (text[index] !== ':') throw new SyntaxError('JSON colon expected.');
+      out += text[index];
+      index += 1;
+      // A key that already carried a credential is rewritten above. Its value stays.
+      emitValue(redacted === decoded && SENSITIVE_KEY_PATTERN.test(decoded));
+      copyWs();
+      if (text[index] === ',') {
+        out += text[index];
+        index += 1;
+        continue;
+      }
+      if (text[index] === '}') {
+        out += text[index];
+        index += 1;
+        return;
+      }
+      throw new SyntaxError('JSON object expected.');
+    }
+    throw new SyntaxError('Unterminated JSON object.');
+  }
+  function emitArray(): void {
+    out += text[index];
+    index += 1;
+    copyWs();
+    if (text[index] === ']') {
+      out += text[index];
+      index += 1;
+      return;
+    }
+    while (index < text.length) {
+      emitValue(false);
+      copyWs();
+      if (text[index] === ',') {
+        out += text[index];
+        index += 1;
+        continue;
+      }
+      if (text[index] === ']') {
+        out += text[index];
+        index += 1;
+        return;
+      }
+      throw new SyntaxError('JSON array expected.');
+    }
+    throw new SyntaxError('Unterminated JSON array.');
+  }
+  emitValue(false);
+  copyWs();
+  if (index !== text.length) throw new SyntaxError('Trailing JSON text.');
+  return out;
 }
 
-/** One operator-log link. Class and code stay; the message has already been redacted. */
+/** One operator-log link. Class and code stay only when they are short identifiers. */
 export type RedactedCauseLink = {
   readonly class: string;
   readonly code: string | null;
@@ -102,25 +349,42 @@ function redactedCauseMessage(error: unknown, className: string, message: string
   }
 }
 
+function safeClassName(value: string): string {
+  return SAFE_CLASS_NAME.test(value) ? value : REDACTED_VALUE;
+}
+
+function safeCode(value: string): string {
+  return SAFE_CODE.test(value) ? value : REDACTED_VALUE;
+}
+
 function causeClassName(error: object): string {
   const name = (error as { name?: unknown }).name;
-  if (typeof name === 'string' && name.length > 0) return name;
+  if (typeof name === 'string' && name.length > 0) return safeClassName(name);
   const ctor = error.constructor?.name;
-  return typeof ctor === 'string' && ctor.length > 0 && ctor !== 'Object' ? ctor : 'Error';
+  return typeof ctor === 'string' && ctor.length > 0 && ctor !== 'Object'
+    ? safeClassName(ctor)
+    : 'Error';
 }
 
 function causeCode(error: object): string | null {
   const code = (error as { code?: unknown }).code;
-  return typeof code === 'string' ? code : null;
+  return typeof code === 'string' ? safeCode(code) : null;
 }
 
 function appendCauseLink(
   error: unknown,
   links: RedactedCauseLink[],
   seen: Set<object>,
-  depth: number
+  depth: number,
+  budget: { n: number }
 ): void {
-  if (depth >= CAUSE_CHAIN_DEPTH || links.length >= CAUSE_CHAIN_DEPTH) return;
+  if (
+    budget.n >= CAUSE_CHAIN_DEPTH ||
+    links.length >= CAUSE_CHAIN_DEPTH ||
+    depth >= CAUSE_CHAIN_DEPTH
+  )
+    return;
+  budget.n += 1;
   if (typeof error === 'string') {
     links.push({
       class: 'string',
@@ -133,7 +397,7 @@ function appendCauseLink(
     if (error === undefined || error === null) return;
     const rendered = String(error);
     links.push({
-      class: typeof error,
+      class: safeClassName(typeof error),
       code: null,
       message: redactedCauseMessage(error, typeof error, rendered),
     });
@@ -156,12 +420,13 @@ function appendCauseLink(
   const nested = (error as { errors?: unknown }).errors;
   if (Array.isArray(nested)) {
     for (const entry of nested) {
-      appendCauseLink(entry, links, seen, nextDepth);
-      if (links.length >= CAUSE_CHAIN_DEPTH) return;
+      if (budget.n >= CAUSE_CHAIN_DEPTH || links.length >= CAUSE_CHAIN_DEPTH) return;
+      appendCauseLink(entry, links, seen, nextDepth, budget);
     }
   }
+  if (budget.n >= CAUSE_CHAIN_DEPTH || links.length >= CAUSE_CHAIN_DEPTH) return;
   if ('cause' in error)
-    appendCauseLink((error as { cause?: unknown }).cause, links, seen, nextDepth);
+    appendCauseLink((error as { cause?: unknown }).cause, links, seen, nextDepth, budget);
 }
 
 /**
@@ -172,7 +437,7 @@ function appendCauseLink(
  */
 export function redactedErrorCauseChain(error: unknown): readonly RedactedCauseLink[] {
   const links: RedactedCauseLink[] = [];
-  appendCauseLink(error, links, new Set(), 0);
+  appendCauseLink(error, links, new Set(), 0, { n: 0 });
   return links;
 }
 

@@ -154,7 +154,8 @@ export function validateLightAppDefinitionCatalog(catalog: ResourceCatalogDocume
       }
     } catch (error) {
       throw new CatalogIntegrityError(
-        `Light App definition integrity failed: ${version.entryId}/${version.digest}: ${error instanceof Error ? error.message : String(error)}`
+        `Light App definition integrity failed: ${version.entryId}/${version.digest}: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error }
       );
     }
     if (!identities.has(version.entryId))
@@ -1836,7 +1837,8 @@ function validateSkillTree(entries: readonly OpenKitTreeEntry[]): void {
   } catch (error) {
     if (error instanceof TypeError || error instanceof SkillSourceInputError)
       throw new CatalogInputError(
-        'Skill SKILL.md requires valid UTF-8 and Agent Skills YAML metadata.'
+        'Skill SKILL.md requires valid UTF-8 and Agent Skills YAML metadata.',
+        { cause: error }
       );
     throw error;
   }

@@ -235,12 +235,11 @@ export function createWorkerEnvironmentRuntimeEffects(
             )
         ) {
           // Only exact non-enqueue proof permits a prompt refusal, never uncertain delivery.
-          const refusal = new WorkerEnvironmentOperationError(
+          throw new WorkerEnvironmentOperationError(
             'unavailable',
-            'Worker image preparation is unavailable before transport admission.'
+            'Worker image preparation is unavailable before transport admission.',
+            { cause: error }
           );
-          refusal.cause = error;
-          throw refusal;
         }
         throw error;
       }

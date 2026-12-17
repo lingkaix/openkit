@@ -609,7 +609,9 @@ function assertRangeFeedback(
     assertWorkspaceMaterialRange(workspaceDb, range);
   } catch (error) {
     if (!hasErrorCode(error, 'stale')) throw error;
-    throw reviewError(code, 'Range feedback does not match the exact original Material source.');
+    throw reviewError(code, 'Range feedback does not match the exact original Material source.', {
+      cause: error,
+    });
   }
   return proposal;
 }

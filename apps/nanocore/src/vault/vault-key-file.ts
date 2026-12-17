@@ -100,7 +100,7 @@ export function loadEncryptedFileVaultKeyFile(input: {
       throw error;
     }
 
-    throw invalidKeyFileError('Vault key file could not be loaded securely.');
+    throw invalidKeyFileError('Vault key file could not be loaded securely.', { cause: error });
   } finally {
     readBuffer.fill(0);
 
@@ -120,6 +120,6 @@ export function loadEncryptedFileVaultKeyFile(input: {
  * @param message Redacted diagnostic message.
  * @returns Typed vault backend error.
  */
-function invalidKeyFileError(message: string): VaultBackendError {
-  return new VaultBackendError('backend-unavailable', message);
+function invalidKeyFileError(message: string, options?: ErrorOptions): VaultBackendError {
+  return new VaultBackendError('backend-unavailable', message, options);
 }

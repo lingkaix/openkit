@@ -343,7 +343,8 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     if (!(error instanceof ServerOwnerAdmissionError)) throw error;
     throw new BootConfigError(
       'migration_unsupported_core',
-      'Unsupported Core database. A fresh v0.2.0 installation is required.'
+      'Unsupported Core database. A fresh v0.2.0 installation is required.',
+      { cause: error }
     );
   }
   if (!present)

@@ -723,7 +723,8 @@ export async function applyMemoryForget(
       throw new PendingRequestCommandError(
         'recovery_required',
         'The execution disposition requires inspection.',
-        409
+        409,
+        { cause: error }
       );
     if (
       !effectAttempted &&

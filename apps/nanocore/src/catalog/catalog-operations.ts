@@ -508,7 +508,8 @@ export function createCatalogOperationImplementations(
     } catch (error) {
       if (published)
         throw new CatalogIntegrityError(
-          'Skill decision completion evidence is unavailable. Inspect the result before a new request.'
+          'Skill decision completion evidence is unavailable. Inspect the result before a new request.',
+          { cause: error }
         );
       throw error;
     } finally {

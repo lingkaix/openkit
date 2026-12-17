@@ -231,7 +231,8 @@ export function createSkillManagementCommands(
           !(error instanceof CatalogConflictError))
       )
         throw new CatalogIntegrityError(
-          'Skill command completion evidence is unavailable. Inspect the result before a new request.'
+          'Skill command completion evidence is unavailable. Inspect the result before a new request.',
+          { cause: error }
         );
       throw error;
     } finally {

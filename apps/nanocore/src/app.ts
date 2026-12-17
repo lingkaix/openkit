@@ -790,7 +790,8 @@ export function createDefaultWorkerControlGateway(
           throw new WorkerControlGatewayError(
             'worker_raw_output_pending',
             'Worker raw output proof is not ready.',
-            503
+            503,
+            { cause: error }
           );
         throw error;
       } finally {

@@ -202,7 +202,9 @@ function readAuthorizedKnowledgeOwner<T extends { readonly workspaceId: string }
       )
     )
       throw error;
-    throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+    throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403, {
+      cause: error,
+    });
   }
 }
 
@@ -884,7 +886,8 @@ export function createKnowledgeOperationImplementations(
         throw new OperationError(
           'knowledge_manager_answer_failed',
           'Knowledge Manager answer failed.',
-          500
+          500,
+          { cause: error }
         );
       }
     },
@@ -1160,7 +1163,9 @@ export function createKnowledgeOperationImplementations(
         return response;
       } catch (error) {
         if (error instanceof OperationError) throw error;
-        throw new OperationError('knowledge_retrieval_failed', 'Knowledge retrieval failed.', 500);
+        throw new OperationError('knowledge_retrieval_failed', 'Knowledge retrieval failed.', 500, {
+          cause: error,
+        });
       }
     },
     'knowledge.context.prepare': async (input, context) => {

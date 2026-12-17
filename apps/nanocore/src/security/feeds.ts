@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { CVSS20, CVSS30, CVSS31, CVSS40 } from '@pandatix/js-cvss';
 import { Agent, fetch as fetchWithDispatcher } from 'undici';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type { InventoryComponent, SecurityInventory } from './inventory.js';
 
 /** Release-authored feed limits. No caller can weaken the accepted E3 bounds. */
@@ -122,6 +123,11 @@ export function assessAdvisories(input: {
       );
   } catch (error) {
     if (error !== exhausted) throw error;
+    try {
+      logRedactedErrorCause('replaced_error', error);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return {
       findings: [...input.previous],
       gaps: [{ kind: 'incomplete', reason: 'Assessment projection/work byte bound reached.' }],

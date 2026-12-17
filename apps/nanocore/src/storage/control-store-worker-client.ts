@@ -8721,20 +8721,34 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     } catch (cleanupError) {
       // Preserve native commit/domain evidence. A failed removal keeps its forecast and cannot authorize launch.
       if (failed && failure instanceof Error) {
-        failure.cause =
+        const nextCause =
           failure.cause === undefined
             ? cleanupError
-            : new AggregateError([failure.cause, cleanupError], 'Resolved setup cleanup failed.');
+            : new AggregateError([failure.cause, cleanupError], 'Resolved setup cleanup failed.', {
+                cause: failure.cause,
+              });
+        Object.defineProperty(failure, 'cause', {
+          configurable: true,
+          enumerable: false,
+          value: nextCause,
+          writable: true,
+        });
       } else if (failed) {
         failure = new AggregateError(
           [failure, cleanupError],
-          'Resolved setup failed and cleanup is unproved.'
+          'Resolved setup failed and cleanup is unproved.',
+          { cause: failure }
         );
       } else {
         failed = true;
-        const error = new ControlStoreWorkerError('unavailable', 'unknown');
-        error.cause = cleanupError;
-        failure = error;
+        failure = new ControlStoreWorkerError(
+          'unavailable',
+          'unknown',
+          undefined,
+          undefined,
+          undefined,
+          { cause: cleanupError }
+        );
       }
     }
     if (failed) throw failure;
@@ -9010,7 +9024,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 status: error.domain.status ?? 409,
               });
             if (error.domain.code === 'unsupported_retained_format')
-              throw new TypeError('Unsupported retained record format.');
+              throw new TypeError('Unsupported retained record format.', { cause: error });
             if (error.domain.code === 'idempotency_key_conflict')
               throw new IdempotencyKeyConflictError();
             throw new GoalCommandError(
@@ -9063,7 +9077,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'goal') {
         if (error.domain.code === 'unsupported_retained_format')
-          throw new TypeError('Unsupported retained record format.');
+          throw new TypeError('Unsupported retained record format.', { cause: error });
         if (error.domain.code === 'idempotency_key_conflict')
           throw new IdempotencyKeyConflictError();
         throw new GoalCommandError(error.domain.code, error.domain.message, error.domain.status);
@@ -9690,7 +9704,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'worker-image') {
         if (error.domain.code === 'unsupported_retained_format')
-          throw new TypeError('Unsupported retained record format.');
+          throw new TypeError('Unsupported retained record format.', { cause: error });
         throw new WorkerImageSettlementConflict();
       }
       throw error;
@@ -9789,33 +9803,40 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             throw new OperationError(
               'workspace_recovery_decision_failed',
               'The record could not be processed.',
-              404
+              404,
+              { cause: error }
             );
           case 'missing':
-            throw new StoreRecordNotFoundError(`Workspace reconciliation record not found: ${id}`);
+            throw new StoreRecordNotFoundError(`Workspace reconciliation record not found: ${id}`, {
+              cause: error,
+            });
           case 'terminal':
             throw new OperationError(
               'workspace_recovery_decision_failed',
               `Workspace reconciliation record is already terminal: ${id}`,
-              404
+              404,
+              { cause: error }
             );
           case 'capture_source':
             throw new OperationError(
               'workspace_recovery_decision_failed',
               'Unaccepted capture source supports only abandon with evidence retained.',
-              409
+              409,
+              { cause: error }
             );
           case 'unsupported_decision':
             throw new OperationError(
               'workspace_recovery_decision_failed',
               'Workspace recovery staging and quarantine are unavailable. Use resume_collection with a matching durable output manifest, or abandon with evidence retained.',
-              409
+              409,
+              { cause: error }
             );
           case 'no_manifest':
             throw new OperationError(
               'workspace_recovery_decision_failed',
               `Workspace recovery collection has no durable output manifest: ${id}`,
-              404
+              404,
+              { cause: error }
             );
         }
       }
@@ -10042,20 +10063,23 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         switch (error.domain.code) {
           case 'review_absent':
             throw new StoreRecordNotFoundError(
-              `Workspace synchronization review not found: ${input.workspaceId}/${input.reviewId}`
+              `Workspace synchronization review not found: ${input.workspaceId}/${input.reviewId}`,
+              { cause: error }
             );
           case 'change_set_absent':
             throw new StoreRecordNotFoundError(
-              `Workspace change set not found: ${input.workspaceId}/${changeSetId}`
+              `Workspace change set not found: ${input.workspaceId}/${changeSetId}`,
+              { cause: error }
             );
           case 'resolved':
             throw new OperationError(
               'workspace_sync_review_failed',
               `Workspace synchronization review is already resolved: ${input.reviewId}`,
-              404
+              404,
+              { cause: error }
             );
           case 'unsupported_retained_format':
-            throw new TypeError('Unsupported retained record format.');
+            throw new TypeError('Unsupported retained record format.', { cause: error });
         }
       }
       throw error;
@@ -10079,26 +10103,30 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         switch (error.domain.code) {
           case 'review_absent':
             throw new StoreRecordNotFoundError(
-              `Workspace synchronization review not found: ${input.result.status === 'applied' ? input.reviewId : `${input.workspaceId}/${input.reviewId}`}`
+              `Workspace synchronization review not found: ${input.result.status === 'applied' ? input.reviewId : `${input.workspaceId}/${input.reviewId}`}`,
+              { cause: error }
             );
           case 'change_set_absent':
             throw new StoreRecordNotFoundError(
-              `Workspace change set not found: ${input.workspaceId}/${changeSetId}`
+              `Workspace change set not found: ${input.workspaceId}/${changeSetId}`,
+              { cause: error }
             );
           case 'resolved':
             throw new OperationError(
               'workspace_sync_review_failed',
               `Workspace synchronization review is already resolved: ${input.reviewId}`,
-              404
+              404,
+              { cause: error }
             );
           case 'base_changed':
             throw new OperationError(
               'workspace_sync_review_failed',
               'Workspace snapshot accepted base changed during apply.',
-              404
+              404,
+              { cause: error }
             );
           case 'unsupported_retained_format':
-            throw new TypeError('Unsupported retained record format.');
+            throw new TypeError('Unsupported retained record format.', { cause: error });
         }
       }
       throw error;
@@ -10142,7 +10170,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         error.domain?.operation === 'automation-scanner' &&
         error.domain.code === 'unsupported_retained_format'
       )
-        throw new TypeError('Unsupported retained record format.');
+        throw new TypeError('Unsupported retained record format.', { cause: error });
       throw error;
     }
   }
@@ -10166,11 +10194,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         error.domain?.operation === 'workspace-apply-plan'
       ) {
         if (error.domain.code === 'unsupported_retained_format')
-          throw new TypeError('Unsupported retained record format.');
+          throw new TypeError('Unsupported retained record format.', { cause: error });
         throw new OperationError(
           error.domain.code,
           `Workspace apply plan replay conflict: ${input.id}`,
-          error.domain.status
+          error.domain.status,
+          { cause: error }
         );
       }
       throw error;

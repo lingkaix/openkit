@@ -926,7 +926,9 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           503,
           processGroupId === null ? 'unknown' : 'not-contacted',
           true,
-          hasCredentials(input) && processGroupId !== null
+          hasCredentials(input) && processGroupId !== null,
+          {},
+          { cause: error }
         );
       }
       if (
@@ -1858,7 +1860,13 @@ export async function resolveWorkerMcpCredentials(input: {
         'recovery_required',
         'MCP server cleanup recovery is required.',
         409,
-        { cause: error }
+        {
+          cause: new AggregateError(
+            [error, cleanupError],
+            'MCP server cleanup recovery is required.',
+            { cause: error }
+          ),
+        }
       );
     }
     throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403, {

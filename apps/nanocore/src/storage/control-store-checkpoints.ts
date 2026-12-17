@@ -493,13 +493,13 @@ function assertInterruptedTurn(
     if (error instanceof TurnStartValidationError) {
       throw error;
     }
-    throw retryRecoveryRequired('Interrupted-worker retry Turn is unavailable.');
+    throw retryRecoveryRequired('Interrupted-worker retry Turn is unavailable.', { cause: error });
   }
 }
 
 /** Creates the stable fail-closed error for incomplete retry authority. */
-function retryRecoveryRequired(message: string): TurnStartValidationError {
-  return new TurnStartValidationError('recovery_required', message, 409);
+function retryRecoveryRequired(message: string, options?: ErrorOptions): TurnStartValidationError {
+  return new TurnStartValidationError('recovery_required', message, 409, options);
 }
 
 /** Rechecks Workspace no-execution facts before the original final Main publication check and deletion. */

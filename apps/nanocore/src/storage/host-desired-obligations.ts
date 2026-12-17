@@ -495,7 +495,8 @@ function readJournalOrRefuse<T>(read: () => T): T {
   } catch (error) {
     if (error instanceof NanoHostDesiredObjectsRefusal) throw error;
     throw factRefusal(
-      error instanceof Error ? error.message : 'Core journal fact failed integrity verification.'
+      error instanceof Error ? error.message : 'Core journal fact failed integrity verification.',
+      { cause: error }
     );
   }
 }

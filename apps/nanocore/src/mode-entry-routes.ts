@@ -961,7 +961,8 @@ function replayConversationCommand(
         record.response.conversationMetadata.receivingThreadId !== record.scope.threadId
         ? 'The Knowledge Manager receipt conflicts with retained history. Inspect the originating and receiving Threads, then start a new request with a new requestId.'
         : 'The Chat command receipt does not match its durable Turn lineage.',
-      409
+      409,
+      { cause: error }
     );
   }
 }
@@ -1210,11 +1211,12 @@ function taskCheckpointRecoveryRefusal(
   message = 'The Task checkpoint has no complete recovery proof.'
 ): TurnStartValidationError {
   if (error instanceof TurnStartValidationError && error.code === 'recovery_required') return error;
-  const refusal = directTaskModeRecoveryError(
-    error instanceof OperationError && error.code === 'recovery_required' ? error.message : message
+  return new TurnStartValidationError(
+    'recovery_required',
+    error instanceof OperationError && error.code === 'recovery_required' ? error.message : message,
+    409,
+    { cause: error }
   );
-  refusal.cause = error;
-  return refusal;
 }
 
 /** Keeps durable proof failures inside the checkpoint owner's typed boundary. */
@@ -3432,7 +3434,8 @@ export function createConversationService({
       throw new TurnStartValidationError(
         'target_missing',
         'Conversation Thread is unavailable.',
-        409
+        409,
+        { cause: error }
       );
     }
     const actorId = responsibleUserIdForActor(triggerActor)!;
@@ -3991,7 +3994,8 @@ export function createConversationService({
           throw new TurnStartValidationError(
             'chat_mode_failed',
             'Knowledge Manager receiving work could not be prepared. Inspect this request history, then retry with a new requestId.',
-            500
+            500,
+            { cause: error }
           );
         }
         const knowledgeAnswer = await createOperationInvocation({
@@ -4747,7 +4751,8 @@ export function createConversationService({
             throw new TurnStartValidationError(
               'recovery_required',
               'The Assistant terminal publication requires inspection.',
-              409
+              409,
+              { cause: error }
             );
 
           const failure = {
@@ -4970,11 +4975,12 @@ export function createConversationService({
                   : {}),
               }
             );
-          } catch {
+          } catch (persistError) {
             throw new TurnStartValidationError(
               'recovery_required',
               'The Chat terminal failure could not be persisted.',
-              409
+              409,
+              { cause: persistError }
             );
           }
           cancellationPersisted = aborted;
@@ -4982,7 +4988,8 @@ export function createConversationService({
             throw new TurnStartValidationError(
               'provider_call_aborted',
               'Quick chat provider call was aborted.',
-              499
+              499,
+              { cause: error }
             );
           throw error;
         }
@@ -5278,7 +5285,8 @@ export function createConversationService({
             throw new TurnStartValidationError(
               'recovery_required',
               'The Chat Task checkpoint is missing its outer Chat command receipt.',
-              409
+              409,
+              { cause: error }
             );
           }
         } finally {
@@ -5292,7 +5300,8 @@ export function createConversationService({
             error.code === 'recovery_required'
             ? 'The Knowledge Manager request needs history inspection. Read the originating and receiving Threads, then start a new request with a new requestId.'
             : redactInternalAgentText(error.message),
-          error.status
+          error.status,
+          { cause: error }
         );
       }
       if (
@@ -5325,7 +5334,9 @@ export function createConversationService({
         'chat_mode_failed',
         redactInternalAgentText(error instanceof Error ? error.message : String(error))
       );
-      throw new TurnStartValidationError('chat_mode_failed', 'Chat Mode failed.', 500);
+      throw new TurnStartValidationError('chat_mode_failed', 'Chat Mode failed.', 500, {
+        cause: error,
+      });
     }
   }
 

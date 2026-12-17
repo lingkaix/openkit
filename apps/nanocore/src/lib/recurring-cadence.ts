@@ -38,7 +38,8 @@ export function advanceRecurringNominal(cadence: AutomationCadence, instant: num
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
     throw new RecurringCadenceExhaustedError(
-      'Recurring cadence has no further representable UTC occurrence.'
+      'Recurring cadence has no further representable UTC occurrence.',
+      { cause: error }
     );
   }
 }

@@ -2956,7 +2956,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             )) === 'capacity-saturated'
           )
             throw new WorkerGovernanceCapacityUnavailableError(
-              'Resident retirement awaits definite cleanup or predecessor Epoch fencing and fresh readiness.'
+              'Resident retirement awaits definite cleanup or predecessor Epoch fencing and fresh readiness.',
+              'backend',
+              { cause: error }
             );
           throw error;
         }
@@ -4835,7 +4837,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             });
             throw new WorkerGovernanceCapacityUnavailableError(
               'The original Sandbox is held after idle adoption was refused.',
-              'placement'
+              'placement',
+              { cause: error }
             );
           }
           this.sharedSandboxes.set(sandboxCompatibilityKey, restoredSandbox);
@@ -5941,7 +5944,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
       if (error instanceof WorkerStorageBindingError) throw error;
       throw new WorkerGovernanceCapacityUnavailableError(
-        'Incompatible resident cleanup requires exact deletion or Epoch fence proof.'
+        'Incompatible resident cleanup requires exact deletion or Epoch fence proof.',
+        'backend',
+        { cause: error }
       );
     }
     const selectedSlot =
@@ -8289,12 +8294,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         try {
           await this.cleanupSession(session.identity, { failedCloseout: true });
         } catch (cleanupError) {
-          const recovery = new ArtifactAuthorityError(
+          throw new ArtifactAuthorityError(
             'recovery_required',
-            'Worker credential evidence and backend cleanup require recovery.'
+            'Worker credential evidence and backend cleanup require recovery.',
+            {
+              cause: new AggregateError(
+                [error, cleanupError],
+                'Worker credential evidence and backend cleanup require recovery.',
+                { cause: error }
+              ),
+            }
           );
-          recovery.cause = new AggregateError([error, cleanupError]);
-          throw recovery;
         }
         throw error;
       }
@@ -8544,7 +8554,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw error;
       throw new ArtifactAuthorityError(
         'recovery_required',
-        'Original worker credential comparison evidence is unavailable or contradictory.'
+        'Original worker credential comparison evidence is unavailable or contradictory.',
+        { cause: error }
       );
     }
   }
@@ -9021,7 +9032,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             const anchor = await this.observations.snapshot('nanohost.backend-session', {
               attemptId: session.attemptId,
             });
-            if (!anchor) throw new Error('Workspace capture lost its original backend anchor.');
+            if (!anchor)
+              throw new Error('Workspace capture lost its original backend anchor.', {
+                cause: error,
+              });
             await publishWorkspaceCaptureRecovery(db, anchor, identity, preserved ?? null);
           } catch {
             console.error(

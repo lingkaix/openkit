@@ -212,7 +212,9 @@ async function runLocked<T>(
     lock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
   } catch (error) {
     if (error instanceof DataRootLockError) {
-      throw new AdminRecoveryError('data_root_locked', 'The NanoCore data root is locked.');
+      throw new AdminRecoveryError('data_root_locked', 'The NanoCore data root is locked.', {
+        cause: error,
+      });
     }
     throw error;
   }

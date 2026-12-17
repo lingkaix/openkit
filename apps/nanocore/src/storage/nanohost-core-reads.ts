@@ -259,6 +259,11 @@ export function runInVerifiedShortSnapshot<Value>(
   } catch (error) {
     const code = controlStoreDriverFailure(error);
     if (typeof code === 'string' && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) {
+      try {
+        logRedactedErrorCause('replaced_error', error);
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return {
         state: 'unavailable',
         kind: 'busy-timeout',
@@ -269,6 +274,11 @@ export function runInVerifiedShortSnapshot<Value>(
       typeof code === 'string' &&
       (code === 'SQLITE_NOTADB' || code.startsWith('SQLITE_CORRUPT'))
     ) {
+      try {
+        logRedactedErrorCause('replaced_error', error);
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return {
         state: 'failed-verification',
         reason: `Read snapshot failed integrity check (${code}).`,

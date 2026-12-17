@@ -414,7 +414,9 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
             });
       } catch (error) {
         if (error instanceof SyntaxError || error instanceof ZodError)
-          throw new OperationError('unsupported_input', 'Unsupported input.', 400);
+          throw new OperationError('unsupported_input', 'Unsupported input.', 400, {
+            cause: error,
+          });
         throw error;
       }
     }

@@ -2493,7 +2493,8 @@ export function createNanoHostObjectExchange(
             throw new NanoHostObjectExchangeError(
               409,
               'recovery_required',
-              'NanoHost image admission was cancelled after intent commit; outcome is unknown.'
+              'NanoHost image admission was cancelled after intent commit; outcome is unknown.',
+              { cause: readError }
             );
           }
           throw readError;
@@ -3441,7 +3442,9 @@ export function createNanoHostObjectExchange(
     } catch (error) {
       // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
       if (effectiveSignal?.aborted) {
-        throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
+        throw new Error('NanoHost original effect allowance ended; outcome requires inspection.', {
+          cause: error,
+        });
       }
       throw error;
     } finally {
@@ -3745,11 +3748,15 @@ export function createNanoHostObjectExchange(
           throw new NanoHostObjectExchangeError(
             409,
             'recovery_required',
-            'NanoHost original effect allowance ended; outcome requires inspection.'
+            'NanoHost original effect allowance ended; outcome requires inspection.',
+            { cause: error }
           );
         }
         if (effectiveSignal?.aborted) {
-          throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
+          throw new Error(
+            'NanoHost original effect allowance ended; outcome requires inspection.',
+            { cause: error }
+          );
         }
         throw error;
       } finally {

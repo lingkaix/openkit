@@ -119,7 +119,7 @@ export function createEncryptedFileVaultBackend(
     if (error instanceof VaultBackendError) {
       throw error;
     }
-    throw unavailable('Encrypted-file vault backend could not be initialized.');
+    throw unavailable('Encrypted-file vault backend could not be initialized.', { cause: error });
   }
 }
 
@@ -269,7 +269,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (error instanceof VaultBackendError) {
         throw error;
       }
-      throw unavailable('Encrypted-file vault material could not be stored.');
+      throw unavailable('Encrypted-file vault material could not be stored.', { cause: error });
     }
     return this.inventory(input.referenceId, this.requireSnapshot(input.referenceId));
   }
@@ -325,7 +325,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (error instanceof VaultBackendError) {
         throw error;
       }
-      throw unavailable('Encrypted-file vault material could not be rotated.');
+      throw unavailable('Encrypted-file vault material could not be rotated.', { cause: error });
     }
     return this.inventory(input.referenceId, this.requireSnapshot(input.referenceId));
   }
@@ -674,7 +674,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (error instanceof VaultBackendError) {
         throw error;
       }
-      throw unavailable('Encrypted-file vault reference could not be inspected.');
+      throw unavailable('Encrypted-file vault reference could not be inspected.', { cause: error });
     }
   }
 
@@ -705,7 +705,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (error instanceof VaultBackendError) {
         throw error;
       }
-      throw unavailable('Encrypted-file vault entries could not be inspected.');
+      throw unavailable('Encrypted-file vault entries could not be inspected.', { cause: error });
     }
   }
 
@@ -788,7 +788,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (error instanceof VaultBackendError) {
         throw error;
       }
-      throw unavailable('Encrypted-file vault reference could not be inspected.');
+      throw unavailable('Encrypted-file vault reference could not be inspected.', { cause: error });
     }
   }
 
@@ -866,7 +866,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (error instanceof VaultBackendError) {
         throw error;
       }
-      throw unavailable('Encrypted-file vault state could not be written.');
+      throw unavailable('Encrypted-file vault state could not be written.', { cause: error });
     }
   }
 
@@ -1198,25 +1198,44 @@ function assertReferenceDirectory(storeDir: string, referenceId: string): string
  * @param path Candidate path.
  * @returns True when any filesystem node occupies the path.
  */
+function filesystemErrorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && SAFE_ERRNO.test(code) ? code : undefined;
+}
+
+/** Errno only. The filesystem message carries the private path and is not a diagnostic. */
+function vaultPathDiagnostic(error: unknown): Error {
+  const code = filesystemErrorCode(error);
+  const diagnostic = new Error('Encrypted-file vault path could not be inspected.');
+  if (code !== undefined) {
+    Object.defineProperty(diagnostic, 'code', {
+      configurable: true,
+      enumerable: true,
+      value: code,
+      writable: true,
+    });
+  }
+  return diagnostic;
+}
+
+const SAFE_ERRNO = /^[A-Z][A-Z0-9_]+$/;
+
 function pathExistsWithoutFollowing(path: string): boolean {
   try {
     lstatSync(path);
     return true;
   } catch (error) {
+    if (filesystemErrorCode(error) === 'ENOENT') return false;
+    const diagnostic = vaultPathDiagnostic(error);
     try {
-      logRedactedErrorCause('replaced_error', error);
+      logRedactedErrorCause('replaced_error', diagnostic);
     } catch {
       // A cause log cannot replace the fixed result.
     }
-    if (
-      typeof error === 'object' &&
-      error !== null &&
-      'code' in error &&
-      (error as { readonly code?: unknown }).code === 'ENOENT'
-    ) {
-      return false;
-    }
-    throw unavailable('Encrypted-file vault path could not be inspected.', { cause: error });
+    throw unavailable('Encrypted-file vault path could not be inspected.', {
+      cause: vaultPathDiagnostic(error),
+    });
   }
 }
 

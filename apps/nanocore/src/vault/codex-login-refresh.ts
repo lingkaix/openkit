@@ -117,6 +117,6 @@ export async function refreshCodexLoginMaterial(
     if (!signal.aborted && isPermanentStockRefreshFailure(error))
       throw new CodexLoginPermanentRefreshError();
     // Decoder/provider errors may contain auth JSON or native account data.
-    throw new Error('Codex Login refresh failed.');
+    throw new Error('Codex Login refresh failed.', { cause: error });
   }
 }

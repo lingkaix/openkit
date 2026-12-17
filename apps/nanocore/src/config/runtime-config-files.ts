@@ -509,7 +509,8 @@ export class RuntimeConfigFileService {
           ? 'vault_backend_not_available'
           : 'vault_mutation_failed',
         'Vault mutation failed; inspect inventory before a new request.',
-        error instanceof VaultBackendError && error.code === 'vault-locked' ? 423 : 409
+        error instanceof VaultBackendError && error.code === 'vault-locked' ? 423 : 409,
+        { cause: error }
       );
     }
     // Recheck after revocation so a concurrently saved revision survives.
@@ -1111,7 +1112,8 @@ export class RuntimeConfigFileService {
           throw new RuntimeConfigFileServiceError(
             'config_file_saved_audit_unknown',
             'The source catalog was saved. Inspect its Audit before applying it.',
-            503
+            503,
+            { cause: error }
           );
         }
       }
