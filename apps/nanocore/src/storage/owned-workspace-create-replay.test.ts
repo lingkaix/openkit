@@ -8,6 +8,10 @@ import type { Worker as NativeWorker } from 'node:worker_threads';
 import { WorkspaceRecordSchema } from '@openkit/protocol';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { createApp } from '../test-support/app.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
@@ -36,16 +40,28 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        observed.posts.push({
-          worker: this,
-          message: args[0] as Record<string, unknown>,
-          order: ++observed.order,
-        });
+        const message =
+          observedWorkerCommand(args[0]) ??
+          (typeof args[0] === 'object' && args[0] !== null && 'operation' in args[0]
+            ? (args[0] as Record<string, unknown>)
+            : undefined);
+        if (message)
+          observed.posts.push({
+            worker: this,
+            message,
+            order: ++observed.order,
+          });
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        if (event === 'message' && typeof args[0] === 'object' && args[0] !== null) {
-          const message = args[0] as Record<string, unknown>;
+        const reply = observedWorkerReply(args[0]);
+        if (
+          event === 'message' &&
+          typeof args[0] === 'object' &&
+          args[0] !== null &&
+          reply !== undefined
+        ) {
+          const message = reply;
           const request = observed.posts.find(
             (row) => row.worker === this && row.message.id === message.id
           );

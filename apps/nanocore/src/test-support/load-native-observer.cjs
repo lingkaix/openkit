@@ -127,7 +127,12 @@ if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR
   };
   const post = parentPort.postMessage;
   parentPort.postMessage = function (...args) {
-    const value = args[0];
+    const frame = args[0];
+    // Reply envelopes carry the original reply inside `reply`; the envelope id is the correlation id.
+    const value =
+      frame?.kind === 'core-write-reply' && typeof frame.reply === 'object' && frame.reply !== null
+        ? { ...frame.reply, id: frame.id }
+        : frame;
     observe(() => {
       if (enabled && value?.status === 'ok' && productOperations.includes(value.operation)) {
         successfulProductReplies++;

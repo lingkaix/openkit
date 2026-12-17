@@ -2157,33 +2157,29 @@ it.each([
           queueEntryId: entry.queueEntryId,
           observedAt: classifiedAt,
         },
-        (original) => {
-          const anchor = owner.read(
+        (original) =>
+          readTestEvidence(
+            core,
             (sqlite) => readNanoHostCleanupOnly(sqlite, original)?.session.state
-          );
-          return anchor.state === 'ready' && anchor.value === 'materializing';
-        }
+          ) === 'materializing'
       )
     )
     .immediate();
-  const before = () => owner.read((sqlite) => readNanoHostCleanupOnly(sqlite, closed));
+  const before = () => readTestEvidence(core, (sqlite) => readNanoHostCleanupOnly(sqlite, closed));
   const first = Promise.withResolvers<void>();
   const ready = Promise.withResolvers<void>();
   const frames: string[] = [];
   const dispatch = vi.fn<BootNanoHostCleanupOwners['cleanupClaimedBackendSession']>(
     async (_identity, carriage) => {
       const state = before();
-      if (state.state !== 'ready' || !state.value?.proof?.occurrence)
-        throw new Error('Unused preparation claim is missing.');
-      const { deleteRequestId } = state.value.proof.occurrence;
-      expect(state.value.session.state).toBe('cleanup-pending');
+      if (!state?.proof?.occurrence) throw new Error('Unused preparation claim is missing.');
+      const { deleteRequestId } = state.proof.occurrence;
+      expect(state.session.state).toBe('cleanup-pending');
       ready.resolve();
       await first.promise;
       carriage.assertCurrent();
       carriage.admit({ kind: 'sandbox.delete', requestId: deleteRequestId });
       frames.push(deleteRequestId);
-      if (cut === 'reopen')
-        throw new Error('Original preparation cleanup result did not reach Core.');
       return { kind: 'deleted', requestId: deleteRequestId };
     }
   );
@@ -2191,7 +2187,7 @@ it.each([
     cleanupNanoHostPreparation(
       core,
       {
-        read: owner.read,
+        readSnapshot: owner.readSnapshot,
         commitCleanupOnly: owner.commitCleanupOnly,
         writeStorageTransition: owner.workerStorageBinding,
       },
@@ -2270,8 +2266,8 @@ it.each([
     expect(dispatch).not.toHaveBeenCalled();
     expect(before()).toEqual(original);
     expect(original).toMatchObject({
-      state: 'ready',
-      value: { session: { state: 'materializing', physicalCleanedAt: null }, proof: null },
+      session: { state: 'materializing', physicalCleanedAt: null },
+      proof: null,
     });
     expect(requireSchedulerExecutionAttempt(core, bound.attemptId)).toEqual(bound);
     return;

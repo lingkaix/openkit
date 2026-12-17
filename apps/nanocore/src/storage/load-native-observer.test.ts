@@ -8,6 +8,10 @@ import { BroadcastChannel, type Worker as NativeWorker } from 'node:worker_threa
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { afterEach, expect, it, vi } from 'vitest';
 import { FsStore } from '../lib/store.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { createTestStore } from '../test-support/store.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
@@ -75,17 +79,14 @@ vi.mock('node:worker_threads', async (load) => {
           this.queued.push(args);
           return;
         }
-        const value = args[0] as {
-          id: number;
-          operation: string;
-          productOwner?: { kind: string; workspaceId?: string };
-          requests?: Array<{
-            id: number;
-            operation: string;
-            productOwner?: { kind: string; workspaceId?: string };
-          }>;
-        };
-        for (const request of value.requests ?? [value]) {
+        const request = observedWorkerCommand(args[0]) as
+          | {
+              id: number;
+              operation: string;
+              productOwner?: { kind: string; workspaceId?: string };
+            }
+          | undefined;
+        if (request) {
           interception.requests.push({ id: request.id, operation: request.operation });
           if (
             request.operation === 'open' &&
@@ -97,17 +98,18 @@ vi.mock('node:worker_threads', async (load) => {
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const value = args[0] as
-          | { observerFixture?: string; id: number; operation: string; status: string }
-          | undefined;
-        if (event === 'message' && value?.observerFixture) {
-          if (value.observerFixture === 'booted') {
+        const signal = args[0] as { observerFixture?: string } | undefined;
+        if (event === 'message' && signal?.observerFixture) {
+          if (signal.observerFixture === 'booted') {
             this.booted = true;
             for (const args of this.queued.splice(0)) this.postMessage(...args);
-          } else if (value.observerFixture === 'before-commit') interception.reached?.();
-          else if (value.observerFixture === 'commit-returned') interception.returned?.();
+          } else if (signal.observerFixture === 'before-commit') interception.reached?.();
+          else if (signal.observerFixture === 'commit-returned') interception.returned?.();
           return true;
         }
+        const value = observedWorkerReply(args[0]) as
+          | { id: number; operation: string; status: string }
+          | undefined;
         if (event === 'message' && value?.id !== undefined)
           interception.replies.push({
             id: value.id,
