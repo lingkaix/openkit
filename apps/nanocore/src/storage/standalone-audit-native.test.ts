@@ -503,11 +503,12 @@ it.each(cases)(
     expect(prefix.receipts).toEqual([]);
     expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(before);
     const posts = fault.messages.length;
-    const workers = fault.workers.length;
     await fault.workers[Atomics.load(gate, 4)]!.terminate();
     expect(await result).toMatchObject({ ok: false, error: { commit: 'unknown' } });
-    expect(fault.messages).toHaveLength(posts);
-    expect(fault.workers).toHaveLength(workers);
+    // Killing the host reopens that database on a replacement worker. A catalog repost is any later command other than open.
+    expect(fault.messages.slice(posts).filter((message) => message.operation !== 'open')).toEqual(
+      []
+    );
     expect(f.rows(requestId)).toEqual(prefix);
     expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(before);
     await shutdownControlStoreWorkerClient();

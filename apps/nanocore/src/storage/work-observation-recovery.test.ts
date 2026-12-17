@@ -634,16 +634,28 @@ describe('observation collection qualification', () => {
       const { openWorkspaceDb } = await import(input.dbModule);
       const { applyControlWorkObservation } = await import(input.observationModule);
       const { controlStoreFor } = await import(input.writerModule);
+      const { createCommandDecisionCell } = await import(input.decisionModule);
+      const { deadlineFromTimeoutMs } = await import(input.timeModule);
       const { sqlite } = openWorkspaceDb(input.dataRoot, input.workspaceId);
       const owner = { kind: 'workspace', workspaceId: input.workspaceId };
       const writer = controlStoreFor(sqlite);
-      const outcome = writer.write((db) => {
-        const result = applyControlWorkObservation(db, owner, input.draft);
-        if (result.disposition !== 'truncated') process.exit(78);
-        if (!input.commit) process.exit(77);
-        return result;
+      const outcome = writer.commitWithDecisionWord({
+        cell: createCommandDecisionCell(),
+        deadline: deadlineFromTimeoutMs(5_000),
+        stage: 'workspace-sql',
+        originalKey: {
+          kind: 'business-key',
+          scope: 'work-observation-recovery',
+          key: 'cutoff',
+        },
+        apply(db) {
+          const result = applyControlWorkObservation(db, owner, input.draft);
+          if (result.disposition !== 'truncated') process.exit(78);
+          if (!input.commit) process.exit(77);
+          return result;
+        },
       });
-      if (outcome.disposition !== 'truncated') process.exit(78);
+      if (outcome.reason !== 'committed' || outcome.value?.disposition !== 'truncated') process.exit(78);
       process.exit(77);
     `;
     const loseProcess = (commit: boolean) => {
@@ -659,6 +671,8 @@ describe('observation collection qualification', () => {
             dbModule: new URL('./db.ts', import.meta.url).href,
             observationModule: new URL('./work-observations.ts', import.meta.url).href,
             writerModule: new URL('./control-store.ts', import.meta.url).href,
+            decisionModule: new URL('./core-write-decision-word.ts', import.meta.url).href,
+            timeModule: new URL('./core-write-time.ts', import.meta.url).href,
             dataRoot: f.dataRoot,
             workspaceId: f.db.workspaceId,
             draft: { ...f.owner, observation: crossing, bodies: [] },
