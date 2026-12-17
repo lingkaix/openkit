@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { PresentReleaseIdentitySchema, type ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import { BootConfigError } from '../config/mode.js';
 
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+
 /**
  * Image path of the App release identity file.
  *
@@ -34,6 +36,11 @@ export function readReleaseIdentity(
   try {
     bytes = readFileSync(path);
   } catch (error) {
+    try {
+      logRedactedErrorCause('replaced_error', error);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       const fallback =
         sourceBuildPath ??
@@ -42,9 +49,9 @@ export function readReleaseIdentity(
           : undefined);
       return fallback ? readReleaseIdentity(fallback) : { releaseTag: null, sourceCommit: null };
     }
-    throw new BootConfigError(
-      'invalid_release_identity',
-      'Release identity file could not be read.'
+    throw Object.assign(
+      new BootConfigError('invalid_release_identity', 'Release identity file could not be read.'),
+      { cause: error }
     );
   }
 
@@ -52,10 +59,10 @@ export function readReleaseIdentity(
   try {
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     parsed = JSON.parse(text);
-  } catch {
-    throw new BootConfigError(
-      'invalid_release_identity',
-      'Release identity file is not valid JSON.'
+  } catch (cause) {
+    throw Object.assign(
+      new BootConfigError('invalid_release_identity', 'Release identity file is not valid JSON.'),
+      { cause }
     );
   }
 
