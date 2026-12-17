@@ -2478,15 +2478,12 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
             }
           : projection
       );
-      if (cleanupRecovery !== undefined) {
-        throw Object.defineProperty(refused, 'cause', {
-          configurable: true,
-          enumerable: false,
-          value: cleanupRecovery,
-          writable: true,
-        });
-      }
-      throw refused;
+      throw Object.defineProperty(refused, 'cause', {
+        configurable: true,
+        enumerable: false,
+        value: failure,
+        writable: true,
+      });
     } finally {
       if (terminalCommitted && publishTerminalItem) await publishTerminal(call);
     }
