@@ -536,13 +536,12 @@ export async function prepareWorkerTurnContextPackage(
         )
       );
     } catch (error) {
-      const refusal = new TurnStartValidationError(
+      throw new TurnStartValidationError(
         'source_unavailable',
         'Current Material policy authority is unavailable.',
-        503
+        503,
+        { cause: error }
       );
-      refusal.cause = error;
-      throw refusal;
     }
   };
   if (bindingCandidate?.inclusionState === 'excluded') {
@@ -813,13 +812,12 @@ export async function prepareWorkerTurnContextPackage(
     }
   } catch (error) {
     if (error instanceof TurnStartValidationError) throw error;
-    const refusal = new TurnStartValidationError(
+    throw new TurnStartValidationError(
       'source_unavailable',
       'Selected source originals are unavailable.',
-      503
+      503,
+      { cause: error }
     );
-    refusal.cause = error;
-    throw refusal;
   }
   const assertCurrentKnowledge = () => {
     if (!knowledgeSelectionInput) return;
