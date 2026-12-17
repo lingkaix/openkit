@@ -72,6 +72,8 @@ import {
   ControlNanoHostTransportInputSchema,
   type ControlNanoHostTransportResult,
   isNanoHostTransportAdminRefusal,
+  NANOHOST_TRANSPORT_ADMIN_REFUSAL,
+  nanoHostTransportAdminFacts,
 } from '../auth/nanohost-transport-codecs.js';
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
@@ -673,7 +675,7 @@ export interface NanoHostOwnerBinding
   ): Promise<RetirementInspectionIntent | null>;
   transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
   enrollTransport: NanoHostAdministratorEnroll;
-  /** Rechecks the current Core administrator, then commits the actor-free Native Token stage. */
+  /** The Native writer checks the original actor against Core at each Token stage. */
   administerTransport(
     input: ControlNanoHostTransportInput
   ): Promise<ControlNanoHostTransportResult>;
@@ -3478,6 +3480,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           ) {
             const domain = error.domain;
             switch (mutation.kind) {
+              case 'transport': {
+                const refusal = NANOHOST_TRANSPORT_ADMIN_REFUSAL;
+                if (
+                  error.commit === 'not-committed' &&
+                  domain.code === refusal.code &&
+                  isNanoHostTransportAdminRefusal(domain.code, domain.message, domain.status)
+                )
+                  throw new OperationError(refusal.code, refusal.message, refusal.status, {
+                    cause: error,
+                  });
+                break;
+              }
               case 'harness-lifecycle':
               case 'harness-turn-lifecycle':
               case 'harness-idle-sandbox':
@@ -3559,6 +3573,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         return await this.#runOperation(() => submit(identity), undefined, database);
       };
 
+      const writeAdministratorTransport = (input: ControlNanoHostTransportInput) => {
+        if (!readers.isEnrollmentAdministrator || !('actor' in input) || !input.actor)
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        const stage = { ...input, actor: nanoHostTransportAdminFacts(input.actor) };
+        return onHost0WithCore(
+          async (coreIdentity) =>
+            (await write({ kind: 'transport', coreIdentity, input: stage })).value
+        );
+      };
+
       const enrollTransport: NanoHostAdministratorEnroll = async (rawInput) => {
         const input = freezeEntry(rawInput);
         const enrolled = ControlNanoHostTransportInputSchema.parse(input);
@@ -3569,13 +3593,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           enrolled.record.predecessorTokenId != null
         )
           throw new ControlStoreWorkerError('precondition', 'not-committed');
-        return asTransportAdministrator(enrolled.actor, enrolled.record.now, async () => {
-          const result = (
-            await write({ kind: 'transport', input: { kind: 'enroll', record: enrolled.record } })
-          ).value;
-          if (result.kind !== 'record') throw new ControlStoreWorkerError('integrity', 'unknown');
-          return result;
-        });
+        const result = await writeAdministratorTransport(enrolled);
+        if (result.kind !== 'record') throw new ControlStoreWorkerError('integrity', 'unknown');
+        return result;
       };
 
       /** Commits one administrator Token stage after the same Core recheck as enrollment. */
@@ -3583,21 +3603,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         const input = freezeEntry(rawInput);
         const local = ControlNanoHostTransportInputSchema.parse(input);
         if (
-          (local.kind !== 'issue' &&
-            local.kind !== 'rotate' &&
-            local.kind !== 'revoke' &&
-            local.kind !== 'abort' &&
-            local.kind !== 'cutover' &&
-            local.kind !== 'decommission') ||
-          !local.actor
+          local.kind !== 'issue' &&
+          local.kind !== 'rotate' &&
+          local.kind !== 'revoke' &&
+          local.kind !== 'abort' &&
+          local.kind !== 'cutover' &&
+          local.kind !== 'decommission'
         )
           throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const { actor, ...stage } = local;
-        return asTransportAdministrator(
-          actor,
-          'record' in stage ? stage.record.now : stage.now,
-          async () => (await write({ kind: 'transport', input: stage })).value
-        );
+        return writeAdministratorTransport(local);
       };
 
       // D1-W5: Core and NanoHost share host 0's single-threaded FIFO; verify openings without Main-side mutual holds.

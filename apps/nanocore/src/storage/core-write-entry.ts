@@ -2876,6 +2876,26 @@ export function createCoreWriteEntry<
     }
     // Commands sharing a writer run serially. Across writers, stable peer reads exclude writes.
     for (const other of pending.values()) {
+      // The Host 0 ordinary port orders posted Core writes. An admitted Core
+      // command still awaiting post or using the result port has no such ordering.
+      if (
+        command.operation === 'nanohost-owner' &&
+        command.mutation.kind === 'transport' &&
+        command.mutation.coreIdentity !== undefined &&
+        'database' in other.command &&
+        other.command.database !== command.database &&
+        entry.databases.has(other.command.database) &&
+        (!other.posted ||
+          (other.command.operation === 'core-journal' &&
+            isNanoHostResultCoreJournalKind(other.command.input.kind)))
+      ) {
+        entry.ready = false;
+        void settlementOf(other).then(() => {
+          entry.ready = true;
+          post(entry);
+        });
+        return false;
+      }
       if (conflicts(entry, other)) {
         entry.waitingForPeer = true;
         return false;

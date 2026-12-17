@@ -794,7 +794,11 @@ export type NanoHostOwnerMutation =
       readonly coreIdentity: string;
       readonly workspaceIdentity: string;
     }
-  | { readonly kind: 'transport'; readonly input: ControlNanoHostTransportInput }
+  | {
+      readonly kind: 'transport';
+      readonly input: ControlNanoHostTransportInput;
+      readonly coreIdentity?: string;
+    }
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
   | {
       readonly kind: 'runtime-target-close';
@@ -1102,6 +1106,12 @@ export function hashNanoHostFinalDecision(decision: unknown): string {
 const nanoHostOwnerOperation = { operation: z.literal('nanohost-owner') };
 /** Existing domain refusals on the captured NanoHost wire operation. */
 export const NanoHostOwnerRefusalSchema = z.union([
+  z.strictObject({
+    ...nanoHostOwnerOperation,
+    code: z.literal('deployment_admin_required'),
+    message: z.string(),
+    status: z.literal(403),
+  }),
   ControlRuntimeTargetRefusalSchema.extend(nanoHostOwnerOperation),
   ControlHarnessLifecycleRefusalSchema.extend(nanoHostOwnerOperation),
   ControlWorkerImageRefusalSchema.extend(nanoHostOwnerOperation),

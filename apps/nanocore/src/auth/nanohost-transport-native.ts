@@ -49,7 +49,6 @@ export function applyControlNanoHostTransport(
   native?: { readonly sqlite: Database.Database }
 ): ControlNanoHostTransportResult {
   assertControlProductWriter(coreDb.sqlite);
-  if ('actor' in input && input.actor) requireNanoHostTransportAdministrator(coreDb, input);
   switch (input.kind) {
     case 'lifecycle-audit':
       recordNanoHostTransportLifecycleAuditEvent(
@@ -75,13 +74,18 @@ export function applyControlNanoHostTransport(
       return { kind: 'audit' };
     }
     default:
+      if ('actor' in input && input.actor)
+        return applyNanoHostAdministratorTransport(coreDb.sqlite, coreDb, {
+          ...input,
+          actor: input.actor,
+        });
       return applyNanoHostTransportMutation(coreDb.sqlite, input);
   }
 }
 
 type NanoHostAdministratorTransportInput = Extract<
   ControlNanoHostTransportInput,
-  { kind: 'issue' | 'enroll' | 'rotate' | 'revoke' | 'abort' | 'decommission' }
+  { kind: 'issue' | 'enroll' | 'rotate' | 'revoke' | 'abort' | 'cutover' | 'decommission' }
 > & {
   readonly actor: NonNullable<Extract<ControlNanoHostTransportInput, { kind: 'enroll' }>['actor']>;
 };
@@ -92,8 +96,7 @@ export function applyNanoHostAdministratorTransport(
   coreDb: CoreDb,
   input: NanoHostAdministratorTransportInput
 ): ControlNanoHostTransportResult {
-  requireNanoHostTransportAdministrator(coreDb, input);
-  return applyNanoHostTransportMutation(sqlite, input);
+  return applyNanoHostTransportMutation(sqlite, input, coreDb);
 }
 
 function requireNanoHostTransportAdministrator(
@@ -116,12 +119,15 @@ function requireNanoHostTransportAdministrator(
   }
 }
 
-/** Runs an admitted transport mutation against only its owning SQLite transaction. */
+/** An administrator stage checks its pinned Core peer inside the Native Token transaction. */
 export function applyNanoHostTransportMutation(
   sqlite: Database.Database,
-  input: Exclude<ControlNanoHostTransportInput, { kind: 'lifecycle-audit' | 'decommission-audit' }>
+  input: Exclude<ControlNanoHostTransportInput, { kind: 'lifecycle-audit' | 'decommission-audit' }>,
+  coreDb?: CoreDb
 ): ControlNanoHostTransportResult {
   assertControlProductWriter(sqlite);
+  if (coreDb && input.kind !== 'verify') requireNanoHostTransportAdministrator(coreDb, input);
+  else if ('actor' in input && input.actor) throw new DeploymentAdminRequiredError();
   switch (input.kind) {
     case 'issue':
       return { kind: 'record', record: createNanoHostTransportTokenRecord(sqlite, input.record) };

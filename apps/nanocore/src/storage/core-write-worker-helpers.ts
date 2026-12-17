@@ -1500,6 +1500,25 @@ export function trackOwnerPreparation(
   owner.preparations.add(preparation);
 }
 
+/** Park the Native request in its existing preparation slot until the admitted Core writes settle. */
+export function waitForCoreWrites<
+  Owner extends Pick<WorkerOwnerLike, 'preparations'> & { poisoned: boolean },
+>(
+  owner: Owner,
+  queued: { ready: boolean; preparation?: Promise<void> | undefined },
+  writes: readonly { settled: Promise<void> }[],
+  schedule: (owner: Owner) => void,
+  refusePoisonedPending: (owner: Owner) => void
+): void {
+  queued.ready = false;
+  trackOwnerPreparation(owner, queued, async () => {
+    await Promise.all(writes.map((write) => write.settled));
+    queued.ready = true;
+    if (owner.poisoned) refusePoisonedPending(owner);
+    else schedule(owner);
+  });
+}
+
 type OpenReadOnlyPeerFn = (path: string) => {
   readonly sqlite: Database.Database;
   readonly close: () => void;

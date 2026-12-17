@@ -495,6 +495,7 @@ import {
   stageCellFor,
   summarizeEarlierStages,
   trackOwnerPreparation,
+  waitForCoreWrites,
 } from './core-write-worker-helpers.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
 import {
@@ -1236,12 +1237,15 @@ function domainRefusal(
             ? 'harness-lifecycle'
             : request.mutation.kind === 'worker-storage-purge'
               ? 'worker-storage-binding'
-              : request.mutation.kind;
+              : request.mutation.kind === 'transport'
+                ? 'nanohost-transport'
+                : request.mutation.kind;
     if (
       kind === 'harness-lifecycle' ||
       kind === 'worker-image' ||
       kind === 'backend-session' ||
-      kind === 'worker-storage-binding'
+      kind === 'worker-storage-binding' ||
+      kind === 'nanohost-transport'
     ) {
       const domain = domainRefusal(kind, error);
       if (domain?.operation === kind) {
@@ -1744,6 +1748,10 @@ function failureCode(
   if (
     error instanceof PreconditionError ||
     error instanceof ControlProductPreconditionError ||
+    (request.operation === 'nanohost-owner' &&
+      request.mutation.kind === 'transport' &&
+      error instanceof OperationError &&
+      isNanoHostTransportAdminRefusal(error.code, error.message, error.status)) ||
     error instanceof WorkerRawOutputAuthorityError ||
     error instanceof CoreWriteReceiptConflictError ||
     error instanceof HostTenureCheckRefusalError
@@ -2517,11 +2525,20 @@ function applyNanoHostOwnerMutation(
   switch (mutation.kind) {
     case 'transport': {
       const input = mutation.input;
-      if (
-        input.kind === 'lifecycle-audit' ||
-        input.kind === 'decommission-audit' ||
-        ('actor' in input && input.actor !== undefined)
-      )
+      if (input.kind === 'lifecycle-audit' || input.kind === 'decommission-audit')
+        throw new ControlProductPreconditionError();
+      if (mutation.coreIdentity !== undefined) {
+        if (!('actor' in input) || !input.actor) throw new ControlProductPreconditionError();
+        return {
+          kind: mutation.kind,
+          value: withNanoHostCore(
+            owner,
+            mutation.coreIdentity,
+            applyNanoHostTransportMutation.bind(undefined, sqlite, input)
+          ),
+        };
+      }
+      if ('actor' in input && input.actor !== undefined)
         throw new ControlProductPreconditionError();
       return { kind: mutation.kind, value: applyNanoHostTransportMutation(sqlite, input) };
     }
@@ -6386,6 +6403,20 @@ function flush(owner: OwnedDatabase): void {
       });
       complete(owner, request, failure(request.id, 'precondition', 'not-committed'));
       schedule(owner);
+      return;
+    }
+  }
+  // Host 0 has a separate queue per database. A Core write can still be preparing
+  // when the Native stage reaches its head. Re-select after it settles, before BEGIN.
+  if (
+    request.operation === 'nanohost-owner' &&
+    request.mutation.kind === 'transport' &&
+    request.mutation.coreIdentity !== undefined
+  ) {
+    const root = owner.serverOwnerDataRoot;
+    const core = root && databases.get(`core:${coreDbPath(root)}`);
+    if (core && core.pending.length) {
+      waitForCoreWrites(owner, request, core.pending, schedule, refusePoisonedPending);
       return;
     }
   }
