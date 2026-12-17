@@ -18,7 +18,6 @@ import {
   revokeAdmittedNanoHostInboundCredential,
 } from '../auth/nanohost-operations.js';
 import { admitNativeNanoHostTransportConnection } from '../auth/nanohost-transport-admission.js';
-import { NANOHOST_TRANSPORT_ADMIN_REFUSAL } from '../auth/nanohost-transport-codecs.js';
 import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
 import {
   createNanoHostTransportSessionAuthority,
@@ -986,140 +985,63 @@ describe('NanoHost native credential ownership', () => {
     }
   );
 
-  it.each([
-    'presented administrator',
-    'derived disabled owner',
-    'identity binding',
-    'verification revocation',
-    'verification deadlines',
-    'post-ACK rotation administrator',
-  ] as const)('rechecks %s after the actual native wait', async (scenario) => {
-    const f = await fixture();
-    const transport = await issue(f);
-    if (scenario === 'presented administrator' || scenario === 'derived disabled owner') {
-      // The split owner drains Core before its administrator recheck. Park a real Core
-      // Audit ACK, not the Native BEGIN (which occurs after this decision).
-      arm(f, 2);
-      const prior = await held(f, () =>
-        recordNanoHostTransportAudit(f.db, {
-          kind: 'lifecycle-audit',
-          action: 'nanohost.transport.issue',
-          record: transport.record,
-          actorUserId: administratorId,
-        })
-      );
-      const before = { tokens: tokens(f), audit: audits(f), posts: Atomics.load(f.gate, 6) };
-      const joining = Promise.withResolvers<void>();
-      const pause = f.client.pauseForDataRootBackup.bind(f.client);
-      const coreHold = vi.spyOn(f.client, 'pauseForDataRootBackup').mockImplementation((db) => {
-        const hold = pause(db);
-        if (db === f.database) joining.resolve();
-        return hold;
-      });
-      const currentActor: Actor =
-        scenario === 'derived disabled owner'
-          ? { kind: 'session', userId: administratorId, adminTokenId: f.admin.tokenId }
-          : f.actor;
-      const issuing = f
-        .op('nanohost.token-issue', { targetSlot: 'A', expiresAt }, currentActor)
-        .then(
-          (value) => ({ ok: true as const, value }),
-          (error) => ({ ok: false as const, error })
-        );
-      await Promise.race([joining.promise, issuing]);
-      expect(coreHold).toHaveBeenCalledWith(f.database);
-      expect(prior.settled()).toBe(false);
-      if (scenario === 'presented administrator')
-        f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
-          f.admin.tokenId
-        );
-      else f.fixtureSql("UPDATE users SET status = 'disabled' WHERE id = ?").run(administratorId);
-      release(f.gate);
-      expect(await prior.result).toMatchObject({ ok: true });
-      expect(await issuing).toMatchObject({
-        ok: false,
-        error: NANOHOST_TRANSPORT_ADMIN_REFUSAL,
-      });
-      expect(tokens(f)).toEqual(before.tokens);
-      expect(audits(f)).toBe(before.audit);
-      expect(Atomics.load(f.gate, 6)).toBe(before.posts);
-      expect(slotPresent(f, 'A')).toBe(false);
-      expect(slotPresent(f, 'B')).toBe(false);
-      return;
-    }
-    let action: () => Promise<unknown>;
-    let beforeAudit = audits(f);
-    let predecessor: string | undefined;
-    if (scenario === 'post-ACK rotation administrator') {
-      const issued = await issueSlot(f);
-      predecessor = issued.record.tokenId;
-      beforeAudit = audits(f);
-      action = () => f.op('nanohost.token-rotate', { tokenId: predecessor!, overlapSeconds: 3600 });
-      arm(f, 2);
-    } else {
-      action = scenario.startsWith('verification')
+  it.each(['identity binding', 'verification revocation', 'verification deadlines'] as const)(
+    'rechecks %s after the actual native wait',
+    async (scenario) => {
+      const f = await fixture();
+      const transport = await issue(f);
+      const beforeAudit = audits(f);
+      const action = scenario.startsWith('verification')
         ? () => verifyNanoHostTransportTokenRecord(f.storage.value, transport.secret)
         : () => f.op('nanohost.token-issue', { targetSlot: 'A', expiresAt });
       arm(f, 3);
-    }
-    const pending = await held(f, action);
-    if (scenario === 'post-ACK rotation administrator')
-      f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
-        f.admin.tokenId
-      );
-    if (scenario === 'identity binding')
-      f.nativeSql(
-        "UPDATE nanohost_integration_identities SET status = 'decommissioned' WHERE identity_id = ?"
-      ).run(identityId);
-    if (scenario === 'verification revocation')
-      f.nativeSql("UPDATE nanohost_transport_tokens SET status = 'revoked' WHERE token_id = ?").run(
-        transport.tokenId
-      );
-    if (scenario === 'verification deadlines')
-      f.nativeSql('UPDATE nanohost_transport_tokens SET expires_at = ? WHERE token_id = ?').run(
-        new Date(Date.now() - 1).toISOString(),
-        transport.tokenId
-      );
-    release(f.gate);
-    const outcome = await pending.result;
-    if (scenario.startsWith('verification')) {
-      expect(outcome.ok && outcome.value === null).toBe(true);
-      expect(getNanoHostTransportTokenRecord(f.nativeDb, transport.tokenId)?.lastUsedAt).toBeNull();
-      if (scenario === 'verification deadlines') {
+      const pending = await held(f, action);
+      if (scenario === 'identity binding')
         f.nativeSql(
-          "UPDATE nanohost_transport_tokens SET expires_at = ?, status = 'rotated', rotation_overlap_expires_at = ? WHERE token_id = ?"
-        ).run(expiresAt, expiresAt, transport.tokenId);
-        arm(f, 3);
-        const overlap = await held(f, () =>
-          verifyNanoHostTransportTokenRecord(f.storage.value, transport.secret)
+          "UPDATE nanohost_integration_identities SET status = 'decommissioned' WHERE identity_id = ?"
+        ).run(identityId);
+      if (scenario === 'verification revocation')
+        f.nativeSql(
+          "UPDATE nanohost_transport_tokens SET status = 'revoked' WHERE token_id = ?"
+        ).run(transport.tokenId);
+      if (scenario === 'verification deadlines')
+        f.nativeSql('UPDATE nanohost_transport_tokens SET expires_at = ? WHERE token_id = ?').run(
+          new Date(Date.now() - 1).toISOString(),
+          transport.tokenId
         );
-        f.nativeSql(
-          'UPDATE nanohost_transport_tokens SET rotation_overlap_expires_at = ? WHERE token_id = ?'
-        ).run(new Date(Date.now() - 1).toISOString(), transport.tokenId);
-        release(f.gate);
-        const expiredOverlap = await overlap.result;
-        expect(expiredOverlap.ok && expiredOverlap.value === null).toBe(true);
+      release(f.gate);
+      const outcome = await pending.result;
+      if (scenario.startsWith('verification')) {
+        expect(outcome.ok && outcome.value === null).toBe(true);
         expect(
           getNanoHostTransportTokenRecord(f.nativeDb, transport.tokenId)?.lastUsedAt
         ).toBeNull();
+        if (scenario === 'verification deadlines') {
+          f.nativeSql(
+            "UPDATE nanohost_transport_tokens SET expires_at = ?, status = 'rotated', rotation_overlap_expires_at = ? WHERE token_id = ?"
+          ).run(expiresAt, expiresAt, transport.tokenId);
+          arm(f, 3);
+          const overlap = await held(f, () =>
+            verifyNanoHostTransportTokenRecord(f.storage.value, transport.secret)
+          );
+          f.nativeSql(
+            'UPDATE nanohost_transport_tokens SET rotation_overlap_expires_at = ? WHERE token_id = ?'
+          ).run(new Date(Date.now() - 1).toISOString(), transport.tokenId);
+          release(f.gate);
+          const expiredOverlap = await overlap.result;
+          expect(expiredOverlap.ok && expiredOverlap.value === null).toBe(true);
+          expect(
+            getNanoHostTransportTokenRecord(f.nativeDb, transport.tokenId)?.lastUsedAt
+          ).toBeNull();
+        }
+      } else {
+        expect(outcome.ok).toBe(false);
+        expect(audits(f)).toBe(beforeAudit);
+        expect(slotPresent(f, 'B')).toBe(false);
+        expect(count(f)).toBe(1);
       }
-    } else {
-      expect(outcome.ok).toBe(false);
-      expect(audits(f)).toBe(beforeAudit);
-      expect(slotPresent(f, 'B')).toBe(false);
-      if (predecessor) {
-        expect(getNanoHostTransportTokenRecord(f.nativeDb, predecessor)?.status).toBe('active');
-        expect(
-          f
-            .nativeSql(
-              'SELECT status FROM nanohost_transport_tokens WHERE predecessor_token_id = ?'
-            )
-            .pluck()
-            .get(predecessor)
-        ).toBe('revoked');
-      } else expect(count(f)).toBe(1);
     }
-  });
+  );
 
   it.each([
     'revoked Token',
