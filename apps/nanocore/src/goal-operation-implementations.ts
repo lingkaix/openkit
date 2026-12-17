@@ -84,8 +84,8 @@ export function resolveCoordinatorWorkspaceCandidates(
         )
       )
         throw new OperationError('not_found', 'Thread not found.', 404);
-    } catch {
-      throw new OperationError('not_found', 'Thread not found.', 404);
+    } catch (cause) {
+      throw new OperationError('not_found', 'Thread not found.', 404, { cause });
     }
   } finally {
     db.sqlite.close();
