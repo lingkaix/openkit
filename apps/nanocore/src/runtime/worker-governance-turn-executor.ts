@@ -3650,7 +3650,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let materializationPublished = false;
     let existingResident: ReleasedResident | null = null;
     let journalAdmitted = false;
-    let closeoutAt: string | null = null;
     let environmentPackage: AgentEnvironmentPackage | null = null;
     let preparedWorkerContext: PreparedWorkerTurnContext | null = null;
     let workerFinalStatus: AcceptedWorkerFinalStatus | null = null;
@@ -4592,9 +4591,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           throw error;
         }
         if (completionWorkspaceId) workspaceDb = this.openWorkspaceDb(completionWorkspaceId);
-        closeoutAt = workerFinalStatus.acceptedAt;
       }
-      closeoutAt ??= this.currentTime();
       await this.finishLaunchedTurn(
         store,
         environmentPackage,
@@ -4604,7 +4601,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         workspaceDb,
         inputSnapshots,
         materializationRecords,
-        closeoutAt
+        workerFinalStatus
       );
       backendCleanupRequired = false;
       if (workerFinalStatus !== null) {
@@ -5066,7 +5063,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           workspaceDb,
           listWorkspaceInputSnapshots(workspaceDb, environmentPackage.scope.workspaceId),
           listWorkspaceMaterializationRecords(workspaceDb, environmentPackage.scope.workspaceId),
-          accepted.acceptedAt
+          accepted
         );
       } else if (session.state !== 'cleaned') {
         await this.cleanupBackendLifecycle(
@@ -5630,9 +5627,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     workspaceDb: WorkspaceDb | null,
     inputSnapshots: readonly WorkspaceInputSnapshot[],
     materializationRecords: readonly WorkspaceMaterializationRecord[],
-    recordedAt: string
+    accepted: AcceptedWorkerFinalStatus | null
   ): Promise<void> {
     if (!workspaceDb) throw new Error('Worker collection requires its native journal owner.');
+    const recordedAt = accepted?.acceptedAt ?? this.currentTime();
     const attempt =
       backendLifecycle.session && this.coreDb
         ? await requireSchedulerExecutionAttemptAsync(
@@ -5798,7 +5796,30 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             sequences.length > 32 ? `; omittedSequences=${sequences.length - 32}` : '';
           const message = `Worker transcript event reconciliation failed. diagnosticCodes=${codes.join(',')}; rejectedEventSequences=${JSON.stringify(sequences.slice(0, 32))}${omitted}`;
           console.error(message);
-          throw new Error(message);
+          const failure = new TurnStartValidationError(
+            'worker_transcript_validation_failed',
+            message,
+            500
+          );
+          if (!accepted || attempt?.terminalCause !== 'worker-final-status') throw failure;
+
+          // Only the importer's rejection proves failure. T10 settles the Turn, while
+          // the accepted final and physical exclusions remain with their original owners.
+          collectionJournal = null;
+          return await rejectAfterWorkerJournal(failure, async () => {
+            await endWorkerTurnJournalStep(store, workspaceDb, transcriptJournal, 'failed');
+            await terminalizeGovernedWorkerTurn({
+              launchId: environmentPackage.scope.launchId,
+              completedAt: this.currentTime(),
+              errorCode: failure.code,
+              message: failure.message,
+              outcome: 'failed',
+              requestId,
+              store,
+              turnId: environmentPackage.scope.turnId,
+              attemptId: attempt.attemptId,
+            });
+          });
         }
         await this.emitImportedRecords(store, environmentPackage, requestId, importResult);
         // Settle every transcript/evidence effect before admitting the separate capture invocation.
