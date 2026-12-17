@@ -27,29 +27,16 @@ import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { recordAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import * as attemptActionOwners from './runtime/execution-attempt-records.js';
 import { commandInputHash } from './runtime/idempotent-command.js';
-import {
-  requireNanoHostExecutionAttempt,
-  resolveNanoHostAttemptTokenBinding,
-} from './runtime/nanohost-attempt-records.js';
-import {
-  getWorkerBackendSession,
-  recordWorkerBackendSessionMaterializing,
-} from './runtime/worker-backend-sessions.js';
+import { requireNanoHostExecutionAttempt } from './runtime/nanohost-attempt-records.js';
+import { recordWorkerBackendSessionMaterializing } from './runtime/worker-backend-sessions.js';
 import {
   hashWorkerRouteToken,
   WorkerControlGateway,
   WorkerControlGatewayError,
   type WorkerControlLineage,
 } from './runtime/worker-control-gateway.js';
-import {
-  createWorkerControlAcceptedRecordRecorder,
-  recoverWorkerObservationSource,
-  resolveWorkerControlFinalStatusTokenBinding,
-  writeWorkerControlAcceptedRecord,
-} from './runtime/worker-control-records.js';
-import { listWorkerControlRejectedEvidenceForWorkspace } from './runtime/worker-control-rejected-evidence.js';
+import { recoverWorkerObservationSource } from './runtime/worker-control-records.js';
 import { registerWorkerControlRoutes } from './runtime/worker-control-routes.js';
-import { createWorkerControlSequenceRecorder } from './runtime/worker-control-sequences.js';
 import {
   createSchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
@@ -82,8 +69,22 @@ import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedAllRejectedEvidenceRows,
+  readAdmittedBackendSession,
   readAdmittedNanoHostNamed,
-  readAdmittedTestNanoHost,
+  readAdmittedRejectedEvidenceByLaunch,
+  readAdmittedRejectedEvidenceCount,
+  readAdmittedWorkerControlFingerprintCount,
+  readAdmittedWorkerControlFingerprints,
+  readAdmittedWorkerControlOperationRecordJsons,
+  readAdmittedWorkerControlPackageRecords,
+  readAdmittedWorkerControlReceipt,
+  readAdmittedWorkerControlRecordCount,
+  readAdmittedWorkerControlRecordSummaries,
+  readAdmittedWorkerControlSequencedEvidence,
+  readAdmittedWorkerControlTurnOperationCounts,
+  readAdmittedWorkerControlTurnRecord,
+  readAdmittedWorkerTokenBinding,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
@@ -433,27 +434,19 @@ async function reopenRouteNanoHost(coreDb: CoreDb) {
  * Builds the default database gateway with the root's admitted NanoHost storage, as `app.ts` does.
  * A root the fixture never admitted keeps the held gateway, as production does without storage.
  */
-function durableWorkerControlGateway(coreDb: CoreDb) {
-  return createDefaultWorkerControlGateway(
+async function durableWorkerControlGateway(coreDb: CoreDb) {
+  const gateway = createDefaultWorkerControlGateway(
     coreDb,
     undefined,
     routeNanoHostStorage.get(coreDb.dataRoot)
   );
+  await gateway.waitForRestore();
+  return gateway;
 }
 
-/** Reads or changes the NanoHost-owned Worker control journal for fixture assertions. */
-function workerControlJournal(coreDb: CoreDb) {
-  return {
-    prepare: (sql: string) => ({
-      get: (...args: unknown[]) =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).get(...args)),
-      all: (...args: unknown[]) =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).all(...args)),
-      run: async (...args: unknown[]) => {
-        await mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).run(...args));
-      },
-    }),
-  };
+/** Mutates the NanoHost-owned Worker control journal for deliberate retained-boundary fault injection. */
+function mutateWorkerControlJournal(coreDb: CoreDb, sql: string, ...args: unknown[]) {
+  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(sql).run(...args));
 }
 
 /** Derives one deterministic 32-byte raw route token for a durable fixture. */
@@ -494,11 +487,9 @@ async function recordWorkerControlBackendSession(
     )
     .pluck()
     .get(sandboxBindingRef) as string | undefined;
-  const leaseAnchor =
-    leaseAttemptId &&
-    readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, leaseAttemptId)
-    );
+  const leaseAnchor = leaseAttemptId
+    ? await readAdmittedBackendSession(coreDb, leaseAttemptId)
+    : undefined;
   if (leaseAnchor) return leaseAnchor.attemptId;
   // The RuntimeTarget belongs to the admitted NanoHost owner; an existing target is left untouched.
   await recordTestNativeRuntimeTarget(coreDb, 'runtime-target-test', {
@@ -536,9 +527,7 @@ async function markWorkerControlBackendSessionCleaned(
   coreDb: CoreDb,
   attemptId: string
 ): Promise<void> {
-  const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    getWorkerBackendSession({ sqlite }, attemptId)
-  );
+  const current = await readAdmittedBackendSession(coreDb, attemptId);
   const transitions = [
     [current?.state === 'launching' ? 'launching' : 'materializing', 'cleanup-pending'],
     ['cleanup-pending', 'physical-cleaned'],
@@ -650,9 +639,7 @@ describe('worker control routes', () => {
         }),
       });
     const evidence = () =>
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, lineage.workspaceId)
-      );
+      readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [lineage.workspaceId]);
     const quarantineWrite = vi.spyOn(getControlStoreWorkerClient(), 'workerControlEvidence');
     try {
       const expired = await postFinal();
@@ -663,7 +650,7 @@ describe('worker control routes', () => {
         code: 'worker_observation_storage_unavailable',
       });
       expect(quarantineWrite).not.toHaveBeenCalled();
-      expect(evidence()).toEqual([]);
+      expect(await evidence()).toEqual([]);
 
       published = false;
       failAfterPublication = 'authority';
@@ -673,7 +660,7 @@ describe('worker control routes', () => {
         code: 'worker_control_lease_not_live',
       });
       expect(quarantineWrite).toHaveBeenCalledOnce();
-      expect(evidence()).toMatchObject([
+      expect(await evidence()).toMatchObject([
         {
           operation: 'final_status',
           errorCode: 'worker_control_lease_not_live',
@@ -748,7 +735,7 @@ describe('worker control routes', () => {
       fixture.lineage,
       'diagnostic_gap'
     );
-    const gateway = durableWorkerControlGateway(coreDb);
+    const gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(
       gateway,
       fixture.environmentPackage,
@@ -766,7 +753,7 @@ describe('worker control routes', () => {
     const blocked = new Promise<void>((resolve) => {
       releaseCarriage = resolve;
     });
-    type Lease = ReturnType<typeof requireNanoHostExecutionAttempt>;
+    type Lease = Awaited<ReturnType<typeof requireNanoHostExecutionAttempt>>;
     const committed = [Promise.withResolvers<Lease>(), Promise.withResolvers<Lease>()];
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
     const stop = new AbortController();
@@ -785,7 +772,10 @@ describe('worker control routes', () => {
           const response = await app.request(url, init);
           expect(response.status, await response.clone().text()).toBe(200);
           observation.resolve(
-            requireNanoHostExecutionAttempt(coreDb, testEntityId('attempt', 'lease_diagnostic_gap'))
+            await requireNanoHostExecutionAttempt(
+              coreDb,
+              testEntityId('attempt', 'lease_diagnostic_gap')
+            )
           );
           return { ok: true, status: 200, text: () => new Promise<string>(() => {}) };
         } catch (error) {
@@ -810,11 +800,15 @@ describe('worker control routes', () => {
       expect(attempts.length).toBeGreaterThanOrEqual(3);
       expect(new Set(attempts).size).toBe(1);
       expect(
-        requireNanoHostExecutionAttempt(coreDb, testEntityId('attempt', 'lease_diagnostic_gap'))
-          .heartbeatDeadline
+        (
+          await requireNanoHostExecutionAttempt(
+            coreDb,
+            testEntityId('attempt', 'lease_diagnostic_gap')
+          )
+        ).heartbeatDeadline
       ).toBe(baseline.heartbeatDeadline);
       expect(
-        resolveNanoHostAttemptTokenBinding(coreDb, {
+        await readAdmittedWorkerTokenBinding(coreDb, {
           sandboxBindingRef: binding,
           lineage: fixture.lineage,
           token: registration.token,
@@ -840,17 +834,16 @@ describe('worker control routes', () => {
         )?.phase
       );
       expect(
-        requireNanoHostExecutionAttempt(coreDb, testEntityId('attempt', 'lease_diagnostic_gap'))
+        await requireNanoHostExecutionAttempt(
+          coreDb,
+          testEntityId('attempt', 'lease_diagnostic_gap')
+        )
       ).toMatchObject({
         lastWorkerSequence: 0,
         heartbeatDeadline: baseline.heartbeatDeadline,
       });
       expect(
-        workerControlJournal(coreDb)
-          .prepare(
-            "SELECT count(*) AS count FROM worker_control_records WHERE operation = 'final_status'"
-          )
-          .get()
+        await readAdmittedWorkerControlRecordCount(coreDb, { operation: 'final_status' })
       ).toEqual({ count: 0 });
       const lines = log.mock.calls.map(([line]) => JSON.parse(String(line)));
       expect(lines).toContainEqual(
@@ -903,7 +896,7 @@ describe('worker control routes', () => {
       fixture.lineage,
       'ordinary_sequence_gap'
     );
-    const gateway = durableWorkerControlGateway(coreDb);
+    const gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(
       gateway,
       fixture.environmentPackage,
@@ -942,13 +935,13 @@ describe('worker control routes', () => {
 
     expect((await sendHeartbeat(0)).status).toBe(200);
     expect((await sendHeartbeat(1)).status).toBe(200);
-    const before = attempt();
+    const before = await attempt();
     expect(before.lastWorkerSequence).toBe(1);
 
     const renewed = await sendHeartbeat(3);
     expect(renewed.status).toBe(200);
     expect(await renewed.json()).toMatchObject({ accepted: true, nextExpectedSequence: 4 });
-    const after = attempt();
+    const after = await attempt();
     expect(after.lastWorkerSequence).toBe(3);
     expect(Date.parse(after.heartbeatDeadline)).toBeGreaterThan(
       Date.parse(before.heartbeatDeadline)
@@ -957,7 +950,7 @@ describe('worker control routes', () => {
     const stale = await sendHeartbeat(2);
     expect(stale.status).toBe(409);
     expect(await stale.json()).toMatchObject({ code: 'worker_control_sequence_stale' });
-    expect(attempt().heartbeatDeadline).toBe(after.heartbeatDeadline);
+    expect((await attempt()).heartbeatDeadline).toBe(after.heartbeatDeadline);
   });
 
   it('strips descriptive heartbeat, final-status and refresh additions before gateway admission', async () => {
@@ -1159,7 +1152,7 @@ describe('worker control routes', () => {
         const attemptId = testEntityId('attempt', 'lease_process_key_reconnect');
         const absoluteDeadline = absoluteAttemptDeadline(coreDb, fixture.lineage.turnId);
         const makeApp = async () => {
-          const gateway = durableWorkerControlGateway(coreDb);
+          const gateway = await durableWorkerControlGateway(coreDb);
           await gateway.waitForRestore();
           registerDurableWorkerControlSession(gateway, fixture.environmentPackage, binding);
           return createApp({
@@ -1438,7 +1431,7 @@ describe('worker control routes', () => {
         lineage,
         'durable_sequence'
       );
-      const firstGateway = durableWorkerControlGateway(coreDb);
+      const firstGateway = await durableWorkerControlGateway(coreDb);
       const firstRegistration = registerDurableWorkerControlSession(
         firstGateway,
         environmentPackage,
@@ -1468,7 +1461,7 @@ describe('worker control routes', () => {
         method: 'POST',
       });
 
-      const secondGateway = durableWorkerControlGateway(coreDb);
+      const secondGateway = await durableWorkerControlGateway(coreDb);
       const secondRegistration = registerDurableWorkerControlSession(
         secondGateway,
         environmentPackage,
@@ -1574,7 +1567,7 @@ describe('worker control routes', () => {
         lineage,
         'durable_records'
       );
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       const registration = registerDurableWorkerControlSession(
         gateway,
         environmentPackage,
@@ -1611,20 +1604,7 @@ describe('worker control routes', () => {
         },
         method: 'POST',
       });
-      const rows = workerControlJournal(coreDb)
-        .prepare(
-          `
-          SELECT operation, record_key AS recordKey, sequence, record_json AS recordJson
-          FROM worker_control_records
-          ORDER BY operation
-          `
-        )
-        .all() as Array<{
-        operation: string;
-        recordJson: string;
-        recordKey: string;
-        sequence: number;
-      }>;
+      const rows = await readAdmittedWorkerControlRecordSummaries(coreDb);
 
       expect(heartbeat.status).toBe(200);
       expect(event.status).toBe(200);
@@ -1668,7 +1648,7 @@ describe('worker control routes', () => {
       lineage,
       'chunk_receipt'
     );
-    let gateway = durableWorkerControlGateway(coreDb);
+    let gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(gateway, environmentPackage, binding);
     let app = createApp({
       coreDb,
@@ -1741,19 +1721,17 @@ describe('worker control routes', () => {
         },
       },
     };
-    const retained = () => ({
-      fingerprints: workerControlJournal(coreDb)
-        .prepare(
-          "SELECT sequence, fingerprint FROM worker_control_sequence_fingerprints WHERE package_snapshot_id = ? AND operation = 'event_append' ORDER BY sequence"
-        )
-        .all(lineage.packageSnapshotId) as { sequence: number; fingerprint: string }[],
-      receipts: workerControlJournal(coreDb)
-        .prepare(
-          "SELECT sequence, record_json AS recordJson FROM worker_control_records WHERE package_snapshot_id = ? AND operation = 'event_append' ORDER BY sequence"
-        )
-        .all(lineage.packageSnapshotId) as { sequence: number; recordJson: string }[],
+    const retained = async () => ({
+      fingerprints: await readAdmittedWorkerControlFingerprints(coreDb, {
+        packageSnapshotId: lineage.packageSnapshotId,
+        operation: 'event_append',
+      }),
+      receipts: await readAdmittedWorkerControlPackageRecords(coreDb, {
+        packageSnapshotId: lineage.packageSnapshotId,
+        operation: 'event_append',
+      }),
     });
-    const original = retained();
+    const original = await retained();
     expect(original.fingerprints).toHaveLength(2);
     expect(original.receipts).toHaveLength(2);
     expect(original.fingerprints[1]!.fingerprint).toBe(canonicalJsonText(safeReceipt));
@@ -1766,7 +1744,7 @@ describe('worker control routes', () => {
     coreDb.sqlite.close();
     coreDb = openCoreDb(dataRoot);
     await reopenRouteNanoHost(coreDb);
-    gateway = durableWorkerControlGateway(coreDb);
+    gateway = await durableWorkerControlGateway(coreDb);
     app = createApp({
       coreDb,
       mode: 'server',
@@ -1785,7 +1763,7 @@ describe('worker control routes', () => {
         gateway.authenticateRequest({ authorization, lineage });
       },
     });
-    expect(retained()).toEqual(original);
+    expect(await retained()).toEqual(original);
   });
 
   it.each([
@@ -1824,7 +1802,7 @@ describe('worker control routes', () => {
         lineage,
         operation
       );
-      let gateway = durableWorkerControlGateway(coreDb);
+      let gateway = await durableWorkerControlGateway(coreDb);
       const registration = registerDurableWorkerControlSession(
         gateway,
         environmentPackage,
@@ -1870,16 +1848,16 @@ describe('worker control routes', () => {
       const first = await send();
       expect(first.status).toBe(200);
       const original = (await first.json()) as Record<string, Record<string, unknown>>;
-      const readReceipt = () =>
-        workerControlJournal(coreDb)
-          .prepare(
-            'SELECT accepted_at AS acceptedAt, record_json AS recordJson FROM worker_control_records WHERE package_snapshot_id = ? AND operation = ? AND record_key = ?'
-          )
-          .get(lineage.packageSnapshotId, operation, '1') as {
-          acceptedAt: string;
-          recordJson: string;
-        };
-      const accepted = readReceipt();
+      const readReceipt = async () => {
+        const row = await readAdmittedWorkerControlReceipt(coreDb, {
+          packageSnapshotId: lineage.packageSnapshotId,
+          operation,
+          recordKey: '1',
+        });
+        if (!row) throw new Error('Missing retained worker-control receipt.');
+        return row;
+      };
+      const accepted = await readReceipt();
       expect(JSON.parse(accepted.recordJson)).toEqual(original[responseKey]);
       expect(original[responseKey]![timestampKey]).toBe(accepted.acceptedAt);
       // Deliberate retained-boundary fault injection follows valid public publication; it changes no known core or request fingerprint.
@@ -1887,21 +1865,23 @@ describe('worker control routes', () => {
         ...JSON.parse(accepted.recordJson),
         futureNote: 'inert descriptive annotation',
       });
-      workerControlJournal(coreDb)
-        .prepare(
-          'UPDATE worker_control_records SET record_json = ? WHERE package_snapshot_id = ? AND operation = ? AND record_key = ?'
-        )
-        .run(annotated, lineage.packageSnapshotId, operation, '1');
-      const beforeReplay = readReceipt();
+      await mutateWorkerControlJournal(
+        coreDb,
+        'UPDATE worker_control_records SET record_json = ? WHERE package_snapshot_id = ? AND operation = ? AND record_key = ?',
+        annotated,
+        lineage.packageSnapshotId,
+        operation,
+        '1'
+      );
+      const beforeReplay = await readReceipt();
       const fingerprints = () =>
-        workerControlJournal(coreDb)
-          .prepare(
-            'SELECT sequence, fingerprint FROM worker_control_sequence_fingerprints WHERE package_snapshot_id = ? AND operation = ? ORDER BY sequence'
-          )
-          .all(lineage.packageSnapshotId, operation);
-      const originalFingerprints = fingerprints();
+        readAdmittedWorkerControlFingerprints(coreDb, {
+          packageSnapshotId: lineage.packageSnapshotId,
+          operation,
+        });
+      const originalFingerprints = await fingerprints();
       // A fresh default gateway with the exact original credentials must obtain the original receipt from its durable reader.
-      gateway = durableWorkerControlGateway(coreDb);
+      gateway = await durableWorkerControlGateway(coreDb);
       expect(registerDurableWorkerControlSession(gateway, environmentPackage, binding).token).toBe(
         registration.token
       );
@@ -1915,9 +1895,9 @@ describe('worker control routes', () => {
       expect(replay.status).toBe(200);
       expect(await replay.json()).toEqual(original);
       // Contract Evolution's descriptive reader ignores additions without rewriting retained bytes or timestamps.
-      expect(readReceipt()).toEqual(beforeReplay);
+      expect(await readReceipt()).toEqual(beforeReplay);
       expect(beforeReplay).toEqual({ acceptedAt: accepted.acceptedAt, recordJson: annotated });
-      expect(fingerprints()).toEqual(originalFingerprints);
+      expect(await fingerprints()).toEqual(originalFingerprints);
     }
   );
 
@@ -1994,6 +1974,7 @@ describe('worker control routes', () => {
         await admittedRouteNanoHost(coreDb),
         lostNotice
       );
+      await gateway.waitForRestore();
       const registration = registerDurableWorkerControlSession(
         gateway,
         environmentPackage,
@@ -2098,12 +2079,11 @@ describe('worker control routes', () => {
             : { ...initial, sequence: 1 };
       const openPosition = retained.sequence - 1;
       const fingerprints = () =>
-        workerControlJournal(coreDb)
-          .prepare(
-            "SELECT sequence, fingerprint FROM worker_control_sequence_fingerprints WHERE package_snapshot_id=? AND operation='event_append' ORDER BY sequence"
-          )
-          .all(lineage.packageSnapshotId);
-      const before = fingerprints();
+        readAdmittedWorkerControlFingerprints(coreDb, {
+          packageSnapshotId: lineage.packageSnapshotId,
+          operation: 'event_append',
+        });
+      const before = await fingerprints();
       const cut = vi.spyOn(getControlStoreWorkerClient(), 'workerControlRecord');
       // A sealed omission reaches Core's own continuity check. Retained evidence uses
       // the injected transport cut to stop after the Workspace FULL acknowledgement.
@@ -2115,7 +2095,7 @@ describe('worker control routes', () => {
       } finally {
         cut.mockRestore();
       }
-      expect(fingerprints()).toEqual(before);
+      expect(await fingerprints()).toEqual(before);
       const rows = readWorkObservations(workspace, lineage);
       if (kind !== 'omission') {
         expect(
@@ -2139,7 +2119,7 @@ describe('worker control routes', () => {
       expect(
         readWorkObservationTurnBinding(workspace, lineage).turn.observationCutoff
       ).toMatchObject({ workerSequence: kind === 'omission' ? 1 : retained.sequence + 1 });
-      expect(fingerprints()).toEqual(before);
+      expect(await fingerprints()).toEqual(before);
       await shutdownControlStoreWorkerClient();
       const reopened = await reopenRouteNanoHost(coreDb);
       const rebuiltGateway = createDefaultWorkerControlGateway(
@@ -2148,13 +2128,12 @@ describe('worker control routes', () => {
         reopened,
         lostNotice
       );
+      await rebuiltGateway.waitForRestore();
       registerDurableWorkerControlSession(rebuiltGateway, environmentPackage, binding);
       app = createApp({ coreDb, mode: 'server', store, workerControlGateway: rebuiltGateway });
       const rejectedEvidence = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, lineage.workspaceId)
-        );
-      const beforeRejected = rejectedEvidence();
+        readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [lineage.workspaceId]);
+      const beforeRejected = await rejectedEvidence();
 
       const shifted = await append({ ...retained, sequence: openPosition });
       expect(shifted.status).toBe(409);
@@ -2162,7 +2141,7 @@ describe('worker control routes', () => {
         code:
           kind === 'omission' ? 'observation_limit_reached' : 'worker_control_sequence_conflict',
       });
-      expect(fingerprints()).toEqual(before);
+      expect(await fingerprints()).toEqual(before);
       expect(readWorkObservations(workspace, lineage)).toEqual(rows);
 
       expect(
@@ -2181,17 +2160,17 @@ describe('worker control routes', () => {
         accepted: kind !== 'omission',
         nextExpectedSequence: retained.sequence + 1,
       });
-      const after = fingerprints();
-      expect(after.map((row) => (row as { sequence: number }).sequence)).toEqual(
+      const after = await fingerprints();
+      expect(after.map((row) => row.sequence)).toEqual(
         Array.from({ length: retained.sequence + 1 }, (_, sequence) => sequence)
       );
       const shiftedAfterCommit = await append({ ...retained, sequence: retained.sequence + 2 });
       expect(shiftedAfterCommit.status).toBe(409);
-      expect(fingerprints()).toEqual(after);
+      expect(await fingerprints()).toEqual(after);
       expect(await (await append(retained)).json()).toEqual(originalAck);
-      expect(fingerprints()).toEqual(after);
+      expect(await fingerprints()).toEqual(after);
       expect(readWorkObservations(workspace, lineage)).toEqual(rows);
-      expect(rejectedEvidence()).toEqual(beforeRejected);
+      expect(await rejectedEvidence()).toEqual(beforeRejected);
     }
   );
 
@@ -2221,7 +2200,7 @@ describe('worker control routes', () => {
       lineage,
       'ordinary_event_annotation'
     );
-    const gateway = durableWorkerControlGateway(coreDb);
+    const gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(gateway, environmentPackage, binding);
     const app = createApp({
       coreDb,
@@ -2257,47 +2236,50 @@ describe('worker control routes', () => {
       nextExpectedSequence: 2,
       diagnostics: [],
     });
-    const readReceipt = () =>
-      workerControlJournal(coreDb)
-        .prepare(
-          "SELECT accepted_at AS acceptedAt, record_json AS recordJson FROM worker_control_records WHERE package_snapshot_id = ? AND operation = 'event_append' AND record_key = '1'"
-        )
-        .get(lineage.packageSnapshotId) as { acceptedAt: string; recordJson: string };
+    const readReceipt = async () => {
+      const row = await readAdmittedWorkerControlReceipt(coreDb, {
+        packageSnapshotId: lineage.packageSnapshotId,
+        operation: 'event_append',
+        recordKey: '1',
+      });
+      if (!row) throw new Error('Missing retained event_append receipt.');
+      return row;
+    };
     const fingerprints = () =>
-      workerControlJournal(coreDb)
-        .prepare(
-          "SELECT sequence, fingerprint FROM worker_control_sequence_fingerprints WHERE package_snapshot_id = ? AND operation = 'event_append' ORDER BY sequence"
-        )
-        .all(lineage.packageSnapshotId);
-    const accepted = readReceipt();
+      readAdmittedWorkerControlFingerprints(coreDb, {
+        packageSnapshotId: lineage.packageSnapshotId,
+        operation: 'event_append',
+      });
+    const accepted = await readReceipt();
     expect(JSON.parse(accepted.recordJson)).toEqual(record);
-    const originalFingerprints = fingerprints();
+    const originalFingerprints = await fingerprints();
     expect(originalFingerprints).toEqual([{ sequence: 1, fingerprint: canonicalJsonText(record) }]);
     expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.events).toEqual([record]);
     const liveBefore = gateway.getSessionSnapshot(lineage.packageSnapshotId)?.events;
     const setReceipt = (value: unknown) =>
-      workerControlJournal(coreDb)
-        .prepare(
-          "UPDATE worker_control_records SET record_json = ? WHERE package_snapshot_id = ? AND operation = 'event_append' AND record_key = '1'"
-        )
-        .run(JSON.stringify(value), lineage.packageSnapshotId);
+      mutateWorkerControlJournal(
+        coreDb,
+        "UPDATE worker_control_records SET record_json = ? WHERE package_snapshot_id = ? AND operation = 'event_append' AND record_key = '1'",
+        JSON.stringify(value),
+        lineage.packageSnapshotId
+      );
     // Valid public publication precedes this retained-reader fault; known core, time and fingerprint stay original.
     const annotated = {
       ...JSON.parse(accepted.recordJson),
       futureNote: 'inert descriptive annotation',
     };
-    setReceipt(annotated);
-    const retainedBefore = readReceipt();
+    await setReceipt(annotated);
+    const retainedBefore = await readReceipt();
     const replay = await send();
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual(original);
     // Contract Evolution / Worker Control Descriptive Readers: no rewrite, new timestamp or live event on replay.
-    expect(readReceipt()).toEqual(retainedBefore);
+    expect(await readReceipt()).toEqual(retainedBefore);
     expect(retainedBefore).toEqual({
       acceptedAt: accepted.acceptedAt,
       recordJson: JSON.stringify(annotated),
     });
-    expect(fingerprints()).toEqual(originalFingerprints);
+    expect(await fingerprints()).toEqual(originalFingerprints);
     expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.events).toEqual(liveBefore);
     const changed = await send({
       ...record,
@@ -2319,12 +2301,12 @@ describe('worker control routes', () => {
       { ...annotated, requiredFeatures: ['unsupported.required'] },
       { ...annotated, event: { type: 'future.authority', data: {} } },
     ]) {
-      setReceipt(invalid);
-      const invalidBefore = readReceipt();
+      await setReceipt(invalid);
+      const invalidBefore = await readReceipt();
       const refused = await send();
       expect(refused.status).toBeGreaterThanOrEqual(400);
-      expect(readReceipt()).toEqual(invalidBefore);
-      expect(fingerprints()).toEqual(originalFingerprints);
+      expect(await readReceipt()).toEqual(invalidBefore);
+      expect(await fingerprints()).toEqual(originalFingerprints);
       expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.events).toEqual(liveBefore);
     }
   });
@@ -2332,7 +2314,6 @@ describe('worker control routes', () => {
   it('never persists worker bearer tokens in sequenced control state', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-control-token-redaction-'));
     const coreDb = openCoreDb(dataRoot);
-    const token = ['o', 'kw_sequence_fingerprint_secret'].join('');
 
     try {
       applyMigrations(coreDb);
@@ -2346,24 +2327,19 @@ describe('worker control routes', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         ownerUserId: LOCAL_USER_ID,
       });
-      await openAdmittedTestNanoHost(coreDb);
-      const gateway = new WorkerControlGateway({
-        acceptedRecordRecorder: {
-          record: async (input) =>
-            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-              writeWorkerControlAcceptedRecord({ sqlite }, input)
-            ),
-        },
-        createToken: () => token,
-        now: () => '2026-07-15T00:00:00.000Z',
-        sequenceRecorder: {
-          accept: async (input) =>
-            await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-              createWorkerControlSequenceRecorder({ sqlite }).accept(input)
-            ),
-        },
-      });
-      gateway.registerSession(environmentPackage);
+      const binding = await createDurableWorkerControlLease(
+        coreDb,
+        environmentPackage,
+        lineage,
+        'sequence_token_redaction'
+      );
+      const gateway = await durableWorkerControlGateway(coreDb);
+      const registration = registerDurableWorkerControlSession(
+        gateway,
+        environmentPackage,
+        binding
+      );
+      const token = registration.token;
       const app = createApp({
         coreDb,
         mode: 'server',
@@ -2433,22 +2409,7 @@ describe('worker control routes', () => {
         });
       }
 
-      const { fingerprints, records } = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-        fingerprints: sqlite
-          .prepare(
-            `SELECT operation, fingerprint
-             FROM worker_control_sequence_fingerprints
-            ORDER BY operation`
-          )
-          .all() as Array<{ fingerprint: string; operation: string }>,
-        records: sqlite
-          .prepare(
-            `SELECT operation, record_json AS recordJson
-             FROM worker_control_records
-            ORDER BY operation`
-          )
-          .all() as Array<{ operation: string; recordJson: string }>,
-      }));
+      const { fingerprints, records } = await readAdmittedWorkerControlSequencedEvidence(coreDb);
 
       expect(fingerprints.map(({ operation }) => operation)).toEqual(
         requests.map(({ operation }) => operation).sort()
@@ -2467,9 +2428,12 @@ describe('worker control routes', () => {
           expect(readFileSync(`${path}-wal`).includes(token)).toBe(false);
       }
     } finally {
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(dataRoot);
       if (coreDb.sqlite.open) {
         coreDb.sqlite.close();
       }
+      rmSync(dataRoot, { recursive: true, force: true });
     }
   });
 
@@ -2535,7 +2499,7 @@ describe('worker control routes', () => {
         lineage,
         'rejected_records'
       );
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       const registration = registerDurableWorkerControlSession(
         gateway,
         environmentPackage,
@@ -2548,17 +2512,14 @@ describe('worker control routes', () => {
         workerControlGateway: gateway,
       });
       const controlWriter = getControlStoreWorkerClient();
-      const resumeNativeWrites = await controlWriter.pauseForDataRootBackup(
-        `server-owner:${serverStoragePath(coreDb.dataRoot, 'nanohost')}`
-      );
       const evidenceStarted = Promise.withResolvers<void>();
+      const releaseEvidence = Promise.withResolvers<void>();
       const writeEvidence = controlWriter.workerControlEvidence.bind(controlWriter);
       const evidenceProducer = vi
         .spyOn(controlWriter, 'workerControlEvidence')
         .mockImplementation((...args) => {
-          const pending = writeEvidence(...args);
           evidenceStarted.resolve();
-          return pending;
+          return releaseEvidence.promise.then(() => writeEvidence(...args));
         });
       let responseSettled = false;
       const responsePromise = app
@@ -2588,41 +2549,23 @@ describe('worker control routes', () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(responseSettled).toBe(false);
         expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, lineage.workspaceId)
-          )
+          await readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [
+            lineage.workspaceId,
+          ])
         ).toEqual([]);
       } finally {
-        resumeNativeWrites();
+        releaseEvidence.resolve();
         evidenceProducer.mockRestore();
       }
       const response = await responsePromise;
       const body = (await response.json()) as { code: string; message: string };
-      const rejectedEvidence = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, lineage.workspaceId)
+      const rejectedEvidence = await readAdmittedNanoHostNamed(
+        coreDb,
+        'nanohost.rejected-evidence',
+        [lineage.workspaceId]
       );
-      const rejectedRow = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite
-          .prepare(
-            `
-          SELECT route, operation, error_code AS errorCode, http_status AS httpStatus, thread_id AS threadId
-          FROM worker_control_rejected_evidence
-          WHERE launch_id = ?
-          `
-          )
-          .get(lineage.launchId)
-      ) as
-        | {
-            errorCode: string;
-            httpStatus: number;
-            operation: string;
-            route: string;
-            threadId: string;
-          }
-        | undefined;
-      const acceptedCount = workerControlJournal(coreDb)
-        .prepare('SELECT COUNT(*) AS count FROM worker_control_records')
-        .get() as { count: number };
+      const rejectedRow = await readAdmittedRejectedEvidenceByLaunch(coreDb, lineage.launchId);
+      const acceptedCount = await readAdmittedWorkerControlRecordCount(coreDb);
 
       expect(response.status).toBe(403);
       expect(body.code).toBe('worker_control_lineage_mismatch');
@@ -2721,14 +2664,9 @@ describe('worker control routes', () => {
           status: 413,
         },
       ];
-      const quarantineCount = () =>
-        (
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare('SELECT COUNT(*) AS count FROM worker_control_rejected_evidence').get()
-          ) as { count: number }
-        ).count;
+      const quarantineCount = () => readAdmittedRejectedEvidenceCount(coreDb);
       for (const request of requests) {
-        const before = quarantineCount();
+        const before = await quarantineCount();
         const refused = await app.request('/api/worker-control/events/append', {
           body: JSON.stringify(request.body),
           headers: {
@@ -2740,17 +2678,11 @@ describe('worker control routes', () => {
         expect.soft(refused.status, request.name).toBe(request.status);
         // Worker Control Verification: parsed bytes cannot supply authenticated
         // lineage. The earlier admitted inner-lineage rejection remains retained.
-        expect.soft(quarantineCount(), request.name).toBe(before);
+        expect.soft(await quarantineCount(), request.name).toBe(before);
       }
-      const evidence = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite.prepare('SELECT * FROM worker_control_rejected_evidence').all()
-      );
+      const evidence = await readAdmittedAllRejectedEvidenceRows(coreDb);
       expect(JSON.stringify(evidence).includes(registration.token)).toBe(false);
-      expect(
-        workerControlJournal(coreDb)
-          .prepare('SELECT COUNT(*) AS count FROM worker_control_records')
-          .get()
-      ).toEqual({ count: 0 });
+      expect(await readAdmittedWorkerControlRecordCount(coreDb)).toEqual({ count: 0 });
     } finally {
       await shutdownControlStoreWorkerClient();
       closeWorkspaceProductReadHandles(coreDb.dataRoot);
@@ -2820,7 +2752,7 @@ describe('worker control routes', () => {
     );
     const attemptId = testEntityId('attempt', 'lease_default_binding');
     const storage = await admittedRouteNanoHost(coreDb);
-    const gateway = durableWorkerControlGateway(coreDb);
+    const gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(gateway, environmentPackage, binding);
     const app = createApp({
       coreDb,
@@ -2840,12 +2772,15 @@ describe('worker control routes', () => {
       )?.phase
     );
     expect(
-      requireNanoHostExecutionAttempt(coreDb, testEntityId('attempt', 'lease_default_binding'))
+      await requireNanoHostExecutionAttempt(
+        coreDb,
+        testEntityId('attempt', 'lease_default_binding')
+      )
     ).toMatchObject({
       lastAcceptedHeartbeatAt: expect.any(String),
       lastWorkerSequence: 1,
     });
-    const heartbeatBaseline = requireNanoHostExecutionAttempt(
+    const heartbeatBaseline = await requireNanoHostExecutionAttempt(
       coreDb,
       testEntityId('attempt', 'lease_default_binding')
     );
@@ -2859,7 +2794,18 @@ describe('worker control routes', () => {
         },
         method: 'POST',
       });
-    const ownerCall = vi.spyOn(storage.value.owner, 'workerControlHeartbeat');
+    const originalHeartbeat = storage.value.owner.workerControlHeartbeat.bind(storage.value.owner);
+    const ownerCall = vi
+      .spyOn(storage.value.owner, 'workerControlHeartbeat')
+      .mockImplementation((input) =>
+        originalHeartbeat({
+          ...input,
+          payload: {
+            ...input.payload,
+            acceptedAt: input.payload.acceptedAt ?? new Date().toISOString(),
+          },
+        })
+      );
     onTestFinished(() => ownerCall.mockRestore());
     await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec(`
@@ -2874,17 +2820,15 @@ describe('worker control routes', () => {
     await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec('DROP TRIGGER reject_second_heartbeat_acceptance')
     );
-    const failedSequence = workerControlJournal(coreDb)
-      .prepare(
-        "SELECT COUNT(*) AS count FROM worker_control_sequence_fingerprints WHERE operation = 'heartbeat' AND sequence = ?"
-      )
-      .get(2) as { count: number };
-    const failedRecord = workerControlJournal(coreDb)
-      .prepare(
-        "SELECT COUNT(*) AS count FROM worker_control_records WHERE operation = 'heartbeat' AND record_key = ?"
-      )
-      .get('2') as { count: number };
-    const leaseAfterFailure = requireNanoHostExecutionAttempt(
+    const failedSequence = await readAdmittedWorkerControlFingerprintCount(coreDb, {
+      operation: 'heartbeat',
+      sequence: 2,
+    });
+    const failedRecord = await readAdmittedWorkerControlRecordCount(coreDb, {
+      operation: 'heartbeat',
+      recordKey: '2',
+    });
+    const leaseAfterFailure = await requireNanoHostExecutionAttempt(
       coreDb,
       testEntityId('attempt', 'lease_default_binding')
     );
@@ -2913,7 +2857,7 @@ describe('worker control routes', () => {
     expect.soft(await staleSequenceResponse.json()).toMatchObject({
       code: 'worker_control_sequence_stale',
     });
-    const advanced = requireNanoHostExecutionAttempt(coreDb, attemptId);
+    const advanced = await requireNanoHostExecutionAttempt(coreDb, attemptId);
     expect(advanced.lastWorkerSequence).toBe(3);
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -2963,7 +2907,7 @@ describe('worker control routes', () => {
         ownerUserId: LOCAL_USER_ID,
       });
       await admittedRouteNanoHost(coreDb);
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       const registration = registerDurableWorkerControlSession(
         gateway,
         environmentPackage,
@@ -3012,7 +2956,7 @@ describe('worker control routes', () => {
       lineage,
       'database_failure'
     );
-    const gateway = durableWorkerControlGateway(coreDb);
+    const gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(gateway, environmentPackage, binding);
     const app = createApp({
       mode: 'server',
@@ -3020,6 +2964,9 @@ describe('worker control routes', () => {
       workerControlGateway: gateway,
     });
 
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite.exec('DROP TABLE worker_control_sequence_fingerprints')
+    );
     coreDb.sqlite.close();
     const response = await app.request('/api/worker-control/heartbeat', {
       body: JSON.stringify(heartbeatEnvelope(lineage, 1, 'running')),
@@ -3175,18 +3122,18 @@ describe('worker control routes', () => {
         lineage,
         'final_status_live_race'
       );
-      const gateway = new WorkerControlGateway({
-        acceptedRecordRecorder: createWorkerControlAcceptedRecordRecorder(coreDb),
-        resolveFinalStatusTokenBinding: (input) =>
-          resolveWorkerControlFinalStatusTokenBinding(coreDb, input),
-        runFinalStatusTransaction: (operation) => {
+      const storage = await admittedRouteNanoHost(coreDb);
+      const originalFinal = storage.value.owner.workerControlFinalStatus.bind(storage.value.owner);
+      const finalStatusOwner = vi
+        .spyOn(storage.value.owner, 'workerControlFinalStatus')
+        .mockImplementation((input) => {
           coreDb.sqlite
             .prepare('UPDATE scheduler_execution_attempts SET binding_ref = ? WHERE attempt_id = ?')
             .run('revoked-binding', testEntityId('attempt', 'lease_final_status_live_race'));
-          return coreDb.sqlite.transaction(operation)();
-        },
-        sequenceRecorder: createWorkerControlSequenceRecorder(coreDb),
-      });
+          return originalFinal(input);
+        });
+      onTestFinished(() => finalStatusOwner.mockRestore());
+      const gateway = await durableWorkerControlGateway(coreDb);
       registerDurableWorkerControlSession(gateway, environmentPackage, binding);
       const app = createApp({
         coreDb,
@@ -3208,20 +3155,14 @@ describe('worker control routes', () => {
         },
         method: 'POST',
       });
-      const acceptedRecordCount = workerControlJournal(coreDb)
-        .prepare(
-          `SELECT COUNT(*) AS count
-             FROM worker_control_records
-            WHERE turn_id = ? AND operation IN ('event_append', 'final_status')`
-        )
-        .get(lineage.turnId) as { count: number };
-      const fingerprintCount = workerControlJournal(coreDb)
-        .prepare(
-          `SELECT COUNT(*) AS count
-             FROM worker_control_sequence_fingerprints
-            WHERE turn_id = ? AND operation IN ('event_append', 'final_status')`
-        )
-        .get(lineage.turnId) as { count: number };
+      const acceptedRecordCount = await readAdmittedWorkerControlRecordCount(coreDb, {
+        turnId: lineage.turnId,
+        operations: ['event_append', 'final_status'],
+      });
+      const fingerprintCount = await readAdmittedWorkerControlFingerprintCount(coreDb, {
+        turnId: lineage.turnId,
+        operations: ['event_append', 'final_status'],
+      });
 
       expect(response.status).toBe(401);
       expect.soft(acceptedRecordCount.count).toBe(0);
@@ -3288,7 +3229,7 @@ describe('worker control routes', () => {
         }
         return originalFinal(input);
       });
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       registerDurableWorkerControlSession(gateway, environmentPackage, binding);
       const app = createApp({
         coreDb,
@@ -3315,20 +3256,14 @@ describe('worker control routes', () => {
       // Cleanup is a settled replay precondition; deadline expiry remains the synchronous transaction-entry fault.
       await markWorkerControlBackendSessionCleaned(coreDb, backendLeaseId);
       const replay = await app.request('/api/worker-control/final-status', request);
-      const acceptedRecordCount = workerControlJournal(coreDb)
-        .prepare(
-          `SELECT COUNT(*) AS count
-             FROM worker_control_records
-            WHERE turn_id = ? AND operation IN ('event_append', 'final_status')`
-        )
-        .get(lineage.turnId) as { count: number };
-      const fingerprintCount = workerControlJournal(coreDb)
-        .prepare(
-          `SELECT COUNT(*) AS count
-             FROM worker_control_sequence_fingerprints
-            WHERE turn_id = ? AND operation IN ('event_append', 'final_status')`
-        )
-        .get(lineage.turnId) as { count: number };
+      const acceptedRecordCount = await readAdmittedWorkerControlRecordCount(coreDb, {
+        turnId: lineage.turnId,
+        operations: ['event_append', 'final_status'],
+      });
+      const fingerprintCount = await readAdmittedWorkerControlFingerprintCount(coreDb, {
+        turnId: lineage.turnId,
+        operations: ['event_append', 'final_status'],
+      });
 
       expect(accepted.status).toBe(200);
       expect(replay.status).toBe(403);
@@ -3372,7 +3307,7 @@ describe('worker control routes', () => {
         lineage,
         'final_status_replay'
       );
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       const app = createApp({
         coreDb,
         mode: 'server',
@@ -3405,7 +3340,7 @@ describe('worker control routes', () => {
         headers: { authorization, 'content-type': 'application/json' },
         method: 'POST',
       });
-      const restartedGateway = durableWorkerControlGateway(coreDb);
+      const restartedGateway = await durableWorkerControlGateway(coreDb);
       const restartedApp = createApp({
         coreDb,
         mode: 'server',
@@ -3438,24 +3373,8 @@ describe('worker control routes', () => {
         headers: { authorization, 'content-type': 'application/json' },
         method: 'POST',
       });
-      const acceptedRecords = workerControlJournal(coreDb)
-        .prepare(
-          `SELECT operation, COUNT(*) AS count
-             FROM worker_control_records
-            WHERE turn_id = ? AND operation IN ('event_append', 'final_status')
-            GROUP BY operation
-            ORDER BY operation`
-        )
-        .all(lineage.turnId);
-      const acceptedFingerprints = workerControlJournal(coreDb)
-        .prepare(
-          `SELECT operation, COUNT(*) AS count
-             FROM worker_control_sequence_fingerprints
-            WHERE turn_id = ? AND operation IN ('event_append', 'final_status')
-            GROUP BY operation
-            ORDER BY operation`
-        )
-        .all(lineage.turnId);
+      const { records: acceptedRecords, fingerprints: acceptedFingerprints } =
+        await readAdmittedWorkerControlTurnOperationCounts(coreDb, lineage.turnId);
 
       expect.soft(sameProcessReplay.status).toBe(200);
       expect.soft(restartedReplay.status).toBe(200);
@@ -3581,7 +3500,7 @@ describe('worker control routes', () => {
         ownerUserId: LOCAL_USER_ID,
       });
       await admittedRouteNanoHost(coreDb);
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       createSchedulerAdmissionEntry(coreDb, {
         backendId: 'nanohost',
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
@@ -3651,11 +3570,10 @@ describe('worker control routes', () => {
       });
 
       expect(res.status).toBe(200);
-      const durableAck = workerControlJournal(coreDb)
-        .prepare(
-          "SELECT record_json AS recordJson FROM worker_control_records WHERE turn_id = ? AND operation = 'supply_refresh_ack'"
-        )
-        .get(lineage.turnId) as { recordJson: string };
+      const durableAck = (await readAdmittedWorkerControlTurnRecord(coreDb, {
+        turnId: lineage.turnId,
+        operation: 'supply_refresh_ack',
+      }))!;
       expect(JSON.parse(durableAck.recordJson)).toMatchObject({
         refreshId: 'refresh_safe_1',
         status: 'applied',
@@ -3851,7 +3769,7 @@ describe('worker control routes', () => {
         fixture.lineage,
         'artifact_notice_carriage'
       );
-      const gateway = durableWorkerControlGateway(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       const registration = registerDurableWorkerControlSession(
         gateway,
         fixture.environmentPackage,
@@ -3885,19 +3803,18 @@ describe('worker control routes', () => {
         .soft(gateway.getSessionSnapshot(fixture.lineage.packageSnapshotId)?.artifacts)
         .toEqual([expect.objectContaining(artifact)]);
       const records = () =>
-        workerControlJournal(coreDb)
-          .prepare(
-            "SELECT record_json AS recordJson FROM worker_control_records WHERE operation='artifact_notice' AND package_snapshot_id=?"
-          )
-          .all(fixture.lineage.packageSnapshotId) as { recordJson: string }[];
-      const acceptedRows = records();
+        readAdmittedWorkerControlPackageRecords(coreDb, {
+          packageSnapshotId: fixture.lineage.packageSnapshotId,
+          operation: 'artifact_notice',
+        });
+      const acceptedRows = await records();
       expect(acceptedRows).toHaveLength(1);
       expect.soft(JSON.parse(acceptedRows[0]!.recordJson)).toMatchObject(artifact);
 
       closeWorkspaceProductReadHandles(dataRoot);
       coreDb.sqlite.close();
       coreDb = openCoreDb(dataRoot);
-      const restartedGateway = durableWorkerControlGateway(coreDb);
+      const restartedGateway = await durableWorkerControlGateway(coreDb);
       app = createApp({
         coreDb,
         mode: 'server',
@@ -3923,7 +3840,7 @@ describe('worker control routes', () => {
           .soft(result)
           .toMatchObject({ status: 409, code: 'worker_control_sequence_conflict' });
       }
-      expect(records()).toEqual(acceptedRows);
+      expect(await records()).toEqual(acceptedRows);
       expect(
         restartedGateway.getSessionSnapshot(fixture.lineage.packageSnapshotId)?.artifacts
       ).toHaveLength(1);
@@ -3975,9 +3892,25 @@ describe('worker control routes', () => {
         const committedLease = () =>
           readCommittedNative((sqlite) => readNanoHostRecoveryLease(sqlite, original).attempt);
         const storage = await admittedRouteNanoHost(coreDb);
-        const ownerCall = vi.spyOn(storage.value.owner, 'workerControlHeartbeat');
+        const originalHeartbeat = storage.value.owner.workerControlHeartbeat.bind(
+          storage.value.owner
+        );
+        let faultAcceptedAt: string | undefined;
+        let injectFaultAcceptedAt = false;
+        const ownerCall = vi
+          .spyOn(storage.value.owner, 'workerControlHeartbeat')
+          .mockImplementation((input) => {
+            const acceptedAt = injectFaultAcceptedAt
+              ? faultAcceptedAt!
+              : (input.payload.acceptedAt ?? new Date().toISOString());
+            injectFaultAcceptedAt = false;
+            return originalHeartbeat({
+              ...input,
+              payload: { ...input.payload, acceptedAt },
+            });
+          });
         // The submitted lease already holds its launched Native anchor with the Workspace handoff complete.
-        let gateway = durableWorkerControlGateway(coreDb);
+        let gateway = await durableWorkerControlGateway(coreDb);
         const registration = registerDurableWorkerControlSession(
           gateway,
           environmentPackage,
@@ -4021,15 +3954,18 @@ describe('worker control routes', () => {
             projectRecoveredTurn: vi.fn(),
           });
           expect(restoreBackendSession).toHaveBeenCalledOnce();
-          expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
+          expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toMatchObject({
             phase: 'open',
             recoveryState: 'awaiting-reconnect',
             recoveryDeadline: expect.any(String),
           });
-          gateway = durableWorkerControlGateway(coreDb);
+          gateway = await durableWorkerControlGateway(coreDb);
           registerDurableWorkerControlSession(gateway, environmentPackage, binding);
         }
-        const before = requireNanoHostExecutionAttempt(coreDb, attemptId);
+        const before = await requireNanoHostExecutionAttempt(coreDb, attemptId);
+        faultAcceptedAt = new Date(
+          Date.parse(before.lastAcceptedHeartbeatAt!) + 1_000
+        ).toISOString();
         // Both proofs hash their decoded bytes; the route digest is hex and the process digest is base64url.
         expect(before.workerControlTokenHash).toBe(
           createHash('sha256').update(Buffer.from(registration.token, 'base64url')).digest('hex')
@@ -4057,11 +3993,14 @@ describe('worker control routes', () => {
           ...heartbeatEnvelope(lineage, 2, 'running', 'After the fault.'),
           ...(kind === 'reconnect' ? { reconnectKey } : {}),
         };
+        injectFaultAcceptedAt = true;
         await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.exec(`
           CREATE TRIGGER reject_native_heartbeat_acceptance
           BEFORE UPDATE OF worker_recovery_json ON worker_backend_sessions
-          WHEN NEW.attempt_id = '${attemptId}' AND json_extract(NEW.worker_recovery_json, '$.lastWorkerSequence') = 2
+          WHEN NEW.attempt_id = '${attemptId}'
+            AND json_extract(NEW.worker_recovery_json, '$.lastWorkerSequence') = 2
+            AND json_extract(NEW.worker_recovery_json, '$.lastAcceptedHeartbeatAt') = '${faultAcceptedAt}'
           BEGIN SELECT RAISE(ABORT, 'injected native heartbeat UPDATE failure'); END
         `)
         );
@@ -4085,7 +4024,15 @@ describe('worker control routes', () => {
         await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.exec('DROP TRIGGER reject_native_heartbeat_acceptance')
         );
-
+        await vi.waitFor(
+          async () => {
+            const recovered = await storage.value.owner.readSnapshot('nanohost.backend-session', {
+              attemptId,
+            });
+            expect(recovered.state).toBe('ready');
+          },
+          { interval: 10, timeout: 10_000 }
+        );
         armHeartbeatNativeCommit(gate, 1);
         await expect(gateway.recordHeartbeat(request)).rejects.toMatchObject({
           code: 'worker_observation_storage_unavailable',
@@ -4108,7 +4055,7 @@ describe('worker control routes', () => {
         // Rejoin both existing owners; a gateway cannot publish through a poisoned generation.
         const previousGateway = gateway;
         await reopenRouteNanoHost(coreDb);
-        gateway = durableWorkerControlGateway(coreDb);
+        gateway = await durableWorkerControlGateway(coreDb);
         const reopenedMemory = gateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat;
         expect(reopenedMemory).toBeNull();
         armHeartbeatNativeCommit(gate, 2);
@@ -4141,7 +4088,7 @@ describe('worker control routes', () => {
           ack: { schemaVersion: 2, accepted: true, nextExpectedSequence: 3, diagnostics: [] },
         });
         expect(fingerprints()).toHaveLength(fingerprintsBefore.length + 1);
-        const accepted = requireNanoHostExecutionAttempt(coreDb, attemptId);
+        const accepted = await requireNanoHostExecutionAttempt(coreDb, attemptId);
         expect(accepted).toMatchObject({
           phase: 'open',
           lastWorkerSequence: 2,
@@ -4195,7 +4142,8 @@ describe('worker control routes', () => {
         'heartbeat_native_authority'
       );
       const attemptId = testEntityId('attempt', 'lease_heartbeat_native_authority');
-      const gateway = durableWorkerControlGateway(coreDb);
+      const storage = await admittedRouteNanoHost(coreDb);
+      const gateway = await durableWorkerControlGateway(coreDb);
       const registration = registerDurableWorkerControlSession(
         gateway,
         environmentPackage,
@@ -4203,16 +4151,14 @@ describe('worker control routes', () => {
       );
       const authorization = `Bearer ${registration.token}`;
       await gateway.recordHeartbeat({ authorization, ...heartbeatEnvelope(lineage, 1, 'running') });
-      const before = requireNanoHostExecutionAttempt(coreDb, attemptId);
+      const before = await requireNanoHostExecutionAttempt(coreDb, attemptId);
       const memoryBefore = gateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat;
       const fingerprints = () =>
-        workerControlJournal(coreDb)
-          .prepare(
-            `SELECT sequence, fingerprint FROM worker_control_sequence_fingerprints
-         WHERE package_snapshot_id = ? AND operation = 'heartbeat' ORDER BY sequence`
-          )
-          .all(lineage.packageSnapshotId);
-      const fingerprintsBefore = fingerprints();
+        readAdmittedWorkerControlFingerprints(coreDb, {
+          packageSnapshotId: lineage.packageSnapshotId,
+          operation: 'heartbeat',
+        });
+      const fingerprintsBefore = await fingerprints();
       coreDb.sqlite.pragma('query_only = ON');
       expect(coreDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
       armHeartbeatNativeCommit(gate, 2);
@@ -4222,16 +4168,18 @@ describe('worker control routes', () => {
       );
       await waitForHeartbeatNativeObservation(() => Atomics.load(gate, 1) === 1);
       // Main still sees open authority while the earlier native revocation waits before COMMIT.
-      expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(before);
-      const client = getControlStoreWorkerClient();
-      const pause = client.pauseForDataRootBackup.bind(client);
-      const enteringCoreHold = Promise.withResolvers<void>();
-      const coreKey = `core:${serverStoragePath(dataRoot, 'control-kernel')}`;
-      using _hold = vi.spyOn(client, 'pauseForDataRootBackup').mockImplementation((database) => {
-        const waiting = pause(database);
-        if (database === coreKey) enteringCoreHold.resolve();
-        return waiting;
-      });
+      expect(await requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(before);
+      const heartbeatReachedWriter = Promise.withResolvers<void>();
+      const originalHeartbeat = storage.value.owner.workerControlHeartbeat.bind(
+        storage.value.owner
+      );
+      const heartbeatOwner = vi
+        .spyOn(storage.value.owner, 'workerControlHeartbeat')
+        .mockImplementation((input) => {
+          heartbeatReachedWriter.resolve();
+          return originalHeartbeat(input);
+        });
+      onTestFinished(() => heartbeatOwner.mockRestore());
       let settled = false;
       const heartbeat = Promise.resolve()
         .then(() =>
@@ -4250,11 +4198,8 @@ describe('worker control routes', () => {
             return { error };
           }
         );
-      const waiting = await Promise.race([
-        enteringCoreHold.promise.then(() => true),
-        heartbeat.then(() => false),
-      ]);
-      expect(waiting).toBe(true);
+      await heartbeatReachedWriter.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(settled).toBe(false);
       expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat).toEqual(
         memoryBefore
@@ -4267,22 +4212,18 @@ describe('worker control routes', () => {
       expect(await heartbeat).toMatchObject({
         error: { code: 'worker_control_lease_not_live', status: 403 },
       });
-      const revoked = requireNanoHostExecutionAttempt(coreDb, attemptId);
+      const revoked = await requireNanoHostExecutionAttempt(coreDb, attemptId);
       expect(revoked).toMatchObject({
         phase: 'closing',
         lastWorkerSequence: before.lastWorkerSequence,
         lastAcceptedHeartbeatAt: before.lastAcceptedHeartbeatAt,
         heartbeatDeadline: before.heartbeatDeadline,
       });
-      expect(fingerprints()).toEqual(fingerprintsBefore);
+      expect(await fingerprints()).toEqual(fingerprintsBefore);
       expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat).toEqual(
         memoryBefore
       );
-      expect(
-        workerControlJournal(coreDb)
-          .prepare("SELECT record_json FROM worker_control_records WHERE operation = 'heartbeat'")
-          .all()
-      ).toEqual([]);
+      expect(await readAdmittedWorkerControlOperationRecordJsons(coreDb, 'heartbeat')).toEqual([]);
     } finally {
       releaseHeartbeatNativeCommit(gate);
       await shutdownControlStoreWorkerClient();
@@ -4349,7 +4290,7 @@ describe('worker control routes', () => {
         ownerUserId: LOCAL_USER_ID,
       });
       await admittedRouteNanoHost(coreDb);
-      const firstGateway = durableWorkerControlGateway(coreDb);
+      const firstGateway = await durableWorkerControlGateway(coreDb);
       createSchedulerAdmissionEntry(coreDb, {
         backendId: 'nanohost',
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
@@ -4408,7 +4349,7 @@ describe('worker control routes', () => {
 
       const absoluteDeadline = absoluteAttemptDeadline(coreDb, lineage.turnId);
       const attemptId = testEntityId('attempt', 'lease_rebuild');
-      const beforeHeartbeat = requireNanoHostExecutionAttempt(coreDb, attemptId);
+      const beforeHeartbeat = await requireNanoHostExecutionAttempt(coreDb, attemptId);
       coreDb.sqlite.pragma('query_only = ON');
       expect(coreDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
       const firstHeartbeatResponse = await firstApp.request('/api/worker-control/heartbeat', {
@@ -4420,7 +4361,7 @@ describe('worker control routes', () => {
         method: 'POST',
       });
       const firstHeartbeatBody = await firstHeartbeatResponse.json();
-      const acceptedAttempt = requireNanoHostExecutionAttempt(coreDb, attemptId);
+      const acceptedAttempt = await requireNanoHostExecutionAttempt(coreDb, attemptId);
       expect(firstHeartbeatResponse.status).toBe(200);
       expect.soft(firstHeartbeatBody).toEqual({
         schemaVersion: 2,
@@ -4435,10 +4376,8 @@ describe('worker control routes', () => {
       );
       expect(acceptedAttempt.heartbeatDeadline).not.toBe(beforeHeartbeat.heartbeatDeadline);
       const heartbeatRows = () =>
-        workerControlJournal(coreDb)
-          .prepare("SELECT record_json FROM worker_control_records WHERE operation = 'heartbeat'")
-          .all();
-      expect.soft(heartbeatRows()).toEqual([]);
+        readAdmittedWorkerControlOperationRecordJsons(coreDb, 'heartbeat');
+      expect.soft(await heartbeatRows()).toEqual([]);
       coreDb.sqlite.pragma('query_only = OFF');
       await firstApp.request('/api/worker-control/events/append', {
         body: JSON.stringify({
@@ -4476,7 +4415,7 @@ describe('worker control routes', () => {
       await reopenRouteNanoHost(coreDb);
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date(Date.parse(acceptedAttempt.lastAcceptedHeartbeatAt!) + 1_000));
-      const rebuiltGateway = durableWorkerControlGateway(coreDb);
+      const rebuiltGateway = await durableWorkerControlGateway(coreDb);
       expect
         .soft(rebuiltGateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat)
         .toBeNull();
@@ -4498,7 +4437,7 @@ describe('worker control routes', () => {
         method: 'POST',
       });
       const snapshot = rebuiltGateway.getSessionSnapshot(lineage.packageSnapshotId);
-      const leaseAfterRetry = requireNanoHostExecutionAttempt(
+      const leaseAfterRetry = await requireNanoHostExecutionAttempt(
         coreDb,
         testEntityId('attempt', 'lease_rebuild')
       );
@@ -4511,7 +4450,7 @@ describe('worker control routes', () => {
         heartbeatDeadline: acceptedAttempt.heartbeatDeadline,
         lastWorkerSequence: acceptedAttempt.lastWorkerSequence,
       });
-      expect.soft(heartbeatRows()).toEqual([]);
+      expect.soft(await heartbeatRows()).toEqual([]);
       const conflict = await restartedApp.request('/api/worker-control/heartbeat', {
         body: JSON.stringify(heartbeatEnvelope(lineage, 1, 'running', 'Changed heartbeat.')),
         headers: { authorization, 'content-type': 'application/json' },
