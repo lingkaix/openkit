@@ -518,11 +518,12 @@ export function prepareControlMaterialCommand(
       );
     try {
       texts.push(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
-    } catch {
+    } catch (cause) {
       throw new OperationError(
         'invalid_request',
         'Material binary content is not complete UTF-8.',
-        400
+        400,
+        { cause }
       );
     }
     offset += span.byteLength;
@@ -781,10 +782,13 @@ export function applyControlMaterialCommand(
       case 'create':
         try {
           getWorkspaceMaterial(db, prior.response.id);
-        } catch {
-          throw materialError(
-            'recovery_required',
-            'The Material create receipt has no matching owner.'
+        } catch (cause) {
+          throw Object.assign(
+            materialError(
+              'recovery_required',
+              'The Material create receipt has no matching owner.'
+            ),
+            { cause }
           );
         }
         return { mode: command.mode, value: { materialId: prior.response.id }, replayed: true };
@@ -797,10 +801,13 @@ export function applyControlMaterialCommand(
           );
         try {
           getWorkspaceMaterialRevision(db, command.input.materialId, prior.response.id);
-        } catch {
-          throw materialError(
-            'recovery_required',
-            'The Material save receipt has no matching revision owner.'
+        } catch (cause) {
+          throw Object.assign(
+            materialError(
+              'recovery_required',
+              'The Material save receipt has no matching revision owner.'
+            ),
+            { cause }
           );
         }
         return {
@@ -824,10 +831,13 @@ export function applyControlMaterialCommand(
           );
         try {
           getWorkspaceMaterial(db, input.materialId);
-        } catch {
-          throw materialError(
-            'recovery_required',
-            'The Material binding receipt has no matching Material owner.'
+        } catch (cause) {
+          throw Object.assign(
+            materialError(
+              'recovery_required',
+              'The Material binding receipt has no matching Material owner.'
+            ),
+            { cause }
           );
         }
         const outcome =
