@@ -10,6 +10,7 @@ import {
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { WorkspaceCaptureRecoveryRequired } from '../runtime/workspace-snapshot-chain.js';
 import { readAdmittedNanoHostNamed } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -33,7 +34,7 @@ import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { openCoreDb, workspaceDbPath } from './db.js';
 import { applyMigrations } from './migrate.js';
 
-it('an admitted capture proof survives the normal Workspace reader drain during its file lookup', async () => {
+async function admitCaptureProof() {
   const workspaceId = DEMO_WORKSPACE_ID;
   const threadId = DEMO_THREAD_ID;
   const root = mkdtempSync(join(tmpdir(), 'join-capture-close-'));
@@ -126,9 +127,16 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
   const check = () => backend.assertWorkspaceCaptureSettled(binding, 'settle', 'release');
   const before = await check();
   expect(before.has(attemptId)).toBe(false);
-  const workspaceDatabase = `workspace:${workspaceDbPath(root, workspaceId)}`;
-  // Workspace close skips the worker queue. A paused journal keeps that close in
-  // its drain so the lookup is released while close() is still unsettled.
+  return {
+    before,
+    check,
+    workspaceDatabase: `workspace:${workspaceDbPath(root, workspaceId)}`,
+    workspaceId,
+  };
+}
+
+/** Holds the capture-directory lookup inside the proof, after its first retained read. */
+function holdWorkspaceCaptureLookup() {
   let releaseLookup: (() => void) | undefined;
   let captureLookupArmed = true;
   let lookupHeld = false;
@@ -151,6 +159,23 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
     return originalLstat(...(args as Parameters<typeof originalLstat>));
   });
   syncBuiltinESMExports();
+  return {
+    lookupEntered,
+    held: () => lookupHeld,
+    release: () => releaseLookup?.(),
+    restore: () => {
+      releaseLookup?.();
+      lstatSpy.mockRestore();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+it('an in-flight Workspace close refuses a capture proof admitted during its file lookup', async () => {
+  const { before, check, workspaceDatabase, workspaceId } = await admitCaptureProof();
+  const lookup = holdWorkspaceCaptureLookup();
+  // Workspace close skips the worker queue. A paused journal keeps that close in
+  // its drain so the lookup is released while close() is still unsettled.
   const retainedDuringHold = Promise.withResolvers<string>();
   let countRetainedReads = false;
   const stopObserving = getCoreWriteTestSeams().observeCoreSnapshot((read) => {
@@ -161,7 +186,7 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
   let heldWrite: Promise<unknown> | undefined;
   try {
     const during = check();
-    await lookupEntered.promise;
+    await lookup.lookupEntered.promise;
     const client = getControlStoreWorkerClient();
     pause = getCoreWriteTestSeams().pauseWorkerAt('before-dequeue', {
       operation: 'journal',
@@ -183,7 +208,7 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
       writeHeld = true;
     });
     await vi.waitFor(() => expect(writeHeld).toBe(true), { interval: 10, timeout: 10_000 });
-    expect(lookupHeld).toBe(true);
+    expect(lookup.held()).toBe(true);
     let closeSettled = false;
     const closing = client.close(workspaceDatabase);
     void closing.then(
@@ -195,7 +220,7 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
       }
     );
     countRetainedReads = true;
-    releaseLookup?.();
+    lookup.release();
     const overlap = await Promise.race([
       retainedDuringHold.promise.then(() => ({ kind: 'read' as const })),
       closing.then(
@@ -214,14 +239,39 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
     const [proof, close] = await Promise.allSettled([during, closing]);
     await heldWrite;
     expect(close.status).toBe('fulfilled');
-    if (proof.status === 'rejected') throw proof.reason;
-    expect(proof.value).toEqual(before);
+    expect(proof.status).toBe('rejected');
+    if (proof.status !== 'rejected') return;
+    const reason = proof.reason;
+    expect(reason).toBeInstanceOf(WorkspaceCaptureRecoveryRequired);
+    expect(reason).toMatchObject({
+      message: 'Original Workspace capture proof is unavailable; recovery is required.',
+    });
+    expect(reason.cause).toBeInstanceOf(Error);
+    expect((reason.cause as Error).message).toBe(
+      'Original Workspace capture authority is unavailable.'
+    );
+    expect(await check()).toEqual(before);
   } finally {
-    releaseLookup?.();
-    lstatSpy.mockRestore();
+    lookup.restore();
     stopObserving();
     pause?.release();
     await heldWrite?.catch(() => undefined);
-    syncBuiltinESMExports();
+  }
+}, 60_000);
+
+it('a Workspace close that finishes during the capture lookup still returns the original proof', async () => {
+  const { before, check, workspaceDatabase } = await admitCaptureProof();
+  const lookup = holdWorkspaceCaptureLookup();
+  try {
+    const during = check();
+    await lookup.lookupEntered.promise;
+    expect(lookup.held()).toBe(true);
+    const closing = getControlStoreWorkerClient().close(workspaceDatabase);
+    await closing;
+    expect(lookup.held()).toBe(true);
+    lookup.release();
+    expect(await during).toEqual(before);
+  } finally {
+    lookup.restore();
   }
 }, 60_000);
