@@ -2,16 +2,13 @@ import { createRequire } from 'node:module';
 import Database from 'better-sqlite3';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
 import { createGoalTaskPolicyService } from './policy/goal-task-policy.js';
+import { CONTROL_PRODUCT_LIMITS } from './storage/control-product-limits.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import {
-  CONTROL_WORKER_LIMITS,
-  type ControlWorkerReply,
-  type ControlWorkerRequest,
-} from './storage/control-store-worker-protocol.js';
+import { CONTROL_WORKER_LIMITS } from './storage/control-store-worker-protocol.js';
 import { createCoreWriteReadWorkerState } from './storage/core-write-c2a-read-worker.js';
 import type { OpeningGeneration } from './storage/core-write-lifecycle.js';
 import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
@@ -8402,6 +8399,68 @@ const mcpNativeInterception = vi.hoisted(() => ({
   current: undefined as McpNativeInterception | undefined,
 }));
 
+/** Worker messages are core-write envelopes. The command body is `command`; the reply body is `reply`. */
+function mcpWireCommand(value: unknown):
+  | {
+      operation?: string;
+      database?: string;
+      id?: number;
+      input?: {
+        kind?: string;
+        decision?: { result?: string };
+        item?: { id?: string };
+      };
+    }
+  | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const message = value as {
+    kind?: string;
+    operation?: string;
+    database?: string;
+    id?: number;
+    input?: {
+      kind?: string;
+      decision?: { result?: string };
+      item?: { id?: string };
+    };
+    command?: {
+      operation?: string;
+      database?: string;
+      input?: {
+        kind?: string;
+        decision?: { result?: string };
+        item?: { id?: string };
+      };
+    };
+  };
+  if (message.kind !== 'core-write-command') return message;
+  return {
+    operation: message.operation ?? message.command?.operation,
+    database: message.database ?? message.command?.database,
+    id: message.id,
+    input: message.command?.input,
+  };
+}
+
+function mcpWireReply(
+  value: unknown
+): { id?: number; status?: string; operation?: string } | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const message = value as {
+    kind?: string;
+    id?: number;
+    status?: string;
+    operation?: string;
+    reply?: { status?: string; operation?: string };
+  };
+  if (message.kind !== 'core-write-reply') return message;
+  return {
+    id: message.id,
+    status: message.reply?.status,
+    operation: message.reply?.operation,
+  };
+}
+
 // Wrap the actual existing entry as control-store-worker-client.test.ts does; create no extra host.
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -8662,20 +8721,22 @@ function observeNativeMcpPhysicalCommits(workspacePath: string) {
       }
     },
     posted(value) {
-      if (!value || typeof value !== 'object') return;
-      const request = value as Extract<ControlWorkerRequest, { operation: 'capability' }>;
+      // The capability input is on the envelope command. Reading input off the
+      // envelope throws, and the entry records that as invalid-request.
+      const request = mcpWireCommand(value);
       if (
-        request.operation === 'capability' &&
+        request?.operation === 'capability' &&
         request.database === `workspace:${workspacePath}` &&
-        request.input.kind === 'admit' &&
-        request.input.decision?.result === 'allow'
+        request.input?.kind === 'admit' &&
+        request.input.decision?.result === 'allow' &&
+        typeof request.id === 'number'
       )
         permittingRequests.add(request.id);
     },
     reply(value, forward) {
-      if (!value || typeof value !== 'object') return false;
-      const reply = value as ControlWorkerReply;
-      if (reply.status !== 'ok' && reply.status !== 'error') return false;
+      const reply = mcpWireReply(value);
+      if (!reply || (reply.status !== 'ok' && reply.status !== 'error')) return false;
+      if (typeof reply.id !== 'number') return false;
       permittingRequests.delete(reply.id);
       if (!heldReply || heldReply.id !== reply.id) return false;
       if (heldReply.received) throw new Error('The held native request replied twice.');
@@ -10147,22 +10208,30 @@ describe('MCP native admission and original closeout', () => {
               deliveredKnowledgeAnswer: 'ordinary material',
             })
           ).rejects.toMatchObject({ code: 'busy', commit: 'not-committed' });
-          // Reach envelope pressure through its public producer admission, without changing private counters.
-          offer('x'.repeat(CONTROL_WORKER_LIMITS.pendingBytes - 8192));
-          await Promise.resolve();
-          for (const size of [4096, 256, 1]) {
-            for (let index = 0; index < 128; index += 1) {
-              const result = offer('x'.repeat(size));
-              const outcome = await Promise.race([
-                result.then(
-                  () => 'settled',
-                  () => 'refused'
-                ),
-                new Promise<'held'>((resolve) => setImmediate(() => resolve('held'))),
-              ]);
-              if (outcome === 'refused') break;
-              expect(outcome).toBe('held');
+          // A publication string above the immutable body cap is refused before
+          // envelope accounting, so one pendingBytes buffer never reserves this
+          // pool. Admit the largest public bodies that still fit, then stop at
+          // the first refused body no larger than ordinary work.
+          let size: number = CONTROL_PRODUCT_LIMITS.immutableBodyBytes;
+          const ordinary = 'ordinary new work';
+          let steps = 0;
+          while (true) {
+            expect(steps).toBeLessThan(80);
+            steps += 1;
+            const result = offer('x'.repeat(size));
+            const outcome = await Promise.race([
+              result.then(
+                () => 'settled' as const,
+                () => 'refused' as const
+              ),
+              new Promise<'held'>((resolve) => setImmediate(() => resolve('held'))),
+            ]);
+            if (outcome === 'refused') {
+              if (size <= ordinary.length) break;
+              size = Math.max(ordinary.length, Math.floor(size / 2));
+              continue;
             }
+            expect(outcome).toBe('held');
           }
         } else {
           for (let index = 0; index < 1024; index += 1) offer('');
@@ -10285,12 +10354,16 @@ describe('MCP native admission and original closeout', () => {
     }));
     interception.posted = (value) => {
       posted(value);
-      const request = value as Extract<ControlWorkerRequest, { operation: 'item' }>;
-      if (request.operation === 'item' && request.input.item.id === progress[0]!.id)
+      const request = mcpWireCommand(value);
+      if (
+        request?.operation === 'item' &&
+        request.input?.item?.id === progress[0]!.id &&
+        typeof request.id === 'number'
+      )
         selectedProgress = request.id;
     };
     interception.reply = (value, forward) => {
-      const result = value as ControlWorkerReply;
+      const result = mcpWireReply(value);
       if (
         selectedProgress !== undefined &&
         result?.id === selectedProgress &&
@@ -10576,16 +10649,22 @@ describe('MCP native admission and original closeout', () => {
     let holding = true;
     interception.posted = (value) => {
       posted(value);
-      const request = value as Extract<ControlWorkerRequest, { operation: 'item' }>;
-      if (request.operation === 'item' && itemIds.has(request.input.item.id))
+      const request = mcpWireCommand(value);
+      if (
+        request?.operation === 'item' &&
+        typeof request.input?.item?.id === 'string' &&
+        itemIds.has(request.input.item.id) &&
+        typeof request.id === 'number'
+      )
         requestIds.add(request.id);
     };
     interception.reply = (value, forward) => {
-      const response = value as ControlWorkerReply;
+      const response = mcpWireReply(value);
       if (
         holding &&
-        response.status === 'ok' &&
+        response?.status === 'ok' &&
         response.operation === 'item' &&
+        typeof response.id === 'number' &&
         requestIds.has(response.id)
       ) {
         held.push(forward);
