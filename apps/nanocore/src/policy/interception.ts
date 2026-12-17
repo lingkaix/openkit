@@ -776,9 +776,9 @@ export class PolicyInterception {
               });
               if (!input.participantAuthorized(binding))
                 throw new Error('Agent disclosure authority changed.');
-            } catch {
+            } catch (cause) {
               authorityError = true;
-              throw new Error('Agent authority changed during review.');
+              throw new Error('Agent authority changed during review.', { cause });
             }
           }
           outcome = 'completed';

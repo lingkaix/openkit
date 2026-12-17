@@ -1128,9 +1128,9 @@ export function recordBootPolicySelfCheckDecisionsInDb(
         if (linkedAudit) {
           try {
             readAuditEventRowV1(linkedAudit);
-          } catch {
+          } catch (cause) {
             // Boot owns the pair's corruption diagnostic; a failed retained read still blocks retry.
-            throw new Error('Boot policy self-check record is contradictory.');
+            throw new Error('Boot policy self-check record is contradictory.', { cause });
           }
         }
         // Compare the known immutable core and leave additive storage columns untouched.

@@ -270,11 +270,14 @@ export function checkResourcePolicyCommandIntent(
   let thread: ReturnType<FsStore['getThread']>;
   try {
     thread = dependencies.store.getThread(record.workspaceId, change.resource.id);
-  } catch {
-    throw new PendingRequestCommandError(
-      'workspace_access_denied',
-      'The requested resource is unavailable.',
-      403
+  } catch (cause) {
+    throw Object.assign(
+      new PendingRequestCommandError(
+        'workspace_access_denied',
+        'The requested resource is unavailable.',
+        403
+      ),
+      { cause }
     );
   }
   if (
