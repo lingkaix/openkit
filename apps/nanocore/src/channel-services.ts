@@ -565,7 +565,9 @@ function decodeNotificationListCursor(
       throw new Error('Invalid notification continuation.');
     }
     return { createdAt: position[2], id: position[3] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid notification continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid notification continuation.', 400, {
+      cause,
+    });
   }
 }
