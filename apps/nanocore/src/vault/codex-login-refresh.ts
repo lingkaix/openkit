@@ -16,6 +16,32 @@ class CodexLoginPermanentRefreshError extends Error {
   }
 }
 
+type CodexLoginRefreshKind = 'aborted' | 'decode' | 'incomplete' | 'access' | 'provider';
+
+/** Chooses a closed refresh kind. Provider and decoder text stay out of the forwarded cause. */
+function codexLoginRefreshKind(error: unknown, signal: AbortSignal): CodexLoginRefreshKind {
+  if (signal.aborted) return 'aborted';
+  if (error instanceof SyntaxError || error instanceof z.ZodError) return 'decode';
+  if (error instanceof Error && error.message === 'Codex Login access cannot be delivered.')
+    return 'access';
+  if (error instanceof Error && error.message === 'Codex Login refresh failed.')
+    return 'incomplete';
+  return 'provider';
+}
+
+/** Builds the forwarded cause from closed local class and code values. */
+function codexLoginRefreshCause(kind: CodexLoginRefreshKind): Error {
+  const cause = new Error('Codex Login refresh failed.');
+  cause.name = 'CodexLoginRefreshError';
+  Object.defineProperty(cause, 'code', {
+    configurable: true,
+    enumerable: false,
+    value: kind,
+    writable: true,
+  });
+  return cause;
+}
+
 /** The installed stock provider emits this envelope only for an actual non-success refresh response. */
 function isPermanentStockRefreshFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -116,7 +142,9 @@ export async function refreshCodexLoginMaterial(
     if (error instanceof CodexLoginAccountMismatchError) throw error;
     if (!signal.aborted && isPermanentStockRefreshFailure(error))
       throw new CodexLoginPermanentRefreshError();
-    // Decoder/provider errors may contain auth JSON or native account data.
-    throw new Error('Codex Login refresh failed.', { cause: error });
+    // Decoder and provider objects can carry auth JSON. Forward only the closed local kind.
+    throw new Error('Codex Login refresh failed.', {
+      cause: codexLoginRefreshCause(codexLoginRefreshKind(error, signal)),
+    });
   }
 }
