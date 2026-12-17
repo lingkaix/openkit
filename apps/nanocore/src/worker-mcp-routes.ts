@@ -1297,11 +1297,14 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                           server: resolved,
                           workspaceId: environmentPackage.scope.workspaceId,
                         });
-                      } catch {
-                        throw new WorkerControlGatewayError(
-                          'recovery_required',
-                          'MCP credential cleanup recovery is required.',
-                          409
+                      } catch (cause) {
+                        throw Object.assign(
+                          new WorkerControlGatewayError(
+                            'recovery_required',
+                            'MCP credential cleanup recovery is required.',
+                            409
+                          ),
+                          { cause }
                         );
                       }
                     }
@@ -1898,17 +1901,20 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
       if (!injections?.length) return;
       try {
         await completeMcpVaultInjections(input.input.coreDb!, call, injections);
-      } catch {
+      } catch (cause) {
         await input.input.workerMcpGateway
           .closeServer({
             server: input.resolved,
             workspaceId: input.environmentPackage.scope.workspaceId,
           })
           .catch(() => undefined);
-        throw new WorkerControlGatewayError(
-          'recovery_required',
-          'MCP credential receipt recovery is required.',
-          409
+        throw Object.assign(
+          new WorkerControlGatewayError(
+            'recovery_required',
+            'MCP credential receipt recovery is required.',
+            409
+          ),
+          { cause }
         );
       }
     };
@@ -2162,11 +2168,14 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
               server: input.resolved,
               workspaceId: input.environmentPackage.scope.workspaceId,
             });
-          } catch {
-            throw new WorkerControlGatewayError(
-              'recovery_required',
-              'MCP credential cleanup recovery is required.',
-              409
+          } catch (cause) {
+            throw Object.assign(
+              new WorkerControlGatewayError(
+                'recovery_required',
+                'MCP credential cleanup recovery is required.',
+                409
+              ),
+              { cause }
             );
           }
         }
@@ -2180,7 +2189,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
       if (observed.credentials || input.resolved.scope === 'server') {
         try {
           assertCurrentMcpVaultBindings(input, observed.injections);
-        } catch {
+        } catch (cause) {
           publishTerminalItem = false;
           try {
             await input.input.workerMcpGateway.closeServer({
@@ -2188,13 +2197,19 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
               workspaceId: input.environmentPackage.scope.workspaceId,
             });
           } catch {
-            throw new WorkerControlGatewayError(
-              'recovery_required',
-              'MCP credential cleanup recovery is required.',
-              409
+            throw Object.assign(
+              new WorkerControlGatewayError(
+                'recovery_required',
+                'MCP credential cleanup recovery is required.',
+                409
+              ),
+              { cause }
             );
           }
-          throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
+          throw Object.assign(
+            new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403),
+            { cause }
+          );
         }
       }
       if (!policyInput.stillCurrent())
@@ -2281,11 +2296,14 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         // A failed completed observation must not rewrite the settled upstream call.
         try {
           await input.interception.observe(policyInput);
-        } catch {
-          throw new ProtocolError(
-            ProtocolErrorCode.InternalError,
-            'MCP call completed; observation evidence is unavailable.',
-            { code: 'recovery_required' }
+        } catch (cause) {
+          throw Object.assign(
+            new ProtocolError(
+              ProtocolErrorCode.InternalError,
+              'MCP call completed; observation evidence is unavailable.',
+              { code: 'recovery_required' }
+            ),
+            { cause }
           );
         }
       }
@@ -3443,12 +3461,15 @@ async function observeWorkerMcpTools(input: {
         input.call,
         resolvedCredentials.injections
       );
-    } catch {
+    } catch (cause) {
       await input.input.workerMcpGateway.closeServer(gatewayInput).catch(() => undefined);
-      throw new WorkerControlGatewayError(
-        'recovery_required',
-        'MCP credential receipt recovery is required.',
-        409
+      throw Object.assign(
+        new WorkerControlGatewayError(
+          'recovery_required',
+          'MCP credential receipt recovery is required.',
+          409
+        ),
+        { cause }
       );
     }
   };
@@ -3457,17 +3478,23 @@ async function observeWorkerMcpTools(input: {
     try {
       // No await may separate current grant admission from synchronous Gateway registration.
       assertCurrentMcpVaultBindings(input, resolvedCredentials.injections, input.operation);
-    } catch {
+    } catch (cause) {
       try {
         await input.input.workerMcpGateway.closeServer(gatewayInput);
       } catch {
-        throw new WorkerControlGatewayError(
-          'recovery_required',
-          'MCP credential cleanup recovery is required.',
-          409
+        throw Object.assign(
+          new WorkerControlGatewayError(
+            'recovery_required',
+            'MCP credential cleanup recovery is required.',
+            409
+          ),
+          { cause }
         );
       }
-      throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
+      throw Object.assign(
+        new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403),
+        { cause }
+      );
     }
     live = await input.input.workerMcpGateway.listTools(gatewayInput);
   } catch (error) {
@@ -3498,20 +3525,22 @@ async function observeWorkerMcpTools(input: {
     snapshotTools = McpDiscoveryToolsSchema.parse(live.tools).sort((left, right) =>
       left.name < right.name ? -1 : left.name > right.name ? 1 : 0
     );
-  } catch {
+  } catch (cause) {
     try {
       await input.input.workerMcpGateway.closeServerIfIdle(gatewayInput);
     } catch {
-      throw new WorkerControlGatewayError(
-        'recovery_required',
-        'MCP server cleanup recovery is required.',
-        409
+      throw Object.assign(
+        new WorkerControlGatewayError(
+          'recovery_required',
+          'MCP server cleanup recovery is required.',
+          409
+        ),
+        { cause }
       );
     }
-    throw new WorkerControlGatewayError(
-      'mcp-server-unavailable',
-      'MCP tool listing is invalid.',
-      503
+    throw Object.assign(
+      new WorkerControlGatewayError('mcp-server-unavailable', 'MCP tool listing is invalid.', 503),
+      { cause }
     );
   }
   const snapshotDigest = mcpToolSchemaContentDigest(snapshotTools);
@@ -3574,11 +3603,14 @@ async function observeWorkerMcpTools(input: {
     try {
       // Credential-bearing processes retain immediate cleanup after schema publication.
       await input.input.workerMcpGateway.closeServerIfIdle(gatewayInput);
-    } catch {
-      throw new WorkerControlGatewayError(
-        'recovery_required',
-        'MCP credential cleanup recovery is required.',
-        409
+    } catch (cause) {
+      throw Object.assign(
+        new WorkerControlGatewayError(
+          'recovery_required',
+          'MCP credential cleanup recovery is required.',
+          409
+        ),
+        { cause }
       );
     }
   }
@@ -3797,11 +3829,14 @@ async function finishMcpCallFailure(
       workspaceDb,
     });
     return normalized;
-  } catch {
-    return new WorkerControlGatewayError(
-      'recovery_required',
-      'MCP capability recovery is required.',
-      409
+  } catch (cause) {
+    return Object.assign(
+      new WorkerControlGatewayError(
+        'recovery_required',
+        'MCP capability recovery is required.',
+        409
+      ),
+      { cause }
     );
   }
 }
