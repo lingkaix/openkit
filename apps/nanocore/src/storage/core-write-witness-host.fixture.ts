@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HostObjectInventorySchema } from '@openkit/worker-protocol';
+import { HostObjectInventorySchema, type HostObjectStatus } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { expect, onTestFinished, vi } from 'vitest';
 import {
@@ -24,15 +24,25 @@ export const physicalEpoch = 'hepoch_01950000-0000-7000-8000-000000000001';
 export const receiptStoreId = '0123456789abcdef'.repeat(4);
 const session = { physicalEpoch, receiptStoreId, connectionGeneration: 1 };
 export function inventory(seq = 1, generation = 1, ownerReviewLagMs = 50) {
+  return inventoryWithObjects(seq, 0, [], generation, ownerReviewLagMs);
+}
+
+export function inventoryWithObjects(
+  seq: number,
+  appliedRevision: number,
+  objects: readonly HostObjectStatus[],
+  generation = 1,
+  ownerReviewLagMs = 50
+) {
   return Buffer.from(
     JSON.stringify(
       HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { ...session, connectionGeneration: generation },
         seq,
-        appliedRevision: 0,
+        appliedRevision,
         health: { status: 'healthy', ownerReviewLagMs },
-        objects: [],
+        objects,
       })
     )
   );

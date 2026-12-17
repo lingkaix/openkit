@@ -28,7 +28,8 @@ import { drainNanoHostSandboxAdmission } from '../runtime/nanohost-harness-recor
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedSandboxDrainState,
+  readAdmittedSandboxRuntimeIdByBindingWhilePaused,
 } from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { retainPreparedTestNanoHostSubmission } from '../test-support/nanohost-worker-lease.js';
@@ -41,6 +42,7 @@ import type { ControlCoreJournalInput } from './core-journal-codecs.js';
 import {
   host,
   inventory,
+  inventoryWithObjects,
   physicalEpoch,
   receiptStoreId,
   targetId,
@@ -163,6 +165,28 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
       },
     },
   });
+  const emitted = await f.exchange.exchange(f.connection, inventory());
+  expect(emitted.objects).toMatchObject([{ id: sandboxId, want: 'run' }]);
+  await f.exchange.exchange(
+    f.connection,
+    inventoryWithObjects(2, emitted.revision, [
+      {
+        id: sandboxId,
+        kind: 'sandbox',
+        phase: 'running',
+        attempt: 1,
+        facts: {
+          state: 'open',
+          createState: 'created',
+          outcomeDigest: imageDigest,
+          receiptPhysicalEpoch: physicalEpoch,
+          bridgeOpen: true,
+          accepted: true,
+          integrationReady: true,
+        },
+      },
+    ])
+  );
   retainPreparedTestNanoHostSubmission(core, {
     admission,
     attemptId,
@@ -201,10 +225,8 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
       { sandboxBindingRef, originPhysicalEpoch: physicalEpoch }
     )
   );
-  const emitted = await f.exchange.exchange(f.connection, inventory());
-  expect(emitted.objects).toMatchObject([{ id: sandboxId, want: 'run' }]);
   const original = f.object(sandboxId);
-  expect(original?.contactLevel).toBe(1);
+  expect(original?.contactLevel).toBe(2);
   expect(original?.want).toBe('run');
   const definitionVersion = CORE_IDLE_CLEANUP_EXECUTION_DEFINITION;
   const fingerprint = commandInputHash({
@@ -291,18 +313,13 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     sandboxBindingRef,
     sandboxId,
   };
-  const currentDrain = () =>
-    readAdmittedTestNanoHost(
-      core,
-      (sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT drain_state AS drain, updated_at AS claimedAt FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND sandbox_binding_ref=?'
-          )
-          .get(sandboxId, sandboxBindingRef) as { drain: string; claimedAt: string }
-    );
+  const currentDrain = async () => {
+    const row = await readAdmittedSandboxDrainState(core, sandboxId, sandboxBindingRef);
+    if (!row) throw new Error('Missing admitted Sandbox drain row.');
+    return row;
+  };
   // Capture the rollback authority at the original drain, before either writer runs.
-  const before = currentDrain();
+  const before = await currentDrain();
   expect(before.drain).toBe('draining');
   async function restoreAdmission() {
     await restoreNanoHostSandboxAdmissionIfSafe(
@@ -335,16 +352,11 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
         createRequestId: 'b'.repeat(64),
       },
     });
-    expect(
-      readAdmittedTestNanoHost(core, (sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
-          )
-          .pluck()
-          .get(sandboxBindingRef)
-      )
-    ).toBe(successor);
+    // The writer is frozen at the withdraw decision here, so the readiness probe cannot
+    // answer; the direct evidence read proves the rebind is committed before release.
+    expect(await readAdmittedSandboxRuntimeIdByBindingWhilePaused(core, sandboxBindingRef)).toBe(
+      successor
+    );
   }
   const decision = () =>
     core.sqlite
@@ -466,7 +478,7 @@ it('X8 W11 rebind before the idle-intent decision refuses withdrawal and leaves 
   );
   expect(f.decision()).toBeUndefined();
   expect(f.object(f.sandboxId)).toEqual(f.original);
-  await f.exchange.exchange(f.connection, inventory(2));
+  await f.exchange.exchange(f.connection, inventory(3));
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });
@@ -492,7 +504,7 @@ it('X8 W11 rebind at the worker withdraw decision cannot add a receipt obligatio
   expect(await within(pending)).toMatchObject({ ok: false });
   expect(f.decision()).toBeUndefined();
   expect(f.object(f.sandboxId)).toEqual(f.original);
-  await f.exchange.exchange(f.connection, inventory(2));
+  await f.exchange.exchange(f.connection, inventory(3));
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });
@@ -504,20 +516,20 @@ it('X8 W11 withdrawal committed before rebind retains the original idle delete r
   const expected = { want: 'absent', settlementMeta: { idleDeleteReceiptRequired: true } };
   expect(f.object(f.sandboxId)).toMatchObject(expected);
   await f.rebind();
-  await f.exchange.exchange(f.connection, inventory(2));
+  await f.exchange.exchange(f.connection, inventory(3));
   expect(f.object(f.sandboxId)).toMatchObject(expected);
 });
 
 it('X8 W11 real Native drain restoration before public idle intent refuses withdrawal without a pause', async () => {
   const f = await idleResident();
   await f.restoreAdmission();
-  expect(f.currentDrain().drain).toBe('accepting');
+  expect((await f.currentDrain()).drain).toBe('accepting');
   await expect(publishCoreJournal(f.core, f.command)).rejects.toThrow(
     /idle cleanup resident is stale/i
   );
   expect(f.decision()).toBeUndefined();
   expect(f.object(f.sandboxId)).toEqual(f.original);
-  await f.exchange.exchange(f.connection, inventory(2));
+  await f.exchange.exchange(f.connection, inventory(3));
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
 });
@@ -532,7 +544,7 @@ it('X8 W11 a Native restore cannot reopen admission after the public idle decisi
     want: 'absent',
     settlementMeta: { idleDeleteReceiptRequired: true },
   });
-  expect(f.currentDrain().drain).toBe('draining');
+  expect((await f.currentDrain()).drain).toBe('draining');
   // The same rollback authority succeeds in the opposite order above.
   const [restore] = await Promise.allSettled([f.restoreAdmission()]);
   expect.soft(restore).toMatchObject({
@@ -544,5 +556,5 @@ it('X8 W11 a Native restore cannot reopen admission after the public idle decisi
   }
   expect(f.decision()).toEqual(decision);
   expect(f.object(f.sandboxId)).toEqual(withdrawn);
-  expect(f.currentDrain().drain).toBe('draining');
+  expect((await f.currentDrain()).drain).toBe('draining');
 });

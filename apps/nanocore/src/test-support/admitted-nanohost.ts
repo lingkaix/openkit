@@ -7,7 +7,6 @@ import {
   projectWorkerBinding,
   type WorkerControlTokenBindingInput,
 } from '../runtime/worker-control-gateway.js';
-import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 import type { WorkerGovernanceTurnExecutorOptions } from '../runtime/worker-governance-turn-executor.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { inspectAcceptedNanoHostFinalInDb } from '../storage/core-journal-native.js';
@@ -206,6 +205,28 @@ export async function readAdmittedSandboxRuntimeIdByBinding(
   sandboxBindingRef: string
 ): Promise<string | undefined> {
   await assertAdmittedNanoHostReady(coreDb);
+  return readTestEvidence(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(
+          'SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+        )
+        .pluck()
+        .get(sandboxBindingRef) as string | undefined
+  );
+}
+
+/**
+ * The same binding read without the owner readiness probe, for a test that has paused its
+ * writer mid-transaction: the probe is a worker-mediated snapshot read and cannot answer
+ * while the worker is frozen, but readiness was already proven before the pause and cannot
+ * degrade while the writer is frozen. The evidence read itself is a direct readonly connection.
+ */
+export async function readAdmittedSandboxRuntimeIdByBindingWhilePaused(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  sandboxBindingRef: string
+): Promise<string | undefined> {
   return readTestEvidence(
     coreDb,
     (sqlite) =>
@@ -583,22 +604,6 @@ export async function readAdmittedAllRejectedEvidenceRows(
   await assertAdmittedNanoHostReady(coreDb);
   return readTestEvidence(coreDb, (sqlite) =>
     sqlite.prepare('SELECT * FROM worker_control_rejected_evidence').all()
-  );
-}
-
-/**
- * Reads committed rejected worker-control evidence for one Workspace while a test pauses
- * the NanoHost worker for a backup window (when `owner.readSnapshot` would wait on the pause).
- */
-export function readAdmittedRejectedEvidenceDuringBackupPause(
-  coreDb: Pick<CoreDb, 'dataRoot'>,
-  workspaceId: string
-) {
-  if (!currentAdmittedTestNanoHostOwner(coreDb)) {
-    throw new Error('NanoHost fixture read: missing');
-  }
-  return readTestEvidence(coreDb, (sqlite) =>
-    listWorkerControlRejectedEvidenceForWorkspace({ sqlite }, workspaceId)
   );
 }
 
