@@ -81,7 +81,7 @@ import {
   observeCoreWriteEntry,
   readCoreWriteWorkerCounters,
 } from './core-write-test-points.js';
-import type { PostCommitKillHandle } from './core-write-test-seams.js';
+import { getCoreWriteTestSeams, type PostCommitKillHandle } from './core-write-test-seams.js';
 import {
   host,
   inventory,
@@ -156,6 +156,51 @@ function simpleImage(id = objectId) {
     spec: { operation: 'acquire', imageReference: imageDigest },
   } as const;
 }
+
+/**
+ * Seeds the durable scheduler lineage a Sandbox admission resolves against and returns
+ * the spec carrying it, mirroring allocationData for a caller-chosen Sandbox id.
+ */
+async function sandboxLineageSpec(f: Fx, sandboxId: string, deleteRequestId: string) {
+  const store = createTestStore({ dataRoot: f.core.dataRoot });
+  const ownerUserId = ensureLocalUser(f.core);
+  const { id: workspaceId } = await store.createWorkspace('Lineage');
+  recordWorkspaceOwnerMembership({ coreDb: f.core, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Lineage');
+  const admission = createSchedulerAdmissionEntry(f.core, {
+    workspaceId,
+    threadId,
+    turnId: allocateEntityId('tu'),
+    queueEntryId: `queue-${sandboxId}`,
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: `in_${sandboxId}`,
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(f.core, {
+    entry: admission,
+    preparationInput: {},
+  });
+  bindSchedulerExecutionAttemptSession(f.core, {
+    attemptId,
+    launchId: 'launch_01950000-0000-7000-8000-000000000015',
+  });
+  finalizeSchedulerExecutionAttemptInput(f.core, {
+    attemptId,
+    inputRef: 'pkg_ds',
+    bindingRef: `bind-${sandboxId}`,
+  });
+  return {
+    ...makeSandboxSpec(sandboxId, deleteRequestId),
+    attemptId,
+    leaseId: attemptId,
+  };
+}
+
 async function allocationRequest() {
   const f = await open();
   return { f, ...(await allocationData(f.core)) };
@@ -218,8 +263,12 @@ it('RB09 WB5 retry replays the same Turn receipt without a Main allocation snaps
   const first = await f.dispatch.admitSandboxAllocation!({ spec });
   expect(step()).toEqual({ phase: 'open', state: 'intent' });
   await delay(10);
-  const spy = vi
-    .spyOn(f.storage.v2!.client.reader, 'readSnapshot')
+  const client = f.storage.v2!.client;
+  const spyNano = vi
+    .spyOn(client, 'readNanoHostSnapshot')
+    .mockRejectedValueOnce(new Error('snapshot unavailable'));
+  const spyCore = vi
+    .spyOn(client, 'readCoreSnapshotAtRoot')
     .mockRejectedValueOnce(new Error('snapshot unavailable'));
   try {
     const replay = await observe(f.exchange.admitSandboxObject({ spec }));
@@ -228,10 +277,12 @@ it('RB09 WB5 retry replays the same Turn receipt without a Main allocation snaps
     const [a, b] = posts;
     expect(a!.originalKey).toEqual(b!.originalKey);
     expect.soft(b!.inputDigest).toBe(a!.inputDigest);
-    expect(spy).not.toHaveBeenCalled();
+    expect(spyNano).not.toHaveBeenCalled();
+    expect(spyCore).not.toHaveBeenCalled();
     expect(replay).toEqual({ ok: true, value: first });
   } finally {
-    spy.mockRestore();
+    spyNano.mockRestore();
+    spyCore.mockRestore();
   }
 });
 
@@ -526,7 +577,7 @@ it('RB26 WB5 lost Turn allocation ACK must query W8 with the deciding input dige
       if (!loss) throw new Error('no allocation was submitted');
       const ended = await within(loss.killed);
       expect(ended.originalKey.key).toBe(id);
-      await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+      await getCoreWriteTestSeams().awaitWorkerExit(ended.hostIncarnation);
       const write = events.find((e) => e.kind === 'post' && e.originalKey.key === id);
       expect(write).toBeDefined();
       const reads = events.filter((e) => e.kind === 'readback' && e.originalKey.key === id);
@@ -556,7 +607,7 @@ const inspection = {
 
 it('RB07 WB4 an existing matching Run cannot admit a caller without connection identity', async () => {
   const f = await host();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
   await f.exchange.admitSandboxObject({ spec });
   const { connectionId: _, ...missing } = f.readiness;
   const other = f.exchangeFor({}, missing);
@@ -566,7 +617,7 @@ it('RB07 WB4 an existing matching Run cannot admit a caller without connection i
 
 it('RB08 WB4 an abort before the worker reads an existing Run must stop Start admission', async () => {
   const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
   await f.exchange.admitSandboxObject({ spec });
   const caller = new AbortController();
   const pause = arm((s) => s.pauseWorkerAt('before-dequeue', journal(f).target(sandbox)));
@@ -608,7 +659,9 @@ it('RB11 WB6 Turn must follow the admitted V2 barrier even on a wrapper with a t
 
 it('RB21 WB4 advance-want Run cannot update Sandbox metadata without a live connection', async () => {
   const f = await host();
-  await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
+  await f.exchange.admitSandboxObject({
+    spec: await sandboxLineageSpec(f, sandbox, '2'.repeat(64)),
+  });
   const before = f.object(sandbox);
   expect(before?.want).toBe('run');
   const { connectionId: _, ...missing } = f.readiness;
@@ -751,7 +804,7 @@ it('RB30 WB5 loss of a committed withdrawal receipt does not prove non-commit', 
     await within(pending);
     expect(wire.posted(originalKey.key)).toHaveLength(1);
     const [post] = wire.posted(originalKey.key);
-    await client.reconciler.awaitWorkerExit(hostIncarnation);
+    await getCoreWriteTestSeams().awaitWorkerExit(hostIncarnation);
     expect(wire.writer(originalKey.key).threadId).toBe(-1);
     await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
       timeout: 5000,
@@ -1119,9 +1172,10 @@ it('RB06 WB4 caller metadata cannot exempt a real Turn allocation from journal d
 
 it('RB14 WB1 WB6 exact stop after a locked creation failure still satisfies a late Delete', async () => {
   const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
   const { revision } = await f.exchange.admitSandboxObject({ spec });
-  const first = await f.sync(1, revision, {
+  await f.sync(1, 0);
+  const first = await f.sync(2, revision, {
     id: sandbox,
     kind: 'sandbox',
     phase: 'failed',
@@ -1130,7 +1184,7 @@ it('RB14 WB1 WB6 exact stop after a locked creation failure still satisfies a la
     attempt: 1,
   });
   expect(f.object(sandbox)?.lastStatus?.phase).toBe('failed');
-  await f.sync(2, first.revision, {
+  await f.sync(3, first.revision, {
     id: sandbox,
     kind: 'sandbox',
     phase: 'absent',
@@ -1157,7 +1211,7 @@ it('RB14 WB1 WB6 exact stop after a locked creation failure still satisfies a la
 
 it('RB15 WB4 mismatched Sandbox delete occurrence may not withdraw a live Sandbox', async () => {
   const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
   await f.exchange.admitSandboxObject({ spec });
   await f.sync(1, 0);
   const before = f.object(sandbox);
@@ -1292,9 +1346,13 @@ it('RB12 WB6 a second exchange sharing Core cannot strand a durable waiter on it
   await f.exchange.upsertDesiredObject(targetId, simpleImage());
   await other.exchange(
     f.connection,
+    Buffer.from(JSON.stringify(JSON.parse(inventory().toString())))
+  );
+  await other.exchange(
+    f.connection,
     Buffer.from(
       JSON.stringify({
-        ...JSON.parse(inventory().toString()),
+        ...JSON.parse(inventory(2).toString()),
         appliedRevision: 1,
         objects: [success({ digest: imageDigest })],
       })
@@ -1340,7 +1398,8 @@ it('RB13 WB6 a status consumer cannot replace the answer to a durable waiter', a
     }
   });
   try {
-    await f.sync(1, revision, success({ digest: imageDigest }));
+    await f.sync(1, 0);
+    await f.sync(2, revision, success({ digest: imageDigest }));
     expect(attempted).toBeGreaterThan(0);
     expect(f.object(objectId)?.lastStatus).toMatchObject(success({ digest: imageDigest }));
     expect(await Promise.race([answer, delay(1000, 'waiting')])).toMatchObject({
@@ -1355,9 +1414,10 @@ it('RB13 WB6 a status consumer cannot replace the answer to a durable waiter', a
 
 it('RB25 WB6 a failed create with residue does not prove bridge closure', async () => {
   const f = await open();
-  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
   const { revision } = await f.exchange.admitSandboxObject({ spec });
-  await f.sync(1, revision, {
+  await f.sync(1, 0);
+  await f.sync(2, revision, {
     id: sandbox,
     kind: 'sandbox',
     phase: 'failed',
