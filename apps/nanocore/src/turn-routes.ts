@@ -195,13 +195,16 @@ export async function startTurn(
           if (closeout) {
             try {
               await closeout;
-            } catch {
+            } catch (cause) {
               // A durable failed Turn remains readable; a successful Turn cannot hide failed closeout.
               if (current.status !== 'failed')
-                throw new TurnStartValidationError(
-                  'recovery_required',
-                  'The original Turn worker closeout failed.',
-                  409
+                throw Object.assign(
+                  new TurnStartValidationError(
+                    'recovery_required',
+                    'The original Turn worker closeout failed.',
+                    409
+                  ),
+                  { cause }
                 );
             }
           }
@@ -323,11 +326,14 @@ export async function interruptProductTurn(input: {
               throw new Error('The internal terminal publication did not retain this Stop.');
             return acceptedTurn();
           }
-        } catch {
-          throw new TurnStartValidationError(
-            'recovery_required',
-            'The internal interruption requires inspection of its retained outcome.',
-            409
+        } catch (cause) {
+          throw Object.assign(
+            new TurnStartValidationError(
+              'recovery_required',
+              'The internal interruption requires inspection of its retained outcome.',
+              409
+            ),
+            { cause }
           );
         }
         if (isSealedTurnTerminal(store.getTurn(workspaceId, threadId, turnId).status))
@@ -417,11 +423,14 @@ export async function interruptProductTurn(input: {
                 claimRequestId
               );
               return acceptedTurn();
-            } catch {
-              throw new TurnStartValidationError(
-                'recovery_required',
-                'Worker admission raced interruption. Retry this interruption request to reconcile its current owner.',
-                409
+            } catch (cause) {
+              throw Object.assign(
+                new TurnStartValidationError(
+                  'recovery_required',
+                  'Worker admission raced interruption. Retry this interruption request to reconcile its current owner.',
+                  409
+                ),
+                { cause }
               );
             }
           }
