@@ -776,12 +776,10 @@ export function verifyAcceptedTurnLineage(input: {
     )
       throw new Error('Live Turn input Item contradicts scheduler admission.');
   } catch (cause) {
-    throw Object.assign(
-      new TurnStartValidationError(
-        'recovery_required',
-        'The live Turn admission owner tuple requires recovery.',
-        409
-      ),
+    throw new TurnStartValidationError(
+      'recovery_required',
+      'The live Turn admission owner tuple requires recovery.',
+      409,
       { cause }
     );
   }

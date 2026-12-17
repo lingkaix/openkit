@@ -376,10 +376,9 @@ export function prepareWorkerArtifact(input: {
         throw new Error('contradictory proposal');
       }
     } catch (cause) {
-      throw Object.assign(
-        transcriptError('recovery_required', 'Material proposal authority is contradictory.'),
-        { cause }
-      );
+      throw transcriptError('recovery_required', 'Material proposal authority is contradictory.', {
+        cause,
+      });
     }
   }
   const artifact = ArtifactSchema.safeParse({
@@ -483,9 +482,10 @@ export function preflightArtifactTuple(
 /** Creates a failure. @param code Stable code. @param message Safe detail. @returns Typed failure. */
 function transcriptError(
   code: 'invalid_request' | 'recovery_required',
-  message: string
+  message: string,
+  options?: ErrorOptions
 ): ArtifactAuthorityError {
-  return new ArtifactAuthorityError(code, message);
+  return new ArtifactAuthorityError(code, message, options);
 }
 
 /** Parses JSONL. @param jsonl Serialized records. @param pathPrefix Diagnostic path. @param diagnostics Mutable errors. @returns Parsed lines. */

@@ -125,8 +125,8 @@ export class GatewayUnsupportedFeatureError extends Error {
    *
    * @param feature Feature name or short admission context.
    */
-  public constructor(feature: string) {
-    super(`Gateway does not support this feature: ${feature}`);
+  public constructor(feature: string, options?: ErrorOptions) {
+    super(`Gateway does not support this feature: ${feature}`, options);
     this.name = 'GatewayUnsupportedFeatureError';
     this.feature = feature;
   }
@@ -1749,9 +1749,7 @@ export class PiAiGatewayClient {
     try {
       observe = createRawProviderOutputObserver(model.api, boundary.observe);
     } catch (cause) {
-      throw Object.assign(new GatewayUnsupportedFeatureError('Worker raw output observation'), {
-        cause,
-      });
+      throw new GatewayUnsupportedFeatureError('Worker raw output observation', { cause });
     }
     const previous = options.onProviderStreamEvent;
     options.onProviderStreamEvent = async (event, selected) => {
@@ -5034,9 +5032,7 @@ function parseToolArguments(value: unknown): JsonObject {
         return record as JsonObject;
       }
     } catch (cause) {
-      throw Object.assign(new GatewayUnsupportedFeatureError('pi-ai chat tool arguments'), {
-        cause,
-      });
+      throw new GatewayUnsupportedFeatureError('pi-ai chat tool arguments', { cause });
     }
   }
 

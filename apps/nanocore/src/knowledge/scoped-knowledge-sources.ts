@@ -220,12 +220,10 @@ export function admitUserMemorySources(
         throw new Error('Unavailable Source versions.');
       return admitted;
     } catch (cause) {
-      throw Object.assign(
-        new PendingRequestCommandError(
-          'recovery_required',
-          'The captured Memory Source versions are unavailable.',
-          503
-        ),
+      throw new PendingRequestCommandError(
+        'recovery_required',
+        'The captured Memory Source versions are unavailable.',
+        503,
         { cause }
       );
     }

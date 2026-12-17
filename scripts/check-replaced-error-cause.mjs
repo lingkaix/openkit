@@ -4,6 +4,7 @@
  * sentence must bind that error and pass it as a standard cause, or log it through
  * logRedactedErrorCause when the replacement is a response or record.
  * Biome useErrorCause only sees `new Error`, so this check covers the other classes.
+ * Object.assign makes `cause` enumerable, so a cause key there fails this check.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -360,6 +361,7 @@ function bodyKeeps(text, name) {
     'failure',
     'vaultFailure',
     'Object\\.assign',
+    'Object\\.defineProperty',
     'AggregateError',
   ]) {
     if (callEncloses(text, callee, name)) return true;
@@ -371,7 +373,105 @@ function isBareStringReturn(statement) {
   return /^\s*return\s+(?:'[^'\n]*'|"[^"\n]*"|`[^`\n]*`)\s*;?\s*$/.test(statement.trim());
 }
 
+function splitArgs(text) {
+  const args = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let k = 0;
+  while (k < text.length) {
+    const c = text[k];
+    if (c === "'" || c === '"' || c === '`') {
+      k = skipString(text, k);
+      continue;
+    }
+    if (text.startsWith('//', k)) {
+      const nl = text.indexOf('\n', k);
+      k = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (text.startsWith('/*', k)) {
+      const end = text.indexOf('*/', k + 2);
+      k = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (c === '(') paren += 1;
+    else if (c === ')') paren -= 1;
+    else if (c === '[') bracket += 1;
+    else if (c === ']') bracket -= 1;
+    else if (c === '{') brace += 1;
+    else if (c === '}') brace -= 1;
+    else if (c === ',' && paren === 0 && bracket === 0 && brace === 0) {
+      args.push(text.slice(start, k).trim());
+      start = k + 1;
+    }
+    k += 1;
+  }
+  const tail = text.slice(start).trim();
+  if (tail) args.push(tail);
+  return args;
+}
+
+/** True when a top-level object literal passed to Object.assign has a cause key. */
+function objectLiteralHasCauseKey(src) {
+  const text = src.trim();
+  if (!text.startsWith('{')) return false;
+  const end = matchCloser(text, 0, '{', '}');
+  if (end !== text.length && text.slice(end).trim() !== '') return false;
+  for (const part of splitArgs(text.slice(1, end - 1))) {
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let colon = -1;
+    for (let k = 0; k < part.length; ) {
+      const c = part[k];
+      if (c === "'" || c === '"' || c === '`') {
+        k = skipString(part, k);
+        continue;
+      }
+      if (c === '(') paren += 1;
+      else if (c === ')') paren -= 1;
+      else if (c === '[') bracket += 1;
+      else if (c === ']') bracket -= 1;
+      else if (c === '{') brace += 1;
+      else if (c === '}') brace -= 1;
+      else if (c === ':' && paren === 0 && bracket === 0 && brace === 0) {
+        colon = k;
+        break;
+      }
+      k += 1;
+    }
+    const key = (colon < 0 ? part : part.slice(0, colon)).trim().replace(/^['"]|['"]$/g, '');
+    if (key === 'cause') return true;
+  }
+  return false;
+}
+
+function assignCauseLines(text) {
+  const lines = [];
+  let i = 0;
+  while (i < text.length) {
+    const at = text.indexOf('Object.assign(', i);
+    if (at < 0) break;
+    const before = at > 0 ? text[at - 1] : '';
+    if (/[A-Za-z0-9_$]/.test(before)) {
+      i = at + 1;
+      continue;
+    }
+    const open = at + 'Object.assign'.length;
+    const end = matchCloser(text, open, '(', ')');
+    const args = splitArgs(text.slice(open + 1, end - 1));
+    if (args.some((arg) => objectLiteralHasCauseKey(arg))) {
+      lines.push(text.slice(0, at).split('\n').length);
+    }
+    i = end > at ? end : at + 1;
+  }
+  return lines;
+}
+
 const violations = [];
+const assignCauses = [];
 for (const path of walk(root, [])) {
   let text;
   try {
@@ -387,6 +487,7 @@ for (const path of walk(root, [])) {
     continue;
   }
   const rel = relative(join(root, '..', '..', '..'), path);
+  for (const line of assignCauseLines(text)) assignCauses.push(`${rel}:${line}`);
   for (const block of blocks) {
     const name = bindingName(block.binding);
     let statements;
@@ -408,10 +509,18 @@ for (const path of walk(root, [])) {
   }
 }
 
-if (violations.length > 0) {
-  console.error(
-    `check-replaced-error-cause: ${violations.length} replaced errors drop their cause`
-  );
-  for (const item of violations) console.error(item);
+if (violations.length > 0 || assignCauses.length > 0) {
+  if (violations.length > 0) {
+    console.error(
+      `check-replaced-error-cause: ${violations.length} replaced errors drop their cause`
+    );
+    for (const item of violations) console.error(item);
+  }
+  if (assignCauses.length > 0) {
+    console.error(
+      `check-replaced-error-cause: ${assignCauses.length} Object.assign calls set cause`
+    );
+    for (const item of assignCauses) console.error(item);
+  }
   process.exit(1);
 }

@@ -39,8 +39,8 @@ export class BootConfigError extends Error {
    * @param code Stable error code.
    * @param message Human-readable boot failure message.
    */
-  public constructor(code: string, message: string) {
-    super(message);
+  public constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'BootConfigError';
     this.code = code;
   }

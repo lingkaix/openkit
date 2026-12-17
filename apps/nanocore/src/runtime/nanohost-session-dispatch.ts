@@ -1205,10 +1205,9 @@ export function createNanoHostSessionDispatch(
           await requireCurrentReadinessAsync(readiness);
           assertCurrentCarriage(physicalConnection, readiness);
         } catch (cause) {
-          throw Object.assign(
-            effectTransportError(409, 'Native Login physical authority is unavailable.'),
-            { cause }
-          );
+          throw effectTransportError(409, 'Native Login physical authority is unavailable.', {
+            cause,
+          });
         }
       };
       await assertCurrent();
@@ -1234,7 +1233,7 @@ export function createNanoHostSessionDispatch(
         });
       } catch (cause) {
         await assertCurrent();
-        throw Object.assign(effectTransportError(503, 'Native Login lifecycle failed.'), { cause });
+        throw effectTransportError(503, 'Native Login lifecycle failed.', { cause });
       }
       await assertCurrent();
       return response;
@@ -2766,9 +2765,7 @@ async function* verifiedImportChunks(
       yield bytes;
     }
   } catch (cause) {
-    throw Object.assign(effectTransportError(500, 'NanoHost import source is unavailable.'), {
-      cause,
-    });
+    throw effectTransportError(500, 'NanoHost import source is unavailable.', { cause });
   }
   if (received !== byteLength || `sha256:${hash.digest('hex')}` !== sha256)
     throw effectTransportError(409, 'NanoHost import bytes do not match their identity.');
@@ -3017,9 +3014,7 @@ function decodeRelativePath(value: string): string {
       .map((segment) => decodeURIComponent(segment))
       .join('/');
   } catch (cause) {
-    throw Object.assign(effectTransportError(400, 'NanoHost file-data relative path is invalid.'), {
-      cause,
-    });
+    throw effectTransportError(400, 'NanoHost file-data relative path is invalid.', { cause });
   }
   if (encodeRelativePath(decoded) !== value) {
     throw effectTransportError(400, 'NanoHost file-data relative path is noncanonical.');
@@ -3051,8 +3046,12 @@ function isNormalizedRelativePath(value: string): boolean {
  * @param message Bounded private diagnostic.
  * @returns Tagged error consumed only by the private route projection.
  */
-function effectTransportError(status: 400 | 403 | 409 | 413 | 500 | 503, message: string): Error {
-  return Object.assign(new Error(message), { status });
+function effectTransportError(
+  status: 400 | 403 | 409 | 413 | 500 | 503,
+  message: string,
+  options?: ErrorOptions
+): Error {
+  return Object.assign(new Error(message, options), { status });
 }
 
 /**

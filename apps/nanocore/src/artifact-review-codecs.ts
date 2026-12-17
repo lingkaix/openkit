@@ -31,9 +31,10 @@ export class ArtifactReviewError extends Error {
   readonly status: 400 | 409;
   constructor(
     readonly code: ArtifactReviewErrorCode,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.status = code === 'invalid_request' ? 400 : 409;
   }
 }

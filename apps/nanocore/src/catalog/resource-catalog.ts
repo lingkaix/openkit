@@ -92,8 +92,8 @@ export class CatalogContentUnavailableError extends CatalogNotFoundError {
 
 /** Catalog authority is missing or contradictory after publication. */
 export class CatalogIntegrityError extends Error {
-  public constructor(message: string) {
-    super(message);
+  public constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'CatalogIntegrityError';
   }
 }
@@ -704,10 +704,8 @@ function verifySkillSnapshot(
       throw new Error('Inventory mismatch.');
     return tree.entries;
   } catch (cause) {
-    throw Object.assign(
-      new CatalogIntegrityError(
-        `Skill snapshot integrity failed: ${version.entryId}/${version.digest}`
-      ),
+    throw new CatalogIntegrityError(
+      `Skill snapshot integrity failed: ${version.entryId}/${version.digest}`,
       { cause }
     );
   }
@@ -828,10 +826,8 @@ export async function purgeWorkspaceSkillVersion(input: {
     });
   } catch (cause) {
     // The receipt owner retains admitted intent; a new request must inspect any unacknowledged deletion.
-    throw Object.assign(
-      new CatalogIntegrityError(
-        'Skill purge could not acknowledge content deletion and catalog publication.'
-      ),
+    throw new CatalogIntegrityError(
+      'Skill purge could not acknowledge content deletion and catalog publication.',
       { cause }
     );
   }
@@ -1651,10 +1647,7 @@ function parsePluginPackage(packageEntries: readonly OpenKitTreeEntry[]): {
     try {
       value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.content));
     } catch (cause) {
-      throw Object.assign(
-        new CatalogInputError(`Agent Plugin ${path} must contain valid UTF-8 JSON.`),
-        { cause }
-      );
+      throw new CatalogInputError(`Agent Plugin ${path} must contain valid UTF-8 JSON.`, { cause });
     }
     if (value === null || typeof value !== 'object' || Array.isArray(value))
       throw new CatalogInputError(`Agent Plugin ${path} must contain an object.`);

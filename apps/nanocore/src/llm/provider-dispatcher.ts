@@ -484,13 +484,13 @@ export async function resolveGatewaySubscriptionModels(
     });
     resolvedModels = handle.models;
   } catch (cause) {
-    throw Object.assign(
-      new OpenAICompatibleProviderError({
+    throw new OpenAICompatibleProviderError(
+      {
         code: 'gateway_provider_unavailable',
         message: 'Provider is unavailable.',
         status: 503,
         type: 'provider_error',
-      }),
+      },
       { cause }
     );
   }
@@ -499,13 +499,13 @@ export async function resolveGatewaySubscriptionModels(
   try {
     auth = await resolvedModels.checkAuth(provider.subscriptionProviderId);
   } catch (cause) {
-    throw Object.assign(
-      new OpenAICompatibleProviderError({
+    throw new OpenAICompatibleProviderError(
+      {
         code: 'gateway_provider_unavailable',
         message: 'Provider is unavailable.',
         status: 503,
         type: 'provider_error',
-      }),
+      },
       { cause }
     );
   }

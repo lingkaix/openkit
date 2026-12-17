@@ -271,10 +271,9 @@ export function initializeOrVerifyEncryptedFileVaultStore(input: {
 
     verification.fill(0);
   } catch (cause) {
-    throw Object.assign(
-      invalidStoreFormatError('Encrypted-file vault master key failed authentication.'),
-      { cause }
-    );
+    throw invalidStoreFormatError('Encrypted-file vault master key failed authentication.', {
+      cause,
+    });
   }
 
   // Authentication alone does not commit a header left visible by a failed rename acknowledgement.
@@ -355,9 +354,7 @@ export function readEncryptedFileVaultEntry(
   try {
     value = readRetainedV1(JSON.parse(readEncryptedFileVaultText(path)), (record) => record);
   } catch (cause) {
-    throw Object.assign(invalidStoreFormatError('Encrypted-file vault entry is invalid.'), {
-      cause,
-    });
+    throw invalidStoreFormatError('Encrypted-file vault entry is invalid.', { cause });
   }
 
   if (
@@ -419,10 +416,7 @@ export function readEncryptedFileVaultEntry(
     assertVaultEntryMetadata(entry.associatedData.metadata);
     validateVersionExpirations(entry.associatedData.versionExpirations);
   } catch (cause) {
-    throw Object.assign(
-      invalidStoreFormatError('Encrypted-file vault entry metadata is invalid.'),
-      { cause }
-    );
+    throw invalidStoreFormatError('Encrypted-file vault entry metadata is invalid.', { cause });
   }
 
   if (
@@ -550,9 +544,7 @@ function readEncryptedFileVaultStoreHeader(path: string): EncryptedFileVaultStor
   try {
     value = readRetainedV1(JSON.parse(readEncryptedFileVaultText(path)), (record) => record);
   } catch (cause) {
-    throw Object.assign(invalidStoreFormatError('Encrypted-file vault header is invalid.'), {
-      cause,
-    });
+    throw invalidStoreFormatError('Encrypted-file vault header is invalid.', { cause });
   }
 
   if (
@@ -708,10 +700,9 @@ function syncEncryptedFileVaultDirectory(path: string): void {
       closeSync(descriptor);
     }
   } catch (cause) {
-    throw Object.assign(
-      invalidStoreFormatError('Encrypted-file vault file could not be written securely.'),
-      { cause }
-    );
+    throw invalidStoreFormatError('Encrypted-file vault file could not be written securely.', {
+      cause,
+    });
   }
 }
 
@@ -1060,6 +1051,6 @@ function assertPositiveVersion(version: number): void {
  * @param message Redacted diagnostic message.
  * @returns Typed vault backend error.
  */
-function invalidStoreFormatError(message: string): VaultBackendError {
-  return new VaultBackendError('backend-unavailable', message);
+function invalidStoreFormatError(message: string, options?: ErrorOptions): VaultBackendError {
+  return new VaultBackendError('backend-unavailable', message, options);
 }

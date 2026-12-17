@@ -621,12 +621,10 @@ export async function prepareWorkerTurnContextPackage(
         workspaceId: input.workspaceId,
       });
     } catch (cause) {
-      throw Object.assign(
-        new TurnStartValidationError(
-          'recovery_required',
-          'Worker Context Package Knowledge selection is contradictory.',
-          409
-        ),
+      throw new TurnStartValidationError(
+        'recovery_required',
+        'Worker Context Package Knowledge selection is contradictory.',
+        409,
         { cause }
       );
     }
@@ -662,12 +660,10 @@ export async function prepareWorkerTurnContextPackage(
         reference.artifactVersion ?? current.version
       ).artifact;
     } catch (cause) {
-      throw Object.assign(
-        new TurnStartValidationError(
-          'source_unavailable',
-          'Selected Artifact is unavailable.',
-          503
-        ),
+      throw new TurnStartValidationError(
+        'source_unavailable',
+        'Selected Artifact is unavailable.',
+        503,
         { cause }
       );
     }
@@ -677,12 +673,10 @@ export async function prepareWorkerTurnContextPackage(
     try {
       knowledgeOverview.assertCurrent();
     } catch (cause) {
-      throw Object.assign(
-        new TurnStartValidationError(
-          'source_unavailable',
-          'Current Knowledge overview authority is unavailable.',
-          503
-        ),
+      throw new TurnStartValidationError(
+        'source_unavailable',
+        'Current Knowledge overview authority is unavailable.',
+        503,
         { cause }
       );
     }
@@ -2545,12 +2539,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         throw new Error('Missing persisted capture coverage');
       return result.value;
     } catch (cause) {
-      throw Object.assign(
-        new TurnStartValidationError(
-          'recovery_required',
-          'Worker capture admission is unavailable.',
-          409
-        ),
+      throw new TurnStartValidationError(
+        'recovery_required',
+        'Worker capture admission is unavailable.',
+        409,
         { cause }
       );
     }

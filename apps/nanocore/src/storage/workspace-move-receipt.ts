@@ -21,10 +21,9 @@ export function movePublicKeyPin(pem: Buffer): string {
     if (key.asymmetricKeyType !== 'ed25519') throw new Error();
     return key.export({ format: 'der', type: 'spki' }).toString('base64');
   } catch (cause) {
-    throw Object.assign(
-      new WorkspaceRecoveryError('safety-unproved', 'MOVE target public key is unavailable.'),
-      { cause }
-    );
+    throw new WorkspaceRecoveryError('safety-unproved', 'MOVE target public key is unavailable.', {
+      cause,
+    });
   }
 }
 
@@ -38,10 +37,9 @@ export function signMoveW1Receipt(identity: W1Identity, privateKey: Buffer): Mov
       signature: sign(null, message(identity), key).toString('base64'),
     });
   } catch (cause) {
-    throw Object.assign(
-      new WorkspaceRecoveryError('safety-unproved', 'MOVE W1 signing key is unavailable.'),
-      { cause }
-    );
+    throw new WorkspaceRecoveryError('safety-unproved', 'MOVE W1 signing key is unavailable.', {
+      cause,
+    });
   }
 }
 

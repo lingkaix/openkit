@@ -1218,8 +1218,8 @@ function workspaceInputSource(
   try {
     current = input.readRuntimeConfig?.();
   } catch (cause) {
-    throw Object.assign(
-      blockedWorkspaceSource(`Current workspace source authority is unavailable. ${retrySource}`),
+    throw blockedWorkspaceSource(
+      `Current workspace source authority is unavailable. ${retrySource}`,
       { cause }
     );
   }

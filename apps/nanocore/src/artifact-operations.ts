@@ -929,7 +929,7 @@ function requireCurrentReviewedArtifact(
   try {
     artifact = store.getArtifact(review.workspaceId, review.artifactId);
   } catch (cause) {
-    throw Object.assign(recoveryRequired('The reviewed Artifact is unavailable.'), { cause });
+    throw recoveryRequired('The reviewed Artifact is unavailable.', { cause });
   }
   store.assertArtifactContent(artifact);
   const origin = artifact.origin;
@@ -950,9 +950,7 @@ function requireCurrentReviewedArtifact(
   try {
     sourceTurn = store.getTurn(review.workspaceId, review.sourceThreadId, review.sourceTurnId);
   } catch (cause) {
-    throw Object.assign(recoveryRequired('The Artifact Review source Turn is unavailable.'), {
-      cause,
-    });
+    throw recoveryRequired('The Artifact Review source Turn is unavailable.', { cause });
   }
   if (
     workspaceIdForOwner(sourceTurn.owner) !== review.workspaceId ||
@@ -1010,10 +1008,9 @@ async function assertArtifactReviewProposalTrace(
       throw new Error('The proposal tuple is not uniquely present in the source trace.');
     }
   } catch (cause) {
-    throw Object.assign(
-      recoveryRequired('The Artifact Review proposal source proof is contradictory.'),
-      { cause }
-    );
+    throw recoveryRequired('The Artifact Review proposal source proof is contradictory.', {
+      cause,
+    });
   }
 }
 
@@ -1039,9 +1036,7 @@ function assertArtifactReviewFollowUpProof(input: {
   try {
     turn = input.store.getTurnById(turnId);
   } catch (cause) {
-    throw Object.assign(recoveryRequired('The Artifact Review follow-up Turn is unavailable.'), {
-      cause,
-    });
+    throw recoveryRequired('The Artifact Review follow-up Turn is unavailable.', { cause });
   }
   const admissions = listSchedulerAdmissionEntriesForWorkspace(input.coreDb, {
     workspaceId: input.review.workspaceId,
@@ -1152,7 +1147,7 @@ function artifactReviewContentProof(
           maximumBytes: materialApply ? MAX_ARTIFACT_MATERIAL_TEXT_BYTES : 2048,
         });
       } catch (cause) {
-        throw Object.assign(recoveryRequired('The Artifact original is unavailable.'), { cause });
+        throw recoveryRequired('The Artifact original is unavailable.', { cause });
       }
       if (text !== null && (materialApply || text.split('\n').length <= 50))
         return { artifactContent: text, artifactMediaType: mediaType } as const;
@@ -1219,10 +1214,9 @@ function replayArtifactIntroduction(
     artifact = store.getArtifact(expected.workspaceId, expected.artifactId);
     turn = store.getTurn(expected.workspaceId, expected.threadId, expected.turnId);
   } catch (cause) {
-    throw Object.assign(
-      recoveryRequired('The Artifact introduction receipt has no matching owner tuple.'),
-      { cause }
-    );
+    throw recoveryRequired('The Artifact introduction receipt has no matching owner tuple.', {
+      cause,
+    });
   }
   store.assertArtifactContent(artifact);
   const origin = artifact.origin;
@@ -1274,8 +1268,8 @@ function replayArtifactIntroduction(
  * @param message Product-safe recovery diagnostic.
  * @returns Structured recovery error.
  */
-function recoveryRequired(message: string): ArtifactAuthorityError {
-  return new ArtifactAuthorityError('recovery_required', message);
+function recoveryRequired(message: string, options?: ErrorOptions): ArtifactAuthorityError {
+  return new ArtifactAuthorityError('recovery_required', message, options);
 }
 
 /** Preserves the Artifact authority and command owners' exact refusal classes and fallback. */

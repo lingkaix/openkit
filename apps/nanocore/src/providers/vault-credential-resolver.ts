@@ -168,11 +168,9 @@ export async function revokeVaultProviderCredential(
     backend.revoke({ referenceId });
     await revokeVaultReference(input.coreDb, { referenceId });
   } catch (cause) {
-    throw Object.assign(
-      new VaultBackendError(
-        'backend-unavailable',
-        'Vault mutation failed; inspect inventory before a new request.'
-      ),
+    throw new VaultBackendError(
+      'backend-unavailable',
+      'Vault mutation failed; inspect inventory before a new request.',
       { cause }
     );
   }

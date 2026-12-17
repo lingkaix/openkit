@@ -284,8 +284,9 @@ export function createWorkerEnvironmentPreparation(
         throw new Error();
       }
     } catch (cause) {
-      throw Object.assign(
-        new WorkerEnvironmentOperationError('not_found', 'Preparation candidate was not found.'),
+      throw new WorkerEnvironmentOperationError(
+        'not_found',
+        'Preparation candidate was not found.',
         { cause }
       );
     }
@@ -1448,10 +1449,9 @@ function requireAdministrationThread(store: FsStore, workspaceId: string, thread
     const thread = store.getThread(workspaceId, threadId);
     if (workspace.kind !== 'personal' || thread.entryPath !== 'administration') throw new Error();
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError('not_found', 'Administration Thread was not found.'),
-      { cause }
-    );
+    throw new WorkerEnvironmentOperationError('not_found', 'Administration Thread was not found.', {
+      cause,
+    });
   }
 }
 
@@ -1466,10 +1466,9 @@ function requireRunningAdministrationTurn(
   try {
     turn = store.getTurn(workspaceId, threadId, turnId);
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError('not_found', 'Administration Turn was not found.'),
-      { cause }
-    );
+    throw new WorkerEnvironmentOperationError('not_found', 'Administration Turn was not found.', {
+      cause,
+    });
   }
   if (turn.status !== 'running') {
     throw new WorkerEnvironmentOperationError(
@@ -1577,10 +1576,9 @@ function requireArtifactById(
   try {
     return store.getArtifact(workspaceId, artifactId);
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError('not_found', 'Preparation candidate was not found.'),
-      { cause }
-    );
+    throw new WorkerEnvironmentOperationError('not_found', 'Preparation candidate was not found.', {
+      cause,
+    });
   }
 }
 
@@ -1608,7 +1606,7 @@ function parseCandidateBody<T>(
   try {
     value = JSON.parse(artifact.content.body);
   } catch (cause) {
-    throw Object.assign(candidateConflict(`${label} candidate content is invalid.`), { cause });
+    throw candidateConflict(`${label} candidate content is invalid.`, { cause });
   }
   const parsed = schema.safeParse(value);
   if (!parsed.success || JSON.stringify(parsed.data) !== artifact.content.body) {
@@ -1771,8 +1769,11 @@ function digest(value: string): string {
 }
 
 /** Creates one stable candidate-integrity failure. */
-function candidateConflict(message: string): WorkerEnvironmentOperationError {
-  return new WorkerEnvironmentOperationError('candidate_conflict', message);
+function candidateConflict(
+  message: string,
+  options?: ErrorOptions
+): WorkerEnvironmentOperationError {
+  return new WorkerEnvironmentOperationError('candidate_conflict', message, options);
 }
 
 /** Creates one stable incomplete-preparation failure. */

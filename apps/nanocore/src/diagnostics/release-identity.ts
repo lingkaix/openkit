@@ -49,8 +49,9 @@ export function readReleaseIdentity(
           : undefined);
       return fallback ? readReleaseIdentity(fallback) : { releaseTag: null, sourceCommit: null };
     }
-    throw Object.assign(
-      new BootConfigError('invalid_release_identity', 'Release identity file could not be read.'),
+    throw new BootConfigError(
+      'invalid_release_identity',
+      'Release identity file could not be read.',
       { cause: error }
     );
   }
@@ -60,8 +61,9 @@ export function readReleaseIdentity(
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     parsed = JSON.parse(text);
   } catch (cause) {
-    throw Object.assign(
-      new BootConfigError('invalid_release_identity', 'Release identity file is not valid JSON.'),
+    throw new BootConfigError(
+      'invalid_release_identity',
+      'Release identity file is not valid JSON.',
       { cause }
     );
   }

@@ -485,8 +485,8 @@ function settleWrite(
   };
 }
 
-function factRefusal(reason: string): NanoHostDesiredObjectsRefusal {
-  return new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', reason);
+function factRefusal(reason: string, options?: ErrorOptions): NanoHostDesiredObjectsRefusal {
+  return new NanoHostDesiredObjectsRefusal('nanohost_object_protocol_fault', reason, 409, options);
 }
 
 function readJournalOrRefuse<T>(read: () => T): T {
@@ -536,10 +536,8 @@ function findImageAcquireSteps(
     try {
       invocation = JSON.parse(row.invocationJson) as typeof invocation;
     } catch (cause) {
-      throw Object.assign(
-        factRefusal(
-          `Core execution step (${row.executionId}/${row.stepId}) has corrupt invocation_json.`
-        ),
+      throw factRefusal(
+        `Core execution step (${row.executionId}/${row.stepId}) has corrupt invocation_json.`,
         { cause }
       );
     }

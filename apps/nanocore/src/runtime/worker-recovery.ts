@@ -578,10 +578,7 @@ export async function recoverWorkerCheckpointStopReason(
   try {
     turn = store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
   } catch (cause) {
-    throw Object.assign(
-      workerCheckpointProofRefusal('Worker checkpoint is missing its Turn owner.'),
-      { cause }
-    );
+    throw workerCheckpointProofRefusal('Worker checkpoint is missing its Turn owner.', { cause });
   }
   if (!checkpoint.workerSessionId)
     throw workerCheckpointProofRefusal('Worker checkpoint has no launch.');
@@ -589,9 +586,7 @@ export async function recoverWorkerCheckpointStopReason(
   try {
     run = readTurnSandboxRun(workspaceDb.sqlite, checkpoint);
   } catch (cause) {
-    throw Object.assign(workerCheckpointProofRefusal('Worker checkpoint has no original run.'), {
-      cause,
-    });
+    throw workerCheckpointProofRefusal('Worker checkpoint has no original run.', { cause });
   }
   const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
     workspaceId: checkpoint.workspaceId,
@@ -647,10 +642,9 @@ export async function recoverWorkerCheckpointStopReason(
         throw workerCheckpointProofRefusal('Missing original worker environment package.');
       environmentPackage = record.snapshot;
     } catch (cause) {
-      throw Object.assign(
-        workerCheckpointProofRefusal('Worker checkpoint is missing its environment package.'),
-        { cause }
-      );
+      throw workerCheckpointProofRefusal('Worker checkpoint is missing its environment package.', {
+        cause,
+      });
     }
     if (
       environmentPackage.agent.agentId !== turn.agentId ||
@@ -763,8 +757,8 @@ export async function recoverWorkerCheckpointStopReason(
 }
 
 /** Carries an owned and bounded proof diagnostic to the checkpoint recovery boundary. */
-function workerCheckpointProofRefusal(message: string): OperationError {
-  return new OperationError('recovery_required', message, 409);
+function workerCheckpointProofRefusal(message: string, options?: ErrorOptions): OperationError {
+  return new OperationError('recovery_required', message, 409, options);
 }
 
 /**

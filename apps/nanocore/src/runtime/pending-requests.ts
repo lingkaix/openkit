@@ -2857,12 +2857,10 @@ function parseJson(value: string): unknown {
   try {
     return JSON.parse(value);
   } catch (cause) {
-    throw Object.assign(
-      new PendingRequestCommandError(
-        'recovery_required',
-        'The pending request JSON is not readable.',
-        409
-      ),
+    throw new PendingRequestCommandError(
+      'recovery_required',
+      'The pending request JSON is not readable.',
+      409,
       { cause }
     );
   }

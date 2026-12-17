@@ -2,8 +2,8 @@ import { hashOpenKitTreeEntries, type OpenKitTreeEntry } from '@openkit/config-s
 
 /** Invalid authored catalog supply, including unsupported plugin declarations and unrepresentable ids. */
 export class CatalogInputError extends Error {
-  public constructor(message: string) {
-    super(message);
+  public constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'CatalogInputError';
   }
 }

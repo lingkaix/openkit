@@ -326,9 +326,7 @@ function replayMaterialCreate(workspaceDb: WorkspaceDb, record: CommandRequestRe
   try {
     getWorkspaceMaterial(workspaceDb, record.response.id);
   } catch (cause) {
-    throw Object.assign(recoveryRequired('The Material create receipt has no matching owner.'), {
-      cause,
-    });
+    throw recoveryRequired('The Material create receipt has no matching owner.', { cause });
   }
   return { materialId: record.response.id };
 }
@@ -363,10 +361,7 @@ function replayMaterialSave(
   try {
     getWorkspaceMaterialRevision(workspaceDb, materialId, record.response.id);
   } catch (cause) {
-    throw Object.assign(
-      recoveryRequired('The Material save receipt has no matching revision owner.'),
-      { cause }
-    );
+    throw recoveryRequired('The Material save receipt has no matching revision owner.', { cause });
   }
   return {
     materialId,
@@ -402,18 +397,14 @@ function replayMaterialBinding<const Outcome extends BindingOutcome>(
   try {
     requireThreadTarget(store, workspaceId, threadId);
   } catch (cause) {
-    throw Object.assign(
-      recoveryRequired('The Material binding receipt has no matching Thread owner.'),
-      { cause }
-    );
+    throw recoveryRequired('The Material binding receipt has no matching Thread owner.', { cause });
   }
   try {
     getWorkspaceMaterial(workspaceDb, materialId);
   } catch (cause) {
-    throw Object.assign(
-      recoveryRequired('The Material binding receipt has no matching Material owner.'),
-      { cause }
-    );
+    throw recoveryRequired('The Material binding receipt has no matching Material owner.', {
+      cause,
+    });
   }
   const owner = workspaceDb.sqlite
     .prepare(`SELECT 1 FROM thread_material_bindings
@@ -437,10 +428,9 @@ function requireThreadTarget(store: FsStore, workspaceId: string, threadId: stri
   try {
     store.getThread(workspaceId, threadId);
   } catch (cause) {
-    throw Object.assign(new Error('The requested Thread does not exist.'), {
+    throw Object.assign(new Error('The requested Thread does not exist.', { cause }), {
       code: 'stale' as const,
       status: 409 as const,
-      cause,
     });
   }
 }
@@ -469,9 +459,10 @@ function assertVerifiedContentDigest(content: string, expectedDigest: string): v
  * @returns Structural recovery error.
  */
 function recoveryRequired(
-  message: string
+  message: string,
+  options?: ErrorOptions
 ): Error & { readonly code: 'recovery_required'; readonly status: 409 } {
-  return Object.assign(new Error(message), {
+  return Object.assign(new Error(message, options), {
     code: 'recovery_required' as const,
     status: 409 as const,
   });

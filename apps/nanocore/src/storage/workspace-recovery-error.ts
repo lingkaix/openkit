@@ -31,9 +31,10 @@ export class WorkspaceRecoveryError extends Error {
   /** Creates a refusal with a stable code and an English operator message. */
   constructor(
     readonly code: WorkspaceRecoveryErrorCode,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'WorkspaceRecoveryError';
   }
 }

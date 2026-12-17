@@ -326,11 +326,9 @@ export function readArtifactVersionHistory(
       throw new Error('The Artifact current-head projection is contradictory.');
     return versions;
   } catch (cause) {
-    throw Object.assign(
-      new ArtifactAuthorityError(
-        'recovery_required',
-        'The retained Artifact version history is unavailable.'
-      ),
+    throw new ArtifactAuthorityError(
+      'recovery_required',
+      'The retained Artifact version history is unavailable.',
       { cause }
     );
   }

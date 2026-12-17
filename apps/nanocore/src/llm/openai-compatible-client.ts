@@ -104,13 +104,16 @@ export class OpenAICompatibleProviderError extends Error {
    *
    * @param input Error details extracted from the upstream response.
    */
-  public constructor(input: {
-    message: string;
-    status: number;
-    code?: string;
-    type?: string | null;
-  }) {
-    super(input.message);
+  public constructor(
+    input: {
+      message: string;
+      status: number;
+      code?: string;
+      type?: string | null;
+    },
+    options?: ErrorOptions
+  ) {
+    super(input.message, options);
     this.name = 'OpenAICompatibleProviderError';
     this.status = input.status;
     this.code = input.code ?? 'provider_error';

@@ -581,8 +581,9 @@ function requireSourceThread(store: FsStore, workspaceId: string, threadId: stri
     if (workspaceIdForOwner(store.getThread(workspaceId, threadId).owner) !== workspaceId)
       throw new Error();
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError('workspace_access_denied', 'Workspace access denied.'),
+    throw new WorkerEnvironmentOperationError(
+      'workspace_access_denied',
+      'Workspace access denied.',
       { cause }
     );
   }
@@ -650,11 +651,9 @@ function prepareAgentConfigurationUpdate(
   try {
     read = configFiles.readFile(configuration.fileId);
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError(
-        'revision_conflict',
-        'Agent configuration revision changed before activation.'
-      ),
+    throw new WorkerEnvironmentOperationError(
+      'revision_conflict',
+      'Agent configuration revision changed before activation.',
       { cause }
     );
   }
@@ -689,11 +688,9 @@ function prepareAgentConfigurationUpdate(
       })
     );
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError(
-        'invalid_request',
-        'Agent configuration cannot accept the resolved image digest.'
-      ),
+    throw new WorkerEnvironmentOperationError(
+      'invalid_request',
+      'Agent configuration cannot accept the resolved image digest.',
       { cause }
     );
   }
@@ -879,7 +876,7 @@ function readActivationResult(
   try {
     artifact = store.getArtifact(home.workspaceId, artifactId);
   } catch (cause) {
-    throw Object.assign(recoveryRequired('Activation result Artifact is unavailable.'), { cause });
+    throw recoveryRequired('Activation result Artifact is unavailable.', { cause });
   }
   if (
     artifact.version !== 1 ||
@@ -911,7 +908,7 @@ function readActivationResult(
   try {
     value = JSON.parse(artifact.content.body);
   } catch (cause) {
-    throw Object.assign(recoveryRequired('Activation result Artifact is invalid.'), { cause });
+    throw recoveryRequired('Activation result Artifact is invalid.', { cause });
   }
   const parsed = ActivateWorkerEnvironmentResponseSchema.safeParse(value);
   if (
@@ -1017,6 +1014,9 @@ function unavailable(message: string): WorkerEnvironmentOperationError {
 }
 
 /** Creates one closed partial-command failure that forbids effect replay. */
-function recoveryRequired(message: string): WorkerEnvironmentOperationError {
-  return new WorkerEnvironmentOperationError('recovery_required', message);
+function recoveryRequired(
+  message: string,
+  options?: ErrorOptions
+): WorkerEnvironmentOperationError {
+  return new WorkerEnvironmentOperationError('recovery_required', message, options);
 }

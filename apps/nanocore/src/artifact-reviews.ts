@@ -583,10 +583,9 @@ function parseReviewJson(value: string | null): unknown {
   try {
     return value === null ? null : JSON.parse(value);
   } catch (cause) {
-    throw Object.assign(
-      reviewError('recovery_required', 'The retained Artifact Review evidence is invalid.'),
-      { cause }
-    );
+    throw reviewError('recovery_required', 'The retained Artifact Review evidence is invalid.', {
+      cause,
+    });
   }
 }
 
@@ -858,10 +857,9 @@ function requireAppliedRevision(
       throw new Error('contradictory applied revision');
     }
   } catch (cause) {
-    throw Object.assign(
-      reviewError('recovery_required', 'The applied Material revision is contradictory.'),
-      { cause }
-    );
+    throw reviewError('recovery_required', 'The applied Material revision is contradictory.', {
+      cause,
+    });
   }
 }
 
@@ -884,8 +882,9 @@ function requireProposalAuthority(workspaceDb: WorkspaceDb, proposal: ArtifactMa
     getWorkspaceMaterialRevision(workspaceDb, proposal.materialId, material.currentRevisionId);
     return material;
   } catch (cause) {
-    throw Object.assign(
-      reviewError('recovery_required', 'The Material proposal base authority is contradictory.'),
+    throw reviewError(
+      'recovery_required',
+      'The Material proposal base authority is contradictory.',
       { cause }
     );
   }
@@ -1147,9 +1146,10 @@ function hasErrorCode(error: unknown, code: string): boolean {
 /** Creates a typed failure. @param code Stable code. @param message Safe summary. @returns Authority error. */
 function reviewError(
   code: ArtifactReviewErrorCode,
-  message: string
+  message: string,
+  options?: ErrorOptions
 ): Error & { readonly code: ArtifactReviewErrorCode; readonly status: 400 | 409 } {
-  return new ArtifactReviewError(code, message);
+  return new ArtifactReviewError(code, message, options);
 }
 /** Native-only verified bytes; preparation performs file I/O before the SQL savepoint. */
 export interface PreparedControlReviewCommand {
@@ -1197,10 +1197,9 @@ export async function prepareControlReviewCommand(
         stagedRequestId
       ).artifact;
     } catch (cause) {
-      throw Object.assign(
-        reviewError('recovery_required', 'The reviewed Artifact original is unavailable.'),
-        { cause }
-      );
+      throw reviewError('recovery_required', 'The reviewed Artifact original is unavailable.', {
+        cause,
+      });
     }
     const mediaType =
       artifact.content.format === 'file'
@@ -1242,10 +1241,9 @@ export async function prepareControlReviewCommand(
               })
             : null;
       } catch (cause) {
-        throw Object.assign(
-          reviewError('recovery_required', 'The reviewed Artifact original is unavailable.'),
-          { cause }
-        );
+        throw reviewError('recovery_required', 'The reviewed Artifact original is unavailable.', {
+          cause,
+        });
       }
       if (text !== null && !materialApply && text.split('\n').length > 50) text = null;
     } else text = artifact.content.body;

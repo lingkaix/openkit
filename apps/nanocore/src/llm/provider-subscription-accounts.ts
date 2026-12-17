@@ -471,8 +471,12 @@ export class ProviderSubscriptionAccountError extends Error {
    * @param code Stable manager error code.
    * @param message Fixed non-secret error message.
    */
-  public constructor(code: ProviderSubscriptionAccountErrorCode, message: string) {
-    super(message);
+  public constructor(
+    code: ProviderSubscriptionAccountErrorCode,
+    message: string,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
     this.name = 'ProviderSubscriptionAccountError';
     this.code = code;
   }
@@ -1569,11 +1573,9 @@ export class ProviderSubscriptionAccountManager {
                   await this.advanceCoreVersion(inspection.coreReference, entry.currentVersion);
                   this.writeLoggedInProjection(inspection.record);
                 } catch (cause) {
-                  throw Object.assign(
-                    new ProviderSubscriptionAccountError(
-                      'provider_subscription_projection_failed',
-                      'Provider subscription projection failed.'
-                    ),
+                  throw new ProviderSubscriptionAccountError(
+                    'provider_subscription_projection_failed',
+                    'Provider subscription projection failed.',
                     { cause }
                   );
                 }
@@ -1628,11 +1630,9 @@ export class ProviderSubscriptionAccountManager {
                   vaultReferenceId: referenceId,
                 });
               } catch (cause) {
-                throw Object.assign(
-                  new ProviderSubscriptionAccountError(
-                    'provider_subscription_projection_failed',
-                    'Provider subscription projection failed.'
-                  ),
+                throw new ProviderSubscriptionAccountError(
+                  'provider_subscription_projection_failed',
+                  'Provider subscription projection failed.',
                   { cause }
                 );
               }

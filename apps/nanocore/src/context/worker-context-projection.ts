@@ -4,8 +4,8 @@ import { launchForTurn } from '../storage/turn-launch-records.js';
 export class WorkerContextProjectionError extends Error {
   public readonly code = 'recovery_required';
   public readonly status = 409;
-  public constructor(_code: string, message: string) {
-    super(message);
+  public constructor(_code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
   }
 }
 
@@ -400,10 +400,8 @@ function* readVerifiedThreadWorkerContextTracesWithOwners(
     }
     return traces;
   } catch (cause) {
-    throw Object.assign(
-      recoveryRequired(
-        `Worker Context Package verification failed: owner=worker-context-projection; check=${failedCheck}; stage=thread-material-read.`
-      ),
+    throw recoveryRequired(
+      `Worker Context Package verification failed: owner=worker-context-projection; check=${failedCheck}; stage=thread-material-read.`,
       { cause }
     );
   }
@@ -441,6 +439,6 @@ export async function projectThreadMaterialContext(
 }
 
 /** Creates the product-safe fail-closed error used by S16 read projections. */
-function recoveryRequired(message: string): WorkerContextProjectionError {
-  return new WorkerContextProjectionError('recovery_required', message);
+function recoveryRequired(message: string, options?: ErrorOptions): WorkerContextProjectionError {
+  return new WorkerContextProjectionError('recovery_required', message, options);
 }

@@ -8649,11 +8649,9 @@ export class FsStore {
           artifactVersion
         );
       } catch (cause) {
-        throw Object.assign(
-          new ArtifactAuthorityError(
-            'recovery_required',
-            'The retained Artifact version is unavailable.'
-          ),
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'The retained Artifact version is unavailable.',
           { cause }
         );
       }
@@ -9231,10 +9229,9 @@ export class FsStore {
           contentDigest: artifact.contentDigest,
         });
       } catch (cause) {
-        throw Object.assign(
-          new ArtifactAuthorityError('recovery_required', 'The Artifact file is unavailable.'),
-          { cause }
-        );
+        throw new ArtifactAuthorityError('recovery_required', 'The Artifact file is unavailable.', {
+          cause,
+        });
       }
       return;
     }

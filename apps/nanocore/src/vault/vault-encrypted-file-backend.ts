@@ -585,7 +585,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       assertReferenceDirectory(this.storeDir, referenceId);
       value = JSON.parse(readEncryptedFileVaultText(path));
     } catch (cause) {
-      throw Object.assign(unavailable('Encrypted-file vault state is invalid.'), { cause });
+      throw unavailable('Encrypted-file vault state is invalid.', { cause });
     }
     // Unsupported formats must not enter malformed-v1 revocation recovery.
     try {
@@ -611,7 +611,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
     try {
       assertVaultEntryMetadata(value.metadata as VaultEntryMetadata);
     } catch (cause) {
-      throw Object.assign(unavailable('Encrypted-file vault state is invalid.'), { cause });
+      throw unavailable('Encrypted-file vault state is invalid.', { cause });
     }
     if (
       !Number.isSafeInteger(value.currentVersion) ||
@@ -846,9 +846,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
     try {
       rmSync(path);
     } catch (cause) {
-      throw Object.assign(unavailable('Encrypted-file vault material could not be destroyed.'), {
-        cause,
-      });
+      throw unavailable('Encrypted-file vault material could not be destroyed.', { cause });
     }
   }
 
@@ -1218,9 +1216,7 @@ function pathExistsWithoutFollowing(path: string): boolean {
     ) {
       return false;
     }
-    throw Object.assign(unavailable('Encrypted-file vault path could not be inspected.'), {
-      cause: error,
-    });
+    throw unavailable('Encrypted-file vault path could not be inspected.', { cause: error });
   }
 }
 
@@ -1230,6 +1226,6 @@ function pathExistsWithoutFollowing(path: string): boolean {
  * @param message Fixed non-secret diagnostic.
  * @returns Typed backend error.
  */
-function unavailable(message: string): VaultBackendError {
-  return new VaultBackendError('backend-unavailable', message);
+function unavailable(message: string, options?: ErrorOptions): VaultBackendError {
+  return new VaultBackendError('backend-unavailable', message, options);
 }

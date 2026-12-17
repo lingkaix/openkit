@@ -238,9 +238,10 @@ export class NanoHostDesiredObjectsRefusal extends Error {
       | 'nanohost_object_sync_rejected'
       | 'nanohost_object_protocol_fault',
     message: string,
-    public readonly status: 409 | 400 = 409
+    public readonly status: 409 | 400 = 409,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'NanoHostDesiredObjectsRefusal';
   }
 }
@@ -1675,11 +1676,10 @@ function decodeSettlementMetaJson(
   try {
     parsed = JSON.parse(rawJson);
   } catch (cause) {
-    throw Object.assign(
-      new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained desired object ${object.id} settlement_meta_json is not valid JSON.`
-      ),
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained desired object ${object.id} settlement_meta_json is not valid JSON.`,
+      undefined,
       { cause }
     );
   }
@@ -1906,10 +1906,12 @@ export function serializeStoredSettlementMeta(
 export function parseStoredDesiredObjectRow(
   row: typeof hostDesiredObjects.$inferSelect
 ): ParsedStoredDesiredObjectRow {
-  const fault = (detail: string): NanoHostDesiredObjectsRefusal =>
+  const fault = (detail: string, options?: ErrorOptions): NanoHostDesiredObjectsRefusal =>
     new NanoHostDesiredObjectsRefusal(
       'nanohost_object_protocol_fault',
-      `Retained desired object ${String(row.objectId)} ${detail}`
+      `Retained desired object ${String(row.objectId)} ${detail}`,
+      409,
+      options
     );
   if (row.schemaVersion !== 1) {
     throw fault(`has unsupported FORMAT-02 schema_version ${String(row.schemaVersion)}.`);
@@ -1991,7 +1993,7 @@ export function parseStoredDesiredObjectRow(
   try {
     rawSpec = JSON.parse(row.specJson);
   } catch (cause) {
-    throw Object.assign(fault('spec_json is not valid JSON.'), { cause });
+    throw fault('spec_json is not valid JSON.', { cause });
   }
   if (!isPlainRecord(rawSpec)) {
     throw fault('spec_json must be a JSON object.');
@@ -2029,7 +2031,7 @@ export function parseStoredDesiredObjectRow(
     try {
       rawStatus = JSON.parse(row.lastStatusJson);
     } catch (cause) {
-      throw Object.assign(fault('last_status_json is not valid JSON.'), { cause });
+      throw fault('last_status_json is not valid JSON.', { cause });
     }
     const parsedStatus = HostObjectStatusSchema.safeParse(rawStatus);
     if (!parsedStatus.success) {
@@ -2147,11 +2149,10 @@ export function parseStoredOutboxRow(
   try {
     rawProj = JSON.parse(row.projectionJson);
   } catch (cause) {
-    throw Object.assign(
-      new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Retained handoff outbox row ${row.handoffId} projection_json is not valid JSON.`
-      ),
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Retained handoff outbox row ${row.handoffId} projection_json is not valid JSON.`,
+      undefined,
       { cause }
     );
   }

@@ -469,12 +469,10 @@ function replayConversationCommand(
       )
         throw new Error('Interrupted Chat lineage is contradictory.');
     } catch (cause) {
-      throw Object.assign(
-        new TurnStartValidationError(
-          'recovery_required',
-          'The Chat command receipt does not match its durable Turn lineage.',
-          409
-        ),
+      throw new TurnStartValidationError(
+        'recovery_required',
+        'The Chat command receipt does not match its durable Turn lineage.',
+        409,
         { cause }
       );
     }
@@ -2349,9 +2347,12 @@ function directTaskModeRecoveryError(message: string, cause?: unknown): TurnStar
       // Optional diagnostics cannot replace the original recovery refusal.
     }
   }
-  const error = new TurnStartValidationError('recovery_required', message, 409);
-  if (cause !== undefined) error.cause = cause;
-  return error;
+  return new TurnStartValidationError(
+    'recovery_required',
+    message,
+    409,
+    cause === undefined ? undefined : { cause }
+  );
 }
 
 /**
@@ -3055,12 +3056,10 @@ export function createConversationService({
       } catch (error) {
         if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'not-committed')
           pending.delete(turnId);
-        throw Object.assign(
-          new TurnStartValidationError(
-            'recovery_required',
-            'The Assistant terminal publication requires inspection.',
-            409
-          ),
+        throw new TurnStartValidationError(
+          'recovery_required',
+          'The Assistant terminal publication requires inspection.',
+          409,
           { cause: error }
         );
       } finally {
@@ -3582,12 +3581,10 @@ export function createConversationService({
             store.getArtifactVersion(workspaceId, artifact.id, reference.artifactVersion).artifact
           );
         } catch (cause) {
-          throw Object.assign(
-            new TurnStartValidationError(
-              'artifact_version_mismatch',
-              'The selected Artifact version is unavailable.',
-              409
-            ),
+          throw new TurnStartValidationError(
+            'artifact_version_mismatch',
+            'The selected Artifact version is unavailable.',
+            409,
             { cause }
           );
         }
@@ -5142,12 +5139,10 @@ export function createConversationService({
                 inputTurn
               );
             } catch (cause) {
-              throw Object.assign(
-                new TurnStartValidationError(
-                  'recovery_required',
-                  'The accepted Turn input proof is unavailable.',
-                  409
-                ),
+              throw new TurnStartValidationError(
+                'recovery_required',
+                'The accepted Turn input proof is unavailable.',
+                409,
                 { cause }
               );
             }

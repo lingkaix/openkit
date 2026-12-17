@@ -4673,11 +4673,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 )
                   throw new NanoHostCleanupFencePendingError();
               } catch (cause) {
-                throw Object.assign(
-                  new WorkerGovernanceCapacityUnavailableError(
-                    'The original Sandbox member proof is unavailable before adoption.',
-                    'placement'
-                  ),
+                throw new WorkerGovernanceCapacityUnavailableError(
+                  'The original Sandbox member proof is unavailable before adoption.',
+                  'placement',
                   { cause }
                 );
               }

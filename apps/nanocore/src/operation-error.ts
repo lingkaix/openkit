@@ -90,8 +90,8 @@ export class TurnStartValidationError extends Error {
    * @param message User-facing error message.
    * @param status HTTP status code.
    */
-  public constructor(code: string, message: string, status = 400) {
-    super(message);
+  public constructor(code: string, message: string, status = 400, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'TurnStartValidationError';
     this.code = code;
     this.status = status;
@@ -128,8 +128,8 @@ export class WorkerControlGatewayError extends Error {
    * @param message Human-readable message.
    * @param status HTTP status.
    */
-  public constructor(code: string, message: string, status: number) {
-    super(message);
+  public constructor(code: string, message: string, status: number, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'WorkerControlGatewayError';
     this.code = code;
     this.status = status;

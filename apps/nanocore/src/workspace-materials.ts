@@ -80,9 +80,10 @@ export class WorkspaceMaterialError extends Error {
   readonly status: 400 | 409;
   constructor(
     readonly code: WorkspaceMaterialErrorCode,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'WorkspaceMaterialError';
     this.status = code === 'source_digest_mismatch' ? 400 : 409;
   }
@@ -783,11 +784,9 @@ export function applyControlMaterialCommand(
         try {
           getWorkspaceMaterial(db, prior.response.id);
         } catch (cause) {
-          throw Object.assign(
-            materialError(
-              'recovery_required',
-              'The Material create receipt has no matching owner.'
-            ),
+          throw materialError(
+            'recovery_required',
+            'The Material create receipt has no matching owner.',
             { cause }
           );
         }
@@ -802,11 +801,9 @@ export function applyControlMaterialCommand(
         try {
           getWorkspaceMaterialRevision(db, command.input.materialId, prior.response.id);
         } catch (cause) {
-          throw Object.assign(
-            materialError(
-              'recovery_required',
-              'The Material save receipt has no matching revision owner.'
-            ),
+          throw materialError(
+            'recovery_required',
+            'The Material save receipt has no matching revision owner.',
             { cause }
           );
         }
@@ -832,11 +829,9 @@ export function applyControlMaterialCommand(
         try {
           getWorkspaceMaterial(db, input.materialId);
         } catch (cause) {
-          throw Object.assign(
-            materialError(
-              'recovery_required',
-              'The Material binding receipt has no matching Material owner.'
-            ),
+          throw materialError(
+            'recovery_required',
+            'The Material binding receipt has no matching Material owner.',
             { cause }
           );
         }
@@ -1633,7 +1628,8 @@ function contentDigest(content: string): string {
 /** Creates one S16 error. @param code Stable code. @param message Failure summary. @returns Typed error. */
 function materialError(
   code: WorkspaceMaterialErrorCode,
-  message: string
+  message: string,
+  options?: ErrorOptions
 ): Error & { readonly code: WorkspaceMaterialErrorCode; readonly status: 400 | 409 } {
-  return new WorkspaceMaterialError(code, message);
+  return new WorkspaceMaterialError(code, message, options);
 }

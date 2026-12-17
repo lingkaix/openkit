@@ -858,7 +858,7 @@ function assertWritableTurn(
   try {
     thread = store.getThread(workspaceId, threadId);
   } catch (cause) {
-    throw Object.assign(new KernelCommandError('not_found', 'Thread not found.'), { cause });
+    throw new KernelCommandError('not_found', 'Thread not found.', undefined, { cause });
   }
   if (
     !isThreadVisible(
@@ -877,7 +877,7 @@ function assertWritableTurn(
   try {
     turn = store.getTurn(workspaceId, threadId, turnId);
   } catch (cause) {
-    throw Object.assign(new KernelCommandError('not_found', 'Thread not found.'), { cause });
+    throw new KernelCommandError('not_found', 'Thread not found.', undefined, { cause });
   }
   if (isSealedTurnTerminal(turn.status)) {
     throw new KernelCommandError('access_denied', 'Turn is not writable for publication.');
@@ -903,9 +903,7 @@ function assertThreadReadable(
   try {
     thread = store.getThread(workspaceId, threadId);
   } catch (cause) {
-    throw Object.assign(new KernelCommandError('not_found', 'Presentation was not found.'), {
-      cause,
-    });
+    throw new KernelCommandError('not_found', 'Presentation was not found.', undefined, { cause });
   }
   if (
     !isThreadVisible(
@@ -924,9 +922,7 @@ function parsePresentationSource(row: PresentationRow): GenerativePresentation['
   try {
     return GenerativeUiSourceSchema.parse(JSON.parse(row.source_json));
   } catch (cause) {
-    throw Object.assign(new KernelCommandError('not_found', 'Presentation was not found.'), {
-      cause,
-    });
+    throw new KernelCommandError('not_found', 'Presentation was not found.', undefined, { cause });
   }
 }
 
@@ -985,7 +981,7 @@ function assertItemSourcePublishable(
   try {
     destThread = context.store.getThread(context.workspaceId, destThreadId);
   } catch (cause) {
-    throw Object.assign(new KernelCommandError('not_found', 'Thread not found.'), { cause });
+    throw new KernelCommandError('not_found', 'Thread not found.', undefined, { cause });
   }
   const sourceThread = context.store.getThread(workspaceIdForOwner(item.owner), item.threadId);
   // Administrator read eligibility does not authorize disclosure into a different audience.

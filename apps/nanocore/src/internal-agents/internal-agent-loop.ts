@@ -117,9 +117,10 @@ export type InternalAgentProviderCall = (
 export class InternalAgentProviderError extends Error {
   public constructor(
     public readonly code: string,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'InternalAgentProviderError';
   }
 }

@@ -875,8 +875,10 @@ function nextSchemaRevision(appDb: AppDb, currentRevision: number): number {
       highest = Math.max(highest, retained.schemaRevision);
     }
   } catch (cause) {
-    throw Object.assign(
-      new KernelCommandError('unavailable', 'App definition history is unavailable.'),
+    throw new KernelCommandError(
+      'unavailable',
+      'App definition history is unavailable.',
+      undefined,
       { cause }
     );
   }

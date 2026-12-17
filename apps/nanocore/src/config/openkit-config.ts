@@ -94,11 +94,9 @@ function loadConfigFile(
   try {
     parsedConfig = readRetainedV1(parsedJsonc, (record) => OpenKitConfigSchema.safeParse(record));
   } catch (cause) {
-    throw Object.assign(
-      new BootConfigError(
-        'invalid_openkit_config',
-        `Invalid OpenKit config ${configPath}: Unsupported retained record format.`
-      ),
+    throw new BootConfigError(
+      'invalid_openkit_config',
+      `Invalid OpenKit config ${configPath}: Unsupported retained record format.`,
       { cause }
     );
   }

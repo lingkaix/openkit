@@ -271,12 +271,10 @@ export function checkResourcePolicyCommandIntent(
   try {
     thread = dependencies.store.getThread(record.workspaceId, change.resource.id);
   } catch (cause) {
-    throw Object.assign(
-      new PendingRequestCommandError(
-        'workspace_access_denied',
-        'The requested resource is unavailable.',
-        403
-      ),
+    throw new PendingRequestCommandError(
+      'workspace_access_denied',
+      'The requested resource is unavailable.',
+      403,
       { cause }
     );
   }

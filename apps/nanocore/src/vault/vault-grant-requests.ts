@@ -172,12 +172,10 @@ function administrator(dependencies: Dependencies, actor: Actor): void {
   try {
     authority = requireCurrentDeploymentAdmin(dependencies.coreDb, actor);
   } catch (cause) {
-    throw Object.assign(
-      new PendingRequestCommandError(
-        'deployment_admin_required',
-        'Current deployment administrator authority is required.',
-        403
-      ),
+    throw new PendingRequestCommandError(
+      'deployment_admin_required',
+      'Current deployment administrator authority is required.',
+      403,
       { cause }
     );
   }
@@ -1098,12 +1096,10 @@ export function createVaultGrantRequestImplementations(
             input.threadId
           );
           if (current.claim === 'finished')
-            throw Object.assign(
-              new PendingRequestCommandError(
-                'recovery_required',
-                'The grant outcome is retained; inspect completion evidence before another request.',
-                409
-              ),
+            throw new PendingRequestCommandError(
+              'recovery_required',
+              'The grant outcome is retained; inspect completion evidence before another request.',
+              409,
               { cause }
             );
           const failed = await store!.applyPendingRequestCommand(input.workspaceId, {
@@ -1131,22 +1127,18 @@ export function createVaultGrantRequestImplementations(
             !failed.requestIds.includes(record.requestId) ||
             failedRecord.claim !== 'finished'
           )
-            throw Object.assign(
-              new PendingRequestCommandError(
-                'recovery_required',
-                'The execution disposition requires inspection.',
-                409
-              ),
+            throw new PendingRequestCommandError(
+              'recovery_required',
+              'The execution disposition requires inspection.',
+              409,
               { cause }
             );
-          throw Object.assign(
-            new PendingRequestCommandError(
-              'vault_issue_unknown',
-              coreAttempted
-                ? 'Grant issue requires inspection of the request, grant inventory and Audit.'
-                : 'Current authority refused the grant; no grant was issued.',
-              409
-            ),
+          throw new PendingRequestCommandError(
+            'vault_issue_unknown',
+            coreAttempted
+              ? 'Grant issue requires inspection of the request, grant inventory and Audit.'
+              : 'Current authority refused the grant; no grant was issued.',
+            409,
             { cause }
           );
         }

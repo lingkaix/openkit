@@ -729,9 +729,10 @@ class WorkerInferenceRouteError extends Error {
     code: string,
     message: string,
     status: number,
-    type: 'invalid_request_error' | 'provider_error' = 'invalid_request_error'
+    type: 'invalid_request_error' | 'provider_error' = 'invalid_request_error',
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'WorkerInferenceRouteError';
     this.code = code;
     this.status = status;
@@ -991,12 +992,11 @@ async function startWorkerInferenceCall(input: {
     };
   } catch (cause) {
     workspaceDb?.sqlite.close();
-    throw Object.assign(
-      new WorkerInferenceRouteError(
-        'worker_inference_unavailable',
-        'Worker inference durable attribution is unavailable.',
-        503
-      ),
+    throw new WorkerInferenceRouteError(
+      'worker_inference_unavailable',
+      'Worker inference durable attribution is unavailable.',
+      503,
+      undefined,
       { cause }
     );
   }
@@ -2780,12 +2780,11 @@ export function registerWorkerInferenceRoutes({
           'worker_inference_cancelled'
         );
         if (cancelled)
-          throw Object.assign(
-            new WorkerInferenceRouteError(
-              'worker_inference_cancelled',
-              'Worker inference request was cancelled.',
-              499
-            ),
+          throw new WorkerInferenceRouteError(
+            'worker_inference_cancelled',
+            'Worker inference request was cancelled.',
+            499,
+            undefined,
             { cause: error }
           );
         const providerFailure =
@@ -2803,13 +2802,11 @@ export function registerWorkerInferenceRoutes({
             providerFailure?.kind === 'auth_rejected') &&
           providerFailure?.kind !== 'cancelled'
         ) {
-          throw Object.assign(
-            new WorkerInferenceRouteError(
-              'context_compaction_unavailable',
-              'Context compaction is unavailable.',
-              503,
-              'provider_error'
-            ),
+          throw new WorkerInferenceRouteError(
+            'context_compaction_unavailable',
+            'Context compaction is unavailable.',
+            503,
+            'provider_error',
             { cause: error }
           );
         }
@@ -3522,13 +3519,13 @@ export function registerLlmGatewayRoutes({
       );
       if (supply) return supply;
     } catch (cause) {
-      throw Object.assign(
-        new OpenAICompatibleProviderError({
+      throw new OpenAICompatibleProviderError(
+        {
           code: 'gateway_not_configured',
           message: 'Gateway logical model configuration is unavailable.',
           status: 503,
           type: 'provider_error',
-        }),
+        },
         { cause }
       );
     }

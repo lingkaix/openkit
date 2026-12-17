@@ -45,9 +45,10 @@ export class KernelCommandError extends Error {
       status?: number;
       expectedRevision?: number;
       currentRevision?: number;
-    } = {}
+    } = {},
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'KernelCommandError';
     this.code = code;
     if (details.expectedRevision !== undefined) this.expectedRevision = details.expectedRevision;

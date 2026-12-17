@@ -134,10 +134,8 @@ function currentSourceThreadScopes(
       ...readThreadPolicyAncestors({ getThread: (_workspaceId, id) => read(id) }, read(threadId)),
     ];
   } catch (cause) {
-    throw Object.assign(
-      blockedWorkspaceSource(
-        'Current source Thread Policy lineage is unavailable. Restore Thread metadata and submit a new request, or remove this source input.'
-      ),
+    throw blockedWorkspaceSource(
+      'Current source Thread Policy lineage is unavailable. Restore Thread metadata and submit a new request, or remove this source input.',
       { cause }
     );
   } finally {
@@ -162,10 +160,8 @@ export function assertCurrentWorkspaceSources(
   try {
     current = readCurrent?.();
   } catch (cause) {
-    throw Object.assign(
-      blockedWorkspaceSource(
-        'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.'
-      ),
+    throw blockedWorkspaceSource(
+      'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.',
       { cause }
     );
   }
@@ -209,6 +205,9 @@ export function assertCurrentWorkspaceSources(
 }
 
 /** Creates the existing pre-dispatch source refusal without adding an outcome or retained field. */
-export function blockedWorkspaceSource(message: string): TurnStartValidationError {
-  return new TurnStartValidationError('workspace_data_source_blocked', message, 409);
+export function blockedWorkspaceSource(
+  message: string,
+  options?: ErrorOptions
+): TurnStartValidationError {
+  return new TurnStartValidationError('workspace_data_source_blocked', message, 409, options);
 }

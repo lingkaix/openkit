@@ -22,8 +22,8 @@ export class ArtifactAuthorityError extends Error {
    * @param code Stable S16 error code.
    * @param message Product-safe diagnostic.
    */
-  public constructor(code: ArtifactAuthorityErrorCode, message: string) {
-    super(message);
+  public constructor(code: ArtifactAuthorityErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'ArtifactAuthorityError';
     this.code = code;
     this.status = ['invalid_request', 'source_digest_mismatch'].includes(code) ? 400 : 409;

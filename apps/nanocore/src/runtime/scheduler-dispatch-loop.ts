@@ -720,12 +720,10 @@ async function dispatchSchedulerAdmission(
         try {
           settled = await requireSchedulerExecutionAttemptAsync(input.coreDb, attempt.attemptId);
         } catch (cause) {
-          throw Object.assign(
-            new TurnStartValidationError(
-              'recovery_required',
-              'Scheduler submission cannot be verified.',
-              409
-            ),
+          throw new TurnStartValidationError(
+            'recovery_required',
+            'Scheduler submission cannot be verified.',
+            409,
             { cause }
           );
         }

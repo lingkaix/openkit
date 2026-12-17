@@ -5160,7 +5160,7 @@ export function applyControlCoreJournal(
       try {
         requireCurrentDeploymentAdmin(db, { kind: 'local', userId: input.actor.id });
       } catch (cause) {
-        throw Object.assign(new CoreJournalRefusal('Image execution provenance is unavailable.'), {
+        throw new CoreJournalRefusal('Image execution provenance is unavailable.', undefined, {
           cause,
         });
       }

@@ -652,9 +652,10 @@ export function readCoreJournalLineage(inputRefs: readonly string[]): WorkerLine
 export class CoreJournalRefusal extends Error {
   constructor(
     message: string,
-    readonly reasonCode?: 'idle_cleanup_result_only' | 'image_result_conflict'
+    readonly reasonCode?: 'idle_cleanup_result_only' | 'image_result_conflict',
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
   }
 }
 /** A known domain refusal retains its original message and result-only classification. */

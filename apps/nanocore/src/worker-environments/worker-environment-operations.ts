@@ -71,9 +71,10 @@ export class WorkerEnvironmentOperationError extends Error {
       | 'candidate_conflict'
       | 'effect_failed'
       | 'workspace_access_denied',
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'WorkerEnvironmentOperationError';
   }
 }
@@ -880,8 +881,9 @@ function requireOperationAuthority(
   try {
     requireCurrentDeploymentAdmin(coreDb, context.actor);
   } catch (cause) {
-    throw Object.assign(
-      new WorkerEnvironmentOperationError('workspace_access_denied', 'Workspace access denied.'),
+    throw new WorkerEnvironmentOperationError(
+      'workspace_access_denied',
+      'Workspace access denied.',
       { cause }
     );
   }

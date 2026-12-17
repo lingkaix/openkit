@@ -639,11 +639,9 @@ function fromResponses(
       try {
         args = JSON.parse(output.arguments);
       } catch (cause) {
-        throw Object.assign(
-          new InternalAgentProviderError(
-            'provider_response_invalid',
-            'Gateway returned invalid Tool arguments.'
-          ),
+        throw new InternalAgentProviderError(
+          'provider_response_invalid',
+          'Gateway returned invalid Tool arguments.',
           { cause }
         );
       }

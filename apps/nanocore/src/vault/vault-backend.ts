@@ -190,8 +190,8 @@ export class VaultBackendError extends Error {
    * @param code Stable vault backend error code.
    * @param message Redacted human-readable message.
    */
-  public constructor(code: VaultBackendErrorCode, message: string) {
-    super(`${code}: ${message}`);
+  public constructor(code: VaultBackendErrorCode, message: string, options?: ErrorOptions) {
+    super(`${code}: ${message}`, options);
     this.name = 'VaultBackendError';
     this.code = code;
   }

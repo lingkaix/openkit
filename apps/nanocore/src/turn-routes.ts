@@ -198,12 +198,10 @@ export async function startTurn(
             } catch (cause) {
               // A durable failed Turn remains readable; a successful Turn cannot hide failed closeout.
               if (current.status !== 'failed')
-                throw Object.assign(
-                  new TurnStartValidationError(
-                    'recovery_required',
-                    'The original Turn worker closeout failed.',
-                    409
-                  ),
+                throw new TurnStartValidationError(
+                  'recovery_required',
+                  'The original Turn worker closeout failed.',
+                  409,
                   { cause }
                 );
             }
@@ -327,12 +325,10 @@ export async function interruptProductTurn(input: {
             return acceptedTurn();
           }
         } catch (cause) {
-          throw Object.assign(
-            new TurnStartValidationError(
-              'recovery_required',
-              'The internal interruption requires inspection of its retained outcome.',
-              409
-            ),
+          throw new TurnStartValidationError(
+            'recovery_required',
+            'The internal interruption requires inspection of its retained outcome.',
+            409,
             { cause }
           );
         }
@@ -424,12 +420,10 @@ export async function interruptProductTurn(input: {
               );
               return acceptedTurn();
             } catch (cause) {
-              throw Object.assign(
-                new TurnStartValidationError(
-                  'recovery_required',
-                  'Worker admission raced interruption. Retry this interruption request to reconcile its current owner.',
-                  409
-                ),
+              throw new TurnStartValidationError(
+                'recovery_required',
+                'Worker admission raced interruption. Retry this interruption request to reconcile its current owner.',
+                409,
                 { cause }
               );
             }

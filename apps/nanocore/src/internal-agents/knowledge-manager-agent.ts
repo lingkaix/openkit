@@ -529,7 +529,7 @@ async function executeKnowledgeManagerAgent(
       );
     }
     throw timeout
-      ? Object.assign(new Error(timeout.message), { code: timeout.code, cause: error })
+      ? Object.assign(new Error(timeout.message, { cause: error }), { code: timeout.code })
       : error;
   }
 }
