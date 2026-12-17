@@ -76,7 +76,11 @@ async function abandonFixtureImageExecution(
 
 /** A new physical peer and real Core dispatch on each side of a cold restart.
  * Only the Host's inventory and image effects are controlled by the test. */
-export async function openPreparationHost(coreDb: CoreDb, generation: number) {
+export async function openPreparationHost(
+  coreDb: CoreDb,
+  generation: number,
+  retained: { sentRevision: number } = preparationHostInventory()
+) {
   const target = {
     deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
     identityId: 'prepare-host',
@@ -118,18 +122,8 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
     connectionGeneration: session.connectionGeneration,
   });
   const objectsExchange = dispatch.objectExchange;
-  const persistedLastSync = coreDb.sqlite
-    .prepare(
-      `SELECT last_sync_epoch AS epoch, last_sent_revision AS sentRevision
-       FROM host_desired_revisions
-       WHERE target_id = ?`
-    )
-    .get(target.targetId) as { epoch: string | null; sentRevision: number | null } | undefined;
-  let sentRevision =
-    persistedLastSync?.epoch === session.physicalEpoch &&
-    typeof persistedLastSync.sentRevision === 'number'
-      ? persistedLastSync.sentRevision
-      : 0;
+  // The caller carries this across reopen. Core's sent row is not the Host's memory.
+  let sentRevision = retained.sentRevision;
   let seq = 0;
   return {
     dispatch,
@@ -160,6 +154,7 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
         )
       );
       sentRevision = reply.revision;
+      retained.sentRevision = sentRevision;
       return reply;
     },
     async sync(status: HostObjectStatus) {
@@ -180,6 +175,7 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
         )
       );
       sentRevision = reply.revision;
+      retained.sentRevision = sentRevision;
       return reply;
     },
     async close() {

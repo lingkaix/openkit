@@ -165,6 +165,7 @@ describe('Worker environment App composition', () => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-prepare-reopen-'));
       let coreDb = openCoreDb(dataRoot);
       let host: Awaited<ReturnType<typeof openPreparationHost>> | undefined;
+      const retainedHost = preparationHostInventory();
       const stop = new AbortController();
       try {
         applyMigrations(coreDb);
@@ -240,7 +241,7 @@ describe('Worker environment App composition', () => {
             nanoHostStorage: peer.nativeStorage,
             nanoHostSessionDispatch: peer.dispatch,
           });
-        host = await openPreparationHost(coreDb, 1);
+        host = await openPreparationHost(coreDb, 1, retainedHost);
         await host.ready();
         const first = host.dispatch.objectExchange;
         const admit = first.admitImageObject.bind(first);
@@ -301,7 +302,7 @@ describe('Worker environment App composition', () => {
         coreDb.sqlite.close();
 
         coreDb = openCoreDb(dataRoot);
-        host = await openPreparationHost(coreDb, 2);
+        host = await openPreparationHost(coreDb, 2, retainedHost);
         store = new FsStore({ dataRoot });
         const recovered: { workspaceId: string; threadId: string; turnId: string }[] = [];
         await recoverWorkspaceAssistantTurns(store, (turn) => recovered.push(turn));

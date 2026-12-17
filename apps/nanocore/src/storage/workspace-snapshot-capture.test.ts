@@ -4284,24 +4284,24 @@ describe('C-a independent sealed generations', () => {
         drainingGate.mockRestore();
         post.mockRestore();
       }
-      const reacquired = client.tryPauseForWorkspaceCapture(targetDatabase);
-      expect(reacquired).not.toBeNull();
       if (failure === 'capture-worker-loss') {
+        const reacquired = client.tryPauseForWorkspaceCapture(targetDatabase);
+        expect(reacquired).not.toBeNull();
         await expect(reacquired).resolves.toBeTypeOf('function');
         (await reacquired!)();
         await expect(client.checkpoint(targetDatabase)).resolves.toBeDefined();
       } else {
-        // A failed host refuses the hold. A reattached host grants one, and the caller releases it.
-        const outcome = await Promise.resolve(reacquired).then(
-          (release) => ({ release }),
-          (error: unknown) => ({ error })
-        );
-        if ('release' in outcome && typeof outcome.release === 'function') outcome.release();
-        else {
-          expect(outcome).toMatchObject({
-            error: { code: 'unavailable', commit: 'not-committed' },
-          });
-        }
+        // Reattach runs while this capture gate is closed, so the new host leaves the target
+        // database unopened. That not-open answer is the reattach fact. The hold must be granted.
+        await expect(client.checkpoint(targetDatabase)).rejects.toMatchObject({
+          code: 'not-open',
+          commit: 'not-committed',
+        });
+        const reacquired = client.tryPauseForWorkspaceCapture(targetDatabase);
+        expect(reacquired).not.toBeNull();
+        const release = await reacquired;
+        expect(release).toBeTypeOf('function');
+        release();
       }
       const siblingInput = f.input();
       const afterLoss = createWorkspaceBackup({
