@@ -8192,12 +8192,29 @@ afterEach(async () => {
   await shutdownControlStoreWorkerClient();
 });
 
+const mcpStatementMethods = ['run', 'get', 'all'] as const;
+const mcpStatementPrototype = (() => {
+  const sample = new Database(':memory:');
+  const prototype = Object.getPrototypeOf(sample.prepare('SELECT 1'));
+  sample.close();
+  return prototype as {
+    run: (this: unknown, ...args: never[]) => unknown;
+    get: (this: unknown, ...args: never[]) => unknown;
+    all: (this: unknown, ...args: never[]) => unknown;
+  };
+})();
+// Captured at load, before any spy. A later observer must not treat an
+// installed spy as the native method: the native method calls back through it.
+const mcpStatementOriginals = {
+  run: mcpStatementPrototype.run,
+  get: mcpStatementPrototype.get,
+  all: mcpStatementPrototype.all,
+};
+
 /** Observes actual successful SQLite commit boundaries, including native transaction statements. */
 function observeMcpPhysicalCommits(workspacePath: string) {
   type Statement = ReturnType<Database.Database['prepare']>;
-  const sample = new Database(':memory:');
-  const statementPrototype = Object.getPrototypeOf(sample.prepare('SELECT 1'));
-  sample.close();
+  const statementPrototype = mcpStatementPrototype;
   const pending = new Map<Database.Database, string[]>();
   const savepoints = new Map<Database.Database, number[]>();
   const commits: string[][] = [];
@@ -8206,12 +8223,8 @@ function observeMcpPhysicalCommits(workspacePath: string) {
   let stopped = false;
   let beforeCommit: (() => void) | undefined;
   let afterCommit: ((writes: string[]) => void) | undefined;
-  const methods = ['run', 'get', 'all'] as const;
-  const originals = {
-    run: statementPrototype.run,
-    get: statementPrototype.get,
-    all: statementPrototype.all,
-  };
+  const methods = mcpStatementMethods;
+  const originals = mcpStatementOriginals;
   // Database.name and the native statement methods call back through this prototype.
   // Calling the saved function while the spy is installed re-enters it, so the
   // native call runs with the original methods installed.
@@ -8345,6 +8358,13 @@ function observeMcpPhysicalCommits(workspacePath: string) {
       spies.forEach((spy) => {
         spy.mockRestore();
       });
+      for (const method of methods) {
+        Object.defineProperty(statementPrototype, method, {
+          configurable: true,
+          writable: true,
+          value: originals[method],
+        });
+      }
     },
   };
 }
