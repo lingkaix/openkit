@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { responsibleUserIdForActor } from '@openkit/protocol';
-import { expect, it, onTestFinished } from 'vitest';
+import { WorkerCanonicalEventRecordSchema } from '@openkit/worker-protocol';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { commandRequestExpiresAt, commandRequestKey, type FsStore } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
@@ -17,12 +22,13 @@ import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
   currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
-import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import {
@@ -34,6 +40,7 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -50,9 +57,9 @@ import {
 } from './scheduler-dispatch-loop.js';
 import type { TurnStartRuntimeContext } from './types.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
+import { getWorkerControlAcceptedFinalStatus } from './worker-control-records.js';
 
-const TRANSCRIPT_FAULT =
-  'Worker transcript event reconciliation failed. diagnosticCodes=worker_transcript_invalid_json; rejectedEventSequences=[]';
+const UNKNOWN_CLOSEOUT_FAULT = 'Closeout cleanup lookup failed.';
 
 function prepareTestReceipt(entry: CoreSchedulerQueueEntry): IdempotentCommandReceipt {
   const scope = {
@@ -232,7 +239,7 @@ class CloseoutFaultExecutor extends SimulatedTurnExecutor {
     if (this.finalIntake) {
       await acceptCompletedFinal(this.fixtureCore, context.attemptId, registration, observedAt);
     }
-    throw new Error(TRANSCRIPT_FAULT);
+    throw new Error(UNKNOWN_CLOSEOUT_FAULT);
   }
 }
 
@@ -275,7 +282,7 @@ async function closeoutFixture(finalIntake: boolean) {
     queueEntryId: randomUUID(),
     requestId: randomUUID(),
     workspaceId: DEMO_WORKSPACE_ID,
-    threadId: 'th_00000000-0000-7000-8000-000000000001',
+    threadId: DEMO_THREAD_ID,
     turnId,
     requestedAgentId: agentSetup.manifest.id,
     triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
@@ -285,6 +292,61 @@ async function closeoutFixture(finalIntake: boolean) {
   });
   await publishTestAdmission(store, entry);
   return { coreDb, entry, store, turnExecutor, agentSetup, turnId };
+}
+
+async function nativeTranscriptCloseoutFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-turn-closeout-native-transcript-'));
+  const coreDb = createTestCoreDb(root);
+  ensureLocalUser(coreDb);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    closeTestCoreDb(coreDb);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const store = await createDemoStore({ dataRoot: root });
+  recordWorkspaceOwnerMembership({
+    coreDb,
+    ownerUserId: FIXTURE_LOCAL_USER_ID,
+    workspaceId: DEMO_WORKSPACE_ID,
+  });
+  const agentSetup = createTestAgentSetup({
+    requiredCapabilities: ['trusted-worker-inference-relay'],
+  });
+  await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
+  const configuration = createInMemoryRuntimeConfigSnapshot({
+    ...loadRuntimeConfig(root),
+    dataRoot: root,
+    agentManifests: [agentSetup.manifest],
+    gatewayConfig: createTestGatewayConfig(),
+    providerRegistry: localProviderRegistry(),
+  });
+  const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    readRuntimeConfig: () => configuration,
+  });
+  const turnId = testEntityId('tu', 'closeout-owner-transcript');
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: randomUUID(),
+    requestId: randomUUID(),
+    workspaceId: DEMO_WORKSPACE_ID,
+    threadId: DEMO_THREAD_ID,
+    turnId,
+    requestedAgentId: agentSetup.manifest.id,
+    triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+    text: 'Close out after the transcript owner rejects the transcript',
+    profileRef: 'default',
+    modelId: 'openai/gpt-5.2',
+  });
+  await publishTestAdmission(store, entry);
+  return {
+    attemptId: testEntityId('attempt', 'closeout-owner-transcript'),
+    coreDb,
+    entry,
+    launchId: testEntityId('launch', 'closeout-owner-transcript'),
+    native,
+    store,
+    turnId,
+  };
 }
 
 async function runCloseoutDispatch(fixture: Awaited<ReturnType<typeof closeoutFixture>>) {
@@ -306,22 +368,66 @@ async function settleCloseoutDispatch(fixture: Awaited<ReturnType<typeof closeou
   expect(dispatched.startedTurns).toHaveLength(1);
   const invocation = fixture.turnExecutor.invocation;
   if (!invocation) throw new Error('Scheduler closeout invocation was not retained.');
-  await invocation.catch((error: unknown) => {
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain('Worker transcript event reconciliation failed');
-  });
+  await expect(invocation).rejects.toBeInstanceOf(Error);
 }
 
-it('does not leave the Turn running when transcript reconciliation fails after final-status intake', async () => {
-  const fixture = await closeoutFixture(true);
-  await settleCloseoutDispatch(fixture);
-  expect(fixture.store.getTurnById(fixture.turnId).status).not.toBe('running');
-  expect(
-    fixture.store.getTurnEvents(fixture.turnId).filter((event) => event.event === 'turn.completed')
-  ).toHaveLength(1);
+it('fails terminally when the transcript owner rejects the transcript after final-status intake', async () => {
+  const fixture = await nativeTranscriptCloseoutFixture();
+  const diagnostics = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  let admitted: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;
+  try {
+    admitted = await fixture.native.admitTurn(fixture.entry, {
+      attemptId: fixture.attemptId,
+      launchId: fixture.launchId,
+      candidateLaunchId: fixture.launchId,
+    });
+    const transcript = fixture.native.outside.transcripts.get(fixture.turnId);
+    if (!transcript) throw new Error('Native transcript witness lost its accepted start lineage.');
+    transcript.events.push(
+      WorkerCanonicalEventRecordSchema.parse({
+        schemaVersion: 1,
+        kind: 'event',
+        sequence: 1,
+        lineage: transcript.lineage,
+        event: { type: 'worker.heartbeat', data: { status: 'running' } },
+      })
+    );
+    await admitted.complete().catch(() => undefined);
+    const ownerDiagnosticCodes =
+      diagnostics.mock.calls
+        .flat()
+        .join(' ')
+        .match(/diagnosticCodes=([^;]+)/)?.[1]
+        ?.split(',') ?? [];
+    expect(ownerDiagnosticCodes).toContain('worker_transcript_live_event_missing');
+    expect(
+      readTestEvidence(fixture.coreDb, (sqlite) =>
+        getWorkerControlAcceptedFinalStatus({ sqlite }, transcript.lineage)
+      )
+    ).toMatchObject({ status: 'completed', stopReason: 'completed' });
+    expect(fixture.store.getTurnById(fixture.turnId).status).toBe('failed');
+    expect(
+      fixture.store
+        .getTurnEvents(fixture.turnId)
+        .filter((event) => event.event === 'turn.completed')
+    ).toHaveLength(1);
+  } finally {
+    diagnostics.mockRestore();
+    await admitted?.cleanup();
+    await fixture.native.restore();
+  }
 });
 
-it('terminalizes the same transcript reconciliation failure before final-status intake', async () => {
+it('keeps an unknown closeout error after final-status intake held without a terminal event', async () => {
+  const fixture = await closeoutFixture(true);
+  await settleCloseoutDispatch(fixture);
+  expect(fixture.store.getTurnById(fixture.turnId).status).toBe('running');
+  expect(
+    fixture.store.getTurnEvents(fixture.turnId).filter((event) => event.event === 'turn.completed')
+  ).toHaveLength(0);
+});
+
+it('terminalizes an unknown closeout error before final-status intake', async () => {
   const fixture = await closeoutFixture(false);
   await settleCloseoutDispatch(fixture);
   expect(fixture.store.getTurnById(fixture.turnId).status).toBe('failed');
