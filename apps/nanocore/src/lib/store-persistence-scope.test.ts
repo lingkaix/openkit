@@ -26,6 +26,7 @@ import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { listRecoverableWorkerCheckpoints } from '../runtime/worker-checkpoints.js';
+import * as artifactVersions from '../storage/artifacts/artifact-version-records.js';
 import { readArtifactVersionCommits } from '../storage/control-store-product-records.js';
 import {
   listExistingWorkspaceDatabaseScopes,
@@ -203,22 +204,35 @@ describe('FsStore workspace persistence scope', () => {
     } as const;
     const readAuthority = () =>
       workspaceSql(dataRoot, workspace.id, readArtifactVersionCommits, true);
-    const createItem = store.createItem.bind(store);
-    const append = vi.spyOn(store, 'createItem').mockImplementation(async (...args) => {
-      const reference = await createItem(...args);
-      const original = args[3];
-      expect(original).toMatchObject({
-        artifactId,
-        version: 1,
-        previousVersion: 0,
-        contentDigest: artifactInput.contentDigest,
-        threadId: thread.id,
-        turnId: turn.id,
-        referenceId: reference.id,
+    // createArtifact commits through the version owner, then publishes Files. Hold that owner
+    // after accept() so the native tuple is committed and artifact.json is not yet published.
+    const publish = artifactVersions.publishWorkspaceArtifactVersion;
+    const append = vi
+      .spyOn(artifactVersions, 'publishWorkspaceArtifactVersion')
+      .mockImplementation((input) => {
+        if (!('accept' in input) || input.commit.artifactId !== artifactId) return publish(input);
+        const accept = input.accept;
+        return publish({
+          ...input,
+          accept: async () => {
+            await accept();
+            const reference = store
+              .listAllItems()
+              .find((item) => item.type === 'artifact-reference' && item.artifactId === artifactId);
+            expect(input.commit).toMatchObject({
+              artifactId,
+              version: 1,
+              previousVersion: 0,
+              contentDigest: artifactInput.contentDigest,
+              threadId: thread.id,
+              turnId: turn.id,
+              referenceId: reference?.id,
+            });
+            expect(readAuthority()).toEqual([input.commit]);
+            throw new Error('Injected interruption after the native Artifact commit.');
+          },
+        });
       });
-      expect(readAuthority()).toEqual([original]);
-      throw new Error('Injected interruption after the native Artifact commit.');
-    });
     try {
       await expect(store.createArtifact(artifactInput)).rejects.toThrow(
         'Injected interruption after the native Artifact commit.'
