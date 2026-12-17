@@ -7,16 +7,15 @@ import { canonicalNativeEnvironment } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { readNativeImageEnvironmentForFixture } from '../storage/test-support/native-environment.fixture.js';
 import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   admitTestNativeImageEnvironment,
   seedTestNativeImageSettlement,
 } from '../test-support/native-environment.js';
 import { disposeTestStore } from '../test-support/store.js';
-import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
-import { resolvePublicNativeEnvironment } from './native-environment.js';
+import { readImageEnvironment, resolvePublicNativeEnvironment } from './native-environment.js';
 import { TurnStartValidationError } from './orchestrator.js';
-import { readAdmittedWorkerImageEnvironment } from './worker-image-settlements-records.js';
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
 const roots: string[] = [];
@@ -75,13 +74,26 @@ async function fixture(
   return { db, candidate, defaults: { imageDigest, defaultsDigest, values } };
 }
 
+/** Reads off-Main image defaults and resolves the public native environment through the current two-step seam. */
+async function resolveFromAdmitted(
+  db: CoreDb | undefined,
+  manifest: ReturnType<typeof nativeEnvironmentManifest>
+) {
+  const { defaults } = await readImageEnvironment(db, manifest, 'defaults');
+  return resolvePublicNativeEnvironment(manifest, defaults);
+}
+
 describe('public native environment resolution', () => {
   it('blocks absent or merely acquired defaults without dispatching any image effect', async () => {
     const f = await fixture();
-    expect(() => resolvePublicNativeEnvironment(undefined, nativeEnvironmentManifest())).toThrow(
-      'Core storage is unavailable'
+    await expect(resolveFromAdmitted(undefined, nativeEnvironmentManifest())).rejects.toThrow(
+      new TurnStartValidationError(
+        'operation_storage_unavailable',
+        'NanoHost environment storage is unavailable.',
+        503
+      )
     );
-    expect(() => resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest())).toThrow(
+    await expect(resolveFromAdmitted(f.db, nativeEnvironmentManifest())).rejects.toThrow(
       new TurnStartValidationError(
         'worker_environment_preparation_required',
         'Agent "agent_native" requires Worker environment preparation and activation before starting work; verified image defaults are unavailable.',
@@ -96,12 +108,10 @@ describe('public native environment resolution', () => {
         .prepare('UPDATE worker_image_settlements SET native_environment_json = ?')
         .run('{invalid-json')
     );
-    expect(() =>
-      readAdmittedTestNanoHostRefusing(f.db, (sqlite) =>
-        readAdmittedWorkerImageEnvironment({ sqlite }, imageDigest)
-      )
-    ).toThrow(SyntaxError);
-    expect(() => resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest())).toThrow(
+    expect(() => readNativeImageEnvironmentForFixture(f.db.dataRoot, imageDigest)).toThrow(
+      SyntaxError
+    );
+    await expect(resolveFromAdmitted(f.db, nativeEnvironmentManifest())).rejects.toThrow(
       expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
     );
   });
@@ -109,7 +119,7 @@ describe('public native environment resolution', () => {
     const f = await fixture();
     await admitTestNativeImageEnvironment(f.db, f.candidate, f.defaults);
     expect(
-      resolvePublicNativeEnvironment(
+      await resolveFromAdmitted(
         f.db,
         nativeEnvironmentManifest({ DEFAULT: null, NEW_SETTING: 'x=y\n', EMPTY: '' })
       )
@@ -119,9 +129,9 @@ describe('public native environment resolution', () => {
       values: { EMPTY: '', NEW_SETTING: 'x=y\n' },
     });
     expect(
-      resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest({ DEFAULT: 'from-image' }))
-    ).toEqual(resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest()));
-    expect(resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest()).values).toEqual({
+      await resolveFromAdmitted(f.db, nativeEnvironmentManifest({ DEFAULT: 'from-image' }))
+    ).toEqual(await resolveFromAdmitted(f.db, nativeEnvironmentManifest()));
+    expect((await resolveFromAdmitted(f.db, nativeEnvironmentManifest())).values).toEqual({
       DEFAULT: 'from-image',
       EMPTY: '',
     });
@@ -132,7 +142,7 @@ describe('public native environment resolution', () => {
     expect(() => nativeEnvironmentManifest({ HOME: null })).toThrow();
     const protectedManifest = nativeEnvironmentManifest();
     protectedManifest.runtime.environment = { HOME: null };
-    expect(() => resolvePublicNativeEnvironment(f.db, protectedManifest)).toThrow(
+    await expect(resolveFromAdmitted(f.db, protectedManifest)).rejects.toThrow(
       'authority conflict'
     );
     const manifest = nativeEnvironmentManifest({ DEFAULT: null });
@@ -144,9 +154,9 @@ describe('public native environment resolution', () => {
         grantRef: 'grant',
       },
     ];
-    expect(() => resolvePublicNativeEnvironment(f.db, manifest)).toThrow('authority conflict');
+    await expect(resolveFromAdmitted(f.db, manifest)).rejects.toThrow('authority conflict');
     manifest.runtime.environment = {};
-    expect(() => resolvePublicNativeEnvironment(f.db, manifest)).toThrow('credential collision');
+    await expect(resolveFromAdmitted(f.db, manifest)).rejects.toThrow('credential collision');
   });
   it.each(['DSH_HOME', 'DSH_PERMISSION_MODE', 'DSH_TELEMETRY_MODE', 'DSH_TELEMETRY_OTLP_URL'])(
     'refuses DeepSeek public override or removal of %s at resolution',
@@ -157,7 +167,7 @@ describe('public native environment resolution', () => {
       manifest.runtime.adapter = 'deepseek';
       for (const value of ['literal-canary', null]) {
         manifest.runtime.environment = { [name]: value };
-        expect(() => resolvePublicNativeEnvironment(f.db, manifest)).toThrow('authority conflict');
+        await expect(resolveFromAdmitted(f.db, manifest)).rejects.toThrow('authority conflict');
       }
     }
   );
@@ -172,7 +182,7 @@ describe('public native environment resolution', () => {
     await admitTestNativeImageEnvironment(f.db, f.candidate, f.defaults);
     const manifest = nativeEnvironmentManifest({ DSH_PUBLIC_SETTING: 'public-canary' });
     manifest.runtime.adapter = 'deepseek';
-    expect(resolvePublicNativeEnvironment(f.db, manifest)).toEqual({
+    expect(await resolveFromAdmitted(f.db, manifest)).toEqual({
       imageDigest,
       defaultsDigest: f.defaults.defaultsDigest,
       values: { DSH_PUBLIC_SETTING: 'public-canary' },
@@ -183,7 +193,7 @@ describe('public native environment resolution', () => {
     await admitTestNativeImageEnvironment(f.db, f.candidate, f.defaults);
     const overrides = JSON.parse('{"__proto__":"literal","constructor":"own"}');
     expect(
-      resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest(overrides)).values
+      (await resolveFromAdmitted(f.db, nativeEnvironmentManifest(overrides))).values
     ).toMatchObject(overrides);
   });
   it('refuses a combined map outside the final bound even when both inputs fit separately', async () => {
@@ -191,8 +201,8 @@ describe('public native environment resolution', () => {
       Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`DEFAULT_${i}`, '']))
     );
     await admitTestNativeImageEnvironment(f.db, f.candidate, f.defaults);
-    expect(() =>
-      resolvePublicNativeEnvironment(f.db, nativeEnvironmentManifest({ EXTRA: 'x' }))
-    ).toThrow();
+    await expect(
+      resolveFromAdmitted(f.db, nativeEnvironmentManifest({ EXTRA: 'x' }))
+    ).rejects.toThrow();
   });
 });
