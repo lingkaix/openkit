@@ -857,8 +857,8 @@ function assertWritableTurn(
   let thread: ReturnType<FsStore['getThread']>;
   try {
     thread = store.getThread(workspaceId, threadId);
-  } catch {
-    throw new KernelCommandError('not_found', 'Thread not found.');
+  } catch (cause) {
+    throw Object.assign(new KernelCommandError('not_found', 'Thread not found.'), { cause });
   }
   if (
     !isThreadVisible(
@@ -876,8 +876,8 @@ function assertWritableTurn(
   let turn: ReturnType<FsStore['getTurn']>;
   try {
     turn = store.getTurn(workspaceId, threadId, turnId);
-  } catch {
-    throw new KernelCommandError('not_found', 'Thread not found.');
+  } catch (cause) {
+    throw Object.assign(new KernelCommandError('not_found', 'Thread not found.'), { cause });
   }
   if (isSealedTurnTerminal(turn.status)) {
     throw new KernelCommandError('access_denied', 'Turn is not writable for publication.');
@@ -902,8 +902,10 @@ function assertThreadReadable(
   let thread: ReturnType<FsStore['getThread']>;
   try {
     thread = store.getThread(workspaceId, threadId);
-  } catch {
-    throw new KernelCommandError('not_found', 'Presentation was not found.');
+  } catch (cause) {
+    throw Object.assign(new KernelCommandError('not_found', 'Presentation was not found.'), {
+      cause,
+    });
   }
   if (
     !isThreadVisible(
@@ -921,8 +923,10 @@ function assertThreadReadable(
 function parsePresentationSource(row: PresentationRow): GenerativePresentation['source'] {
   try {
     return GenerativeUiSourceSchema.parse(JSON.parse(row.source_json));
-  } catch {
-    throw new KernelCommandError('not_found', 'Presentation was not found.');
+  } catch (cause) {
+    throw Object.assign(new KernelCommandError('not_found', 'Presentation was not found.'), {
+      cause,
+    });
   }
 }
 
@@ -980,8 +984,8 @@ function assertItemSourcePublishable(
   let destThread: ReturnType<FsStore['getThread']>;
   try {
     destThread = context.store.getThread(context.workspaceId, destThreadId);
-  } catch {
-    throw new KernelCommandError('not_found', 'Thread not found.');
+  } catch (cause) {
+    throw Object.assign(new KernelCommandError('not_found', 'Thread not found.'), { cause });
   }
   const sourceThread = context.store.getThread(workspaceIdForOwner(item.owner), item.threadId);
   // Administrator read eligibility does not authorize disclosure into a different audience.
