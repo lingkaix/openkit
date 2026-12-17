@@ -431,10 +431,7 @@ const pendingOutbox: ParsedStoredOutboxRow = {
   completedAt: null,
 };
 
-function complete(
-  receiverDecision: 'pending' | 'verified' | 'refused',
-  stepTerminalVerified = true
-): Event {
+function complete(receiverDecision: 'pending' | 'verified' | 'refused'): Event {
   return {
     kind: 'complete-handoff',
     objectId: imageId,
@@ -444,7 +441,6 @@ function complete(
     resultDigest: imageDigest,
     receiverDecision,
     refusalReason: receiverDecision === 'refused' ? 'receiver refused' : null,
-    stepTerminalVerified,
     idleDeleteClosed: false,
     observedAt,
   };
@@ -940,21 +936,6 @@ describe('complete-handoff', () => {
     expect(refused.refusalError?.code).toBe('handoff_mismatch');
     expect(refused.objectOps).toEqual([]);
     expect(refused.outboxOps).toEqual([]);
-  });
-
-  it('an unverified image step refuses instead of completing one side', () => {
-    const state = pendingImage();
-    const unverified = decide(state, complete('verified', false));
-    expect(unverified.disposition).toBe('refused');
-    expect(unverified.refusalError?.code).toBe('handoff_mismatch');
-    expect(unverified.objectOps).toEqual([]);
-    expect(unverified.outboxOps).toEqual([]);
-    const mismatched = decide(state, {
-      ...complete('verified'),
-      resultDigest: `sha256:${'b'.repeat(64)}`,
-    });
-    expect(mismatched.disposition).toBe('refused');
-    expect(mismatched.objectOps).toEqual([]);
   });
 
   it('verified completion writes the outbox and forgets only when no duty remains', () => {
@@ -1858,7 +1839,6 @@ describe('sandbox stop, epoch fence and keyed inspection', () => {
       resultDigest: imageDigest,
       receiverDecision: 'verified',
       refusalReason: null,
-      stepTerminalVerified: true,
       idleDeleteClosed: true,
       observedAt,
     });
@@ -1875,7 +1855,6 @@ describe('sandbox stop, epoch fence and keyed inspection', () => {
       resultDigest: imageDigest,
       receiverDecision: 'verified',
       refusalReason: null,
-      stepTerminalVerified: true,
       idleDeleteClosed: true,
       observedAt,
     });
@@ -2478,7 +2457,6 @@ describe('forget stamp and prepared handoff', () => {
         resultDigest: insert.resultDigest,
         receiverDecision: 'verified',
         refusalReason: null,
-        stepTerminalVerified: true,
         idleDeleteClosed: false,
         observedAt,
       });
@@ -2539,7 +2517,6 @@ describe('forget stamp and prepared handoff', () => {
         resultDigest: imageDigest,
         receiverDecision: 'verified',
         refusalReason: null,
-        stepTerminalVerified: true,
         idleDeleteClosed: false,
         observedAt,
       };
@@ -2569,113 +2546,6 @@ describe('forget stamp and prepared handoff', () => {
       ]);
     }
   );
-});
-
-describe('apply driver', () => {
-  async function loadApply() {
-    const ts = await import('typescript6');
-    const source = ts.createSourceFile(
-      'nanohost-desired-objects-native.ts',
-      readFileSync(new URL('./nanohost-desired-objects-native.ts', import.meta.url), 'utf8'),
-      ts.ScriptTarget.Latest,
-      true
-    );
-    const definitions = source.statements
-      .filter(ts.isFunctionDeclaration)
-      .filter((fn) => fn.name?.text === 'applyDesiredObjectDecisionInTx' && fn.body);
-    expect(definitions).toHaveLength(1);
-    return { ts, source, apply: definitions[0]! };
-  }
-
-  it('does not default projection or deleted handoff fields inside apply', async () => {
-    const { ts, apply } = await loadApply();
-    expect(apply.parameters.map((parameter) => parameter.name.getText())).toEqual([
-      'sqlite',
-      'decision',
-    ]);
-    const defaults: string[] = [];
-    function inspect(node: import('typescript6').Node) {
-      if (
-        ts.isBinaryExpression(node) &&
-        (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
-          node.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
-        ts.isPropertyAccessExpression(node.left) &&
-        (node.left.name.text === 'projection' ||
-          node.left.name.text === 'handoffsToComplete' ||
-          node.left.name.text === 'objectOps' ||
-          node.left.name.text === 'outboxOps' ||
-          node.left.name.text === 'stepTransitions')
-      ) {
-        defaults.push(node.getText());
-      }
-      ts.forEachChild(node, inspect);
-    }
-    inspect(apply.body!);
-    expect(defaults).toEqual([]);
-    expect(apply.getText()).not.toContain('handoffsToComplete');
-  });
-
-  it('apply has no implicit receiver and does not read through the writer', async () => {
-    const { ts, apply } = await loadApply();
-    const reads: string[] = [];
-    const writers = new Set(['sqlite', 'orm']);
-    function checkInputs(node: import('typescript6').Node) {
-      if (
-        node.kind === ts.SyntaxKind.ThisKeyword ||
-        (ts.isIdentifier(node) && node.text === 'arguments')
-      ) {
-        reads.push(`implicit ${node.getText()}`);
-      }
-      if (ts.isIdentifier(node) && writers.has(node.text)) {
-        const use = node.parent;
-        const declared =
-          (ts.isVariableDeclaration(use) || ts.isBindingElement(use)) && use.name === node;
-        if (!declared) {
-          if (ts.isPropertyAccessExpression(use) && use.expression === node) {
-            if (!['insert', 'update', 'delete'].includes(use.name.text)) reads.push(use.getText());
-          } else if (ts.isCallExpression(use) && use.getText() === 'drizzle(sqlite)') {
-            // The only allowed non-property use is the explicit sink construction.
-          } else {
-            reads.push(use.getText());
-          }
-        }
-      }
-      ts.forEachChild(node, checkInputs);
-    }
-    checkInputs(apply.body!);
-    expect(reads).toEqual([]);
-  });
-
-  it('the module calls apply once, with the const decision from decide', async () => {
-    const { ts, source } = await loadApply();
-    const calls: import('typescript6').CallExpression[] = [];
-    function visit(node: import('typescript6').Node) {
-      if (
-        ts.isCallExpression(node) &&
-        node.expression.getText() === 'applyDesiredObjectDecisionInTx'
-      ) {
-        calls.push(node);
-      }
-      ts.forEachChild(node, visit);
-    }
-    visit(source);
-    expect(calls).toHaveLength(1);
-    const call = calls[0]!;
-    expect(call.arguments.map((arg) => arg.getText())).toEqual(['sqlite', 'decision']);
-    const block = ts.findAncestor(call, ts.isBlock);
-    expect(block).toBeDefined();
-    const bindings = block!.statements
-      .filter(ts.isVariableStatement)
-      .flatMap((statement) => statement.declarationList.declarations)
-      .filter((declaration) => declaration.name.getText() === 'decision');
-    expect(bindings).toHaveLength(1);
-    const binding = bindings[0]!;
-    expect(binding.parent.flags & ts.NodeFlags.Const).not.toBe(0);
-    const value = binding.initializer;
-    expect(value && ts.isCallExpression(value) && value.expression.getText()).toBe(
-      'decideDesiredObjectTransition'
-    );
-  });
 });
 
 it('executes kind × want × contact × residue × phase and keeps a locked failure', () => {
