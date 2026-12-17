@@ -468,11 +468,14 @@ function replayConversationCommand(
         turn.items.some((item) => item.type === 'assistant-message')
       )
         throw new Error('Interrupted Chat lineage is contradictory.');
-    } catch {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'The Chat command receipt does not match its durable Turn lineage.',
-        409
+    } catch (cause) {
+      throw Object.assign(
+        new TurnStartValidationError(
+          'recovery_required',
+          'The Chat command receipt does not match its durable Turn lineage.',
+          409
+        ),
+        { cause }
       );
     }
     throw new TurnStartValidationError(
@@ -1359,8 +1362,8 @@ async function recoverDirectTaskModeCheckpoint(
   let turn: z.infer<typeof TurnSchema>;
   try {
     turn = input.store.getTurn(input.workspaceId, input.threadId, input.turnId);
-  } catch {
-    throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.');
+  } catch (cause) {
+    throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.', cause);
   }
   if (
     turn.status === 'failed' &&
@@ -1388,8 +1391,11 @@ async function recoverDirectTaskModeCheckpoint(
     if (commandInputHash(workerRequest) !== checkpoint.contextDigest) {
       throw new Error('Worker request digest mismatch.');
     }
-  } catch {
-    throw directTaskModeRecoveryError('The Task checkpoint worker input is not authoritative.');
+  } catch (cause) {
+    throw directTaskModeRecoveryError(
+      'The Task checkpoint worker input is not authoritative.',
+      cause
+    );
   }
 
   // A running checkpoint can need terminal promotion. A failed-start checkpoint can
@@ -1583,8 +1589,11 @@ async function classifyTaskCheckpoint(input: TaskCheckpointOwners): Promise<'com
   let admission: ReturnType<typeof requireSchedulerExecutionAttemptAdmissionContext>;
   try {
     admission = requireSchedulerExecutionAttemptAdmissionContext(input.coreDb, attempt.attemptId);
-  } catch {
-    throw directTaskModeRecoveryError('The boot Task checkpoint has no scheduler admission owner.');
+  } catch (cause) {
+    throw directTaskModeRecoveryError(
+      'The boot Task checkpoint has no scheduler admission owner.',
+      cause
+    );
   }
   if (
     admission.requestId !== checkpoint.requestId ||
@@ -1974,8 +1983,8 @@ async function recoverSessionlessTaskAdmission(input: {
   }
   try {
     turn = input.store.getTurn(input.workspaceId, input.threadId, input.turnId);
-  } catch {
-    throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.');
+  } catch (cause) {
+    throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.', cause);
   }
   const attempt = attempts[0];
   const turnInput = readScheduledAdmissionText(input.coreDb, admission);
@@ -2263,8 +2272,8 @@ async function clearStaleDirectTaskCheckpointWithoutExactAttempt(
   let turn: ReturnType<FsStore['getTurn']>;
   try {
     turn = input.store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
-  } catch {
-    throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.');
+  } catch (cause) {
+    throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.', cause);
   }
   // Interrupted Turns are sealed terminals whose checkpoint recovery may still have an owner.
   if (turn.status === 'interrupted') {
@@ -3046,10 +3055,13 @@ export function createConversationService({
       } catch (error) {
         if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'not-committed')
           pending.delete(turnId);
-        throw new TurnStartValidationError(
-          'recovery_required',
-          'The Assistant terminal publication requires inspection.',
-          409
+        throw Object.assign(
+          new TurnStartValidationError(
+            'recovery_required',
+            'The Assistant terminal publication requires inspection.',
+            409
+          ),
+          { cause: error }
         );
       } finally {
         closeout.running = undefined;
@@ -3569,11 +3581,14 @@ export function createConversationService({
           artifacts.push(
             store.getArtifactVersion(workspaceId, artifact.id, reference.artifactVersion).artifact
           );
-        } catch {
-          throw new TurnStartValidationError(
-            'artifact_version_mismatch',
-            'The selected Artifact version is unavailable.',
-            409
+        } catch (cause) {
+          throw Object.assign(
+            new TurnStartValidationError(
+              'artifact_version_mismatch',
+              'The selected Artifact version is unavailable.',
+              409
+            ),
+            { cause }
           );
         }
       }
@@ -5126,11 +5141,14 @@ export function createConversationService({
                 ),
                 inputTurn
               );
-            } catch {
-              throw new TurnStartValidationError(
-                'recovery_required',
-                'The accepted Turn input proof is unavailable.',
-                409
+            } catch (cause) {
+              throw Object.assign(
+                new TurnStartValidationError(
+                  'recovery_required',
+                  'The accepted Turn input proof is unavailable.',
+                  409
+                ),
+                { cause }
               );
             }
           }
@@ -5178,11 +5196,12 @@ export function createConversationService({
               try {
                 const turn = store.getTurnById(downstream.turnId);
                 if (turn.status !== 'pending' && turn.status !== 'running') await closeout;
-              } catch {
+              } catch (cause) {
                 throw directTaskModeRecoveryError(
                   metadata?.resultKind === 'worker-turn'
                     ? 'The original selected Worker closeout failed.'
-                    : 'The original Assistant Task closeout failed.'
+                    : 'The original Assistant Task closeout failed.',
+                  cause
                 );
               }
             }
@@ -6568,9 +6587,12 @@ export function createTaskStartOperation({
                 joinedCloseout = true;
                 try {
                   await closeout;
-                } catch {
+                } catch (cause) {
                   if (!coreDb || turn.status !== 'failed')
-                    throw directTaskModeRecoveryError('The original Task worker closeout failed.');
+                    throw directTaskModeRecoveryError(
+                      'The original Task worker closeout failed.',
+                      cause
+                    );
                   const workspaceDb = readTaskCheckpointProof(() =>
                     repositoryWorkspaceDb(workspaceId)
                   );
@@ -6590,7 +6612,8 @@ export function createTaskStartOperation({
                       }))
                     )
                       throw directTaskModeRecoveryError(
-                        'The original Task worker closeout failed.'
+                        'The original Task worker closeout failed.',
+                        cause
                       );
                   } finally {
                     workspaceDb.sqlite.close();
@@ -6622,8 +6645,11 @@ export function createTaskStartOperation({
             if (closeout) {
               try {
                 await closeout;
-              } catch {
-                throw directTaskModeRecoveryError('The original Task worker closeout failed.');
+              } catch (cause) {
+                throw directTaskModeRecoveryError(
+                  'The original Task worker closeout failed.',
+                  cause
+                );
               }
             } else await closeoutTaskCommand(workspaceDb);
 
