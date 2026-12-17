@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { allocateEntityId, canonicalJsonText, RequestIdSchema } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { FakeWorkerShim } from '../../../../packages/worker-shim/src/test-support/worker-shim-fake.js';
 import { listServerAuditEvents, prepareServerAuditEvent } from '../audit-events.js';
@@ -62,28 +61,18 @@ import {
 import { storageRequestId } from '../storage/storage-owner.js';
 import type { ControlWorkerFinalStatusCommand } from '../storage/worker-control-final-status-codecs.js';
 import { applyWorkspaceBackendHandoffInDb } from '../storage/workspace-backend-handoff-native.js';
-import {
-  mutateAdmittedTestNanoHost,
-  openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-  reopenAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
-import {
-  fixtureSandboxIdentity as nanoHostBackendSessionId,
-  fixtureSandboxIdentity as nanoHostSandboxId,
-} from '../test-support/sandbox-identity.js';
+import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultReference, revokeVaultReference } from '../vault/vault-references.js';
-import { publishCoreJournal } from './core-journal-owner.js';
 import {
   inspectCoreHarnessConsumption,
   recordCoreIdleHarnessConsumptionInDb,
@@ -104,14 +93,11 @@ import {
 import {
   admitKernelInputInDb,
   admitKernelSchedulerGrantInDb,
-  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_REPAIR_EXECUTION_DEFINITION,
   CORE_SCHEDULER_EXECUTION_DEFINITION,
   commitKernelExecutionEvidenceInDb,
   commitKernelInputProofInDb,
   createExecutionStepJournalReader,
-  encodeExecutionJournalValue,
-  executionJournalProcessWitness,
   inspectKernelInputDisposition,
   inspectKernelInputProofInDb,
   inspectKernelProofReceipt,
@@ -132,7 +118,6 @@ import type {
   ExecutionJournalSpan,
 } from './execution-step-journal.js';
 import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
@@ -294,73 +279,6 @@ function journalFixture() {
       };
     },
   };
-}
-
-/** Selects the actual persisted revision; a prepared end is not a receipt or an effect result. */
-async function _ending(
-  fixture: ReturnType<typeof journalFixture>,
-  intent: ExecutionJournalIntent,
-  state: ExecutionJournalSettlement['state'] = 'completed'
-): Promise<ExecutionJournalSettlement> {
-  const execution = await fixture.reader.readExecution(intent.execution.ref);
-  return {
-    ref: { execution: intent.execution.ref, stepId: intent.stepId },
-    expectedExecutionRevision: execution.revision,
-    state,
-    outputRefs: ['fixture:retained-result:v1'],
-    span: {
-      ...intent.span,
-      endTimeUnixNano: intent.span.startTimeUnixNano + 123_456_789n,
-      status:
-        state === 'unknown'
-          ? { code: 'ERROR', description: 'Effect outcome remains unknown.' }
-          : { code: 'OK' },
-      attributes:
-        state === 'unknown'
-          ? [
-              ...intent.span.attributes,
-              { key: 'openkit.outcome.uncertain', value: { type: 'boolean', value: true } },
-            ]
-          : intent.span.attributes,
-    },
-    nextPhase: 'open',
-    terminalCause: null,
-    exclusionRefs: intent.execution.exclusionRefs,
-  };
-}
-
-function _toReleaseSpanId(label: string): string {
-  return sha256CanonicalJson(label).slice(0, 16);
-}
-
-function _addTerminalReleaseTestScope(f: ReturnType<typeof journalFixture>, grant: ExecutionGrant) {
-  f.db.sqlite.transaction(() => {
-    const root = readExecutionJournalRoot(f.db, grant.execution);
-    const base = f.intent(55);
-    const span = { ...root.span, spanId: base.span.spanId, endTimeUnixNano: null };
-    const intent = writeExecutionJournalIntent(f.db, {
-      ...base,
-      execution: { ...root, span: { ...root.span, endTimeUnixNano: null } },
-      control: {
-        ...base.control,
-        kind: 'observe',
-        workId: root.workId,
-        definitionVersion: root.definitionVersion,
-      },
-      span,
-    });
-    const current = readExecutionJournalRoot(f.db, grant.execution);
-    settleExecutionJournalStep(f.db, {
-      ref: intent.ref,
-      expectedExecutionRevision: current.revision,
-      state: 'completed',
-      outputRefs: [],
-      span: { ...span, endTimeUnixNano: span.startTimeUnixNano, status: { code: 'OK' } },
-      nextPhase: 'closing',
-      terminalCause: current.terminalCause,
-      exclusionRefs: [...current.exclusionRefs, 'volume:outside-release'],
-    });
-  })();
 }
 
 describe('persisted execution journal contracts', () => {
@@ -1413,280 +1331,6 @@ describe('persisted execution journal contracts', () => {
     expect(root()).toEqual(closing);
     expect(readExecutionJournalInvocation(db, delayed.ref).state).toBe('intent');
   });
-
-  async function _idleCleanupFixture(options?: { readonly desiredRow?: boolean }) {
-    const f = journalFixture();
-    const unadmitted = journalFixture();
-    let admitted = await openAdmittedTestNanoHost(f.db);
-    const workspaceId = testEntityId('ws', 'idle-reservation');
-    const threadId = testEntityId('th', 'idle-reservation');
-    const turnId = f.execution.workId;
-    const launchId = testEntityId('launch', 'idle-reservation');
-    const userId = ensureLocalUser(f.db);
-    const actor = { kind: 'user' as const, id: userId };
-    recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: userId });
-    const entry = createSchedulerAdmissionEntry(f.db, {
-      queueEntryId: 'idle-reservation-queue',
-      backendId: 'nanohost',
-      triggerActor: actor,
-      workspaceId,
-      threadId,
-      turnId,
-      inputRef: schedulerFixtureInput(workspaceId, turnId, 'Original idle resident'),
-      requestedAgentId: 'agent_worker',
-    });
-    const sandboxBindingRef = 'idle-sandbox-binding';
-    const packageSnapshotId = 'idle-original-package';
-    const attempt = await submitTestNanoHostWorkerLease(f.db, entry, sandboxBindingRef, {
-      launchId,
-      packageSnapshotId,
-      workerControlTokenHash: 'a'.repeat(64),
-      workerInferenceTokenHash: 'b'.repeat(64),
-      workerCapabilityTokenHash: 'c'.repeat(64),
-    });
-    const { attemptId, createdAt } = attempt;
-    const sandboxKey = '8'.repeat(64);
-    const incarnationId = testEntityId('sbxi', 'idle-reservation');
-    const sandboxId = nanoHostSandboxId(incarnationId);
-    const target = readAdmittedTestNanoHost(
-      f.db,
-      (sqlite) => getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)!
-    );
-    const originPhysicalEpoch = target.physicalEpoch!;
-    const identity = {
-      launchId,
-      backendKind: 'openshell' as const,
-      backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
-      deploymentId: target.deploymentId,
-      packageSnapshotId,
-      runtimeTargetId: target.targetId,
-      stagingDirectoryRef: `fixture-staging-${attemptId}`,
-      transientProviderInstanceId: null,
-    };
-    const nativeSetup = async (fn: (sqlite: Database.Database) => void) =>
-      await mutateAdmittedTestNanoHost(f.db, fn);
-    await nativeSetup((sqlite) => {
-      sqlite
-        .prepare(
-          'UPDATE worker_backend_sessions SET backend_session_id = ?, original_placement_json = ? WHERE attempt_id = ?'
-        )
-        .run(
-          identity.backendSessionId,
-          JSON.stringify({
-            schemaVersion: 1,
-            dbGeneration: 1,
-            sandboxId,
-            incarnationId,
-            attachment: { kind: 'compute-only' },
-            hostId: target.identityId,
-            hostStoreId: target.receiptStoreId,
-            deploymentId: target.deploymentId,
-            targetId: target.targetId,
-            originalEpoch: originPhysicalEpoch,
-          }),
-          attemptId
-        );
-      sqlite
-        .prepare(`INSERT INTO sandbox_runtime_records (
-        sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-        sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
-        max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
-        drain_state, cleanup_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'idle-integration', ?, 'image', 'local',
-        2, 2, 1, 'open', 'ready', 'draining', 'clean', ?, ?)`)
-        .run(
-          incarnationId,
-          target.targetId,
-          originPhysicalEpoch,
-          sandboxBindingRef,
-          sandboxKey,
-          createdAt,
-          createdAt
-        );
-      sqlite
-        .prepare(`INSERT INTO harness_instance_records (
-        harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-        runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
-        max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
-        drain_state, next_sequence, operation_state, created_at, updated_at
-      ) VALUES ('idle-harness', ?, 'idle-harness-binding', 'compat', 'local',
-        'adapter', 'version', 1, '[]', 2, 1, 0, 0, 'open', 'draining', 1, 'idle', ?, ?)`)
-        .run(incarnationId, createdAt, createdAt);
-    });
-    if (options?.desiredRow !== false) {
-      await publishCoreJournal(f.db, {
-        kind: 'host-desired-objects',
-        mutation: {
-          kind: 'upsert',
-          targetId: target.targetId,
-          originEpochId: originPhysicalEpoch,
-          object: {
-            id: incarnationId,
-            kind: 'sandbox',
-            want: 'run',
-            spec: {
-              incarnationId,
-              sandboxId: incarnationId,
-              attemptId,
-              leaseId: attemptId,
-              packageSnapshotId,
-              backendSessionId: incarnationId,
-              originPhysicalEpoch,
-              createRequestId: '1'.repeat(64),
-              deleteRequestId: '2'.repeat(64),
-              imageDigest: `sha256:${'a'.repeat(64)}`,
-              sandboxBindingRef,
-              sandboxIntegrationBindingRef: 'idle-integration',
-              policyIntent: {},
-              storage: {
-                attachmentGeneration: 1,
-                layoutDigest: `sha256:${'b'.repeat(64)}`,
-                scopeDigest: `sha256:${'c'.repeat(64)}`,
-                storageRef: 'wst_idle_cleanup_fixture',
-                targets: [{ target: '/openkit/threads', volumeRef: 'vol_idle_cleanup_fixture' }],
-              },
-            },
-          },
-        },
-      });
-    }
-    const closing = markSchedulerExecutionAttemptClosing(f.db, {
-      attemptId,
-      cause: 'turn-completed',
-    });
-    closeSchedulerExecutionAttemptWithFence(f.db, {
-      correlation: schedulerExecutionCorrelation(closing),
-      fenceRef: 'original-idle-fence',
-      proof: {
-        terminalHandoff: true,
-        output: true,
-        evidence: true,
-        outsideWorkspaceCollection: true,
-        integrationDrain: true,
-        routesRevoked: true,
-      },
-    });
-    const effect = (operation: 'bridge.close' | 'sandbox.delete') => {
-      const effectInput = { attemptId, sandboxId };
-      const requestId = (
-        operation === 'sandbox.delete'
-          ? createNanoHostEffectRequest(
-              { ...identity, attemptId } as Parameters<typeof createNanoHostEffectRequest>[0],
-              attemptId,
-              operation,
-              effectInput
-            )
-          : createNanoHostEffectRequest(identity, attemptId, operation, effectInput)
-      ).requestId!;
-      const draft = f.intent(operation === 'bridge.close' ? 72 : 74);
-      const fingerprint = commandInputHash({
-        definition: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-        requestId,
-        operation,
-        identity,
-        attemptId,
-        originPhysicalEpoch,
-        sandboxBindingRef,
-      });
-      const intent: ExecutionJournalIntent = {
-        ...draft,
-        execution: {
-          ...draft.execution,
-          ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${requestId}` },
-          definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-          workId: requestId,
-          fingerprint,
-          exclusionRefs: [sandboxBindingRef, originPhysicalEpoch],
-        },
-        stepId: `effect:${requestId}`,
-        carriage: { operation, requestId, sequence: null, bindingRef: sandboxBindingRef },
-        control: {
-          ...draft.control,
-          definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-          workId: requestId,
-          fingerprint,
-          kind: operation === 'bridge.close' ? 'inspect-cleanup' : 'release',
-          target: {
-            backendKind: 'openshell',
-            targetId: target.targetId,
-            allocationRef: sandboxBindingRef,
-          },
-          attemptId,
-          operationId: requestId,
-          actor,
-          authorityRefs: [
-            packageSnapshotId,
-            sandboxBindingRef,
-            sandboxBindingRef,
-            originPhysicalEpoch,
-          ],
-          inputRefs: [
-            packageSnapshotId,
-            launchId,
-            sandboxBindingRef,
-            sandboxBindingRef,
-            originPhysicalEpoch,
-            commandInputHash(effectInput),
-          ],
-          physicalFenceRefs: [originPhysicalEpoch],
-        },
-      };
-      const input = {
-        kind: 'idle-intent' as const,
-        intentJson: encodeExecutionJournalValue(intent),
-        processWitness: executionJournalProcessWitness(),
-        backendId: 'nanohost',
-        attemptId,
-        identity,
-        package: {
-          workspaceId,
-          threadId,
-          turnId,
-          launchId,
-          snapshotId: packageSnapshotId,
-          triggerActor: actor,
-        },
-        originPhysicalEpoch,
-        sandboxBindingRef,
-        sandboxId,
-      };
-      return { intent, input, ref: { execution: intent.execution.ref, stepId: intent.stepId } };
-    };
-    const reserve = async (
-      input: ReturnType<typeof effect>['input'] & {
-        predecessor?: { ref: ReturnType<typeof effect>['ref']; revision: number };
-      },
-      available = true
-    ) => publishCoreJournal(available ? f.db : unadmitted.db, input);
-    const settle = async (intent: ExecutionJournalIntent, digest: string) =>
-      publishCoreJournal(f.db, {
-        kind: 'idle-settle',
-        intentJson: encodeExecutionJournalValue(intent),
-        state: 'completed',
-        resultFingerprint: digest,
-        processWitness: executionJournalProcessWitness(),
-      });
-    const native = {
-      setup: nativeSetup,
-      get storage() {
-        return admitted.value;
-      },
-      reopen: async () => {
-        admitted = await reopenAdmittedTestNanoHost(f.db);
-      },
-    };
-    return {
-      f,
-      native,
-      effect,
-      reserve,
-      settle,
-      target,
-      sandboxBindingRef,
-      originPhysicalEpoch,
-      incarnationId,
-    };
-  }
 
   function schedulerGrantFixture(
     createdAt?: string,
