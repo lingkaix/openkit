@@ -1,7 +1,10 @@
 // Run from apps/nanocore with this file under src/storage/.
 import { mkdtempSync, rmSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -27,7 +30,6 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { openCoreDb, workspaceDbPath } from './db.js';
 import { applyMigrations } from './migrate.js';
 
@@ -124,24 +126,73 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
   const check = () => backend.assertWorkspaceCaptureSettled(binding, 'settle', 'release');
   const before = await check();
   expect(before.has(attemptId)).toBe(false);
-  let retainedRecordReads = 0;
-  const stopObserving = getCoreWriteTestSeams().observeCoreSnapshot(({ queryName }) => {
-    if (queryName === 'core.retained-capture-records') retainedRecordReads += 1;
+  const workspaceDatabase = `workspace:${workspaceDbPath(root, workspaceId)}`;
+  // Hold the admitted capture-directory lookup. Close starts while that lstat is outstanding.
+  let releaseLookup: (() => void) | undefined;
+  let captureLookupArmed = true;
+  let lookupHeld = false;
+  let closePostedDuringLookup = false;
+  const lookupEntered = Promise.withResolvers<void>();
+  const originalLstat = fsp.lstat.bind(fsp);
+  const lstatSpy = vi.spyOn(fsp, 'lstat').mockImplementation(async (...args) => {
+    const target = String(args[0]);
+    if (captureLookupArmed && target.includes('workspace-capture')) {
+      captureLookupArmed = false;
+      lookupHeld = true;
+      lookupEntered.resolve();
+      try {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+      } finally {
+        lookupHeld = false;
+      }
+    }
+    return originalLstat(...(args as Parameters<typeof originalLstat>));
+  });
+  syncBuiltinESMExports();
+  const originalPost = Worker.prototype.postMessage;
+  const postSpy = vi.spyOn(Worker.prototype, 'postMessage');
+  postSpy.mockImplementation(function (this: Worker, ...args: Parameters<Worker['postMessage']>) {
+    const message = args[0] as {
+      operation?: unknown;
+      database?: unknown;
+      command?: { operation?: unknown; database?: unknown };
+    };
+    const operation =
+      typeof message?.operation === 'string'
+        ? message.operation
+        : typeof message?.command?.operation === 'string'
+          ? message.command.operation
+          : undefined;
+    const database =
+      typeof message?.database === 'string'
+        ? message.database
+        : typeof message?.command?.database === 'string'
+          ? message.command.database
+          : undefined;
+    if (lookupHeld && operation === 'close' && database === workspaceDatabase)
+      closePostedDuringLookup = true;
+    return originalPost.apply(this, args);
   });
   try {
     const during = check();
-    await vi.waitFor(() => expect(retainedRecordReads).toBe(2), {
+    await lookupEntered.promise;
+    const closing = getControlStoreWorkerClient().close(workspaceDatabase);
+    await vi.waitFor(() => expect(closePostedDuringLookup).toBe(true), {
       interval: 10,
       timeout: 10_000,
     });
-    const closing = getControlStoreWorkerClient().close(
-      `workspace:${workspaceDbPath(root, workspaceId)}`
-    );
+    expect(lookupHeld).toBe(true);
+    releaseLookup?.();
     const [proof, close] = await Promise.allSettled([during, closing]);
     expect(close.status).toBe('fulfilled');
     if (proof.status === 'rejected') throw proof.reason;
     expect(proof.value).toEqual(before);
   } finally {
-    stopObserving();
+    releaseLookup?.();
+    lstatSpy.mockRestore();
+    postSpy.mockRestore();
+    syncBuiltinESMExports();
   }
 }, 60_000);

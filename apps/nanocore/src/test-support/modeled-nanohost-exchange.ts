@@ -390,34 +390,31 @@ export function createRealBackedModeledNanoHostExchange(
         : null;
     // A real H2 session registers its own Ready. The modeled host must not replace it.
     if (shared.readConnectionId) return;
-    if (!liveTarget?.ready || !liveTarget.physicalEpoch) return;
+    if (!liveTarget?.ready || !liveTarget.physicalEpoch || !liveTarget.receiptStoreId) return;
     const barrier = storage.v2?.publicationBarrier ?? storage.publicationBarrier;
-    const binding = {
-      targetId: activeTargetId,
-      identityId: activeIdentityId,
-      deploymentId,
-      connectionGeneration: liveTarget.connectionGeneration,
-      connectionId: physicalConnection.connectionId,
-      physicalEpoch: liveTarget.physicalEpoch,
-      receiptStoreId: liveTarget.receiptStoreId ?? sessionReceiptStoreId,
-    };
+    // Main can still list a slot after the host-0 worker dropped it (restart, or a Ready
+    // registration on another barrier). Registration of an id already in the map does not
+    // post again, so each shared write presents a new id the current worker actually receives.
+    const connectionId = randomUUID();
+    physicalConnection.connectionId = connectionId;
+    connectionGeneration = liveTarget.connectionGeneration;
+    activePhysicalEpoch = liveTarget.physicalEpoch;
+    activeIdentityId = liveTarget.identityId;
+    deploymentId = liveTarget.deploymentId;
     if (
-      liveTarget.connectionGeneration !== connectionGeneration ||
-      (barrier && !barrier.isOriginalConnectionCurrent(binding))
+      barrier &&
+      'registerActiveConnection' in barrier &&
+      typeof barrier.registerActiveConnection === 'function'
     ) {
-      connectionGeneration = liveTarget.connectionGeneration;
-      activePhysicalEpoch = liveTarget.physicalEpoch;
-      physicalConnection.connectionId = randomUUID();
-      if (
-        barrier &&
-        'registerActiveConnection' in barrier &&
-        typeof barrier.registerActiveConnection === 'function'
-      ) {
-        barrier.registerActiveConnection({
-          ...binding,
-          connectionId: physicalConnection.connectionId,
-        });
-      }
+      barrier.registerActiveConnection({
+        targetId: liveTarget.targetId,
+        identityId: liveTarget.identityId,
+        deploymentId: liveTarget.deploymentId,
+        connectionGeneration: liveTarget.connectionGeneration,
+        connectionId,
+        physicalEpoch: liveTarget.physicalEpoch,
+        receiptStoreId: liveTarget.receiptStoreId,
+      });
     }
   };
 
