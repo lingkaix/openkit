@@ -20,6 +20,10 @@ import Database from 'better-sqlite3';
 import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
@@ -263,13 +267,15 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        observation.posted.push({ worker: this, message: args[0] as Record<string, unknown> });
+        observation.posted.push({
+          worker: this,
+          message: (observedWorkerCommand(args[0]) ?? args[0]) as Record<string, unknown>,
+        });
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const message = args[0];
-        if (event === 'message' && typeof message === 'object' && message !== null) {
-          const reply = message as Record<string, unknown>;
+        const reply = observedWorkerReply(args[0]) as Record<string, unknown> | undefined;
+        if (event === 'message' && reply !== undefined) {
           const request = observation.posted.find(
             (row) => row.worker === this && row.message.id === reply.id
           );

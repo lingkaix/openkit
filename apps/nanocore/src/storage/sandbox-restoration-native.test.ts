@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, expect, it } from 'vitest';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import {
   claimNanoHostIdleCaptureDrain,
@@ -22,7 +24,7 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -163,10 +165,39 @@ async function fixture(capture = false, drain = true, idle = false) {
       platform: { architecture: 'arm64', os: 'linux' },
       targets: [{ target: '/workspace' }],
     };
-    const authorizeContributor: NonNullable<
-      Parameters<typeof createAndReserveWorkerStorageAttachment>[2]
-    >['authorizeContributor'] = (contributor) =>
-      contributor.workspaceId === workspaceId && contributor.responsibleUserId === ownerUserId;
+    const authorizeContributors: NonNullable<
+      Parameters<typeof createAndReserveWorkerStorageAttachment>[1]
+    >['authorizeContributors'] = async (contributors) => {
+      const authorizedContributorRefs = contributors
+        .filter(
+          (contributor) =>
+            contributor.workspaceId === workspaceId && contributor.responsibleUserId === ownerUserId
+        )
+        .map((contributor) => contributor.contributorRef);
+      return {
+        authorizedContributorRefs,
+        proof: {
+          lineage: {
+            workspaceId,
+            threadId,
+            turnId,
+            launchId,
+            packageSnapshotId,
+            agentId: 'restore-fixture-agent',
+            triggerActor: { kind: 'user', id: ownerUserId },
+          },
+          policy: EMPTY_POLICY_DOCUMENT,
+          attemptId,
+          digest: policyDigest({
+            lineage: { workspaceId, threadId, turnId },
+            workspaceKind: 'general',
+            threads: [],
+            policy: EMPTY_POLICY_DOCUMENT,
+            contributors,
+          }),
+        },
+      };
+    };
     const reserved = await createAndReserveWorkerStorageAttachment(
       db,
       {
@@ -193,14 +224,13 @@ async function fixture(capture = false, drain = true, idle = false) {
         },
         layout,
         now: timestamp,
-        authorizeContributor,
+        authorizeContributors,
       },
       {
         attemptId,
         target,
         readSnapshot: owner.readSnapshot,
         write: owner.writeStorageAttachment,
-        authorizeContributor,
         expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
       }
     );
@@ -363,12 +393,12 @@ async function fixture(capture = false, drain = true, idle = false) {
   };
   if (drain) await claimNanoHostIdleSandboxDrain(db, claim, drainJoin);
   expect(
-    readAdmittedTestNanoHost(db, (sqlite) =>
+    readTestEvidence(db, (sqlite) =>
       sqlite.prepare('SELECT lifecycle_state, drain_state FROM harness_instance_records').all()
     )
   ).toEqual([{ lifecycle_state: 'open', drain_state: drain ? 'draining' : 'accepting' }]);
   expect(
-    readAdmittedTestNanoHost(db, (sqlite) =>
+    readTestEvidence(db, (sqlite) =>
       sqlite
         .prepare(
           'SELECT lifecycle_state, health_state, cleanup_state, drain_state FROM sandbox_runtime_records'
@@ -389,7 +419,7 @@ async function fixture(capture = false, drain = true, idle = false) {
 
 /** Reads all persisted columns, so an unintended state change cannot hide behind the admission projection. */
 function tuple(db: CoreDb) {
-  return readAdmittedTestNanoHost(db, (sqlite) => ({
+  return readTestEvidence(db, (sqlite) => ({
     sandbox: sqlite
       .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
       .all(),
