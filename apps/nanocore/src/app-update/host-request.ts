@@ -8,6 +8,8 @@ import {
 } from '@openkit/app-api-schemas';
 import { z } from 'zod';
 
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+
 /** Maximum closed host-helper stdin size. */
 export const APP_UPDATE_HOST_STDIN_LIMIT_BYTES = 16 * 1024;
 
@@ -104,7 +106,12 @@ export function parseAppUpdateHostOutput(
   let parsed: unknown;
   try {
     parsed = JSON.parse(input.toString('utf8'));
-  } catch {
+  } catch (cause) {
+    try {
+      logRedactedErrorCause('replaced_error', cause);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return {
       ok: false,
       code: 'app_update_unavailable',

@@ -4,7 +4,7 @@ import { sep } from 'node:path';
 
 import type { AppUpdateStatusResponse } from '@openkit/app-api-schemas';
 import type { OpenKitAppUpdateConfig } from '@openkit/config-schema';
-
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import {
   APP_UPDATE_RECEIPT_LIMIT_BYTES,
   type AppUpdateHostCommand,
@@ -204,7 +204,12 @@ function classifyAppUpdateSecretPath(
   try {
     assertAppUpdateSecretPath(path, dataRoot);
     return null;
-  } catch {
+  } catch (cause) {
+    try {
+      logRedactedErrorCause('replaced_error', cause);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return {
       ok: false,
       code: 'app_update_unavailable',
