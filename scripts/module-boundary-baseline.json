@@ -3504,7 +3504,6 @@
       "apps/nanocore/src/internal-agents/knowledge-manager-agent.ts|interruptKnowledgeManagerTurn": 1,
       "apps/nanocore/src/knowledge/notebook.ts|KnowledgeNotebook": 1,
       "apps/nanocore/src/knowledge/notebook.ts|NotebookError": 1,
-      "apps/nanocore/src/knowledge/scoped-notebook-owner.ts|readScopedNotebookPublicationFacts": 1,
       "apps/nanocore/src/knowledge/server-knowledge-maintenance.ts|runServerKnowledgeMaintenanceCommand": 1,
       "apps/nanocore/src/knowledge/server-notebook-proposals.ts|decideServerNotebookProposal": 1,
       "apps/nanocore/src/knowledge/server-notebook-proposals.ts|readServerNotebookProposalPreview": 1,
@@ -7857,7 +7856,6 @@
     "apps/nanocore/src/server-thread-operations.ts": {
       "apps/nanocore/src/internal-agents/knowledge-manager-agent.ts": 1,
       "apps/nanocore/src/knowledge/notebook.ts": 1,
-      "apps/nanocore/src/knowledge/scoped-notebook-owner.ts": 1,
       "apps/nanocore/src/knowledge/server-knowledge-maintenance.ts": 1,
       "apps/nanocore/src/knowledge/server-notebook-proposals.ts": 1,
       "apps/nanocore/src/lib/store.ts": 1,

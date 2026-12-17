@@ -306,6 +306,53 @@ function prepareScopedNotebookInitialization<User extends MemoryUser | UserDb>(
   };
 }
 
+interface ServerAdmissionContext {
+  readonly coreDb: CoreDb;
+  readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
+}
+
+interface PreparedServerRead {
+  readonly published: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>>;
+  readonly reader: PinnedScopedNotebook;
+}
+
+/** One operation owns these immutable reads. Current authorization and each tree's closure stay live. */
+export async function prepareServerNotebookAdmission(
+  dependencies: ServerAdmissionContext,
+  actor: Actor
+) {
+  const context = { coreDb: dependencies.coreDb, actor, target: { kind: 'server' as const } };
+  const prepare = async (): Promise<PreparedServerRead> => {
+    requireAdministratorOperation(context.coreDb, actor, 'knowledge.read', undefined, 'knowledge');
+    const owner = resolveScopedNotebookOwner(context);
+    const git = new KnowledgeNotebook({ repositoryPath: join(owner.notebookRoot, 'notebook.git') });
+    const published = await git.preparePublishedRead();
+    const reader = await prepareScopedNotebookReader(
+      context,
+      published.notebook,
+      published.revision
+    );
+    published.current(join(owner.notebookRoot, 'notebook.git'));
+    return { published, reader };
+  };
+  let current = await prepare();
+  const notebook = current.published.notebook;
+  return {
+    notebook,
+    published: current.published,
+    reader: current.reader,
+    prepareAdmission: async (_candidate: KnowledgeNotebook, revisions: readonly string[]) => {
+      for (const revision of revisions) await notebook.preloadRevisionAsync(revision);
+      // Projection follows the Git compare-and-set and may now select the committed candidate.
+      if ((await notebook.publishedRevisionAsync()) !== current.published.revision)
+        current = await prepare();
+      return notebook;
+    },
+    facts: (files?: Readonly<Record<string, string>>) =>
+      readScopedNotebookPublicationFacts('server', dependencies, actor, files, current),
+  };
+}
+
 /** Reads current owner, Source closure, schema, Review and suppression facts for one exact native publication tree. */
 export function readScopedNotebookPublicationFacts(
   ...input:
@@ -319,16 +366,14 @@ export function readScopedNotebookPublicationFacts(
       ]
     | readonly [
         target: 'server',
-        dependencies: {
-          readonly coreDb: CoreDb;
-          readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
-        },
+        dependencies: ServerAdmissionContext,
         actor: Actor,
         selectedFiles?: Readonly<Record<string, string>> | undefined,
+        prepared?: PreparedServerRead,
       ]
 ): ReturnType<NotebookPublicationDependencies['revalidate']> {
   if (input[0] === 'server') {
-    const [, dependencies, actor, selectedFiles] = input;
+    const [, dependencies, actor, selectedFiles, prepared] = input;
     requireAdministratorOperation(
       dependencies.coreDb,
       actor,
@@ -336,11 +381,17 @@ export function readScopedNotebookPublicationFacts(
       undefined,
       'knowledge'
     );
-    const notebook = pinScopedNotebook({
-      coreDb: dependencies.coreDb,
-      actor,
-      target: { kind: 'server' },
-    });
+    const sourceContext = { coreDb: dependencies.coreDb, actor, published: prepared?.published };
+    prepared?.published.current(
+      join(serverKnowledgeRoot(dependencies.coreDb.dataRoot), 'notebook.git')
+    );
+    const notebook =
+      prepared?.reader ??
+      pinScopedNotebook({
+        coreDb: dependencies.coreDb,
+        actor,
+        target: { kind: 'server' },
+      });
     const currentFiles = notebook.read().files;
     const files = selectedFiles ?? currentFiles;
     const pageScopeId = `page/server/${notebook.knowledgeBaseId}`;
@@ -351,10 +402,7 @@ export function readScopedNotebookPublicationFacts(
     const scopeSchema = parseScopeKnowledgeSchema(scopeSchemaText);
     if (!scopeSchema.ok) throw new NotebookError('recovery_required');
     const registeredSources = new Map(
-      listServerKnowledgeSources({ coreDb: dependencies.coreDb, actor }).map((source) => [
-        source.id,
-        source.contentDigest,
-      ])
+      listServerKnowledgeSources(sourceContext).map((source) => [source.id, source.contentDigest])
     );
     const checked: NotebookReferenceClosure = new Map();
     const active = new Set<string>();
@@ -418,10 +466,7 @@ export function readScopedNotebookPublicationFacts(
           if (
             !selected.resolved ||
             !selected.targetId ||
-            !readServerKnowledgeSourceMetadata(
-              { coreDb: dependencies.coreDb, actor },
-              selected.targetId
-            )
+            !readServerKnowledgeSourceMetadata(sourceContext, selected.targetId)
           )
             throw new NotebookError('recovery_required');
         }
@@ -465,10 +510,7 @@ export function readScopedNotebookPublicationFacts(
           },
         }),
       admitEmbeddedSource: (id, digest) => {
-        const source = readServerKnowledgeSourceMetadata(
-          { coreDb: dependencies.coreDb, actor },
-          id
-        );
+        const source = readServerKnowledgeSourceMetadata(sourceContext, id);
         if (!source || (digest !== undefined && source.contentDigest !== digest))
           throw new NotebookError('invalid_request');
       },

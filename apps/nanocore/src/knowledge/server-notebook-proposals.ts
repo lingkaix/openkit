@@ -27,7 +27,6 @@ import { projectSelectedKnowledgeProposalPreview } from './notebook-proposal-pre
 import {
   assertNotebookProposalDecisionEvidence,
   type NotebookEdit,
-  type NotebookPublicationDependencies,
   prepareNotebookProposalChanges,
   prepareNotebookProposalReview,
   publishNotebook,
@@ -36,6 +35,7 @@ import {
   verifyNotebookProposalReviewEvidence,
 } from './notebook-publication.js';
 import { validateNotebookCandidate } from './notebook-validation.js';
+import { prepareServerNotebookAdmission } from './scoped-notebook-owner.js';
 
 type Proposal = z.infer<typeof ServerKnowledgeProposalSchema>;
 type Review = z.infer<typeof ServerKnowledgeReviewSchema>;
@@ -64,10 +64,8 @@ export interface ServerNotebookProposalContext {
   readonly actor: Actor;
   readonly runtimeConfigManager: RuntimeConfigManager;
   readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
-  /** Native callers supply exact retained candidate or preview-side bytes for current disclosure checks. */
-  readonly revalidate: (
-    files?: Readonly<Record<string, string>>
-  ) => ReturnType<NotebookPublicationDependencies['revalidate']>;
+  /** A producing maintenance Turn also rechecks its original disclosure inputs. */
+  readonly assertCurrent?: () => void;
 }
 /** Same Proposal identity and retained Markdown format, now at its actual Server owner. */
 function proposalPath(coreDb: CoreDb, id: string): string {
@@ -98,11 +96,15 @@ export async function createServerNotebookProposal(
       'knowledge'
     );
   requireWrite();
+  const admission = await prepareServerNotebookAdmission(context, context.actor);
   const prepared = await prepareNotebookProposalChanges({
-    notebook: notebook(context.coreDb),
+    notebook: admission.notebook,
     ownerScope: { kind: 'server' },
     edit,
-    revalidate: (files) => context.revalidate(files),
+    revalidate: (files) => {
+      context.assertCurrent?.();
+      return admission.facts(files);
+    },
   });
   const id = knowledgeProposalId({ kind: 'server' }, edit.requestId);
   if (existsSync(proposalPath(context.coreDb, id))) throw new NotebookError('conflict');
@@ -180,6 +182,8 @@ export async function readServerNotebookProposal(
     knowledgeProposalId(proposal.ownerScope, candidate.metadata.changeRequest.requestId) !== id
   )
     throw new NotebookError('recovery_required');
+  const admission = await prepareServerNotebookAdmission(context, context.actor);
+  requireRead();
   const retained = await git.retainedCandidateAsync(id);
   requireRead();
   if (retained.revision !== candidate.revision) throw new NotebookError('recovery_required');
@@ -197,12 +201,12 @@ export async function readServerNotebookProposal(
     reviews
   );
   // Preview discloses both sides; each needs its own exact current Source closure.
-  context.revalidate(base.files);
+  admission.facts(base.files);
   const validation = validateNotebookCandidate({
     ownerScope: { kind: 'server' },
     base,
     candidate: { files: candidate.files },
-    ...context.revalidate(candidate.files),
+    ...admission.facts(candidate.files),
   });
   if (validation.errors.length) throw new NotebookError('recovery_required');
   return {
@@ -320,16 +324,16 @@ export async function decideServerNotebookProposal(
     await recordDecision();
     return { review, notebookRevision: null };
   }
-  const prepared = await notebook(context.coreDb).withPreparedReadsAsync([
-    proposal.baseRevision,
-    proposal.candidateRevision,
-  ]);
+  const admission = await prepareServerNotebookAdmission(context, context.actor);
+  const prepared = admission.notebook;
+  await prepared.preloadRevisionAsync(proposal.candidateRevision);
   const publication = await publishNotebook(
     {
       owner: { kind: 'server', coreDb: context.coreDb },
       store: context.store,
       inflightCommands: context.inflightCommands,
       notebook: prepared,
+      prepareAdmission: admission.prepareAdmission,
       producer: proposal.producer,
       command: { name: 'knowledge.proposal.decide', input: request },
       actor: { kind: 'user', id: context.actor.userId },
@@ -351,7 +355,7 @@ export async function decideServerNotebookProposal(
           undefined,
           'knowledge'
         );
-        return context.revalidate(prepared.readRevision(proposal.candidateRevision).files);
+        return admission.facts(prepared.readRevision(proposal.candidateRevision).files);
       },
     },
     {

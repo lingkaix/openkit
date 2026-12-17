@@ -26,7 +26,12 @@ import { applyScopedMigrations } from '../storage/migrate.js';
 import type { UserScope } from '../storage/user-memory-records.js';
 
 import { pageBytesContainCredentialPattern } from './credential-review.js';
-import { DEFAULT_NOTEBOOK_INDEX, KnowledgeNotebook, NotebookError } from './notebook.js';
+import {
+  DEFAULT_NOTEBOOK_INDEX,
+  type InitialNotebookRevision,
+  KnowledgeNotebook,
+  NotebookError,
+} from './notebook.js';
 import type { NotebookPublicationDependencies } from './notebook-publication.js';
 import { validateNotebookCandidate } from './notebook-validation.js';
 import { parseOkfDocument } from './okf.js';
@@ -196,7 +201,8 @@ export async function initializeNotebookNative(
 ): Promise<string> {
   if (input.owner.kind === 'workspace') throw new NotebookError('invalid_request');
   const db = input.owner.kind === 'user' ? input.owner.userDb : input.owner.coreDb;
-  const prepared = prepareNotebookInitialization(input);
+  const plan = planNotebookInitialization(input);
+  const prepared = plan.finish(await plan.notebook.prepareInitialRevision(plan.initial, 'async'));
   const revalidate = () => {
     prepared.revalidate();
   };
@@ -207,9 +213,11 @@ export async function initializeNotebookNative(
     input.revalidateInfluence
   );
   // The admission ACK can cross a current scope, Source or schema change before the first ref.
-  if (input.revalidateInfluence) await input.revalidateInfluence();
-  revalidate();
-  prepared.notebook.publishInitialRevision(prepared.revision);
+  await prepared.notebook.publishInitialRevisionAsync(
+    prepared.revision,
+    revalidate,
+    input.revalidateInfluence
+  );
   const event = prepared.audits[1]!;
   if (input.receipt) {
     const { responseKind, ...record } = input.receipt;
@@ -229,7 +237,12 @@ export async function initializeNotebookNative(
 }
 
 /** Prepares original initial history and Audit facts without publishing mutable authority. */
-function prepareNotebookInitialization(input: {
+function prepareNotebookInitialization(input: Parameters<typeof planNotebookInitialization>[0]) {
+  const plan = planNotebookInitialization(input);
+  return plan.finish(plan.notebook.prepareInitialRevision(plan.initial));
+}
+
+function planNotebookInitialization(input: {
   readonly notebookRoot: string;
   readonly owner:
     | { readonly kind: 'workspace'; readonly workspaceDb: WorkspaceDb }
@@ -319,7 +332,7 @@ function prepareNotebookInitialization(input: {
       })
     );
   };
-  const revision = notebook.prepareInitialRevision({
+  const initial: InitialNotebookRevision = {
     files,
     ...(input.sourcePointers === undefined ? {} : { sourcePointers: input.sourcePointers }),
     metadata: {
@@ -331,7 +344,7 @@ function prepareNotebookInitialization(input: {
       // Fresh native owner input and the exact empty service seed have no inherited external context.
       externallyInfluenced: input.initialization.externallyInfluenced ?? false,
     },
-  });
+  };
   const revalidate = () => {
     const current = input.revalidate();
     const checked = validateNotebookCandidate({
@@ -348,7 +361,7 @@ function prepareNotebookInitialization(input: {
       throw new NotebookError('invalid_request');
     return checked;
   };
-  {
+  const finish = (revision: string) => {
     const candidateRevision = revision;
     const checked = revalidate();
     evidence = {
@@ -362,7 +375,8 @@ function prepareNotebookInitialization(input: {
       sourceReferences: [...checked.sourceReferences],
     };
     audit('knowledge.notebook.admit');
-  }
-  audit('knowledge.notebook.initialize');
-  return { notebook, revision, audits, admission, revalidate };
+    audit('knowledge.notebook.initialize');
+    return { notebook, revision, audits, admission, revalidate };
+  };
+  return { notebook, initial, finish };
 }

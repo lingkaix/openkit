@@ -197,7 +197,8 @@ export function serializeSourcePointer(input: {
 export function readSourcePointers(
   owner: SourcePointerOwner,
   revision?: string,
-  workspaceSelection?: WorkspaceNotebookSelection
+  workspaceSelection?: WorkspaceNotebookSelection,
+  published?: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>>
 ): ReadonlyMap<string, SourcePointer> {
   if (
     owner.ownerScope.kind === 'workspace' &&
@@ -211,13 +212,16 @@ export function readSourcePointers(
       : sourceNotebookRoot(owner);
   const root = lstatSync(notebookRoot, { throwIfNoEntry: false });
   if (!root?.isDirectory() || root.isSymbolicLink()) throw new NotebookError('recovery_required');
+  const repositoryPath = join(notebookRoot, 'notebook.git');
+  const current = published?.current(repositoryPath);
   const notebook =
+    published?.notebook ??
     workspaceSelection?.notebook ??
     new KnowledgeNotebook({
       repositoryPath: join(notebookRoot, 'notebook.git'),
     });
   const selected =
-    revision ?? workspaceSelection?.head.notebookCommit ?? notebook.publishedRevision();
+    revision ?? current ?? workspaceSelection?.head.notebookCommit ?? notebook.publishedRevision();
   if (revision !== undefined) notebook.history({ revision, limit: 1 });
   return new Map(
     Object.entries(notebook.readSourcePointers(selected)).map(([id, content]) => [

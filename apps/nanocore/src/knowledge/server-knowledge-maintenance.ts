@@ -34,13 +34,13 @@ import {
   settleStagedServerWorkCommand,
   withServerWorkProducer,
 } from '../storage/server-work-command.js';
-import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
   createNotebookAgentEditing,
   NOTEBOOK_EDITING_LIMITS,
   notebookEditingDeadline,
 } from './notebook-agent-editing.js';
 import { notebookAuthoringGuidance } from './notebook-authoring-guidance.js';
+import { NotebookError } from './notebook-error.js';
 import { boundedNotebookDiff } from './notebook-history.js';
 import { publishNotebook } from './notebook-publication.js';
 import {
@@ -51,8 +51,7 @@ import {
 } from './okf.js';
 import {
   initializeScopedNotebookNative,
-  pinScopedNotebook,
-  readScopedNotebookPublicationFacts,
+  prepareServerNotebookAdmission,
 } from './scoped-notebook-owner.js';
 import {
   listServerKnowledgeSources,
@@ -192,9 +191,6 @@ export async function prepareServerKnowledgeMaintenance(
   if (!turn) throw new NotebookError('recovery_required');
   const history = turns.filter((prior) => prior.id !== turn.id);
   const busy = admitted.busy;
-  const git = new KnowledgeNotebook({
-    repositoryPath: join(coreDb.dataRoot, 'server', 'knowledge', 'notebook.git'),
-  });
   let baseRevision = 'unavailable';
   const result = (
     outcome: 'published' | 'review-required' | 'no-change' | 'skipped' | 'failed',
@@ -304,8 +300,11 @@ export async function prepareServerKnowledgeMaintenance(
           );
         requireAdministratorOperation(coreDb, actor, 'knowledge.write', undefined, 'knowledge');
         input.signal.throwIfAborted();
-        baseRevision = git.publishedRevision();
-        const canonicalFiles = pinScopedNotebook(context).read().files;
+        const admission = await prepareServerNotebookAdmission(dependencies, actor!);
+        const git = admission.notebook;
+        baseRevision = admission.published.revision;
+        const canonicalFiles = admission.reader.read().files;
+        const sourceContext = { ...context, published: admission.published };
         const paths = input.pageIds
           ? new Set(['index.md', ...input.pageIds.map((id) => `${id}.md`)])
           : undefined;
@@ -318,33 +317,25 @@ export async function prepareServerKnowledgeMaintenance(
         const sources: Record<string, string> = {};
         for (const ref of input.sources) {
           const known = new Map(
-            listServerKnowledgeSources(context).map((source) => [source.id, source.contentDigest])
+            listServerKnowledgeSources(sourceContext).map((source) => [
+              source.id,
+              source.contentDigest,
+            ])
           );
           const selected = resolveRegisteredKnowledgeSourceReference(ref, known);
           if (!selected.resolved || !selected.targetId) throw new NotebookError('invalid_request');
-          const source = await readServerKnowledgeSource(context, selected.targetId);
+          const source = await readServerKnowledgeSource(sourceContext, selected.targetId);
           if (!source) throw new NotebookError('invalid_request');
           sources[source.source.id] = source.content;
           originalSources.set(source.source.id, source.source.contentDigest);
         }
 
-        const historicalRevisions = new Set<string>();
+        const historicalFiles = new Map<string, Readonly<Record<string, string>>>();
         const assertCurrent = () => {
           input.signal.throwIfAborted();
           requireAdministratorOperation(coreDb, actor, 'knowledge.write', undefined, 'knowledge');
-          const current = readScopedNotebookPublicationFacts(
-            'server',
-            dependencies,
-            actor!,
-            canonicalFiles
-          );
-          for (const revision of historicalRevisions)
-            readScopedNotebookPublicationFacts(
-              'server',
-              dependencies,
-              actor!,
-              git.readRevision(revision).files
-            );
+          const current = admission.facts(canonicalFiles);
+          for (const tree of historicalFiles.values()) admission.facts(tree);
           for (const [id, digest] of originalSources)
             if (current.registeredSources.get(id) !== digest)
               throw new NotebookError('recovery_required');
@@ -369,14 +360,16 @@ export async function prepareServerKnowledgeMaintenance(
         );
         const since = previous?.internalExecution?.knowledge?.baseRevision;
         const humanChanges: { path: string; before: string | null; after: string | null }[] = [];
-        let cursor: string | null = baseRevision;
+        let revision = git.readRevision(baseRevision);
         let scanned = 0;
-        while (cursor && cursor !== since && scanned++ < 256) {
-          const revision = git.readRevision(cursor);
-          const parent = revision.parentRevision ? git.readRevision(revision.parentRevision) : null;
+        while (revision.revision !== since) {
+          if (scanned++ >= 256) throw new NotebookError('invalid_request');
+          const parent = revision.parentRevision
+            ? await git.readRevisionAsync(revision.parentRevision)
+            : null;
           if (revision.metadata.producer.kind === 'user') {
-            historicalRevisions.add(revision.revision);
-            if (parent) historicalRevisions.add(parent.revision);
+            historicalFiles.set(revision.revision, revision.files);
+            if (parent) historicalFiles.set(parent.revision, parent.files);
             for (const path of new Set([
               ...Object.keys(parent?.files ?? {}),
               ...Object.keys(revision.files),
@@ -388,14 +381,13 @@ export async function prepareServerKnowledgeMaintenance(
                   after: revision.files[path] ?? null,
                 });
           }
-          cursor = revision.parentRevision;
+          if (!parent) break;
+          revision = parent;
         }
-        if (cursor && cursor !== since) throw new NotebookError('invalid_request');
         assertCurrent();
         const humanEdits = boundedNotebookDiff(humanChanges, false);
         const authoringGuidance = notebookAuthoringGuidance(
-          readScopedNotebookPublicationFacts('server', dependencies, actor!, canonicalFiles)
-            .scopeSchemaText,
+          admission.facts(canonicalFiles).scopeSchemaText,
           { kind: 'server' }
         );
         let deadlineMs: number | undefined;
@@ -434,7 +426,7 @@ export async function prepareServerKnowledgeMaintenance(
             ];
             const setting = dependencies.runtimeConfigManager.current().openKitConfig
               .knowledgeMaintenance ?? { enabled: false, reviewRequiredPageIds: [] };
-            const facts = readScopedNotebookPublicationFacts('server', dependencies, actor!);
+            const facts = admission.facts();
             const producer = {
               kind: 'agent' as const,
               id: 'knowledge-manager',
@@ -464,6 +456,7 @@ export async function prepareServerKnowledgeMaintenance(
                     store,
                     inflightCommands: dependencies.inflightCommands,
                     notebook: git,
+                    prepareAdmission: admission.prepareAdmission,
                     sourceTurnId: turn.id,
                     producer,
                     actor: { kind: 'user', id: actor!.userId },
@@ -481,12 +474,7 @@ export async function prepareServerKnowledgeMaintenance(
                         ) !== commandInputHash(setting)
                       )
                         throw new NotebookError('review_required');
-                      return readScopedNotebookPublicationFacts(
-                        'server',
-                        dependencies,
-                        actor!,
-                        candidateFiles
-                      );
+                      return admission.facts(candidateFiles);
                     },
                   },
                   edit
@@ -505,15 +493,7 @@ export async function prepareServerKnowledgeMaintenance(
                 ...dependencies,
                 sourceTurnId: turn.id,
                 actor: actor!,
-                revalidate: (candidateFiles?: Readonly<Record<string, string>>) => {
-                  assertCurrent();
-                  return readScopedNotebookPublicationFacts(
-                    'server',
-                    dependencies,
-                    actor!,
-                    candidateFiles
-                  );
-                },
+                assertCurrent,
               },
               edit,
               producer,

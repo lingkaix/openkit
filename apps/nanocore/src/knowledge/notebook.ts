@@ -8,6 +8,11 @@ import {
   KnowledgeNotebookCommitMetadataSchema,
   KnowledgeSourceIdSchema,
 } from '@openkit/protocol';
+import {
+  assertCanonicalDirectory,
+  assertCanonicalRegularFile,
+  readCanonicalFile,
+} from '@openkit/storage';
 import type { z } from 'zod';
 import { NotebookError } from './notebook-error.js';
 import { readNotebookInventory } from './notebook-inventory.js';
@@ -40,6 +45,12 @@ function serializeCommitMetadata(metadata: NotebookCommitMetadata, marked: boole
       ? {}
       : { externallyInfluenced: metadata.externallyInfluenced }),
   })}\n`;
+}
+
+export interface InitialNotebookRevision {
+  readonly files?: Readonly<Record<string, string>>;
+  readonly sourcePointers?: Readonly<Record<string, string>>;
+  readonly metadata: NotebookCommitMetadata;
 }
 
 /** Immutable notebook bytes and historical admission facts read from one Git commit. */
@@ -349,11 +360,9 @@ export class KnowledgeNotebook {
   }
 
   /** Creates a fresh repository and its exact initial commit without publishing a current ref. */
-  prepareInitialRevision(input: {
-    readonly files?: Readonly<Record<string, string>>;
-    readonly sourcePointers?: Readonly<Record<string, string>>;
-    readonly metadata: NotebookCommitMetadata;
-  }): string {
+  prepareInitialRevision(input: InitialNotebookRevision, mode: 'async'): Promise<string>;
+  prepareInitialRevision(input: InitialNotebookRevision): string;
+  prepareInitialRevision(input: InitialNotebookRevision, mode?: 'async'): string | Promise<string> {
     const metadata = NotebookCommitMetadataSchema.safeParse(input.metadata);
     const files = { 'index.md': DEFAULT_NOTEBOOK_INDEX, ...input.files };
     if (!metadata.success) throw new NotebookError('invalid_request');
@@ -361,20 +370,37 @@ export class KnowledgeNotebook {
     if (lstatSync(this.repositoryPath, { throwIfNoEntry: false }))
       throw new NotebookError('recovery_required');
     mkdirSync(dirname(this.repositoryPath), { recursive: true });
-    this.git(['init', '--bare', '--initial-branch=published', this.repositoryPath]);
-    const entries = Object.fromEntries(
-      Object.entries(files).map(([path, content]) => [
-        path,
-        this.git(['hash-object', '-w', '--stdin'], content).trim(),
-      ])
-    );
-    const sources = Object.fromEntries(
-      Object.entries(input.sourcePointers ?? {}).map(([id, content]) => {
-        KnowledgeSourceIdSchema.parse(id);
-        return [id, this.git(['hash-object', '-w', '--stdin'], content).trim()];
-      })
-    );
-    return this.createCommit(entries, metadata.data, null, sources);
+    const steps = this.initialRevisionSteps(files, input.sourcePointers, metadata.data);
+    return mode === 'async' ? this.finishPlumbingAsync(steps) : this.finishPlumbing(steps);
+  }
+
+  private *initialRevisionSteps(
+    files: Readonly<Record<string, string>>,
+    sourcePointers: InitialNotebookRevision['sourcePointers'],
+    metadata: NotebookCommitMetadata
+  ): Generator<NotebookGitCommand, string, string> {
+    yield { args: ['init', '--bare', '--initial-branch=published', this.repositoryPath] };
+    const entries: Record<string, string> = Object.create(null);
+    for (const [path, content] of Object.entries(files))
+      entries[path] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
+    const sources: Record<string, string> = Object.create(null);
+    for (const [id, content] of Object.entries(sourcePointers ?? {})) {
+      KnowledgeSourceIdSchema.parse(id);
+      sources[id] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
+    }
+    return yield* this.createCommitSteps(entries, metadata, null, sources);
+  }
+
+  async publishInitialRevisionAsync(
+    revision: string,
+    beforePublish: () => void,
+    revalidateInfluence?: () => Promise<void>
+  ): Promise<void> {
+    if ((await this.inspectRevisionAsync(revision)).parentRevision !== null)
+      throw new NotebookError('invalid_request');
+    if (revalidateInfluence) await revalidateInfluence();
+    beforePublish();
+    await this.gitAsync(['update-ref', PUBLISHED_REF, revision, '0'.repeat(revision.length)]);
   }
 
   /** Publishes one validated parentless initial revision into a still-fresh repository. */
@@ -671,6 +697,47 @@ export class KnowledgeNotebook {
     } catch {
       throw new NotebookError('recovery_required');
     }
+  }
+
+  /** Git selects the published commit. A synchronous callback may only reuse it while the same ref is in place. */
+  async preparePublishedRead(input: { readonly paths?: readonly string[] } = {}) {
+    if (this.selectedRevision) throw new NotebookError('invalid_request');
+    const notebook = await this.withPreparedReadsAsync([]);
+    const ref = resolve(this.repositoryPath, PUBLISHED_REF);
+    // Git updates loose refs by rename. Packing can remove the loose file, so bind a packed
+    // selection to its original file and require that a loose override has not appeared.
+    const identity = () => {
+      notebook.assertPreparedRoot();
+      try {
+        assertCanonicalDirectory(resolve(this.repositoryPath, 'refs'));
+        assertCanonicalDirectory(dirname(ref));
+        const stat = assertCanonicalRegularFile(ref);
+        if (stat.size !== 41 && stat.size !== 65) throw new NotebookError('recovery_required');
+        return readCanonicalFile(ref, stat.size).toString('utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+          throw new NotebookError('recovery_required');
+      }
+      try {
+        const stat = assertCanonicalRegularFile(resolve(this.repositoryPath, 'packed-refs'));
+        return `packed:${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeMs}:${stat.mtimeMs}`;
+      } catch {
+        throw new NotebookError('recovery_required');
+      }
+    };
+    const original = identity();
+    const revision = await notebook.publishedRevisionAsync();
+    if (!original.startsWith('packed:') && original !== `${revision}\n`)
+      throw new NotebookError('conflict', revision);
+    await notebook.preloadRevisionAsync(revision, input);
+    const current = (repositoryPath: string) => {
+      if (resolve(repositoryPath) !== this.repositoryPath)
+        throw new NotebookError('recovery_required');
+      if (identity() !== original) throw new NotebookError('conflict');
+      return revision;
+    };
+    current(this.repositoryPath);
+    return { notebook, revision, current };
   }
 
   /** Pins current validated metadata without blocking on Git subprocesses. */
@@ -1184,16 +1251,6 @@ export class KnowledgeNotebook {
       revisions.push(revision);
     }
     return { publishedRevision, revisions: revisions.sort() };
-  }
-
-  /** Writes data-only blob/tree/commit objects; no working tree, filters or executable content is used. */
-  private createCommit(
-    objects: Readonly<Record<string, string>>,
-    metadata: NotebookCommitMetadata,
-    parent: string | null,
-    sourceObjects?: Readonly<Record<string, string>>
-  ): string {
-    return this.finishPlumbing(this.createCommitSteps(objects, metadata, parent, sourceObjects));
   }
 
   /** Produces only the original data-only tree/commit plumbing and exact metadata bytes. */

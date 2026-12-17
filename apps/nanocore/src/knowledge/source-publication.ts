@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -93,10 +94,23 @@ function validateDatabase(input: Pick<SourcePublication, 'owner' | 'database'>):
     throw new NotebookError('invalid_request');
 }
 
+/** Prepare only the immutable Server pointer blobs. Missing fresh storage still needs the evidence check below. */
+export async function prepareServerSourceRead(owner: SourcePointerOwner) {
+  const repositoryPath = join(sourceNotebookRoot(owner), 'notebook.git');
+  try {
+    await lstat(repositoryPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new NotebookError('recovery_required');
+  }
+  return new KnowledgeNotebook({ repositoryPath }).preparePublishedRead({ paths: [] });
+}
+
 /** Checks established capture identities against the sole published pointer tree, without repairing missing content. */
 export function readPublishedSourcePointers(
   owner: SourcePointerOwner,
-  database: NotebookPublicationOwner
+  database: NotebookPublicationOwner,
+  published?: Awaited<ReturnType<typeof prepareServerSourceRead>>
 ): ReadonlyMap<string, SourcePointer> {
   validateDatabase({ owner, database });
   const evidence =
@@ -127,7 +141,8 @@ export function readPublishedSourcePointers(
       throw new NotebookError('recovery_required');
     return new Map();
   }
-  const pointers = readSourcePointers(owner, undefined, selection);
+  if (published === null) throw new NotebookError('conflict');
+  const pointers = readSourcePointers(owner, undefined, selection, published);
   for (const { resource } of evidence.captures)
     if (
       !resource?.startsWith('knowledge-source:') ||
@@ -152,8 +167,11 @@ export async function publishCapturedSource(
     validateDatabase(input);
     const store = input.access.store;
     if (!store) throw new NotebookError('recovery_required');
-    readPublishedSourcePointers(input.owner, input.database);
     const database = input.database;
+    let serverRead =
+      database.kind === 'server' ? await prepareServerSourceRead(input.owner) : undefined;
+    if (database.kind === 'server') admit(true);
+    readPublishedSourcePointers(input.owner, database, serverRead);
     const prior =
       database.kind === 'user'
         ? await readMemorySnapshot(
@@ -243,7 +261,8 @@ export async function publishCapturedSource(
             knowledgeBaseId,
           })
         : undefined;
-    const notebook =
+    let notebook =
+      serverRead?.notebook ??
       selection?.notebook ??
       new KnowledgeNotebook({ repositoryPath: join(notebookRoot, 'notebook.git') });
     if (!selection && !existsSync(join(notebookRoot, 'notebook.git'))) {
@@ -274,8 +293,23 @@ export async function publishCapturedSource(
       );
       admit();
     }
+    if (serverRead === null) {
+      serverRead = await notebook.preparePublishedRead({ paths: [] });
+      notebook = serverRead.notebook;
+    }
     const baseRevision = await notebook.publishedRevisionAsync();
-    if (readSourcePointers(input.owner, baseRevision, selection).has(source.id))
+    if (serverRead) {
+      await notebook.assertPublishedAncestryAsync(baseRevision);
+      admit();
+    }
+    if (
+      readSourcePointers(
+        input.owner,
+        serverRead ? undefined : baseRevision,
+        selection,
+        serverRead
+      ).has(source.id)
+    )
       throw new NotebookError('conflict', baseRevision);
     const root = resolve(notebookRoot, mount.root);
     const path = `sources/${source.id}/original`;
@@ -516,6 +550,11 @@ export async function publishCapturedSource(
         },
       });
       await audit(input.captureChannel);
+      if (serverRead) {
+        const published = await notebook.preparePublishedRead({ paths: [] });
+        admit();
+        return readSourcePointers(input.owner, undefined, undefined, published).get(source.id)!;
+      }
       return readSourcePointers(input.owner).get(source.id)!;
     } finally {
       await storage.close();

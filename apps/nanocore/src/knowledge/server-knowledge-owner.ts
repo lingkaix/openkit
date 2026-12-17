@@ -16,7 +16,11 @@ import {
 import type { CoreDb } from '../storage/db.js';
 import { NotebookError } from './notebook-error.js';
 import type { SourceMetadataSchema, SourcePointer } from './source-pointers.js';
-import { publishCapturedSource, readPublishedSourcePointers } from './source-publication.js';
+import {
+  prepareServerSourceRead,
+  publishCapturedSource,
+  readPublishedSourcePointers,
+} from './source-publication.js';
 import { readManagedSourceText } from './source-reading.js';
 
 const OPERATION = 'knowledge.source.register';
@@ -30,6 +34,7 @@ const RequestSchema = RegisterKnowledgeSourceRequestSchema.pick({
 
 /** Current deployment authority, never Workspace membership or stored Source provenance. */
 export interface ServerKnowledgeContext {
+  readonly published?: Parameters<typeof readPublishedSourcePointers>[2];
   readonly coreDb: CoreDb;
   readonly actor: Actor | undefined;
 }
@@ -80,17 +85,22 @@ function owner(
 function pointers(input: ServerKnowledgeContext): ReadonlyMap<string, SourcePointer> {
   const scope = owner(input);
   try {
-    return readPublishedSourcePointers(scope, { kind: 'server', coreDb: input.coreDb });
+    return readPublishedSourcePointers(
+      scope,
+      { kind: 'server', coreDb: input.coreDb },
+      input.published
+    );
   } catch (error) {
-    if (error instanceof NotebookError && error.code === 'recovery_required')
-      throw new OperationError(
-        'recovery_required',
-        'Server Source storage requires recovery.',
-        503
-      );
-    throw error;
+    return refuseSourceRead(error);
   }
 }
+
+function refuseSourceRead(error: unknown): never {
+  if (error instanceof NotebookError && error.code === 'recovery_required')
+    throw new OperationError('recovery_required', 'Server Source storage requires recovery.', 503);
+  throw error;
+}
+
 /** Lists current Server metadata from published pointers; no registry or raw byte scan is used. */
 export function listServerKnowledgeSources(input: ServerKnowledgeContext): ServerKnowledgeSource[] {
   const scope = owner(input);
@@ -152,8 +162,12 @@ export async function registerServerKnowledgeSource(
     input: { ownerScope: scope.ownerScope, ...command },
     responseKind: 'knowledge_source',
     responseId: (source) => source.id,
-    replay: (receipt) => {
-      const source = readServerKnowledgeSourceMetadata(input, receipt.response.id);
+    replay: async (receipt) => {
+      const published = await prepareServerSourceRead(owner(input)).catch(refuseSourceRead);
+      const source = readServerKnowledgeSourceMetadata(
+        { ...input, published },
+        receipt.response.id
+      );
       if (!source)
         throw new OperationError(
           'recovery_required',

@@ -6,7 +6,6 @@ import {
 } from './auth/operation-authorizer.js';
 import { interruptKnowledgeManagerTurn } from './internal-agents/knowledge-manager-agent.js';
 import { KnowledgeNotebook, NotebookError } from './knowledge/notebook.js';
-import { readScopedNotebookPublicationFacts } from './knowledge/scoped-notebook-owner.js';
 import { runServerKnowledgeMaintenanceCommand } from './knowledge/server-knowledge-maintenance.js';
 import {
   decideServerNotebookProposal,
@@ -157,8 +156,6 @@ export function createServerThreadOperations(
           {
             ...native,
             actor,
-            revalidate: (files?: Readonly<Record<string, string>>) =>
-              readScopedNotebookPublicationFacts('server', native, actor, files),
           },
           input
         );
@@ -187,8 +184,6 @@ export function createServerThreadOperations(
           {
             ...native,
             actor,
-            revalidate: (files?: Readonly<Record<string, string>>) =>
-              readScopedNotebookPublicationFacts('server', native, actor, files),
           },
           input
         );
