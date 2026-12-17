@@ -137,8 +137,8 @@ function decodeKnowledgeNotebookListCursor(cursor: string | undefined, workspace
       throw new Error('Invalid notebook continuation.');
     }
     return { pageId: position[2] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid notebook continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid notebook continuation.', 400, { cause });
   }
 }
 
@@ -1204,11 +1204,12 @@ export function createKnowledgeOperationImplementations(
         });
 
         return KnowledgeManagerPrepareContextResponseSchema.parse(response);
-      } catch {
+      } catch (cause) {
         throw new OperationError(
           'knowledge_manager_context_failed',
           'Knowledge Manager context preparation failed.',
-          500
+          500,
+          { cause }
         );
       }
     },
@@ -1449,11 +1450,12 @@ export function createKnowledgeOperationImplementations(
 
         admitKnowledgeRetrieval(sourceReadInput(workspaceId, context));
         return KnowledgeManagerSuggestRepairResponseSchema.parse(response);
-      } catch {
+      } catch (cause) {
         throw new OperationError(
           'knowledge_manager_repair_suggest_failed',
           'Knowledge Manager repair suggestion failed.',
-          500
+          500,
+          { cause }
         );
       }
     },
@@ -1482,11 +1484,12 @@ export function createKnowledgeOperationImplementations(
 
         admitKnowledgeRetrieval(sourceReadInput(workspaceId, context));
         return KnowledgeManagerHealthCheckResponseSchema.parse(response);
-      } catch {
+      } catch (cause) {
         throw new OperationError(
           'knowledge_manager_health_check_failed',
           'Knowledge Manager health check failed.',
-          500
+          500,
+          { cause }
         );
       }
     },
