@@ -1,6 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { CVSS20, CVSS30, CVSS31, CVSS40 } from '@pandatix/js-cvss';
 import { Agent, fetch as fetchWithDispatcher } from 'undici';
 import type { InventoryComponent, SecurityInventory } from './inventory.js';

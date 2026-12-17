@@ -34,11 +34,6 @@ export * from './models/turn-status-sets.js';
 export * from './models/usage.js';
 export * from './models/work-owner.js';
 export * from './models/workspace.js';
-export {
-  logRedactedErrorCause,
-  readOperatorCauseField,
-  registerOperatorCauseProjector,
-} from './operator-cause-log.js';
 export * from './requests/approval.js';
 export * from './requests/artifact.js';
 export * from './requests/pending-request.js';

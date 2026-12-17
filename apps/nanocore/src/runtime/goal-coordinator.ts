@@ -10,10 +10,10 @@ import {
 import {
   allocateEntityId,
   isSealedTurnTerminal,
-  logRedactedErrorCause,
   readRetainedV1,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {

@@ -1,6 +1,6 @@
 import { AssistantHistoryReadSchema } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import type { FsStore } from '../lib/store.js';
 import type { AgentTool } from './internal-agent-loop.js';

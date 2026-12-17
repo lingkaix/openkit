@@ -11,6 +11,10 @@
     "./digest": {
       "types": "./dist/digest.d.ts",
       "default": "./dist/digest.js"
+    },
+    "./operator-cause-log": {
+      "types": "./dist/operator-cause-log.d.ts",
+      "default": "./dist/operator-cause-log.js"
     }
   },
   "scripts": {

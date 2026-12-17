@@ -25,10 +25,10 @@ import {
   deriveEntityId,
   isEntityId,
   isSealedTurnTerminal,
-  logRedactedErrorCause,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';

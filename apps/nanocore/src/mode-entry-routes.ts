@@ -22,13 +22,13 @@ import {
   ItemSchema,
   isCheckpointCollectableTurnStatus,
   isSealedTurnTerminal,
-  logRedactedErrorCause,
   type RetrievalTraceReference,
   responsibleUserIdForActor,
   type StopReason,
   TurnSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { HTTPException } from 'hono/http-exception';
 import type { z } from 'zod';
 import { resolveAgentSetup } from './agents/setup-resolver.js';

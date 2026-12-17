@@ -7,7 +7,7 @@ export {
   WorkspaceCaptureAdmissionError,
 } from './operation-error-core.js';
 
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
 import type { ControlCapabilityAdmissionFailure } from './storage/control-store-capability.js';
 import { ControlStoreNoSpaceError } from './storage/control-store-config.js';

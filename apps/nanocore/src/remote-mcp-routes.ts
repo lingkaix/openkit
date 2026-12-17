@@ -11,7 +11,8 @@ import {
   ReadSkillContentResponseSchema,
   ReadSkillVersionResponseSchema,
 } from '@openkit/app-api-schemas';
-import { compareCodeUnits, logRedactedErrorCause, WorkspaceIdSchema } from '@openkit/protocol';
+import { compareCodeUnits, WorkspaceIdSchema } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';

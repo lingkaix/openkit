@@ -1,4 +1,7 @@
-import { readOperatorCauseField, registerOperatorCauseProjector } from '@openkit/protocol';
+import {
+  readOperatorCauseField,
+  registerOperatorCauseProjector,
+} from '@openkit/protocol/operator-cause-log';
 import type { CommandFinalAck } from './core-write-decision-word.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {

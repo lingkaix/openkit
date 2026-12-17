@@ -19,9 +19,9 @@ import {
   deriveEntityId,
   type Item,
   isEntityId,
-  logRedactedErrorCause,
   readRetainedV1,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { resolvePortableDirectory } from '@openkit/storage';
 import type { Context, Hono } from 'hono';
 import { listExportableResolvedAgentSetups } from '../agents/setup-ledger.js';

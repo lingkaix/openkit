@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { WorkspaceDb } from '../storage/db.js';

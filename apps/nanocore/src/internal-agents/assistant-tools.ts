@@ -3,11 +3,8 @@ import {
   OPERATION_DEFINITIONS,
   operationModelInput,
 } from '@openkit/app-api-schemas';
-import {
-  type AssistantHandoff,
-  AssistantHandoffSchema,
-  logRedactedErrorCause,
-} from '@openkit/protocol';
+import { type AssistantHandoff, AssistantHandoffSchema } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { createAssistantGenerativeTools } from '../generative-ui/internal-tools.js';

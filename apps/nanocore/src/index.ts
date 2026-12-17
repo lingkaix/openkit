@@ -7,7 +7,8 @@ import {
 import { createServer as createHttpsServer } from 'node:https';
 import { dirname, join } from 'node:path';
 import { serve } from '@hono/node-server';
-import { logRedactedErrorCause, workspaceIdForOwner } from '@openkit/protocol';
+import { workspaceIdForOwner } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import {
   createApp,

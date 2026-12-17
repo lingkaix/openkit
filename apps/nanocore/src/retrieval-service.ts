@@ -4,8 +4,11 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { readOperatorCauseField, registerOperatorCauseProjector } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import {
+  readOperatorCauseField,
+  registerOperatorCauseProjector,
+} from '@openkit/protocol/operator-cause-log';
 import {
   makePrivateTreeDirectory,
   measureDerivedTreeBytes,

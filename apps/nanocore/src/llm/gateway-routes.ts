@@ -10,12 +10,12 @@ import {
   type AuditEvent,
   allocateEntityId,
   type GatewayRouteLineageEntry,
-  logRedactedErrorCause,
   REASONING_EFFORT_LEVELS,
   type ReasoningEffort,
   ReasoningEffortSchema,
   readRetainedV1,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { asApiError } from '../api-errors.js';

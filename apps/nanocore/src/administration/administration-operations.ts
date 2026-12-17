@@ -8,10 +8,10 @@ import type { ActorRef } from '@openkit/protocol';
 import {
   allocateEntityId,
   deriveEntityId,
-  logRedactedErrorCause,
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';

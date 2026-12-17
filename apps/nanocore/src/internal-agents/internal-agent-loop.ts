@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { isRecord, logRedactedErrorCause } from '@openkit/protocol';
+import { isRecord } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
 import { redactInternalAgentText } from './redaction.js';

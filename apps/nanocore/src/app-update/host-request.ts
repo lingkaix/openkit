@@ -6,7 +6,7 @@ import {
   AppUpdateStatusResponseReaderSchema,
   type AppUpdateStatusResponseSchema,
 } from '@openkit/app-api-schemas';
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 
 /** Maximum closed host-helper stdin size. */

@@ -1,4 +1,4 @@
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { apiErrorPayload } from './api-errors.js';

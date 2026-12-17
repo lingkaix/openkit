@@ -7,11 +7,11 @@ import type { Item, Turn } from '@openkit/protocol';
 import {
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
-  logRedactedErrorCause,
   readRetainedV1,
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   assertCanonicalDirectory,
   copyVerifiedFile,

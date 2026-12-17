@@ -1,5 +1,6 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
-import { canonicalJsonText, logRedactedErrorCause } from '@openkit/protocol';
+import { canonicalJsonText } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {

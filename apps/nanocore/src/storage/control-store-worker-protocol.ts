@@ -216,7 +216,7 @@ export {
   type UnscopedOpenFile,
 };
 
-import { logRedactedErrorCause } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type {
   LostReplyLiveWorkerObservation,
   PostCommitKillObservation,
