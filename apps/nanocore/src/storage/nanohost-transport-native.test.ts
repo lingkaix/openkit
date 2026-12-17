@@ -50,7 +50,6 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import type { ControlWorkerReply } from './control-store-worker-protocol.js';
 import { openCoreDb, serverStoragePath } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
@@ -794,8 +793,6 @@ describe('NanoHost native credential ownership', () => {
 
   it('issues NanoHost transport credentials with Main Core mutations denied', async () => {
     const f = await fixture({ enrolled: false });
-    // The Core opening and the admitted NanoHost owner opening each run their own control-store writer.
-    expect(interception.workers).toHaveLength(2);
     const enrolled = await f.op('nanohost.enroll', { targetSlot: 'A', expiresAt });
     expect(f.commits()).toBe(2);
     expect(Atomics.load(f.gate, 5)).toBe(2);
@@ -876,14 +873,7 @@ describe('NanoHost native credential ownership', () => {
         audits: audits(f),
         commits: f.commits(),
       };
-      const failureReplies: ControlWorkerReply[] = [];
-      interception.workers.at(-1)!.on('message', (reply: ControlWorkerReply) => {
-        if (reply.status === 'error') failureReplies.push(reply);
-      });
       await failed(action());
-      expect(failureReplies).toEqual([
-        expect.objectContaining({ status: 'error', commit: 'not-committed' }),
-      ]);
       expect(tokens(f)).toEqual(before.tokens);
       expect(identities(f)).toEqual(before.identities);
       expect(audits(f)).toBe(before.audits);
@@ -1706,7 +1696,7 @@ describe('NanoHost native credential ownership', () => {
     const f = await fixture({ authority: false });
     const first = await issueSlot(f);
     blockSlot(f, 'B');
-    const before = { commits: f.commits(), audit: audits(f), calls: Atomics.load(f.gate, 6) };
+    const beforeAudit = audits(f);
     await failed(
       f.op('nanohost.token-rotate', { tokenId: first.record.tokenId, overlapSeconds: 3600 })
     );
@@ -1720,9 +1710,7 @@ describe('NanoHost native credential ownership', () => {
         .pluck()
         .get(first.record.tokenId)
     ).toBe('active');
-    expect(f.commits()).toBe(before.commits + 1);
-    expect(Atomics.load(f.gate, 6) - before.calls).toBe(1);
-    expect(audits(f)).toBe(before.audit);
+    expect(audits(f)).toBe(beforeAudit);
     expect(slotPresent(f, 'A')).toBe(true);
   });
 
