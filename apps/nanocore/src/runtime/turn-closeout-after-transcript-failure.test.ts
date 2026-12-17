@@ -38,9 +38,16 @@ import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import {
+  acceptSchedulerExecutionObservation,
+  schedulerExecutionCorrelation,
+} from './execution-attempts.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
-import { runSchedulerDispatchLoop } from './scheduler-dispatch-loop.js';
+import {
+  getSchedulerPreparationClaims,
+  runSchedulerDispatchLoop,
+} from './scheduler-dispatch-loop.js';
 import type { TurnStartRuntimeContext } from './types.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 
@@ -152,7 +159,7 @@ async function seedSubmittedWorker(
     ],
   });
   await seedTestNanoHostWorkerLaunch(coreDb, attemptId, registration, observedAt);
-  return registration;
+  return { ...registration, queueEntryId: admission.queueEntryId };
 }
 
 async function acceptCompletedFinal(
@@ -183,12 +190,24 @@ async function acceptCompletedFinal(
 }
 
 class CloseoutFaultExecutor extends SimulatedTurnExecutor {
+  public invocation: Promise<unknown> | undefined;
+
   public constructor(
     private readonly fixtureCore: CoreDb,
     private readonly target: NanoHostRuntimeTargetRecord,
     private readonly finalIntake: boolean
   ) {
     super({ coreDb: fixtureCore });
+  }
+
+  private async acknowledgeSubmission(attemptId: string) {
+    const attempt = requireSchedulerExecutionAttempt(this.fixtureCore, attemptId);
+    if (!attempt.deadline) throw new Error('Closeout witness lost its submission clock.');
+    const observation = await this.submit({
+      ...schedulerExecutionCorrelation(attempt),
+      deadline: attempt.deadline,
+    });
+    await acceptSchedulerExecutionObservation(this.fixtureCore, observation);
   }
 
   public override async startTurn(
@@ -205,6 +224,11 @@ class CloseoutFaultExecutor extends SimulatedTurnExecutor {
       context.attemptId,
       observedAt
     );
+    await this.acknowledgeSubmission(context.attemptId);
+    this.invocation = getSchedulerPreparationClaims(this.fixtureCore).get(
+      registration.queueEntryId
+    );
+    await context.onSubmissionSettled?.();
     if (this.finalIntake) {
       await acceptCompletedFinal(this.fixtureCore, context.attemptId, registration, observedAt);
     }
@@ -278,7 +302,11 @@ async function runCloseoutDispatch(fixture: Awaited<ReturnType<typeof closeoutFi
 }
 
 async function settleCloseoutDispatch(fixture: Awaited<ReturnType<typeof closeoutFixture>>) {
-  await runCloseoutDispatch(fixture).catch((error: unknown) => {
+  const dispatched = await runCloseoutDispatch(fixture);
+  expect(dispatched.startedTurns).toHaveLength(1);
+  const invocation = fixture.turnExecutor.invocation;
+  if (!invocation) throw new Error('Scheduler closeout invocation was not retained.');
+  await invocation.catch((error: unknown) => {
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain('Worker transcript event reconciliation failed');
   });
