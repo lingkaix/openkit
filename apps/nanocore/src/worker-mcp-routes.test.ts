@@ -8206,98 +8206,124 @@ function observeMcpPhysicalCommits(workspacePath: string) {
   let stopped = false;
   let beforeCommit: (() => void) | undefined;
   let afterCommit: ((writes: string[]) => void) | undefined;
-  const spies = (['run', 'get', 'all'] as const).map((method) => {
-    const original = statementPrototype[method];
-    // Database.name prepares a statement. Reading it from this spy re-enters the
-    // same method. That nested call is the name lookup, not a product write.
-    let entered = false;
-    return vi.spyOn(statementPrototype, method).mockImplementation(function (
+  const methods = ['run', 'get', 'all'] as const;
+  const originals = {
+    run: statementPrototype.run,
+    get: statementPrototype.get,
+    all: statementPrototype.all,
+  };
+  // Database.name and the native statement methods call back through this prototype.
+  // Calling the saved function while the spy is installed re-enters it, so the
+  // native call runs with the original methods installed.
+  const withNativeStatements = <T>(body: () => T): T => {
+    const saved = methods.map(
+      (method) => [method, Object.getOwnPropertyDescriptor(statementPrototype, method)] as const
+    );
+    for (const method of methods) {
+      Object.defineProperty(statementPrototype, method, {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: originals[method],
+      });
+    }
+    try {
+      return body();
+    } finally {
+      for (const [method, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(statementPrototype, method, descriptor);
+      }
+    }
+  };
+  const spies = methods.map((method) =>
+    vi.spyOn(statementPrototype, method).mockImplementation(function (
       this: Statement,
       ...args: unknown[]
     ) {
-      if (entered) return original.apply(this, args);
-      entered = true;
-      try {
-        const db = this.database;
-        if (!active || db.name !== workspacePath) return original.apply(this, args);
-        const sql = this.source.trim();
-        const commit = /^COMMIT\b/i.test(sql);
-        const rollback = /^ROLLBACK\b/i.test(sql);
-        const control = /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(sql);
-        const write = !this.readonly && !control && /^(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql);
-        if (stopped && !rollback && (write || commit || /^BEGIN\b/i.test(sql))) {
-          throw new Error('Injected process cut: no later write is admitted.');
-        }
-        if (commit) beforeCommit?.();
-        const inTransaction = db.inTransaction;
-        const result = original.apply(this, args);
-        // Native nested transactions share one savepoint name; their stack keeps only surviving writes.
-        if (/^SAVEPOINT\b/i.test(sql)) {
-          const lengths = savepoints.get(db) ?? [];
-          lengths.push(pending.get(db)?.length ?? 0);
-          savepoints.set(db, lengths);
-        }
-        if (/^ROLLBACK\s+TO\b/i.test(sql)) {
-          const length = savepoints.get(db)?.at(-1);
-          if (length !== undefined) pending.get(db)?.splice(length);
-        }
-        if (/^RELEASE\b/i.test(sql)) savepoints.get(db)?.pop();
-        if (rollback && !db.inTransaction) {
-          pending.delete(db);
-          savepoints.delete(db);
-        }
-        if (write) {
-          const changes = (result as { changes?: number } | undefined)?.changes;
-          if (changes === undefined || changes > 0) {
-            const normalized = sql.replace(/\s+/g, ' ');
-            const columns = /^INSERT(?: OR \w+)? INTO audit_events\s*\(([^)]+)\)/i
-              .exec(normalized)?.[1]
-              ?.split(',')
-              .map((column) => column.trim());
-            const parameters = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
-            const ownedAudit = columns?.some(
-              (column, index) =>
-                (column === 'capability_call_id' || column === 'permission_decision_id') &&
-                parameters[index] != null
-            );
-            // Inspect authority-link presence locally; retain only SQL source, never bound values.
-            if (
-              /^(?:INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE|DELETE FROM)\s+(?:"|\x60|\[)?(capability_calls|usage_records|permission_decisions|mcp_tool_schema_snapshots)\b/i.test(
-                normalized
-              ) ||
-              ownedAudit
-            )
-              ledgerWrites.push(normalized);
-            const writes = pending.get(db) ?? [];
-            writes.push(sql.replace(/\s+/g, ' '));
-            pending.set(db, writes);
-            if (!inTransaction && !db.inTransaction) {
-              commits.push(writes);
-              pending.delete(db);
-              afterCommit?.(writes);
-            }
-          }
-        }
-        if (commit) {
-          savepoints.delete(db);
-          const writes = pending.get(db);
-          if (writes?.length) {
+      const db = this.database;
+      const observed = withNativeStatements(() => ({
+        name: db.name,
+        readonly: this.readonly,
+        inTransaction: db.inTransaction,
+      }));
+      if (!active || observed.name !== workspacePath)
+        return withNativeStatements(() => originals[method].apply(this, args));
+      const sql = this.source.trim();
+      const commit = /^COMMIT\b/i.test(sql);
+      const rollback = /^ROLLBACK\b/i.test(sql);
+      const control = /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(sql);
+      const write =
+        !observed.readonly && !control && /^(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql);
+      if (stopped && !rollback && (write || commit || /^BEGIN\b/i.test(sql))) {
+        throw new Error('Injected process cut: no later write is admitted.');
+      }
+      if (commit) beforeCommit?.();
+      const inTransaction = observed.inTransaction;
+      const result = withNativeStatements(() => originals[method].apply(this, args));
+      // Native nested transactions share one savepoint name; their stack keeps only surviving writes.
+      if (/^SAVEPOINT\b/i.test(sql)) {
+        const lengths = savepoints.get(db) ?? [];
+        lengths.push(pending.get(db)?.length ?? 0);
+        savepoints.set(db, lengths);
+      }
+      if (/^ROLLBACK\s+TO\b/i.test(sql)) {
+        const length = savepoints.get(db)?.at(-1);
+        if (length !== undefined) pending.get(db)?.splice(length);
+      }
+      if (/^RELEASE\b/i.test(sql)) savepoints.get(db)?.pop();
+      if (rollback && !withNativeStatements(() => db.inTransaction)) {
+        pending.delete(db);
+        savepoints.delete(db);
+      }
+      if (write) {
+        const changes = (result as { changes?: number } | undefined)?.changes;
+        if (changes === undefined || changes > 0) {
+          const normalized = sql.replace(/\s+/g, ' ');
+          const columns = /^INSERT(?: OR \w+)? INTO audit_events\s*\(([^)]+)\)/i
+            .exec(normalized)?.[1]
+            ?.split(',')
+            .map((column) => column.trim());
+          const parameters = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+          const ownedAudit = columns?.some(
+            (column, index) =>
+              (column === 'capability_call_id' || column === 'permission_decision_id') &&
+              parameters[index] != null
+          );
+          // Inspect authority-link presence locally; retain only SQL source, never bound values.
+          if (
+            /^(?:INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE|DELETE FROM)\s+(?:"|\x60|\[)?(capability_calls|usage_records|permission_decisions|mcp_tool_schema_snapshots)\b/i.test(
+              normalized
+            ) ||
+            ownedAudit
+          )
+            ledgerWrites.push(normalized);
+          const writes = pending.get(db) ?? [];
+          writes.push(sql.replace(/\s+/g, ' '));
+          pending.set(db, writes);
+          if (!inTransaction && !withNativeStatements(() => db.inTransaction)) {
             commits.push(writes);
             pending.delete(db);
             afterCommit?.(writes);
           }
         }
-        return result;
-      } finally {
-        entered = false;
       }
-    });
-  });
+      if (commit) {
+        savepoints.delete(db);
+        const writes = pending.get(db);
+        if (writes?.length) {
+          commits.push(writes);
+          pending.delete(db);
+          afterCommit?.(writes);
+        }
+      }
+      return result;
+    })
+  );
   return {
     commits,
     ledgerWrites,
     inTransaction() {
-      return [...pending.keys()].some((db) => db.inTransaction);
+      return withNativeStatements(() => [...pending.keys()].some((db) => db.inTransaction));
     },
     stop() {
       stopped = true;
