@@ -857,16 +857,16 @@ function extractActualTargetIdFromRequest(request: ControlWorkerRequest): string
  * Declares the required Core `workspace_registry.lifecycle_state` for every Workspace write transaction (01:30Z SUP-ANSWER).
  * Ordinary Workspace writes default to `'active'`; archive finalizers require `'archiving'`.
  */
-function requiredWorkspaceLifecyclePolicy(request: {
-  readonly operation: string;
-  readonly requireWorkspaceArchiving?: true | undefined;
-}): {
+function requiredWorkspaceLifecyclePolicy(request: ControlWorkerRequest): {
   readonly states: readonly ('active' | 'archiving' | 'archived' | 'restoring' | 'deleted')[];
   readonly requireRegistered: boolean;
 } {
-  if (request.requireWorkspaceArchiving) {
+  if ('requireWorkspaceArchiving' in request && request.requireWorkspaceArchiving) {
     return { states: ['archiving'], requireRegistered: true };
   }
+  // W4 preserves existing pins. W5 waits for their exact terminal update in endCaptureInDb.
+  if (request.operation === 'recovery-capture' && request.input.state === 'finished')
+    return { states: ['active', 'archiving'], requireRegistered: false };
   switch (request.operation) {
     case 'recovery-history':
     case 'recovery-safety':
@@ -893,15 +893,13 @@ export function enforceWorkspaceLifecycleInTxHelper(
         }
       | undefined;
   },
-  request: {
-    readonly operation: string;
-    readonly requireWorkspaceArchiving?: true | undefined;
-  },
+  request: ControlWorkerRequest,
   readLifecycleState: (dataRoot: string, workspaceId: string) => string | undefined,
   onPreconditionFailed: () => never
 ): void {
   if (owner.scopeDb?.scope !== 'workspace' || !owner.scopeDb.workspaceId) {
-    if (request.requireWorkspaceArchiving) onPreconditionFailed();
+    if ('requireWorkspaceArchiving' in request && request.requireWorkspaceArchiving)
+      onPreconditionFailed();
     return;
   }
   const policy = requiredWorkspaceLifecyclePolicy(request);
