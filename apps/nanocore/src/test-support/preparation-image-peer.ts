@@ -117,7 +117,19 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
     identityId: target.identityId,
     connectionGeneration: session.connectionGeneration,
   });
-  const objects = dispatch.objectExchange;
+  const objectsExchange = dispatch.objectExchange;
+  const persistedLastSync = coreDb.sqlite
+    .prepare(
+      `SELECT last_sync_epoch AS epoch, last_sent_revision AS sentRevision
+       FROM host_desired_revisions
+       WHERE target_id = ?`
+    )
+    .get(target.targetId) as { epoch: string | null; sentRevision: number | null } | undefined;
+  let sentRevision =
+    persistedLastSync?.epoch === session.physicalEpoch &&
+    typeof persistedLastSync.sentRevision === 'number'
+      ? persistedLastSync.sentRevision
+      : 0;
   let seq = 0;
   return {
     dispatch,
@@ -133,20 +145,42 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
         ),
         { coreDb, ...target, nativeStorage: nativeStorage.value }
       ),
-    async sync(status: HostObjectStatus) {
-      return objects.exchange(
+    async poll(objects: readonly HostObjectStatus[] = []) {
+      const reply = await objectsExchange.exchange(
         physicalConnection,
         Buffer.from(
           JSON.stringify({
             schemaVersion: 1,
             session,
             seq: ++seq,
-            appliedRevision: (await objects.readDesiredSet(target.targetId)).revision,
+            appliedRevision: sentRevision,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects,
+          })
+        )
+      );
+      sentRevision = reply.revision;
+      return reply;
+    },
+    async sync(status: HostObjectStatus) {
+      const reply = await objectsExchange.exchange(
+        physicalConnection,
+        Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            session,
+            seq: ++seq,
+            appliedRevision: Math.min(
+              sentRevision,
+              (await objectsExchange.readDesiredSet(target.targetId)).revision
+            ),
             health: { status: 'healthy', ownerReviewLagMs: 0 },
             objects: [status],
           })
         )
       );
+      sentRevision = reply.revision;
+      return reply;
     },
     async close() {
       client.destroy();
@@ -157,7 +191,7 @@ export async function openPreparationHost(coreDb: CoreDb, generation: number) {
 
 /** The simulated Host retains its observation when only the App is recomposed. */
 export function preparationHostInventory() {
-  return { seq: 0, revision: 0, objects: [] as HostObjectStatus[] };
+  return { seq: 0, revision: 0, sentRevision: 0, objects: [] as HostObjectStatus[] };
 }
 
 /** The injected peer observes committed wants and reports full snapshots. As in
@@ -249,16 +283,17 @@ export function preparationImagePeer(
           schemaVersion: 1,
           session: { connectionGeneration, physicalEpoch, receiptStoreId },
           seq: inventory.seq,
-          appliedRevision: inventory.revision,
+          appliedRevision: Math.min(inventory.revision, inventory.sentRevision),
           health: { status: 'healthy', ownerReviewLagMs: 0 },
           objects,
         })
       )
     );
-    inventory.revision = emitted.revision;
+    inventory.sentRevision = emitted.revision;
   }
   async function report(revision: number, status: HostObjectStatus) {
-    if (inventory.revision < revision) await syncInventory();
+    if (revision > inventory.sentRevision) await syncInventory();
+    inventory.revision = revision;
     inventory.objects = [status];
     await syncInventory();
   }

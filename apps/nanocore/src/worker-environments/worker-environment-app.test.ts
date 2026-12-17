@@ -277,6 +277,7 @@ describe('Worker environment App composition', () => {
           expect(await read()).toMatchObject({ objectId: id, want: 'run', spec: { operation } })
         );
         const startedAtMs = Date.now();
+        await host.poll();
         await host.sync({
           id,
           kind: 'image',
