@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import type { AuthVariables } from './auth/middleware.js';
 import { isUsablePresentedCredential } from './auth/operation-authorizer.js';
+import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import { serveStatelessMcp } from './mcp-stateless-http.js';
 import {
   createOperationInvocation,
@@ -472,6 +473,11 @@ export function registerRemoteMcpRoutes({
         }
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       } catch (error) {
+        try {
+          logRedactedErrorCause('replaced_error', error);
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         refused = true;
         const result =
           projectOperationError(error) ??
