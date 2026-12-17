@@ -7558,6 +7558,7 @@ describe('worker MCP routes', () => {
         await client.connect(transport);
         if (issuance === 'vault-storage-failure') {
           const privateCanary = 'credential-primary-message-canary /private/vault-cause-canary';
+          const cleanupCanary = 'credential-secondary-cleanup-canary';
           const resolve = vi.spyOn(vaultUnlockState.backend(), 'resolve');
           const sinks = [
             vi.spyOn(console, 'error').mockImplementation(() => undefined),
@@ -7580,7 +7581,7 @@ describe('worker MCP routes', () => {
               const cleanup = cleanupFails
                 ? vi
                     .spyOn(workerMcpGateway, 'closeServer')
-                    .mockRejectedValueOnce(new Error('credential-secondary-cleanup-canary'))
+                    .mockRejectedValueOnce(new Error(cleanupCanary))
                 : null;
               try {
                 const failure = await client
@@ -7594,17 +7595,46 @@ describe('worker MCP routes', () => {
                 expect(publicBytes).not.toContain(privateCanary);
                 expect(publicBytes).not.toContain(vaultCanary);
 
-                // Telemetry / Data Safety: retain the trusted primary code, never exception content.
+                // Check the structured cause on the error sink and scan all sinks for private data.
+                const credentialFailureRecords = sinks[0]!.mock.calls
+                  .filter(([event]) => event === 'worker.mcp.credential-failure')
+                  .map(([, record]) => record);
+                const resolveRecords = credentialFailureRecords.filter(
+                  (record) => record?.stage === 'resolve'
+                );
+                expect(resolveRecords).toHaveLength(1);
+                expect(resolveRecords[0]).toMatchObject({
+                  causes: expect.arrayContaining([
+                    expect.objectContaining({
+                      class: 'ControlStoreWorkerError',
+                      code: 'constraint',
+                      message: 'Control database writer operation failed.',
+                    }),
+                  ]),
+                });
+                const cleanupRecords = credentialFailureRecords.filter(
+                  (record) => record?.stage === 'cleanup'
+                );
+                expect(cleanupRecords).toHaveLength(cleanupFails ? 1 : 0);
+                if (cleanupFails) {
+                  expect(cleanupRecords[0]).toMatchObject({
+                    causes: expect.arrayContaining([
+                      expect.objectContaining({
+                        class: 'Error',
+                        code: null,
+                        message: '[redacted]',
+                      }),
+                    ]),
+                  });
+                }
                 const privateBytes = sinks
                   .flatMap((sink) => sink.mock.calls)
                   .map((args) => format(...args))
                   .join('\n');
-                expect(privateBytes).toContain('"errorClass":"ControlStoreWorkerError"');
-                expect(privateBytes).toContain('"code":"constraint"');
                 for (const forbidden of [
                   privateCanary,
                   'credential-primary-message-canary',
-                  'credential-secondary-cleanup-canary',
+                  cleanupCanary,
                   vaultCanary,
                   dataRoot,
                   'reject_mcp_credential_plan',
