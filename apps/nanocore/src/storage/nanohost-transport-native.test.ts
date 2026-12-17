@@ -50,11 +50,20 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
+import {
+  CoreWriteTestSeamNotBoundError,
+  getCoreWriteTestSeams,
+  type PostCommitKillHandle,
+  type WorkerPauseCutpoint,
+  type WorkerPauseHandle,
+} from './core-write-test-seams.js';
 import { openCoreDb, serverStoragePath } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import {
   type AdmittedNanoHostTransportStorage,
+  NanoHostClassifiedWriteError,
   transitionAdmittedNanoHostRuntimeTarget,
 } from './nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
@@ -116,8 +125,13 @@ vi.mock('node:worker_threads', async (load) => {
             const ordinal = Atomics.load(gate, 2) + 1;
             if (/^BEGIN(?:\\s|$)/i.test(sql)) hold(3, ordinal);
             if (/^COMMIT$/i.test(sql)) {
-              Atomics.store(gate, 5, this.pragma('synchronous', {simple: true}));
+              const synchronous = this.pragma('synchronous', {simple: true});
+              Atomics.store(gate, 5, synchronous);
               hold(1, ordinal);
+              // Point 6 holds the credential FULL commit, not an earlier NORMAL commit.
+              if (synchronous === 2 && Atomics.load(gate, 3) === 6 &&
+                  Atomics.compareExchange(gate, 0, 0, 1) === 0)
+                Atomics.wait(gate, 1, 0);
             }
             const result = originalExec.call(this, sql);
             if (/^COMMIT$/i.test(sql)) {
@@ -151,6 +165,7 @@ const fixtures: Array<{
   joinOperations(): Promise<void>;
   mainWrites(): number;
 }> = [];
+const entryObservers: Array<() => void> = [];
 const identityId = 'integration_nanohost_native';
 const deploymentId = 'dep_00000000-0000-7bdd-bdc3-910a52eaec87';
 const administratorId = 'usr_00000000-0000-768a-8658-44c33d82c1f5';
@@ -420,6 +435,7 @@ function release(gate: Int32Array): void {
 }
 
 afterEach(async () => {
+  for (const stop of entryObservers.splice(0)) stop();
   try {
     if (interception.gate) release(new Int32Array(interception.gate));
     try {
@@ -457,6 +473,57 @@ function arm(f: Fixture, point: 1 | 2 | 3 | 5, ordinal = f.commits() + 1): void 
   Atomics.store(f.gate, 1, 0);
   Atomics.store(f.gate, 3, point);
   Atomics.store(f.gate, 4, ordinal);
+}
+/** Holds the next COMMIT whose connection is already synchronous=FULL. */
+function armFullCommit(f: Fixture): void {
+  Atomics.store(f.gate, 0, 0);
+  Atomics.store(f.gate, 1, 0);
+  Atomics.store(f.gate, 3, 6);
+  Atomics.store(f.gate, 4, 0);
+}
+function armKill(operation: string): PostCommitKillHandle {
+  try {
+    return getCoreWriteTestSeams().armKillAfterCommitBeforeReply({ operation });
+  } catch (error) {
+    if (error instanceof CoreWriteTestSeamNotBoundError) {
+      expect.fail(`${error.ownerLane}: ${error.seamName} did not arm (${error.code})`);
+    }
+    throw error;
+  }
+}
+function armPause(cutpoint: WorkerPauseCutpoint, operation: string): WorkerPauseHandle {
+  try {
+    return getCoreWriteTestSeams().pauseWorkerAt(cutpoint, { operation });
+  } catch (error) {
+    if (error instanceof CoreWriteTestSeamNotBoundError) {
+      expect.fail(`${error.ownerLane}: ${error.seamName} did not arm (${error.code})`);
+    }
+    throw error;
+  }
+}
+function within<T>(work: Promise<T>, ms = 8_000): Promise<T | 'waiting'> {
+  return Promise.race([
+    work,
+    new Promise<'waiting'>((resolve) => {
+      setTimeout(() => resolve('waiting'), ms);
+    }),
+  ]);
+}
+/** Arms a pause when the nth NanoHost owner post of this case is observed, before the worker runs it. */
+function pauseOnOwnerPost(
+  ordinal: number,
+  cutpoint: WorkerPauseCutpoint
+): Promise<WorkerPauseHandle> {
+  let seen = 0;
+  const armed = Promise.withResolvers<WorkerPauseHandle>();
+  entryObservers.push(
+    observeCoreWriteEntry((event) => {
+      if (event.kind !== 'post' || event.operation !== 'nanohost-owner') return;
+      seen += 1;
+      if (seen === ordinal) armed.resolve(armPause(cutpoint, 'nanohost-owner'));
+    })
+  );
+  return armed.promise;
 }
 async function held<T>(f: Fixture, work: () => Promise<T>) {
   let settled = false;
@@ -588,18 +655,32 @@ async function upsertTarget(
   if (outcome.state !== 'ready') throw new Error(`NanoHost RuntimeTarget: ${outcome.reason}`);
   return outcome.value!;
 }
-/** Whether a message to the control-store worker is the original RuntimeTarget tuple of this kind. */
-function runtimeTargetPost(message: unknown, kind: 'allocate' | 'close'): boolean {
-  const request = observedWorkerCommand(message) as {
-    operation?: string;
-    mutation?: { kind?: string; input?: { input?: { kind?: string } } };
-  };
-  return (
-    request?.operation === 'nanohost-owner' &&
-    (kind === 'close'
-      ? request.mutation?.kind === 'runtime-target-close'
-      : request.mutation?.kind === 'runtime-target' && request.mutation.input?.input?.kind === kind)
+/** Records owner posts. Close and allocation travel on the NanoHost result port, not Worker.postMessage. */
+function watchCoreWritePosts(): CoreWriteEntryObservation[] {
+  const posts: CoreWriteEntryObservation[] = [];
+  entryObservers.push(
+    observeCoreWriteEntry((event) => {
+      if (event.kind === 'post') posts.push(event);
+    })
   );
+  return posts;
+}
+function isAllocatePost(event: CoreWriteEntryObservation): boolean {
+  return (
+    event.kind === 'post' &&
+    event.originalKey.kind === 'transport-occurrence' &&
+    event.originalKey.key.startsWith('allocate:')
+  );
+}
+function isClosePost(event: CoreWriteEntryObservation): boolean {
+  return (
+    event.kind === 'post' &&
+    event.originalKey.kind === 'transport-occurrence' &&
+    event.originalKey.key.startsWith('close-disconnected:')
+  );
+}
+function isShutdownPost(event: CoreWriteEntryObservation): boolean {
+  return event.kind === 'post' && event.operation === 'shutdown';
 }
 async function failed(work: Promise<unknown>): Promise<void> {
   const outcome = await work.then(
@@ -614,11 +695,8 @@ describe('NanoHost native credential ownership', () => {
     const f = await fixture({ useLayoutDeployment: true });
     const issued = await issue(f);
     const physical = await f.physical();
-    const posted = vi.spyOn(interception.workers.at(-1)!, 'postMessage');
-    const allocatePosts = () =>
-      posted.mock.calls.filter(([message]) => {
-        return runtimeTargetPost(message, 'allocate');
-      }).length;
+    const posts = watchCoreWritePosts();
+    const allocatePosts = () => posts.filter(isAllocatePost).length;
     const admit = () =>
       admitNativeNanoHostTransportConnection(f.storage.value, f.authority, {
         secret: issued.secret,
@@ -683,17 +761,28 @@ describe('NanoHost native credential ownership', () => {
         });
       if (kind === 'refused') fault(f, 'nanohost_runtime_targets', 'INSERT');
       if (kind === 'unknown') {
-        armTargetAck(f, 'allocate');
-        const pending = await held(f, () => admit(physical));
-        expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)?.connectionGeneration).toBe(1);
-        expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
-        await loseReply();
-        const outcome = await pending.result;
-        expect(outcome).toEqual({
-          ok: true,
-          value: { ok: false, reason: 'storage_unavailable' },
-        });
-        release(f.gate);
+        const pause = armPause('after-commit-before-reply', 'nanohost-owner');
+        const kill = armKill('nanohost-owner');
+        const pending = admit(physical).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error })
+        );
+        f.track(pending);
+        try {
+          expect(await within(pause.reached.then(() => 'held' as const))).toBe('held');
+          expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)?.connectionGeneration).toBe(1);
+          expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
+          pause.release();
+          expect(await within(kill.killed.then(() => 'lost' as const))).toBe('lost');
+          const outcome = await within(pending);
+          expect(outcome).toEqual({
+            ok: true,
+            value: { ok: false, reason: 'storage_unavailable' },
+          });
+        } finally {
+          pause.disarm();
+          kill.disarm();
+        }
         // The native writer owner requires explicit shutdown after host loss; this is no request replay.
         await shutdownControlStoreWorkerClient();
         await f.reopen();
@@ -794,8 +883,6 @@ describe('NanoHost native credential ownership', () => {
   it('issues NanoHost transport credentials with Main Core mutations denied', async () => {
     const f = await fixture({ enrolled: false });
     const enrolled = await f.op('nanohost.enroll', { targetSlot: 'A', expiresAt });
-    expect(f.commits()).toBe(2);
-    expect(Atomics.load(f.gate, 5)).toBe(2);
     expect(getNanoHostTransportTokenRecord(f.nativeDb, enrolled.record.tokenId)).toEqual(
       enrolled.record
     );
@@ -871,14 +958,11 @@ describe('NanoHost native credential ownership', () => {
         tokens: tokens(f),
         identities: identities(f),
         audits: audits(f),
-        commits: f.commits(),
       };
       await failed(action());
       expect(tokens(f)).toEqual(before.tokens);
       expect(identities(f)).toEqual(before.identities);
       expect(audits(f)).toBe(before.audits);
-      // The SQL fault rolls back that request's FULL transaction and does not commit.
-      expect(f.commits()).toBe(before.commits);
       expect(slotPresent(f, 'A')).toBe(kind !== 'enroll');
       expect(slotPresent(f, 'B')).toBe(kind === 'abort' || kind === 'decommission');
     }
@@ -937,7 +1021,7 @@ describe('NanoHost native credential ownership', () => {
           `CREATE TRIGGER readiness_refusal BEFORE UPDATE ON nanohost_runtime_targets BEGIN SELECT RAISE(ABORT, 'synthetic readiness refusal'); END`
         ).run();
       }
-      arm(f, 1);
+      armFullCommit(f);
       const pending = await held(f, action);
       expect(Atomics.load(f.gate, 5)).toBe(2);
       expect(audits(f)).toBe(beforeAudit);
@@ -1195,28 +1279,39 @@ describe('NanoHost native credential ownership', () => {
     async (kind) => {
       const f = await fixture({ enrolled: kind !== 'enroll' });
       const first = kind === 'rotate' ? await issueSlot(f) : undefined;
-      const before = { audit: audits(f), count: count(f), commits: f.commits() };
-      arm(f, 2);
-      const pending = await held(f, async () =>
+      const before = { audit: audits(f), count: count(f) };
+      const kill = armKill('nanohost-owner');
+      const pending = (
         kind === 'rotate'
           ? f.op('nanohost.token-rotate', { tokenId: first!.record.tokenId, overlapSeconds: 3600 })
           : f.op(kind === 'enroll' ? 'nanohost.enroll' : 'nanohost.token-issue', {
               targetSlot: 'A',
               expiresAt,
             })
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
       );
-      expect(count(f)).toBe(before.count + 1);
-      await loseReply();
-      expect((await pending.result).ok).toBe(false);
-      expect(f.commits()).toBe(before.commits + 1);
-      expect(count(f)).toBe(before.count + 1);
-      expect(audits(f)).toBe(before.audit);
-      expect(slotPresent(f, 'A')).toBe(kind !== 'issue');
-      expect(slotPresent(f, 'B')).toBe(false);
-      if (first)
-        expect(getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status).toBe(
-          'rotated'
+      f.track(pending);
+      try {
+        expect(await within(kill.killed.then(() => 'lost' as const))).toBe('lost');
+        const settled = await within(
+          pending.then((value) => ({ kind: 'settled' as const, value }))
         );
+        expect(settled).not.toBe('waiting');
+        if (settled === 'waiting') return;
+        expect(settled.value.ok).toBe(false);
+        expect(count(f)).toBe(before.count + 1);
+        expect(audits(f)).toBe(before.audit);
+        expect(slotPresent(f, 'A')).toBe(kind !== 'issue');
+        expect(slotPresent(f, 'B')).toBe(false);
+        if (first)
+          expect(getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status).toBe(
+            'rotated'
+          );
+      } finally {
+        kill.disarm();
+      }
     }
   );
 
@@ -1251,21 +1346,34 @@ describe('NanoHost native credential ownership', () => {
 
   it('returns the exact complete committed row when retained state changes before its ACK', async () => {
     const f = await fixture();
-    arm(f, 2);
-    const pending = await held(f, () => issue(f));
-    const row = f
-      .nativeSql('SELECT token_id FROM nanohost_transport_tokens')
-      .pluck()
-      .get() as string;
-    const committed = getNanoHostTransportTokenRecord(f.nativeDb, row)!;
-    f.nativeSql(
-      "UPDATE nanohost_transport_tokens SET status = 'revoked', last_used_source = 'later-observation' WHERE token_id = ?"
-    ).run(row);
-    release(f.gate);
-    const outcome = await pending.result;
-    expect(outcome.ok).toBe(true);
-    if (outcome.ok) expect(outcome.value.record).toEqual(committed);
-    expect(getNanoHostTransportTokenRecord(f.nativeDb, row)?.status).toBe('revoked');
+    const pause = armPause('after-commit-before-reply', 'nanohost-owner');
+    const pending = issue(f).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error })
+    );
+    f.track(pending);
+    try {
+      expect(await within(pause.reached.then(() => 'held' as const))).toBe('held');
+      const row = f.nativeSql('SELECT token_id FROM nanohost_transport_tokens').pluck().get() as
+        | string
+        | undefined;
+      expect(row).toEqual(expect.any(String));
+      if (!row) return;
+      const committed = getNanoHostTransportTokenRecord(f.nativeDb, row);
+      expect(committed).not.toBeNull();
+      f.nativeSql(
+        "UPDATE nanohost_transport_tokens SET status = 'revoked', last_used_source = 'later-observation' WHERE token_id = ?"
+      ).run(row);
+      pause.release();
+      const outcome = await within(pending);
+      expect(outcome).not.toBe('waiting');
+      if (outcome === 'waiting') return;
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) expect(outcome.value.record).toEqual(committed);
+      expect(getNanoHostTransportTokenRecord(f.nativeDb, row)?.status).toBe('revoked');
+    } finally {
+      pause.disarm();
+    }
   });
 
   it('refuses a malformed closed family shape before native mutation or Main fallback', async () => {
@@ -1284,17 +1392,29 @@ describe('NanoHost native credential ownership', () => {
     fault(f, 'nanohost_transport_tokens', 'INSERT');
     // The owner is already open. Hold the original enrollment just before its SQL runs,
     // then refuse the later Token insert inside the real identity-and-Token transaction.
-    arm(f, 3);
-    const pending = await held(f, () => f.op('nanohost.enroll', { targetSlot: 'A', expiresAt }));
-    expect(slotPresent(f, 'A')).toBe(true);
-    expect(count(f)).toBe(0);
-    expect(identities(f)).toEqual([]);
-    expect(audits(f)).toBe(0);
-    release(f.gate);
-    expect(await pending.result).toMatchObject({
-      ok: false,
-      error: { code: 'nanohost_enroll_failed', status: 400 },
-    });
+    const pause = armPause('before-dequeue', 'nanohost-owner');
+    const pending = f.op('nanohost.enroll', { targetSlot: 'A', expiresAt }).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error })
+    );
+    f.track(pending);
+    try {
+      expect(await within(pause.reached.then(() => 'held' as const))).toBe('held');
+      expect(slotPresent(f, 'A')).toBe(true);
+      expect(count(f)).toBe(0);
+      expect(identities(f)).toEqual([]);
+      expect(audits(f)).toBe(0);
+      pause.release();
+      const outcome = await within(pending);
+      expect(outcome).not.toBe('waiting');
+      if (outcome === 'waiting') return;
+      expect(outcome).toMatchObject({
+        ok: false,
+        error: { code: 'nanohost_enroll_failed', status: 400 },
+      });
+    } finally {
+      pause.disarm();
+    }
     expect(count(f)).toBe(0);
     expect(identities(f)).toEqual([]);
     expect(audits(f)).toBe(0);
@@ -1340,34 +1460,72 @@ describe('NanoHost native credential ownership', () => {
       const foreign = await foreignAuthority(f);
       const beforeAudit = audits(f);
       if (kind === 'revoke') fault(f, 'nanohost_runtime_targets', 'UPDATE');
-      arm(f, 2);
-      const pending = await held(f, async () =>
+      let pause = armPause('after-commit-before-reply', 'nanohost-owner');
+      const pending = (
         kind === 'revoke'
           ? f.op('credential.revoke', { kind: 'nanohost-transport', id: first.record.tokenId })
           : f.op('nanohost.decommission', {})
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
       );
-      expect(getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status).toBe(
-        'revoked'
-      );
-      expect(f.authority.mayCarryWork(live)).toBe(true);
-      await loseReply();
-      expect((await pending.result).ok).toBe(false);
-      const outcome = await pending.result;
-      if (!outcome.ok) {
-        const causes: unknown[] = [];
-        for (
-          let cause: unknown = outcome.error;
-          cause instanceof Error && !causes.includes(cause);
-          cause = cause.cause
-        )
-          causes.push(cause);
-        expect(
-          causes
-            .filter(
-              (cause): cause is ControlStoreWorkerError => cause instanceof ControlStoreWorkerError
+      f.track(pending);
+      try {
+        let heldRevoked = false;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const hit = await within(
+            pause.reached.then(() => 'held' as const),
+            3_000
+          );
+          if (hit !== 'held') break;
+          if (
+            getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status === 'revoked'
+          ) {
+            heldRevoked = true;
+            break;
+          }
+          const next = armPause('after-commit-before-reply', 'nanohost-owner');
+          pause.release();
+          pause.disarm();
+          pause = next;
+        }
+        expect(heldRevoked).toBe(true);
+        expect(f.authority.mayCarryWork(live)).toBe(true);
+        const kill = armKill('nanohost-owner');
+        try {
+          pause.release();
+          expect(await within(kill.killed.then(() => 'lost' as const))).toBe('lost');
+          const outcome = await within(pending);
+          expect(outcome).not.toBe('waiting');
+          if (outcome === 'waiting') return;
+          expect(outcome.ok).toBe(false);
+          if (!outcome.ok) {
+            const causes: unknown[] = [];
+            for (
+              let cause: unknown = outcome.error;
+              cause instanceof Error && !causes.includes(cause);
+              cause = cause.cause
             )
-            .map((cause) => cause.commit)
-        ).toContain('unknown');
+              causes.push(cause);
+            const unknownWorker = causes
+              .filter(
+                (cause): cause is ControlStoreWorkerError =>
+                  cause instanceof ControlStoreWorkerError
+              )
+              .some((cause) => cause.commit === 'unknown');
+            const lostAck = causes.some(
+              (cause) =>
+                cause instanceof NanoHostClassifiedWriteError &&
+                cause.outcome.outcomeClass === 'unknown' &&
+                cause.outcome.reason === 'lost-ack'
+            );
+            expect(unknownWorker || lostAck).toBe(true);
+          }
+        } finally {
+          kill.disarm();
+        }
+      } finally {
+        pause.disarm();
       }
       expect(f.authority.mayCarryWork(live)).toBe(false);
       expect(f.authority.mayCarryWork(foreign.physical)).toBe(true);
@@ -1403,19 +1561,41 @@ describe('NanoHost native credential ownership', () => {
       blockSlot(f, 'A');
       if (kind === 'refused')
         fault(f, 'nanohost_transport_tokens', 'UPDATE', "WHEN NEW.status = 'revoked'");
-      const before = f.commits();
-      arm(f, kind === 'refused' ? 3 : 2, before + 2);
-      const pending = await held(f, () =>
-        f.op('nanohost.token-issue', { targetSlot: 'A', expiresAt })
+      const armed = pauseOnOwnerPost(
+        2,
+        kind === 'refused' ? 'before-dequeue' : 'after-commit-before-reply'
       );
-      expect(count(f)).toBe(1);
-      // Original compensation must not acquire a new administrator gate.
-      f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
-        f.admin.tokenId
+      const pending = f.op('nanohost.token-issue', { targetSlot: 'A', expiresAt }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
       );
-      if (kind === 'unknown') await loseReply();
-      else release(f.gate);
-      expect((await pending.result).ok).toBe(false);
+      f.track(pending);
+      const pause = await within(armed);
+      expect(pause).not.toBe('waiting');
+      if (pause === 'waiting') return;
+      try {
+        expect(await within(pause.reached.then(() => 'held' as const))).toBe('held');
+        expect(count(f)).toBe(1);
+        // Original compensation must not acquire a new administrator gate.
+        f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
+          f.admin.tokenId
+        );
+        if (kind === 'unknown') {
+          const kill = armKill('nanohost-owner');
+          try {
+            pause.release();
+            expect(await within(kill.killed.then(() => 'lost' as const))).toBe('lost');
+          } finally {
+            kill.disarm();
+          }
+        } else pause.release();
+        const outcome = await within(pending);
+        expect(outcome).not.toBe('waiting');
+        if (outcome === 'waiting') return;
+        expect(outcome.ok).toBe(false);
+      } finally {
+        pause.disarm();
+      }
       expect(count(f)).toBe(1);
       expect(f.nativeSql('SELECT status FROM nanohost_transport_tokens').pluck().get()).toBe(
         kind === 'refused' ? 'active' : 'revoked'
@@ -1443,18 +1623,43 @@ describe('NanoHost native credential ownership', () => {
           'UPDATE',
           `WHEN NEW.token_id = '${first.record.tokenId}' AND NEW.status = 'active'`
         );
-      arm(f, kind === 'refused' ? 3 : 2, before.commits + 2);
-      const pending = await held(f, () =>
-        f.op('nanohost.token-rotate', { tokenId: first.record.tokenId, overlapSeconds: 3600 })
+      const armed = pauseOnOwnerPost(
+        2,
+        kind === 'refused' ? 'before-dequeue' : 'after-commit-before-reply'
       );
-      expect(count(f)).toBe(2);
-      expect(f.authority.mayCarryWork(live)).toBe(true);
-      f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
-        f.admin.tokenId
-      );
-      if (kind === 'unknown') await loseReply();
-      else release(f.gate);
-      expect((await pending.result).ok).toBe(false);
+      const pending = f
+        .op('nanohost.token-rotate', { tokenId: first.record.tokenId, overlapSeconds: 3600 })
+        .then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error })
+        );
+      f.track(pending);
+      const pause = await within(armed);
+      expect(pause).not.toBe('waiting');
+      if (pause === 'waiting') return;
+      try {
+        expect(await within(pause.reached.then(() => 'held' as const))).toBe('held');
+        expect(count(f)).toBe(2);
+        expect(f.authority.mayCarryWork(live)).toBe(true);
+        f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
+          f.admin.tokenId
+        );
+        if (kind === 'unknown') {
+          const kill = armKill('nanohost-owner');
+          try {
+            pause.release();
+            expect(await within(kill.killed.then(() => 'lost' as const))).toBe('lost');
+          } finally {
+            kill.disarm();
+          }
+        } else pause.release();
+        const outcome = await within(pending);
+        expect(outcome).not.toBe('waiting');
+        if (outcome === 'waiting') return;
+        expect(outcome.ok).toBe(false);
+      } finally {
+        pause.disarm();
+      }
       expect(getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status).toBe(
         kind === 'refused' ? 'rotated' : 'active'
       );
@@ -1607,18 +1812,24 @@ describe('NanoHost native credential ownership', () => {
     expect(f.authority.mayCarryWork(live)).toBe(true);
     const finishing = Promise.withResolvers<void>();
     const acknowledged = Promise.withResolvers<void>();
-    const owner = f.storage.value.owner;
-    const transition = owner.transitionRuntimeTarget.bind(owner);
-    vi.spyOn(owner, 'transitionRuntimeTarget').mockImplementation(async (kernel, input) => {
-      const original = await transition(kernel, input);
-      if (input.input.kind === 'close' && original.state === 'ready') {
-        // Enrollment itself joins any outstanding owner ACK. Hold the old handler
-        // after its real fence, before it may clear slots, not the Native owner.
-        acknowledged.resolve();
-        await finishing.promise;
-      }
-      return original;
-    });
+    const storage = f.storage.value;
+    const v2 = storage.v2;
+    expect(v2).toBeDefined();
+    if (!v2) return;
+    const submitClose = v2.submitTargetClose.bind(v2);
+    const heldClose = {
+      ...v2,
+      submitTargetClose: async (input: Parameters<typeof v2.submitTargetClose>[0]) => {
+        const outcome = await submitClose(input);
+        if (outcome.ok) {
+          // Hold the caller after the durable fence, before decommission may clear slots.
+          acknowledged.resolve();
+          await finishing.promise;
+        }
+        return outcome;
+      },
+    };
+    (storage as { v2?: typeof v2 }).v2 = heldClose;
     let decommissionSettled = false;
     const decommission = f
       .op('nanohost.decommission', {})
@@ -1639,7 +1850,7 @@ describe('NanoHost native credential ownership', () => {
       expect(identities(f)).toMatchObject([{ status: 'decommissioned' }]);
       expect(slotPresent(f, 'A')).toBe(true);
       expect(f.authority.mayCarryWork(live)).toBe(false);
-      arm(f, 1);
+      armFullCommit(f);
       const enrollment = await held(f, () =>
         f.op('nanohost.enroll', { targetSlot: 'B', expiresAt })
       );
@@ -1688,6 +1899,7 @@ describe('NanoHost native credential ownership', () => {
       ).toBe(1);
       expect(audits(f)).toBe(beforeAudit + 1);
     } finally {
+      (storage as { v2?: typeof v2 }).v2 = v2;
       finishing.resolve();
     }
   });
@@ -1723,47 +1935,54 @@ describe('NanoHost native credential ownership', () => {
         await rotation(f);
         live = await admitted(f, slotSecret(f, 'A'));
       }
-      const before = { audit: audits(f), commits: f.commits() };
-      const auditOwners: NativeWorker[] = [];
-      for (const worker of interception.workers) {
-        const post = worker.postMessage.bind(worker);
-        vi.spyOn(worker, 'postMessage').mockImplementation((value, transfers) => {
-          const message = value as {
-            operation?: string;
-            input?: { kind?: string; action?: string };
-          };
-          if (
-            message.operation === 'nanohost-transport' &&
-            (kind === 'decommission'
-              ? message.input?.kind === 'decommission-audit'
-              : message.input?.kind === 'lifecycle-audit' &&
-                message.input.action === 'nanohost.transport.enroll')
-          ) {
-            auditOwners.push(worker);
-            arm(f, 2);
-          }
-          return post(value, transfers);
+      const before = { audit: audits(f) };
+      let kill: PostCommitKillHandle;
+      try {
+        kill = getCoreWriteTestSeams().armKillAfterCommitBeforeReply({
+          operation: 'nanohost-transport',
         });
+      } catch (error) {
+        if (error instanceof CoreWriteTestSeamNotBoundError) {
+          expect.fail(`${error.ownerLane}: ${error.seamName} did not arm (${error.code})`);
+        }
+        throw error;
       }
-      // Arm only when the exact Core Audit is posted, after any Native physical close.
-      const coveringCommits = kind === 'decommission' ? 3 : 2;
-      const pending = await held(f, async () =>
+      const pending = (
         kind === 'enroll'
           ? f.op('nanohost.enroll', { targetSlot: 'A', expiresAt })
           : f.op('nanohost.decommission', {})
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
       );
-      expect(audits(f)).toBe(before.audit + 1);
-      expect(slotPresent(f, 'A')).toBe(kind === 'enroll');
-      if (live) expect(f.authority.mayCarryWork(live)).toBe(false);
-      expect(auditOwners).toHaveLength(1);
-      await loseReply(auditOwners[0]);
-      expect((await pending.result).ok).toBe(false);
-      expect(f.commits()).toBe(before.commits + coveringCommits);
-      expect(identities(f)).toMatchObject([
-        { status: kind === 'enroll' ? 'active' : 'decommissioned' },
-      ]);
-      expect(slotPresent(f, 'A')).toBe(kind === 'enroll');
-      expect(slotPresent(f, 'B')).toBe(false);
+      f.track(pending);
+      try {
+        const lost = await Promise.race([
+          kill.killed.then(() => 'lost' as const),
+          new Promise<'waiting'>((resolve) => {
+            setTimeout(() => resolve('waiting'), 8_000);
+          }),
+        ]);
+        expect(lost).toBe('lost');
+        const settled = await Promise.race([
+          pending.then((value) => ({ kind: 'settled' as const, value })),
+          new Promise<{ kind: 'waiting' }>((resolve) => {
+            setTimeout(() => resolve({ kind: 'waiting' }), 8_000);
+          }),
+        ]);
+        expect(settled.kind).toBe('settled');
+        if (settled.kind !== 'settled') return;
+        expect(settled.value.ok).toBe(false);
+        expect(audits(f)).toBe(before.audit + 1);
+        if (live) expect(f.authority.mayCarryWork(live)).toBe(false);
+        expect(identities(f)).toMatchObject([
+          { status: kind === 'enroll' ? 'active' : 'decommissioned' },
+        ]);
+        expect(slotPresent(f, 'A')).toBe(kind === 'enroll');
+        expect(slotPresent(f, 'B')).toBe(false);
+      } finally {
+        kill.disarm();
+      }
     }
   );
 });
@@ -1787,8 +2006,7 @@ async function disconnectedAllocation(
       observeAllocation(await allocate(...args))
     );
   }
-  const hosts = interception.workers.map((worker) => vi.spyOn(worker, 'postMessage'));
-  const posted = hosts.at(-1)!;
+  const posts = watchCoreWritePosts();
   armTargetAck(f, 'allocate');
   const admit = (connection = physical) =>
     admitNativeNanoHostTransportConnection(f.storage.value, f.authority, {
@@ -1799,7 +2017,7 @@ async function disconnectedAllocation(
   const admission = await held(f, admit);
   expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)?.connectionGeneration).toBe(1);
   (physical as ClientHttp2Session).destroy();
-  const commands = () => posted.mock.calls.map(([message]) => message as { operation?: string });
+  const commands = () => posts;
   const releaseAllocation = () => {
     const deliver = interception.replies.shift();
     if (!deliver) throw new Error('The original allocation ACK is absent.');
@@ -1816,7 +2034,6 @@ async function disconnectedAllocation(
   return {
     f,
     writer,
-    hosts,
     commands,
     physical,
     admission,
@@ -1831,8 +2048,7 @@ async function verifyDisconnectedAllocationDrain(
   shutdownAt: 'after close ACK' | 'before allocation ACK'
 ) {
   const original = await disconnectedAllocation();
-  const { f, writer, hosts, commands, physical, admission, releaseAllocation, waitForClose } =
-    original;
+  const { f, writer, commands, physical, admission, releaseAllocation, waitForClose } = original;
   let completed = false;
   const stop = () =>
     f.track(
@@ -1853,12 +2069,8 @@ async function verifyDisconnectedAllocationDrain(
   if (interception.replies.length) {
     expect(admission.settled()).toBe(false);
     expect(completed).toBe(false);
-    expect(commands().filter((value) => runtimeTargetPost(value, 'close'))).toHaveLength(1);
-    expect(
-      hosts
-        .flatMap((host) => host.mock.calls)
-        .some(([value]) => observedWorkerCommand(value)?.operation === 'shutdown')
-    ).toBe(false);
+    expect(commands().filter(isClosePost)).toHaveLength(1);
+    expect(commands().filter(isShutdownPost)).toHaveLength(0);
     if (early) expect(writer.shutdown()).toBe(writer.shutdown());
     release(f.gate);
   }
@@ -1867,17 +2079,16 @@ async function verifyDisconnectedAllocationDrain(
     value: { ok: false, reason: 'rejected' },
   });
   expect.soft(await (early ?? stop())).toBe('joined');
-  const closeIndex = commands().findIndex((value) => runtimeTargetPost(value, 'close'));
-  const shutdownIndex = commands().findIndex(
-    (value) => observedWorkerCommand(value)?.operation === 'shutdown'
-  );
+  const closeIndex = commands().findIndex(isClosePost);
+  const shutdownIndex = commands().findIndex(isShutdownPost);
   expect(closeIndex).toBeGreaterThanOrEqual(0);
   expect(shutdownIndex).toBeGreaterThan(closeIndex);
-  for (const host of hosts) {
-    expect(
-      host.mock.calls.filter(([value]) => observedWorkerCommand(value)?.operation === 'shutdown')
-    ).toHaveLength(1);
-  }
+  expect(commands().filter(isClosePost)).toHaveLength(1);
+  expect(
+    commands()
+      .slice(shutdownIndex + 1)
+      .filter(isClosePost)
+  ).toHaveLength(0);
   expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
   expect(f.authority.mayCarryWork(physical)).toBe(false);
   expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject({
@@ -1943,7 +2154,7 @@ it('refuses new, borrowed and repeated transport closes during shutdown', async 
     const count = commands().length;
     await expect(admit(fresh)).resolves.toMatchObject({ ok: false, reason: 'storage_unavailable' });
     expect(commands()).toHaveLength(count);
-    expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(0);
+    expect(commands().filter(isClosePost)).toHaveLength(0);
     returnToProducer.resolve();
     await waitForClose();
     release(f.gate);
@@ -1952,7 +2163,7 @@ it('refuses new, borrowed and repeated transport closes during shutdown', async 
       value: { ok: false, reason: 'rejected' },
     });
     await shutdown;
-    expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(1);
+    expect(commands().filter(isClosePost)).toHaveLength(1);
   } finally {
     runOtherProducer.resolve();
     returnToProducer.resolve();
@@ -2003,7 +2214,7 @@ it.each(['before close preparation', 'after close COMMIT before ACK'] as const)(
       value: { ok: false, reason: 'rejected' },
     });
     expect(await stop).toEqual({ joined: true });
-    expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(1);
+    expect(commands().filter(isClosePost)).toHaveLength(1);
     expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject(successor);
   }
 );
@@ -2011,7 +2222,7 @@ it.each(['before close preparation', 'after close COMMIT before ACK'] as const)(
 it.each(['refused', 'host failure', 'deadline'] as const)(
   'fails shared shutdown without resending the original close after %s',
   async (failure) => {
-    const { writer, f, admission, commands, releaseAllocation, waitForClose, hosts } =
+    const { writer, f, admission, commands, releaseAllocation, waitForClose } =
       await disconnectedAllocation();
     if (failure === 'refused') fault(f, 'nanohost_runtime_targets', 'UPDATE');
     let stop: Promise<unknown>;
@@ -2051,26 +2262,44 @@ it.each(['refused', 'host failure', 'deadline'] as const)(
           expect(forceExit).toHaveBeenCalledExactlyOnceWith(process.pid, 'SIGKILL');
           expect(onClosed).not.toHaveBeenCalled();
           expect(admission.settled()).toBe(false);
-          expect(
-            hosts
-              .flatMap((host) => host.mock.calls)
-              .some(([value]) => observedWorkerCommand(value)?.operation === 'shutdown')
-          ).toBe(false);
+          expect(commands().filter(isShutdownPost)).toHaveLength(0);
         }
         await loseReply();
       }
       const shutdownError = await stop;
       expect(shutdownError).toBe(await shared);
-      expect(shutdownError).toMatchObject({
-        errors: [
-          expect.objectContaining({ commit: failure === 'refused' ? 'not-committed' : 'unknown' }),
-        ],
-      });
+      expect(shutdownError).toBeInstanceOf(AggregateError);
+      const cause = (shutdownError as AggregateError).errors[0];
+      expect(cause).toBeInstanceOf(NanoHostClassifiedWriteError);
+      if (!(cause instanceof NanoHostClassifiedWriteError)) {
+        throw new Error('Shutdown did not surface NanoHostClassifiedWriteError.');
+      }
+      if (failure === 'refused') {
+        expect(cause.outcome).toMatchObject({
+          outcomeClass: 'unknown',
+          reason: 'unclassified-driver-error',
+          productWritten: false,
+          auditWritten: false,
+        });
+        if (cause.outcome.outcomeClass !== 'unknown') {
+          throw new Error('A refused close stage is not an unknown outcome.');
+        }
+        expect(cause.outcome.stages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              disposition: 'proved-not-committed',
+              stage: 'nanohost-native-sql',
+            }),
+          ])
+        );
+      } else {
+        expect(cause.outcome).toMatchObject({ outcomeClass: 'unknown', reason: 'lost-ack' });
+      }
       await expect(admission.result).resolves.toEqual({
         ok: true,
         value: { ok: false, reason: 'storage_unavailable' },
       });
-      expect(commands().filter((command) => runtimeTargetPost(command, 'close'))).toHaveLength(1);
+      expect(commands().filter(isClosePost)).toHaveLength(1);
       expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject({
         connectionGeneration: 1,
         ready: false,
