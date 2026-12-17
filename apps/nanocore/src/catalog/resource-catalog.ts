@@ -823,10 +823,13 @@ export async function purgeWorkspaceSkillVersion(input: {
       expectedRevision: input.expectedRevision,
       workspaceId: input.workspaceId,
     });
-  } catch {
+  } catch (cause) {
     // The receipt owner retains admitted intent; a new request must inspect any unacknowledged deletion.
-    throw new CatalogIntegrityError(
-      'Skill purge could not acknowledge content deletion and catalog publication.'
+    throw Object.assign(
+      new CatalogIntegrityError(
+        'Skill purge could not acknowledge content deletion and catalog publication.'
+      ),
+      { cause }
     );
   }
 }
