@@ -21,6 +21,7 @@ import {
 } from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
+import { formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -335,6 +336,7 @@ export function createRealBackedModeledNanoHostExchange(
       activePhysicalEpoch = epoch;
       if (readyKeyByTarget.size > 0 || shared) {
         connectionGeneration += 1;
+        if (!shared) physicalConnection.connectionId = randomUUID();
       }
       syncSeq = 0;
     }
@@ -453,13 +455,30 @@ export function createRealBackedModeledNanoHostExchange(
     const needsReady = !shared && readyKeyByTarget.get(resolvedTarget) !== desiredReadyKey;
     const replacing = needsReady && readyKeyByTarget.has(resolvedTarget);
     if (replacing) {
-      const closed = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
-        kind: 'close',
-        targetId: resolvedTarget,
-        closedGeneration: Math.max(1, connectionGeneration - 1),
-        authoritativeGeneration: null,
-        observedAt: new Date().toISOString(),
-      });
+      const closedGeneration = Math.max(1, connectionGeneration - 1);
+      const closed = await transitionAdmittedNanoHostRuntimeTarget(
+        readyStorage,
+        {
+          kind: 'close',
+          targetId: resolvedTarget,
+          closedGeneration,
+          authoritativeGeneration: null,
+          observedAt: new Date().toISOString(),
+        },
+        {
+          closeIdentity: {
+            originalOccurrenceKey: formatCloseOccurrenceKey({
+              form: 'session-close',
+              targetId: resolvedTarget,
+              generation: closedGeneration,
+              id: randomUUID(),
+            }),
+            closedGeneration,
+            observedAuthorityGeneration: null,
+            entry: 'session-close',
+          },
+        }
+      );
       if (closed.state !== 'ready') {
         throw new Error(`Modeled NanoHost target close failed: ${closed.state}.`);
       }
@@ -498,6 +517,18 @@ export function createRealBackedModeledNanoHostExchange(
         throw new Error(`Modeled NanoHost target readiness failed: ${ready.state}.`);
       }
       readyKeyByTarget.set(resolvedTarget, desiredReadyKey);
+    }
+    if (!shared) {
+      const barrier = readyStorage.v2?.publicationBarrier ?? readyStorage.publicationBarrier;
+      barrier?.registerActiveConnection?.({
+        targetId: resolvedTarget,
+        identityId: activeIdentityId,
+        deploymentId,
+        connectionGeneration,
+        connectionId: physicalConnection.connectionId,
+        physicalEpoch: activePhysicalEpoch,
+        receiptStoreId: sessionReceiptStoreId,
+      });
     }
     if (targetId) {
       activeTargetId = targetId;
