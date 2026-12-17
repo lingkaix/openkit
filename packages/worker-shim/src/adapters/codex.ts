@@ -1983,9 +1983,6 @@ export async function openCodexResidentSession(
         earlyExit;
       session.handleHostExit(observedExit.code, observedExit.signal);
     }
-    const deadline = new LifecycleDeadline(
-      launch?.setupTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeOpenMs
-    );
     try {
       await controlDeadline(session.establish(resumeThreadId, deadline), deadline.remainingMs());
     } catch (error) {

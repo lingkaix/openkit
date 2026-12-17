@@ -439,11 +439,6 @@ export class PiResidentBinding implements WorkerResidentSession {
     const clock = injectedPiClock ?? SYSTEM_WORKER_CLOCK;
     injectedPiClock = undefined;
     return nativeStartupAdmission.run(async () => {
-      const deadline = createLifecycleDeadline(
-        LIFECYCLE_DEFAULTS.nativeOpenMs,
-        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
-        clock
-      );
       assertLoopback(input.loopback);
       const resume = input.resumeReference
         ? await piDeadline(

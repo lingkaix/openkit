@@ -106,7 +106,6 @@ export interface OpenCodeAdapterDependencies {
   /** Test-only shorter native RPC deadline. */
   readonly rpcTimeoutMs?: number;
   /** Optional caller-held open budget; production starts one shared deadline at openSession. */
-  readonly openDeadline?: LifecycleDeadline;
 }
 
 /**
@@ -143,12 +142,6 @@ export function createOpenCodeAdapter(
   return {
     async openSession(input) {
       return nativeStartupAdmission.run(async () => {
-        const deadline =
-          dependencies.openDeadline ??
-          new LifecycleDeadline(
-            LIFECYCLE_DEFAULTS.nativeOpenMs,
-            LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
-          );
         const secrets = [input.loopback.inferenceCredential, input.loopback.capabilityCredential];
         let binary: string;
         try {

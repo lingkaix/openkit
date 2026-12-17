@@ -271,10 +271,6 @@ export function classifyDeepSeekStop(input: {
  */
 async function openDeepSeekSession(input: WorkerResidentOpenInput): Promise<WorkerResidentSession> {
   return nativeStartupAdmission.run(async () => {
-    const deadline = new LifecycleDeadline(
-      LIFECYCLE_DEFAULTS.nativeOpenMs,
-      LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
-    );
     // Filesystem initialization completes before refusal so it cannot race a successor's home writes.
     await initializeNativeHome(input.stateRoot);
     if (deadline.workRemainingMs() <= 0) throw new Error('DeepSeek open did not prepare.');
