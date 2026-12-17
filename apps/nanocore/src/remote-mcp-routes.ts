@@ -17,7 +17,6 @@ import { z } from 'zod';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import type { AuthVariables } from './auth/middleware.js';
 import { isUsablePresentedCredential } from './auth/operation-authorizer.js';
-import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import { serveStatelessMcp } from './mcp-stateless-http.js';
 import {
   createOperationInvocation,
@@ -28,6 +27,7 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
+import { logRedactedErrorCause } from './operator-cause-log.js';
 import { recordRemoteMcpAudit } from './remote-mcp-audit.js';
 import { compactInputContract } from './remote-mcp-input-contract.js';
 

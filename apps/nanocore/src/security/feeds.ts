@@ -2,7 +2,7 @@ import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { CVSS20, CVSS30, CVSS31, CVSS40 } from '@pandatix/js-cvss';
 import { Agent, fetch as fetchWithDispatcher } from 'undici';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { InventoryComponent, SecurityInventory } from './inventory.js';
 
 /** Release-authored feed limits. No caller can weaken the accepted E3 bounds. */

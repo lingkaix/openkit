@@ -4,7 +4,7 @@ import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 
 import type { Context, Hono } from 'hono';
 import { asApiError, asInvalidRequestError } from '../api-errors.js';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   NanoHostRuntimeTargetRecord,

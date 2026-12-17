@@ -30,7 +30,7 @@ import {
 } from '../internal-agents/internal-agent-loop.js';
 import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
-import { logRedactedErrorCause, redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
   internalContextFailure,
   prepareInternalAgentContext,
@@ -45,6 +45,7 @@ import {
   type OperationInvocationDependencies,
 } from '../operation-composition.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
 import type { ProviderCredentialConfigured } from '../providers/registry.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';

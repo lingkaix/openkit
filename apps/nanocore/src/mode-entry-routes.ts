@@ -74,7 +74,7 @@ import {
 import { readInternalContextEvidence } from './internal-agents/internal-context-evidence.js';
 import { interruptKnowledgeManagerTurn } from './internal-agents/knowledge-manager-agent.js';
 import { resolveInternalRoleProfile } from './internal-agents/profile-resolver.js';
-import { logRedactedErrorCause, redactInternalAgentText } from './internal-agents/redaction.js';
+import { redactInternalAgentText } from './internal-agents/redaction.js';
 import { internalContextFailure } from './internal-agents/rolling-context.js';
 import {
   createWorkerCoordinatorDecision,
@@ -108,6 +108,7 @@ import {
   createOperationInvocation,
 } from './operation-composition.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import { logRedactedErrorCause } from './operator-cause-log.js';
 import { PolicyInterception } from './policy/interception.js';
 import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
 import type { ProviderCredentialConfigured } from './providers/registry.js';

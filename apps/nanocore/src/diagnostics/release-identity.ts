@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { PresentReleaseIdentitySchema, type ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import { BootConfigError } from '../config/mode.js';
 
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 
 /**
  * Image path of the App release identity file.

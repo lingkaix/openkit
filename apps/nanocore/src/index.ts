@@ -64,7 +64,6 @@ import {
 } from './config/runtime-config.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from './http-server-options.js';
-import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import { NotebookError } from './knowledge/notebook-error.js';
 import {
   admitServerKnowledgeBoot,
@@ -84,6 +83,7 @@ import {
   readNativeTlsSource,
 } from './native-listener-tls.js';
 import { OperationError } from './operation-error.js';
+import { logRedactedErrorCause } from './operator-cause-log.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { resolveEnvSecretRef } from './providers/registry.js';
 import {

@@ -7,10 +7,10 @@ import {
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { prepareMemoryForgetEvidence, readMemoryForgetIntent } from '../knowledge/memory-forget.js';
 import { readMemorySuppressions } from '../knowledge/memory-maintenance.js';
 import type { FsStore } from '../lib/store.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { CoreDb } from '../storage/db.js';
 import { userMemoryRoot } from '../storage/fs-layout.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';

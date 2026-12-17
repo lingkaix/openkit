@@ -29,7 +29,7 @@ import {
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { ArtifactAuthorityError } from '../../artifact-authority.js';
-import { logRedactedErrorCause } from '../../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../../operator-cause-log.js';
 import { writeFileAtomic } from '../canonical-write-capacity.js';
 import {
   type ArtifactVersionCommit,

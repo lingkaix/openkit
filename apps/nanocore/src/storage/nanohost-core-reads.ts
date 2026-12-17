@@ -20,7 +20,7 @@ import {
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,

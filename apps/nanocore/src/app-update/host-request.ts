@@ -8,7 +8,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { z } from 'zod';
 
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 
 /** Maximum closed host-helper stdin size. */
 export const APP_UPDATE_HOST_STDIN_LIMIT_BYTES = 16 * 1024;

@@ -216,7 +216,7 @@ export {
   type UnscopedOpenFile,
 };
 
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type {
   LostReplyLiveWorkerObservation,
   PostCommitKillObservation,

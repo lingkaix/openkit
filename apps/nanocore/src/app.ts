@@ -136,7 +136,6 @@ import {
   runKnowledgeManagerAgent,
   runServerKnowledgeManagerAgent,
 } from './internal-agents/knowledge-manager-agent.js';
-import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import type { WorkerCoordinatorCandidate } from './internal-agents/worker-coordinator.js';
 import { askKnowledgeAgent } from './knowledge/knowledge-agent.js';
 import { prepareKnowledgeMaintenance } from './knowledge/knowledge-agent-maintenance.js';
@@ -183,6 +182,7 @@ import {
   registerOperationJsonRoutes,
   registerRetainedOperationRoutes,
 } from './operation-json-routes.js';
+import { logRedactedErrorCause } from './operator-cause-log.js';
 import { createAgentPolicyParticipant } from './policy/agent-gate-provider.js';
 import { createGoalDomainPolicyService } from './policy/goal-domains.js';
 import {

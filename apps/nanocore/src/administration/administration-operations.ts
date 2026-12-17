@@ -31,7 +31,7 @@ import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-p
 import { type AgentMessage, runInternalAgentLoop } from '../internal-agents/internal-agent-loop.js';
 import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
-import { logRedactedErrorCause, redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
   internalContextFailure,
   prepareInternalAgentContext,
@@ -48,6 +48,7 @@ import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscri
 import type { createOperationInvocation } from '../operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
 import type { ProviderCredentialConfigured } from '../providers/registry.js';
 import { ADMINISTRATION_AGENT_ID } from '../runtime/conversation-identity.js';

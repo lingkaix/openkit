@@ -47,10 +47,10 @@ import {
 import { withWorkerContextHandoffs } from '../context/worker-context-projection.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { listExportableGenerativePresentations } from '../generative-ui/commands.js';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';
 import type { FsStore } from '../lib/store.js';
 import { registerAppApiRoute } from '../openapi.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import { listExportableWorkspacePermissionDecisions } from '../policy/permission-decisions.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from '../runtime/aep-snapshot-ledger.js';

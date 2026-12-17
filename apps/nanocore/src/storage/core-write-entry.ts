@@ -24,8 +24,8 @@ import { isDeepStrictEqual, types } from 'node:util';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type { OperationError } from '../operation-error.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import { commandInputHash } from './control-store-input.js';
 import {

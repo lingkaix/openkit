@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { TurnStartValidationError } from '../operation-error.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';

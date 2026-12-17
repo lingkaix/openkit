@@ -39,10 +39,10 @@ import {
   admitModelRequest,
   ModelRequestAdmissionError,
 } from '../context/model-request-admission.js';
-import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type { FsStore } from '../lib/store.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
+import { logRedactedErrorCause } from '../operator-cause-log.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
 import type {
   RegistryGatewayProviderResolver,

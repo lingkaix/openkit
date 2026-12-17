@@ -5,8 +5,8 @@ import type { AuthVariables } from './auth/middleware.js';
 import type { ChannelServices } from './channel-services.js';
 import { discordPrivateReply, verifyDiscordInteraction } from './channels/discord-interaction.js';
 import type { OpenKitConfig } from './config/openkit-config.js';
-import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import { OperationError } from './operation-error.js';
+import { logRedactedErrorCause } from './operator-cause-log.js';
 
 /** Registers Discord's separately signed entry before ordinary App authentication middleware. */
 export function registerDiscordInteractionRoutes(input: {
