@@ -250,12 +250,15 @@ function observeSyncFs(observations: Observation[]) {
     const descriptor = Object.getOwnPropertyDescriptor(target, name);
     if (!descriptor || typeof descriptor.value !== 'function') return;
     const original = descriptor.value;
-    const proxy = new Proxy(original, {
-      apply(fn, receiver, args) {
-        observations.push({ api, trace: new Error() });
-        return Reflect.apply(fn, receiver, args);
-      },
-    });
+    // Exclude the instrumentation itself from the trace: the first stack frame is
+    // then the true caller of the fs API, so attribution by origin is exact.
+    const trap = (fn: (...args: unknown[]) => unknown, receiver: unknown, args: unknown[]) => {
+      const trace = new Error();
+      Error.captureStackTrace(trace, trap);
+      observations.push({ api, trace });
+      return Reflect.apply(fn, receiver, args);
+    };
+    const proxy = new Proxy(original, { apply: trap });
     Object.defineProperty(target, name, { ...descriptor, value: proxy });
     undo.push(() => Object.defineProperty(target, name, descriptor));
     if (typeof original.native === 'function') wrap(original, 'native', `${api}.native`);
@@ -273,20 +276,22 @@ function observeSyncFs(observations: Observation[]) {
 }
 
 function productStack(trace: Error) {
-  // Keep all NanoCore product frames, including indirect calls through dependencies.
-  // A test or fixture frame alone is not a product call. No API or product caller exemptions.
-  return (trace.stack ?? '').split('\n').flatMap((line) => {
+  // Attribute by origin: the innermost NanoCore frame decides. A synchronous call
+  // that originates in test support is not a product call, so the observation is
+  // dropped instead of charging the outer product caller. Keep the remaining
+  // product frames, including indirect calls through dependencies, for diagnosis.
+  // No API or product caller exemptions.
+  const testFrame =
+    /(?:^|\/)(?:test-support|__tests__|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?[:?]/;
+  const prefix = 'apps/nanocore/src/';
+  const appFrames = (trace.stack ?? '').split('\n').flatMap((line) => {
     const normalized = line.replaceAll('\\', '/');
-    const prefix = 'apps/nanocore/src/';
     const index = normalized.indexOf(prefix);
     if (index < 0) return [];
-    const path = normalized.slice(index + prefix.length);
-    if (
-      /(?:^|\/)(?:test-support|__tests__|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?[:?]/.test(path)
-    )
-      return [];
-    return [prefix + path.replace(/\)$/, '')];
+    return [normalized.slice(index + prefix.length).replace(/\)$/, '')];
   });
+  if (appFrames.length === 0 || testFrame.test(appFrames[0]!)) return [];
+  return appFrames.flatMap((path) => (testFrame.test(path) ? [] : [prefix + path]));
 }
 
 // A decrease at one site cannot pay for an increase elsewhere. The baseline
