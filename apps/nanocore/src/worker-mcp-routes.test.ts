@@ -83,7 +83,6 @@ import {
 } from './audit-events.js';
 import {
   createOpenKitAccessTokenRecord,
-  requireCurrentDeploymentAdmin,
   revokeOpenKitAccessTokenRecord,
 } from './auth/access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from './auth/access-token-verification.js';
@@ -118,10 +117,7 @@ import { FsStore } from './lib/store.js';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from './mode-entry-routes.js';
 import { readAdmittedPolicyDocument, recordPolicyWriteDecision } from './policy/configuration.js';
 import { PolicyInterception } from './policy/interception.js';
-import {
-  listExportableWorkspacePermissionDecisions,
-  recordProductPermissionDecisionInDb,
-} from './policy/permission-decisions.js';
+import { listExportableWorkspacePermissionDecisions } from './policy/permission-decisions.js';
 import { EMPTY_POLICY_DOCUMENT, preparePolicyDocument } from './policy/statements.js';
 import * as workspaceAccess from './policy/workspace-access.js';
 import { ProviderRegistry } from './providers/registry.js';
@@ -11039,72 +11035,27 @@ describe('MCP current permission at commit acknowledgement', () => {
                 ],
               }),
             });
-            // The permitting reply is still held, so the public worker publisher cannot reenter.
-            // This is the same owner row the control-store capability command writes.
-            const actor = { kind: 'local' as const, userId };
-            const administrator = requireCurrentDeploymentAdmin(f.coreDb, actor);
-            const kernel = evaluateProductAuthorization(
-              f.coreDb,
-              actor,
-              { kind: 'server' },
-              'workspace.configure',
-              true
-            );
-            const subject = {
-              principal,
-              onBehalfOf: null,
-              actor: { kind: 'user' as const, id: userId },
-              process: null,
-              credentialKind: actor.kind,
-              responsibleHumanId: userId,
-            };
-            recordProductPermissionDecisionInDb({
+            await recordPolicyWriteDecision({
               coreDb: f.coreDb,
-              decisionId: allocateEntityId('pd'),
-              ownerScope: 'server',
-              action: 'workspace.configure',
-              result: kernel.effect,
-              reasonCode: kernel.effect === 'allow' ? 'granted' : 'not_granted',
-              policyEngineVersion: 'nanocore-policy:v1',
-              policySnapshotId: policyDigest(EMPTY_POLICY_DOCUMENT),
-              subjectSummary: {
-                principal: subject.principal,
-                responsibleHumanId: subject.responsibleHumanId,
+              actor: { kind: 'local', userId },
+              candidate: {
+                artifactId: testEntityId('ar', 'policy-after-commit'),
+                contentDigest: policyDigest(prepared.document),
               },
-              resourceSummary: {
-                kind: 'policy',
-                policyRevision: policyDigest(prepared.document),
-                candidateArtifactId: testEntityId('ar', 'policy-after-commit'),
+              proposal: {
+                schemaVersion: 1,
+                proposer: principal,
+                rationale: 'Revoke Tool authority after the original permitting commit.',
+                baseRevision: policyDigest(EMPTY_POLICY_DOCUMENT),
+                proposed: prepared.document,
+                diff: prepared.diff,
+                classification: prepared.classification,
+                validation: 'valid',
               },
-              contextSummary: {
-                operation: 'policy.write',
-                requestId: 'req_policy_after_commit',
-                threadId: f.environmentPackage.scope.threadId,
-                turnId: f.environmentPackage.scope.turnId,
-              },
-              enforcementPoint: 'policy.write@decide',
-              mediation: {
-                operation: 'policy.write',
-                stage: 'decide',
-                proposalDigest: policyDigest(prepared.document),
-                authorizationRevision: policyDigest({
-                  administrator,
-                  credentialKind: actor.kind,
-                  operation: 'workspace.configure',
-                  kernel,
-                }),
-                subject,
-                role: 'final',
-                kernel: {
-                  effect: kernel.effect,
-                  reason: kernel.reasons[0]?.code ?? 'not_granted',
-                },
-                invocations: [],
-                consumedStatements: [],
-              },
-              auditActor: subject.actor,
+              requestId: 'req_policy_after_commit',
+              threadId: f.environmentPackage.scope.threadId,
+              turnId: f.environmentPackage.scope.turnId,
             });
-            if (kernel.effect !== 'allow') throw new Error('Policy write was not granted.');
             f.runtimeConfig.openKitConfig.policy = {
               ...f.runtimeConfig.openKitConfig.policy,
               mediation: prepared.document,
