@@ -325,8 +325,10 @@ function replayMaterialCreate(workspaceDb: WorkspaceDb, record: CommandRequestRe
   }
   try {
     getWorkspaceMaterial(workspaceDb, record.response.id);
-  } catch {
-    throw recoveryRequired('The Material create receipt has no matching owner.');
+  } catch (cause) {
+    throw Object.assign(recoveryRequired('The Material create receipt has no matching owner.'), {
+      cause,
+    });
   }
   return { materialId: record.response.id };
 }
@@ -360,8 +362,11 @@ function replayMaterialSave(
   }
   try {
     getWorkspaceMaterialRevision(workspaceDb, materialId, record.response.id);
-  } catch {
-    throw recoveryRequired('The Material save receipt has no matching revision owner.');
+  } catch (cause) {
+    throw Object.assign(
+      recoveryRequired('The Material save receipt has no matching revision owner.'),
+      { cause }
+    );
   }
   return {
     materialId,
@@ -396,13 +401,19 @@ function replayMaterialBinding<const Outcome extends BindingOutcome>(
   }
   try {
     requireThreadTarget(store, workspaceId, threadId);
-  } catch {
-    throw recoveryRequired('The Material binding receipt has no matching Thread owner.');
+  } catch (cause) {
+    throw Object.assign(
+      recoveryRequired('The Material binding receipt has no matching Thread owner.'),
+      { cause }
+    );
   }
   try {
     getWorkspaceMaterial(workspaceDb, materialId);
-  } catch {
-    throw recoveryRequired('The Material binding receipt has no matching Material owner.');
+  } catch (cause) {
+    throw Object.assign(
+      recoveryRequired('The Material binding receipt has no matching Material owner.'),
+      { cause }
+    );
   }
   const owner = workspaceDb.sqlite
     .prepare(`SELECT 1 FROM thread_material_bindings
@@ -425,10 +436,11 @@ function replayMaterialBinding<const Outcome extends BindingOutcome>(
 function requireThreadTarget(store: FsStore, workspaceId: string, threadId: string): void {
   try {
     store.getThread(workspaceId, threadId);
-  } catch {
+  } catch (cause) {
     throw Object.assign(new Error('The requested Thread does not exist.'), {
       code: 'stale' as const,
       status: 409 as const,
+      cause,
     });
   }
 }
