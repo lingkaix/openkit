@@ -45,6 +45,8 @@ export async function readMemoryUser(dataRoot: string, userId: string): Promise<
 
 /** Internal direct-human self context. No caller-selected User, Worker context or output audience is admitted. */
 export interface MemoryContext {
+  /** Request-local immutable Source bytes. Current owner and capture evidence are checked at use. */
+  readonly published?: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>> | undefined;
   readonly coreDb: CoreDb;
   readonly userDb: MemoryUser;
   readonly actor: Actor | undefined;
@@ -186,13 +188,17 @@ async function changeMemoryPage(input: MemoryWriter, change: MemoryPageChange, e
     repositoryPath: join(owner.notebookRoot, 'notebook.git'),
   });
   admitMemoryContext(input);
-  const base = notebook.readRevision(request.baseRevision).files[path];
+  const published = await notebook.preparePublishedRead({ paths: [] });
+  const base = (await published.notebook.readRevisionAsync(request.baseRevision)).files[path];
+  admitMemoryContext(input, 'knowledge.write');
+  assertMemoryPagesNotSuppressed(owner.notebookRoot, input.userDb.userId, [path]);
   if ((base !== undefined) !== existing || (base !== undefined && !memoryPageFacts(path, base)))
     throw new NotebookError('invalid_request');
   validateNotebookFiles({ [path]: request.content }, true);
   if (!memoryPageFacts(path, request.content)) throw new NotebookError('invalid_request');
-  if (base !== undefined) admitUserMemorySources(input, { [path]: base });
-  admitUserMemorySources(input, { [path]: request.content });
+  const context = { ...input, published };
+  if (base !== undefined) admitUserMemorySources(context, { [path]: base });
+  admitUserMemorySources(context, { [path]: request.content });
   const knowledge: KnowledgePort = {
     publishNotebook: publishScopedNotebook.bind(undefined, { ...input, target: { kind: 'user' } }),
   };

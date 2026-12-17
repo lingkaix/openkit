@@ -185,7 +185,12 @@ export async function askKnowledgeAgent(
     };
     const bound = { ...target, access };
     // Bind the current self projection and private Timeline after Thread and Turn admission.
-    if (memory) access.userDb = await prepareAuthorizedMemoryUser(bound);
+    if (memory) {
+      const prepared = await prepareAuthorizedMemoryUser(bound, 'retrieval');
+      access.userDb = prepared.userDb;
+      access.memoryRead = prepared.memoryRead;
+      input.signal.throwIfAborted();
+    }
     const memoryAccess = memory
       ? {
           ...access,
@@ -348,6 +353,7 @@ export async function askKnowledgeAgent(
           {
             coreDb: memoryAccess.coreDb,
             userDb: memoryAccess.userDb,
+            published: memoryAccess.memoryRead?.published,
             actor: memoryAccess.requestActor,
           },
           sourceId,
@@ -365,6 +371,7 @@ export async function askKnowledgeAgent(
           {
             coreDb: memoryAccess.coreDb,
             userDb: memoryAccess.userDb,
+            published: memoryAccess.memoryRead?.published,
             actor: memoryAccess.requestActor,
           },
           sourceId,
@@ -679,6 +686,7 @@ export async function askKnowledgeAgent(
       strategy: 'compaction',
       knowledgeProjection: 'selection',
       memoryUser: memory ? (access.userDb ?? null) : null,
+      memoryRead: access.memoryRead,
       serverKnowledgeActor: access.serverKnowledgeActor ?? access.requestActor,
       ...(access.outputThreadId
         ? {

@@ -140,10 +140,12 @@ export async function prepareUserMemoryMaintenance(
     admitMemoryContext(context, 'knowledge.write');
     input.signal.throwIfAborted();
   }
-  const notebook = new KnowledgeNotebook({
+  const repository = new KnowledgeNotebook({
     repositoryPath: join(owner.notebookRoot, 'notebook.git'),
   });
-  let baseRevision = notebook.publishedRevision();
+  let baseRevision = await repository.publishedRevisionAsync();
+  input.signal.throwIfAborted();
+  admitMemoryContext(context, 'knowledge.write');
   const actor = { kind: 'user', id: userDb.userId } as const;
   const admitted = await admitControlMaintenance(coreDb.dataRoot, workspaceId, {
     purpose: 'maintenance',
@@ -304,7 +306,11 @@ export async function prepareUserMemoryMaintenance(
           context.userDb = await readMemoryUser(coreDb.dataRoot, userDb.userId);
           input.signal.throwIfAborted();
           admitMemoryContext(context, 'knowledge.write');
-          baseRevision = notebook.publishedRevision();
+          const sourceContext = { ...context, published: await repository.preparePublishedRead() };
+          input.signal.throwIfAborted();
+          admitMemoryContext(context, 'knowledge.write');
+          const notebook = sourceContext.published.notebook;
+          baseRevision = sourceContext.published.revision;
           const files: Record<string, string> = {};
           const sourceFiles: Record<string, string> = {};
           const sources = new Map<string, { contentDigest: string; content: string }>();
@@ -367,7 +373,7 @@ export async function prepareUserMemoryMaintenance(
                 pending.push(targetPath);
               }
             }
-            readScopedNotebookPublicationFacts('user', context, references);
+            readScopedNotebookPublicationFacts('user', sourceContext, references);
             return content;
           };
           for (const path of Object.keys(notebook.inspectRevision(baseRevision).entries).sort()) {
@@ -396,7 +402,7 @@ export async function prepareUserMemoryMaintenance(
             if (!Object.hasOwn(files, `${id}.md`)) throw new NotebookError('invalid_request');
           // Supplied information uses the existing immutable literal Source owner, not conversation crawling.
           const readSource = async (sourceId: string) => {
-            const retained = await readUserKnowledgeSource(context, sourceId, 'model');
+            const retained = await readUserKnowledgeSource(sourceContext, sourceId, 'model');
             if (!retained) throw new NotebookError('invalid_request');
             return { contentDigest: retained.source.contentDigest, content: retained.content };
           };
@@ -423,7 +429,7 @@ export async function prepareUserMemoryMaintenance(
             await admitSource(source);
           // Page reads already admit their complete reference closures; an editing selection may omit those targets.
           const authoringGuidance = notebookAuthoringGuidance(
-            readScopedNotebookPublicationFacts('user', context, {}).scopeSchemaText,
+            readScopedNotebookPublicationFacts('user', sourceContext, {}).scopeSchemaText,
             owner.ownerScope
           );
           const assertCurrent = () => {
@@ -434,7 +440,7 @@ export async function prepareUserMemoryMaintenance(
                 throw new NotebookError('recovery_required');
             for (const [id, source] of sources)
               if (
-                readUserKnowledgeSourceMetadata(context, id, 'model')?.contentDigest !==
+                readUserKnowledgeSourceMetadata(sourceContext, id, 'model')?.contentDigest !==
                 source.contentDigest
               )
                 throw new NotebookError('recovery_required');
@@ -540,7 +546,7 @@ export async function prepareUserMemoryMaintenance(
                   assertCurrent();
                   return readScopedNotebookPublicationFacts(
                     'user',
-                    context,
+                    sourceContext,
                     candidateFiles,
                     edit.changes.map(({ path }) => path)
                   );
@@ -570,6 +576,16 @@ export async function prepareUserMemoryMaintenance(
                         store,
                         inflightCommands: dependencies.inflightCommands,
                         notebook,
+                        prepareAdmission: async (candidate, revisions) => {
+                          for (const revision of revisions)
+                            await candidate.preloadRevisionAsync(revision);
+                          if (
+                            (await candidate.publishedRevisionAsync()) !==
+                            sourceContext.published.revision
+                          )
+                            sourceContext.published = await repository.preparePublishedRead();
+                          return candidate;
+                        },
                         sourceTurnId: turn.id,
                         producer,
                         actor,
@@ -720,9 +736,13 @@ export async function prepareUserMemoryMaintenance(
           while (cursor && cursor !== previous && scanned++ < 256) {
             const revision = notebook.inspectRevision(cursor);
             const parent = revision.parentRevision
-              ? notebook.inspectRevision(revision.parentRevision)
+              ? await notebook.inspectRevisionAsync(revision.parentRevision)
               : undefined;
-            if (revision.metadata.producer.kind === 'user')
+            if (revision.metadata.producer.kind === 'user') {
+              await notebook.preloadRevisionAsync(revision.revision, { sources: false });
+              if (parent) await notebook.preloadRevisionAsync(parent.revision, { sources: false });
+              input.signal.throwIfAborted();
+              admitMemoryContext(context, 'knowledge.write');
               for (const path of new Set([
                 ...Object.keys(revision.entries),
                 ...Object.keys(parent?.entries ?? {}),
@@ -748,6 +768,7 @@ export async function prepareUserMemoryMaintenance(
                 });
                 if (humanChanges.length > 256) throw new NotebookError('invalid_request');
               }
+            }
             cursor = revision.parentRevision;
           }
           if (cursor && cursor !== previous) throw new NotebookError('invalid_request');

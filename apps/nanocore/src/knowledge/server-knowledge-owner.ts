@@ -17,7 +17,7 @@ import type { CoreDb } from '../storage/db.js';
 import { NotebookError } from './notebook-error.js';
 import type { SourceMetadataSchema, SourcePointer } from './source-pointers.js';
 import {
-  prepareServerSourceRead,
+  prepareScopedSourceRead,
   publishCapturedSource,
   readPublishedSourcePointers,
 } from './source-publication.js';
@@ -163,7 +163,7 @@ export async function registerServerKnowledgeSource(
     responseKind: 'knowledge_source',
     responseId: (source) => source.id,
     replay: async (receipt) => {
-      const published = await prepareServerSourceRead(owner(input)).catch(refuseSourceRead);
+      const published = await prepareScopedSourceRead(owner(input)).catch(refuseSourceRead);
       const source = readServerKnowledgeSourceMetadata(
         { ...input, published },
         receipt.response.id

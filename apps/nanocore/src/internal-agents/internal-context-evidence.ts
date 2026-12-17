@@ -44,6 +44,9 @@ export function readInternalContextEvidence(
     readonly notebookReads?: ReadonlyMap<string, WorkspaceNotebookRead> | undefined;
     /** An absent projection must never cause a synchronous User database open. */
     readonly memoryUser: MemoryUser | null;
+    readonly memoryRead?: Parameters<
+      typeof resolveWorkspaceKnowledgeRetrievalPages
+    >[0]['access']['memoryRead'];
     /** KM queries alone verify their content-free-exclusion selection projection. */
     readonly knowledgeProjection?: 'selection';
     /** Trusted retained asking lineage for a query; maintenance defaults to its source Turn. */
@@ -187,7 +190,7 @@ function contextEvidenceInventory(input: Parameters<typeof readInternalContextEv
           ? { requestActor: input.actor ?? input.nativeAuthority?.requestActor }
           : {}),
         ...(input.serverKnowledgeActor ? { serverKnowledgeActor: input.serverKnowledgeActor } : {}),
-        ...(input.memoryUser ? { userDb: input.memoryUser } : {}),
+        ...(input.memoryUser ? { userDb: input.memoryUser, memoryRead: input.memoryRead } : {}),
         outputThreadId:
           input.strategy === 'compaction'
             ? contexts.find((context) => scopeFor(context) === reference.scopeId)!.threadId

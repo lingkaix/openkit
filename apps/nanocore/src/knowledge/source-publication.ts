@@ -94,8 +94,8 @@ function validateDatabase(input: Pick<SourcePublication, 'owner' | 'database'>):
     throw new NotebookError('invalid_request');
 }
 
-/** Prepare only the immutable Server pointer blobs. Missing fresh storage still needs the evidence check below. */
-export async function prepareServerSourceRead(owner: SourcePointerOwner) {
+/** Prepare only the immutable User or Server pointer blobs. Missing fresh storage still needs the evidence check below. */
+export async function prepareScopedSourceRead(owner: SourcePointerOwner) {
   const repositoryPath = join(sourceNotebookRoot(owner), 'notebook.git');
   try {
     await lstat(repositoryPath);
@@ -110,7 +110,7 @@ export async function prepareServerSourceRead(owner: SourcePointerOwner) {
 export function readPublishedSourcePointers(
   owner: SourcePointerOwner,
   database: NotebookPublicationOwner,
-  published?: Awaited<ReturnType<typeof prepareServerSourceRead>>
+  published?: Awaited<ReturnType<typeof prepareScopedSourceRead>>
 ): ReadonlyMap<string, SourcePointer> {
   validateDatabase({ owner, database });
   const evidence =
@@ -168,10 +168,10 @@ export async function publishCapturedSource(
     const store = input.access.store;
     if (!store) throw new NotebookError('recovery_required');
     const database = input.database;
-    let serverRead =
-      database.kind === 'server' ? await prepareServerSourceRead(input.owner) : undefined;
-    if (database.kind === 'server') admit(true);
-    readPublishedSourcePointers(input.owner, database, serverRead);
+    let scopedRead =
+      database.kind === 'workspace' ? undefined : await prepareScopedSourceRead(input.owner);
+    if (database.kind !== 'workspace') admit(true);
+    readPublishedSourcePointers(input.owner, database, scopedRead);
     const prior =
       database.kind === 'user'
         ? await readMemorySnapshot(
@@ -262,7 +262,7 @@ export async function publishCapturedSource(
           })
         : undefined;
     let notebook =
-      serverRead?.notebook ??
+      scopedRead?.notebook ??
       selection?.notebook ??
       new KnowledgeNotebook({ repositoryPath: join(notebookRoot, 'notebook.git') });
     if (!selection && !existsSync(join(notebookRoot, 'notebook.git'))) {
@@ -293,21 +293,21 @@ export async function publishCapturedSource(
       );
       admit();
     }
-    if (serverRead === null) {
-      serverRead = await notebook.preparePublishedRead({ paths: [] });
-      notebook = serverRead.notebook;
+    if (scopedRead === null) {
+      scopedRead = await notebook.preparePublishedRead({ paths: [] });
+      notebook = scopedRead.notebook;
     }
     const baseRevision = await notebook.publishedRevisionAsync();
-    if (serverRead) {
+    if (scopedRead) {
       await notebook.assertPublishedAncestryAsync(baseRevision);
       admit();
     }
     if (
       readSourcePointers(
         input.owner,
-        serverRead ? undefined : baseRevision,
+        scopedRead ? undefined : baseRevision,
         selection,
-        serverRead
+        scopedRead
       ).has(source.id)
     )
       throw new NotebookError('conflict', baseRevision);
@@ -550,12 +550,9 @@ export async function publishCapturedSource(
         },
       });
       await audit(input.captureChannel);
-      if (serverRead) {
-        const published = await notebook.preparePublishedRead({ paths: [] });
-        admit();
-        return readSourcePointers(input.owner, undefined, undefined, published).get(source.id)!;
-      }
-      return readSourcePointers(input.owner).get(source.id)!;
+      const published = await notebook.preparePublishedRead({ paths: [] });
+      admit();
+      return readSourcePointers(input.owner, undefined, undefined, published).get(source.id)!;
     } finally {
       await storage.close();
     }

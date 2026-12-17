@@ -92,11 +92,11 @@ export async function receiveNotebookOperationDisclosure(
   };
   visit(result);
   // Source metadata and first-class Memory lists use the current selected Notebook without a revision in their output.
-  if (!revisions.size) revisions.add(notebook.publishedRevision());
+  if (!revisions.size) revisions.add(await notebook.publishedRevisionAsync());
   const turn = await readContextInfluenceTurn(store, sourceTurnId);
   for (const revision of revisions)
     await receiveContextInfluence(
       { store, outputThreadId: turn.threadId, outputTurnId: turn.id },
-      notebook.inspectRevision(revision).metadata
+      (await notebook.inspectRevisionAsync(revision)).metadata
     );
 }

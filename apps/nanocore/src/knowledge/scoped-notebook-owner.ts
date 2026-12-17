@@ -129,7 +129,10 @@ export function resolveScopedNotebookOwner(input: ScopedNotebookContext): {
  *
  * This performs structural owner/schema validation only. Source disclosure, output audience and forget suppression must be joined before any public/model read; this function supplies none of those grants and never initializes or reads a materialized fallback.
  */
-export function pinScopedNotebook(input: ScopedNotebookContext): PinnedScopedNotebook {
+export function pinScopedNotebook(
+  input: ScopedNotebookContext,
+  published?: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>>
+): PinnedScopedNotebook {
   const context = {
     coreDb: input.coreDb,
     actor: input.actor ? { ...input.actor } : undefined,
@@ -142,10 +145,9 @@ export function pinScopedNotebook(input: ScopedNotebookContext): PinnedScopedNot
     dataRoot: input.coreDb.dataRoot,
     scope: owner.ownerScope,
   });
-  const notebook = new KnowledgeNotebook({
-    repositoryPath: join(owner.notebookRoot, 'notebook.git'),
-  });
-  const notebookRevision = notebook.publishedRevision();
+  const repositoryPath = join(owner.notebookRoot, 'notebook.git');
+  const notebook = published?.notebook ?? new KnowledgeNotebook({ repositoryPath });
+  const notebookRevision = published?.current(repositoryPath) ?? notebook.publishedRevision();
   return {
     ownerScope: owner.ownerScope,
     knowledgeBaseId,

@@ -104,7 +104,7 @@ export async function publishScopedNotebook(
   let notebook = new KnowledgeNotebook({
     repositoryPath: join(owner.notebookRoot, 'notebook.git'),
   });
-  let prepared = false;
+  let published: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>>;
   const readers = new Map<string, PinnedScopedNotebook>();
   const producer = { kind: 'user' as const, id: input.actor!.userId };
   return publishNotebook(
@@ -130,9 +130,10 @@ export async function publishScopedNotebook(
         : {}),
       prepareAdmission: async (candidate, revisions) => {
         resolveScopedNotebookOwner(context);
-        notebook = prepared ? candidate : await candidate.withPreparedReadsAsync(revisions);
-        prepared = true;
-        const current = await notebook.publishedRevisionAsync();
+        if (!published || (await candidate.publishedRevisionAsync()) !== published.revision)
+          published = await candidate.preparePublishedRead();
+        notebook = published.notebook;
+        const current = published.revision;
         for (const revision of new Set([...revisions, current])) {
           await notebook.preloadRevisionAsync(revision);
           if (!readers.has(revision))
@@ -143,7 +144,9 @@ export async function publishScopedNotebook(
       revalidate: () => {
         // Current identity/credential admission precedes every retained read and the publisher's final CAS.
         resolveScopedNotebookOwner(context);
-        const pinnedNotebook = readers.get(notebook.publishedRevision());
+        const pinnedNotebook = readers.get(
+          published.current(join(owner.notebookRoot, 'notebook.git'))
+        );
         if (!pinnedNotebook) throw new NotebookError('conflict');
         const currentFiles = pinnedNotebook.read().files;
         const baseFiles = notebook.readRevision(request.baseRevision).files;
@@ -196,7 +199,7 @@ export async function publishScopedNotebook(
                   !suppressions.some(({ payload }) => `${payload.pageId}.md` === path)
               )
             );
-            const admitted = admitUserMemorySources({ ...input, userDb }, visible);
+            const admitted = admitUserMemorySources({ ...input, userDb, published }, visible);
             for (const [id, digest] of admitted.registeredSources)
               registeredSources.set(id, digest);
           }
@@ -243,7 +246,11 @@ export async function publishScopedNotebook(
               admit(id, digest);
               return;
             }
-            const source = readUserKnowledgeSourceMetadata({ ...input, userDb }, id, 'model');
+            const source = readUserKnowledgeSourceMetadata(
+              { ...input, userDb, published },
+              id,
+              'model'
+            );
             if (!source || (digest !== undefined && source.contentDigest !== digest))
               throw new NotebookError('invalid_request');
           },

@@ -598,8 +598,8 @@ export async function retrieveWorkspaceKnowledge(
 export async function retrieveUserMemory(
   input: RetrieveUserMemoryInput
 ): Promise<KnowledgeRetrievalResponse> {
-  const userDb = await prepareAuthorizedMemoryUser(input);
-  return retrieveNotebookSelection({ ...input, access: { ...input.access, userDb } }, true);
+  const prepared = await prepareAuthorizedMemoryUser(input, 'retrieval');
+  return retrieveNotebookSelection({ ...input, access: { ...input.access, ...prepared } }, true);
 }
 
 /** Shared governed selection for the admitted notebook sources; it supplies facts, never an answer. */
@@ -690,17 +690,19 @@ async function retrieveNotebookSelection(
   const notebookRevision = admittedPages.notebookRevision;
   const pinnedInput = { ...preparedInput, notebookRevision };
   const pinnedPages = new Map(admittedPages.pages.map((page) => [page.id, page.content]));
-  const conflictNotebook = new KnowledgeNotebook({
-    ...(notebookRead ? { selectedRevision: notebookRead.selection.head.notebookCommit } : {}),
-    repositoryPath: join(
-      memory
-        ? userMemoryRoot(input.dataRoot, input.access.actor.id)
-        : server
-          ? serverKnowledgeRoot(input.dataRoot)
-          : join(workspaceRoot, 'knowledge'),
-      'notebook.git'
-    ),
-  });
+  const conflictNotebook =
+    (memory ? input.access.memoryRead?.published.notebook : undefined) ??
+    new KnowledgeNotebook({
+      ...(notebookRead ? { selectedRevision: notebookRead.selection.head.notebookCommit } : {}),
+      repositoryPath: join(
+        memory
+          ? userMemoryRoot(input.dataRoot, input.access.actor.id)
+          : server
+            ? serverKnowledgeRoot(input.dataRoot)
+            : join(workspaceRoot, 'knowledge'),
+        'notebook.git'
+      ),
+    });
   const conflictSubjects = unresolvedNotebookSubjects(
     (await conflictNotebook.readRevisionAsync(await conflictNotebook.publishedRevisionAsync()))
       .files,
@@ -1641,14 +1643,17 @@ export function resolveWorkspaceKnowledgeRetrievalPages(input: {
       trace.queryContext.threadId !== context.threadId
     )
       throw knowledgeTraceUnavailable();
-    const revisionMetadata = new KnowledgeNotebook({
-      repositoryPath: join(
-        server
-          ? serverKnowledgeRoot(input.dataRoot)
-          : userMemoryRoot(input.dataRoot, input.access.actor.id),
-        'notebook.git'
-      ),
-    }).inspectRevision(notebookRevision).metadata;
+    const prepared = server ? undefined : input.access.memoryRead;
+    const repositoryPath = join(
+      server
+        ? serverKnowledgeRoot(input.dataRoot)
+        : userMemoryRoot(input.dataRoot, input.access.actor.id),
+      'notebook.git'
+    );
+    prepared?.published.current(repositoryPath);
+    const revisionMetadata = (
+      prepared?.published.notebook ?? new KnowledgeNotebook({ repositoryPath })
+    ).inspectRevision(notebookRevision).metadata;
     const pages: ResolvedWorkspaceKnowledgeRetrievalPage[] = [];
     for (const selected of trace.selected) {
       if (

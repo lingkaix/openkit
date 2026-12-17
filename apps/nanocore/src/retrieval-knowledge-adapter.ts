@@ -52,6 +52,7 @@ import {
 import { admitUserMemorySources } from './knowledge/scoped-knowledge-sources.js';
 import {
   pinScopedNotebook,
+  prepareScopedNotebookReader,
   resolveScopedNotebookOwner,
 } from './knowledge/scoped-notebook-owner.js';
 import {
@@ -91,6 +92,8 @@ export interface KnowledgeRetrievalAccess {
   workspaceDb?: WorkspaceDb | undefined;
   /** Verified User evidence for this authenticated Memory operation. */
   userDb?: MemoryUser | undefined;
+  /** Prepared Git objects for this Memory query only. */
+  memoryRead?: Awaited<ReturnType<typeof prepareAuthorizedMemoryRead>> | undefined;
 }
 /** Checks the existing Server owner without opening a notebook, Source or derived index. */
 export function canReadServerKnowledge(input: {
@@ -267,24 +270,29 @@ export function knowledgePageDelegated(
   else if (sourceScope === 'server') admitServerKnowledgeRetrieval(input);
   else admitKnowledgeRetrieval(input);
   const workspace = sourceScope === 'workspace' ? pinNotebook(input) : undefined;
+  const prepared = sourceScope === 'user' ? input.access.memoryRead : undefined;
+  const repositoryPath =
+    sourceScope === 'user'
+      ? join(
+          resolveScopedNotebookOwner({
+            coreDb: input.access.coreDb!,
+            actor: input.access.requestActor,
+            target: { kind: 'user' },
+          }).notebookRoot,
+          'notebook.git'
+        )
+      : join(input.dataRoot, 'server', 'knowledge', 'notebook.git');
+  prepared?.published.current(repositoryPath);
   const notebook =
     workspace?.notebook ??
-    new KnowledgeNotebook({
-      repositoryPath:
-        sourceScope === 'user'
-          ? join(
-              resolveScopedNotebookOwner({
-                coreDb: input.access.coreDb!,
-                actor: input.access.requestActor,
-                target: { kind: 'user' },
-              }).notebookRoot,
-              'notebook.git'
-            )
-          : join(input.dataRoot, 'server', 'knowledge', 'notebook.git'),
-    });
+    prepared?.published.notebook ??
+    new KnowledgeNotebook({ repositoryPath });
   const revision =
-    input.notebookRevision ?? workspace?.notebookRevision ?? notebook.publishedRevision();
-  notebook.history({ revision, limit: 1 });
+    input.notebookRevision ??
+    workspace?.notebookRevision ??
+    prepared?.published.revision ??
+    notebook.publishedRevision();
+  if (revision !== prepared?.selected) notebook.history({ revision, limit: 1 });
   let record = notebook.inspectRevision(revision);
   const path = `${pageId}.md`;
   const blob = record.entries[path];
@@ -388,12 +396,64 @@ export function admitUserMemoryRetrieval(input: Target): void {
 }
 
 /** Prepare an existing-only self projection. The synchronous reader still checks current admission. */
-export async function prepareAuthorizedMemoryUser(input: Target): Promise<MemoryUser> {
+export function prepareAuthorizedMemoryUser(input: Target): Promise<MemoryUser>;
+export function prepareAuthorizedMemoryUser(
+  input: Target,
+  purpose: 'retrieval'
+): Promise<{
+  userDb: MemoryUser;
+  memoryRead: Awaited<ReturnType<typeof prepareAuthorizedMemoryRead>>;
+}>;
+export async function prepareAuthorizedMemoryUser(input: Target, purpose?: 'retrieval') {
   admitUserMemoryRetrieval(input);
   const actor = input.access.requestActor!;
   const userDb = await readMemoryUser(input.dataRoot, actor.userId);
-  admitUserMemoryRetrieval({ ...input, access: { ...input.access, userDb } });
+  const current = { ...input, access: { ...input.access, userDb } };
+  admitUserMemoryRetrieval(current);
+  if (purpose === 'retrieval') {
+    const memoryRead = input.access.memoryRead ?? (await prepareAuthorizedMemoryRead(current));
+    return { userDb, memoryRead };
+  }
   return userDb;
+}
+
+/** Bind immutable Memory data to this request. Admission and suppression remain live. */
+async function prepareAuthorizedMemoryRead(input: Target) {
+  admitUserMemoryRetrieval(input);
+  const owner = admitMemoryContext({
+    coreDb: input.access.coreDb!,
+    actor: input.access.requestActor!,
+    userDb: input.access.userDb!,
+  });
+  const repositoryPath = join(owner.notebookRoot, 'notebook.git');
+  const published = await new KnowledgeNotebook({ repositoryPath }).preparePublishedRead();
+  const { notebook } = published;
+  const reader = await prepareScopedNotebookReader(owner.context, notebook, published.revision);
+  const selected = input.notebookRevision ?? published.revision;
+  if (selected !== published.revision) {
+    await notebook.assertPublishedAncestryAsync(selected);
+    await notebook.preloadRevisionAsync(selected);
+  }
+  // Delegation is proved by the introducing commit. Load only the parent records
+  // needed to trace unchanged delegated blobs, leaving the authority check at use.
+  const { files } = await notebook.readRevisionAsync(selected);
+  const paths = new Set(
+    Object.entries(files).flatMap(([path, content]) => {
+      const document = parseOkfDocument({ path, content }).document;
+      return document && stringFrontmatterField(document, 'review_state') === 'delegated'
+        ? [path]
+        : [];
+    })
+  );
+  let record = await notebook.inspectRevisionAsync(selected);
+  while (paths.size && record.parentRevision) {
+    const parent = await notebook.inspectRevisionAsync(record.parentRevision);
+    for (const path of paths) if (parent.entries[path] !== record.entries[path]) paths.delete(path);
+    record = parent;
+  }
+  admitUserMemoryRetrieval(input);
+  published.current(repositoryPath);
+  return { published, reader, selected };
 }
 
 /** Reads exact published User pages after current self, private audience, schema, Source integrity and page-id suppression admission. */
@@ -420,15 +480,17 @@ export function readAuthorizedUserMemoryPages(input: Target) {
     const file = lstatSync(path);
     if (!file.isFile() || file.isSymbolicLink() || !userDb)
       throw new NotebookError('recovery_required');
-    const context = { coreDb, userDb, actor };
+    const prepared = input.access.memoryRead;
+    const context = { coreDb, actor, userDb, published: prepared?.published };
     admitMemoryContext(context);
-    const pin = pinScopedNotebook({ coreDb, actor, target: { kind: 'user' } });
+    const repositoryPath = join(owner.notebookRoot, 'notebook.git');
+    prepared?.published.current(repositoryPath);
+    const pin = prepared?.reader ?? pinScopedNotebook({ coreDb, actor, target: { kind: 'user' } });
     const current = pin.read().files;
-    const notebook = new KnowledgeNotebook({
-      repositoryPath: join(owner.notebookRoot, 'notebook.git'),
-    });
+    const notebook = prepared?.published.notebook ?? new KnowledgeNotebook({ repositoryPath });
     const notebookRevision = input.notebookRevision ?? pin.notebookRevision;
-    if (input.notebookRevision) notebook.history({ revision: notebookRevision, limit: 1 });
+    if (input.notebookRevision && notebookRevision !== prepared?.selected)
+      notebook.history({ revision: notebookRevision, limit: 1 });
     const files =
       notebookRevision === pin.notebookRevision
         ? current

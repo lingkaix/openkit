@@ -298,7 +298,13 @@ export function createMemoryOperationImplementations(
           );
         }
         // Detect incomplete established storage before the KM query owner wraps its errors.
-        pinScopedNotebook({ coreDb, actor, target: { kind: 'user' } }).read([]);
+        const notebook = new KnowledgeNotebook({
+          repositoryPath: join(owner.notebookRoot, 'notebook.git'),
+        });
+        const published = await notebook.preparePublishedRead({ paths: [], sources: false });
+        await context.recheckAdmission?.();
+        admitMemoryContext(writer);
+        pinScopedNotebook({ coreDb, actor, target: { kind: 'user' } }, published).read([]);
       }
       const result = await run(writer);
       if (notebookOperationWritingContext(context).sourceTurnId) {

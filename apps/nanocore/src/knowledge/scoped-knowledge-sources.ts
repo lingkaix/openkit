@@ -29,7 +29,11 @@ import {
 } from './okf.js';
 import { resolveScopedNotebookOwner } from './scoped-notebook-owner.js';
 import { type SourceMetadataSchema, sourceNotebookRoot } from './source-pointers.js';
-import { publishCapturedSource, readPublishedSourcePointers } from './source-publication.js';
+import {
+  prepareScopedSourceRead,
+  publishCapturedSource,
+  readPublishedSourcePointers,
+} from './source-publication.js';
 import { readManagedSourceText } from './source-reading.js';
 
 /** Native Notebook owners reuse the Source reader's exact managed-byte authority. */
@@ -94,7 +98,11 @@ function suppressed(input: MemoryContext): ReadonlySet<string> {
 function pointers(input: MemoryContext) {
   const scope = owner(input);
   try {
-    return readPublishedSourcePointers(scope, { kind: 'user', userDb: input.userDb });
+    return readPublishedSourcePointers(
+      scope,
+      { kind: 'user', userDb: input.userDb },
+      input.published
+    );
   } catch {
     return unavailable();
   }
@@ -296,7 +304,13 @@ export async function registerUserKnowledgeSource(
       responseKind: 'knowledge_source',
       responseId: (source) => source.id,
       replay: async (receipt) => {
-        const retained = readUserKnowledgeSourceMetadata(await currentOwner(), receipt.response.id);
+        const current = await currentOwner();
+        const published = await prepareScopedSourceRead(scope).catch(unavailable);
+        if (!published) return unavailable();
+        const retained = readUserKnowledgeSourceMetadata(
+          { ...current, published },
+          receipt.response.id
+        );
         if (!retained) unavailable();
         return retained;
       },

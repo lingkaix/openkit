@@ -700,7 +700,9 @@ export class KnowledgeNotebook {
   }
 
   /** Git selects the published commit. A synchronous callback may only reuse it while the same ref is in place. */
-  async preparePublishedRead(input: { readonly paths?: readonly string[] } = {}) {
+  async preparePublishedRead(
+    input: { readonly paths?: readonly string[]; readonly sources?: boolean } = {}
+  ) {
     if (this.selectedRevision) throw new NotebookError('invalid_request');
     const notebook = await this.withPreparedReadsAsync([]);
     const ref = resolve(this.repositoryPath, PUBLISHED_REF);
