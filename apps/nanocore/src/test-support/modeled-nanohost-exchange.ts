@@ -283,6 +283,7 @@ export function createRealBackedModeledNanoHostExchange(
   let activePhysicalEpoch = shared?.physicalEpoch ?? DEFAULT_MODELED_PHYSICAL_EPOCH;
   let epochPinned = false;
   let connectionGeneration = shared?.connectionGeneration ?? 1;
+  let registeredConnectionKey: string | null = null;
   const sessionReceiptStoreId = shared?.receiptStoreId ?? MODELED_RECEIPT_STORE_ID;
   let syncSeq = 0;
   // The Host side of each target: the last Sync reply it received and applied, and the
@@ -502,6 +503,29 @@ export function createRealBackedModeledNanoHostExchange(
     if (targetId) {
       activeTargetId = targetId;
       if (!shared) activeIdentityId = targetId;
+    }
+    if (!shared) {
+      const connectionKey = `${activePhysicalEpoch}:${connectionGeneration}`;
+      if (registeredConnectionKey !== connectionKey) {
+        if (registeredConnectionKey !== null) physicalConnection.connectionId = randomUUID();
+        const barrier = readyStorage.v2?.publicationBarrier ?? readyStorage.publicationBarrier;
+        if (
+          barrier &&
+          'registerActiveConnection' in barrier &&
+          typeof barrier.registerActiveConnection === 'function'
+        ) {
+          barrier.registerActiveConnection({
+            targetId: activeTargetId,
+            identityId: activeIdentityId,
+            deploymentId,
+            connectionGeneration,
+            connectionId: physicalConnection.connectionId,
+            physicalEpoch: activePhysicalEpoch,
+            receiptStoreId: sessionReceiptStoreId,
+          });
+        }
+        registeredConnectionKey = connectionKey;
+      }
     }
     return readyStorage;
   };

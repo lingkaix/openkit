@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:http2';
+import { ActorRefSchema } from '@openkit/protocol';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { settlePreparedNanoHostImage } from '../app.js';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { publishCoreJournal } from '../runtime/core-journal-owner.js';
+import { decodeExecutionJournalInvocation } from '../runtime/execution-journal.js';
+import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
@@ -19,6 +23,10 @@ import type {
 } from '../runtime/nanohost-session-dispatch.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import { insertWorkerImageSettlementInTransaction } from '../runtime/worker-image-settlements-records.js';
+import {
+  deadlineFromTimeoutMs,
+  parseCoreImageIntentAdmissionResult,
+} from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -26,6 +34,7 @@ import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
+import { imageContext } from './image-intent-context.js';
 import { readNextSharedSyncSeq } from './modeled-nanohost-exchange.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from './native-environment.js';
@@ -37,6 +46,34 @@ import {
 export type FixtureEffect =
   | NanoHostSessionEffectRequest
   | { kind: 'image.acquire' | 'image.build' | 'image.inspect' };
+
+async function abandonFixtureImageExecution(
+  coreDb: CoreDb,
+  ref: ExecutionStepRef,
+  accepted: boolean
+): Promise<void> {
+  if (ref.execution.owner.kind !== 'server') throw new Error('Core journal owner conflicts.');
+  await publishCoreJournal(
+    coreDb,
+    {
+      kind: 'image-abandon',
+      ref: {
+        ...ref,
+        execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
+      },
+      accepted,
+    },
+    {
+      deadline: deadlineFromTimeoutMs(15_000),
+      originalKey: {
+        kind: 'execution-step',
+        scope: ref.execution.executionId,
+        key: `${ref.execution.executionId}:${ref.stepId}:abandon`,
+      },
+    }
+  );
+}
+
 /** A new physical peer and real Core dispatch on each side of a cold restart.
  * Only the Host's inventory and image effects are controlled by the test. */
 export async function openPreparationHost(coreDb: CoreDb, generation: number) {
@@ -144,19 +181,34 @@ export function preparationImagePeer(
   };
   let observedTarget: NanoHostRuntimeTargetRecord | null = null;
   async function loadFixtureTarget(): Promise<void> {
-    const read = await storage().owner.readRuntimeTarget(targetId);
-    if (read.state !== 'ready' || read.value === null || read.value.physicalEpoch === null) {
+    const currentStorage = storage();
+    const read = await currentStorage.owner.readRuntimeTarget(targetId);
+    if (
+      read.state !== 'ready' ||
+      read.value === null ||
+      read.value.physicalEpoch === null ||
+      read.value.receiptStoreId === null
+    ) {
       observedTarget = null;
       throw new Error('Missing fixture target.');
     }
     observedTarget = read.value;
+    currentStorage.publicationBarrier?.registerActiveConnection({
+      targetId,
+      identityId: read.value.identityId,
+      deploymentId: read.value.deploymentId,
+      connectionGeneration: read.value.connectionGeneration,
+      connectionId: peer.connectionId,
+      physicalEpoch: read.value.physicalEpoch,
+      receiptStoreId: read.value.receiptStoreId,
+    });
   }
   function ready(): NanoHostExchangeReadiness {
     const read = observedTarget;
-    if (read === null || read.physicalEpoch === null) {
+    if (read === null || read.physicalEpoch === null || read.receiptStoreId === null) {
       throw new Error('Missing fixture target.');
     }
-    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = read;
+    const { identityId, deploymentId, physicalEpoch, connectionGeneration, receiptStoreId } = read;
     return {
       targetId,
       identityId,
@@ -164,7 +216,7 @@ export function preparationImagePeer(
       physicalEpoch,
       connectionGeneration,
       connectionId: peer.connectionId,
-      receiptStoreId: 'b'.repeat(64),
+      receiptStoreId,
     };
   }
   async function syncInventory() {
@@ -190,7 +242,7 @@ export function preparationImagePeer(
       inventory.seq + 1,
       readNextSharedSyncSeq(core, targetId, physicalEpoch, connectionGeneration)
     );
-    await objectExchange.exchange(
+    const emitted = await objectExchange.exchange(
       peer,
       Buffer.from(
         JSON.stringify({
@@ -203,9 +255,10 @@ export function preparationImagePeer(
         })
       )
     );
+    inventory.revision = emitted.revision;
   }
   async function report(revision: number, status: HostObjectStatus) {
-    inventory.revision = revision;
+    if (inventory.revision < revision) await syncInventory();
     inventory.objects = [status];
     await syncInventory();
   }
@@ -243,10 +296,70 @@ export function preparationImagePeer(
       readNativeStorage: storage,
       readCoreDb: () => core,
       createNotEnqueuedError: (_op, _id, message) => new Error(message),
-      async admitCoreImageJournal({ objectId }) {
+      async admitCoreImageJournal({
+        readiness,
+        objectId,
+        imageReference,
+        imageExecution,
+        settlementMeta,
+        signal,
+        deadline,
+      }) {
+        if (!readiness.connectionId)
+          throw new Error('Fixture image connection identity is missing.');
+        const executionId = randomUUID();
+        const stepId = randomUUID();
+        const admittedJson = await publishCoreJournal(
+          core,
+          {
+            kind: 'image-intent',
+            objectId,
+            imageReference,
+            workId: imageExecution.workId,
+            actor: ActorRefSchema.parse(imageExecution.actor),
+            target: {
+              targetId: readiness.targetId,
+              identityId: readiness.identityId,
+              deploymentId: readiness.deploymentId,
+              connectionGeneration: readiness.connectionGeneration,
+              physicalEpoch: readiness.physicalEpoch,
+            },
+            settlementMeta: { ...settlementMeta, operation: 'image.acquire' },
+          },
+          {
+            ...(signal ? { signal } : {}),
+            ...(deadline ? { deadline } : {}),
+            originalKey: {
+              kind: 'host-desired-object',
+              scope: readiness.targetId,
+              key: objectId,
+            },
+            expectedTenure: {
+              targetId: readiness.targetId,
+              identityId: readiness.identityId,
+              deploymentId: readiness.deploymentId,
+              connectionGeneration: readiness.connectionGeneration,
+              physicalEpoch: readiness.physicalEpoch,
+              receiptStoreId: readiness.receiptStoreId,
+              connectionId: readiness.connectionId,
+            },
+          },
+          imageContext(executionId, stepId, randomUUID())
+        );
+        if (admittedJson === null)
+          throw new Error('Fixture image intent acknowledgement is missing.');
+        const admission = parseCoreImageIntentAdmissionResult(JSON.parse(admittedJson));
+        if (!admission) throw new Error('Fixture image intent acknowledgement shape is invalid.');
+        const admitted = decodeExecutionJournalInvocation(admission.invocationJson);
+        if (admission.stepState !== 'intent')
+          throw new Error('Fixture image intent replayed a non-intent step.');
         return {
-          originalExecutionRef: { executionId: objectId, stepId: objectId },
-          abandon: async () => {},
+          originalExecutionRef: {
+            executionId: admitted.ref.execution.executionId,
+            stepId: admitted.ref.stepId,
+          },
+          desiredCommitted: true,
+          abandon: (accepted) => abandonFixtureImageExecution(core, admitted.ref, accepted),
         };
       },
       async readSettledPreparedImage(id) {
@@ -269,63 +382,76 @@ export function preparationImagePeer(
     })
   );
   const modeled = createModeledNanoHostObjectExchange({ effect });
+  async function waitForImageObject(
+    input: Parameters<typeof objectExchange.waitForImageObject>[0]
+  ) {
+    const prior = await objectExchange.readImageObjectStatus(input.objectId, input.targetId);
+    if (prior?.want === 'run') {
+      const operation = prior.settlementMeta?.operation;
+      const artifactId = prior.settlementMeta?.authoredArtifactId;
+      if (
+        (operation !== 'image.acquire' && operation !== 'image.build') ||
+        typeof artifactId !== 'string'
+      )
+        throw new Error('Missing admission metadata.');
+      let result: Record<string, unknown>;
+      if (prior.lastStatus?.phase === 'attempting' && resumed) {
+        result = await resumed({
+          candidate: { artifactId },
+          operation,
+        });
+      } else {
+        const start = Date.now();
+        await report(prior.desiredRevision, {
+          id: input.objectId,
+          kind: 'image',
+          phase: 'attempting',
+          attempt: 1,
+          step: operation,
+          startedAtMs: start,
+          deadlineMs: start + 900000,
+        });
+        result = (await effect({ kind: operation })) as Record<string, unknown>;
+      }
+      await report(prior.desiredRevision, {
+        id: input.objectId,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result,
+      });
+    }
+    return objectExchange.waitForImageObject(input);
+  }
   const bound = {
     ...objectExchange,
     runStorageObject: modeled.runStorageObject.bind(modeled),
     async runImageObject(input: Parameters<typeof objectExchange.runImageObject>[0]) {
-      if (input.operation !== 'image.inspect') return objectExchange.runImageObject(input);
       // A Host reports after admission, never from inside the serialized Native mutation.
-      const { objectId: id, revision } = await objectExchange.admitImageObject(input);
-      const observed = await effect({ kind: 'image.inspect' });
-      await report(revision, {
-        id,
-        kind: 'image',
-        phase: 'succeeded',
-        attempt: 1,
-        result: observed as Record<string, unknown>,
-      });
-      return objectExchange.waitForImageObject({ objectId: id, signal: input.signal });
-    },
-
-    async waitForImageObject(input: Parameters<typeof objectExchange.waitForImageObject>[0]) {
-      const prior = await objectExchange.readImageObjectStatus(input.objectId, input.targetId);
-      if (prior?.want === 'run') {
-        const operation = prior.settlementMeta?.operation;
-        const artifactId = prior.settlementMeta?.authoredArtifactId;
-        if (
-          (operation !== 'image.acquire' && operation !== 'image.build') ||
-          typeof artifactId !== 'string'
-        )
-          throw new Error('Missing admission metadata.');
-        let result: Record<string, unknown>;
-        if (prior.lastStatus?.phase === 'attempting' && resumed) {
-          result = await resumed({
-            candidate: { artifactId },
-            operation,
-          });
-        } else {
-          const start = Date.now();
-          await report(prior.desiredRevision, {
-            id: input.objectId,
-            kind: 'image',
-            phase: 'attempting',
-            attempt: 1,
-            step: operation,
-            startedAtMs: start,
-            deadlineMs: start + 900000,
-          });
-          result = (await effect({ kind: operation })) as Record<string, unknown>;
-        }
-        await report(prior.desiredRevision, {
-          id: input.objectId,
+      const admitted = await objectExchange.admitImageObject(input);
+      if (admitted.alreadySettled) return { digest: admitted.alreadySettled.digest };
+      if (input.operation === 'image.inspect') {
+        const observed = await effect({ kind: 'image.inspect' });
+        await report(admitted.revision, {
+          id: admitted.objectId,
           kind: 'image',
           phase: 'succeeded',
           attempt: 1,
-          result,
+          result: observed as Record<string, unknown>,
+        });
+        return objectExchange.waitForImageObject({
+          objectId: admitted.objectId,
+          signal: input.signal,
         });
       }
-      return objectExchange.waitForImageObject(input);
+      return waitForImageObject({
+        targetId: admitted.targetId,
+        objectId: admitted.objectId,
+        requireDurableSettlement: Boolean(input.settlementMeta),
+        signal: input.signal,
+      });
     },
+    waitForImageObject,
   };
   return {
     objectExchange: bound,

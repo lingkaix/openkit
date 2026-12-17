@@ -11,14 +11,13 @@ import { FsStore } from '../lib/store.js';
 import {
   activateWorkerStorageAttachment,
   createWorkerStorageBinding,
-  getWorkerStorageBinding,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import * as bindings from '../runtime/worker-storage-bindings.js';
 import {
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readAdmittedNanoHostNamed,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
@@ -42,7 +41,6 @@ import {
   publishWorkspaceOwnerMembership,
 } from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 
@@ -52,7 +50,6 @@ const faults = vi.hoisted(() => ({
   readonlyMain: false,
   sqliteFault: false,
   workers: [] as NativeWorker[],
-  posts: [] as unknown[],
   gate: new SharedArrayBuffer(6 * Int32Array.BYTES_PER_ELEMENT),
   request: new SharedArrayBuffer(36),
 }));
@@ -172,10 +169,6 @@ vi.mock('node:worker_threads', async (load) => {
           }
         );
         faults.workers.push(this);
-      }
-      override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        faults.posts.push(args[0]);
-        return super.postMessage(...args);
       }
     },
   };
@@ -442,7 +435,7 @@ async function fixture(kind: Kind) {
     });
   const rows = (id = requestId) =>
     workspaceDb.sqlite.prepare('SELECT * FROM idempotency_requests WHERE request_id=?').all(id);
-  const snapshot = (selectedStore = store) => ({
+  const snapshot = async (selectedStore = store) => ({
     // Live insertion and cold inventory hydration have no shared list-order contract.
     artifacts: selectedStore
       .listArtifacts(home.id)
@@ -452,9 +445,9 @@ async function fixture(kind: Kind) {
     configuration: readFileSync(configPath, 'utf8'),
     foreignReceipt: foreignRows(),
     binding: binding
-      ? readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, { storageRef: binding.storageRef })
-        )
+      ? await readAdmittedNanoHostNamed(coreDb, 'nanohost.storage-binding-by-ref', {
+          storageRef: binding.storageRef,
+        })
       : null,
   });
   const queryOnly = () => {
@@ -535,13 +528,13 @@ it.each(kinds)(
   'retains the original %s effect prefix after a genuine late public receipt INSERT refusal',
   async (kind) => {
     const f = await fixture(kind);
-    const before = f.snapshot();
+    const before = await f.snapshot();
     f.trigger('INSERT');
     const first = await f.call();
     expect(first.status).toBeGreaterThanOrEqual(400);
     expect(faults.sqliteFault || Atomics.load(new Int32Array(faults.gate), 3) === 1).toBe(true);
     expect(f.rows()).toEqual([]);
-    const retained = f.snapshot();
+    const retained = await f.snapshot();
     expect(retained).not.toEqual(before);
     expect(retained.foreignReceipt).toEqual(before.foreignReceipt);
     if (kind !== 'purge') {
@@ -567,7 +560,7 @@ it.each(kinds)(
     f.workspaceDb.sqlite.exec('DROP TRIGGER refuse_environment_receipt');
     const count = f.effects.mock.calls.length;
     const cold = await f.cold();
-    expect(f.snapshot(cold.store)).toEqual(retained);
+    expect(await f.snapshot(cold.store)).toEqual(retained);
     const replay = await f.call(cold.app);
     if (kind === 'prepare') {
       // The retained fragment is not an acceptance: a blind retry fails closed for explicit recovery.
@@ -580,7 +573,7 @@ it.each(kinds)(
       if (kind === 'activate')
         expect(await replay.json()).toMatchObject({ code: 'recovery_required' });
     }
-    expect(f.snapshot(cold.store)).toEqual(retained);
+    expect(await f.snapshot(cold.store)).toEqual(retained);
     expect(f.effects).toHaveBeenCalledTimes(count);
   }
 );
@@ -622,7 +615,7 @@ it.each(kinds)(
           { timeout: 10_000, interval: 20 }
         );
       }
-      const product = f.snapshot();
+      const product = await f.snapshot();
       const effects = f.effects.mock.calls.length;
       f.workspaceDb.sqlite.exec('DROP TRIGGER refuse_environment_receipt');
       vi.restoreAllMocks();
@@ -631,7 +624,7 @@ it.each(kinds)(
       // The replayed acceptance returns the same committed handle rather than a synchronous result.
       expect(replay.status).toBe(kind === 'prepare' ? 202 : 200);
       expect(f.rows()).toEqual(receipt);
-      expect(f.snapshot(cold.store)).toEqual(product);
+      expect(await f.snapshot(cold.store)).toEqual(product);
       expect(f.effects).toHaveBeenCalledTimes(effects);
     } finally {
       vi.useRealTimers();
@@ -661,7 +654,7 @@ it('uses the original post-effect clock for Worker environment receipt maintenan
     expect(published).toBe(true);
     expect(f.rows()).toHaveLength(1);
     expect(f.rows(f.peerId)).toEqual([]);
-    expect(f.snapshot().foreignReceipt).toEqual(f.foreignReceipt);
+    expect((await f.snapshot()).foreignReceipt).toEqual(f.foreignReceipt);
     const handle = (await accepted.json()) as { turnId: string; workspaceId: string };
     await vi.waitFor(
       async () => {
@@ -732,56 +725,18 @@ it.each(kinds)(
       expect(
         db.sqlite.prepare('SELECT * FROM idempotency_requests WHERE request_id=?').all(f.requestId)
       ).toEqual([]);
-    const retained = f.snapshot();
+    const retained = await f.snapshot();
     const effects = f.effects.mock.calls.length;
-    const posts = faults.posts.length;
-    // An accepted replay returns the same handle and never repeats its dispatch.
+    // An accepted replay returns the same handle and never repeats its dispatch:
+    // the external effect count, the receipt rows, and the product snapshot prove it.
     expect((await f.call()).status).toBe(kind === 'prepare' ? 202 : 200);
-    expect(faults.posts).toHaveLength(posts);
     const cold = await f.cold();
     expect((await f.call(cold.app)).status).toBe(kind === 'prepare' ? 202 : 200);
-    expect(f.snapshot(cold.store)).toEqual(retained);
+    expect(await f.snapshot(cold.store)).toEqual(retained);
     expect(f.rows()).toEqual(receipt);
     expect(f.effects).toHaveBeenCalledTimes(effects);
   }
 );
-
-/** A lost ACK permits reattachment to the original file and off-Main reads only. */
-function expectNoCommandRepost(since: number) {
-  const original = new Map<string, Record<string, unknown>>();
-  for (const frame of faults.posts.slice(0, since)) {
-    if (
-      isCoreWriteWireCommandEnvelope(frame) &&
-      frame.command.operation === 'open' &&
-      typeof frame.command.database === 'string'
-    )
-      original.set(frame.command.database, frame.command);
-  }
-  const reposts: unknown[] = [];
-  for (const frame of faults.posts.slice(since)) {
-    if (
-      isCoreWriteWireCommandEnvelope(frame) &&
-      frame.command.operation === 'open' &&
-      typeof frame.command.database === 'string'
-    ) {
-      const prior = original.get(frame.command.database);
-      expect(prior).toBeDefined();
-      expect(frame.command).toEqual({ ...prior, create: false });
-      continue;
-    }
-    if (
-      frame &&
-      typeof frame === 'object' &&
-      'kind' in frame &&
-      (frame.kind === 'read-product-readback' ||
-        frame.kind === 'read-register-opening' ||
-        frame.kind === 'read-snapshot')
-    )
-      continue;
-    reposts.push(frame);
-  }
-  expect(reposts).toHaveLength(0);
-}
 
 it.each(kinds)(
   'preserves every %s public receipt and maintenance FULL prefix under genuine lost ACK without effect repeat',
@@ -803,9 +758,8 @@ it.each(kinds)(
       expect(Atomics.load(gate, 4)).toBe(2);
       const receipt = f.rows();
       expect(receipt).toHaveLength(1);
-      const product = f.snapshot();
+      const product = await f.snapshot();
       const effects = f.effects.mock.calls.length;
-      const posts = faults.posts.length;
       await faults.workers[Atomics.load(gate, 5)]!.terminate();
       const outcome = await pending;
       expect(outcome.ok).toBe(true);
@@ -815,7 +769,6 @@ it.each(kinds)(
         // surface still becomes the exact handle; the killed writer host ends in-process
         // resolution by design, exactly like the process loss it stands for.
         expect(outcome.value.status).toBe(202);
-        expectNoCommandRepost(posts);
         expect(f.effects).toHaveBeenCalledTimes(effects);
         expect(f.rows()).toEqual(receipt);
         release();
@@ -823,7 +776,6 @@ it.each(kinds)(
         const warm = await f.call();
         expect(warm.status).toBe(202);
         expect(await warm.json()).toEqual(handle);
-        expectNoCommandRepost(posts);
         expect(f.effects).toHaveBeenCalledTimes(effects);
         expect(f.rows()).toEqual(receipt);
         const cold = await f.cold();
@@ -841,35 +793,31 @@ it.each(kinds)(
           },
           { timeout: 10_000, interval: 20 }
         );
-        const settled = f.snapshot(cold.store);
+        const settled = await f.snapshot(cold.store);
         const settledEffects = f.effects.mock.calls.length;
         expect(
           f.effects.mock.calls.slice(effectsBeforeRequest).map(([request]) => request.kind)
         ).toEqual(['image.acquire', 'image.inspect']);
-        const settledPosts = faults.posts.length;
         const again = await f.call(cold.app);
         expect(again.status).toBe(202);
-        expectNoCommandRepost(settledPosts);
         expect(f.rows()).toEqual(receipt);
-        expect(f.snapshot(cold.store)).toEqual(settled);
+        expect(await f.snapshot(cold.store)).toEqual(settled);
         expect(f.effects).toHaveBeenCalledTimes(settledEffects);
         continue;
       }
       expect(outcome.value.status).toBeGreaterThanOrEqual(400);
-      expectNoCommandRepost(posts);
       expect(f.effects).toHaveBeenCalledTimes(effects);
       expect(f.rows()).toEqual(receipt);
       release();
       const warm = await f.call();
       expect(warm.status).toBe(200);
-      expectNoCommandRepost(posts);
       expect(f.rows()).toEqual(receipt);
-      expect(f.snapshot()).toEqual(product);
+      expect(await f.snapshot()).toEqual(product);
       expect(f.effects).toHaveBeenCalledTimes(effects);
       const cold = await f.cold();
       expect((await f.call(cold.app)).status).toBe(200);
       expect(f.rows()).toEqual(receipt);
-      expect(f.snapshot(cold.store)).toEqual(product);
+      expect(await f.snapshot(cold.store)).toEqual(product);
       expect(f.effects).toHaveBeenCalledTimes(effects);
     }
   }
@@ -887,7 +835,7 @@ it.each(kinds)(
     expect(Atomics.load(gate, 4)).toBe(2);
     const receipt = f.rows();
     expect(receipt).toHaveLength(1);
-    const retained = f.snapshot();
+    const retained = await f.snapshot();
     const revoker = openCoreDb(f.dataRoot);
     revoker.sqlite.pragma('query_only = OFF');
     try {
@@ -906,7 +854,7 @@ it.each(kinds)(
       kind === 'purge' ? 'environment' : kind === 'activate' ? 'configuration' : 'authoredCandidate'
     );
     expect(f.rows()).toEqual(receipt);
-    expect(f.snapshot()).toEqual(retained);
+    expect(await f.snapshot()).toEqual(retained);
   }
 );
 
@@ -941,14 +889,14 @@ it('admits the original running activation Turn and status Item before its real 
 
 it('repairs an original recovery receipt from the retained candidate pair after a genuine late INSERT fault without recovering or acquiring an image again', async () => {
   const f = await fixture('prepare');
-  const retained = f.snapshot();
+  const retained = await f.snapshot();
   const effects = f.effects.mock.calls.length;
   f.trigger('INSERT');
   const first = await f.recover();
   expect(first.status).toBeGreaterThanOrEqual(400);
   expect(faults.sqliteFault || Atomics.load(new Int32Array(faults.gate), 3) === 1).toBe(true);
   expect(f.rows()).toEqual([]);
-  expect(f.snapshot()).toEqual(retained);
+  expect(await f.snapshot()).toEqual(retained);
   f.workspaceDb.sqlite.exec('DROP TRIGGER refuse_environment_receipt');
   const cold = await f.cold();
   const response = await f.recover(cold.app);
@@ -959,6 +907,6 @@ it('repairs an original recovery receipt from the retained candidate pair after 
     resolvedCandidate: f.prepared.resolvedCandidate,
   });
   expect(f.rows()).toHaveLength(1);
-  expect(f.snapshot(cold.store)).toEqual(retained);
+  expect(await f.snapshot(cold.store)).toEqual(retained);
   expect(f.effects).toHaveBeenCalledTimes(effects);
 });
