@@ -1607,8 +1607,8 @@ function parseCandidateBody<T>(
   let value: unknown;
   try {
     value = JSON.parse(artifact.content.body);
-  } catch {
-    throw candidateConflict(`${label} candidate content is invalid.`);
+  } catch (cause) {
+    throw Object.assign(candidateConflict(`${label} candidate content is invalid.`), { cause });
   }
   const parsed = schema.safeParse(value);
   if (!parsed.success || JSON.stringify(parsed.data) !== artifact.content.body) {

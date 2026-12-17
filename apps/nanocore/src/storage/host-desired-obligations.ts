@@ -535,9 +535,12 @@ function findImageAcquireSteps(
     };
     try {
       invocation = JSON.parse(row.invocationJson) as typeof invocation;
-    } catch {
-      throw factRefusal(
-        `Core execution step (${row.executionId}/${row.stepId}) has corrupt invocation_json.`
+    } catch (cause) {
+      throw Object.assign(
+        factRefusal(
+          `Core execution step (${row.executionId}/${row.stepId}) has corrupt invocation_json.`
+        ),
+        { cause }
       );
     }
     if (

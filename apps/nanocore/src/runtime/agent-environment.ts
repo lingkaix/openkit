@@ -1217,9 +1217,10 @@ function workspaceInputSource(
   let current: ReturnType<NonNullable<typeof input.readRuntimeConfig>> | undefined;
   try {
     current = input.readRuntimeConfig?.();
-  } catch {
-    throw blockedWorkspaceSource(
-      `Current workspace source authority is unavailable. ${retrySource}`
+  } catch (cause) {
+    throw Object.assign(
+      blockedWorkspaceSource(`Current workspace source authority is unavailable. ${retrySource}`),
+      { cause }
     );
   }
   const currentCatalog = current?.workspaceDataSourceCatalogs?.find(

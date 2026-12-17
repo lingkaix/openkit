@@ -399,9 +399,12 @@ function* readVerifiedThreadWorkerContextTracesWithOwners(
       yield;
     }
     return traces;
-  } catch {
-    throw recoveryRequired(
-      `Worker Context Package verification failed: owner=worker-context-projection; check=${failedCheck}; stage=thread-material-read.`
+  } catch (cause) {
+    throw Object.assign(
+      recoveryRequired(
+        `Worker Context Package verification failed: owner=worker-context-projection; check=${failedCheck}; stage=thread-material-read.`
+      ),
+      { cause }
     );
   }
 }

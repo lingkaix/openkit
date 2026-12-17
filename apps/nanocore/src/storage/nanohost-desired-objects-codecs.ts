@@ -1674,10 +1674,13 @@ function decodeSettlementMetaJson(
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
-  } catch {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained desired object ${object.id} settlement_meta_json is not valid JSON.`
+  } catch (cause) {
+    throw Object.assign(
+      new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained desired object ${object.id} settlement_meta_json is not valid JSON.`
+      ),
+      { cause }
     );
   }
   if (!isPlainRecord(parsed)) {
@@ -2143,10 +2146,13 @@ export function parseStoredOutboxRow(
   let rawProj: unknown;
   try {
     rawProj = JSON.parse(row.projectionJson);
-  } catch {
-    throw new NanoHostDesiredObjectsRefusal(
-      'nanohost_object_protocol_fault',
-      `Retained handoff outbox row ${row.handoffId} projection_json is not valid JSON.`
+  } catch (cause) {
+    throw Object.assign(
+      new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Retained handoff outbox row ${row.handoffId} projection_json is not valid JSON.`
+      ),
+      { cause }
     );
   }
   if (!isPlainRecord(rawProj)) {

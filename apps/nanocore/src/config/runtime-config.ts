@@ -2039,9 +2039,10 @@ function loadWorkspaceConfigs(
     let result: ReturnType<typeof WorkspaceConfigSchema.safeParse>;
     try {
       result = readRetainedV1(parsed, (record) => WorkspaceConfigSchema.safeParse(record));
-    } catch {
+    } catch (cause) {
       throw new Error(
-        `Invalid workspace config ${configPath}: Unsupported retained record format.`
+        `Invalid workspace config ${configPath}: Unsupported retained record format.`,
+        { cause }
       );
     }
     if (!result.success) {

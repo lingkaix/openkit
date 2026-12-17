@@ -703,9 +703,12 @@ function verifySkillSnapshot(
     )
       throw new Error('Inventory mismatch.');
     return tree.entries;
-  } catch {
-    throw new CatalogIntegrityError(
-      `Skill snapshot integrity failed: ${version.entryId}/${version.digest}`
+  } catch (cause) {
+    throw Object.assign(
+      new CatalogIntegrityError(
+        `Skill snapshot integrity failed: ${version.entryId}/${version.digest}`
+      ),
+      { cause }
     );
   }
 }
@@ -1647,8 +1650,11 @@ function parsePluginPackage(packageEntries: readonly OpenKitTreeEntry[]): {
     let value: unknown;
     try {
       value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.content));
-    } catch {
-      throw new CatalogInputError(`Agent Plugin ${path} must contain valid UTF-8 JSON.`);
+    } catch (cause) {
+      throw Object.assign(
+        new CatalogInputError(`Agent Plugin ${path} must contain valid UTF-8 JSON.`),
+        { cause }
+      );
     }
     if (value === null || typeof value !== 'object' || Array.isArray(value))
       throw new CatalogInputError(`Agent Plugin ${path} must contain an object.`);

@@ -112,8 +112,8 @@ export function listExportableLightAppFamilies(
     let appDb: AppDb;
     try {
       appDb = openExistingAppDb(dataRoot, workspaceId, appId);
-    } catch {
-      throw new Error(`Unresolved Light App authority cannot be exported: ${appId}`);
+    } catch (cause) {
+      throw new Error(`Unresolved Light App authority cannot be exported: ${appId}`, { cause });
     }
     try {
       const metadata = appDb.sqlite

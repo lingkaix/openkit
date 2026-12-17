@@ -1655,8 +1655,8 @@ export function checkControlItemAppend(
       throw new ControlItemAppendError(`Item immutable identity cannot change: ${item.id}`);
     try {
       assertImmutableItemAttribution(previous, item);
-    } catch {
-      throw new ControlItemAppendError(`Item attribution cannot change: ${item.id}.`);
+    } catch (cause) {
+      throw new ControlItemAppendError(`Item attribution cannot change: ${item.id}.`, { cause });
     }
   }
   return false;
