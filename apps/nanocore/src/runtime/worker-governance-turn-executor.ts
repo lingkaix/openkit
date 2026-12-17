@@ -4642,7 +4642,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         } catch {
           // The tracked close reports its failure to the writer's reader drain.
         }
-        throw classificationError;
+        throw new AggregateError(
+          [error, classificationError],
+          'Core Worker failure close is held.',
+          { cause: error }
+        );
       }
       if (hold || error instanceof NanoHostSubmissionHeld) {
         workspaceDb?.sqlite.close();
