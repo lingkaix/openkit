@@ -7,6 +7,7 @@ import { type AssistantHandoff, AssistantHandoffSchema } from '@openkit/protocol
 import { z } from 'zod';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { createAssistantGenerativeTools } from '../generative-ui/internal-tools.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
@@ -119,6 +120,11 @@ export function createAssistantTools(input: {
           input.assertCurrent();
           return observe(result);
         } catch (error) {
+          try {
+            logRedactedErrorCause('replaced_error', error);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           if (context.signal.aborted) throw context.signal.reason;
           return observe(
             {

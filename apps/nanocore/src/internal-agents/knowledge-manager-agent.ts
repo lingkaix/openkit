@@ -528,7 +528,9 @@ async function executeKnowledgeManagerAgent(
         (interruptSignal.reason as TurnCommandRuntimeContext | undefined)?.command ?? undefined
       );
     }
-    throw timeout ? Object.assign(new Error(timeout.message), { code: timeout.code }) : error;
+    throw timeout
+      ? Object.assign(new Error(timeout.message), { code: timeout.code, cause: error })
+      : error;
   }
 }
 

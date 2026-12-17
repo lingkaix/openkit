@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isRecord } from '@openkit/protocol';
 import { Ajv2020 } from 'ajv/dist/2020.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
-
 import { redactInternalAgentText } from './redaction.js';
 
 /** JSON Schema supplied to a model-visible internal Tool. */
@@ -317,6 +317,11 @@ export async function runInternalAgentLoop(
             isError: result.isError === true,
           });
         } catch (error) {
+          try {
+            logRedactedErrorCause('replaced_error', error);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           const toolCancelled = exitForCancellation();
           if (toolCancelled) return toolCancelled;
           try {

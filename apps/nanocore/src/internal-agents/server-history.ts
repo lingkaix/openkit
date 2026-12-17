@@ -1,6 +1,7 @@
 import { AssistantHistoryReadSchema } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
 import { z } from 'zod';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type { FsStore } from '../lib/store.js';
 import type { AgentTool } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
@@ -85,7 +86,12 @@ export function createServerRunHistory(input: {
             },
           ],
         };
-      } catch {
+      } catch (cause) {
+        try {
+          logRedactedErrorCause('replaced_error', cause);
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         return {
           isError: true,
           content: [{ type: 'text', text: 'The current-run history range is unavailable.' }],
