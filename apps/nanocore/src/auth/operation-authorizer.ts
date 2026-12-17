@@ -1155,8 +1155,8 @@ export function requireThreadAudience(
       ).effect !== 'allow'
     )
       throw new Error('Thread access denied.');
-  } catch {
-    throw new OperationError('not_found', 'Thread not found.', 404);
+  } catch (cause) {
+    throw new OperationError('not_found', 'Thread not found.', 404, { cause });
   }
 }
 

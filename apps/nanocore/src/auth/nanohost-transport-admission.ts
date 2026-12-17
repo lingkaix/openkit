@@ -4,6 +4,7 @@ import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 
 import type { Context, Hono } from 'hono';
 import { asApiError, asInvalidRequestError } from '../api-errors.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   NanoHostRuntimeTargetRecord,
@@ -18,7 +19,6 @@ import {
   freezeTransportAdmission,
   projectOutcomeForRoute,
 } from '../storage/core-write-ports.js';
-
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
@@ -558,7 +558,12 @@ export function registerNanoHostTransportAdmissionRoutes({
     let body: unknown;
     try {
       body = await c.req.json();
-    } catch {
+    } catch (cause) {
+      try {
+        logRedactedErrorCause('replaced_error', cause);
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return asInvalidRequestError(
         new Error('Invalid JSON body.'),
         'nanohost_transport_admission_invalid_request'

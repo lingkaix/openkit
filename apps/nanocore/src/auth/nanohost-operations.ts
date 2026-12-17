@@ -468,7 +468,7 @@ export function createNanoHostOperationImplementations({
         });
       } catch (error) {
         rethrowNanoHostOperationError(error);
-        return failure('NanoHost enrollment failed.', 'nanohost_enroll_failed', 400);
+        return failure('NanoHost enrollment failed.', 'nanohost_enroll_failed', 400, error);
       }
     },
 
@@ -541,7 +541,8 @@ export function createNanoHostOperationImplementations({
         return failure(
           'NanoHost transport token issuance failed.',
           'nanohost_transport_issue_failed',
-          400
+          400,
+          error
         );
       }
     },
@@ -640,7 +641,8 @@ export function createNanoHostOperationImplementations({
         return failure(
           'NanoHost transport token rotation failed.',
           'nanohost_transport_rotate_failed',
-          400
+          400,
+          error
         );
       }
     },
@@ -761,8 +763,8 @@ export function createNanoHostOperationImplementations({
 }
 
 /** Throws the same owned failure without an HTTP response or a transport dependency. */
-function failure(message: string, code: string, status: number): never {
-  throw new OperationError(code, message, status);
+function failure(message: string, code: string, status: number, cause?: unknown): never {
+  throw new OperationError(code, message, status, cause === undefined ? {} : { cause });
 }
 
 function unavailableNanoHostTransportStorage(): never {
