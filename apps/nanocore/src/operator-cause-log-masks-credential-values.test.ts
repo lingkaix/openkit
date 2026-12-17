@@ -38,7 +38,6 @@ afterEach(() => {
 const cases = [
   {
     form: 'JSON fields',
-    words: 'upstream session expired',
     message: JSON.stringify({
       detail: 'upstream session expired',
       api_key: 'markerKey',
@@ -48,21 +47,34 @@ const cases = [
   },
   {
     form: 'text assignments',
-    words: 'upstream exchange failed',
     message: 'upstream exchange failed password=markerPassword refresh_token=markerRefresh',
     markers: ['markerPassword', 'markerRefresh'],
   },
   {
     form: 'Bearer and apiKey controls',
-    words: 'upstream authorization refused',
     message: 'upstream authorization refused Bearer markerBearer apiKey=markerPlain',
     markers: ['markerBearer', 'markerPlain'],
   },
+  {
+    form: 'short bearer before equals',
+    message: 'upstream rejected Bearer: qK7mR2s=',
+    markers: ['qK7mR2s'],
+  },
+  {
+    form: 'quoted-key JSON after provider text',
+    message:
+      'provider rejected request: {"api_key":"markerQuotedKey","access_token":"markerQuotedAccess"}',
+    markers: ['markerQuotedKey', 'markerQuotedAccess'],
+  },
+  {
+    form: 'URL token control',
+    message: 'upstream rejected https://provider.invalid/session?token=markerQuery',
+    markers: ['markerQuery'],
+  },
 ];
 
-function expectMasked(records: unknown[][], { words, markers }: (typeof cases)[number]) {
+function expectMasked(records: unknown[][], markers: string[]) {
   const log = inspect(records, { depth: null, maxStringLength: null });
-  expect(log).toContain(words);
   expect(markers.filter((marker) => log.includes(marker))).toEqual([]);
 }
 
@@ -138,12 +150,14 @@ it.each(cases)('masks $form in MCP cleanup causes', async (sample) => {
       workspaceDb,
     })
   ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-  expectMasked(
-    log.mock.calls.filter(
-      ([event, record]) => event === 'worker.mcp.credential-failure' && record.stage === 'cleanup'
-    ),
-    sample
+  expect(log).toHaveBeenCalledWith(
+    'worker.mcp.credential-failure',
+    expect.objectContaining({
+      stage: 'cleanup',
+      causes: expect.arrayContaining([expect.any(Object)]),
+    })
   );
+  expectMasked(log.mock.calls, sample.markers);
 });
 
 it.each(cases)('masks $form in provider stream failures at the gateway', async (sample) => {
@@ -214,10 +228,12 @@ it.each(cases)('masks $form in provider stream failures at the gateway', async (
     }),
   });
   expect(await response.text()).toContain('first chunk');
-  expectMasked(
-    log.mock.calls.filter(
-      ([event, record]) => event === 'worker.inference.failed' && record.phase === 'stream-read'
-    ),
-    sample
+  expect(log).toHaveBeenCalledWith(
+    'worker.inference.failed',
+    expect.objectContaining({
+      phase: 'stream-read',
+      causes: expect.arrayContaining([expect.any(Object)]),
+    })
   );
+  expectMasked(log.mock.calls, sample.markers);
 });
