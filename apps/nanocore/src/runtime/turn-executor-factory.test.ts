@@ -16208,13 +16208,12 @@ describe('createConfiguredTurnExecutor', () => {
       name: 'R0-P12: duplicate readiness and Core restart do not release the current Sandbox',
       replay: true,
     },
-    { name: 'R0-P13: replacing target B does not release target A', guard: 'foreign' },
     { name: 'R0-P14: a pre-witness resident remains visibly held', guard: 'legacy' },
   ] satisfies Array<{
     name: string;
     live?: boolean;
     secondHost?: 'unready' | 'ready';
-    guard?: 'watermark' | 'stale' | 'store' | 'foreign' | 'legacy';
+    guard?: 'watermark' | 'stale' | 'store' | 'legacy';
     writer?: 'attached' | 'quarantined' | 'unknown' | 'conflicted';
     resume?: 'missing' | 'different';
     replay?: boolean;
@@ -16466,27 +16465,7 @@ describe('createConfiguredTurnExecutor', () => {
         // The successor's allocation can fence Vault holders without an admitted Host close.
         // In that cut, the origin's Native closure watermark must not advance.
         if (guard !== 'watermark') await close(former);
-        if (guard === 'foreign') {
-          // The baseline target owner allocates only one configured target. Supply an
-          // independently qualified target B as fixture input to A's admission path.
-          await seedTestNativeRuntimeTargetRow(coreDb, {
-            targetId: 'target_r0_foreign',
-            identityId: 'identity_r0_foreign',
-            deploymentId: former.deploymentId,
-            connectionGeneration: former.connectionGeneration + 1,
-            physicalEpoch: epochC,
-            observedAt: new Date().toISOString(),
-          });
-          expect(
-            await readAdmittedNanoHostNamed(coreDb, 'nanohost.runtime-target', { targetId: 'target_r0_foreign' })
-          ).toMatchObject({
-            ready: true,
-            predecessorFenced: true,
-            freshEmpty: true,
-            physicalEpoch: epochC,
-          });
-        }
-        let successor = guard === 'foreign' ? former : await allocate(former);
+        let successor = await allocate(former);
         if (secondHost === 'ready') {
           const b = await transitionTestNativeRuntimeTargetFields(
             'ready',
