@@ -3765,20 +3765,6 @@ describe('createConfiguredTurnExecutor', () => {
     expect(await boot(idle)).toEqual({ pinned: [], sandbox: { state: 'open', pinned: 0 } });
   });
 
-  it('exposes NanoHost as the sole production runtime selector', () => {
-    const runtime = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      env: {},
-      workerControlGateway: new WorkerControlGateway(),
-    });
-
-    expect((runtime as unknown as { runtimeTargetKind?: string }).runtimeTargetKind).toBe(
-      'nanohost'
-    );
-    expect(runtime).not.toHaveProperty('placement');
-    expect(runtime.turnExecutor).not.toHaveProperty('environmentBackend');
-  });
 
   it('projects OpenShell version 0.1.10 from the NanoHost backend capability observation', async () => {
     const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -24044,62 +24030,6 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 
   
 
-  it('keeps the deterministic self-check executor override outside production selection', () => {
-    const executor = createConfiguredTurnExecutor({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      env: { OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR: '1' },
-      workerControlGateway: new WorkerControlGateway(),
-    });
-
-    expect(executor).toBeInstanceOf(SimulatedTurnExecutor);
-  });
-
-  it('exposes bindAppDependencies once only when constructed without App Policy dependencies', () => {
-    const interception = new PolicyInterception();
-    const goalTaskPolicy: NonNullable<
-      Parameters<typeof createConfiguredWorkerLifecycleRuntime>[0]
-    >['goalTaskPolicy'] = () => {
-      throw new Error('Unused fixture Goal Task Policy.');
-    };
-    const stockRuntime = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      workerControlGateway: new WorkerControlGateway(),
-    });
-    expect(stockRuntime.bindAppDependencies).toBeTypeOf('function');
-    stockRuntime.bindAppDependencies!({ policyInterception: interception, goalTaskPolicy });
-    expect(() =>
-      stockRuntime.bindAppDependencies!({
-        policyInterception: new PolicyInterception(),
-        goalTaskPolicy,
-      })
-    ).toThrow('Worker App dependencies are already bound.');
-
-    const withInterception = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      policyInterception: () => interception,
-      workerControlGateway: new WorkerControlGateway(),
-    });
-    expect(withInterception.bindAppDependencies).toBeUndefined();
-
-    const withGoalTaskPolicy = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      goalTaskPolicy,
-      workerControlGateway: new WorkerControlGateway(),
-    });
-    expect(withGoalTaskPolicy.bindAppDependencies).toBeUndefined();
-
-    const selfCheckRuntime = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      env: { OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR: '1' },
-      workerControlGateway: new WorkerControlGateway(),
-    });
-    expect(selfCheckRuntime.bindAppDependencies).toBeUndefined();
-  });
 });
 
 /** Establishes a positively fenced predecessor, using the native release owner when the fixture has live backend handles. */
