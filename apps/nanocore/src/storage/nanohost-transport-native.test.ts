@@ -2046,7 +2046,8 @@ type DisconnectedAllocation = Awaited<
 
 /** Holds delivery of the original committed allocation and its next successful Native close ACK. */
 async function disconnectedAllocation(
-  observeAllocation?: (allocation: DisconnectedAllocation) => Promise<DisconnectedAllocation>
+  observeAllocation?: (allocation: DisconnectedAllocation) => Promise<DisconnectedAllocation>,
+  beforeAdmit?: (f: Fixture) => void
 ) {
   const f = await fixture({ useLayoutDeployment: true });
   const issued = await issue(f);
@@ -2067,6 +2068,7 @@ async function disconnectedAllocation(
       physicalConnection: connection,
       transportRevision: String(transportRevision),
     });
+  beforeAdmit?.(f);
   const admission = await held(f, admit);
   expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)?.connectionGeneration).toBe(1);
   (physical as ClientHttp2Session).destroy();
@@ -2160,11 +2162,46 @@ it('joins an allocated admission whose physical close acknowledges before native
 it('refuses new, borrowed and repeated transport closes during shutdown', async () => {
   const opened = Promise.withResolvers<DisconnectedAllocation>();
   const returnToProducer = Promise.withResolvers<void>();
-  const original = await disconnectedAllocation(async (allocation) => {
-    opened.resolve(allocation);
-    await returnToProducer.promise;
-    return allocation;
-  });
+  const releaseCaller = Promise.withResolvers<void>();
+  const repeated =
+    Promise.withResolvers<
+      Awaited<ReturnType<NonNullable<AdmittedNanoHostTransportStorage['v2']>['submitTargetClose']>>
+    >();
+  const original = await disconnectedAllocation(
+    async (allocation) => {
+      opened.resolve(allocation);
+      await returnToProducer.promise;
+      return allocation;
+    },
+    (f) => {
+      const storage = f.storage.value;
+      const v2 = storage.v2;
+      expect(v2, 'owner v2').toBeDefined();
+      if (!v2) return;
+      const submitClose = v2.submitTargetClose.bind(v2);
+      let resumed = false;
+      (storage as { v2?: typeof v2 }).v2 = {
+        ...v2,
+        submitTargetClose: async (input) => {
+          const outcome = await submitClose(input);
+          if (outcome.ok && !resumed) {
+            resumed = true;
+            // The close is published. This accepted producer is still draining, so the same
+            // occurrence is decided here rather than by the caller's wait.
+            try {
+              repeated.resolve(
+                await submitClose({ ...input, deadline: deadlineFromTimeoutMs(5_000) })
+              );
+            } catch (error) {
+              repeated.reject(error);
+            }
+            await releaseCaller.promise;
+          }
+          return outcome;
+        },
+      };
+    }
+  );
   const { writer, f, admission, commands, releaseAllocation, waitForClose, admit } = original;
   const fresh = await f.physical();
   const runOtherProducer = Promise.withResolvers<void>();
@@ -2203,40 +2240,42 @@ it('refuses new, borrowed and repeated transport closes during shutdown', async 
     await waitForClose();
     const closes = commands().filter(isClosePost);
     expect(closes).toHaveLength(1);
-    const v2 = f.storage.value.v2;
-    expect(v2).toBeDefined();
-    if (!v2) return;
-    const repeat = await v2.submitTargetClose({
-      targetId: identityId,
-      expectedTenure: null,
-      deadline: deadlineFromTimeoutMs(5_000),
-      closeIdentity: {
-        entry: 'close-disconnected',
-        originalOccurrenceKey: closes[0]!.originalKey.key,
-        closedGeneration: 1,
-        observedAuthorityGeneration: null,
-      },
-    });
-    if (repeat.ok) expect(repeat.writeDisposition).toBe('exact-replay');
-    else {
-      expect(repeat.outcome.outcomeClass).toBe('refused');
-      expect(repeat.outcome.productWritten).toBe(false);
+    const occurrence = closes[0]!.originalKey.key;
+    const digest = closes[0]!.inputDigest;
+    release(f.gate);
+    const repeat = await within(repeated.promise);
+    if (repeat === 'waiting') {
+      expect(repeat).not.toBe('waiting');
+      return;
+    }
+    expect(repeat.ok, repeat.ok ? 'exact replay' : JSON.stringify(repeat.outcome)).toBe(true);
+    if (!repeat.ok) return;
+    expect(repeat.writeDisposition).toBe('exact-replay');
+    expect(repeat.ack.exactReplay).toBe(true);
+    expect(repeat.ack.productWritten).toBe(false);
+    for (const post of commands().filter(isClosePost)) {
+      expect(post.originalKey.key).toBe(occurrence);
+      expect(post.inputDigest).toBe(digest);
     }
     expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toMatchObject({
       connectionGeneration: 1,
       ready: false,
       predecessorFenced: true,
     });
-    release(f.gate);
+    releaseCaller.resolve();
     await expect(admission.result).resolves.toEqual({
       ok: true,
       value: { ok: false, reason: 'rejected' },
     });
     await shutdown;
-    expect(commands().filter(isClosePost)).toHaveLength(1);
+    for (const post of commands().filter(isClosePost)) {
+      expect(post.originalKey.key).toBe(occurrence);
+      expect(post.inputDigest).toBe(digest);
+    }
   } finally {
     runOtherProducer.resolve();
     returnToProducer.resolve();
+    releaseCaller.resolve();
   }
 });
 
