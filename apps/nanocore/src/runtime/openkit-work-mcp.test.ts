@@ -17,6 +17,7 @@ import { prepareMaterialSourceInput } from '../context/material-source-files.js'
 import { prepareTurnFileSourceInputs } from '../context/turn-source-files.js';
 import * as visionProcessor from '../context/vision-view.js';
 import * as packageOwner from '../context/worker-context-package.js';
+import * as contextProjection from '../context/worker-context-projection.js';
 import { FsStore } from '../lib/store.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -278,6 +279,7 @@ it('keeps current Work admission body work flat as irrelevant Item history grows
   const samples: { bodies: number; inlineBodies: number; fileBodies: number }[] = [];
   for (const count of [1, 16]) {
     const fixture = await submissionFixture();
+    recordCurrentWorkAdmission(fixture);
     const items = [];
     const fileIds = new Set<string>();
     // Small Items stay ordinary inline history; only explicit oversize specimens exercise the
@@ -1090,6 +1092,31 @@ it('dispatches bounded source reads and refuses a path outside the accepted Turn
   expect(fixture.counts()).toEqual({ artifacts: 0, references: 0, reviews: 0, receipts: 0 });
 });
 
+/** The current Work tools admit only a Turn that still has its scheduler lineage. */
+function recordCurrentWorkAdmission(fixture: Awaited<ReturnType<typeof submissionFixture>>) {
+  const { scope } = fixture.environmentPackage;
+  const entry = createSchedulerAdmissionEntry(fixture.coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue_source_read',
+    requestId: scope.requestId,
+    triggerActor: scope.triggerActor,
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    turnId: scope.turnId,
+    inputRef: schedulerFixtureInput(scope.workspaceId, scope.turnId, 'Read source'),
+    requestedAgentId: fixture.environmentPackage.agent.agentId,
+  });
+  recordTestExecutionAttempt(fixture.coreDb, {
+    entry,
+    attemptId: allocateEntityId('attempt'),
+    launchId: scope.launchId,
+    inputRef: fixture.environmentPackage.snapshotId,
+    bindingRef: 'binding_source_read',
+    sessionCompatibilityKey: 'fixture-compatibility',
+    now: () => new Date().toISOString(),
+  });
+}
+
 /** Captures an actual Artifact, processes and publishes its real snapshot bytes, and supplies only S39's independently verified trace result. Current scheduler, actor, source and receiving-audience checks stay real. */
 async function sourceToolFixture(
   bytes: Buffer,
@@ -1196,26 +1223,7 @@ async function sourceToolFixture(
   });
   const source = files.sourceFiles![0]!;
   const { scope } = fixture.environmentPackage;
-  const entry = createSchedulerAdmissionEntry(fixture.coreDb, {
-    backendId: 'nanohost',
-    queueEntryId: 'queue_source_read',
-    requestId: scope.requestId,
-    triggerActor: scope.triggerActor,
-    workspaceId: scope.workspaceId,
-    threadId: scope.threadId,
-    turnId: scope.turnId,
-    inputRef: schedulerFixtureInput(scope.workspaceId, scope.turnId, 'Read source'),
-    requestedAgentId: fixture.environmentPackage.agent.agentId,
-  });
-  recordTestExecutionAttempt(fixture.coreDb, {
-    entry,
-    attemptId: allocateEntityId('attempt'),
-    launchId: scope.launchId,
-    inputRef: fixture.environmentPackage.snapshotId,
-    bindingRef: 'binding_source_read',
-    sessionCompatibilityKey: 'fixture-compatibility',
-    now: () => new Date().toISOString(),
-  });
+  recordCurrentWorkAdmission(fixture);
   const trace = {
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
@@ -1225,7 +1233,9 @@ async function sourceToolFixture(
     sourceFiles: [source],
     knowledgeSelections: files.knowledgeSelections,
   } as packageOwner.WorkerContextPackageTrace;
-  const proof = vi.spyOn(packageOwner, 'readWorkerContextPackageTrace').mockReturnValue(trace);
+  const proof = vi
+    .spyOn(contextProjection, 'readCurrentWorkerContextTrace')
+    .mockResolvedValue(trace);
   onTestFinished(() => proof.mockRestore());
   return {
     ...fixture,
@@ -1576,7 +1586,7 @@ it('reads the exact immutable Material revision after a later canonical save', a
     },
     assertCurrent() {},
   });
-  f.proof.mockReturnValue({
+  f.proof.mockResolvedValue({
     ...f.trace,
     sourceFiles: [
       packageOwner.WorkerContextPackageManifestSchema.shape.sourceFiles
@@ -1628,7 +1638,7 @@ it('reads the selected canonical Turn input ordinal when an unrelated original i
       assertCurrent() {},
     })
   )[0]!;
-  f.proof.mockReturnValue({
+  f.proof.mockResolvedValue({
     ...f.trace,
     sourceFiles: [
       packageOwner.WorkerContextPackageManifestSchema.shape.sourceFiles
