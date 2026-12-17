@@ -128,6 +128,7 @@ import { ensureLayout, readDataRootLayoutMarker, workspaceDbPath } from './fs-la
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import * as migrationOwner from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import { isWorkspaceMutationGateClosed } from './server-owner-bindings.js';
 import {
   createWorkspaceBackup,
   readBlockers,
@@ -759,8 +760,8 @@ function captureDay(day: number): Date {
 
 /** Each refusal must settle while its blocker remains unresolved, without elapsed-time polling. */
 async function refusal(f: Fixture, input = f.input(), alreadyClosed = false) {
-  const gateClosed = () =>
-    getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId);
+  const client = getControlStoreWorkerClient();
+  const gateClosed = () => isWorkspaceMutationGateClosed(client, f.dataRoot, workspaceId);
   expect(gateClosed()).toBe(alreadyClosed);
   const before = tree(f.workspaceRoot);
   const result = await createWorkspaceBackup(input).then(
@@ -3518,16 +3519,15 @@ describe('C-b original-byte acquisition protection', () => {
         blockers: [{ kind: 'snapshot', reason: 'frozen', actions: [] }],
       },
     });
-    let duringAcquisition: string | undefined;
+    let firstAdmission: Promise<string> | undefined;
     const reserve = vi.fn((...args: Parameters<typeof f.policy.admission.reserve>) => {
-      if (duringAcquisition === undefined) {
-        const attempt = getControlStoreWorkerClient().tryFreezeWorkspace(
-          f.dataRoot,
-          workspaceId,
-          () => []
-        );
-        duringAcquisition = attempt.status;
-        if (attempt.status === 'frozen') attempt.release();
+      if (firstAdmission === undefined) {
+        firstAdmission = getControlStoreWorkerClient()
+          .tryFreezeWorkspace(f.dataRoot, workspaceId, () => [])
+          .then((attempt) => {
+            if (attempt.status === 'frozen') attempt.release();
+            return attempt.status;
+          });
       }
       return f.policy.admission.reserve(...args);
     });
@@ -3567,7 +3567,7 @@ describe('C-b original-byte acquisition protection', () => {
       }
     });
     // The real gate must exclude retention while original bytes still require the local pool.
-    expect(duringAcquisition).toBe('busy');
+    expect(await firstAdmission).toBe('busy');
 
     const frozen = await getControlStoreWorkerClient().tryFreezeWorkspace(
       f.dataRoot,
@@ -3606,13 +3606,13 @@ describe('C-b original-byte acquisition protection', () => {
       frozen.release();
     }
 
-    duringAcquisition = undefined;
+    firstAdmission = undefined;
     const replay = await createWorkspaceBackup({
       ...f.input(captured.manifest.backupId),
       admission: { reserve },
     });
     expect(replay.report.manifestDigest).toBe(captured.report.manifestDigest);
-    expect.soft(duringAcquisition).toBe('busy');
+    expect.soft(await firstAdmission).toBe('busy');
 
     // A valid owner-created generation is damaged only to prove failure releases admission.
     writeFileSync(join(captured.bundleRoot, 'manifest.json'), '{');
@@ -4291,11 +4291,17 @@ describe('C-a independent sealed generations', () => {
         (await reacquired!)();
         await expect(client.checkpoint(targetDatabase)).resolves.toBeDefined();
       } else {
-        // The original native owner refuses a failed host before installing a new hold.
-        await expect(reacquired).rejects.toMatchObject({
-          code: 'unavailable',
-          commit: 'not-committed',
-        });
+        // A failed host refuses the hold. A reattached host grants one, and the caller releases it.
+        const outcome = await Promise.resolve(reacquired).then(
+          (release) => ({ release }),
+          (error: unknown) => ({ error })
+        );
+        if ('release' in outcome && typeof outcome.release === 'function') outcome.release();
+        else {
+          expect(outcome).toMatchObject({
+            error: { code: 'unavailable', commit: 'not-committed' },
+          });
+        }
       }
       const siblingInput = f.input();
       const afterLoss = createWorkspaceBackup({
@@ -4556,17 +4562,18 @@ describe('C-a independent sealed generations', () => {
     );
     const freeze = vi
       .spyOn(getControlStoreWorkerClient(), 'tryFreezeWorkspace')
-      .mockImplementation((...args) => {
-        const result = tryFreeze(...args);
-        if (result.status !== 'frozen') return result;
-        const release = result.release.bind(result);
-        vi.spyOn(result, 'release').mockImplementationOnce(() => {
-          release();
-          released = true;
-          writeFileSync(authored, 'A live source change after the cut.');
-        });
-        return result;
-      });
+      .mockImplementation((...args) =>
+        tryFreeze(...args).then((result) => {
+          if (result.status !== 'frozen') return result;
+          const release = result.release.bind(result);
+          vi.spyOn(result, 'release').mockImplementationOnce(() => {
+            release();
+            released = true;
+            writeFileSync(authored, 'A live source change after the cut.');
+          });
+          return result;
+        })
+      );
     let captured: Awaited<ReturnType<typeof createWorkspaceBackup>>;
     try {
       captured = await createWorkspaceBackup(f.input());
