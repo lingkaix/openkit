@@ -879,10 +879,10 @@ function requireOperationAuthority(
 ): void {
   try {
     requireCurrentDeploymentAdmin(coreDb, context.actor);
-  } catch {
-    throw new WorkerEnvironmentOperationError(
-      'workspace_access_denied',
-      'Workspace access denied.'
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError('workspace_access_denied', 'Workspace access denied.'),
+      { cause }
     );
   }
   if (

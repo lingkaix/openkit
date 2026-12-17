@@ -580,10 +580,10 @@ function requireSourceThread(store: FsStore, workspaceId: string, threadId: stri
   try {
     if (workspaceIdForOwner(store.getThread(workspaceId, threadId).owner) !== workspaceId)
       throw new Error();
-  } catch {
-    throw new WorkerEnvironmentOperationError(
-      'workspace_access_denied',
-      'Workspace access denied.'
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError('workspace_access_denied', 'Workspace access denied.'),
+      { cause }
     );
   }
 }
@@ -649,10 +649,13 @@ function prepareAgentConfigurationUpdate(
   let read: ReturnType<ConfigFiles['readFile']>;
   try {
     read = configFiles.readFile(configuration.fileId);
-  } catch {
-    throw new WorkerEnvironmentOperationError(
-      'revision_conflict',
-      'Agent configuration revision changed before activation.'
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError(
+        'revision_conflict',
+        'Agent configuration revision changed before activation.'
+      ),
+      { cause }
     );
   }
   if (
@@ -685,10 +688,13 @@ function prepareAgentConfigurationUpdate(
         formattingOptions: { eol: '\n', insertSpaces: true, tabSize: 2 },
       })
     );
-  } catch {
-    throw new WorkerEnvironmentOperationError(
-      'invalid_request',
-      'Agent configuration cannot accept the resolved image digest.'
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError(
+        'invalid_request',
+        'Agent configuration cannot accept the resolved image digest.'
+      ),
+      { cause }
     );
   }
   const updated = parseAgentConfiguration(content, target);
@@ -872,8 +878,8 @@ function readActivationResult(
   let artifact: ReturnType<FsStore['getArtifact']>;
   try {
     artifact = store.getArtifact(home.workspaceId, artifactId);
-  } catch {
-    throw recoveryRequired('Activation result Artifact is unavailable.');
+  } catch (cause) {
+    throw Object.assign(recoveryRequired('Activation result Artifact is unavailable.'), { cause });
   }
   if (
     artifact.version !== 1 ||
@@ -904,8 +910,8 @@ function readActivationResult(
   let value: unknown;
   try {
     value = JSON.parse(artifact.content.body);
-  } catch {
-    throw recoveryRequired('Activation result Artifact is invalid.');
+  } catch (cause) {
+    throw Object.assign(recoveryRequired('Activation result Artifact is invalid.'), { cause });
   }
   const parsed = ActivateWorkerEnvironmentResponseSchema.safeParse(value);
   if (

@@ -283,10 +283,10 @@ export function createWorkerEnvironmentPreparation(
       ) {
         throw new Error();
       }
-    } catch {
-      throw new WorkerEnvironmentOperationError(
-        'not_found',
-        'Preparation candidate was not found.'
+    } catch (cause) {
+      throw Object.assign(
+        new WorkerEnvironmentOperationError('not_found', 'Preparation candidate was not found.'),
+        { cause }
       );
     }
   };
@@ -1447,8 +1447,11 @@ function requireAdministrationThread(store: FsStore, workspaceId: string, thread
     const workspace = store.getWorkspace(workspaceId);
     const thread = store.getThread(workspaceId, threadId);
     if (workspace.kind !== 'personal' || thread.entryPath !== 'administration') throw new Error();
-  } catch {
-    throw new WorkerEnvironmentOperationError('not_found', 'Administration Thread was not found.');
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError('not_found', 'Administration Thread was not found.'),
+      { cause }
+    );
   }
 }
 
@@ -1462,8 +1465,11 @@ function requireRunningAdministrationTurn(
   let turn: ReturnType<FsStore['getTurn']>;
   try {
     turn = store.getTurn(workspaceId, threadId, turnId);
-  } catch {
-    throw new WorkerEnvironmentOperationError('not_found', 'Administration Turn was not found.');
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError('not_found', 'Administration Turn was not found.'),
+      { cause }
+    );
   }
   if (turn.status !== 'running') {
     throw new WorkerEnvironmentOperationError(
@@ -1570,8 +1576,11 @@ function requireArtifactById(
 ): CandidateArtifact {
   try {
     return store.getArtifact(workspaceId, artifactId);
-  } catch {
-    throw new WorkerEnvironmentOperationError('not_found', 'Preparation candidate was not found.');
+  } catch (cause) {
+    throw Object.assign(
+      new WorkerEnvironmentOperationError('not_found', 'Preparation candidate was not found.'),
+      { cause }
+    );
   }
 }
 
