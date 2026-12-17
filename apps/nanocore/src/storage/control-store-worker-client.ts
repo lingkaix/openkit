@@ -72,8 +72,6 @@ import {
   ControlNanoHostTransportInputSchema,
   type ControlNanoHostTransportResult,
   isNanoHostTransportAdminRefusal,
-  NANOHOST_TRANSPORT_ADMIN_REFUSAL,
-  nanoHostTransportAdminFacts,
 } from '../auth/nanohost-transport-codecs.js';
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
 import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
@@ -3559,41 +3557,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         )
           throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
         return await this.#runOperation(() => submit(identity), undefined, database);
-      };
-
-      /** Rechecks the current Core administrator on co-located host 0 before the Native Token tuple. */
-      const asTransportAdministrator = <Value>(
-        actorFacts: Parameters<typeof nanoHostTransportAdminFacts>[0],
-        now: Date | undefined,
-        commit: () => Promise<Value>
-      ): Promise<Value> => {
-        if (!readers.isEnrollmentAdministrator)
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const actor = nanoHostTransportAdminFacts(actorFacts);
-        return onHost0WithCore(async () => {
-          let authorized: boolean;
-          try {
-            const snapshot = await this.#entry.readCoreSnapshotAtRoot(
-              root,
-              'core.is-deployment-administrator',
-              { actor, ...(now !== undefined ? { nowIso: now.toISOString() } : {}) },
-              10_000
-            );
-            if (snapshot.state !== 'value')
-              throw new ControlStoreWorkerError('precondition', 'not-committed');
-            authorized = snapshot.value;
-          } catch (error) {
-            if (error instanceof ControlStoreWorkerError) throw error;
-            throw new ControlStoreWorkerError('precondition', 'not-committed');
-          }
-          if (!authorized) {
-            const refusal = NANOHOST_TRANSPORT_ADMIN_REFUSAL;
-            throw new OperationError(refusal.code, refusal.message, refusal.status, {
-              cause: new ControlStoreWorkerError('precondition', 'not-committed'),
-            });
-          }
-          return commit();
-        });
       };
 
       const enrollTransport: NanoHostAdministratorEnroll = async (rawInput) => {

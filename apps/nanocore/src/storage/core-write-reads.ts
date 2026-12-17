@@ -15,7 +15,6 @@ import {
   getNanoHostTransportTokenRecord,
   isNanoHostTransportIdentityActive,
 } from '../auth/nanohost-transport-token-store.js';
-import type { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import {
   currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
@@ -747,13 +746,6 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
   };
   readonly 'core.release-refusal-fenced': {
     readonly params: { readonly executionId: string };
-    readonly result: boolean;
-  };
-  readonly 'core.is-deployment-administrator': {
-    readonly params: {
-      readonly actor: Parameters<typeof isCurrentDeploymentAdministrator>[1];
-      readonly nowIso?: string | undefined;
-    };
     readonly result: boolean;
   };
   readonly 'core.nanohost-terminal-release-context': {

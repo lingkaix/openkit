@@ -17,7 +17,6 @@ import {
 import {
   currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
-  isCurrentDeploymentAdministrator,
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
@@ -1085,27 +1084,6 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           return valueResult(
             isSandboxReleaseRefusalFenced(core, params.executionId)
           ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
-        }
-
-        case 'core.is-deployment-administrator': {
-          const params =
-            request.params as CoreWriteReadQueryMap['core.is-deployment-administrator']['params'];
-          if (!opening.dataRoot) {
-            return {
-              state: 'unavailable',
-              kind: 'recovery-required',
-              reason: 'Missing dataRoot for deployment administrator check.',
-            };
-          }
-          const core = bindCoreSqlite(sqlite, opening.dataRoot);
-          const authorized = isCurrentDeploymentAdministrator(
-            core,
-            params.actor,
-            params.nowIso ? new Date(params.nowIso) : undefined
-          );
-          return valueResult(authorized) as AsyncReadResult<
-            CoreWriteReadQueryMap[QueryName]['result']
-          >;
         }
 
         case 'core.nanohost-terminal-release-context': {
