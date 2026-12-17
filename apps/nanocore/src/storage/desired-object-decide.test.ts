@@ -2569,7 +2569,7 @@ it('executes kind × want × contact × residue × phase and keeps a locked fail
   expect(edges.get('T05')).toMatchObject({ from: 'queued', guard: 'never_started', to: 'absent' });
   expect(edges.get('T08')?.guard).toContain('standing_kind');
   expect(edges.get('T09')?.guard).toContain('run_to_completion');
-  expect(edges.get('T17')?.to.split('|')).toEqual(['releasing', 'absent']);
+  expect(edges.get('T17')?.to.split('|')).toEqual(['releasing']);
   expect(edges.get('T18')?.guard).toBe('no_held_standing_claims');
   expect(edges.get('T20')).toMatchObject({ from: 'releasing', to: 'absent' });
   const incoming = ['T01', 'T04', 'T08', 'T09', 'T10', 'T11', 'T13', 'T20'].map(

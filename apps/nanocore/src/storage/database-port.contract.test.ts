@@ -39,7 +39,8 @@ vi.mock('node:worker_threads', async (load) => {
           const { gate } = workerData;
           const post = parentPort.postMessage.bind(parentPort);
           parentPort.postMessage = function (message, ...args) {
-            if (message.status === 'ok' && message.operation === 'access-token-verification' &&
+            const reply = message && message.kind === 'core-write-reply' ? message.reply : message;
+            if (reply.status === 'ok' && reply.operation === 'access-token-verification' &&
                 Atomics.compareExchange(gate, 0, 0, 1) === 0) {
               Atomics.wait(gate, 1, 0);
             }

@@ -122,8 +122,8 @@ it('shares one database WAL forecast across commands deferred by its capture hol
   // Real native replies follow the outer FULL COMMIT, including after the hold releases.
   const committed = await Promise.all(pending);
   expect(
-    committed.map((results) =>
-      results.map((result) => {
+    committed.map((outcome) =>
+      outcome.results.map((result) => {
         const value = result.mode === 'get' ? result.row?.value : undefined;
         return typeof value === 'bigint' ? Number(value) : value;
       })

@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { CommandFinalAck } from './core-write-decision-word.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { host, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
 import { transport } from './core-write-witness-transport.fixture.js';
@@ -42,7 +43,27 @@ it('X6 W8 worker exit after COMMIT recovers the original key without ending the 
     );
     expect(owner.authority.mayCarryWork(peer.physical)).toBe(true);
     expect(owner.target()).toMatchObject({ ready: true, connectionGeneration: 1, physicalEpoch });
-    expect(await f.submit('after-recovery')).toMatchObject({ ok: true });
+    await peer.close();
+    const successor = await owner.connectPeer();
+    expect(await successor.admit()).toMatchObject({ ok: true, connectionGeneration: 2 });
+    await successor.ready(2);
+    expect(owner.target()).toMatchObject({ ready: true, connectionGeneration: 2, physicalEpoch });
+    const successorConnectionId = owner.authority.connectionId?.(successor.physical);
+    expect(successorConnectionId).toBeTruthy();
+    if (!successorConnectionId)
+      throw new Error('Successor peer lacks an authenticated connection ID.');
+    const recovered = journal(
+      {
+        ...owner,
+        tenure: {
+          ...owner.tenure,
+          connectionGeneration: 2,
+          connectionId: successorConnectionId,
+        },
+      },
+      successorConnectionId
+    );
+    expect(await recovered.submit('after-recovery')).toMatchObject({ ok: true });
     expect(wire.writer('after-recovery').threadId).toBeGreaterThan(0);
     expect(wire.posted('after-recovery')[0]!.hostIncarnation).not.toBe(lost.hostIncarnation);
     expect(f.object('after-recovery')?.want).toBe('run');
@@ -180,7 +201,7 @@ it('X6 D1-W8 deleting an object cannot undo its receipt; pruning the receipt mak
   expect(post).toBeDefined();
   const originalKey = f.target(id).originalKey;
   const read = () =>
-    client.reconciler.readbackByOriginalKey({
+    getCoreWriteTestSeams().readbackByOriginalKey({
       databaseKey: f.database,
       originalKey,
       inputDigest: post!.inputDigest,
