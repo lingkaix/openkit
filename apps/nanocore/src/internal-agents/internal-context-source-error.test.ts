@@ -11,7 +11,7 @@ import {
   saveMemoryPage,
 } from '../knowledge/memory-lifecycle.js';
 import { initializeScopedNotebook } from '../knowledge/scoped-notebook-owner.js';
-import { threadReadable } from '../retrieval-knowledge-adapter.js';
+import { prepareAuthorizedMemoryUser, threadReadable } from '../retrieval-knowledge-adapter.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { openCoreDb, openUserDb } from '../storage/db.js';
 import {
@@ -133,6 +133,13 @@ async function fixture(selected = false, workspaceOwnerUserId?: string) {
     outputThreadId: thread.id,
     outputTurnId: sourceTurn.id,
   };
+  // User-scoped evidence refuses a missing Memory owner instead of opening a User database here.
+  const { userDb: _openedUserDb, ...memoryAccess } = access;
+  const memoryUser = await prepareAuthorizedMemoryUser({
+    dataRoot,
+    workspaceId: workspace.id,
+    access: memoryAccess,
+  });
   const selection = await retrieveUserMemory({
     dataRoot,
     workspaceId: workspace.id,
@@ -187,6 +194,7 @@ async function fixture(selected = false, workspaceOwnerUserId?: string) {
         workspaceId: workspace.id,
         threadId: thread.id,
         items,
+        memoryUser,
       }),
     callProvider,
   };
