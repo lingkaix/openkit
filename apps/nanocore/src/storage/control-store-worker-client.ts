@@ -1592,7 +1592,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     dataRoot: string,
     workspaceId: string,
     prepare: () => Promise<readonly WorkspaceBlocker[] | undefined>,
-    readBlockers: InspectBlockers
+    readBlockers: InspectBlockers,
+    beforeDrain?: InspectBlockers
   ): Promise<WorkspaceFreezeAdmission> {
     const owner = this.#workspaceMutations(dataRoot);
     const state = this.#workspaceGate(owner, workspaceId);
@@ -1603,8 +1604,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       while (state.admitted !== 0) await new Promise<void>((resolve) => state.waiters.add(resolve));
     };
     try {
-      await drain();
-      const preparationBlockers = await prepare();
+      // Refuse active work before waiting for its publisher, with new publishers already fenced.
+      let preparationBlockers =
+        state.admitted && beforeDrain ? await freezeBlockers(beforeDrain) : undefined;
+      if (!preparationBlockers?.length) {
+        await drain();
+        preparationBlockers = await prepare();
+      }
       if (preparationBlockers?.length) {
         if (state.captureClosed === closure) state.captureClosed = null;
         return { status: 'blocked', blockers: preparationBlockers };

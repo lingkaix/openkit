@@ -2040,21 +2040,19 @@ async function runWorkspaceCapture(
                     producerDrain ||
                     hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId)
                   ) {
-                    const priorBlockers = await workspaceBlockers();
-                    admission = priorBlockers.length
-                      ? { status: 'blocked', blockers: priorBlockers }
-                      : await getControlStoreWorkerClient().tryFreezeWorkspaceAfterDrain(
-                          live.dataRoot,
-                          targetWorkspaceId,
-                          async () => {
-                            const blockers = await workspaceBlockers();
-                            if (blockers.length) return blockers;
-                            if (hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId))
-                              await quiesceWorkspaceMcpData(live.dataRoot, targetWorkspaceId);
-                            await producerDrain;
-                          },
-                          captureBlockers
-                        );
+                    admission = await getControlStoreWorkerClient().tryFreezeWorkspaceAfterDrain(
+                      live.dataRoot,
+                      targetWorkspaceId,
+                      async () => {
+                        const blockers = await workspaceBlockers();
+                        if (blockers.length) return blockers;
+                        if (hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId))
+                          await quiesceWorkspaceMcpData(live.dataRoot, targetWorkspaceId);
+                        await producerDrain;
+                      },
+                      captureBlockers,
+                      workspaceBlockers
+                    );
                   } else {
                     admission = await getControlStoreWorkerClient().tryFreezeWorkspace(
                       live.dataRoot,
