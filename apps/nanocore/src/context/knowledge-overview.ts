@@ -182,7 +182,7 @@ export function assertPortableKnowledgeOverview(text: string): void {
         continue;
       throw new Error();
     }
-  } catch {
-    throw new Error('Knowledge overview is not portable in a Workspace bundle.');
+  } catch (cause) {
+    throw new Error('Knowledge overview is not portable in a Workspace bundle.', { cause });
   }
 }

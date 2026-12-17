@@ -1956,8 +1956,10 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
   let workerRequest: ReturnType<typeof projectWorkerContextRequest>;
   try {
     workerRequest = projectWorkerContextRequest(requestItem.text);
-  } catch {
-    throw new Error('Worker Context Package request Item is not an accepted worker request.');
+  } catch (cause) {
+    throw new Error('Worker Context Package request Item is not an accepted worker request.', {
+      cause,
+    });
   }
   if (!isDeepStrictEqual(workerRequestReporting(requestItem.text), trace.reporting))
     throw new Error('Worker Context Package reporting guidance mismatch.');
