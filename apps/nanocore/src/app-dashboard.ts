@@ -512,11 +512,12 @@ function decodeConversationNavigationCursor(
       lastActivityAt: position[3],
       thread: { id: position[4] },
     };
-  } catch {
+  } catch (cause) {
     throw new OperationError(
       'invalid_request',
       'Invalid conversation navigation continuation.',
-      400
+      400,
+      { cause }
     );
   }
 }
