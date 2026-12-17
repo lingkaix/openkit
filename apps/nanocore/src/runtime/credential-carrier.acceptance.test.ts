@@ -64,13 +64,15 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { copyColdDataRoot } from '../storage/data-root-backup.js';
+import { readCredentialCarrierStorageBindingForSandbox } from '../storage/test-support/credential-carrier.fixture.js';
 import {
   createVerifiedWorkspaceExport,
   existingWorkspaceExportRoot,
 } from '../storage/workspace-transfer-routes.js';
 import {
   currentAdmittedTestNanoHostOwner,
-  readAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedResidentWorker,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -110,13 +112,10 @@ import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import { executeGoalOperation } from './goal-owner.js';
 import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';
 import { commandInputHash, runIdempotentCommand } from './idempotent-command.js';
-import { observeResidentWorker } from './nanohost-attempt-records.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { startProductTurn } from './product-turn-start.js';
 import * as dispatch from './scheduler-dispatch-loop.js';
-import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
-import { getWorkerStorageBindingForSandbox } from './worker-storage-bindings.js';
 import { runWorkerTurnLoop } from './worker-turn-loop.js';
 
 // Authority: credential-design/ruling.md, accepted Step 1 and change 1; Worker Credential
@@ -1734,11 +1733,13 @@ describe('credential carrier slice 1: Core acceptance', () => {
       // Revoke an actually delivered binding, after its existing receipt owner commits.
       await vi.waitFor(() => expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1));
       expect(
-        native.workerControlGateway.authenticatePackageToken(
-          `Bearer ${native.executor.capabilityToken}`,
-          {
-            tokenFamily: 'capability',
-          }
+        (
+          await native.workerControlGateway.authenticatePackageToken(
+            `Bearer ${native.executor.capabilityToken}`,
+            {
+              tokenFamily: 'capability',
+            }
+          )
         ).scope.launchId === f.launchId,
         'precondition: original binding must authorize its own route'
       ).toBe(true);
@@ -1773,17 +1774,16 @@ describe('credential carrier slice 1: Core acceptance', () => {
         requestId: expect.stringMatching(/^[0-9a-f]{64}$/),
         input: { sandboxId: created!.input.sandboxId, incarnationId: created!.input.incarnationId },
       });
-      expect(
-        () =>
-          native.workerControlGateway.authenticatePackageToken(
-            `Bearer ${native.executor.capabilityToken}`,
-            {
-              tokenFamily: 'capability',
-            }
-          ),
+      await expect(
+        native.workerControlGateway.authenticatePackageToken(
+          `Bearer ${native.executor.capabilityToken}`,
+          {
+            tokenFamily: 'capability',
+          }
+        ),
         'revoked binding retained a usable route token'
-      ).toThrowError();
-      const retired = observeResidentWorker(f.coreDb, {
+      ).rejects.toThrowError();
+      const retired = await readAdmittedResidentWorker(f.coreDb, {
         workspaceId: DEMO_WORKSPACE_ID,
         threadId: f.turn.threadId,
       });
@@ -1817,7 +1817,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
           maxEntries: 64,
           maxBytes: 64 * 1024,
         });
-      const affected = view();
+      const affected = await view();
       // The admin view intentionally withholds contributed storage audience; its dedicated
       // storage owner below reads the exact already-authorized association instead.
       expect(affected.sources.find((source) => source.source === 'sandbox-runtime')).toEqual({
@@ -1827,15 +1827,11 @@ describe('credential carrier slice 1: Core acceptance', () => {
         reasons: [],
       });
       const sandboxes = affected.items.filter((item) => item.source === 'sandbox-runtime');
-      const anchored = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, f.attemptId)
-      )!;
+      const anchored = (await readAdmittedBackendSession(f.coreDb, f.attemptId))!;
       const readStorage = () =>
-        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-          getWorkerStorageBindingForSandbox(
-            { sqlite },
-            { sandboxBindingRef: anchored.sandboxBindingRef }
-          )
+        readCredentialCarrierStorageBindingForSandbox(
+          f.coreDb.dataRoot,
+          anchored.sandboxBindingRef
         );
       const storage = readStorage();
       const priorAttempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
@@ -1933,8 +1929,8 @@ describe('credential carrier slice 1: Core acceptance', () => {
         expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toEqual(priorAttempt);
         expect(readStorage()).toEqual(storage);
         expect(
-          view()
-            .items.filter((item) => item.source === 'sandbox-runtime')
+          (await view()).items
+            .filter((item) => item.source === 'sandbox-runtime')
             .map((item) => item.state)
         ).toEqual(sandboxes.map((item) => item.state));
       } else await expect(preparation).resolves.toMatchObject({ launchId: nextLaunchId });
@@ -1942,7 +1938,10 @@ describe('credential carrier slice 1: Core acceptance', () => {
       expect(resolve).not.toHaveBeenCalled();
       expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1);
       expect(
-        observeResidentWorker(f.coreDb, { workspaceId: DEMO_WORKSPACE_ID, threadId: nextThread.id })
+        await readAdmittedResidentWorker(f.coreDb, {
+          workspaceId: DEMO_WORKSPACE_ID,
+          threadId: nextThread.id,
+        })
       ).toBeNull();
       expect(f.store.getTurnLineage(nextTurn)?.launchId).toBeNull();
       safe(
@@ -2342,7 +2341,7 @@ it.each(['other', 'empty', 'vault'] as const)(
       execution = native.executionFor(turnId);
       await execution.launched.promise;
       await native.waitForStartup(turnId);
-      const pkg = native.workerControlGateway.authenticatePackageToken(
+      const pkg = await native.workerControlGateway.authenticatePackageToken(
         `Bearer ${native.executor.capabilityToken}`,
         { tokenFamily: 'capability' }
       );
