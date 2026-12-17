@@ -23,20 +23,14 @@ import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { StartedCapabilityCall } from '../capability/usage-ledger.js';
 import { composeWorkspaceMcpCatalog, loadResourceCatalog } from '../catalog/resource-catalog.js';
-import { isSqliteError, OperationError } from '../operation-error.js';
-import {
-  ControlStoreWorkerError,
-  getControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
+import { OperationError } from '../operation-error.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
-import {
-  type VaultBackend,
-  VaultBackendError,
-  vaultSecretMaterialToString,
-} from '../vault/vault-backend.js';
+import { type VaultBackend, vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import { getVaultGrant, type VaultGrantRecord } from '../vault/vault-grants.js';
 import { getVaultReference } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
@@ -1694,17 +1688,10 @@ export function mcpDeniedError(): ServerProtocolError {
   });
 }
 
-/** Keeps trusted private failure identity separate from public denial and cleanup, without exception content. */
+/** Keeps trusted private failure identity separate from public denial. The cause chain is redacted. */
 function reportMcpCredentialFailure(error: unknown, stage: 'resolve' | 'cleanup'): void {
   try {
-    const cause = isSqliteError(error)
-      ? { errorClass: 'SqliteError', code: error.code }
-      : error instanceof ControlStoreWorkerError
-        ? { errorClass: 'ControlStoreWorkerError', code: error.code }
-        : error instanceof VaultBackendError
-          ? { errorClass: 'VaultBackendError', code: error.code }
-          : { errorClass: error instanceof OperationError ? 'OperationError' : 'other' };
-    console.error(JSON.stringify({ event: 'worker.mcp.credential-failure', stage, ...cause }));
+    logRedactedErrorCause('worker.mcp.credential-failure', error, { stage });
   } catch {
     // Diagnostic sink failure cannot change credential denial or cleanup certainty.
   }

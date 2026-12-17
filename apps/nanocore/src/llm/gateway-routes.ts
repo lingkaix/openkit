@@ -39,6 +39,7 @@ import {
   admitModelRequest,
   ModelRequestAdmissionError,
 } from '../context/model-request-admission.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type { FsStore } from '../lib/store.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
@@ -2302,7 +2303,7 @@ export function registerWorkerInferenceRoutes({
       let observedExceptionClass: ReturnType<typeof workerInferenceExceptionClass> | undefined;
       let observedHttpRejection: number | undefined;
       let observedProviderError: ProviderHttpErrorDiagnostic | undefined;
-      /** Emits selected diagnostic fields without exception text, raw bodies, or synthetic HTTP status. */
+      /** Public diagnostic fields stay free of exception text. The cause chain is a separate redacted record. */
       function reportFailure(
         error: unknown,
         failurePhase: 'selection' | 'dispatch' | 'stream-prepare' | 'stream-read' = phase
@@ -2314,6 +2315,18 @@ export function registerWorkerInferenceRoutes({
             (error instanceof LogicalModelRoutesExhaustedError ? error.cause : undefined);
           const storageRefusal = isWorkerInferenceStorageRefusal(error) ? error : undefined;
           const status = storageRefusal?.status ?? failure?.status ?? observedHttpRejection;
+          try {
+            logRedactedErrorCause('worker.inference.failed', error, {
+              phase: failurePhase,
+              requestId: durableCall.call.context.requestId,
+              capabilityCallId: durableCall.call.id,
+              workspaceId: environmentPackage.scope.workspaceId,
+              threadId: environmentPackage.scope.threadId,
+              turnId: environmentPackage.scope.turnId,
+            });
+          } catch {
+            // A cause-chain sink failure still leaves the public diagnostic line intact.
+          }
           console.warn(
             JSON.stringify({
               code: 'worker_inference_failed',

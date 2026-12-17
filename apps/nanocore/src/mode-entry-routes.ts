@@ -74,14 +74,13 @@ import {
 import { readInternalContextEvidence } from './internal-agents/internal-context-evidence.js';
 import { interruptKnowledgeManagerTurn } from './internal-agents/knowledge-manager-agent.js';
 import { resolveInternalRoleProfile } from './internal-agents/profile-resolver.js';
-import { redactInternalAgentText } from './internal-agents/redaction.js';
+import { logRedactedErrorCause, redactInternalAgentText } from './internal-agents/redaction.js';
 import { internalContextFailure } from './internal-agents/rolling-context.js';
 import {
   createWorkerCoordinatorDecision,
   type WorkerCoordinatorCandidate,
   type WorkerCoordinatorDecision,
 } from './internal-agents/worker-coordinator.js';
-import { NotebookError } from './knowledge/notebook.js';
 import { createTaskKnowledgePreparation } from './knowledge-operations.js';
 import { artifactReferenceItemId } from './lib/artifact-reference-id.js';
 import {
@@ -114,7 +113,6 @@ import type { RegistryGatewayProviderResolver } from './providers/llm-config.js'
 import type { ProviderCredentialConfigured } from './providers/registry.js';
 import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 import { prepareAuthorizedMemoryUser } from './retrieval-knowledge-adapter.js';
-import { RetrievalServiceError } from './retrieval-service.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './runtime/aep-snapshot-ledger.js';
 import {
   ADMINISTRATION_AGENT_ID,
@@ -2337,22 +2335,14 @@ function hasClosedDirectTaskGateReceipt(store: FsStore, turn: z.infer<typeof Tur
 function directTaskModeRecoveryError(message: string, cause?: unknown): TurnStartValidationError {
   if (cause !== undefined) {
     try {
-      const diagnostic =
-        cause instanceof OperationError
-          ? { errorClass: 'OperationError', errorCode: cause.code }
-          : cause instanceof ControlStoreWorkerError
-            ? { errorClass: 'ControlStoreWorkerError', errorCode: cause.code }
-            : cause instanceof RetrievalServiceError
-              ? { errorClass: 'RetrievalServiceError', errorCode: cause.code }
-              : cause instanceof NotebookError
-                ? { errorClass: 'NotebookError', errorCode: cause.code }
-                : { errorClass: 'Error', errorCode: null };
-      console.error('task.knowledge.preparation_refused', diagnostic);
+      logRedactedErrorCause('task.knowledge.preparation_refused', cause);
     } catch {
       // Optional diagnostics cannot replace the original recovery refusal.
     }
   }
-  return new TurnStartValidationError('recovery_required', message, 409);
+  const error = new TurnStartValidationError('recovery_required', message, 409);
+  if (cause !== undefined) error.cause = cause;
+  return error;
 }
 
 /**

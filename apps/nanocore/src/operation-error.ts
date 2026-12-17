@@ -7,6 +7,7 @@ export {
   WorkspaceCaptureAdmissionError,
 } from './operation-error-core.js';
 
+import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
 import type { ControlCapabilityAdmissionFailure } from './storage/control-store-capability.js';
 import { ControlStoreNoSpaceError } from './storage/control-store-config.js';
@@ -37,6 +38,17 @@ export function projectOperationError(error: unknown) {
       error.code === 'no-space' &&
       error.commit === 'not-committed');
   // A lock refusal does not establish rollback across COMMIT or the worker reply gap.
+  // The projection below keeps the fixed sentence and drops the Error object, so the chain is logged first.
+  if (noSpace || storageBusy) {
+    try {
+      logRedactedErrorCause(
+        noSpace ? 'operation.storage_no_space' : 'operation.storage_unavailable',
+        error
+      );
+    } catch {
+      // Optional diagnostics cannot replace the storage projection.
+    }
+  }
   const failure = noSpace
     ? new OperationError(
         'operation_storage_no_space',
