@@ -1,15 +1,20 @@
 // openkit-test-platform: posix
 
-import type { ChildProcess } from 'node:child_process';
+import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { OpenCodeClient } from '@opencode/client';
 import { allocateEntityId } from '@openkit/protocol';
+import { HarnessSessionOpenBodySchema } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkerResidentOpenInput, WorkerResidentSession } from '../adapter-registry.js';
-import { WorkerHarness } from '../harness.js';
+import { WorkerHarness, WorkerShim } from '../harness.js';
 import type { SandboxIntegrationClient } from '../integration-client.js';
 import {
   LIFECYCLE_DEFAULTS,
@@ -28,6 +33,7 @@ const spawned = vi.hoisted(() => ({ children: [] as ChildProcess[] }));
 const io = vi.hoisted(
   () =>
     ({}) as {
+      checkedDirectory?: (path: string) => Promise<void>;
       wrote?: (path: string) => void;
       publish?: (rename: () => Promise<void>) => Promise<void>;
     }
@@ -37,6 +43,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    async stat(...args: Parameters<typeof actual.stat>) {
+      const result = await actual.stat(...args);
+      await io.checkedDirectory?.(String(args[0]));
+      return result;
+    },
     async writeFile(...args: Parameters<typeof actual.writeFile>) {
       await actual.writeFile(...args);
       io.wrote?.(String(args[0]));
@@ -263,6 +274,7 @@ async function holdStartupSlots(): Promise<() => Promise<void>> {
 const roots: string[] = [];
 
 afterEach(async () => {
+  delete io.checkedDirectory;
   delete io.wrote;
   delete io.publish;
   vi.restoreAllMocks();
@@ -554,7 +566,7 @@ function barrier() {
   return { promise, resolve };
 }
 
-async function publicPiOpen(openAllowanceMs: number) {
+async function sessionWorkspace() {
   const dirs = await workspace();
   roots.push(dirs.root);
   vi.stubEnv('HOME', dirs.home);
@@ -575,6 +587,11 @@ async function publicPiOpen(openAllowanceMs: number) {
       extensions: { openkit: { sessionWorkspace: { layout: { slots: [] } } } },
     })
   );
+  return { dirs, sandboxRoot, scope, selector };
+}
+
+async function publicPiOpen(openAllowanceMs: number) {
+  const { dirs, sandboxRoot, scope, selector } = await sessionWorkspace();
   let prepared = false;
   let before = spawned.children.length;
   const integration = {
@@ -630,3 +647,280 @@ async function publicPiOpen(openAllowanceMs: number) {
   }
   return result;
 }
+
+// docs/core/fault-tolerance.md:26,283–286. The owner must retain uncertainty after
+// expiry. In particular a queued open has no native work to finish on stop.
+describe('session.open cancellation and native establishment', () => {
+  it('stop withdraws a waiting Worker before a startup slot becomes available', async () => {
+    const { dirs, scope, sandboxRoot } = await sessionWorkspace();
+    const worker = {
+      workerId: 'worker-waiting',
+      adapterId: 'opencode',
+      launchId: scope.launchId,
+      workSlotRef: 'slot-one',
+      resume: null,
+    };
+    // Build approved start material for the current wire. This case isolates stop
+    // from delivery, whose required allowance is checked at the Core crossing.
+    const body = HarnessSessionOpenBodySchema.parse({
+      ...scope,
+      adapterId: worker.adapterId,
+      resume: null,
+      harnessHandleId: 'binding-one',
+      bindingCompatibilityKey: 'c'.repeat(64),
+      effectiveSetupGeneration: 1,
+      inferenceLoopbackCredential: credential(),
+      capabilityLoopbackCredential: credential(),
+      ...('openAllowanceMs' in HarnessSessionOpenBodySchema.shape
+        ? { openAllowanceMs: 60_000 }
+        : {}),
+    });
+    const entered = barrier();
+    let spawnedAfterStop = false;
+    const adapter = createOpenCodeAdapter({
+      resolveBinary: () => '/unused',
+      spawnServer: () => {
+        spawnedAfterStop = true;
+        throw new Error('Stopped Worker reached spawn.');
+      },
+    });
+    const shim = new WorkerShim(
+      {
+        sandboxRoot,
+        rootDirectory: dirs.control,
+        threadRootDirectory: dirs.state,
+        environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
+        integration: {
+          registerSessionLoopback() {},
+          destroySessionLoopback() {},
+          async openCredentialAgentSocket() {
+            return join(dirs.control, 'agent.sock');
+          },
+        } as unknown as SandboxIntegrationClient,
+        adapters: {
+          opencode: {
+            openSession(input) {
+              const waiting = adapter.openSession(input);
+              entered.resolve();
+              return waiting;
+            },
+          },
+        },
+      },
+      'incarnation-one',
+      () => ({ worker, body })
+    );
+    const release = await holdStartupSlots();
+    const pending = shim.start(worker);
+    let whileHeld: string;
+    try {
+      await Promise.race([
+        entered.promise,
+        pending.then(() => {
+          throw new Error('Worker refused before reaching startup admission.');
+        }),
+      ]);
+      await shim.stop(worker.workerId);
+      whileHeld = await Promise.race([pending, delay(500, 'pending', { ref: false })]);
+    } finally {
+      await release();
+      await pending;
+    }
+    expect({
+      withdrawn: whileHeld === 'refused' || whileHeld === 'unknown',
+      spawnedAfterStop,
+    }).toEqual({
+      withdrawn: true,
+      spawnedAfterStop: false,
+    });
+  });
+
+  it.each([
+    ['Codex', false],
+    ['OpenCode', false],
+    ['Codex', true],
+    ['OpenCode', true],
+  ] as const)(
+    '%s checks the open allowance at spawn (expired during working-directory lookup: %s)',
+    async (name, expired) => {
+      const dirs = await workspace();
+      roots.push(dirs.root);
+      vi.stubEnv('HOME', dirs.home);
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      let crossed = false;
+      let spawned = false;
+      const cwd = name === 'Codex' ? dirs.state : join(dirs.state, 'work');
+      io.checkedDirectory = async (path) => {
+        if (path !== cwd || crossed) return;
+        crossed = true;
+        if (expired) await vi.advanceTimersByTimeAsync(LIFECYCLE_DEFAULTS.nativeOpenMs + 1);
+      };
+      const stopAtSpawn = (): never => {
+        spawned = true;
+        throw new Error('Stop at the native launch boundary.');
+      };
+      const input = piInput(dirs, 'launch_stat');
+      const opening =
+        name === 'Codex'
+          ? openCodexResidentSession(input, { spawnProcess: stopAtSpawn })
+          : createOpenCodeAdapter({
+              resolveBinary: () => '/unused',
+              spawnServer: stopAtSpawn,
+            }).openSession(input);
+      await expect(opening).rejects.toBeInstanceOf(Error);
+      expect(crossed).toBe(true);
+      expect(spawned).toBe(!expired);
+    }
+  );
+});
+
+// Script only the native peer. The real adapters and supervisor still own admission,
+// command order, remaining time, process exit evidence and cleanup.
+function scriptedHost() {
+  const child = new EventEmitter() as ChildProcessWithoutNullStreams;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  child.pid = 1_000_000_001;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.kill = () => {
+    child.exitCode = 0;
+    child.stdout.emit('end');
+    child.stderr.emit('end');
+    child.emit('exit', 0, null);
+    child.emit('close', 0, null);
+    return true;
+  };
+  return child;
+}
+
+// docs/core/fault-tolerance.md:26,283–286. A new native session can survive the RPC.
+// Never accept a late result as an open or silently drop an uncertain create.
+it.each(['in time', 'before create', 'during create'] as const)(
+  'OpenCode accounts for the session effect when the clock advances %s',
+  async (cut) => {
+    const dirs = await workspace();
+    roots.push(dirs.root);
+    vi.stubEnv('HOME', dirs.home);
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const child = scriptedHost();
+    child.stdin.once('finish', () => child.kill());
+    let connected = false;
+    let created = false;
+    const adapter = createOpenCodeAdapter({
+      resolveBinary: () => '/unused',
+      spawnServer() {
+        child.stdout.once('newListener', () =>
+          setImmediate(() => {
+            child.stdout.emit('data', Buffer.from('listening on http://127.0.0.1:9\n'));
+          })
+        );
+        return child;
+      },
+      loadClient: async () => ({
+        OpenCode: {
+          make() {
+            connected = true;
+            if (cut === 'before create')
+              vi.advanceTimersByTime(LIFECYCLE_DEFAULTS.nativeOpenMs + 1);
+            return {
+              session: {
+                async create() {
+                  created = true;
+                  if (cut === 'during create') {
+                    // Return the pending RPC first. Its eventual success is late even if
+                    // notification of timer expiry has not run on the event loop yet.
+                    await new Promise<void>((resolve) => setImmediate(resolve));
+                    vi.advanceTimersByTime(LIFECYCLE_DEFAULTS.nativeOpenMs + 1);
+                  }
+                  return { id: 'scripted-session' };
+                },
+              },
+            } as unknown as OpenCodeClient;
+          },
+        },
+      }),
+    });
+    // A rejection promises no live binding. A returned unknown binding instead
+    // keeps cleanup with the Harness, which must close it before releasing the slot.
+    const outcome = await adapter.openSession(piInput(dirs, 'launch_establish')).then(
+      async (session) => {
+        const handle = await session.nativeHandle();
+        const state = handle.state === 'unknown' ? 'unknown' : 'opened';
+        await session.close().catch(() => undefined);
+        return state;
+      },
+      (error: unknown) =>
+        error instanceof Error && /session[. ]creat|unknown|unproved/i.test(error.message)
+          ? 'unknown'
+          : 'refused'
+    );
+    expect(connected).toBe(true);
+    expect(child.exitCode).not.toBeNull();
+    if (cut === 'in time') {
+      expect({ created, outcome }).toEqual({ created: true, outcome: 'opened' });
+    } else if (cut === 'before create') {
+      expect(created).toBe(false);
+      expect(outcome).not.toBe('opened');
+    } else {
+      expect(created).toBe(true);
+      expect(outcome).toBe('unknown');
+    }
+  }
+);
+
+// docs/core/fault-tolerance.md:26,286. A silent initialize must leave cleanup
+// inside the original open, even when the native request ceiling is longer.
+it('Codex spends the cleanup reserve inside the original session.open allowance', async () => {
+  const dirs = await workspace();
+  roots.push(dirs.root);
+  vi.stubEnv('HOME', dirs.home);
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const child = scriptedHost();
+  // The peer takes one second to finish after a stop request. Starting a fresh
+  // cleanup clock at expiry would make an instantaneous peer a false positive.
+  const finish = child.kill;
+  child.kill = () => {
+    setTimeout(() => finish(), 1000);
+    return true;
+  };
+  const initialize = barrier();
+  child.stdin.once('data', () => initialize.resolve());
+  const total = LIFECYCLE_DEFAULTS.nativeOpenMs;
+  const left = LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs + 1_000;
+  let prepared = false;
+  io.checkedDirectory = async (path) => {
+    if (path !== dirs.state || prepared) return;
+    prepared = true;
+    await vi.advanceTimersByTimeAsync(total - left);
+  };
+  let finishedAt: number | undefined;
+  const opened = openCodexResidentSession(piInput(dirs, 'launch_cleanup'), {
+    spawnProcess: () => child,
+  }).then(
+    async (session) => {
+      await session.close().catch(() => undefined);
+      throw new Error('Codex admitted a silent peer.');
+    },
+    () => {
+      finishedAt = performance.now();
+    }
+  );
+  await Promise.race([
+    initialize.promise,
+    opened.then(() => {
+      throw new Error('Codex did not enter initialization.');
+    }),
+  ]);
+  expect(prepared).toBe(true);
+  await vi.advanceTimersByTimeAsync(left);
+  const closedAtDeadline = child.exitCode !== null;
+  // Finish the baseline's outstanding exchange before asserting the observation.
+  await vi.advanceTimersByTimeAsync(total);
+  await opened;
+  expect({
+    closedAtDeadline,
+    withinAllowance: finishedAt !== undefined && finishedAt <= total,
+  }).toEqual({ closedAtDeadline: true, withinAllowance: true });
+});
