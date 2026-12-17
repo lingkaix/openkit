@@ -147,7 +147,12 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
     const db = openWorkspaceDb(root, workspace.id);
     try {
       await recordAgentEnvironmentPackageSnapshot(db, { environmentPackage, createdAt: instant });
-      const journalIntents = prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, null);
+      const journalIntents = await prepareWorkerTurnJournalIntents(
+        db,
+        environmentPackage,
+        attempt,
+        null
+      );
       await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
       await startTestPollWorker(coreDb, entry, {
         agentId: manifest.id,
