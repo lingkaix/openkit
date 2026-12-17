@@ -136,6 +136,7 @@ import {
   runKnowledgeManagerAgent,
   runServerKnowledgeManagerAgent,
 } from './internal-agents/knowledge-manager-agent.js';
+import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import type { WorkerCoordinatorCandidate } from './internal-agents/worker-coordinator.js';
 import { askKnowledgeAgent } from './knowledge/knowledge-agent.js';
 import { prepareKnowledgeMaintenance } from './knowledge/knowledge-agent-maintenance.js';
@@ -228,7 +229,6 @@ import type {
   InflightIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
-
 import { buildTurnImageObjectInput } from './runtime/nanohost-image-journal.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -257,7 +257,6 @@ import {
   createConfiguredWorkerLifecycleRuntime,
 } from './runtime/turn-executor-factory.js';
 import type { TurnExecutor } from './runtime/types.js';
-
 import {
   projectWorkerBinding,
   type WorkerControlFinalStatusAcceptedHook,
@@ -306,7 +305,6 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from './storage/control-store-worker-client.js';
-
 import { deadlineFromTimeoutMs, resolveCoreWriteClientPort } from './storage/core-write-ports.js';
 import {
   type CoreDb,
@@ -317,7 +315,6 @@ import {
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { registerKnowledgePackageRoutes } from './storage/knowledge-package/routes.js';
-
 import { bindNanoHostSnapshotReader } from './storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -2464,7 +2461,12 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
               await prepared.fail();
             },
           };
-        } catch {
+        } catch (cause) {
+          try {
+            logRedactedErrorCause('replaced_error', cause);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           const previous = sharedStore
             .listThreads(workspaceId)
             .find((thread) =>
