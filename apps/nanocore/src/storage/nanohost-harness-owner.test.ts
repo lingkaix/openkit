@@ -19,12 +19,14 @@ import {
   copyNanoHostMeasuredHarnessIdentity,
   createNanoHostHarnessRuntime,
   dispatchNanoHostHarnessOperation,
+  harnessSlotRequest,
   hasQueuedNanoHostHarnessOperation,
   inspectNanoHostIdleCloseConsumption,
   listNanoHostMeasuredHarnessIdentities,
   openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
+  readNanoHostHarnessSlot,
   readNanoHostMeasuredHarnessIdentity,
   readNanoHostThreadHandleLaunch,
   removeNanoHostSandboxRuntimeByBinding,
@@ -74,6 +76,18 @@ function sessionFacts(name: string) {
     timestamp,
     workspaceId: `workspace-${name}`,
   };
+}
+
+function prepareHarnessOperation(
+  core: ReturnType<typeof openCoreDb>,
+  input: Parameters<typeof harnessSlotRequest>[0],
+  owner: { readonly sqlite: Database.Database }
+) {
+  const request = harnessSlotRequest(input);
+  return prepareNanoHostHarnessOperation(
+    { ...input, body: request.body },
+    readNanoHostHarnessSlot(core, owner, request)
+  );
 }
 
 function withHarnessOwner(
@@ -246,7 +260,7 @@ it('settles the original session-open result on Native and consumes it only on C
       });
       const command = owner.sqlite
         .transaction(() => {
-          const prepared = prepareNanoHostHarnessOperation(
+          const prepared = prepareHarnessOperation(
             core,
             {
               harnessInstanceId: runtime.harnessInstanceId,
@@ -377,7 +391,7 @@ function withQueuedHarness(
             timestamp,
             body: {},
           };
-          const prepared = prepareNanoHostHarnessOperation(core, request, owner);
+          const prepared = prepareHarnessOperation(core, request, owner);
           queueNanoHostHarnessOperation(
             core,
             { ...request, prepared },
@@ -476,7 +490,7 @@ it.each(['succeeded', 'unknown'] as const)(
                 harnessHandleId: session.harnessHandleId,
               },
             };
-            const prepared = prepareNanoHostHarnessOperation(core, request, owner);
+            const prepared = prepareHarnessOperation(core, request, owner);
             queueNanoHostHarnessOperation(
               core,
               { ...request, prepared },

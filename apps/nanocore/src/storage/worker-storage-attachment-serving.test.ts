@@ -1,10 +1,15 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { prepareNanoHostOwner } from '../app.js';
+import type { prepareNanoHostOwner } from '../app.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { FsStore } from '../lib/store.js';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import {
+  bindSchedulerExecutionAttemptSession,
   createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
@@ -14,14 +19,20 @@ import {
   admitWorkerStorageContributor,
   createAndReserveWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
+  type WorkerStorageAudienceSelection,
 } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   bumpAdmittedTestStorageRevision,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
-import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import {
+  DEMO_THREAD_ID,
+  DEMO_WORKSPACE_ID,
+  seedDemoWorkspace,
+} from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -29,8 +40,8 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { arm, observe, within } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
-import { ensureWorkspaceLayout, readDataRootLayoutMarker } from './fs-layout.js';
-import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
+import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 
 type ServingOwner = Extract<
@@ -51,27 +62,37 @@ async function readAdmittedStorageBinding(owner: ServingOwner, storageRef: strin
 }
 
 async function readCompleteStorageBinding(owner: ServingOwner, storageRef: string) {
-  const result = await owner.readSnapshot('nanohost.storage-binding-row', { storageRef });
+  const result = await owner.readSnapshot('nanohost.storage-binding-by-ref', { storageRef });
   if (result.state !== 'ready') throw new Error('Serving fixture binding row is unavailable.');
   if (result.value === null) throw new Error('Serving fixture binding row is absent.');
   return result.value;
 }
 
-async function readCompleteSandboxRuntime(owner: ServingOwner, sandboxRuntimeId: string) {
-  const result = await owner.readSnapshot('nanohost.sandbox-runtime-row', { sandboxRuntimeId });
-  if (result.state !== 'ready') throw new Error('Serving fixture sandbox row is unavailable.');
-  if (result.value === null) throw new Error('Serving fixture sandbox row is absent.');
-  return result.value;
+function readCompleteSandboxRuntime(core: ReturnType<typeof openCoreDb>, sandboxRuntimeId: string) {
+  const row = readTestEvidence(core, (sqlite) =>
+    sqlite
+      .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+      .get(sandboxRuntimeId)
+  );
+  if (!row) throw new Error('Serving fixture sandbox row is absent.');
+  return row;
 }
 
-async function readAdmittedSandboxServing(owner: ServingOwner, sandboxBindingRef: string) {
-  const result = await owner.readSnapshot('nanohost.sandbox-runtime-serving', {
-    sandboxBindingRef,
-  });
-  if (result.state !== 'ready' || result.value === null) {
-    throw new Error('Serving fixture sandbox is unavailable.');
-  }
-  return result.value;
+function readAdmittedSandboxServing(
+  core: ReturnType<typeof openCoreDb>,
+  sandboxBindingRef: string
+) {
+  const row = readTestEvidence(core, (sqlite) =>
+    sqlite
+      .prepare(
+        `SELECT *, lifecycle_state AS lifecycleState, drain_state AS drainState,
+                idle_expires_at AS idleExpiresAt, stop_deadline_at AS stopDeadlineAt
+         FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?`
+      )
+      .get(sandboxBindingRef)
+  );
+  if (!row) throw new Error('Serving fixture sandbox is unavailable.');
+  return row;
 }
 
 async function setupAttachment() {
@@ -86,45 +107,105 @@ async function setupAttachment() {
   const ownerUserId = ensureLocalUser(core);
   const workspaceId = DEMO_WORKSPACE_ID;
   const threadId = DEMO_THREAD_ID;
+  const siblingThreadId = testEntityId('th', 'serving-sibling');
   const turnId = testEntityId('tu', 'serving-storage');
-  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
-  ensureWorkspaceLayout(root, workspaceId);
-  const workspace = openWorkspaceDb(root, workspaceId);
-  try {
-    applyScopedMigrations(workspace);
-  } finally {
-    workspace.sqlite.close();
-  }
-  const entry = createSchedulerAdmissionEntry(core, {
-    queueEntryId: 'serving-storage',
-    backendId: 'nanohost',
-    triggerActor: { kind: 'user', id: ownerUserId },
-    workspaceId,
-    threadId,
+  const siblingTurnId = testEntityId('tu', 'serving-storage-sibling');
+  const triggerActor = { kind: 'user' as const, id: ownerUserId };
+  const store = new FsStore({ dataRoot: root });
+  await seedDemoWorkspace(store, ownerUserId);
+  await store.createThread(workspaceId, 'Serving sibling', siblingThreadId);
+  await store.createTurn(workspaceId, threadId, 'Storage attachment.', triggerActor, null, {
     turnId,
-    inputRef: schedulerFixtureInput(workspaceId, turnId, 'Storage attachment.'),
-    requestedAgentId: 'agent_worker',
   });
-  const { attemptId } = createSchedulerExecutionAttempt(core, {
-    entry,
-    preparationInput: { admission: entry },
+  await store.createTurn(
+    workspaceId,
+    siblingThreadId,
+    'Sibling storage attachment.',
+    triggerActor,
+    null,
+    {
+      turnId: siblingTurnId,
+    }
+  );
+  await shutdownControlStoreWorkerClient();
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
+  await shutdownControlStoreWorkerClient();
+  const workspaceConfigRoot = join(root, 'workspaces', workspaceId, 'config');
+  mkdirSync(workspaceConfigRoot, { recursive: true });
+  writeFileSync(
+    join(workspaceConfigRoot, 'workspace.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workspace: {
+        name: 'Storage attachment serving fixture',
+        policy: { mediation: EMPTY_POLICY_DOCUMENT },
+      },
+    })
+  );
+  const configManager = createRuntimeConfigManager({ dataRoot: root });
+  await configManager.bindNativePolicyPublication(core);
+  const seedAttempt = (input: {
+    readonly key: string;
+    readonly threadId: string;
+    readonly turnId: string;
+  }) => {
+    const entry = createSchedulerAdmissionEntry(core, {
+      queueEntryId: `serving-storage-${input.key}`,
+      backendId: 'nanohost',
+      triggerActor,
+      workspaceId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      inputRef: schedulerFixtureInput(workspaceId, input.turnId, 'Storage attachment.'),
+      requestedAgentId: 'agent_worker',
+    });
+    const { attemptId } = createSchedulerExecutionAttempt(core, {
+      entry,
+      preparationInput: { admission: entry },
+    });
+    const launchId = testEntityId('launch', `serving-storage-${input.key}`);
+    const packageSnapshotId = `aepsnap_serving_storage_${input.key}`;
+    bindSchedulerExecutionAttemptSession(core, { attemptId, launchId });
+    finalizeSchedulerExecutionAttemptInput(core, {
+      attemptId,
+      inputRef: packageSnapshotId,
+      bindingRef: `fixture-attempt-binding-${input.key}`,
+    });
+    return {
+      attemptId,
+      launchId,
+      lineage: {
+        workspaceId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        triggerActor,
+        launchId,
+        packageSnapshotId,
+        agentId: 'agent_worker',
+      },
+    };
+  };
+  const originalAttempt = seedAttempt({ key: 'original', threadId, turnId });
+  const siblingAttempt = seedAttempt({
+    key: 'sibling',
+    threadId: siblingThreadId,
+    turnId: siblingTurnId,
   });
-  const first = await openAdmittedTestNanoHost(core);
-  const storage = await prepareNanoHostOwner(core, { enabled: () => true });
-  expect(storage.state).toBe('ready');
-  if (storage.state !== 'ready') throw new Error('Native storage fixture is unavailable.');
+  const attemptId = originalAttempt.attemptId;
+  const launchId = originalAttempt.launchId;
+  const storage = await openAdmittedTestNanoHost(core);
   const { deploymentId } = readDataRootLayoutMarker(root);
   const placement = { targetId: 'fixture-target', identityId: 'fixture-host', deploymentId };
   const now = '2026-11-21T00:00:00.000Z';
   await expect(
-    transitionAdmittedNanoHostRuntimeTarget(first.value, {
+    transitionAdmittedNanoHostRuntimeTarget(storage.value, {
       kind: 'allocate',
       ...placement,
       observedAt: now,
     })
   ).resolves.toMatchObject({ state: 'ready' });
   await expect(
-    transitionAdmittedNanoHostRuntimeTarget(first.value, {
+    transitionAdmittedNanoHostRuntimeTarget(storage.value, {
       kind: 'ready',
       ...placement,
       observedAt: now,
@@ -142,17 +223,44 @@ async function setupAttachment() {
   }
   const target = observed.value;
   const authorized = vi.fn(() => true);
-  const admitted: AdmittedWorkerStorageAttachment = {
-    attemptId,
+  const authorizeFor = (
+    lineage: typeof originalAttempt.lineage
+  ): WorkerStorageAudienceSelection['authorizeContributors'] => {
+    return async (contributors) => {
+      for (const contributor of contributors) authorized(contributor);
+      const policy =
+        configManager.current().workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)
+          ?.config.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT;
+      const result = await storage.value.owner.readSnapshot(
+        'nanohost.core-workspace-storage-audience',
+        [
+          workspaceId,
+          lineage,
+          policy,
+          contributors.map(({ workspaceId, threadId, contributorRef }) => ({
+            workspaceId,
+            threadId,
+            contributorRef,
+          })),
+        ]
+      );
+      if (result.state !== 'ready') throw new Error(`NanoHost audience read: ${result.reason}`);
+      return result.value;
+    };
+  };
+  const authorizeContributors = authorizeFor(originalAttempt.lineage);
+  const admittedFor = (attempt: typeof originalAttempt): AdmittedWorkerStorageAttachment => ({
+    attemptId: attempt.attemptId,
     target,
     readSnapshot: storage.value.owner.readSnapshot,
-    authorizeContributor: authorized,
     expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
     async write(command, authority) {
-      expect(authority.attemptId).toBe(attemptId);
+      expect(authority.attemptId).toBe(attempt.attemptId);
       return storage.value.owner.writeStorageAttachment(command, authority);
     },
-  };
+  });
+  const admitted = admittedFor(originalAttempt);
+  const siblingAdmitted = admittedFor(siblingAttempt);
   const layout = {
     family: 'openkit-worker',
     version: '1',
@@ -163,16 +271,21 @@ async function setupAttachment() {
     targets: [{ target: '/workspace' }],
   };
   const selection = {
-    authorizeContributor: authorized,
+    authorizeContributors,
     layout,
     purpose: 'work' as const,
     responsibleUserId: ownerUserId,
     threadId,
     workspaceId,
   };
+  const siblingSelection = {
+    ...selection,
+    authorizeContributors: authorizeFor(siblingAttempt.lineage),
+    threadId: siblingThreadId,
+  };
   const reservation = {
     ...selection,
-    launchId: 'fixture-session',
+    launchId,
     runtimeTargetId: placement.targetId,
     now,
   };
@@ -221,6 +334,9 @@ async function setupAttachment() {
     activation,
     allocation,
     selection,
+    siblingAdmitted,
+    siblingSelection,
+    siblingThreadId,
     threadId,
     now,
     reservation,
@@ -249,7 +365,7 @@ it.each(['audience', 'membership', 'attempt', 'target', 'revision'] as const)(
     const owner = storage.value.owner;
     const rows = async () => ({
       volume: await readCompleteStorageBinding(owner, reserved.storageRef),
-      sandbox: await readCompleteSandboxRuntime(owner, allocation.sandboxRuntimeId),
+      sandbox: readCompleteSandboxRuntime(core, allocation.sandboxRuntimeId),
     });
     const original = await rows();
     expect(original.volume).toMatchObject({ revision: reserved.revision });
@@ -337,7 +453,9 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     target,
     activation,
     allocation,
-    selection,
+    siblingAdmitted,
+    siblingSelection,
+    siblingThreadId,
     threadId,
     now,
     reservation,
@@ -369,23 +487,20 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     currentSandboxBindingRef: 'fixture-sandbox',
   });
   // S1: a verified Ready publishes the saved idle deadline.
-  expect(
-    await readAdmittedSandboxServing(storage.value.owner, allocation.sandboxBindingRef)
-  ).toMatchObject({
+  expect(readAdmittedSandboxServing(core, allocation.sandboxBindingRef)).toMatchObject({
     lifecycleState: 'open',
     idleExpiresAt: expect.any(String),
   });
-  const siblingThreadId = testEntityId('th', 'serving-sibling');
   const shared = await admitWorkerStorageContributor(
     core,
     {
-      ...selection,
+      ...siblingSelection,
       adjudicatedThreadIds: [threadId, siblingThreadId],
       threadId: siblingThreadId,
       storageRef: attached.storageRef,
       expectedRevision: attached.revision,
     },
-    admitted
+    siblingAdmitted
   );
   expect(shared.contributors.map((contributor) => contributor.threadId).sort()).toEqual(
     [threadId, siblingThreadId].sort()
@@ -450,7 +565,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     },
     admitted
   );
-  expect(await readAdmittedSandboxServing(storage.value.owner, 'fixture-sandbox-2')).toMatchObject({
+  expect(readAdmittedSandboxServing(core, 'fixture-sandbox-2')).toMatchObject({
     lifecycleState: 'closing',
     drainState: 'draining',
     stopDeadlineAt: expect.any(String),

@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -7,27 +7,23 @@ import {
   AgentEnvironmentPackageSchema,
   redactAgentEnvironmentPackageSnapshot,
 } from '@openkit/config-schema';
-import { type ActorRef, writeRetainedV1 } from '@openkit/protocol';
+import type { ActorRef } from '@openkit/protocol';
 import { canonicalNativeEnvironment } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createDefaultWorkerControlGateway } from '../app.js';
 import { refuseScope } from '../bootstrap/readiness.js';
-import { DEFAULT_NOTEBOOK_INDEX, KnowledgeNotebook } from '../knowledge/notebook.js';
-import { DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT } from '../knowledge/okf.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
-  type CoreDb,
-  openBootVerifiedWorkspaceDb,
-  openCoreDb,
-  openWorkspaceDb,
-} from '../storage/db.js';
-import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
-import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
+  type CoreWriteReadQueryMap,
+  type NanoHostSnapshotRead,
+  pairedQueries,
+} from '../storage/core-write-reads.js';
+import { type CoreDb, openBootVerifiedWorkspaceDb, openCoreDb } from '../storage/db.js';
+import { applyMigrations } from '../storage/migrate.js';
+import { readWorkerControlRebuildEvidence } from '../storage/test-support/worker-control-rebuild.fixture.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
@@ -51,6 +47,7 @@ import { ExecutionReconciler } from './execution-reconciler.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   hashWorkerRouteToken,
+  projectWorkerBinding,
   WorkerControlGateway,
   type WorkerControlLineage,
 } from './worker-control-gateway.js';
@@ -77,47 +74,34 @@ interface RestorableWorkerControlFixture {
   readonly workerCapabilityToken: string;
 }
 
-/** Creates the retained predecessor that the real boot migration transfers into native Knowledge. */
-function initializeWorkspaceKnowledgePredecessor(dataRoot: string, workspaceId: string): void {
-  const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
-  const knowledgeBaseId = testEntityId('kb', `worker-control-rebuild:${workspaceId}`);
-  mkdirSync(join(workspaceRoot, 'config'), { recursive: true });
-  writeFileSync(
-    join(workspaceRoot, 'config', 'workspace.jsonc'),
-    `${JSON.stringify(
-      writeRetainedV1({
-        workspace: {
-          name: workspaceId,
-          defaultAgentId: null,
-          defaultKnowledgeBaseId: knowledgeBaseId,
-          knowledgeMounts: [
-            {
-              name: 'managed',
-              backend: 'local',
-              root: 'raw',
-              default: true,
-              knowledgeBaseId,
-            },
-          ],
-        },
-      })
-    )}\n`
-  );
-  const schemaRoot = join(workspaceRoot, 'knowledge', 'schema');
-  mkdirSync(schemaRoot, { recursive: true });
-  writeFileSync(join(schemaRoot, 'scope-schema.yaml'), DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT);
-  new KnowledgeNotebook({
-    repositoryPath: join(workspaceRoot, 'knowledge', 'notebook.git'),
-  }).initialize({
-    files: { 'index.md': DEFAULT_NOTEBOOK_INDEX },
-    metadata: {
-      summary: 'Worker control rebuild fixture',
-      producer: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-      authority: { kind: 'direct', instructionReference: 'test-fixture:worker-control-rebuild' },
-      changeRequest: { requestId: randomUUID(), inputDigest: `sha256:${'0'.repeat(64)}` },
-      sourceReferences: [],
-    },
-  });
+/** Answers the Core-backed NanoHost queries of the independent fixture through the product query owner. */
+function fixtureNanoHostSnapshotRead(
+  coreDb: CoreDb,
+  nanoHost: ReturnType<typeof openNanoHostTestOwner>
+): NanoHostSnapshotRead {
+  return (queryName, params, signal) => {
+    const pair = { core: coreDb, sqlite: nanoHost.sqlite };
+    if (queryName === 'nanohost.core-control-restore')
+      return Promise.resolve({
+        state: 'ready' as const,
+        value: pairedQueries['nanohost.core-control-restore'](pair),
+      });
+    if (queryName === 'nanohost.core-control-token') {
+      const [input] = params as CoreWriteReadQueryMap['nanohost.core-control-token']['params'];
+      return Promise.resolve({
+        state: 'ready' as const,
+        value: pairedQueries['nanohost.core-control-token'](pair, input),
+      });
+    }
+    if (queryName === 'nanohost.core-final-token') {
+      const [input] = params as CoreWriteReadQueryMap['nanohost.core-final-token']['params'];
+      return Promise.resolve({
+        state: 'ready' as const,
+        value: pairedQueries['nanohost.core-final-token'](pair, input),
+      });
+    }
+    return nanoHost.storage.owner.readSnapshot(queryName, params, signal);
+  };
 }
 
 /**
@@ -138,24 +122,26 @@ async function createRestorableWorkerControlFixture(
     readonly recordSnapshot?: boolean;
   } = {}
 ): Promise<RestorableWorkerControlFixture> {
-  vi.useFakeTimers();
-  vi.setSystemTime(new Date('2026-07-13T00:00:06.000Z'));
+  const now = vi.getRealSystemTime();
+  const at = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(now));
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-control-rebuild-'));
   const coreDb = openCoreDb(dataRoot);
   const nanoHost = openNanoHostTestOwner();
-  onTestFinished(() => disposeTestStore(dataRoot, coreDb));
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    disposeTestStore(dataRoot, coreDb);
+  });
 
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
+  const store = await createDemoStore({ dataRoot });
   recordWorkspaceOwnerMembership({
     coreDb,
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
   });
-  // Demo supplies the AEP input without populating the independent rebuild target.
-  const sourceRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-control-rebuild-source-'));
-  onTestFinished(() => disposeTestStore(sourceRoot));
-  const store = await createDemoStore({ dataRoot: sourceRoot });
   const turn = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
@@ -193,12 +179,12 @@ async function createRestorableWorkerControlFixture(
       captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
       agentSetup,
       coreDb,
-      readNanoHostEnvironment: nanoHost.storage.owner.read,
+      readNanoHostEnvironment: nanoHost.storage.owner.readSnapshot,
       launchId: 'launch_00000000-0000-71b5-9df2-90c10d27f16c',
       backend: {
         kind: 'openshell',
       },
-      createdAt: '2026-07-13T00:00:00.000Z',
+      createdAt: at(-6_000),
       requestId: 'req_restore_1',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       turn,
@@ -211,17 +197,11 @@ async function createRestorableWorkerControlFixture(
     defaultsDigest,
     values,
   });
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-  const predecessorDb = openWorkspaceDb(dataRoot, workspaceId);
-  applyScopedMigrations(predecessorDb);
-  predecessorDb.sqlite.close();
-  initializeWorkspaceKnowledgePredecessor(dataRoot, workspaceId);
-  await verifyAndMigrateExistingScopedDatabases(dataRoot);
-  const workspaceDb = openBootVerifiedWorkspaceDb(dataRoot, workspaceId);
+  const workspaceDb = openBootVerifiedWorkspaceDb(dataRoot, environmentPackage.scope.workspaceId);
   try {
     if (options.recordSnapshot !== false) {
       await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
-        createdAt: '2026-07-13T00:00:01.000Z',
+        createdAt: at(-5_000),
         environmentPackage,
       });
     }
@@ -232,7 +212,7 @@ async function createRestorableWorkerControlFixture(
   const entry = await createTestQueueEntry(coreDb, {
     backendId: 'nanohost',
     triggerActor: options.admissionTriggerActor ?? environmentPackage.scope.triggerActor,
-    now: () => '2026-07-13T00:00:02.000Z',
+    now: () => at(-4_000),
     profileRef: 'default',
     queueEntryId: 'queue_restore_1',
     requestId:
@@ -291,32 +271,30 @@ describe('worker control gateway restart hydration', () => {
 
   it('restores the owning AEP for token-only package authentication', async () => {
     const fixture = await createRestorableWorkerControlFixture();
-    const read = fixture.nanoHost.storage.owner.read;
+    const read = fixtureNanoHostSnapshotRead(fixture.coreDb, fixture.nanoHost);
     const gateway = new WorkerControlGateway({
-      resolveTokenBinding: (input) => {
-        const binding = read((sqlite) =>
-          resolveAdmittedNanoHostWorkerBinding(fixture.coreDb, sqlite, input)
-        );
+      resolveTokenBinding: async (input) => {
+        const binding = await read('nanohost.core-control-token', [projectWorkerBinding(input)]);
         if (binding.state !== 'ready') throw new Error('The admitted fixture is unavailable.');
         return binding.value;
       },
     });
 
     try {
-      expect(rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, read)).toEqual({
+      expect(await rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, read)).toEqual({
         state: 'ready',
         value: undefined,
       });
 
-      expect(gateway.authenticatePackageToken(`Bearer ${fixture.workerControlToken}`)).toEqual(
-        redactAgentEnvironmentPackageSnapshot(fixture.environmentPackage)
-      );
-      expect(() =>
+      expect(
+        await gateway.authenticatePackageToken(`Bearer ${fixture.workerControlToken}`)
+      ).toEqual(redactAgentEnvironmentPackageSnapshot(fixture.environmentPackage));
+      await expect(
         gateway.authenticatePackageToken(`Bearer ${fixture.workerInferenceToken}`)
-      ).toThrow();
-      expect(() =>
+      ).rejects.toThrow();
+      await expect(
         gateway.authenticatePackageToken(`Bearer ${fixture.sandboxBindingRef}`)
-      ).toThrow();
+      ).rejects.toThrow();
     } finally {
       fixture.coreDb.sqlite.close();
     }
@@ -337,11 +315,11 @@ describe('worker control gateway restart hydration', () => {
       writeWorkerControlAcceptedRecord(
         { sqlite },
         {
-          acceptedAt: '2026-07-13T00:00:05.000Z',
+          acceptedAt: new Date(Date.now() - 1_000).toISOString(),
           lineage,
           operation: 'heartbeat',
           record: {
-            lastHeartbeatAt: '2026-07-13T00:00:05.000Z',
+            lastHeartbeatAt: new Date(Date.now() - 1_000).toISOString(),
             message: null,
             sequence: 0,
             status: 'starting',
@@ -366,13 +344,13 @@ describe('worker control gateway restart hydration', () => {
       resolveTokenBinding: () => ({ status: 'accepted' }),
     });
     expect(
-      rebuildWorkerControlGatewaySessions(
+      await rebuildWorkerControlGatewaySessions(
         fixture.coreDb,
         gateway,
-        fixture.nanoHost.storage.owner.read
+        fixtureNanoHostSnapshotRead(fixture.coreDb, fixture.nanoHost)
       )
     ).toEqual({ state: 'ready', value: undefined });
-    expect(gateway.authenticatePackageToken(`Bearer ${fixture.workerControlToken}`)).toEqual(
+    expect(await gateway.authenticatePackageToken(`Bearer ${fixture.workerControlToken}`)).toEqual(
       redactAgentEnvironmentPackageSnapshot(fixture.environmentPackage)
     );
     expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat).toBeNull();
@@ -407,15 +385,17 @@ describe('worker control gateway restart hydration', () => {
       },
     });
     const gateway = new WorkerControlGateway();
-    const read = fixture.nanoHost.storage.owner.read;
-    expect(rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, read).state).toBe('ready');
+    const read = fixtureNanoHostSnapshotRead(fixture.coreDb, fixture.nanoHost);
+    expect((await rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, read)).state).toBe(
+      'ready'
+    );
     expect(gateway.getSessionSnapshot(snapshotId)).toBeNull();
 
     fixture.nanoHost.setup((sqlite) => {
       writeWorkerControlAcceptedRecord(
         { sqlite },
         {
-          acceptedAt: '2026-07-13T00:00:05.000Z',
+          acceptedAt: new Date(Date.now() - 1_000).toISOString(),
           lineage,
           operation: 'final_status',
           record: { status: 'completed', stopReason: 'completed' },
@@ -426,11 +406,13 @@ describe('worker control gateway restart hydration', () => {
     });
     await fixture.nanoHost.reopen();
     const missing = { state: 'unavailable', owner: 'nanohost', reason: 'missing' } as const;
-    expect(rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, () => missing)).toBe(
-      missing
-    );
+    expect(
+      await rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, async () => missing)
+    ).toBe(missing);
     expect(gateway.getSessionSnapshot(snapshotId)).toBeNull();
-    expect(rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, read).state).toBe('ready');
+    expect((await rebuildWorkerControlGatewaySessions(fixture.coreDb, gateway, read)).state).toBe(
+      'ready'
+    );
     expect(gateway.getSessionSnapshot(snapshotId)).toMatchObject({ packageSnapshotId: snapshotId });
   });
 
@@ -452,15 +434,15 @@ describe('worker control gateway restart hydration', () => {
 
       try {
         expect(
-          rebuildWorkerControlGatewaySessions(
+          await rebuildWorkerControlGatewaySessions(
             fixture.coreDb,
             gateway,
-            fixture.nanoHost.storage.owner.read
+            fixtureNanoHostSnapshotRead(fixture.coreDb, fixture.nanoHost)
           )
         ).toEqual({ state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' });
-        expect(() =>
+        await expect(
           gateway.authenticatePackageToken(`Bearer ${fixture.workerControlToken}`)
-        ).toThrow();
+        ).rejects.toThrow();
       } finally {
         fixture.coreDb.sqlite.close();
       }
@@ -513,16 +495,14 @@ async function createClosedPredecessorFixture(
   vi.setSystemTime(new Date(now));
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-control-isolation-'));
   const coreDb = openCoreDb(dataRoot);
-  const sourceRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-control-isolation-source-'));
   onTestFinished(async () => {
     await shutdownControlStoreWorkerClient();
     disposeTestStore(dataRoot, coreDb);
-    disposeTestStore(sourceRoot);
   });
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
   const storage = await openAdmittedTestNanoHost(coreDb);
-  const store = await createDemoStore({ dataRoot: sourceRoot });
+  const store = await createDemoStore({ dataRoot });
   const healthyWorkspace = await store.createWorkspace('Healthy restore isolation');
   // Each Turn runs on its own Thread; one Thread admits only one nonterminal Turn.
   const predecessorThread = await store.createThread(DEMO_WORKSPACE_ID, 'Predecessor Thread');
@@ -566,7 +546,7 @@ async function createClosedPredecessorFixture(
         captureCoverage: (await store.getTurnCaptureCoverage(turn.id))!,
         agentSetup,
         coreDb,
-        readNanoHostEnvironment: storage.value.owner.read,
+        readNanoHostEnvironment: storage.value.owner.readSnapshot,
         launchId,
         backend: { kind: 'openshell' },
         createdAt: at(-6_000),
@@ -580,12 +560,7 @@ async function createClosedPredecessorFixture(
   };
   for (const workspaceId of [DEMO_WORKSPACE_ID, healthyWorkspace.id]) {
     recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: ISOLATION_USER_ID });
-    const predecessorDb = openWorkspaceDb(dataRoot, workspaceId);
-    applyScopedMigrations(predecessorDb);
-    predecessorDb.sqlite.close();
-    initializeWorkspaceKnowledgePredecessor(dataRoot, workspaceId);
   }
-  await verifyAndMigrateExistingScopedDatabases(dataRoot);
   const owners = [
     {
       name: 'predecessor',
@@ -715,12 +690,7 @@ async function createClosedPredecessorFixture(
       .prepare('SELECT * FROM scheduler_execution_attempts ORDER BY rowid')
       .all(),
     steps: coreDb.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY rowid').all(),
-    ...readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-      records: sqlite.prepare('SELECT * FROM worker_control_records ORDER BY rowid').all(),
-      sequences: sqlite
-        .prepare('SELECT * FROM worker_control_sequence_fingerprints ORDER BY rowid')
-        .all(),
-    })),
+    ...readWorkerControlRebuildEvidence(coreDb),
   });
   const acceptedReceipts = durableReceipts();
   // Faults follow the real history. None of them can be produced by the replay path itself.
@@ -768,10 +738,11 @@ async function createClosedPredecessorFixture(
     acceptedPackageBytes,
     acceptedReceipts,
     durableReceipts,
-    hydrate: () => {
+    hydrate: async () => {
       const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
       try {
         const gateway = createDefaultWorkerControlGateway(coreDb, undefined, storage);
+        await gateway.waitForRestore();
         const holds = log.mock.calls.flatMap(([line]) => {
           try {
             const event = JSON.parse(String(line)) as { event?: unknown };
@@ -813,14 +784,17 @@ describe('closed predecessor restore isolation', () => {
   };
 
   /** Every owner is held: no new Session registers and no live Turn authenticates. */
-  const expectSharedHold = (f: Fixture, hydrated: ReturnType<Fixture['hydrate']>) => {
+  const expectSharedHold = async (
+    f: Fixture,
+    hydrated: Awaited<ReturnType<Fixture['hydrate']>>
+  ) => {
     expect(hydrated.holds).toEqual([]);
     expect(hydrated.gateway.restoreHeld()).toBe(true);
     expect(() => hydrated.gateway.registerSession(f.newSession)).toThrow(
       expect.objectContaining({ code: 'worker_observation_storage_unavailable', status: 503 })
     );
     for (const token of [f.healthy.tokens[0], f.predecessor.tokens[0]])
-      expect(() => hydrated.gateway.authenticatePackageToken(`Bearer ${token}`)).toThrow(
+      await expect(hydrated.gateway.authenticatePackageToken(`Bearer ${token}`)).rejects.toThrow(
         expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 })
       );
     expect(hydrated.gateway.getSessionSnapshot(f.predecessor.lineage.packageSnapshotId)).toBeNull();
@@ -828,7 +802,7 @@ describe('closed predecessor restore isolation', () => {
 
   it('restores the closed predecessor with the healthy owner when its own evidence qualifies', async () => {
     const f = await createClosedPredecessorFixture('none');
-    const { gateway, holds } = f.hydrate();
+    const { gateway, holds } = await f.hydrate();
 
     expect(holds).toEqual([]);
     expect(gateway.restoreHeld()).toBe(false);
@@ -836,11 +810,13 @@ describe('closed predecessor restore isolation', () => {
       packageSnapshotId: f.predecessor.lineage.packageSnapshotId,
     });
     await expectExactReplay(f, gateway);
-    expect(gateway.authenticatePackageToken(`Bearer ${f.healthy.tokens[0]}`)).toEqual(
+    expect(await gateway.authenticatePackageToken(`Bearer ${f.healthy.tokens[0]}`)).toEqual(
       redactAgentEnvironmentPackageSnapshot(f.healthy.environmentPackage)
     );
     // The closed token can replay its exact final; ordinary package requests still require a live lease.
-    expect(() => gateway.authenticatePackageToken(`Bearer ${f.predecessor.tokens[0]}`)).toThrow(
+    await expect(
+      gateway.authenticatePackageToken(`Bearer ${f.predecessor.tokens[0]}`)
+    ).rejects.toThrow(
       expect.objectContaining({ code: 'worker_control_lease_not_live', status: 403 })
     );
     expect(gateway.registerSession(f.newSession)).toMatchObject({
@@ -857,10 +833,12 @@ describe('closed predecessor restore isolation', () => {
     'holds only the closed predecessor whose own Workspace cannot prove its replay: %s',
     async (fault, causeCode) => {
       const f = await createClosedPredecessorFixture(fault);
-      const { gateway, holds } = f.hydrate();
+      const { gateway, holds } = await f.hydrate();
 
       // The old route is not restored, so its exact replay stays refused.
-      expect(() => gateway.authenticatePackageToken(`Bearer ${f.predecessor.tokens[0]}`)).toThrow(
+      await expect(
+        gateway.authenticatePackageToken(`Bearer ${f.predecessor.tokens[0]}`)
+      ).rejects.toThrow(
         expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 })
       );
       expect(gateway.getSessionSnapshot(f.predecessor.lineage.packageSnapshotId)).toBeNull();
@@ -869,10 +847,9 @@ describe('closed predecessor restore isolation', () => {
         status: 401,
       });
       // The healthy Workspace keeps serving: its live Turn restores and a new Session registers.
-      let siblingPackage: ReturnType<WorkerControlGateway['authenticatePackageToken']> | undefined;
-      expect(() => {
-        siblingPackage = gateway.authenticatePackageToken(`Bearer ${f.healthy.tokens[0]}`);
-      }, 'healthy Workspace sibling authenticates after restore').not.toThrow();
+      const siblingPackage = await gateway.authenticatePackageToken(
+        `Bearer ${f.healthy.tokens[0]}`
+      );
       expect(siblingPackage).toEqual(
         redactAgentEnvironmentPackageSnapshot(f.healthy.environmentPackage)
       );
@@ -896,7 +873,7 @@ describe('closed predecessor restore isolation', () => {
         if (fault === 'malformed-package') expect(retained).toBe('{');
         else expect(JSON.parse(retained).schemaVersion).toBe(2);
         writeFileSync(f.predecessorPackagePath, f.acceptedPackageBytes);
-        const repaired = f.hydrate();
+        const repaired = await f.hydrate();
         expect(repaired.holds).toEqual([]);
         expect(
           repaired.gateway.getSessionSnapshot(f.predecessor.lineage.packageSnapshotId)
@@ -908,7 +885,7 @@ describe('closed predecessor restore isolation', () => {
 
   it('restores a closing first-final candidate and serves its first final when its evidence qualifies', async () => {
     const f = await createClosedPredecessorFixture('none', 'closing');
-    const { gateway, holds } = f.hydrate();
+    const { gateway, holds } = await f.hydrate();
 
     expect(holds).toEqual([]);
     expect(await gateway.recordFinalStatus(predecessorFinalFor(f))).toMatchObject({
@@ -925,7 +902,7 @@ describe('closed predecessor restore isolation', () => {
       const f = await createClosedPredecessorFixture(fault, 'closing');
 
       // Its still-eligible first final must not become a terminal 401.
-      expectSharedHold(f, f.hydrate());
+      await expectSharedHold(f, await f.hydrate());
     }
   );
 
@@ -935,7 +912,7 @@ describe('closed predecessor restore isolation', () => {
       const f = await createClosedPredecessorFixture(fault);
 
       // The valid final qualifies the replay; the shared Native read must still decide first.
-      expectSharedHold(f, f.hydrate());
+      await expectSharedHold(f, await f.hydrate());
     }
   );
 
@@ -974,7 +951,7 @@ describe('closed predecessor restore isolation', () => {
             'artifact_predecessor'
           );
       });
-      expectSharedHold(f, f.hydrate());
+      await expectSharedHold(f, await f.hydrate());
     }
   );
 
@@ -983,7 +960,7 @@ describe('closed predecessor restore isolation', () => {
     async (fault) => {
       const f = await createClosedPredecessorFixture(fault, 'open');
       const advanceIdleCleanup = vi.fn(async () => {});
-      expectSharedHold(f, f.hydrate());
+      await expectSharedHold(f, await f.hydrate());
       await expect(
         new ExecutionReconciler({
           coreDb: f.coreDb,
@@ -996,10 +973,12 @@ describe('closed predecessor restore isolation', () => {
 
       if (fault === 'malformed-package') {
         writeFileSync(f.predecessorPackagePath, f.acceptedPackageBytes);
-        const { gateway, holds } = f.hydrate();
+        const { gateway, holds } = await f.hydrate();
         expect(gateway.restoreHeld()).toBe(false);
         expect(holds).toEqual([]);
-        expect(gateway.authenticatePackageToken(`Bearer ${f.predecessor.tokens[0]}`)).toBeTruthy();
+        expect(
+          await gateway.authenticatePackageToken(`Bearer ${f.predecessor.tokens[0]}`)
+        ).toBeTruthy();
         expect(f.durableReceipts()).toEqual(f.acceptedReceipts);
       }
     }
@@ -1008,6 +987,6 @@ describe('closed predecessor restore isolation', () => {
   it('still holds every owner when the shared replay authority itself is untrustworthy', async () => {
     const f = await createClosedPredecessorFixture('shared-final-record');
 
-    expectSharedHold(f, f.hydrate());
+    await expectSharedHold(f, await f.hydrate());
   });
 });
