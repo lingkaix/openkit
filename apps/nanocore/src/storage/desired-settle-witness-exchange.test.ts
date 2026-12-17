@@ -2,13 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalJsonText } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { expect, it, onTestFinished } from 'vitest';
 import {
   localCoreJournalIntent,
   readCoreIdleDeleteReceipt,
 } from '../runtime/core-journal-records.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
+} from '../runtime/execution-attempt-records.js';
 import {
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
   readExecutionJournalInvocation,
@@ -18,16 +23,20 @@ import {
 } from '../runtime/execution-journal.js';
 import { workerEnvironmentEffectRequestId } from '../runtime/nanohost-effect-identity.js';
 import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { currentAdmittedTestNanoHostStorage } from '../test-support/admitted-nanohost.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { writeOpenCoreIdleDeleteIntent } from '../test-support/open-core-idle-delete.js';
-import { disposeTestStore } from '../test-support/store.js';
+import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
 import { observeReceiptPump, refuseIdleReceipt } from './core-write-idle-receipt.fixture.js';
 import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
+import { seedU3StoppedSandboxRuntimeRecord } from './test-support/host-desired-objects-u3.fixture.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
 const PRIOR_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000091';
@@ -97,6 +106,16 @@ async function openExchange(label: string) {
     receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
     nativeStorage,
   };
+  const barrier = nativeStorage.v2?.publicationBarrier ?? nativeStorage.publicationBarrier;
+  barrier?.registerActiveConnection({
+    targetId: readiness.targetId,
+    identityId: readiness.identityId,
+    deploymentId: readiness.deploymentId,
+    connectionGeneration: readiness.connectionGeneration,
+    connectionId: readiness.connectionId,
+    physicalEpoch: readiness.physicalEpoch,
+    receiptStoreId: readiness.receiptStoreId,
+  });
   const exchange = createNanoHostObjectExchange({
     requireExchangeReadiness: () => readiness,
     readCurrentReadiness: () => readiness,
@@ -188,12 +207,14 @@ it('S2 a new Host never_started does not cancel a prior-Epoch Sandbox', async ()
   const { exchange, targetId, conn, connectionGeneration, renewals, objectId, upserted } =
     await openPriorSandbox('derived');
   expect(upserted).not.toBeInstanceOf(Error);
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.revision).toBe(1);
   const reply = await exchange
     .exchange(
       conn,
       inventory(
-        1,
-        1,
+        2,
+        emitted.revision,
         [{ id: objectId, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
         connectionGeneration
       )
@@ -204,7 +225,7 @@ it('S2 a new Host never_started does not cancel a prior-Epoch Sandbox', async ()
   expect(record?.originEpochId).toBe(PRIOR_EPOCH);
   expect(record?.want).toBe('absent');
   expect(record?.lastObservedSeq).toBeNull();
-  expect(renewals()).toBe(1);
+  expect(renewals()).toBe(2);
 });
 
 it('S5 a caller-supplied Epoch does not replace the Sandbox origin', async () => {
@@ -214,12 +235,14 @@ it('S5 a caller-supplied Epoch does not replace the Sandbox origin', async () =>
     expect(await exchange.readDesiredObject(targetId, objectId)).toBeNull();
     return;
   }
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.revision).toBe(1);
   const reply = await exchange
     .exchange(
       conn,
       inventory(
-        1,
-        1,
+        2,
+        emitted.revision,
         [{ id: objectId, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
         connectionGeneration
       )
@@ -229,7 +252,7 @@ it('S5 a caller-supplied Epoch does not replace the Sandbox origin', async () =>
   expect(record?.originEpochId).toBe(PRIOR_EPOCH);
   expect(record?.want).toBe('absent');
   expect(reply).not.toBeInstanceOf(Error);
-  expect(renewals()).toBe(1);
+  expect(renewals()).toBe(2);
 });
 
 it('S5 a null origin does not replace the Sandbox origin', async () => {
@@ -239,12 +262,14 @@ it('S5 a null origin does not replace the Sandbox origin', async () => {
     expect(await exchange.readDesiredObject(targetId, objectId)).toBeNull();
     return;
   }
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.revision).toBe(1);
   const reply = await exchange
     .exchange(
       conn,
       inventory(
-        1,
-        1,
+        2,
+        emitted.revision,
         [{ id: objectId, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
         connectionGeneration
       )
@@ -254,7 +279,7 @@ it('S5 a null origin does not replace the Sandbox origin', async () => {
   expect(record?.originEpochId).toBe(PRIOR_EPOCH);
   expect(record?.want).toBe('absent');
   expect(reply).not.toBeInstanceOf(Error);
-  expect(renewals()).toBe(1);
+  expect(renewals()).toBe(2);
 });
 
 async function idleStop(mode: 'receiver' | 'receipt-failure') {
@@ -293,11 +318,23 @@ async function idleStop(mode: 'receiver' | 'receipt-failure') {
 }
 
 it('S7 a refused Stop receipt does not forget the Sandbox', async () => {
-  const { coreDb, exchange, conn, frame, original, renewals, targetId, objectId, pending } =
-    await idleStop('receiver');
+  const {
+    coreDb,
+    exchange,
+    conn,
+    connectionGeneration,
+    frame,
+    original,
+    renewals,
+    targetId,
+    objectId,
+    pending,
+  } = await idleStop('receiver');
   expect(original().control.physicalFenceRefs).toEqual([PRIOR_EPOCH]);
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.revision).toBe(1);
   const attempts = observeReceiptPump();
-  const reply = await exchange.exchange(conn, frame(1)).catch((error: unknown) => error);
+  const reply = await exchange.exchange(conn, frame(2)).catch((error: unknown) => error);
   const record = await exchange.readDesiredObject(targetId, objectId);
   expect(attempts()).toBe(1);
   expect(reply).not.toBeInstanceOf(Error);
@@ -306,27 +343,56 @@ it('S7 a refused Stop receipt does not forget the Sandbox', async () => {
   expect(step.state).toBe('intent');
   expect(readCoreIdleDeleteReceipt(coreDb, step)).toBeNull();
   expect(pending()).toBe('pending');
-  expect(renewals()).toBe(1);
+  expect(renewals()).toBe(2);
 });
 
 it('S7 a failed idle receipt write withholds health until a retry settles once', async () => {
-  const { coreDb, exchange, conn, frame, renewals, targetId, objectId, pending, deleteRequestId } =
-    await idleStop('receipt-failure');
+  const {
+    coreDb,
+    exchange,
+    conn,
+    connectionGeneration,
+    frame,
+    renewals,
+    targetId,
+    objectId,
+    pending,
+    deleteRequestId,
+  } = await idleStop('receipt-failure');
+  await seedU3StoppedSandboxRuntimeRecord(coreDb, {
+    targetId,
+    sandboxRuntimeId: objectId,
+    originPhysicalEpoch: TEST_EPOCH,
+    sandboxBindingRef: `bind-${objectId}`,
+    imageDigest: TEST_DIGEST,
+    stoppedAt: '2026-12-14T00:00:00.000Z',
+    stopRequestId: deleteRequestId,
+  });
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.revision).toBe(1);
+  expect(renewals()).toBe(1);
   const refusal = refuseIdleReceipt(coreDb, deleteRequestId);
-  for (const seq of [1, 1, 2]) {
-    await refusal.reject(exchange.exchange(conn, frame(seq)));
-    expect(renewals()).toBe(0);
-    refusal.pending();
-    expect(pending()).toBe('pending');
-  }
+  await refusal.reject(exchange.exchange(conn, frame(2)));
+  expect(renewals()).toBe(1);
+  refusal.pending();
+  expect(pending()).toBe('pending');
+  // Exact cursor replay returns the original apply-sync reply without renewing H1 while driving the pump.
+  await exchange.exchange(conn, frame(2));
+  expect(renewals()).toBe(1);
+  refusal.pending();
+  expect(pending()).toBe('pending');
+  await refusal.reject(exchange.exchange(conn, frame(3)));
+  expect(renewals()).toBe(1);
+  refusal.pending();
+  expect(pending()).toBe('pending');
   expect(refusal.attempts()).toBeGreaterThan(1);
   refusal.release();
-  await exchange.exchange(conn, frame(3));
-  expect(renewals()).toBe(1);
+  await exchange.exchange(conn, frame(4));
+  expect(renewals()).toBe(2);
   const receipt = refusal.settled();
   expect(pending()).toBe('completed');
   expect((await exchange.readDesiredObject(targetId, objectId))?.want).toBe('forget');
-  await exchange.exchange(conn, frame(3));
+  await exchange.exchange(conn, frame(4));
   expect(refusal.settled()).toEqual(receipt);
 });
 
@@ -397,12 +463,14 @@ async function openInspection() {
 it('S7 an unknown inspection settles the step unknown and closes the root', async () => {
   const { exchange, targetId, conn, connectionGeneration, coreDb, requestId, ref, renewals } =
     await openInspection();
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  expect(emitted.revision).toBe(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision);
   const reply = await exchange
     .exchange(
       conn,
       inventory(
-        1,
-        readNanoHostDesiredSet(coreDb.sqlite, targetId).revision,
+        2,
+        emitted.revision,
         [
           {
             id: requestId,
@@ -427,7 +495,7 @@ it('S7 an unknown inspection settles the step unknown and closes the root', asyn
   expect(root.phase).toBe('closed');
   expect(row?.want).not.toBe('forget');
   expect(reply).not.toBeInstanceOf(Error);
-  expect(renewals()).toBe(1);
+  expect(renewals()).toBe(2);
 });
 
 it('S7 an absent never_started inspection does not satisfy the open receipt', async () => {
@@ -438,12 +506,23 @@ it('S7 an absent never_started inspection does not satisfy the open receipt', as
   expect(emitted.objects).toMatchObject([{ id: requestId, want: 'run' }]);
   expect(renewals()).toBe(1);
   await exchange.advanceDesiredWant(targetId, requestId, 'absent');
+  const emittedAbsent = await exchange.exchange(
+    conn,
+    inventory(
+      2,
+      emitted.revision,
+      [{ id: requestId, kind: 'storage', phase: 'queued', waitsFor: [] }],
+      connectionGeneration
+    )
+  );
+  expect(emittedAbsent.revision).toBe(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision);
+  expect(renewals()).toBe(2);
   const reply = await exchange
     .exchange(
       conn,
       inventory(
-        2,
-        readNanoHostDesiredSet(coreDb.sqlite, targetId).revision,
+        3,
+        emittedAbsent.revision,
         [{ id: requestId, kind: 'storage', phase: 'absent', proof: { kind: 'never_started' } }],
         connectionGeneration
       )
@@ -455,7 +534,7 @@ it('S7 an absent never_started inspection does not satisfy the open receipt', as
   expect(row?.want).not.toBe('forget');
   expect(root.phase).toBe('open');
   expect(root.openSteps).toHaveLength(1);
-  expect(renewals()).toBe(2);
+  expect(renewals()).toBe(3);
 });
 
 async function stageTransfer(op: 'export' | 'collect') {
@@ -498,10 +577,10 @@ async function stageTransfer(op: 'export' | 'collect') {
     want: 'run',
     spec,
   });
-  const wire = (sha256?: string) =>
+  const wire = (seq: number, appliedRevision: number, sha256?: string) =>
     inventory(
-      1,
-      revision,
+      seq,
+      appliedRevision,
       [
         {
           id: objectId,
@@ -513,24 +592,34 @@ async function stageTransfer(op: 'export' | 'collect') {
       ],
       fx.connectionGeneration
     );
-  return { ...fx, objectId, prop, statusMeta, wire };
+  return { ...fx, objectId, prop, statusMeta, wire, revision };
 }
 
 it.each(['export', 'collect'] as const)(
   'S4 a %s report whose digest does not match the staged digest is refused',
   async (op) => {
-    const { exchange, targetId, conn, objectId, prop, statusMeta, wire, renewals } =
-      await stageTransfer(op);
+    const {
+      exchange,
+      targetId,
+      conn,
+      connectionGeneration,
+      objectId,
+      prop,
+      statusMeta,
+      wire,
+      renewals,
+    } = await stageTransfer(op);
     await exchange.advanceDesiredWant(targetId, objectId, 'run', {
       [prop]: { ...statusMeta, sha256: TEST_DIGEST },
     });
+    const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
     const answer = await exchange
-      .exchange(conn, wire(`sha256:${'b'.repeat(64)}`))
+      .exchange(conn, wire(2, emitted.revision, `sha256:${'b'.repeat(64)}`))
       .catch((error: unknown) => error);
     const row = await exchange.readDesiredObject(targetId, objectId);
     expect(answer).not.toBeInstanceOf(Error);
     expect(row?.want).toBe('absent');
-    expect(renewals()).toBe(1);
+    expect(renewals()).toBe(2);
   }
 );
 
@@ -570,11 +659,12 @@ it.each(['export', 'collect'] as const)(
     await exchange.advanceDesiredWant(targetId, objectId, 'run', {
       [prop]: { ...statusMeta, sha256: TEST_DIGEST },
     });
+    const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
     const mismatched = await exchange
-      .exchange(conn, wire(`sha256:${'b'.repeat(64)}`))
+      .exchange(conn, wire(2, emitted.revision, `sha256:${'b'.repeat(64)}`))
       .catch((error: unknown) => error);
     expect(mismatched).not.toBeInstanceOf(Error);
-    expect(renewals()).toBe(1);
+    expect(renewals()).toBe(2);
     await exchange
       .advanceDesiredWant(targetId, objectId, 'run', { [prop]: statusMeta })
       .catch(() => undefined);
@@ -584,7 +674,7 @@ it.each(['export', 'collect'] as const)(
       .exchange(
         conn,
         inventory(
-          2,
+          3,
           applied,
           [
             {
@@ -602,17 +692,53 @@ it.each(['export', 'collect'] as const)(
     const row = await exchange.readDesiredObject(targetId, objectId);
     expect(row?.want).toBe('absent');
     expect(answer).not.toBeInstanceOf(Error);
-    expect(renewals()).toBe(2);
+    expect(renewals()).toBe(3);
   }
 );
 
 it('S9 a repeated steady Sync writes nothing to Core', async () => {
   const { coreDb, exchange, targetId, conn, connectionGeneration } = await openExchange('steady');
   const objectId = 'sbxi_01950000-0000-7000-8000-000000000311';
-  await exchange.admitSandboxObject({ spec: makeSandboxSpec(objectId, 'c'.repeat(64)) });
+  const baseSpec = makeSandboxSpec(objectId, 'c'.repeat(64));
+  const store = createTestStore({ dataRoot: coreDb.dataRoot });
+  const ownerUserId = ensureLocalUser(coreDb);
+  const { id: workspaceId } = await store.createWorkspace('Steady sync attempt');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Steady sync thread');
+  const admission = createSchedulerAdmissionEntry(coreDb, {
+    workspaceId,
+    threadId,
+    turnId: allocateEntityId('tu'),
+    queueEntryId: `queue-${workspaceId}-${randomUUID().slice(0, 8)}`,
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: 'in_steady_sync',
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+    entry: admission,
+    preparationInput: {},
+  });
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: baseSpec.packageSnapshotId,
+    bindingRef: baseSpec.sandboxBindingRef,
+  });
+  await exchange.admitSandboxObject({
+    spec: { ...baseSpec, attemptId, leaseId: attemptId },
+  });
+  const emitted = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
   const wire = inventory(
-    1,
-    1,
+    2,
+    emitted.revision,
     [
       {
         id: objectId,
