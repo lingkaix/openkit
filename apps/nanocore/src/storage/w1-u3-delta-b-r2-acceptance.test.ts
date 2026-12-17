@@ -4,10 +4,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import type Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
-import { localCoreJournalIntent } from '../runtime/core-journal-records.js';
+import {
+  localCoreJournalIntent,
+  readCoreIdleDeleteReceipt,
+} from '../runtime/core-journal-records.js';
 import {
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
   encodeExecutionJournalValue,
@@ -17,10 +21,8 @@ import {
   writeRetirementInspectionStep,
 } from '../runtime/execution-journal.js';
 import { workerEnvironmentEffectRequestId } from '../runtime/nanohost-effect-identity.js';
-import {
-  mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
-} from '../test-support/admitted-nanohost.js';
+import { NanoHostObjectExchangeError } from '../runtime/nanohost-object-exchange.js';
+import { mutateAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
 import {
   acquire,
   build,
@@ -49,6 +51,7 @@ import {
   targetId,
 } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
+import { readNativeHandoffOutboxRow } from './test-support/w1-u3-delta-b-acceptance.fixture.js';
 import { changeExecutionBinding } from './w1-b-facts.fixture.js';
 
 const makeSpec = (deleteRequestId = 'a'.repeat(64)): HostSandboxObjectSpec => {
@@ -185,27 +188,37 @@ it('BR2 R6: an advance cannot occupy a sibling admission key', async () => {
 });
 it('BR3 R6: large replay is not a protocol fault at the public exchange', async () => {
   const f = await open();
-  const body = Buffer.alloc(20_000, 0x23);
-  const spec = buildSpec(body);
-  const call = () =>
-    f.exchange.upsertDesiredObject(
-      targetId,
-      { id: objectId, kind: 'image', want: 'run', spec },
-      { ...identity, operation: 'image.build' },
-      {
-        digest: spec.dockerfileDigest,
-        byteLength: spec.dockerfileByteLength,
-        contentBase64: body.toString('base64'),
-      }
-    );
-  const revision = await call();
-  const second = await observe(call());
-  expect(f.object(objectId)?.desiredRevision).toBe(revision);
-  if (!second.ok)
-    expect(second.error, String(second.error)).not.toMatchObject({
-      code: 'nanohost_object_protocol_fault',
-      status: 500,
+  const spec = { ...makeSpec(), environment: { NOTE: 'a'.repeat(20_000) } };
+  const id = spec.incarnationId;
+  const object = { id, kind: 'sandbox' as const, want: 'run' as const, spec };
+  const revision = await f.exchange.upsertDesiredObject(targetId, object);
+  const stored = f.object(id);
+  const steps = () =>
+    f.core.sqlite.prepare('SELECT count(*) FROM control_execution_steps').pluck().get();
+  const stepsBefore = steps();
+  const replay = await observe(f.exchange.upsertDesiredObject(targetId, object));
+  expect(replay.ok, replay.ok ? 'replay retained a body' : String(replay.error)).toBe(false);
+  if (!replay.ok)
+    expect(replay.error).toMatchObject({ status: 409, code: 'nanohost_object_reply_not_retained' });
+  expect(f.object(id)).toEqual(stored);
+  expect(f.object(id)?.desiredRevision).toBe(revision);
+  expect(steps()).toBe(stepsBefore);
+  const advanced = await f.exchange.advanceDesiredWant(targetId, id, 'absent');
+  const withdrawn = f.object(id);
+  const advanceReplay = await observe(f.exchange.advanceDesiredWant(targetId, id, 'absent'));
+  expect(
+    advanceReplay.ok,
+    advanceReplay.ok ? 'advance retained a body' : String(advanceReplay.error)
+  ).toBe(false);
+  if (!advanceReplay.ok) {
+    expect(advanceReplay.error).toMatchObject({
+      status: 409,
+      code: 'nanohost_object_reply_not_retained',
     });
+  }
+  expect(f.object(id)).toEqual(withdrawn);
+  expect(f.object(id)?.desiredRevision).toBe(advanced);
+  expect(steps()).toBe(stepsBefore);
 });
 it('BR4 R7: a backup cannot acquire its cut while a W8 receipt readback is in flight', async () => {
   const f = await open();
@@ -347,16 +360,25 @@ it('BR6 R8: failed is not a release proof for an exposed storage object', async 
 });
 it('BR7 R8: an object returned by the Sync handoff is exposed, even if admitted during delivery', async () => {
   const sibling = '3'.repeat(64);
+  let admittedDuringDelivery = false;
   const f = await open(async () => {
     await f.exchange.upsertDesiredObject(targetId, { ...image, id: sibling });
+    admittedDuringDelivery = true;
   });
   await build(f);
-  const reply = await f.sync(1, 0, success({ digest: imageDigest }));
-  const emitted = reply.objects.some((o) => o.id === sibling && o.want === 'run');
-  const contact = f.object(sibling)?.contactLevel;
+  const sent = await f.sync(1, 0);
+  expect(sent.objects.some((o) => o.id === objectId && o.want === 'run')).toBe(true);
+  const reported = await f.sync(2, sent.revision, success({ digest: imageDigest }));
+  expect(admittedDuringDelivery).toBe(true);
+  expect(reported.objects.some((o) => o.id === sibling)).toBe(false);
+  const follow = await f.sync(3, reported.revision, success({ digest: imageDigest }));
+  expect(follow.objects.some((o) => o.id === sibling && o.want === 'run')).toBe(true);
+  expect(f.object(sibling)?.contactLevel).toBe(1);
   await f.exchange.advanceDesiredWant(targetId, sibling, 'absent');
-  if (emitted)
-    expect({ contact, want: f.object(sibling)?.want }).toEqual({ contact: 1, want: 'absent' });
+  expect({ contact: f.object(sibling)?.contactLevel, want: f.object(sibling)?.want }).toEqual({
+    contact: 1,
+    want: 'absent',
+  });
 });
 it('BR8 R10: refuse a build whose complete handoff projection cannot be constructed', async () => {
   const f = await open();
@@ -369,8 +391,16 @@ it('BR8 R10: refuse a build whose complete handoff projection cannot be construc
       spec: buildSpec(body),
     })
   );
-  if (!admitted.ok) return;
-  await f.sync(1, 0, success({ digest: imageDigest }));
+  if (!admitted.ok) {
+    expect(admitted.error).toMatchObject({
+      status: 409,
+      code: 'nanohost_object_protocol_fault',
+    });
+    expect(f.object(objectId)).toBeFalsy();
+    return;
+  }
+  const sent = await f.sync(1, 0);
+  await f.sync(2, sent.revision, success({ digest: imageDigest }));
   const outbox = f.core.sqlite
     .prepare(
       'SELECT state,projection_json AS projection FROM host_native_handoff_outbox WHERE object_id=?'
@@ -386,40 +416,43 @@ it('BR8 R10: refuse a build whose complete handoff projection cannot be construc
   });
 });
 it('BR9 R10: Native does not accept the correct acquisition digest for a different execution owner', async () => {
-  let forwarded = false;
+  const other = { executionId: randomUUID(), stepId: randomUUID() };
+  let setupFailure: unknown;
+  let refused = false;
   const f = await open(async (input) => {
-    expect.soft(input).not.toHaveProperty('originalExecution');
-    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
-      expect(ref).toBeDefined();
-      return {
-        ...ref,
-        owner: { kind: 'workspace', workspaceId: 'ws_01950000-0000-7000-8000-000000000309' },
+    try {
+      expect(input).not.toHaveProperty('originalExecution');
+      changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+        expect(ref).toMatchObject({
+          executionId: expect.any(String),
+          stepId: expect.any(String),
+        });
+        return other;
+      });
+      const projection = JSON.parse(imageOutbox(f.core.sqlite).projection) as {
+        originalExecutionRef?: unknown;
+        acquisitionDecisionDigest?: unknown;
       };
-    });
+      expect(projection.originalExecutionRef).toEqual(other);
+      expect(projection.acquisitionDecisionDigest).toEqual(expect.any(String));
+    } catch (error) {
+      setupFailure = error;
+      throw error;
+    }
     const delivery = await observe(
       settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
-    expect.soft(delivery.ok).toBe(false);
-    forwarded = true;
-    throw new Error('stop the original delivery');
+    refused = !delivery.ok;
+    if (!delivery.ok) throw new Error('stop the original delivery');
   });
   const a = await acquire(f);
   await a.send();
   const sent = await f.sync(1, 0);
-  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
-  expect(forwarded).toBe(true);
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
-  await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
-    databaseKey: `core:${f.core.sqlite.name}`,
-    targetId,
-    objectId,
-    handoffKind: 'image-prepared',
-  });
-  const evidence = {
-    receipt: !!(await f.receipt()),
-    completed: !!f.object(objectId)?.settlementMeta?.completedNativeHandoff,
-  };
-  expect(evidence, JSON.stringify(evidence)).toEqual({ receipt: false, completed: false });
+  const settled = await observe(f.sync(2, sent.revision, success({ digest: imageDigest })));
+  expect(setupFailure, String(setupFailure)).toBeUndefined();
+  expect(refused).toBe(true);
+  expect(settled.ok).toBe(false);
+  await expectImageReceiptUnpublished(f);
 });
 
 it('BR10 R10: stopped on the same binding without this stop occurrence is not the receipt for this idle Delete', async () => {
@@ -449,11 +482,19 @@ async function checkForeignStop(explicitStop: boolean) {
   });
   const sent = await f.sync(1, 0);
   const refusal = refuseIdleReceipt(f.core, spec.deleteRequestId);
-  await refusal.reject(
-    f.sync(2, sent.revision, { id, kind: 'sandbox', phase: 'absent', proof: exact(spec) })
-  );
+  const proof = await f.sync(2, sent.revision, {
+    id,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: exact(spec),
+  });
+  expect(proof.revision).toBe(sent.revision);
   refusal.pending();
   refusal.release();
+  expect(readNativeHandoffOutboxRow(f.core, targetId, id, 'sandbox-runtime')).toMatchObject({
+    state: 'pending',
+    originalKey: spec.deleteRequestId,
+  });
   await mutateAdmittedTestNanoHost(f.core, (db) => setTestNanoHostSandboxSlots(db, targetId, 5));
   await publishCoreJournal(f.core, {
     kind: 'idle-settle',
@@ -494,7 +535,7 @@ async function checkForeignStop(explicitStop: boolean) {
       },
     });
   }
-  const other = readAdmittedTestNanoHost(f.core, (db) =>
+  const other = readTestEvidence(f.core, (db) =>
     db
       .prepare(
         'SELECT sandbox_binding_ref AS binding,lifecycle_state AS state,stop_request_id AS occurrence FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
@@ -504,19 +545,28 @@ async function checkForeignStop(explicitStop: boolean) {
   expect(other).toMatchObject({ state: 'stopped', binding: spec.sandboxBindingRef });
   if (explicitStop) expect(other).toMatchObject({ occurrence: stopRequestId });
   expect(other).not.toMatchObject({ occurrence: spec.deleteRequestId });
-  await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
-    databaseKey: `core:${f.core.sqlite.name}`,
-    targetId,
-    objectId: id,
-    handoffKind: 'sandbox-runtime',
-  });
-  const step = readExecutionJournalInvocation(f.core, {
+  const pumped = await observe(
+    getControlStoreWorkerClient().pumpNativeHandoffOutbox({
+      databaseKey: `core:${f.core.sqlite.name}`,
+      targetId,
+      objectId: id,
+      handoffKind: 'sandbox-runtime',
+    })
+  );
+  const invocation = readExecutionJournalInvocation(f.core, {
     execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${spec.deleteRequestId}` },
     stepId: `effect:${spec.deleteRequestId}`,
-  }).state;
-  const completed = !!f.object(id)?.settlementMeta?.completedNativeHandoff;
-  expect(step).toBe('failed');
-  expect(completed).toBe(false);
+  });
+  expect(invocation.state).toBe('failed');
+  expect(readCoreIdleDeleteReceipt(f.core, invocation)).toBeNull();
+  expect(readNativeHandoffOutboxRow(f.core, targetId, id, 'sandbox-runtime')).toMatchObject({
+    state: 'pending',
+    originalKey: spec.deleteRequestId,
+  });
+  expect(pumped, pumped.ok ? 'pump returned a completion' : String(pumped.error)).toEqual({
+    ok: true,
+    value: null,
+  });
 }
 
 it('BR11 R6: a failed carrier post cannot drop an ACK already returned to a prior caller', async () => {
@@ -643,12 +693,56 @@ async function checkUnrelatedInspection(mismatch: 'target' | 'storage' | 'genera
     )
   );
   const state = () => readExecutionJournalInvocation(f.core, ref).state;
-  expect(state()).toBe('intent');
-  if (admitted.ok) {
-    expect(f.object(requestId)?.contactLevel).toBe(0);
-    await f.exchange.withdrawStorageObject(requestId, targetId);
+  expect(admitted.ok).toBe(false);
+  if (!admitted.ok) {
+    expect(admitted.error).toBeInstanceOf(NanoHostObjectExchangeError);
+    expect(admitted.error).toMatchObject({
+      status: 409,
+      code: 'nanohost_object_protocol_fault',
+    });
+    expect(String(admitted.error)).toContain('conflicts with its original retirement inspection');
   }
+  expect(f.object(requestId)).toBeNull();
   expect(state()).toBe('intent');
+  const controlIncarnation = allocateEntityId('sbxi');
+  const controlRequestId = workerEnvironmentEffectRequestId(controlIncarnation, 'storage.inspect');
+  const controlStorage = 'wst_ds_match';
+  const controlRef = persistRetirementInspection(f.core, controlRequestId, {
+    ...intent,
+    requestId: controlRequestId,
+    incarnationId: controlIncarnation,
+    target: {
+      targetId,
+      identityId: targetId,
+      deploymentId: f.deploymentId,
+      physicalEpoch,
+      connectionGeneration: 1,
+      receiptStoreId,
+    },
+    storageRef: controlStorage,
+    attachmentGeneration: 1,
+  });
+  const control = await observe(
+    f.exchange.upsertDesiredObject(
+      targetId,
+      {
+        id: controlRequestId,
+        kind: 'storage',
+        want: 'run',
+        spec: { operation: 'inspect', storageRef: controlStorage, attachmentGeneration: 1 },
+      },
+      { retirementInspection: true },
+      undefined,
+      physicalEpoch
+    )
+  );
+  expect(control.ok, control.ok ? 'matched inspection stored' : String(control.error)).toBe(true);
+  expect(f.object(controlRequestId)?.contactLevel).toBe(0);
+  const withdrawn = await observe(f.exchange.withdrawStorageObject(controlRequestId, targetId));
+  expect(withdrawn.ok, withdrawn.ok ? 'withdrawn' : String(withdrawn.error)).toBe(true);
+  expect(state()).toBe('intent');
+  expect(f.object(requestId)).toBeNull();
+  expect(readExecutionJournalInvocation(f.core, controlRef).state).toBe('cancelled');
 }
 
 it('BR13 R10: a failed outbox insert rolls back the build decision', async () => {
@@ -687,16 +781,7 @@ it('BR14 R10: a missing outbox completion update may not forget a pending build'
     .pluck()
     .get(objectId);
   expect(outbox).toBe('pending');
-  const evidence = {
-    accepted: result.ok,
-    completed: !!record?.settlementMeta?.completedNativeHandoff,
-    want: record?.want,
-  };
-  expect(evidence, JSON.stringify(evidence)).toEqual({
-    accepted: false,
-    completed: false,
-    want: 'run',
-  });
+  expect({ accepted: result.ok, want: record?.want }).toEqual({ accepted: false, want: 'run' });
 });
 it('BR15 R8: image metadata cannot authorize cancellation of a Sandbox idle step', async () => {
   const f = await open();
@@ -749,10 +834,7 @@ it('BR16 R6: a replay whose worker exits after commit cannot lose a previous suc
       async () => expect(await post.readback(id)).toMatchObject({ kind: 'committed' }),
       { timeout: 5000 }
     );
-    const restarted = await wire.submit('after-restart');
-    expect(restarted, restarted.ok ? 'restarted' : String(restarted.error)).toMatchObject({
-      ok: true,
-    });
+    await carryAckBatch(wire.database, 'after-restart');
     expect(
       f.core.sqlite
         .prepare('SELECT acknowledged_at AS ack FROM idempotency_requests WHERE request_id=?')
@@ -764,36 +846,37 @@ it('BR16 R6: a replay whose worker exits after commit cannot lose a previous suc
   }
 });
 it('BR17 R10: Native refuses a spurious execution on a committed build', async () => {
-  let forwarded = false;
+  const spurious = { executionId: randomUUID(), stepId: randomUUID() };
+  let setupFailure: unknown;
+  let refused = false;
   const f = await open(async (input) => {
-    expect.soft(input).not.toHaveProperty('originalExecution');
-    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
-      expect(ref).toBeUndefined();
-      return { executionId: randomUUID(), stepId: randomUUID() };
-    });
+    try {
+      expect(input).not.toHaveProperty('originalExecution');
+      changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+        expect(ref).toBeNull();
+        return spurious;
+      });
+      const projection = JSON.parse(imageOutbox(f.core.sqlite).projection) as {
+        originalExecutionRef?: unknown;
+      };
+      expect(projection.originalExecutionRef).toEqual(spurious);
+    } catch (error) {
+      setupFailure = error;
+      throw error;
+    }
     const delivery = await observe(
       settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
-    expect.soft(delivery.ok).toBe(false);
-    forwarded = true;
-    throw new Error('stop the original delivery');
+    refused = !delivery.ok;
+    if (!delivery.ok) throw new Error('stop the original delivery');
   });
   await build(f);
   const sent = await f.sync(1, 0);
-  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
-  expect(forwarded).toBe(true);
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
-  await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
-    databaseKey: `core:${f.core.sqlite.name}`,
-    targetId,
-    objectId,
-    handoffKind: 'image-prepared',
-  });
-  const evidence = {
-    receipt: !!(await f.receipt()),
-    completed: !!f.object(objectId)?.settlementMeta?.completedNativeHandoff,
-  };
-  expect(evidence, JSON.stringify(evidence)).toEqual({ receipt: false, completed: false });
+  const settled = await observe(f.sync(2, sent.revision, success({ digest: imageDigest })));
+  expect(setupFailure, String(setupFailure)).toBeUndefined();
+  expect(refused).toBe(true);
+  expect(settled.ok).toBe(false);
+  await expectImageReceiptUnpublished(f);
 });
 
 function buildSpec(body: Buffer) {
@@ -873,8 +956,7 @@ it('C1 R6: losing the writer before dequeue returns the batch carried by a fresh
     async () => expect(await posts.readback(older)).toMatchObject({ kind: 'committed' }),
     { timeout: 5000 }
   );
-  const replaced = await wire.submit('replacement-write');
-  expect(replaced, replaced.ok ? 'replaced' : String(replaced.error)).toMatchObject({ ok: true });
+  await carryAckBatch(wire.database, 'replacement-write');
   expect(
     f.core.sqlite
       .prepare(
@@ -938,32 +1020,145 @@ it('C7 R8: a zero-row Dockerfile blob insert must roll back the desired build', 
 });
 
 it('C9 control R10: a prepared acquisition cannot lose its original execution at the settlement boundary', async () => {
-  let attempted = false;
+  let setupFailure: unknown;
+  let refused = false;
   const f = await open(async (input) => {
-    expect.soft(input).not.toHaveProperty('originalExecution');
-    changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
-      expect(ref).toBeDefined();
-      return undefined;
-    });
+    try {
+      expect(input).not.toHaveProperty('originalExecution');
+      changeExecutionBinding(f.core.sqlite, objectId, (ref) => {
+        expect(ref).toMatchObject({
+          executionId: expect.any(String),
+          stepId: expect.any(String),
+        });
+        return undefined;
+      });
+      const projection = JSON.parse(imageOutbox(f.core.sqlite).projection) as {
+        acquisitionDecisionDigest?: unknown;
+      };
+      expect(projection).not.toHaveProperty('originalExecutionRef');
+      expect(projection.acquisitionDecisionDigest).toEqual(expect.any(String));
+    } catch (error) {
+      setupFailure = error;
+      throw error;
+    }
     const delivery = await observe(
       settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, input)
     );
-    expect.soft(delivery.ok).toBe(false);
-    attempted = true;
-    throw new Error('stop original delivery');
+    refused = !delivery.ok;
+    if (!delivery.ok) throw new Error('stop original delivery');
   });
   const a = await acquire(f);
   await a.send();
   const sent = await f.sync(1, 0);
-  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
-  expect(attempted).toBe(true);
-  await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
-    databaseKey: `core:${f.core.sqlite.name}`,
-    targetId,
-    objectId,
-    handoffKind: 'image-prepared',
+  const settled = await observe(f.sync(2, sent.revision, success({ digest: imageDigest })));
+  expect(setupFailure, String(setupFailure)).toBeUndefined();
+  expect(refused).toBe(true);
+  expect(settled.ok).toBe(false);
+  await expectImageReceiptUnpublished(f);
+});
+
+function imageOutbox(sqlite: Database) {
+  const row = sqlite
+    .prepare(
+      `SELECT state, projection_json AS projection
+         FROM host_native_handoff_outbox
+        WHERE object_id=? AND handoff_kind='image-prepared'`
+    )
+    .get(objectId) as { state: string; projection: string } | undefined;
+  expect(row, 'image handoff row').toBeDefined();
+  return row!;
+}
+
+async function expectImageReceiptUnpublished(f: {
+  core: { sqlite: Database };
+  receipt: () => Promise<unknown>;
+}) {
+  const pumped = await observe(
+    getControlStoreWorkerClient().pumpNativeHandoffOutbox({
+      databaseKey: `core:${f.core.sqlite.name}`,
+      targetId,
+      objectId,
+      handoffKind: 'image-prepared',
+    })
+  );
+  expect(pumped).toMatchObject({
+    ok: false,
+    error: {
+      commit: 'not-committed',
+      domain: {
+        code: 'core_journal_refused',
+        reasonCode: 'nanohost_object_protocol_fault',
+        status: 409,
+      },
+    },
   });
   expect(await f.receipt()).toBeFalsy();
-  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
-  expect(f.object(objectId)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
-});
+  expect(imageOutbox(f.core.sqlite).state).toBe('pending');
+}
+
+async function carryAckBatch(databaseKey: string, key: string) {
+  const carried = await observe(
+    getControlStoreWorkerClient().write(
+      databaseKey,
+      [{ mode: 'run', sql: 'CREATE TABLE ack_carrier(n INTEGER)', parameters: [] }],
+      undefined,
+      {
+        originalKey: { kind: 'receipt', scope: databaseKey, key },
+        deadline: deadlineFromTimeoutMs(5000),
+      }
+    )
+  );
+  expect(carried.ok, carried.ok ? key : String(carried.error)).toBe(true);
+  if (carried.ok) expect(carried.value).toMatchObject({ disposition: 'committed' });
+}
+
+function persistRetirementInspection(
+  core: Parameters<typeof writeRetirementInspectionStep>[0],
+  requestId: string,
+  body: {
+    requestId: string;
+    workspaceId: string;
+    incarnationId: string;
+    target: {
+      targetId: string;
+      identityId: string;
+      deploymentId: string;
+      physicalEpoch: string;
+      connectionGeneration: number;
+      receiptStoreId: string;
+    };
+    storageRef: string;
+    attachmentGeneration: number;
+    revision: number;
+    scopeDigest: string;
+    layoutDigest: string;
+    targets: { target: string; volumeRef: string }[];
+    detachedStopDigest: string;
+  }
+) {
+  const ref = retirementInspectionRef(requestId);
+  core.sqlite.transaction(() =>
+    writeRetirementInspectionStep(
+      core,
+      localCoreJournalIntent({
+        definitionVersion: CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
+        executionId: ref.execution.executionId,
+        stepId: ref.stepId,
+        workId: requestId,
+        fingerprint: commandInputHash(body),
+        kind: 'inspect-cleanup',
+        actorId: 'system:nanohost-storage-inspect',
+        inputRefs: [canonicalJsonText(body)],
+        authorityRefs: [imageDigest],
+        carriage: {
+          operation: 'storage.inspect',
+          requestId,
+          sequence: null,
+          bindingRef: body.storageRef,
+        },
+        timestamp: '2026-12-14T00:00:00.000Z',
+      })
+    )
+  )();
+  return ref;
+}
