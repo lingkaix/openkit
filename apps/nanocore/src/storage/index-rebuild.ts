@@ -1881,8 +1881,8 @@ function decodeKnowledgeRetrievalCursor(cursor: string | undefined, workspaceId:
       score: position[3],
       knowledgePageId: position[4],
     };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid retrieval continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid retrieval continuation.', 400, { cause });
   }
 }
 

@@ -366,8 +366,10 @@ export function admitUserMemoryCaller(input: Target): void {
       throw new Error('Private Timeline unavailable.');
     admitKnowledgeRetrieval(input);
     resolveKnowledgeQueryContext(input);
-  } catch {
-    throw new OperationError('memory_access_denied', 'Memory retrieval access denied.', 403);
+  } catch (cause) {
+    throw new OperationError('memory_access_denied', 'Memory retrieval access denied.', 403, {
+      cause,
+    });
   }
 }
 
@@ -378,8 +380,10 @@ export function admitUserMemoryRetrieval(input: Target): void {
     ReferenceScopeIdSchema.parse(
       `page/user/${input.access.requestActor!.userId}/${readDefaultKnowledgeBaseId({ dataRoot: input.dataRoot, scope: { kind: 'user', userId: input.access.requestActor!.userId } })}`
     );
-  } catch {
-    throw new OperationError('memory_access_denied', 'Memory retrieval access denied.', 403);
+  } catch (cause) {
+    throw new OperationError('memory_access_denied', 'Memory retrieval access denied.', 403, {
+      cause,
+    });
   }
 }
 
@@ -571,11 +575,12 @@ export function* resolveKnowledgeQueryContextSteps(
       ...(access.outputThreadId ? { threadId: access.outputThreadId } : {}),
       ...(access.outputTurnId ? { turnId: access.outputTurnId } : {}),
     });
-  } catch {
+  } catch (cause) {
     throw new OperationError(
       'invalid_request',
       'Knowledge query context is missing or contradictory.',
-      400
+      400,
+      { cause }
     );
   }
 }

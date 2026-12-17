@@ -620,11 +620,14 @@ export async function prepareWorkerTurnContextPackage(
         retrievalTraceRef: knowledgeSelectionInput.retrievalTraceRef,
         workspaceId: input.workspaceId,
       });
-    } catch {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'Worker Context Package Knowledge selection is contradictory.',
-        409
+    } catch (cause) {
+      throw Object.assign(
+        new TurnStartValidationError(
+          'recovery_required',
+          'Worker Context Package Knowledge selection is contradictory.',
+          409
+        ),
+        { cause }
       );
     }
     if (!pages) {
@@ -658,11 +661,14 @@ export async function prepareWorkerTurnContextPackage(
         reference.artifactId,
         reference.artifactVersion ?? current.version
       ).artifact;
-    } catch {
-      throw new TurnStartValidationError(
-        'source_unavailable',
-        'Selected Artifact is unavailable.',
-        503
+    } catch (cause) {
+      throw Object.assign(
+        new TurnStartValidationError(
+          'source_unavailable',
+          'Selected Artifact is unavailable.',
+          503
+        ),
+        { cause }
       );
     }
     selectedArtifacts.set(`${artifact.id}/${artifact.version}`, structuredClone(artifact));
@@ -670,11 +676,14 @@ export async function prepareWorkerTurnContextPackage(
   const assertCurrentKnowledgeOverview = () => {
     try {
       knowledgeOverview.assertCurrent();
-    } catch {
-      throw new TurnStartValidationError(
-        'source_unavailable',
-        'Current Knowledge overview authority is unavailable.',
-        503
+    } catch (cause) {
+      throw Object.assign(
+        new TurnStartValidationError(
+          'source_unavailable',
+          'Current Knowledge overview authority is unavailable.',
+          503
+        ),
+        { cause }
       );
     }
   };
@@ -2535,11 +2544,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (result.state !== 'value' || !result.value)
         throw new Error('Missing persisted capture coverage');
       return result.value;
-    } catch {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'Worker capture admission is unavailable.',
-        409
+    } catch (cause) {
+      throw Object.assign(
+        new TurnStartValidationError(
+          'recovery_required',
+          'Worker capture admission is unavailable.',
+          409
+        ),
+        { cause }
       );
     }
   }
