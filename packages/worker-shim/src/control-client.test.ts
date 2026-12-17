@@ -706,7 +706,8 @@ describe('WorkerControlClient', () => {
       release = resolve;
     });
     let heartbeatPending = false;
-    let eventAttempts = 0;
+    const eventAttempted = Promise.withResolvers<void>();
+    const reconnectEntered = Promise.withResolvers<void>();
     let reconnectAttempts = 0;
     let activeHeartbeats = 0;
     let maxActiveHeartbeats = 0;
@@ -742,7 +743,7 @@ describe('WorkerControlClient', () => {
             activeHeartbeats -= 1;
           }
         }
-        eventAttempts += 1;
+        eventAttempted.resolve();
         return reconnected
           ? {
               ok: true,
@@ -757,6 +758,14 @@ describe('WorkerControlClient', () => {
             };
       },
     });
+    const reconnectingClient = client as unknown as {
+      reconnect(cause: unknown, signal?: AbortSignal): Promise<unknown>;
+    };
+    const reconnect = reconnectingClient.reconnect;
+    reconnectingClient.reconnect = async (cause, signal) => {
+      reconnectEntered.resolve();
+      return reconnect.call(client, cause, signal);
+    };
     await client.recordHeartbeat({ status: 'starting' });
     client.enablePostLaunchRecovery();
     const heartbeat = client.recordHeartbeat({ status: 'running' });
@@ -769,8 +778,8 @@ describe('WorkerControlClient', () => {
       event: { type: 'worker.ready', data: {} },
     });
     try {
-      await vi.waitFor(() => expect(eventAttempts).toBeGreaterThan(0));
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await eventAttempted.promise;
+      await reconnectEntered.promise;
       expect(maxActiveHeartbeats).toBe(1);
       expect(reconnectAttempts).toBe(0);
     } finally {

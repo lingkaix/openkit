@@ -328,6 +328,7 @@ export async function createNativeTaskAdmissionFixture(
       workerControlToken?: string;
       events: unknown[];
       settled: boolean;
+      executionSettled: Gate;
       started: boolean;
       acceptedStart?: boolean;
       reportFinal?: (interrupted: boolean) => Promise<void>;
@@ -350,6 +351,7 @@ export async function createNativeTaskAdmissionFixture(
         input: '',
         events: [],
         settled: false,
+        executionSettled: Promise.withResolvers<void>(),
         started: false,
       };
       void turn.launched.promise.catch(() => undefined);
@@ -859,6 +861,7 @@ export async function createNativeTaskAdmissionFixture(
       executor.inputs.push(input);
       const execution = start(ownerStore, turnId, input, context).finally(() => {
         turn.settled = true;
+        turn.executionSettled.resolve();
       });
       void execution.catch((error: unknown) => {
         if (error instanceof WorkerGovernanceCapacityUnavailableError && !turn.lineage) return;
@@ -1435,6 +1438,7 @@ export async function createNativeTaskAdmissionFixture(
         completion: turn.completion,
         launched: turn.launched,
         execution: turn.observed.promise,
+        executionSettled: turn.executionSettled.promise,
         workerControlToken: turn.workerControlToken,
         launchContext: turn.context,
       };

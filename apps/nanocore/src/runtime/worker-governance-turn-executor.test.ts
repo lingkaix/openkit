@@ -2150,8 +2150,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           )
         ).not.toBeNull();
         permitFence.resolve();
-        // The outside peer's delivery join ends only after the Worker Turn has settled; let the
-        // real closeout finish first so the peer never publishes a second final.
+        // The outside peer's delivery join ends only after the Worker Turn has settled; join that
+        // settlement before completion so the peer never publishes a second final.
         await vi.waitFor(() => {
           expect(store.getTurnById(original.turn.id).status).toBe('completed');
           expect(
@@ -2162,24 +2162,27 @@ describe('WorkerGovernanceTurnExecutor', () => {
             })[0]
           ).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
         });
-        await delay(300);
+        await native.executionFor(original.turn.id).executionSettled;
         native.executor.completion.resolve();
-        await vi.waitFor(() =>
-          expect(
-            getWorkerCheckpoint(
-              db,
-              'ws_00000000-0000-7000-8000-000000000001',
-              original.turn.threadId,
-              original.turn.id
-            )
-          ).toBeNull()
-        );
       } finally {
         db.sqlite.close();
       }
       expect(store.getTurnById(original.turn.id).status).toBe('completed');
       const replay = await submit();
       expect(replay.status, await replay.clone().text()).toBe(202);
+      const collectedDb = openTestWorkspaceDb(coreDb);
+      try {
+        expect(
+          getWorkerCheckpoint(
+            collectedDb,
+            'ws_00000000-0000-7000-8000-000000000001',
+            original.turn.threadId,
+            original.turn.id
+          )
+        ).toBeNull();
+      } finally {
+        collectedDb.sqlite.close();
+      }
       expect(await replay.json()).toMatchObject({
         state: 'blocked',
         turn: { id: original.turn.id, status: 'completed' },
