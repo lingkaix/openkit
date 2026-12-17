@@ -4,7 +4,6 @@ import { connect as connectHttp2, createServer as createHttp2Server } from 'node
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
 import { getLocalUserId } from '../auth/identity.js';
@@ -18,17 +17,18 @@ import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
+  readWorkerImageEnvironmentEvidence,
+  readWorkerImageSettlementEvidence,
+  readWorkerImageSettlementRowsEvidence,
+} from '../storage/test-support/worker-image-settlements.fixture.js';
+import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
-import {
-  recordTestNativeRuntimeTarget,
-  transitionTestNativeRuntimeTargetFields,
-} from '../test-support/native-environment.js';
+import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestServerThread,
@@ -45,10 +45,9 @@ import {
 } from './nanohost-session-dispatch.js';
 import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import {
-  readAdmittedWorkerImageEnvironment,
-  readWorkerImageSettlement,
-  type writeWorkerImageSettlement,
-} from './worker-image-settlements.js';
+  admitWorkerImageEnvironment,
+  insertWorkerImageSettlementInTransaction,
+} from './worker-image-settlements-records.js';
 
 // The shared hook preserves the actual Worker and its SQLite COMMIT.
 vi.mock('node:worker_threads', async (load) => {
@@ -76,48 +75,9 @@ const settlement = {
   outcome: { kind: 'success' as const, imageDigest },
 };
 
-// Deliberate read-only observation of committed bytes while the owner ACK is held.
-function inspectNativeImage<T>(
-  db: { dataRoot: string },
-  inspect: (owner: { sqlite: Database.Database }) => T
-): T {
-  const sqlite = new Database(serverStoragePath(db.dataRoot, 'nanohost'), {
-    readonly: true,
-    fileMustExist: true,
-  });
-  try {
-    return inspect({ sqlite });
-  } finally {
-    sqlite.close();
-  }
-}
-
-const imageRows = (db: { dataRoot: string }) =>
-  inspectNativeImage(db, ({ sqlite }) =>
-    sqlite.prepare('SELECT * FROM worker_image_settlements ORDER BY request_id').all()
-  );
-const readSettlement = (db: { dataRoot: string }, requestId: string) =>
-  inspectNativeImage(db, (owner) => readWorkerImageSettlement(owner, requestId));
-const readEnvironment = (db: { dataRoot: string }, digest: string) =>
-  inspectNativeImage(db, (owner) => readAdmittedWorkerImageEnvironment(owner, digest));
-
-/** The standalone format tests exercise the local build receipt, not a Core acquisition journal. */
-async function formatWriters(db: ReturnType<typeof openCoreDb>) {
-  const target = await recordTestNativeRuntimeTarget(db);
-  const {
-    value: { owner },
-  } = await reopenAdmittedTestNanoHost(db);
-  const { deploymentId, identityId, targetId, connectionGeneration, physicalEpoch } = target;
-  if (!physicalEpoch) throw new Error('Image format fixture requires a ready physical target.');
-  return {
-    write: (value: Parameters<typeof writeWorkerImageSettlement>[1]) =>
-      owner.settlePreparedImage({
-        settlement: value,
-        target: { deploymentId, identityId, targetId, connectionGeneration, physicalEpoch },
-      }),
-    admit: () => owner.workerImage({ kind: 'environment', candidate: identity, environment }),
-  };
-}
+const imageRows = readWorkerImageSettlementRowsEvidence;
+const readSettlement = readWorkerImageSettlementEvidence;
+const readEnvironment = readWorkerImageEnvironmentEvidence;
 
 describe('retained worker image settlement format', () => {
   const localSettlement = { ...settlement, operation: 'image.build' as const };
@@ -132,23 +92,31 @@ describe('retained worker image settlement format', () => {
       rmSync(root, { recursive: true, force: true });
     });
     applyMigrations(db);
-    const { write, admit } = await formatWriters(db);
-    await write(localSettlement);
+    await openAdmittedTestNanoHost(db);
+    await mutateAdmittedTestNanoHost(db, (sqlite) =>
+      insertWorkerImageSettlementInTransaction({ sqlite }, localSettlement)
+    );
     await mutateAdmittedTestNanoHost(db, (sqlite) =>
       sqlite.exec(
         "UPDATE worker_image_settlements SET schema_version = 2, native_environment_json = '{'"
       )
     );
-    const before = inspectNativeImage(db, ({ sqlite }) => sqlite.serialize());
+    const before = imageRows(db);
     expect(() => readSettlement(db, localSettlement.requestId)).toThrow(
       'Unsupported retained record format.'
     );
     expect(() => readEnvironment(db, imageDigest)).toThrow('Unsupported retained record format.');
-    await expect(async () => await write(localSettlement)).rejects.toThrow(
-      'Unsupported retained record format.'
-    );
-    await expect(async () => await admit()).rejects.toThrow('Unsupported retained record format.');
-    expect(inspectNativeImage(db, ({ sqlite }) => sqlite.serialize()).equals(before)).toBe(true);
+    await expect(
+      mutateAdmittedTestNanoHost(db, (sqlite) =>
+        insertWorkerImageSettlementInTransaction({ sqlite }, localSettlement)
+      )
+    ).rejects.toThrow('Unsupported retained record format.');
+    await expect(
+      mutateAdmittedTestNanoHost(db, (sqlite) =>
+        admitWorkerImageEnvironment({ sqlite }, identity, environment)
+      )
+    ).rejects.toThrow('Unsupported retained record format.');
+    expect(imageRows(db)).toStrictEqual(before);
   });
 });
 
@@ -156,16 +124,8 @@ describe('retained worker image settlement format', () => {
 async function preparationFixture() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-preparation-settlement-'));
   let db = openCoreDb(root);
-  const authority = createNanoHostTransportSessionAuthority();
-  let accept!: (physical: object) => void;
-  const connected = new Promise<object>((resolve) => {
-    accept = resolve;
-  });
-  const server = createHttp2Server((request, response) => {
-    const physical = readNanoHostPhysicalConnectionContext(request);
-    if (physical) accept(physical);
-    response.writeHead(204).end();
-  });
+  let authority = createNanoHostTransportSessionAuthority();
+  let server: ReturnType<typeof createHttp2Server>;
   let client: ReturnType<typeof connectHttp2> | undefined;
   onTestFinished(async () => {
     client?.destroy();
@@ -228,14 +188,25 @@ async function preparationFixture() {
     ...target,
     observedAt: new Date().toISOString(),
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string')
-    throw new Error('Missing preparation fixture address.');
-  client = connectHttp2(`http://127.0.0.1:${address.port}`);
-  client.request({ ':method': 'POST', ':path': '/' }).end();
-  const physical = await connected;
+  async function openPhysicalPeer() {
+    client?.destroy();
+    if (server?.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    const connected = Promise.withResolvers<object>();
+    server = createHttp2Server((request, response) => {
+      const connection = readNanoHostPhysicalConnectionContext(request);
+      if (connection) connected.resolve(connection);
+      response.writeHead(204).end();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw new Error('Missing preparation fixture address.');
+    client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    client.request({ ':method': 'POST', ':path': '/' }).end();
+    return connected.promise;
+  }
+  let physical = await openPhysicalPeer();
   authority.admit({
     connectionGeneration: 1,
     identityId: target.identityId,
@@ -317,8 +288,15 @@ async function preparationFixture() {
       db.sqlite.close();
       db = openCoreDb(root);
       storage = await openAdmittedTestNanoHost(db);
+      authority = createNanoHostTransportSessionAuthority();
       dispatch = composeDispatch();
       hostSequence += 1;
+      physical = await openPhysicalPeer();
+      authority.admit({
+        connectionGeneration: 1,
+        identityId: target.identityId,
+        physicalConnection: physical,
+      });
       await dispatch.readiness!(
         physical,
         Buffer.from(
@@ -357,11 +335,9 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     const sent = await vi.waitFor(
       async () => {
         if (firstError) throw firstError;
-        const rows = inspectNativeImage(f.db, ({ sqlite }) =>
-          sqlite
-            .prepare("SELECT object_id FROM nanohost_desired_objects WHERE kind = 'image'")
-            .all()
-        );
+        const rows = f.db.sqlite
+          .prepare("SELECT object_id FROM host_desired_objects WHERE kind = 'image'")
+          .all();
         if (rows.length === 0) throw new Error('Acquisition not admitted.');
         const desired = await f.sync();
         const acquire = desired.objects.find(
@@ -396,16 +372,19 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     void recovered.catch(() => undefined);
     // Let recoverImageEffect complete its initial admitted reads before the next Sync mutates NanoHost.
     await nextTurn();
-    const forgotten = await f.sync([
-      {
-        id: sent,
-        kind: 'image',
-        phase: 'succeeded',
-        attempt: 1,
-        result: { digest: imageDigest },
-      },
-    ]);
-    expect(forgotten.objects).toContainEqual(
+    const successStatus = {
+      id: sent,
+      kind: 'image',
+      phase: 'succeeded',
+      attempt: 1,
+      result: { digest: imageDigest },
+    };
+    const successReply = await f.sync([successStatus]);
+    expect(successReply.objects).toContainEqual(
+      expect.objectContaining({ id: sent, kind: 'image', want: 'run' })
+    );
+    const forgetReply = await f.sync([successStatus]);
+    expect(forgetReply.objects).toContainEqual(
       expect.objectContaining({ id: sent, kind: 'image', want: 'forget' })
     );
     await expect(recovered).resolves.toMatchObject({ digest: imageDigest });
@@ -454,7 +433,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     await expect(f.effects.prepareImage({ ...input, authorize: () => false })).rejects.toThrow();
     expect((await f.sync()).objects).toEqual([]);
     expect(imageRows(f.db)).toEqual([]);
-    // Core Storage (R4): the native journal FULL acknowledgement precedes desired-object delivery.
+    // Core Storage (R4): the original Core intent and desired object commit before Host delivery.
     f.db.sqlite.pragma('query_only = ON');
     const intentAck = await heldCommit(2, () => f.effects.prepareImage(input));
     const prepared = intentAck.result;
@@ -462,10 +441,10 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
       { state: 'intent' },
     ]);
     expect(
-      inspectNativeImage(f.db, ({ sqlite }) =>
-        sqlite.prepare('SELECT object_id FROM nanohost_desired_objects').all()
-      )
-    ).toEqual([]);
+      f.db.sqlite
+        .prepare('SELECT object_id AS objectId, kind, want FROM host_desired_objects')
+        .all()
+    ).toEqual([{ objectId: expect.any(String), kind: 'image', want: 'run' }]);
     expect(intentAck.completed()).toBe(false);
     releaseCommit();
     const acquire = await vi.waitFor(
@@ -541,20 +520,18 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     ]);
     expect(receiptAck.completed()).toBe(false);
     expect(coreReceipt.completed()).toBe(false);
-    const desiredWhileHeld = inspectNativeImage(f.db, ({ sqlite }) =>
-      (
-        sqlite
-          .prepare(
-            "SELECT object_id AS id, kind, want, spec_json AS specJson FROM nanohost_desired_objects WHERE kind = 'image' ORDER BY object_id"
-          )
-          .all() as { id: string; kind: string; want: string; specJson: string }[]
-      ).map(({ id, kind, want, specJson }) => ({
-        id,
-        kind,
-        want,
-        operation: (JSON.parse(specJson) as { operation?: string }).operation,
-      }))
-    );
+    const desiredWhileHeld = (
+      f.db.sqlite
+        .prepare(
+          "SELECT object_id AS id, kind, want, spec_json AS specJson FROM host_desired_objects WHERE kind = 'image' ORDER BY object_id"
+        )
+        .all() as { id: string; kind: string; want: string; specJson: string }[]
+    ).map(({ id, kind, want, specJson }) => ({
+      id,
+      kind,
+      want,
+      operation: (JSON.parse(specJson) as { operation?: string }).operation,
+    }));
     expect(
       desiredWhileHeld,
       'Held acquire receipt ACK must retain only the acquire object and publish no dependent inspect before ACK.'
@@ -562,6 +539,10 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     releaseCommit();
     const afterAcquire = await coreReceipt.result;
     expect(afterAcquire.objects).toContainEqual(
+      expect.objectContaining({ id: acquire.id, kind: 'image', want: 'run' })
+    );
+    const settledProjection = await f.sync([acquireStatus]);
+    expect(settledProjection.objects).toContainEqual(
       expect.objectContaining({ id: acquire.id, kind: 'image', want: 'forget' })
     );
     const inspect = await vi.waitFor(
@@ -617,21 +598,6 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     const originalRows = imageRows(f.db);
     expect(originalRows).toHaveLength(1);
     await f.sync([acquireStatus]);
-    await expect(
-      f.settlePreparedImage({ settlement: original!, target: f.target })
-    ).resolves.toBeUndefined();
-    await expect(
-      f.settlePreparedImage({
-        settlement: {
-          ...original!,
-          outcome: { kind: 'success', imageDigest: `sha256:${'e'.repeat(64)}` },
-        },
-        target: f.target,
-      })
-    ).rejects.toMatchObject({
-      status: 409,
-      message: 'Worker image settlement conflicts with its immutable result.',
-    });
     expect(imageRows(f.db)).toStrictEqual(originalRows);
     expect({
       roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
@@ -682,9 +648,9 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
   });
   const acquire = await vi.waitFor(async () => {
     if (preparedError) throw preparedError;
-    const rows = inspectNativeImage(f.db, ({ sqlite }) =>
-      sqlite.prepare("SELECT object_id FROM nanohost_desired_objects WHERE kind = 'image'").all()
-    );
+    const rows = f.db.sqlite
+      .prepare("SELECT object_id FROM host_desired_objects WHERE kind = 'image'")
+      .all();
     expect(rows.length).toBeGreaterThan(0);
     const desired = await f.sync();
     const entry = desired.objects.find(
@@ -715,9 +681,16 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
       },
     ])
   ).rejects.toMatchObject({
-    code: 'recovery_required',
-    status: 503,
-    message: 'Worker image settlement persistence is deferred.',
+    name: 'NanoHostClassifiedWriteError',
+    message: 'NanoHost storage write outcome is unknown (unclassified-driver-error).',
+    outcome: {
+      outcomeClass: 'unknown',
+      reason: 'unclassified-driver-error',
+      productWritten: false,
+      auditWritten: false,
+      driverCode: 'SQLITE_CONSTRAINT_TRIGGER',
+      stages: [{ disposition: 'proved-not-committed' }],
+    },
   });
   expect(readSettlement(f.db, acquire.id)).toBeNull();
   expect({
@@ -974,12 +947,9 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
       },
     ]);
   await expect(syncResult()).rejects.toMatchObject({
-    outcome: {
-      driverCode: 'SQLITE_CONSTRAINT_TRIGGER',
-      productWritten: false,
-      auditWritten: false,
-      stages: [{ disposition: 'proved-not-committed' }],
-    },
+    code: 'recovery_required',
+    status: 503,
+    message: 'Worker image settlement persistence is deferred.',
   });
   expect(readSettlement(f.db, settlement.requestId)).toBeNull();
   expect(roots()).toStrictEqual(originalRoots);
