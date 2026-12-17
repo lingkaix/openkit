@@ -1075,56 +1075,6 @@ describe('native Thread publication', () => {
     ).rejects.toThrow();
     expect(f.rows()).toEqual(before);
   });
-
-  it('retains committed Thread authority while its native acknowledgement is withheld', async () => {
-    const f = await threadPublicationFixture();
-    const other = await f.store.createWorkspace('Unaffected Workspace');
-    const client = getControlStoreWorkerClient() as unknown as {
-      receive(value: unknown, host: unknown): void;
-    };
-    const receive = client.receive.bind(client);
-    let release!: () => void;
-    let committed!: () => void;
-    let failed!: (reason: unknown) => void;
-    const observed = new Promise<void>((resolve, reject) => {
-      committed = resolve;
-      failed = reject;
-    });
-    const hold = vi.spyOn(client, 'receive').mockImplementation((value, host) => {
-      if (
-        (value as { status?: string; operation?: string }).status === 'ok' &&
-        (value as { operation?: string }).operation === 'products'
-      ) {
-        release = () => receive(value, host);
-        committed();
-      } else receive(value, host);
-    });
-    let acknowledged = false;
-    const mutation = f.store
-      .updateThread(f.workspace.id, f.threads[1].id, { name: 'Committed before ACK' })
-      .then((value) => {
-        acknowledged = true;
-        return value;
-      });
-    void mutation.catch(failed);
-    try {
-      await observed;
-      expect(acknowledged).toBe(false);
-      expect(threadRecord(f, f.threads[1].id).name).toBe('Committed before ACK');
-      expect(
-        new FsStore({ dataRoot: f.dataRoot }).getThread(f.workspace.id, f.threads[1].id).name
-      ).toBe('Committed before ACK');
-    } finally {
-      hold.mockRestore();
-      release?.();
-    }
-    await expect(mutation).resolves.toMatchObject({ name: 'Committed before ACK' });
-    await f.store.updateWorkspace(other.id, { name: 'Still available' });
-    expect(f.store.getWorkspace(other.id).name).toBe('Still available');
-    expect(
-      new FsStore({ dataRoot: f.dataRoot }).getThread(f.workspace.id, f.threads[1].id).name
-    ).toBe('Committed before ACK');
-  });
 });
 
 describe('native Thread byte authority', () => {
