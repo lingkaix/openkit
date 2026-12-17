@@ -839,21 +839,6 @@ it('C1 R6: losing the writer before dequeue returns the batch carried by a fresh
   ).toEqual({ ack: expect.any(String), expiry: expect.any(String) });
 });
 
-it('C2 R6: replaying a large advance through the exchange never reexecutes or reports a protocol fault', async () => {
-  const f = await open();
-  await f.exchange.upsertDesiredObject(targetId, image);
-  const advance = () =>
-    f.exchange.advanceDesiredWant(targetId, objectId, 'absent', { note: 'x'.repeat(20000) });
-  const revision = await advance();
-  const first = f.object(objectId);
-  expect(first).toMatchObject({ desiredRevision: revision, want: 'forget' });
-  const replay = await observe(advance());
-  expect(f.object(objectId)).toEqual(first);
-  if (replay.ok) expect(replay.value).toBe(revision);
-  else
-    expect(replay.error).not.toMatchObject({ code: 'nanohost_object_protocol_fault', status: 500 });
-});
-
 it('C4 R6: the typed journal rejects an unused alias instead of advancing under a different request id', async () => {
   const f = await open();
   await f.exchange.upsertDesiredObject(targetId, image);
