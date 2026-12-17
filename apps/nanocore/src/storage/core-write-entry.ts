@@ -2874,14 +2874,17 @@ export function createCoreWriteEntry<
       )
         return false;
     }
-    // Commands sharing a writer run serially. Across writers, stable peer reads exclude writes.
+    // Map order is admission order. Stop looking for Core predecessors at this
+    // entry, but still protect peer reads already posted on other writers.
+    let checkCorePredecessors =
+      command.operation === 'nanohost-owner' &&
+      command.mutation.kind === 'transport' &&
+      command.mutation.coreIdentity !== undefined;
     for (const other of pending.values()) {
-      // The Host 0 ordinary port orders posted Core writes. An admitted Core
-      // command still awaiting post or using the result port has no such ordering.
+      if (other === entry) checkCorePredecessors = false;
+      // The ordinary port orders posted Core writes, but not these two cases.
       if (
-        command.operation === 'nanohost-owner' &&
-        command.mutation.kind === 'transport' &&
-        command.mutation.coreIdentity !== undefined &&
+        checkCorePredecessors &&
         'database' in other.command &&
         other.command.database !== command.database &&
         entry.databases.has(other.command.database) &&

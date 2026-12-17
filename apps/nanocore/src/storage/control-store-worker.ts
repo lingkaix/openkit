@@ -495,7 +495,6 @@ import {
   stageCellFor,
   summarizeEarlierStages,
   trackOwnerPreparation,
-  waitForCoreWrites,
 } from './core-write-worker-helpers.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
 import {
@@ -6406,20 +6405,6 @@ function flush(owner: OwnedDatabase): void {
       return;
     }
   }
-  // Host 0 has a separate queue per database. A Core write can still be preparing
-  // when the Native stage reaches its head. Re-select after it settles, before BEGIN.
-  if (
-    request.operation === 'nanohost-owner' &&
-    request.mutation.kind === 'transport' &&
-    request.mutation.coreIdentity !== undefined
-  ) {
-    const root = owner.serverOwnerDataRoot;
-    const core = root && databases.get(`core:${coreDbPath(root)}`);
-    if (core && core.pending.length) {
-      waitForCoreWrites(owner, request, core.pending, schedule, refusePoisonedPending);
-      return;
-    }
-  }
   if (request.operation === 'runtime-policy-publication') {
     // A queued close fences later borrowing; its ACK waits for actual borrower termination.
     // Return continuations must remain dispatchable while this sole FIFO barrier is parked.
@@ -8996,6 +8981,21 @@ function receive(value: unknown, privateResultPort = false): void {
         };
         // This is the existing bounded FIFO slot, retained throughout asynchronous preparation.
         const earlier = [...owner.pending];
+        // Core and Native share Host 0 but have separate pending lists. Capture only
+        // the settlements already owed at admission, never later Core traffic.
+        let priorCoreWrites: Promise<void>[] | undefined;
+        if (
+          value.operation === 'nanohost-owner' &&
+          value.mutation.kind === 'transport' &&
+          value.mutation.coreIdentity !== undefined &&
+          owner.serverOwnerDataRoot
+        ) {
+          const core = databases.get(`core:${coreDbPath(owner.serverOwnerDataRoot)}`);
+          if (core?.pending.length) {
+            priorCoreWrites = [];
+            for (const write of core.pending) priorCoreWrites.push(write.settled);
+          }
+        }
         owner.pending.push(queued);
         const newDirectories: ControlContentPreparation = {
           db: owner.scopeDb,
@@ -9047,6 +9047,7 @@ function receive(value: unknown, privateResultPort = false): void {
               schedule(owner);
               return;
             }
+            if (priorCoreWrites) await Promise.all(priorCoreWrites);
             if (value.operation === 'server-work-owner') {
               await prepareAfterPredecessors(owner, queued, earlier);
               assertCurrentServerWorkOwner(owner, value.openingRequestId);
