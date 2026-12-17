@@ -1568,10 +1568,13 @@ export class ProviderSubscriptionAccountManager {
                 try {
                   await this.advanceCoreVersion(inspection.coreReference, entry.currentVersion);
                   this.writeLoggedInProjection(inspection.record);
-                } catch {
-                  throw new ProviderSubscriptionAccountError(
-                    'provider_subscription_projection_failed',
-                    'Provider subscription projection failed.'
+                } catch (cause) {
+                  throw Object.assign(
+                    new ProviderSubscriptionAccountError(
+                      'provider_subscription_projection_failed',
+                      'Provider subscription projection failed.'
+                    ),
+                    { cause }
                   );
                 }
                 return versionedCredential(credential, entry);
@@ -1624,10 +1627,13 @@ export class ProviderSubscriptionAccountManager {
                   ...inspection.record,
                   vaultReferenceId: referenceId,
                 });
-              } catch {
-                throw new ProviderSubscriptionAccountError(
-                  'provider_subscription_projection_failed',
-                  'Provider subscription projection failed.'
+              } catch (cause) {
+                throw Object.assign(
+                  new ProviderSubscriptionAccountError(
+                    'provider_subscription_projection_failed',
+                    'Provider subscription projection failed.'
+                  ),
+                  { cause }
                 );
               }
               return versionedCredential(credential, entry);

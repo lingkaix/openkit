@@ -1748,8 +1748,10 @@ export class PiAiGatewayClient {
     let observe: (event: unknown) => void;
     try {
       observe = createRawProviderOutputObserver(model.api, boundary.observe);
-    } catch {
-      throw new GatewayUnsupportedFeatureError('Worker raw output observation');
+    } catch (cause) {
+      throw Object.assign(new GatewayUnsupportedFeatureError('Worker raw output observation'), {
+        cause,
+      });
     }
     const previous = options.onProviderStreamEvent;
     options.onProviderStreamEvent = async (event, selected) => {
@@ -5031,8 +5033,10 @@ function parseToolArguments(value: unknown): JsonObject {
       if (record) {
         return record as JsonObject;
       }
-    } catch {
-      throw new GatewayUnsupportedFeatureError('pi-ai chat tool arguments');
+    } catch (cause) {
+      throw Object.assign(new GatewayUnsupportedFeatureError('pi-ai chat tool arguments'), {
+        cause,
+      });
     }
   }
 

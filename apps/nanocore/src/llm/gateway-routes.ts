@@ -989,12 +989,15 @@ async function startWorkerInferenceCall(input: {
       finished: false,
       workspaceDb,
     };
-  } catch {
+  } catch (cause) {
     workspaceDb?.sqlite.close();
-    throw new WorkerInferenceRouteError(
-      'worker_inference_unavailable',
-      'Worker inference durable attribution is unavailable.',
-      503
+    throw Object.assign(
+      new WorkerInferenceRouteError(
+        'worker_inference_unavailable',
+        'Worker inference durable attribution is unavailable.',
+        503
+      ),
+      { cause }
     );
   }
 }
@@ -2318,11 +2321,11 @@ export function registerWorkerInferenceRoutes({
           try {
             logRedactedErrorCause('worker.inference.failed', error, {
               phase: failurePhase,
-              requestId: durableCall.call.context.requestId,
+              requestId: durableCall.call.context.requestId ?? null,
               capabilityCallId: durableCall.call.id,
               workspaceId: environmentPackage.scope.workspaceId,
-              threadId: environmentPackage.scope.threadId,
-              turnId: environmentPackage.scope.turnId,
+              threadId: environmentPackage.scope.threadId ?? null,
+              turnId: environmentPackage.scope.turnId ?? null,
             });
           } catch {
             // A cause-chain sink failure still leaves the public diagnostic line intact.
@@ -2777,10 +2780,13 @@ export function registerWorkerInferenceRoutes({
           'worker_inference_cancelled'
         );
         if (cancelled)
-          throw new WorkerInferenceRouteError(
-            'worker_inference_cancelled',
-            'Worker inference request was cancelled.',
-            499
+          throw Object.assign(
+            new WorkerInferenceRouteError(
+              'worker_inference_cancelled',
+              'Worker inference request was cancelled.',
+              499
+            ),
+            { cause: error }
           );
         const providerFailure =
           (failure as { failure?: PiAiFailure } | null)?.failure ?? observedFailure;
@@ -2797,11 +2803,14 @@ export function registerWorkerInferenceRoutes({
             providerFailure?.kind === 'auth_rejected') &&
           providerFailure?.kind !== 'cancelled'
         ) {
-          throw new WorkerInferenceRouteError(
-            'context_compaction_unavailable',
-            'Context compaction is unavailable.',
-            503,
-            'provider_error'
+          throw Object.assign(
+            new WorkerInferenceRouteError(
+              'context_compaction_unavailable',
+              'Context compaction is unavailable.',
+              503,
+              'provider_error'
+            ),
+            { cause: error }
           );
         }
         throw failure;
@@ -3512,13 +3521,16 @@ export function registerLlmGatewayRoutes({
         providerCredentialConfigured
       );
       if (supply) return supply;
-    } catch {
-      throw new OpenAICompatibleProviderError({
-        code: 'gateway_not_configured',
-        message: 'Gateway logical model configuration is unavailable.',
-        status: 503,
-        type: 'provider_error',
-      });
+    } catch (cause) {
+      throw Object.assign(
+        new OpenAICompatibleProviderError({
+          code: 'gateway_not_configured',
+          message: 'Gateway logical model configuration is unavailable.',
+          status: 503,
+          type: 'provider_error',
+        }),
+        { cause }
+      );
     }
     throw new OpenAICompatibleProviderError({
       code: 'model_not_configured',
@@ -3564,7 +3576,12 @@ export function registerLlmGatewayRoutes({
             : { reasoningEffortLevels: model.reasoningEffortLevels }),
         }));
       return c.json({ object: 'list', data });
-    } catch {
+    } catch (cause) {
+      try {
+        logRedactedErrorCause('replaced_error', cause);
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return asOpenAIGatewayError(
         new OpenAICompatibleProviderError({
           code: 'gateway_not_configured',
