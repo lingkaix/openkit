@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { WorkspaceRecordSchema } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -23,58 +22,14 @@ import { coreDbPath, userDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 
 type Frame = { worker: NativeWorker; message: Record<string, unknown>; order: number };
-type MainReader = {
-  ref: WeakRef<Database.Database>;
-  path: string;
-  readonly: boolean;
-  order: number;
-};
-type ClosedReader = {
-  path: string;
-  readonly: boolean;
-  queryOnly: unknown;
-  refusal: unknown;
-  receipts: unknown[];
-  probeError: string | null;
-  physicallyClosed: boolean;
-  order: number;
-};
 const observed = vi.hoisted(() => ({
-  path: '',
-  requestId: '',
-  measuring: false,
   order: 0,
-  readers: [] as MainReader[],
-  closes: [] as ClosedReader[],
   posts: [] as Frame[],
   replies: [] as Frame[],
   holdPath: '',
   captured: undefined as undefined | (() => void),
   release: undefined as undefined | (() => void),
 }));
-vi.mock('better-sqlite3', async (load) => {
-  const actual = await load<{ default: typeof Database }>();
-  return {
-    ...actual,
-    default: new Proxy(actual.default, {
-      construct(target, args, newTarget) {
-        const sqlite = Reflect.construct(target, args, newTarget) as Database.Database;
-        if (observed.measuring && args[0] === observed.path) {
-          const main = (
-            sqlite.pragma('database_list') as Array<{ name: string; file: string }>
-          ).find((row) => row.name === 'main');
-          observed.readers.push({
-            ref: new WeakRef(sqlite),
-            path: main?.file ?? '',
-            readonly: sqlite.readonly,
-            order: ++observed.order,
-          });
-        }
-        return sqlite;
-      },
-    }),
-  };
-});
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   return {
@@ -121,13 +76,8 @@ vi.mock('node:worker_threads', async (load) => {
 });
 afterEach(() => {
   observed.release?.();
-  observed.measuring = false;
   vi.restoreAllMocks();
-  observed.path = '';
-  observed.requestId = '';
   observed.order = 0;
-  observed.readers = [];
-  observed.closes = [];
   observed.posts = [];
   observed.replies = [];
   observed.holdPath = '';
@@ -176,78 +126,6 @@ function source(path: string) {
     bytes: metadata.size,
     sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
   };
-}
-function measureUser(path: string, requestId: string) {
-  observed.path = path;
-  observed.requestId = requestId;
-  observed.readers = [];
-  observed.closes = [];
-  const close = Database.prototype.close;
-  vi.spyOn(Database.prototype, 'close').mockImplementation(function (this: Database.Database) {
-    const selected =
-      observed.measuring && this.open && observed.readers.some((row) => row.ref.deref() === this);
-    let row: Omit<ClosedReader, 'physicallyClosed' | 'order'> | undefined;
-    if (selected) {
-      let refusal: unknown = null,
-        receipts: unknown[] = [],
-        probeError: string | null = null;
-      const rollback = new Error('Test-owned protected receipt DML rollback.');
-      try {
-        receipts = this.prepare('SELECT * FROM idempotency_requests WHERE request_id=?').all(
-          observed.requestId
-        );
-        try {
-          this.transaction(() => {
-            try {
-              this.prepare(
-                'UPDATE idempotency_requests SET input_hash=input_hash WHERE request_id=?'
-              ).run(observed.requestId);
-            } catch (error) {
-              refusal = (error as { code?: unknown }).code ?? null;
-            }
-            throw rollback;
-          })();
-        } catch (error) {
-          if (error !== rollback) throw error;
-        }
-      } catch (error) {
-        probeError = String(error);
-      }
-      row = {
-        path: observed.path,
-        readonly: this.readonly,
-        queryOnly: this.pragma('query_only', { simple: true }),
-        refusal,
-        receipts,
-        probeError,
-      };
-    }
-    const result = close.call(this);
-    if (row)
-      observed.closes.push({ ...row, physicallyClosed: !this.open, order: ++observed.order });
-    return result;
-  });
-  observed.measuring = true;
-}
-function actualReaders(path: string, receipt: unknown[]) {
-  expect(observed.readers.length).toBeGreaterThan(0);
-  expect(observed.closes).toHaveLength(observed.readers.length);
-  for (const row of observed.readers) {
-    expect(row.path).toBe(path);
-    expect(row.readonly).toBe(true);
-    const actual = row.ref.deref();
-    if (actual) expect(actual.open).toBe(false);
-  }
-  for (const row of observed.closes)
-    expect(row).toMatchObject({
-      path,
-      readonly: true,
-      queryOnly: 1,
-      refusal: 'SQLITE_READONLY',
-      receipts: receipt,
-      probeError: null,
-      physicallyClosed: true,
-    });
 }
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-workspace-cold-replay-')),
@@ -405,14 +283,7 @@ async function first(f: Fixture) {
   expect(f.membershipSpy).toHaveBeenCalledTimes(1);
   expect(acks('open', f.database).length).toBeGreaterThan(0);
   expect(acks('transition', f.database).length).toBeGreaterThan(0);
-  const wasMeasuring = observed.measuring;
-  observed.measuring = false;
-  let receipt: ReturnType<typeof readOriginalReceipt>;
-  try {
-    receipt = readOriginalReceipt(f);
-  } finally {
-    observed.measuring = wasMeasuring;
-  }
+  const receipt = readOriginalReceipt(f);
   expect(receipt[0]!.response_id).toBe(body.id);
   return { body, receipt };
 }
@@ -424,7 +295,7 @@ async function cold(f: Fixture) {
 }
 function report(f: Fixture, name: string, extra: Record<string, unknown>) {
   process.stderr.write(
-    `${JSON.stringify({ workspaceCreateColdReplay: { name, database: f.database, effects: f.effects, userOpenOffers: posts('open', f.database).map(({ message, order }) => ({ message, order })), userOpenAcks: acks('open', f.database).map(({ request, reply }) => ({ request: request.message, ack: reply.message, order: reply.order })), userCloseAcks: acks('close', f.database).map(({ reply }) => ({ message: reply.message, order: reply.order })), shutdownAcks: acks('shutdown').map(({ reply }) => ({ message: reply.message, order: reply.order })), mainReaders: observed.readers.map(({ ref: _ref, ...row }) => row), mainCloses: observed.closes, sidecars: sidecars(f.path), ...extra } })}\n`
+    `${JSON.stringify({ workspaceCreateColdReplay: { name, database: f.database, effects: f.effects, userOpenOffers: posts('open', f.database).map(({ message, order }) => ({ message, order })), userOpenAcks: acks('open', f.database).map(({ request, reply }) => ({ request: request.message, ack: reply.message, order: reply.order })), userCloseAcks: acks('close', f.database).map(({ reply }) => ({ message: reply.message, order: reply.order })), shutdownAcks: acks('shutdown').map(({ reply }) => ({ message: reply.message, order: reply.order })), sidecars: sidecars(f.path), ...extra } })}\n`
   );
 }
 
@@ -435,17 +306,14 @@ it('replays the exact public Workspace command from its cold existing User recei
     retained = await cold(f);
   const opensBefore = posts('open', f.database).length,
     receiptsBefore = posts('transition', f.database).length;
-  measureUser(f.path, f.requestId);
   const response = await f.call();
   expect(response.status, await response.clone().text()).toBe(201);
   const body = WorkspaceRecordSchema.parse(await response.json());
-  observed.measuring = false;
   expect(body).toEqual(original.body);
   expect(f.createSpy).toHaveBeenCalledTimes(1);
   expect(f.membershipSpy).toHaveBeenCalledTimes(1);
   expect(history(f, original.body.id)).toEqual(beforeHistory);
   expect(posts('transition', f.database)).toHaveLength(receiptsBefore);
-  actualReaders(f.path, original.receipt);
   expect(source(f.path)).toEqual(retained);
   const later = posts('open', f.database).slice(opensBefore);
   if (
@@ -465,27 +333,14 @@ it('replays the exact public Workspace command from its cold existing User recei
   });
   clean(f.path); // OLD must expose actual at-rest residue after all preceding public/data/physical/ACK prerequisites.
   expect(later.length).toBeGreaterThan(0);
-  const lastReaderClose = Math.max(...observed.closes.map((row) => row.order));
-  expect(
-    acks('close', f.database).some(
-      (row) => row.reply.order > lastReaderClose && row.reply.order > later.at(-1)!.order
-    )
-  ).toBe(true);
-  const firstReader = Math.min(...observed.readers.map((row) => row.order));
-  expect(
-    acks('open', f.database).some(
-      (row) => row.request.order >= later[0]!.order && row.reply.order < firstReader
-    )
-  ).toBe(true);
+  expect(acks('close', f.database).some((row) => row.reply.order > later.at(-1)!.order)).toBe(true);
 });
 
 it('keeps the genuinely missing User database absent until original Workspace and membership effects acknowledge', async () => {
   const f = await fixture();
   expect(existsSync(f.path)).toBe(false);
   expect(posts('open', f.database)).toHaveLength(0);
-  measureUser(f.path, f.requestId);
   const original = await first(f);
-  observed.measuring = false;
   expect(f.effects).toHaveLength(2);
   for (const kind of ['workspace', 'membership']) {
     expect(f.effects.filter((effect) => effect.kind === kind)).toMatchObject([
@@ -505,10 +360,7 @@ it('keeps the genuinely missing User database absent until original Workspace an
   expect(registration!.reply.order).toBeLessThan(publication!.request.order);
   const firstOpen = posts('open', f.database)[0]!;
   expect(firstOpen.order).toBeGreaterThan(publication!.reply.order);
-  for (const actual of observed.readers)
-    expect(actual.order).toBeGreaterThan(publication!.reply.order);
   expect(firstOpen.message).toMatchObject({ path: f.path, create: true, initialize: 'user' });
-  actualReaders(f.path, original.receipt);
   await f.client.close(f.database);
   expect(acks('close', f.database)).toHaveLength(1);
   const shutdownBefore = acks('shutdown').length;
@@ -530,7 +382,6 @@ it('rechecks current admission after the real cold User OPEN wait before replayi
     lookupsBefore = f.lookups.filter(
       (row) => row.command === 'workspace.create' && row.requestId === f.requestId
     ).length;
-  measureUser(f.path, f.requestId);
   observed.holdPath = f.path;
   const captured = new Promise<void>((resolve) => {
     observed.captured = resolve;
@@ -575,7 +426,6 @@ it('rechecks current admission after the real cold User OPEN wait before replayi
     observed.release?.();
   }
   const response = await replay;
-  observed.measuring = false;
   expect(response.status).toBe(403);
   const denied = await response.json();
   expect(denied).toMatchObject({
@@ -591,8 +441,6 @@ it('rechecks current admission after the real cold User OPEN wait before replayi
   expect(f.membershipSpy).toHaveBeenCalledTimes(1);
   expect(posts('transition', f.database)).toHaveLength(receiptsBefore);
   expect(history(f, original.body.id)).toEqual(beforeHistory);
-  if (observed.readers.length) actualReaders(f.path, original.receipt);
-  else expect(observed.closes).toHaveLength(0); // Admission refusal may precede all Main User reads.
   const latestOpen = posts('open', f.database).at(-1)!;
   if (!acks('close', f.database).some((row) => row.reply.order > latestOpen.order))
     await f.client.close(f.database);

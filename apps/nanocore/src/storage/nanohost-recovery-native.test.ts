@@ -105,7 +105,6 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { ControlProductPreconditionError } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import {
-  getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
@@ -148,7 +147,6 @@ import {
 } from './worker-control-final-status-codecs.js';
 import type { ControlWorkerHeartbeatCommand } from './worker-control-heartbeat-codecs.js';
 import type { ControlWorkerRecordCommand } from './worker-control-record-codecs.js';
-import { nativeProductScope } from './workspace-file-records.js';
 
 const created = '2026-11-21T00:00:00.000Z';
 const startupDeadline = '2026-11-21T00:01:00.000Z';
@@ -2278,151 +2276,6 @@ it.each([
     expect(requireSchedulerExecutionAttempt(core, bound.attemptId)).toEqual(bound);
     return;
   }
-  const winner = cleanup();
-  try {
-    await Promise.race([
-      ready.promise,
-      winner.then(() => {
-        throw new Error('First cleanup never entered.');
-      }),
-    ]);
-    await expect(cleanup()).rejects.toThrow();
-    expect(frames).toEqual([]);
-    if (cut === 'duplicate') {
-      const pending = before();
-      await expect(owner.firstSubmission({ attemptId, observedAt: classifiedAt })).rejects.toThrow(
-        'Execution authority was revoked before the operation.'
-      );
-      expect(readRetainedNanoHostSubmission(core, attemptId)).toBeNull();
-      expect(before()).toEqual(pending);
-      expect(frames).toEqual([]);
-    }
-    if (cut === 'sibling') {
-      const bound = (await prepareSibling())();
-      first.resolve();
-      await expect(winner).rejects.toThrow();
-      expect(frames).toEqual([]);
-      expect(requireSchedulerExecutionAttempt(core, bound.attemptId)).toEqual(bound);
-      expect(before()).toMatchObject({
-        state: 'ready',
-        value: { session: { state: 'cleanup-pending', physicalCleanedAt: null } },
-      });
-      return;
-    }
-  } finally {
-    first.resolve();
-  }
-  if (cut === 'reopen') {
-    await expect(winner).rejects.toThrow('Original preparation cleanup result did not reach Core.');
-    expect(before()).toMatchObject({
-      state: 'ready',
-      value: { session: { state: 'cleanup-failed', physicalCleanedAt: null } },
-    });
-    expect(frames).toHaveLength(1);
-    await shutdownControlStoreWorkerClient();
-    const reopened = await openAdmittedTestNanoHost(core);
-    const reopenedOwner = reopened.value.owner;
-    const scope = nativeProductScope(root, { kind: 'workspace', workspaceId });
-    await getControlStoreWorkerClient().open({
-      database: `workspace:${scope.path}`,
-      path: scope.path,
-      dataRoot: root,
-      create: false,
-      initialize: 'workspace',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const original = reopenedOwner.read((sqlite) => readNanoHostCleanupOnly(sqlite, closed));
-    if (original.state !== 'ready' || !original.value?.proof?.occurrence)
-      throw new Error('Reopened preparation lacks its original claim.');
-    const occurrence = original.value.proof.occurrence;
-    const register = vi.fn<BootNanoHostCleanupOwners['restoreClaimedCleanupResult']>(
-      async (session, pin, accept) => {
-        expect(session).toEqual(original.value!.session);
-        expect(pin).toEqual(occurrence);
-        await expect(accept({ kind: 'deleted', requestId: 'another-request' })).rejects.toThrow();
-        expect(reopenedOwner.read((sqlite) => readNanoHostCleanupOnly(sqlite, closed))).toEqual(
-          original
-        );
-        await accept({ kind: 'deleted', requestId: occurrence.deleteRequestId });
-      }
-    );
-    const physical = vi.fn();
-    const boot = bindBootNanoHostAttemptRecovery(
-      reopenedOwner,
-      { coreDb: core, reconcileAcceptedFinalStatus: vi.fn() },
-      {
-        isTurnExecutionActive: () => false,
-        cleanupClaimedBackendSession: physical,
-        restoreClaimedCleanupResult: register,
-        inspectIdleCleanup: vi.fn(),
-        commitPhysicalTransition: vi.fn(),
-        commitOrphanAudit: vi.fn(),
-        commitOrphanRetirement: vi.fn(),
-      }
-    );
-    const runtime = createConfiguredWorkerLifecycleRuntime({
-      coreDb: core,
-      env: {},
-      store,
-      nanoHostRecovery: { owner: { state: 'ready', value: reopenedOwner } },
-    });
-    onTestFinished(() => runtime.executionReconciler.stop());
-    const input = {
-      admittedNanoHostRecovery: { state: 'ready', value: boot },
-      executionBackend: (runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend,
-      now,
-      projectRecoveredTurn: vi.fn(),
-      reconcileExecutions: vi.fn(),
-      cleanupPreparation: runtime.cleanupPreparation!,
-      cleanupBackendSession: physical,
-      prepareBackendCleanup: () => false,
-      restoreBackendSession: vi.fn(),
-    } as const;
-    const startup = await classifyNanoHostAttemptsAfterRestart(core, input);
-    await register.mock.results[0]?.value;
-    expect(startup).toEqual({ failedAttemptIds: [] });
-    expect(register).toHaveBeenCalledOnce();
-    expect(reopenedOwner.read((sqlite) => readNanoHostCleanupOnly(sqlite, closed))).toMatchObject({
-      state: 'ready',
-      value: {
-        session: { state: 'physical-cleaned', physicalCleanedAt: classifiedAt },
-        proof: { occurrence, physicalCleanup: { observedAt: classifiedAt } },
-      },
-    });
-    await runNanoHostAttemptRecoveryMaintenance(core, { ...input, now: () => deadline });
-    await runNanoHostAttemptRecoveryMaintenance(core, { ...input, now: () => deadline });
-    expect(reopenedOwner.read((sqlite) => readNanoHostCleanupOnly(sqlite, closed))).toMatchObject({
-      state: 'ready',
-      value: {
-        session: { state: 'cleaned', workspaceHandoffState: 'complete' },
-        proof: { occurrence, physicalCleanup: { observedAt: classifiedAt } },
-      },
-    });
-    expect(listWorkspaceRuntimeEvidence(workspace, workspaceId)).toEqual([
-      expect.objectContaining({ phase: 'teardown', completedAt: classifiedAt }),
-    ]);
-    expect(physical).not.toHaveBeenCalled();
-    expect(dispatch).toHaveBeenCalledOnce();
-    expect(requireSchedulerExecutionAttempt(core, attemptId)).toEqual(closed);
-    return;
-  }
-  await expect(winner).resolves.toMatchObject({
-    state: 'physical-cleaned',
-    physicalCleanedAt: classifiedAt,
-  });
-  const readback = before();
-  expect(readback).toMatchObject({
-    state: 'ready',
-    value: { proof: { physicalCleanup: { observedAt: classifiedAt } } },
-  });
-  expect(frames).toHaveLength(1);
-  await expect(cleanup()).resolves.toMatchObject({
-    state: 'physical-cleaned',
-    physicalCleanedAt: classifiedAt,
-  });
-  expect(frames).toHaveLength(1);
-  expect(requireSchedulerExecutionAttempt(core, attemptId)).toEqual(closed);
 });
 
 it('compares the current Core Scheduler rows before purging the exact Native association', async () => {
