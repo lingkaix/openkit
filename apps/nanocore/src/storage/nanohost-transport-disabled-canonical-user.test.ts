@@ -1,9 +1,10 @@
 // openkit-test-platform: posix
 
 /**
- * A user.disable of the session actor, held before COMMIT on Host 0, is already
- * admitted when nanohost.token-issue runs. The issue must surface the administrator
- * refusal and leave no transport token row and no slot secret.
+ * A user.disable of the canonical user, held before COMMIT on Host 0, is already
+ * admitted when nanohost.token-issue runs. The issue runs as that user's session
+ * actor and must surface the administrator refusal, with no transport token row
+ * and no slot secret.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -127,9 +128,7 @@ async function waitTransportStagePost(gate: Int32Array, maxMs: number): Promise<
 }
 
 describe('NanoHost transport disabled canonical user', () => {
-  it('refuses token issue when that user disable is held before COMMIT on Host 0', {
-    timeout: 60_000,
-  }, async () => {
+  it('refuses token issue when that user disable is held before COMMIT on Host 0', async () => {
     const f = await openNanoHostTransportOrderFixture({
       beforeAdmit() {
         interception.gate = new SharedArrayBuffer(36);
@@ -149,7 +148,15 @@ describe('NanoHost transport disabled canonical user', () => {
     f.track(disabling);
     await waitHeld(gate);
     const issuing = f
-      .op('nanohost.token-issue', { targetSlot: 'A', expiresAt: transportOrderExpiresAt })
+      .op(
+        'nanohost.token-issue',
+        { targetSlot: 'A', expiresAt: transportOrderExpiresAt },
+        {
+          kind: 'session',
+          userId: transportOrderAdministratorId,
+          adminTokenId: f.admin.tokenId,
+        }
+      )
       .then(
         (value) => ({ ok: true as const, value }),
         (error: unknown) => ({ ok: false as const, error })

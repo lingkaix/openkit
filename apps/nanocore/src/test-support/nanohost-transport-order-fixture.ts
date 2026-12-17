@@ -13,17 +13,24 @@ import { expect, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import type { Actor } from '../auth/identity.js';
-import { createNanoHostOperationImplementations } from '../auth/nanohost-operations.js';
+import {
+  createNanoHostOperationImplementations,
+  type NanoHostAdministratorEnroll,
+  revokeAdmittedNanoHostInboundCredential,
+} from '../auth/nanohost-operations.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import {
   prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
-  revokeAdmittedNanoHostInboundCredential,
 } from '../auth/nanohost-transport-token-store.js';
 import { FsStore } from '../lib/store.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import type { InflightIdempotentCommand } from '../runtime/idempotent-command.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  ControlStoreWorkerError,
+  shutdownControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-ports.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -57,10 +64,24 @@ export async function releaseNanoHostTransportOrderFixtures(): Promise<void> {
   for (const count of writes) expect(count).toBe(0);
 }
 
+export interface NanoHostTransportOrderFixture {
+  readonly db: ReturnType<typeof openCoreDb>;
+  readonly admin: { readonly tokenId: string };
+  readonly actor: Actor;
+  readonly op: (id: string, value: unknown, currentActor?: Actor) => Promise<unknown>;
+  readonly track: <T>(operation: Promise<T>) => Promise<T>;
+  readonly nativeDb: { readonly sqlite: Database.Database };
+  readonly root: string;
+  readonly slots: {
+    readonly A: { readonly secretPath: string; readonly companionPath: string };
+    readonly B: { readonly secretPath: string; readonly companionPath: string };
+  };
+}
+
 /** Real Core owner. `beforeAdmit` runs after the canonical user exists and before workers start. */
 export async function openNanoHostTransportOrderFixture(options?: {
   readonly beforeAdmit?: () => void;
-}) {
+}): Promise<NanoHostTransportOrderFixture> {
   const root = mkdtempSync(join(tmpdir(), 'nanohost-transport-order-'));
   const db = openCoreDb(root);
   applyMigrations(db);
@@ -110,19 +131,43 @@ export async function openNanoHostTransportOrderFixture(options?: {
   };
   const store = new FsStore({ dataRoot: root });
   const inflightCommands = new WeakMap<FsStore, Map<string, InflightIdempotentCommand>>();
+  const admitted = storage.value;
+  const readNanoHostTargetAsync = admitted.v2
+    ? (targetId: string, signal?: AbortSignal) =>
+        admitted.v2!.readNanoHostSnapshot(
+          'nanohost.runtime-target',
+          { targetId },
+          deadlineFromTimeoutMs(10_000),
+          signal
+        )
+    : undefined;
+  const enrollmentWriter = admitted.enrollTransport;
+  const nanoHostEnrollment = enrollmentWriter
+    ? {
+        storage,
+        commitEnroll: (input: Parameters<NanoHostAdministratorEnroll>[0]) => {
+          if (
+            input.record.deploymentId !== config.deploymentId ||
+            input.record.ownerNanoHostIdentityId !== config.identityId
+          )
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          return enrollmentWriter(input);
+        },
+      }
+    : undefined;
   const implementations = {
     ...createCredentialOperationImplementations({
       coreDb: db,
       mode: 'server',
       nanoHostSessionAuthority: authority,
-      listNanoHostTransportTokens: (signal) => storage.value.owner.listTransportTokens(signal),
+      listNanoHostTransportTokens: (signal) => admitted.owner.listTransportTokens(signal),
       revokeNanoHostTransportToken: (tokenId, context) =>
         revokeAdmittedNanoHostInboundCredential(
           {
             storage,
             sessionAuthority: authority,
             commitRevoke: async ({ actor: revokeActor, expected }) => {
-              const result = await storage.value.owner.administerTransport({
+              const result = await admitted.owner.administerTransport({
                 kind: 'revoke',
                 tokenId: expected.tokenId,
                 actor: revokeActor,
@@ -159,18 +204,16 @@ export async function openNanoHostTransportOrderFixture(options?: {
       mode: 'server',
       nanoHostConfig: config,
       sessionAuthority: authority,
-      readNanoHostTarget: storage.value.owner.readRuntimeTarget,
-      afterNanoHostTransportAcknowledgement: (read, signal) =>
-        storage.value.owner.afterNanoHostTransportAcknowledgement(read, signal),
-      nanoHostEnrollment: { storage, commitEnroll: storage.value.enrollTransport },
+      ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
+      ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
       administratorTransport: {
         storage,
         async submit(input) {
           if (input.kind === 'lifecycle-audit' || input.kind === 'decommission-audit')
             return (await prepareNanoHostTransportWriter(db)).submit(input);
           return 'actor' in input && input.actor
-            ? storage.value.owner.administerTransport(input)
-            : storage.value.owner.transport(input);
+            ? admitted.owner.administerTransport(input)
+            : admitted.owner.transport(input);
         },
       },
     }),
@@ -191,11 +234,10 @@ export async function openNanoHostTransportOrderFixture(options?: {
     void settled.then(() => pendingOperations.delete(settled));
     return operation;
   }
-  const op = <K extends keyof typeof implementations>(
-    id: K,
-    value: unknown,
-    currentActor: Actor = actor
-  ) => track(invoke(id, value, { kind: 'public', actor: currentActor }));
+  const op = (id: string, value: unknown, currentActor: Actor = actor) =>
+    track(
+      invoke(id as keyof typeof implementations, value, { kind: 'public', actor: currentActor })
+    );
   const originalPrepare = Database.prototype.prepare;
   const originalExec = Database.prototype.exec;
   let mainWrites = 0;

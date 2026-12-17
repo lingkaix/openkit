@@ -1,34 +1,34 @@
 // openkit-test-platform: posix
 
 /**
- * Main holds a NanoHost transport that names a Core identity while a posted
- * result-port journal on that Core is still unsettled. The private receiver
- * posts idle-delete-scope first. Pausing that command at before-dequeue leaves
- * it posted and unacknowledged. Token issue must stay unposted through the
- * pause, then post once the journal settles. Settlement is the administrator
- * refusal because the canonical user is absent.
+ * Main holds a NanoHost transport that names a Core identity while an ordinary
+ * Core SQL write on that Core is still unposted. A Workspace write posted on
+ * the other host conflicts with the Core write, so the Core write stays in
+ * Main. Token issue must stay unposted until that Core write settles.
  */
 
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
-import { describe, expect, it, vi } from 'vitest';
-import {
-  createOpenKitAccessTokenSecret,
-  hashOpenKitAccessTokenSecret,
-} from '../auth/access-token.js';
-import { NANOHOST_TRANSPORT_ADMIN_REFUSAL } from '../auth/nanohost-transport-codecs.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { observedWorkerCommand } from '../test-support/control-worker-observation.js';
 import {
-  transportOrderAdministratorId,
+  openNanoHostTransportOrderFixture,
+  releaseNanoHostTransportOrderFixtures,
   transportOrderExpiresAt,
 } from '../test-support/nanohost-transport-order-fixture.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CoreWriteTestSeamNotBoundError, getCoreWriteTestSeams } from './core-write-test-seams.js';
-import { physicalEpoch, receiptStoreId, targetId } from './core-write-witness-host.fixture.js';
-import { transport } from './core-write-witness-transport.fixture.js';
+import { coreDbPath, ensureWorkspaceLayout, workspaceDbPath } from './fs-layout.js';
 
-function watchTransportPosts() {
+afterEach(async () => {
+  await releaseNanoHostTransportOrderFixtures();
+  vi.restoreAllMocks();
+});
+
+function watchPosts(coreKey: string) {
   let transportPosts = 0;
+  let coreWrites = 0;
   const original = Worker.prototype.postMessage;
   const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
     this: Worker,
@@ -45,12 +45,15 @@ function watchTransportPosts() {
     ) {
       transportPosts += 1;
     }
+    if (command?.operation === 'write' && command.database === coreKey) coreWrites += 1;
     return original.apply(this, args);
   });
   return {
-    count: () => transportPosts,
+    transport: () => transportPosts,
+    core: () => coreWrites,
     reset: () => {
       transportPosts = 0;
+      coreWrites = 0;
     },
     restore: () => {
       spy.mockRestore();
@@ -58,10 +61,10 @@ function watchTransportPosts() {
   };
 }
 
-function armResultJournalPause(databaseKey: string) {
+function armWorkspaceWritePause(databaseKey: string) {
   try {
     return getCoreWriteTestSeams().pauseWorkerAt('before-dequeue', {
-      operation: 'core-journal',
+      operation: 'write',
       databaseKey,
     });
   } catch (error) {
@@ -78,119 +81,91 @@ function settled<T>(work: Promise<T>) {
   );
 }
 
-function settlementText(value: unknown): string {
-  if (value instanceof Error) {
-    const extra = value as Error & { code?: unknown; status?: unknown };
-    return `${extra.name} ${String(extra.code ?? '')} ${String(extra.status ?? '')} ${extra.message}`.trim();
-  }
-  if (value && typeof value === 'object' && 'error' in value)
-    return settlementText((value as { error: unknown }).error);
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-
 describe('NanoHost transport unposted core order', () => {
-  it('does not post the transport while the result-port core journal is still unsettled', {
-    timeout: 60_000,
-  }, async () => {
-    const posts = watchTransportPosts();
+  it('does not post the transport while an ordinary core write is still unposted', async () => {
+    const f = await openNanoHostTransportOrderFixture();
+    const root = f.db.dataRoot;
+    const coreKey = `core:${coreDbPath(root)}`;
+    const posts = watchPosts(coreKey);
+    const workspaceId = allocateEntityId('ws');
+    ensureWorkspaceLayout(root, workspaceId);
+    const path = workspaceDbPath(root, workspaceId);
+    const workspaceKey = `workspace:${path}`;
+    const client = getControlStoreWorkerClient();
+    await client.open({
+      database: workspaceKey,
+      path,
+      create: true,
+      initialize: 'workspace',
+      productOwner: { kind: 'workspace', workspaceId },
+      dataRoot: root,
+    });
+    const pause = armWorkspaceWritePause(workspaceKey);
+    const holding = settled(
+      client.write(workspaceKey, [{ mode: 'get', sql: 'SELECT 1 AS held', parameters: [] }])
+    );
     try {
-      const owner = await transport();
-      const peer = await owner.connectPeer();
-      expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
-      await peer.ready(1);
-      const receive = owner.storage.owner.receiveEffectResult;
-      if (!receive) throw new Error('The private result port is not bound.');
-      const pause = armResultJournalPause(`core:${owner.core.sqlite.name}`);
-      const requestId = 'ab'.repeat(32);
-      const receiving = settled(
-        receive(
-          peer.physical,
-          owner.authority,
-          {
-            kind: 'idle-delete-result',
-            receiptStoreId,
-            resultOnly: false,
-            receipt: {
-              observer: {
-                targetId,
-                identityId: targetId,
-                deploymentId: owner.deploymentId,
-                connectionGeneration: 1,
-                physicalEpoch,
-              },
-              result: { requestId, failureCode: 'effect_failed' },
-            },
-          },
-          () => {
-            expect(owner.authority.mayCarryWork(peer.physical)).toBe(true);
-          }
-        )
+      await Promise.race([
+        pause.reached,
+        delay(8_000).then(() => {
+          throw new Error('The workspace write never paused before dequeue.');
+        }),
+      ]);
+      posts.reset();
+      const ordinary = settled(
+        client.write(coreKey, [{ mode: 'get', sql: 'SELECT 1 AS ordinary', parameters: [] }])
       );
-      try {
-        await Promise.race([
-          pause.reached,
-          delay(8_000).then(() => {
-            throw new Error('The result-port core journal never paused before dequeue.');
-          }),
-        ]);
-        posts.reset();
-        const issuing = settled(
-          owner.storage.owner.administerTransport({
-            kind: 'issue',
-            record: {
-              tokenId: allocateEntityId('nhtok'),
-              tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
-              ownerNanoHostIdentityId: targetId,
-              deploymentId: owner.deploymentId,
-              responsibleServerAdminActorId: transportOrderAdministratorId,
-              expiresAt: transportOrderExpiresAt,
-            },
-            actor: {
-              kind: 'token',
-              userId: transportOrderAdministratorId,
-              tokenId: 'tok_00000000-0000-7000-8000-000000000001',
-              tokenScope: 'server-admin',
-            },
-          })
+      let ordinaryDone = false;
+      void ordinary.then(() => {
+        ordinaryDone = true;
+      });
+      const holdDeadline = Date.now() + 300;
+      while (Date.now() < holdDeadline && !ordinaryDone && posts.core() === 0) await delay(10);
+      if (ordinaryDone || posts.core() !== 0) {
+        throw new Error(
+          `Ordinary core write did not stay unposted: posts=${posts.core()} settled=${ordinaryDone}`
         );
-        let issueDone = false;
-        void issuing.then(() => {
-          issueDone = true;
-        });
-        const windowDeadline = Date.now() + 300;
-        while (Date.now() < windowDeadline && !issueDone && posts.count() === 0) await delay(10);
-        if (issueDone || posts.count() !== 0) {
-          throw new Error(
-            `Transport ordering window failed: posts=${posts.count()} issued=${settlementText(issueDone ? await issuing : 'pending')}`
-          );
-        }
-        pause.release();
-        const postDeadline = Date.now() + 5_000;
-        while (Date.now() < postDeadline && posts.count() === 0) await delay(10);
-        if (posts.count() === 0) {
-          throw new Error(
-            `Transport stayed unposted after the result journal resumed: received=${settlementText(await Promise.race([receiving, delay(500).then(() => 'receiving-open')]))} issued=${settlementText(issueDone ? await issuing : 'issue-open')}`
-          );
-        }
-        const issued = await issuing;
-        expect(issued).toMatchObject({
-          ok: false,
-          error: expect.objectContaining({
-            code: NANOHOST_TRANSPORT_ADMIN_REFUSAL.code,
-            message: NANOHOST_TRANSPORT_ADMIN_REFUSAL.message,
-            status: NANOHOST_TRANSPORT_ADMIN_REFUSAL.status,
-          }),
-        });
-        await receiving;
-      } finally {
-        pause.release();
-        pause.disarm();
       }
+      const issuing = settled(
+        f.op('nanohost.token-issue', { targetSlot: 'A', expiresAt: transportOrderExpiresAt })
+      );
+      let issueDone = false;
+      void issuing.then(() => {
+        issueDone = true;
+      });
+      const windowDeadline = Date.now() + 300;
+      while (
+        Date.now() < windowDeadline &&
+        !issueDone &&
+        posts.transport() === 0 &&
+        posts.core() === 0
+      )
+        await delay(10);
+      if (issueDone || posts.transport() !== 0 || posts.core() !== 0) {
+        throw new Error(
+          `Transport ordering window failed: posts=${posts.transport()} core=${posts.core()} issued=${issueDone}`
+        );
+      }
+      pause.release();
+      const postDeadline = Date.now() + 8_000;
+      while (Date.now() < postDeadline && posts.transport() === 0) await delay(10);
+      if (posts.transport() === 0) {
+        throw new Error('Transport stayed unposted after the ordinary core write could settle.');
+      }
+      const issued = await issuing;
+      expect(issued).toMatchObject({
+        ok: true,
+        value: expect.objectContaining({ targetSlot: 'A' }),
+      });
+      const wrote = await ordinary;
+      expect(wrote).toMatchObject({
+        ok: true,
+        value: expect.objectContaining({ disposition: 'committed' }),
+      });
+      await holding;
     } finally {
+      pause.release();
+      pause.disarm();
       posts.restore();
     }
   });
