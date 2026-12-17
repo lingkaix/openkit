@@ -2340,6 +2340,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         cancelled = error.cancelled;
       }
       let failure = error;
+      let cleanupRecovery: WorkerControlGatewayError | undefined;
       if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized) {
         try {
           await completePendingInjections();
@@ -2354,7 +2355,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
             workspaceId: input.environmentPackage.scope.workspaceId,
           });
         } catch (cleanup) {
-          failure = new WorkerControlGatewayError(
+          cleanupRecovery = new WorkerControlGatewayError(
             'recovery_required',
             'MCP credential cleanup recovery is required.',
             409,
@@ -2366,6 +2367,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
               ),
             }
           );
+          failure = cleanupRecovery;
         }
       }
       if (usageRecoveryRequired) {
@@ -2457,7 +2459,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
       const message = certain
         ? 'MCP call ended failed. The requested Tool was not contacted.'
         : normalized.message;
-      throw new ProtocolError(
+      const refused = new ProtocolError(
         ProtocolErrorCode.InvalidRequest,
         message,
         certain
@@ -2476,6 +2478,15 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
             }
           : projection
       );
+      if (cleanupRecovery !== undefined) {
+        throw Object.defineProperty(refused, 'cause', {
+          configurable: true,
+          enumerable: false,
+          value: cleanupRecovery,
+          writable: true,
+        });
+      }
+      throw refused;
     } finally {
       if (terminalCommitted && publishTerminalItem) await publishTerminal(call);
     }

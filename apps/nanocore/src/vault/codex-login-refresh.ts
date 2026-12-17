@@ -143,8 +143,13 @@ export async function refreshCodexLoginMaterial(
     if (!signal.aborted && isPermanentStockRefreshFailure(error))
       throw new CodexLoginPermanentRefreshError();
     // Decoder and provider objects can carry auth JSON. Forward only the closed local kind.
-    throw new Error('Codex Login refresh failed.', {
-      cause: codexLoginRefreshCause(codexLoginRefreshKind(error, signal)),
+    const failure = new Error('Codex Login refresh failed.');
+    Object.defineProperty(failure, 'cause', {
+      configurable: true,
+      enumerable: false,
+      value: codexLoginRefreshCause(codexLoginRefreshKind(error, signal)),
+      writable: true,
     });
+    throw failure;
   }
 }

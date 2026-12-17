@@ -268,7 +268,9 @@ function fixedSentences(statement) {
     const raw = statement.slice(i + 1, end - 1);
     const parts = c === '`' ? raw.split(/\$\{[\s\S]*\}/) : [raw];
     for (const part of parts) {
-      if (!part.includes(' ')) continue;
+      // A one-word sentence, such as new Error('Denied.'), is still a fixed message.
+      const oneWordSentence = /^[A-Z][A-Za-z]*[.!?]$/.test(part);
+      if (!part.includes(' ') && !oneWordSentence) continue;
       if (part.startsWith('http') || part.startsWith('./') || part.includes('SELECT ')) continue;
       if (part.includes('=>')) continue;
       const pre = statement.slice(Math.max(0, i - 40), i);
