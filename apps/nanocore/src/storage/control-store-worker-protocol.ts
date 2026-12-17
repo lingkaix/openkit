@@ -216,6 +216,7 @@ export {
   type UnscopedOpenFile,
 };
 
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import type {
   LostReplyLiveWorkerObservation,
   PostCommitKillObservation,
@@ -461,7 +462,12 @@ export const ControlSchemaApplicationInputSchema = z
       .transform((head, context) => {
         try {
           return decodeControlKnowledgeHead({ ...head, requiredFeatures: [] });
-        } catch {
+        } catch (cause) {
+          try {
+            logRedactedErrorCause('replaced_error', cause);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           context.addIssue({ code: 'custom', message: 'Invalid Workspace Knowledge head.' });
           return z.NEVER;
         }

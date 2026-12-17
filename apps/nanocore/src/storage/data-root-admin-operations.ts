@@ -138,7 +138,12 @@ export function createDataRootAdminOperationImplementations(
 
         return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(verified));
       } catch (_error) {
-        return failure('Data-root backup verification failed.', 'data_root_backup_failed', 400);
+        return failure(
+          'Data-root backup verification failed.',
+          'data_root_backup_failed',
+          400,
+          _error
+        );
       } finally {
         resumePublishers();
       }
@@ -163,7 +168,8 @@ export function createDataRootAdminOperationImplementations(
         return failure(
           'Data-root backup verification failed.',
           'data_root_backup_verify_failed',
-          400
+          400,
+          _error
         );
       }
     },
@@ -171,6 +177,6 @@ export function createDataRootAdminOperationImplementations(
 }
 
 /** Retains storage failures without constructing an HTTP response. */
-function failure(message: string, code: string, status: number): never {
-  throw new OperationError(code, message, status);
+function failure(message: string, code: string, status: number, cause?: unknown): never {
+  throw new OperationError(code, message, status, cause === undefined ? {} : { cause });
 }

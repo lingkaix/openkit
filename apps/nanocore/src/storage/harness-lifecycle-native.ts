@@ -772,8 +772,8 @@ function publishRuntimeCheckVersion(
       if (!Array.isArray(versions)) throw new Error('Invalid comparison lineage.');
       for (const version of versions)
         ControlHarnessLifecycleInputSchema.retainedRuntimeEnvCheckVersion.parse(version);
-    } catch {
-      throw new Error('Original credential binding lineage is unavailable.');
+    } catch (cause) {
+      throw new Error('Original credential binding lineage is unavailable.', { cause });
     }
     if (!Array.isArray(versions))
       throw new Error('Original credential binding lineage is unavailable.');

@@ -1987,8 +1987,8 @@ export function parseStoredDesiredObjectRow(
   let rawSpec: unknown;
   try {
     rawSpec = JSON.parse(row.specJson);
-  } catch {
-    throw fault('spec_json is not valid JSON.');
+  } catch (cause) {
+    throw Object.assign(fault('spec_json is not valid JSON.'), { cause });
   }
   if (!isPlainRecord(rawSpec)) {
     throw fault('spec_json must be a JSON object.');
@@ -2025,8 +2025,8 @@ export function parseStoredDesiredObjectRow(
     let rawStatus: unknown;
     try {
       rawStatus = JSON.parse(row.lastStatusJson);
-    } catch {
-      throw fault('last_status_json is not valid JSON.');
+    } catch (cause) {
+      throw Object.assign(fault('last_status_json is not valid JSON.'), { cause });
     }
     const parsedStatus = HostObjectStatusSchema.safeParse(rawStatus);
     if (!parsedStatus.success) {

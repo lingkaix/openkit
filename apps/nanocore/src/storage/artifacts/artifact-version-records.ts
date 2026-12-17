@@ -29,6 +29,7 @@ import {
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { ArtifactAuthorityError } from '../../artifact-authority.js';
+import { logRedactedErrorCause } from '../../internal-agents/redaction.js';
 import { writeFileAtomic } from '../canonical-write-capacity.js';
 import {
   type ArtifactVersionCommit,
@@ -38,7 +39,6 @@ import { ActorRefReaderSchema } from '../knowledge-proposal-codecs.js';
 import { StoredArtifactSnapshotV1Schema as ArtifactReaderSchema } from '../retained-work-events-v1.js';
 import type { FileStorageAdmission } from './file-admission.js';
 import { ArtifactPayloadCleanupError } from './file-payload.js';
-
 import { artifactFilePayloadPath, verifyArtifactFilePayload } from './file-records.js';
 
 type Artifact = ArtifactVersionRecord['artifact'];
@@ -66,7 +66,12 @@ export function readArtifactVersionRecord(
     return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
   try {
     return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
-  } catch {
+  } catch (cause) {
+    try {
+      logRedactedErrorCause('replaced_error', cause);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     try {
       const record = readStagedArtifactVersionRecord(
         workspaceRoot,
@@ -320,10 +325,13 @@ export function readArtifactVersionHistory(
     )
       throw new Error('The Artifact current-head projection is contradictory.');
     return versions;
-  } catch {
-    throw new ArtifactAuthorityError(
-      'recovery_required',
-      'The retained Artifact version history is unavailable.'
+  } catch (cause) {
+    throw Object.assign(
+      new ArtifactAuthorityError(
+        'recovery_required',
+        'The retained Artifact version history is unavailable.'
+      ),
+      { cause }
     );
   }
 }

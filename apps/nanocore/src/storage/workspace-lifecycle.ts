@@ -1377,11 +1377,12 @@ export async function deleteWorkspaceGeneration(
             let parsed: unknown;
             try {
               parsed = JSON.parse(replay);
-            } catch {
+            } catch (cause) {
               throw new OperationError(
                 'idempotency_key_conflict',
                 'Workspace request changed.',
-                409
+                409,
+                { cause }
               );
             }
             const decoded = deletionResult.safeParse(parsed);

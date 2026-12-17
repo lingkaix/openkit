@@ -294,10 +294,10 @@ function installedRelease(path: string) {
     const identity = readReleaseIdentity(path);
     if (!identity.sourceCommit) throw new Error();
     return { version: identity.releaseTag ?? 'source', buildId: identity.sourceCommit };
-  } catch {
-    throw new WorkspaceRecoveryError(
-      'release-mismatch',
-      'Installed release identity is unavailable.'
+  } catch (cause) {
+    throw Object.assign(
+      new WorkspaceRecoveryError('release-mismatch', 'Installed release identity is unavailable.'),
+      { cause }
     );
   }
 }

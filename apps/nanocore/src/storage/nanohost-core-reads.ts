@@ -20,6 +20,7 @@ import {
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,
@@ -212,6 +213,11 @@ export function runInVerifiedShortSnapshot<Value>(
       timeout: timeoutMs,
     });
   } catch (error) {
+    try {
+      logRedactedErrorCause('replaced_error', error);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     const code = controlStoreDriverFailure(error);
     if (typeof code === 'string' && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) {
       return {

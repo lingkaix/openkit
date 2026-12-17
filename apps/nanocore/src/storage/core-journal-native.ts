@@ -5159,8 +5159,10 @@ export function applyControlCoreJournal(
     if (input.actor.kind === 'user') {
       try {
         requireCurrentDeploymentAdmin(db, { kind: 'local', userId: input.actor.id });
-      } catch {
-        throw new CoreJournalRefusal('Image execution provenance is unavailable.');
+      } catch (cause) {
+        throw Object.assign(new CoreJournalRefusal('Image execution provenance is unavailable.'), {
+          cause,
+        });
       }
     }
     const bindingRef = imageTargetBinding(input.target);

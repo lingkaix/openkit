@@ -47,6 +47,7 @@ import {
 import { withWorkerContextHandoffs } from '../context/worker-context-projection.js';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { listExportableGenerativePresentations } from '../generative-ui/commands.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';
 import type { FsStore } from '../lib/store.js';
 import { registerAppApiRoute } from '../openapi.js';
@@ -1017,7 +1018,12 @@ export function registerWorkspaceTransferRoutes({
           'content-type': WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE,
         },
       });
-    } catch {
+    } catch (cause) {
+      try {
+        logRedactedErrorCause('replaced_error', cause);
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return asApiError(
         'Workspace export archive could not verify the requested export.',
         'workspace_export_archive_failed',
