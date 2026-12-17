@@ -2,17 +2,62 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkerResidentOpenInput, WorkerResidentSession } from '../adapter-registry.js';
-import { LIFECYCLE_DEFAULTS, type WorkerClock } from '../lifecycle-deadline.js';
+import { WorkerHarness } from '../harness.js';
+import type { SandboxIntegrationClient } from '../integration-client.js';
+import {
+  LIFECYCLE_DEFAULTS,
+  SYSTEM_WORKER_CLOCK,
+  type WorkerClock,
+} from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import { openCodexResidentSession } from './codex.js';
 import { deepseekResidentAdapter } from './deepseek.js';
+import { createOpenCodeAdapter } from './opencode.js';
 import { createPiResidentAdapter, createPiResidentAdapterWithClock } from './pi.js';
 
 const spawned = vi.hoisted(() => ({ children: [] as ChildProcess[] }));
+
+// Delay real filesystem effects without collecting the contents of any write.
+const io = vi.hoisted(
+  () =>
+    ({}) as {
+      wrote?: (path: string) => void;
+      publish?: (rename: () => Promise<void>) => Promise<void>;
+    }
+);
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    async writeFile(...args: Parameters<typeof actual.writeFile>) {
+      await actual.writeFile(...args);
+      io.wrote?.(String(args[0]));
+    },
+    rename(...args: Parameters<typeof actual.rename>) {
+      const publish = () => actual.rename(...args);
+      return io.publish ? io.publish(publish) : publish();
+    },
+  };
+});
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    writeFileSync(...args: Parameters<typeof actual.writeFileSync>) {
+      actual.writeFileSync(...args);
+      io.wrote?.(String(args[0]));
+    },
+  };
+});
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -218,6 +263,9 @@ async function holdStartupSlots(): Promise<() => Promise<void>> {
 const roots: string[] = [];
 
 afterEach(async () => {
+  delete io.wrote;
+  delete io.publish;
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   for (const child of spawned.children.splice(0)) {
@@ -346,4 +394,239 @@ async function lateDeepSeekOpen(): Promise<boolean> {
     await release();
     if (session) await session.close().catch(() => undefined);
   }
+}
+
+// docs/core/fault-tolerance.md:26,286. Each inner wait spends the same open allowance.
+describe('session.open from receipt through native startup', () => {
+  it('honours a shorter upstream allowance across Harness setup and Pi preparation', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    // Each 8s phase fits 15s even with the cleanup reserve. The two together do not.
+    // Both bodies must reach Pi, so a strict decoder refusing the field cannot pass.
+    expect({
+      short: await publicPiOpen(15_000),
+      ample: await publicPiOpen(30_000),
+    }).toEqual({
+      short: { prepared: true, spawned: false, disposition: 'refused' },
+      ample: { prepared: true, spawned: true, disposition: 'succeeded' },
+    });
+  });
+
+  it('refuses an expired waiter while every slot is held and never starts it on release', async () => {
+    const dirs = await workspace();
+    roots.push(dirs.root);
+    const clock = createManualWorkerClock();
+    vi.spyOn(SYSTEM_WORKER_CLOCK, 'now').mockImplementation(clock.now);
+    vi.spyOn(SYSTEM_WORKER_CLOCK, 'sleep').mockImplementation(clock.sleep);
+    let started = false;
+    const adapter = createOpenCodeAdapter({
+      resolveBinary() {
+        started = true;
+        throw new Error('Expired waiter started preparation.');
+      },
+    });
+    const release = await holdStartupSlots();
+    const pending = adapter.openSession(piInput(dirs, 'launch_queued')).then(
+      async (session) => {
+        await session.close();
+        return 'opened';
+      },
+      (error: unknown) => (isDeadlineRefusal(error) ? 'expired' : 'other failure')
+    );
+    const status = () => Promise.race([pending, Promise.resolve('pending')]);
+    let beforeExpiry: string;
+    let whileHeld: string;
+    try {
+      await clock.advance(1);
+      beforeExpiry = await status();
+      await clock.advance(LIFECYCLE_DEFAULTS.nativeOpenMs);
+      whileHeld = await status();
+    } finally {
+      await release();
+      await pending;
+    }
+    expect({ beforeExpiry, whileHeld, started }).toEqual({
+      beforeExpiry: 'pending',
+      whileHeld: 'expired',
+      started: false,
+    });
+  });
+
+  it('never publishes a retained Pi home after a timeout refusal', async () => {
+    const dirs = await workspace();
+    roots.push(dirs.root);
+    vi.stubEnv('HOME', dirs.home);
+    const clock = createManualWorkerClock();
+    const adapter = createPiResidentAdapterWithClock(
+      { hostCommand: piHost(readyHostScript()) },
+      clock
+    );
+    const entered = barrier();
+    const resume = barrier();
+    const finished = barrier();
+    io.publish = async (rename) => {
+      entered.resolve();
+      await resume.promise;
+      try {
+        await rename();
+      } finally {
+        finished.resolve();
+      }
+    };
+    const published = () => existsSync(join(dirs.state, 'agent', 'SYSTEM.md'));
+    const pending = adapter.openSession(piInput(dirs, 'launch_pi_publishing')).then(
+      async (session) => {
+        await session.close();
+        throw new Error('Pi opened after expiry.');
+      },
+      (error: unknown) => {
+        if (!isDeadlineRefusal(error)) throw error;
+        return published();
+      }
+    );
+    try {
+      await Promise.race([
+        entered.promise,
+        pending.then(() => {
+          throw new Error('Pi refused before publication started.');
+        }),
+      ]);
+      await clock.advance(LIFECYCLE_DEFAULTS.nativeOpenMs + 1);
+    } finally {
+      resume.resolve();
+    }
+    const atRefusal = await pending;
+    await finished.promise;
+    expect(published(), 'retained home changed after Pi refused').toBe(atRefusal);
+  });
+
+  it.each(['Codex', 'OpenCode'] as const)(
+    '%s charges both queueing and preparation before authorizing spawn',
+    async (name) => {
+      const dirs = await workspace();
+      roots.push(dirs.root);
+      vi.stubEnv('HOME', dirs.home);
+      vi.useFakeTimers({ toFake: ['performance'] });
+      const input = piInput(dirs, 'launch_preparing');
+      let prepared = false;
+      let spawned = false;
+      const prepRoot = name === 'Codex' ? dirs.state : dirs.control;
+      io.wrote = (path) => {
+        if (prepared || !path.startsWith(`${prepRoot}/`)) return;
+        prepared = true;
+        vi.advanceTimersByTime(11_000);
+      };
+      const stopAtSpawn = (): never => {
+        spawned = true;
+        throw new Error('Spawn attempted after expiry.');
+      };
+      const release = await holdStartupSlots();
+      const pending =
+        name === 'Codex'
+          ? openCodexResidentSession(input, { spawnProcess: stopAtSpawn })
+          : createOpenCodeAdapter({
+              resolveBinary: () => '/unused',
+              spawnServer: stopAtSpawn,
+            }).openSession(input);
+      try {
+        // Leave 10s on admission. Preparation alone also fits a fresh allowance.
+        vi.advanceTimersByTime(LIFECYCLE_DEFAULTS.nativeOpenMs - 10_000);
+      } finally {
+        await release();
+      }
+      const expired = await pending.then(async (session) => {
+        await session.close();
+        return false;
+      }, isDeadlineRefusal);
+      expect({ prepared, spawned, expired }).toEqual({
+        prepared: true,
+        spawned: false,
+        expired: true,
+      });
+    }
+  );
+});
+
+function barrier() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function publicPiOpen(openAllowanceMs: number) {
+  const dirs = await workspace();
+  roots.push(dirs.root);
+  vi.stubEnv('HOME', dirs.home);
+  const sandboxRoot = join(dirs.root, 'openkit');
+  const scope = {
+    launchId: allocateEntityId('launch'),
+    threadId: allocateEntityId('th'),
+    workspaceId: allocateEntityId('ws'),
+  };
+  const selector = { launchId: scope.launchId, harnessHandleId: `binding-${scope.launchId}` };
+  const config = join(sandboxRoot, 'sessions', scope.launchId, 'config');
+  await mkdir(config, { recursive: true });
+  await writeFile(
+    join(config, 'package.json'),
+    JSON.stringify({
+      scope,
+      workspace: { root: sandboxRoot, inputs: [] },
+      extensions: { openkit: { sessionWorkspace: { layout: { slots: [] } } } },
+    })
+  );
+  let prepared = false;
+  let before = spawned.children.length;
+  const integration = {
+    registerSessionLoopback() {},
+    destroySessionLoopback() {},
+    async openCredentialAgentSocket() {
+      before = spawned.children.length;
+      vi.advanceTimersByTime(8_000);
+      io.publish = async (rename) => {
+        await rename();
+        prepared = true;
+        vi.advanceTimersByTime(8_000);
+      };
+      return join(dirs.control, 'agent.sock');
+    },
+  } as unknown as SandboxIntegrationClient;
+  const harness = new WorkerHarness({
+    adapters: { pi: createPiResidentAdapter({ hostCommand: piHost(readyHostScript()) }) },
+    integration,
+    environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
+    threadRootDirectory: dirs.state,
+    rootDirectory: dirs.control,
+    sandboxRoot,
+  });
+  const envelope = { schemaVersion: 2, harnessInstanceId: 'harness-one' } as const;
+  const { disposition } = await harness.handle({
+    ...envelope,
+    operation: 'session.open',
+    operationId: 'a'.repeat(64),
+    sequence: 0,
+    body: {
+      ...scope,
+      ...selector,
+      adapterId: 'pi',
+      openAllowanceMs,
+      bindingCompatibilityKey: 'c'.repeat(64),
+      capabilityLoopbackCredential: credential(),
+      inferenceLoopbackCredential: credential(),
+      effectiveSetupGeneration: 1,
+      resume: null,
+    },
+  });
+  delete io.publish;
+  const result = { prepared, spawned: spawned.children.length > before, disposition };
+  if (disposition === 'succeeded') {
+    await harness.handle({
+      ...envelope,
+      operation: 'session.close',
+      operationId: 'b'.repeat(64),
+      sequence: 1,
+      body: selector,
+    });
+  }
+  return result;
 }
