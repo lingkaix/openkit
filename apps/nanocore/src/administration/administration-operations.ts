@@ -224,8 +224,10 @@ export function createAdministrationOperationImplementations(input: Administrati
             )
           )
             throw new Error('Unavailable private destination.');
-        } catch {
-          throw new OperationError('not_found', 'The private report source is unavailable.', 404);
+        } catch (cause) {
+          throw new OperationError('not_found', 'The private report source is unavailable.', 404, {
+            cause,
+          });
         }
       };
       assertAuthorized();

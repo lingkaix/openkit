@@ -51,8 +51,10 @@ export async function previewMcpDiscovery(
     const currentAdmin = () => {
       try {
         return requireAdministratorOperation(coreDb, actor, 'api.call', undefined, 'mcp');
-      } catch {
-        throw new OperationError('forbidden', 'Current administrator authority is required.', 403);
+      } catch (cause) {
+        throw new OperationError('forbidden', 'Current administrator authority is required.', 403, {
+          cause,
+        });
       }
     };
     /** Compare exact retained authority before contacting upstream and after every asynchronous discovery boundary. */
