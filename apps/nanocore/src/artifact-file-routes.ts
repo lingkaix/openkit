@@ -66,8 +66,10 @@ export function registerArtifactFileRoutes(
       let summary: unknown;
       try {
         summary = JSON.parse(context.req.query('summary') ?? '');
-      } catch {
-        throw new OperationError('invalid_request', 'Artifact summary metadata is invalid.', 400);
+      } catch (cause) {
+        throw new OperationError('invalid_request', 'Artifact summary metadata is invalid.', 400, {
+          cause,
+        });
       }
       const store = dependencies.requestStore(context);
       const admitted = await admitOperation(
@@ -278,12 +280,13 @@ export function registerArtifactFileRoutes(
             contentDigest: artifact.contentDigest,
             signal: context.req.raw.signal,
           });
-        } catch {
+        } catch (cause) {
           context.req.raw.signal.throwIfAborted();
           throw new OperationError(
             'recovery_required',
             'The Artifact original is unavailable.',
-            503
+            503,
+            { cause }
           );
         }
       } else {
