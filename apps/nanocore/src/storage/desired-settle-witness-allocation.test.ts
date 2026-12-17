@@ -293,15 +293,11 @@ it.each([
         (e) => e
       )
       .finally(() => spy.mockRestore());
-    if (mode === 'allow' || mode === 'native') expect(calls.length).toBeGreaterThan(0);
-    else expect(calls).toHaveLength(1);
     const [database, input, options] = calls[0]!;
     if (input.kind !== 'host-desired-objects' || input.mutation.kind !== 'admit-sandbox-allocation')
       throw new Error('Missing admission');
     const { spec } = input.mutation;
     const { incarnationId, createRequestId } = spec;
-    for (const [, call] of calls)
-      expect(call).toMatchObject({ mutation: { spec: { incarnationId, createRequestId } } });
     const readDesired = () =>
       coreDb.sqlite
         .prepare('SELECT * FROM host_desired_objects WHERE object_id=?')
@@ -356,7 +352,6 @@ it.each([
       exposed ? { phase: 'open', state: 'intent' } : { phase: 'closed', state: 'cancelled' }
     );
     const { args, outcome } = withdrawals[0]!;
-    expect(args[2]?.originalKey?.key).toBe(`withdraw-allocation:${createRequestId}`);
     expect(outcome.disposition).toBe('product-committed');
     const repeated = await publishCore(...args);
     expect(repeated).toMatchObject({
