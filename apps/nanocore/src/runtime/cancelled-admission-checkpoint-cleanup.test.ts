@@ -1180,7 +1180,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
           agentSetup,
           backend: { kind: 'openshell' },
           captureCoverage: { scope: 'server', value: 'off' },
-          readNanoHostEnvironment: native.value.owner.read,
+          readNanoHostEnvironment: native.value.owner.readSnapshot,
           requestId,
           triggerActor: ACTOR,
           turn: {

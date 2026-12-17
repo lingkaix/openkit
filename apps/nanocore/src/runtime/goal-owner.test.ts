@@ -25,8 +25,12 @@ import {
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
+  readGoalTaskDurableOriginalCommitByKey,
+  readGoalTaskParticipantState,
+  readGoalTaskSandboxRuntimeState,
+} from '../storage/test-support/goal-owner.fixture.js';
+import {
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
   readStoppedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
@@ -42,8 +46,8 @@ import {
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { considerGoal, createGoalCoordinator, createGoalTools } from './goal-coordinator.js';
+import { advanceGoalRevision } from './goal-native.js';
 import {
-  advanceGoalRevision,
   checkGoalCommandIntent,
   executeGoalOperation,
   listExportableGoalState,
@@ -796,13 +800,7 @@ describe('Proposed Plan eligibility', () => {
       harnessSequence: 1,
       timestamp: at(),
     });
-    const memberState = () =>
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite
-          .prepare('SELECT state FROM sandbox_participants WHERE participant_id = ?')
-          .pluck()
-          .get(participantId)
-      );
+    const memberState = () => readGoalTaskParticipantState(coreDb.dataRoot, participantId);
     const stopRequestId = 'e'.repeat(64);
     const receiptDigest = 'f'.repeat(64);
     const originalKey = `participant-close:${participantId}:J2`;
@@ -827,18 +825,8 @@ describe('Proposed Plan eligibility', () => {
           timestamp: at(),
         },
       });
-    const readJ2 = () =>
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        readDurableOriginalCommitByKey(sqlite, originalKey)
-      );
-    const sandboxState = () =>
-      readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT lifecycle_state, stop_deadline_at FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
-          )
-          .get(sandboxRuntimeId)
-      );
+    const readJ2 = () => readGoalTaskDurableOriginalCommitByKey(coreDb.dataRoot, originalKey);
+    const sandboxState = () => readGoalTaskSandboxRuntimeState(coreDb.dataRoot, sandboxRuntimeId);
     return {
       memberState,
       sandboxState,
