@@ -272,10 +272,13 @@ function tokenize(filter: string): Token[] {
       }
       try {
         tokens.push({ kind: 'string', value: JSON.parse(filter.slice(start, i)) as string });
-      } catch {
-        throw new KernelCommandError('validation_failed', 'Invalid JSON string literal.', {
-          path: 'filter',
-        });
+      } catch (cause) {
+        throw Object.assign(
+          new KernelCommandError('validation_failed', 'Invalid JSON string literal.', {
+            path: 'filter',
+          }),
+          { cause }
+        );
       }
       continue;
     }

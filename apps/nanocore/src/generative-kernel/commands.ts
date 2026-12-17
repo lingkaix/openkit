@@ -677,7 +677,9 @@ function assertLightAppPresent(dataRoot: string, workspaceId: string, appId: str
     lstatSync(lightAppRoot(dataRoot, workspaceId, appId));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      throw new KernelCommandError('not_found', 'Light App was not found.');
+      throw Object.assign(new KernelCommandError('not_found', 'Light App was not found.'), {
+        cause: error,
+      });
     // Other inspection failures retain the unavailable projection.
   }
 }
