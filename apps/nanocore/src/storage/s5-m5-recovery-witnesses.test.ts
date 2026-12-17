@@ -7,21 +7,22 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
 import { subscribeSchedulerCapacityWake } from '../runtime/scheduler-capacity-wake.js';
 import { startSchedulerDispatchRetryService } from '../runtime/scheduler-dispatch-service.js';
-import { listWorkerBackendSessions } from '../runtime/worker-backend-sessions.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from '../runtime/worker-recovery.js';
 import {
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  readAdmittedAcceptedFinalState,
+  readAdmittedBackendSessions,
+} from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createS5LiveCoreFixture as createS5LiveAppFixture } from '../test-support/native-task-admission.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { workerCollectionOperations } from './control-store-input.js';
-import { inspectAcceptedNanoHostFinalInDb } from './core-journal-native.js';
 import { openAdmittedWorkspaceReadDb } from './db.js';
 import { readWorkObservations } from './work-observations.js';
 
@@ -59,8 +60,7 @@ async function createS5LiveCoreFixture(
   return {
     ...live,
     providerRegistry,
-    readBackendSessions: () =>
-      readAdmittedTestNanoHost(live.coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })),
+    readBackendSessions: () => readAdmittedBackendSessions(live.coreDb),
   };
 }
 
@@ -136,10 +136,10 @@ describe('S5 Step 3: M5 recovery, product close, and S1 HP16 pre-effect control'
       expect(queued()).toEqual(entry);
       handle.completion.resolve();
       await vi.waitFor(
-        () => {
-          const session = live
-            .readBackendSessions()
-            .find((session) => session.attemptId === attempt!.attemptId);
+        async () => {
+          const session = (await live.readBackendSessions()).find(
+            (session) => session.attemptId === attempt!.attemptId
+          );
           expect({
             entered: !!entered,
             turn: live.store.getTurnById(original).status,
@@ -154,16 +154,11 @@ describe('S5 Step 3: M5 recovery, product close, and S1 HP16 pre-effect control'
       const { fenceRef } = entered!;
       expect(entered!.attemptId).toBe(attempt!.attemptId);
       expect(
-        live.readBackendSessions().find(({ attemptId }) => attemptId === attempt!.attemptId)?.state
+        (await live.readBackendSessions()).find(({ attemptId }) => attemptId === attempt!.attemptId)
+          ?.state
       ).toBe('cleaned');
       expect(live.store.getTurnById(original).status).toBe('completed');
-      expect(
-        readAdmittedTestNanoHost(
-          live.coreDb,
-          (sqlite) =>
-            inspectAcceptedNanoHostFinalInDb(live.coreDb, sqlite, attempt!.attemptId).state
-        )
-      ).toBe('settled');
+      expect(await readAdmittedAcceptedFinalState(live.coreDb, attempt!.attemptId)).toBe('settled');
       const coreReceipt = () =>
         live.coreDb.sqlite
           .prepare(`SELECT state FROM control_execution_steps
@@ -224,7 +219,7 @@ describe('S5 Step 3: M5 recovery, product close, and S1 HP16 pre-effect control'
       const turnId = await live.startTask(REQ('111'), 'S5 HP16 contacted exclusion control');
       await live.native.executionFor(turnId).launched.promise;
       const attempt = live.readOpenAttempts()[0]!;
-      const backend = live.readBackendSessions()[0]!;
+      const backend = (await live.readBackendSessions())[0]!;
       expect(attempt.operationId).not.toBeNull();
       expect(backend.state).not.toBe('cleaned');
       const workspace = openAdmittedWorkspaceReadDb(live.dataRoot, attempt.workspaceId);
@@ -238,7 +233,7 @@ describe('S5 Step 3: M5 recovery, product close, and S1 HP16 pre-effect control'
         expect(checkpoint).not.toBeNull();
         // Pass the HP16 input shape so this decides the retained attempt, not the loop stage.
         expect(
-          hasWorkerCheckpointNeverSubmittedProof(live.coreDb, live.store, workspace, {
+          await hasWorkerCheckpointNeverSubmittedProof(live.coreDb, live.store, workspace, {
             ...checkpoint!,
             goalId: null,
             taskId: null,

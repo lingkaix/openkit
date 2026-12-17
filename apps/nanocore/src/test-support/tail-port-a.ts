@@ -20,7 +20,7 @@ import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
+  readTestEvidence,
   reopenAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
@@ -103,15 +103,10 @@ export function readAdmittedTestNanoHostRefusing<Value>(
   coreDb: CoreDb,
   query: (sqlite: Database.Database) => Value
 ): Value {
-  const outcome = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-    try {
-      return { ok: true as const, value: query(sqlite) };
-    } catch (error) {
-      return { ok: false as const, error };
-    }
-  });
-  if (!outcome.ok) throw outcome.error;
-  return outcome.value;
+  if (!currentAdmittedTestNanoHostOwner(coreDb)) {
+    throw new Error('NanoHost fixture read: missing');
+  }
+  return readTestEvidence(coreDb, query);
 }
 
 /**

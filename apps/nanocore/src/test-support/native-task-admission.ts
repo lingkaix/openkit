@@ -17,7 +17,7 @@ import {
   buildWorkerCanonicalTerminalEventRecord as terminalEvent,
 } from '@openkit/worker-protocol';
 import { expect, vi } from 'vitest';
-import { createApp, createDefaultWorkerControlGateway, prepareNanoHostOwner } from '../app.js';
+import { createApp, createDefaultWorkerControlGateway } from '../app.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   createRuntimeConfigManager,
@@ -1661,10 +1661,9 @@ export async function createS5LiveCoreFixture(
 
   const native = await createNativeTaskAdmissionFixture(coreDb, store, options);
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
-  const nanoHostStorage = await prepareNanoHostOwner(coreDb, { enabled: () => true });
-  if (nanoHostStorage.state !== 'ready') {
-    throw new Error(`NanoHost admission unavailable: ${nanoHostStorage.reason}`);
-  }
+  const admittedStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!admittedStorage) throw new Error('NanoHost admission unavailable: missing fixture owner.');
+  const nanoHostStorage = { state: 'ready' as const, value: admittedStorage };
   const app = createApp({
     coreDb,
     dataRoot,

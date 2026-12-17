@@ -2,15 +2,13 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { readAdmittedTestNanoHostSettled } from '../test-support/admitted-nanohost.js';
+import { readAdmittedNanoHostNamed } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -29,6 +27,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { openCoreDb, workspaceDbPath } from './db.js';
 import { applyMigrations } from './migrate.js';
 
@@ -105,14 +104,16 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
     launchId,
   });
   await accepted.complete();
-  const binding = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => {
-    const session = getWorkerBackendSession({ sqlite }, attemptId);
-    if (!session?.sandboxBindingRef)
-      throw new Error('The admitted Workspace has no Sandbox binding.');
-    const anchors = readNanoHostWorkspaceCaptureAnchors({ sqlite }, session.sandboxBindingRef);
-    expect(anchors.some((row) => row.attemptId === attemptId)).toBe(true);
-    return session.sandboxBindingRef;
+  const session = await readAdmittedNanoHostNamed(coreDb, 'nanohost.backend-session', {
+    attemptId,
   });
+  if (!session?.sandboxBindingRef)
+    throw new Error('The admitted Workspace has no Sandbox binding.');
+  const anchors = await readAdmittedNanoHostNamed(coreDb, 'nanohost.capture-anchor-ids', {
+    sandboxBindingRef: session.sandboxBindingRef,
+  });
+  expect(anchors.some((row) => row.attemptId === attemptId)).toBe(true);
+  const binding = session.sandboxBindingRef;
   const backend = native.executor.executionBackend as unknown as {
     assertWorkspaceCaptureSettled(
       binding: string,
@@ -123,13 +124,24 @@ it('an admitted capture proof survives the normal Workspace reader drain during 
   const check = () => backend.assertWorkspaceCaptureSettled(binding, 'settle', 'release');
   const before = await check();
   expect(before.has(attemptId)).toBe(false);
-  // The admitted read reaches the first asynchronous lstat before check() returns.
-  const during = check();
-  const closing = getControlStoreWorkerClient().close(
-    `workspace:${workspaceDbPath(root, workspaceId)}`
-  );
-  const [proof, close] = await Promise.allSettled([during, closing]);
-  expect(close.status).toBe('fulfilled');
-  if (proof.status === 'rejected') throw proof.reason;
-  expect(proof.value).toEqual(before);
+  let retainedRecordReads = 0;
+  const stopObserving = getCoreWriteTestSeams().observeCoreSnapshot(({ queryName }) => {
+    if (queryName === 'core.retained-capture-records') retainedRecordReads += 1;
+  });
+  try {
+    const during = check();
+    await vi.waitFor(() => expect(retainedRecordReads).toBe(2), {
+      interval: 10,
+      timeout: 10_000,
+    });
+    const closing = getControlStoreWorkerClient().close(
+      `workspace:${workspaceDbPath(root, workspaceId)}`
+    );
+    const [proof, close] = await Promise.allSettled([during, closing]);
+    expect(close.status).toBe('fulfilled');
+    if (proof.status === 'rejected') throw proof.reason;
+    expect(proof.value).toEqual(before);
+  } finally {
+    stopObserving();
+  }
 }, 60_000);
