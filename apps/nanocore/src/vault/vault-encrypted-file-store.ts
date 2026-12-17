@@ -270,8 +270,11 @@ export function initializeOrVerifyEncryptedFileVaultStore(input: {
     });
 
     verification.fill(0);
-  } catch {
-    throw invalidStoreFormatError('Encrypted-file vault master key failed authentication.');
+  } catch (cause) {
+    throw Object.assign(
+      invalidStoreFormatError('Encrypted-file vault master key failed authentication.'),
+      { cause }
+    );
   }
 
   // Authentication alone does not commit a header left visible by a failed rename acknowledgement.
@@ -351,8 +354,10 @@ export function readEncryptedFileVaultEntry(
 
   try {
     value = readRetainedV1(JSON.parse(readEncryptedFileVaultText(path)), (record) => record);
-  } catch {
-    throw invalidStoreFormatError('Encrypted-file vault entry is invalid.');
+  } catch (cause) {
+    throw Object.assign(invalidStoreFormatError('Encrypted-file vault entry is invalid.'), {
+      cause,
+    });
   }
 
   if (
@@ -413,8 +418,11 @@ export function readEncryptedFileVaultEntry(
     assertVaultEntryMetadata(entry.metadata);
     assertVaultEntryMetadata(entry.associatedData.metadata);
     validateVersionExpirations(entry.associatedData.versionExpirations);
-  } catch {
-    throw invalidStoreFormatError('Encrypted-file vault entry metadata is invalid.');
+  } catch (cause) {
+    throw Object.assign(
+      invalidStoreFormatError('Encrypted-file vault entry metadata is invalid.'),
+      { cause }
+    );
   }
 
   if (
@@ -541,8 +549,10 @@ function readEncryptedFileVaultStoreHeader(path: string): EncryptedFileVaultStor
 
   try {
     value = readRetainedV1(JSON.parse(readEncryptedFileVaultText(path)), (record) => record);
-  } catch {
-    throw invalidStoreFormatError('Encrypted-file vault header is invalid.');
+  } catch (cause) {
+    throw Object.assign(invalidStoreFormatError('Encrypted-file vault header is invalid.'), {
+      cause,
+    });
   }
 
   if (
@@ -697,8 +707,11 @@ function syncEncryptedFileVaultDirectory(path: string): void {
     } finally {
       closeSync(descriptor);
     }
-  } catch {
-    throw invalidStoreFormatError('Encrypted-file vault file could not be written securely.');
+  } catch (cause) {
+    throw Object.assign(
+      invalidStoreFormatError('Encrypted-file vault file could not be written securely.'),
+      { cause }
+    );
   }
 }
 

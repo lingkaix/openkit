@@ -2202,11 +2202,12 @@ export function createVaultOperationImplementations(
             );
             accountId = refreshed.accountId;
             material = refreshed.material;
-          } catch {
+          } catch (cause) {
             return vaultFailure(
               'Codex auth JSON bootstrap failed.',
               'vault_codex_auth_json_bootstrap_failed',
-              400
+              400,
+              cause
             );
           }
 

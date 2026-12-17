@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
-
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import {
   assertVaultEntryMetadata,
   type VaultBackend,
@@ -584,8 +584,8 @@ class EncryptedFileVaultBackend implements VaultBackend {
     try {
       assertReferenceDirectory(this.storeDir, referenceId);
       value = JSON.parse(readEncryptedFileVaultText(path));
-    } catch {
-      throw unavailable('Encrypted-file vault state is invalid.');
+    } catch (cause) {
+      throw Object.assign(unavailable('Encrypted-file vault state is invalid.'), { cause });
     }
     // Unsupported formats must not enter malformed-v1 revocation recovery.
     try {
@@ -610,8 +610,8 @@ class EncryptedFileVaultBackend implements VaultBackend {
     }
     try {
       assertVaultEntryMetadata(value.metadata as VaultEntryMetadata);
-    } catch {
-      throw unavailable('Encrypted-file vault state is invalid.');
+    } catch (cause) {
+      throw Object.assign(unavailable('Encrypted-file vault state is invalid.'), { cause });
     }
     if (
       !Number.isSafeInteger(value.currentVersion) ||
@@ -845,8 +845,10 @@ class EncryptedFileVaultBackend implements VaultBackend {
   private destroyArtifact(path: string): void {
     try {
       rmSync(path);
-    } catch {
-      throw unavailable('Encrypted-file vault material could not be destroyed.');
+    } catch (cause) {
+      throw Object.assign(unavailable('Encrypted-file vault material could not be destroyed.'), {
+        cause,
+      });
     }
   }
 
@@ -1203,6 +1205,11 @@ function pathExistsWithoutFollowing(path: string): boolean {
     lstatSync(path);
     return true;
   } catch (error) {
+    try {
+      logRedactedErrorCause('replaced_error', error);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     if (
       typeof error === 'object' &&
       error !== null &&
@@ -1211,7 +1218,9 @@ function pathExistsWithoutFollowing(path: string): boolean {
     ) {
       return false;
     }
-    throw unavailable('Encrypted-file vault path could not be inspected.');
+    throw Object.assign(unavailable('Encrypted-file vault path could not be inspected.'), {
+      cause: error,
+    });
   }
 }
 
