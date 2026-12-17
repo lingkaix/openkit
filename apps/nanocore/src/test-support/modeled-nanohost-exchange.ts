@@ -283,7 +283,6 @@ export function createRealBackedModeledNanoHostExchange(
   let activePhysicalEpoch = shared?.physicalEpoch ?? DEFAULT_MODELED_PHYSICAL_EPOCH;
   let epochPinned = false;
   let connectionGeneration = shared?.connectionGeneration ?? 1;
-  let registeredConnectionKey: string | null = null;
   const sessionReceiptStoreId = shared?.receiptStoreId ?? MODELED_RECEIPT_STORE_ID;
   let syncSeq = 0;
   // The Host side of each target: the last Sync reply it received and applied, and the
@@ -390,31 +389,34 @@ export function createRealBackedModeledNanoHostExchange(
         : null;
     // A real H2 session registers its own Ready. The modeled host must not replace it.
     if (shared.readConnectionId) return;
-    if (!liveTarget?.ready || !liveTarget.physicalEpoch || !liveTarget.receiptStoreId) return;
+    if (!liveTarget?.ready || !liveTarget.physicalEpoch) return;
     const barrier = storage.v2?.publicationBarrier ?? storage.publicationBarrier;
-    // Main can still list a slot after the host-0 worker dropped it (restart, or a Ready
-    // registration on another barrier). Registration of an id already in the map does not
-    // post again, so each shared write presents a new id the current worker actually receives.
-    const connectionId = randomUUID();
-    physicalConnection.connectionId = connectionId;
-    connectionGeneration = liveTarget.connectionGeneration;
-    activePhysicalEpoch = liveTarget.physicalEpoch;
-    activeIdentityId = liveTarget.identityId;
-    deploymentId = liveTarget.deploymentId;
+    const binding = {
+      targetId: activeTargetId,
+      identityId: activeIdentityId,
+      deploymentId,
+      connectionGeneration: liveTarget.connectionGeneration,
+      connectionId: physicalConnection.connectionId,
+      physicalEpoch: liveTarget.physicalEpoch,
+      receiptStoreId: liveTarget.receiptStoreId ?? sessionReceiptStoreId,
+    };
     if (
-      barrier &&
-      'registerActiveConnection' in barrier &&
-      typeof barrier.registerActiveConnection === 'function'
+      liveTarget.connectionGeneration !== connectionGeneration ||
+      (barrier && !barrier.isOriginalConnectionCurrent(binding))
     ) {
-      barrier.registerActiveConnection({
-        targetId: liveTarget.targetId,
-        identityId: liveTarget.identityId,
-        deploymentId: liveTarget.deploymentId,
-        connectionGeneration: liveTarget.connectionGeneration,
-        connectionId,
-        physicalEpoch: liveTarget.physicalEpoch,
-        receiptStoreId: liveTarget.receiptStoreId,
-      });
+      connectionGeneration = liveTarget.connectionGeneration;
+      activePhysicalEpoch = liveTarget.physicalEpoch;
+      physicalConnection.connectionId = randomUUID();
+      if (
+        barrier &&
+        'registerActiveConnection' in barrier &&
+        typeof barrier.registerActiveConnection === 'function'
+      ) {
+        barrier.registerActiveConnection({
+          ...binding,
+          connectionId: physicalConnection.connectionId,
+        });
+      }
     }
   };
 
@@ -500,29 +502,6 @@ export function createRealBackedModeledNanoHostExchange(
     if (targetId) {
       activeTargetId = targetId;
       if (!shared) activeIdentityId = targetId;
-    }
-    if (!shared) {
-      const connectionKey = `${activePhysicalEpoch}:${connectionGeneration}`;
-      if (registeredConnectionKey !== connectionKey) {
-        if (registeredConnectionKey !== null) physicalConnection.connectionId = randomUUID();
-        const barrier = readyStorage.v2?.publicationBarrier ?? readyStorage.publicationBarrier;
-        if (
-          barrier &&
-          'registerActiveConnection' in barrier &&
-          typeof barrier.registerActiveConnection === 'function'
-        ) {
-          barrier.registerActiveConnection({
-            targetId: activeTargetId,
-            identityId: activeIdentityId,
-            deploymentId,
-            connectionGeneration,
-            connectionId: physicalConnection.connectionId,
-            physicalEpoch: activePhysicalEpoch,
-            receiptStoreId: sessionReceiptStoreId,
-          });
-        }
-        registeredConnectionKey = connectionKey;
-      }
     }
     return readyStorage;
   };
