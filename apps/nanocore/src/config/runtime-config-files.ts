@@ -431,11 +431,14 @@ export class RuntimeConfigFileService {
             summary: JSON.stringify({ changedKeys }),
           })
         );
-      } catch {
-        throw new RuntimeConfigFileServiceError(
-          'config_file_saved_audit_unknown',
-          'Configuration was saved, but its Audit completion is unknown. Inspect the file and Audit before another request.',
-          503
+      } catch (cause) {
+        throw Object.assign(
+          new RuntimeConfigFileServiceError(
+            'config_file_saved_audit_unknown',
+            'Configuration was saved, but its Audit completion is unknown. Inspect the file and Audit before another request.',
+            503
+          ),
+          { cause }
         );
       }
     }
@@ -462,11 +465,14 @@ export class RuntimeConfigFileService {
         throw configRevisionConflict(input.id);
       try {
         removeAuthoredFileSync(spec.absolutePath);
-      } catch {
-        throw new RuntimeConfigFileServiceError(
-          'config_file_delete_failed',
-          'Provider file removal failed; inspect the file and Vault inventory before a new request.',
-          409
+      } catch (cause) {
+        throw Object.assign(
+          new RuntimeConfigFileServiceError(
+            'config_file_delete_failed',
+            'Provider file removal failed; inspect the file and Vault inventory before a new request.',
+            409
+          ),
+          { cause }
         );
       }
     };
@@ -1086,12 +1092,15 @@ export class RuntimeConfigFileService {
     for (const change of credentialChanges) {
       try {
         await this.onCredentialBindingChange!(change);
-      } catch {
+      } catch (cause) {
         // The file publication is already complete. Do not imply rollback or retry the Audit.
-        throw new RuntimeConfigFileServiceError(
-          'config_file_saved_audit_unknown',
-          'Configuration was saved, but its Audit completion is unknown. Inspect the file and Audit before another request. No reload or automatic repair is implied.',
-          503
+        throw Object.assign(
+          new RuntimeConfigFileServiceError(
+            'config_file_saved_audit_unknown',
+            'Configuration was saved, but its Audit completion is unknown. Inspect the file and Audit before another request. No reload or automatic repair is implied.',
+            503
+          ),
+          { cause }
         );
       }
     }
