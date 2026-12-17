@@ -448,8 +448,8 @@ function decodeWorkspaceAuditCursor(cursor: string | undefined, workspaceId: str
       throw new Error('Invalid audit continuation.');
     }
     return { filters: position[2], createdAt: position[3], id: position[4] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid audit continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid audit continuation.', 400, { cause });
   }
 }
 
@@ -463,8 +463,8 @@ function decodeServerAuditCursor(cursor: string | undefined) {
       throw new Error('Invalid audit continuation.');
     }
     return { filters: position[1], createdAt: position[2], id: position[3] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid audit continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid audit continuation.', 400, { cause });
   }
 }
 
@@ -478,8 +478,10 @@ function decodeWorkspacePermissionCursor(cursor: string | undefined, workspaceId
       throw new Error('Invalid permission decision continuation.');
     }
     return { createdAt: position[2], decisionId: position[3] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid permission decision continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid permission decision continuation.', 400, {
+      cause,
+    });
   }
 }
 
@@ -493,8 +495,10 @@ function decodeServerPermissionCursor(cursor: string | undefined) {
       throw new Error('Invalid permission decision continuation.');
     }
     return { createdAt: position[1], decisionId: position[2] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid permission decision continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid permission decision continuation.', 400, {
+      cause,
+    });
   }
 }
 
@@ -508,8 +512,8 @@ function decodeUsageReadCursor(cursor: string | undefined, workspaceId: string) 
       throw new Error('Invalid usage continuation.');
     }
     return { filters: position[2], call: position[3], usage: position[4] };
-  } catch {
-    throw new OperationError('invalid_request', 'Invalid usage continuation.', 400);
+  } catch (cause) {
+    throw new OperationError('invalid_request', 'Invalid usage continuation.', 400, { cause });
   }
 }
 
