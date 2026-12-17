@@ -582,8 +582,11 @@ export function selectArtifactReviewCandidate(
 function parseReviewJson(value: string | null): unknown {
   try {
     return value === null ? null : JSON.parse(value);
-  } catch {
-    throw reviewError('recovery_required', 'The retained Artifact Review evidence is invalid.');
+  } catch (cause) {
+    throw Object.assign(
+      reviewError('recovery_required', 'The retained Artifact Review evidence is invalid.'),
+      { cause }
+    );
   }
 }
 
@@ -854,8 +857,11 @@ function requireAppliedRevision(
     ) {
       throw new Error('contradictory applied revision');
     }
-  } catch {
-    throw reviewError('recovery_required', 'The applied Material revision is contradictory.');
+  } catch (cause) {
+    throw Object.assign(
+      reviewError('recovery_required', 'The applied Material revision is contradictory.'),
+      { cause }
+    );
   }
 }
 
@@ -877,10 +883,10 @@ function requireProposalAuthority(workspaceDb: WorkspaceDb, proposal: ArtifactMa
     }
     getWorkspaceMaterialRevision(workspaceDb, proposal.materialId, material.currentRevisionId);
     return material;
-  } catch {
-    throw reviewError(
-      'recovery_required',
-      'The Material proposal base authority is contradictory.'
+  } catch (cause) {
+    throw Object.assign(
+      reviewError('recovery_required', 'The Material proposal base authority is contradictory.'),
+      { cause }
     );
   }
 }
@@ -1190,8 +1196,11 @@ export async function prepareControlReviewCommand(
         input.input.artifactVersion,
         stagedRequestId
       ).artifact;
-    } catch {
-      throw reviewError('recovery_required', 'The reviewed Artifact original is unavailable.');
+    } catch (cause) {
+      throw Object.assign(
+        reviewError('recovery_required', 'The reviewed Artifact original is unavailable.'),
+        { cause }
+      );
     }
     const mediaType =
       artifact.content.format === 'file'
@@ -1232,8 +1241,11 @@ export async function prepareControlReviewCommand(
                 ...(stagedRequestId ? { stagedRequestId } : {}),
               })
             : null;
-      } catch {
-        throw reviewError('recovery_required', 'The reviewed Artifact original is unavailable.');
+      } catch (cause) {
+        throw Object.assign(
+          reviewError('recovery_required', 'The reviewed Artifact original is unavailable.'),
+          { cause }
+        );
       }
       if (text !== null && !materialApply && text.split('\n').length > 50) text = null;
     } else text = artifact.content.body;
