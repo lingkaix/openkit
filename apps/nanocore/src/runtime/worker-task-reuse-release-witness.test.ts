@@ -25,7 +25,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { FsStore } from '../lib/store.js';
 import {
   type CoreDb,
-  openWorkspaceDb,
+  openBootVerifiedWorkspaceDb,
   readDataRootDeploymentId,
   type WorkspaceDb,
 } from '../storage/db.js';
@@ -181,7 +181,7 @@ async function createCompletedStandaloneTaskCloseout(options: { oneShotCredentia
   const actor = { kind: 'user' as const, id: ownerUserId };
   const threadId = testEntityId('th', `task-reuse-${label}`);
   await store.createThread(workspaceId, 'Standalone Task reuse witness', threadId);
-  const workspaceDb: WorkspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+  const workspaceDb: WorkspaceDb = openBootVerifiedWorkspaceDb(dataRoot, workspaceId);
   const environmentPackage = await recordTestAgentEnvironmentPackage(workspaceDb, {
     suffix: `task_reuse_${label}`,
     triggerActor: actor,
