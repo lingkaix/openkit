@@ -19,6 +19,7 @@ import { createTestAgentSetup, createTestGatewayConfig } from './test-support/ag
 import { testEntityId } from './test-support/entity-ids.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import {
+  closeTestCoreDb,
   createTestCoreDb,
   createTestStore,
   createTestWorkspaceDb,
@@ -30,7 +31,6 @@ vi.mock('./auth/operation-authorizer.js', async (load) => ({
   ...(await load<typeof import('./auth/operation-authorizer.js')>()),
   currentWorkerLineageWorkspaceAuthority: () => true,
 }));
-
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -115,7 +115,7 @@ it.each(cases)('masks $form in MCP cleanup causes', async (sample) => {
   const { coreDb, environmentPackage, log } = await fixture();
   const workspaceDb = createTestWorkspaceDb(coreDb.dataRoot, environmentPackage.scope.workspaceId);
   onTestFinished(() => {
-    workspaceDb.sqlite.close();
+    closeTestCoreDb(workspaceDb);
   });
   const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
   onTestFinished(() => workerMcpGateway.close());
