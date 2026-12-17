@@ -7,7 +7,7 @@ import {
 import { createServer as createHttpsServer } from 'node:https';
 import { dirname, join } from 'node:path';
 import { serve } from '@hono/node-server';
-import { workspaceIdForOwner } from '@openkit/protocol';
+import { logRedactedErrorCause, workspaceIdForOwner } from '@openkit/protocol';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import {
   createApp,
@@ -83,7 +83,6 @@ import {
   readNativeTlsSource,
 } from './native-listener-tls.js';
 import { OperationError } from './operation-error.js';
-import { logRedactedErrorCause } from './operator-cause-log.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { resolveEnvSecretRef } from './providers/registry.js';
 import {

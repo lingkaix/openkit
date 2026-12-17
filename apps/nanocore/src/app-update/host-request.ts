@@ -6,9 +6,8 @@ import {
   AppUpdateStatusResponseReaderSchema,
   type AppUpdateStatusResponseSchema,
 } from '@openkit/app-api-schemas';
+import { logRedactedErrorCause } from '@openkit/protocol';
 import { z } from 'zod';
-
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 
 /** Maximum closed host-helper stdin size. */
 export const APP_UPDATE_HOST_STDIN_LIMIT_BYTES = 16 * 1024;

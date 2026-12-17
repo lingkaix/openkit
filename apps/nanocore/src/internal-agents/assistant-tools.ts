@@ -3,12 +3,15 @@ import {
   OPERATION_DEFINITIONS,
   operationModelInput,
 } from '@openkit/app-api-schemas';
-import { type AssistantHandoff, AssistantHandoffSchema } from '@openkit/protocol';
+import {
+  type AssistantHandoff,
+  AssistantHandoffSchema,
+  logRedactedErrorCause,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { createAssistantGenerativeTools } from '../generative-ui/internal-tools.js';
 import { OperationError } from '../operation-error.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
 

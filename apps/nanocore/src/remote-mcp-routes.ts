@@ -11,7 +11,7 @@ import {
   ReadSkillContentResponseSchema,
   ReadSkillVersionResponseSchema,
 } from '@openkit/app-api-schemas';
-import { compareCodeUnits, WorkspaceIdSchema } from '@openkit/protocol';
+import { compareCodeUnits, logRedactedErrorCause, WorkspaceIdSchema } from '@openkit/protocol';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
@@ -27,7 +27,6 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
-import { logRedactedErrorCause } from './operator-cause-log.js';
 import { recordRemoteMcpAudit } from './remote-mcp-audit.js';
 import { compactInputContract } from './remote-mcp-input-contract.js';
 

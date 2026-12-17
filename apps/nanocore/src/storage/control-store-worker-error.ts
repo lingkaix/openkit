@@ -1,3 +1,4 @@
+import { readOperatorCauseField, registerOperatorCauseProjector } from '@openkit/protocol';
 import type { CommandFinalAck } from './core-write-decision-word.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
@@ -32,6 +33,52 @@ export class ControlStoreWorkerError extends Error {
     }
   }
 }
+
+/** Closed codes this owner puts on ControlStoreWorkerError. */
+const CONTROL_WORKER_FAILURE_CODES = [
+  'invalid-request',
+  'not-open',
+  'busy',
+  'precondition',
+  'constraint',
+  'sql-failed',
+  'no-space',
+  'unavailable',
+  'commit-unknown',
+  'migration_missing',
+  'migration_failed',
+  'migration_unsupported_core',
+  'migration_unsupported_user',
+  'migration_unsupported_workspace',
+  'migration_unsupported_app',
+  'owner-missing',
+  'owner-unsupported',
+  'owner-recovery-required',
+  'integrity',
+  'snapshot-preparation-failed',
+] as const satisfies readonly ControlWorkerFailureCode[];
+
+function assertAllControlCodesListed(
+  _listed: Exclude<
+    ControlWorkerFailureCode,
+    (typeof CONTROL_WORKER_FAILURE_CODES)[number]
+  > extends never
+    ? true
+    : never
+): void {}
+assertAllControlCodesListed(true);
+
+registerOperatorCauseProjector(ControlStoreWorkerError, (error) => {
+  const code = readOperatorCauseField(error, 'code');
+  return {
+    class: 'ControlStoreWorkerError',
+    code:
+      typeof code === 'string'
+        ? (CONTROL_WORKER_FAILURE_CODES.find((item) => item === code) ?? 'unknown')
+        : 'unknown',
+    message: 'Control database writer operation failed.',
+  };
+});
 
 function domainRefusalMessage(domain: ControlWorkerDomainRefusal | undefined): string | undefined {
   if (!domain) return undefined;

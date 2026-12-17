@@ -4,7 +4,7 @@ import { sep } from 'node:path';
 
 import type { AppUpdateStatusResponse } from '@openkit/app-api-schemas';
 import type { OpenKitAppUpdateConfig } from '@openkit/config-schema';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
+import { logRedactedErrorCause } from '@openkit/protocol';
 import {
   APP_UPDATE_RECEIPT_LIMIT_BYTES,
   type AppUpdateHostCommand,

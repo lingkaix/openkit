@@ -8,6 +8,7 @@ import type { ActorRef } from '@openkit/protocol';
 import {
   allocateEntityId,
   deriveEntityId,
+  logRedactedErrorCause,
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
@@ -48,7 +49,6 @@ import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscri
 import type { createOperationInvocation } from '../operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
 import type { ProviderCredentialConfigured } from '../providers/registry.js';
 import { ADMINISTRATION_AGENT_ID } from '../runtime/conversation-identity.js';

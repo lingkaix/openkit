@@ -25,6 +25,7 @@ import {
   deriveEntityId,
   isEntityId,
   isSealedTurnTerminal,
+  logRedactedErrorCause,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -182,7 +183,6 @@ import {
   registerOperationJsonRoutes,
   registerRetainedOperationRoutes,
 } from './operation-json-routes.js';
-import { logRedactedErrorCause } from './operator-cause-log.js';
 import { createAgentPolicyParticipant } from './policy/agent-gate-provider.js';
 import { createGoalDomainPolicyService } from './policy/goal-domains.js';
 import {

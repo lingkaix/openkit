@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
-import { responsibleUserIdForActor, ThreadSchema } from '@openkit/protocol';
+import { logRedactedErrorCause, responsibleUserIdForActor, ThreadSchema } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
@@ -20,7 +20,6 @@ import {
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import {
   isSandboxReleaseRefusalFenced,
   listSandboxReleaseRefusalOrders,

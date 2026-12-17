@@ -1,7 +1,11 @@
 import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
+import {
+  compareCodeUnits,
+  logRedactedErrorCause,
+  readRetainedV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import {
   assertVaultEntryMetadata,
   type VaultBackend,

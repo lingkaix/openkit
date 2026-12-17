@@ -19,6 +19,7 @@ import {
   deriveEntityId,
   type Item,
   isEntityId,
+  logRedactedErrorCause,
   readRetainedV1,
 } from '@openkit/protocol';
 import { resolvePortableDirectory } from '@openkit/storage';
@@ -50,7 +51,6 @@ import { listExportableGenerativePresentations } from '../generative-ui/commands
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';
 import type { FsStore } from '../lib/store.js';
 import { registerAppApiRoute } from '../openapi.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import { listExportableWorkspacePermissionDecisions } from '../policy/permission-decisions.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from '../runtime/aep-snapshot-ledger.js';

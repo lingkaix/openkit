@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Http2Session } from 'node:http2';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-
+import { logRedactedErrorCause } from '@openkit/protocol';
 import type { Context, Hono } from 'hono';
 import { asApiError, asInvalidRequestError } from '../api-errors.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   NanoHostRuntimeTargetRecord,

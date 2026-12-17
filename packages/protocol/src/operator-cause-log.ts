@@ -1,54 +1,10 @@
 import { getSystemErrorMap } from 'node:util';
-import { RetrievalServiceError } from './retrieval-service.js';
-import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
-import type { ControlWorkerFailureCode } from './storage/core-write-types.js';
 
 const REDACTED = '[redacted]';
 const MAX_CAUSE_DEPTH = 8;
+/** One shared inspection budget for the whole walk: the root plus every child read. */
+const MAX_INSPECTIONS = 8;
 const MAX_CAUSE_ENTRIES = 8;
-
-/** Closed codes the storage owner puts on ControlStoreWorkerError. */
-const CONTROL_WORKER_FAILURE_CODES = [
-  'invalid-request',
-  'not-open',
-  'busy',
-  'precondition',
-  'constraint',
-  'sql-failed',
-  'no-space',
-  'unavailable',
-  'commit-unknown',
-  'migration_missing',
-  'migration_failed',
-  'migration_unsupported_core',
-  'migration_unsupported_user',
-  'migration_unsupported_workspace',
-  'migration_unsupported_app',
-  'owner-missing',
-  'owner-unsupported',
-  'owner-recovery-required',
-  'integrity',
-  'snapshot-preparation-failed',
-] as const satisfies readonly ControlWorkerFailureCode[];
-
-function assertAllControlCodesListed(
-  _listed: Exclude<
-    ControlWorkerFailureCode,
-    (typeof CONTROL_WORKER_FAILURE_CODES)[number]
-  > extends never
-    ? true
-    : never
-): void {}
-assertAllControlCodesListed(true);
-
-/** Closed codes RetrievalServiceError builds its own message from. */
-const RETRIEVAL_CODES = [
-  'invalid-request',
-  'conflict',
-  'unavailable',
-  'resource-limited',
-  'io',
-] as const;
 
 /**
  * Libuv syscall names. Node sometimes appends a path to `spawn`, so only an exact member is logged.
@@ -122,58 +78,61 @@ type CauseLink = {
   readonly syscall?: string;
 };
 
-function ownData(value: object, key: string): unknown {
+type CauseConstructor = abstract new (...args: never[]) => object;
+
+type CauseProjector = {
+  readonly ctor: CauseConstructor;
+  readonly project: (error: object) => CauseLink | undefined;
+};
+
+const projectors: CauseProjector[] = [];
+
+/** Reads an own data field. A getter or setter is not called. */
+export function readOperatorCauseField(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
   if (!descriptor || descriptor.get || descriptor.set) return undefined;
   return descriptor.value;
 }
 
-function closedCode<T extends string>(codes: readonly T[], value: unknown): T | undefined {
-  return typeof value === 'string' ? codes.find((code) => code === value) : undefined;
+/**
+ * An owner registers the class it constructs. The projector may emit only closed class, code,
+ * and diagnostic text. This module does not import owner classes.
+ */
+export function registerOperatorCauseProjector(
+  ctor: CauseConstructor,
+  project: (error: object) => CauseLink | undefined
+): void {
+  const index = projectors.findIndex((item) => item.ctor === ctor);
+  const next = { ctor, project };
+  if (index >= 0) projectors[index] = next;
+  else projectors.push(next);
 }
 
 function unknownLink(): CauseLink {
   return { class: 'unknown', code: 'unknown', message: REDACTED };
 }
 
-function retrievalLink(error: RetrievalServiceError): CauseLink {
-  const code = closedCode(RETRIEVAL_CODES, ownData(error, 'code'));
-  if (!code) return { class: 'RetrievalServiceError', code: 'unknown', message: REDACTED };
-  const uncertain = ownData(error, 'uncertain') === true;
-  return {
-    class: 'RetrievalServiceError',
-    code,
-    message: `Retrieval service ${code}${uncertain ? '; inspect publication before retry' : ''}.`,
-  };
-}
-
-function controlLink(error: ControlStoreWorkerError): CauseLink {
-  return {
-    class: 'ControlStoreWorkerError',
-    code: closedCode(CONTROL_WORKER_FAILURE_CODES, ownData(error, 'code')) ?? 'unknown',
-    message: 'Control database writer operation failed.',
-  };
-}
-
+/** Prototype identity. Reading `constructor` would call a getter on an untrusted object. */
 function languageClass(error: object): string | undefined {
-  if (error.constructor === AggregateError) return 'AggregateError';
-  if (error.constructor === EvalError) return 'EvalError';
-  if (error.constructor === RangeError) return 'RangeError';
-  if (error.constructor === ReferenceError) return 'ReferenceError';
-  if (error.constructor === SyntaxError) return 'SyntaxError';
-  if (error.constructor === TypeError) return 'TypeError';
-  if (error.constructor === URIError) return 'URIError';
-  if (error.constructor === Error) return 'Error';
+  const prototype: unknown = Object.getPrototypeOf(error);
+  if (prototype === AggregateError.prototype) return 'AggregateError';
+  if (prototype === EvalError.prototype) return 'EvalError';
+  if (prototype === RangeError.prototype) return 'RangeError';
+  if (prototype === ReferenceError.prototype) return 'ReferenceError';
+  if (prototype === SyntaxError.prototype) return 'SyntaxError';
+  if (prototype === TypeError.prototype) return 'TypeError';
+  if (prototype === URIError.prototype) return 'URIError';
+  if (prototype === Error.prototype) return 'Error';
   return undefined;
 }
 
 function nodeSystem(error: object): { code: string; errno: number; syscall?: string } | undefined {
-  const errno = ownData(error, 'errno');
+  const errno = readOperatorCauseField(error, 'errno');
   if (typeof errno !== 'number' || !Number.isInteger(errno)) return undefined;
   const entry = getSystemErrorMap().get(errno);
   const code = entry?.[0];
   if (!code) return undefined;
-  const syscall = ownData(error, 'syscall');
+  const syscall = readOperatorCauseField(error, 'syscall');
   return {
     code,
     errno,
@@ -193,18 +152,36 @@ function languageLink(error: object, className: string): CauseLink {
   };
 }
 
-/** Class, code, and diagnostic text chosen from the owner that constructed this value. */
 function projectCause(error: unknown): CauseLink {
   if (typeof error !== 'object' || error === null) return unknownLink();
-  if (error instanceof RetrievalServiceError) return retrievalLink(error);
-  if (error instanceof ControlStoreWorkerError) return controlLink(error);
+  for (const projector of projectors) {
+    if (error instanceof projector.ctor) {
+      const projected = projector.project(error);
+      if (projected) return projected;
+    }
+  }
   const className = languageClass(error);
   if (className) return languageLink(error, className);
   return unknownLink();
 }
 
-function appendCause(error: unknown, links: CauseLink[], seen: Set<object>, depth: number): void {
-  if (depth > MAX_CAUSE_DEPTH || links.length >= MAX_CAUSE_ENTRIES) return;
+type InspectionBudget = { remaining: number };
+
+/** Charges one inspection. The caller reads the value only after this returns true. */
+function charge(budget: InspectionBudget): boolean {
+  if (budget.remaining <= 0) return false;
+  budget.remaining -= 1;
+  return true;
+}
+
+function appendCause(
+  error: unknown,
+  links: CauseLink[],
+  seen: Set<object>,
+  depth: number,
+  budget: InspectionBudget
+): void {
+  if (depth > MAX_CAUSE_DEPTH) return;
   if (error === undefined || error === null) return;
   if (typeof error === 'object') {
     if (seen.has(error)) return;
@@ -214,20 +191,25 @@ function appendCause(error: unknown, links: CauseLink[], seen: Set<object>, dept
   if (links.length >= MAX_CAUSE_ENTRIES || depth === MAX_CAUSE_DEPTH) return;
   if (typeof error !== 'object') return;
   if (error instanceof AggregateError) {
-    const entries = ownData(error, 'errors');
+    const entries = readOperatorCauseField(error, 'errors');
     if (Array.isArray(entries)) {
-      for (const entry of entries) {
-        appendCause(entry, links, seen, depth + 1);
-        if (links.length >= MAX_CAUSE_ENTRIES) return;
+      for (let index = 0; index < entries.length; index += 1) {
+        if (!charge(budget)) return;
+        appendCause(entries[index], links, seen, depth + 1, budget);
       }
     }
   }
-  if (Object.hasOwn(error, 'cause')) appendCause(ownData(error, 'cause'), links, seen, depth + 1);
+  if (Object.hasOwn(error, 'cause')) {
+    if (!charge(budget)) return;
+    appendCause(readOperatorCauseField(error, 'cause'), links, seen, depth + 1, budget);
+  }
 }
 
 function operatorCauseChain(error: unknown): readonly CauseLink[] {
   const links: CauseLink[] = [];
-  appendCause(error, links, new Set(), 1);
+  const budget: InspectionBudget = { remaining: MAX_INSPECTIONS };
+  if (!charge(budget)) return links;
+  appendCause(error, links, new Set(), 1, budget);
   return links;
 }
 

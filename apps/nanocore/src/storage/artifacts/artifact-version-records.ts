@@ -7,6 +7,7 @@ import type { Item, Turn } from '@openkit/protocol';
 import {
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
+  logRedactedErrorCause,
   readRetainedV1,
   workspaceIdForOwner,
   writeRetainedV1,
@@ -29,7 +30,6 @@ import {
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { ArtifactAuthorityError } from '../../artifact-authority.js';
-import { logRedactedErrorCause } from '../../operator-cause-log.js';
 import { writeFileAtomic } from '../canonical-write-capacity.js';
 import {
   type ArtifactVersionCommit,

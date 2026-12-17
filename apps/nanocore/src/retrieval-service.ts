@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { readOperatorCauseField, registerOperatorCauseProjector } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   makePrivateTreeDirectory,
@@ -132,6 +133,25 @@ export class RetrievalServiceError extends Error {
     this.name = 'RetrievalServiceError';
   }
 }
+
+const RETRIEVAL_CAUSE_CODES = [
+  'invalid-request',
+  'conflict',
+  'unavailable',
+  'resource-limited',
+  'io',
+] as const;
+
+registerOperatorCauseProjector(RetrievalServiceError, (error) => {
+  const code = RETRIEVAL_CAUSE_CODES.find((item) => item === readOperatorCauseField(error, 'code'));
+  if (!code) return { class: 'RetrievalServiceError', code: 'unknown', message: '[redacted]' };
+  const uncertain = readOperatorCauseField(error, 'uncertain') === true;
+  return {
+    class: 'RetrievalServiceError',
+    code,
+    message: `Retrieval service ${code}${uncertain ? '; inspect publication before retry' : ''}.`,
+  };
+});
 /** Startup admission and implementation budgets; no model can select these values. */
 export interface RetrievalServiceOptions {
   executable: string;

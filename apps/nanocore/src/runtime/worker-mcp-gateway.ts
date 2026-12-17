@@ -18,13 +18,11 @@ import {
 } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { type ResolvedWorkspaceMcpServer, resolveWorkspaceMcpServer } from '@openkit/config-schema';
-import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
-
+import { type ActorRef, logRedactedErrorCause, responsibleUserIdForActor } from '@openkit/protocol';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { StartedCapabilityCall } from '../capability/usage-ledger.js';
 import { composeWorkspaceMcpCatalog, loadResourceCatalog } from '../catalog/resource-catalog.js';
 import { OperationError } from '../operation-error.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { ensureWorkspaceLayout } from '../storage/fs-layout.js';

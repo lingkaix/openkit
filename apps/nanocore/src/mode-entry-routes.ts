@@ -22,6 +22,7 @@ import {
   ItemSchema,
   isCheckpointCollectableTurnStatus,
   isSealedTurnTerminal,
+  logRedactedErrorCause,
   type RetrievalTraceReference,
   responsibleUserIdForActor,
   type StopReason,
@@ -108,7 +109,6 @@ import {
   createOperationInvocation,
 } from './operation-composition.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
-import { logRedactedErrorCause } from './operator-cause-log.js';
 import { PolicyInterception } from './policy/interception.js';
 import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
 import type { ProviderCredentialConfigured } from './providers/registry.js';

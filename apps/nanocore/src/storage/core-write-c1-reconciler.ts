@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
+import { logRedactedErrorCause } from '@openkit/protocol';
 import type {
   CoreWriteReadWorkerReply,
   CoreWriteReadWorkerRequest,

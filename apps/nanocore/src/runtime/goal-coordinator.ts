@@ -10,6 +10,7 @@ import {
 import {
   allocateEntityId,
   isSealedTurnTerminal,
+  logRedactedErrorCause,
   readRetainedV1,
   workspaceIdForOwner,
 } from '@openkit/protocol';
@@ -45,7 +46,6 @@ import {
   type OperationInvocationDependencies,
 } from '../operation-composition.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
 import type { ProviderCredentialConfigured } from '../providers/registry.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';

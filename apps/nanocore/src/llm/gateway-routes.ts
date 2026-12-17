@@ -10,6 +10,7 @@ import {
   type AuditEvent,
   allocateEntityId,
   type GatewayRouteLineageEntry,
+  logRedactedErrorCause,
   REASONING_EFFORT_LEVELS,
   type ReasoningEffort,
   ReasoningEffortSchema,
@@ -42,7 +43,6 @@ import {
 import type { FsStore } from '../lib/store.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
 import type {
   RegistryGatewayProviderResolver,

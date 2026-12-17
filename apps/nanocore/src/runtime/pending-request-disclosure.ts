@@ -1,5 +1,5 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
-import { canonicalJsonText } from '@openkit/protocol';
+import { canonicalJsonText, logRedactedErrorCause } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -10,7 +10,6 @@ import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { prepareMemoryForgetEvidence, readMemoryForgetIntent } from '../knowledge/memory-forget.js';
 import { readMemorySuppressions } from '../knowledge/memory-maintenance.js';
 import type { FsStore } from '../lib/store.js';
-import { logRedactedErrorCause } from '../operator-cause-log.js';
 import type { CoreDb } from '../storage/db.js';
 import { userMemoryRoot } from '../storage/fs-layout.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
