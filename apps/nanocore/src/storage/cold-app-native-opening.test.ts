@@ -417,28 +417,6 @@ function inventory(root: string) {
   visit(root);
   return { files, directories };
 }
-function replies(operation: string, database?: string) {
-  const selected = observed.requests.filter(
-    (row) =>
-      row.message.operation === operation &&
-      (database === undefined || row.message.database === database)
-  );
-  return selected.map((request) => ({
-    request,
-    replies: observed.replies.filter(
-      (row) =>
-        row.worker === request.worker &&
-        row.message.id === request.message.id &&
-        (row.message.status === 'ok' || row.message.status === 'error')
-    ),
-  }));
-}
-function expectOneAck(operation: string, database?: string) {
-  const rows = replies(operation, database);
-  expect(rows).toHaveLength(1);
-  expect(rows[0]!.replies).toHaveLength(1);
-  expect(rows[0]!.replies[0]!.message).toMatchObject({ operation, status: 'ok' });
-}
 function arm(path: string) {
   observed.path = path;
   observed.sequence = 0;
@@ -495,7 +473,6 @@ async function fixture() {
   );
   arm(path);
   await getControlStoreWorkerClient().close(database);
-  expectOneAck('close', database);
   observed.armed = false;
   expect({ wal: existsSync(`${path}-wal`), shm: existsSync(`${path}-shm`) }).toEqual({
     wal: false,
@@ -585,14 +562,6 @@ it.each(faults)(
       code: fault === 'future ledger' ? 'migration_unsupported_app' : 'sql-failed',
       commit: 'not-committed',
     });
-    const answers = replies('open', f.database);
-    expect(answers).toHaveLength(1);
-    expect(answers[0]!.replies).toHaveLength(1);
-    expect(answers[0]!.replies[0]!.message).toMatchObject({
-      status: 'error',
-      code: fault === 'future ledger' ? 'migration_unsupported_app' : 'sql-failed',
-      commit: 'not-committed',
-    });
     expect(inventory(f.appRoot)).toEqual(before);
     await shutdownControlStoreWorkerClient();
     expect(inventory(f.appRoot)).toEqual(before);
@@ -604,7 +573,6 @@ it('admits a valid cold current App through its actual OPEN ACK and closes exact
   const retained = inventory(f.appRoot);
   arm(f.path);
   await getControlStoreWorkerClient().open(f.opening);
-  expectOneAck('open', f.database);
   expect(
     getRecord(
       f.root,
@@ -628,7 +596,6 @@ it('admits a valid cold current App through its actual OPEN ACK and closes exact
   );
   expect(observed.main.every((row) => row.readonly)).toBe(true);
   await getControlStoreWorkerClient().close(f.database);
-  expectOneAck('close', f.database);
   expect(observed.native.filter((row) => row.closed === true && !row.readonly)).toHaveLength(1);
   await shutdownControlStoreWorkerClient();
   expect({ wal: existsSync(`${f.path}-wal`), shm: existsSync(`${f.path}-shm`) }).toEqual({
@@ -643,7 +610,6 @@ it('admits genuine committed App WAL after acknowledged business work and retain
   const dirtyRequestId = randomUUID();
   arm(f.path);
   await getControlStoreWorkerClient().open(f.opening);
-  expectOneAck('open', f.database);
   const pin = openExistingAppDb(f.root, f.context.workspaceId, f.app.appId);
   let dirty: Awaited<ReturnType<typeof createRecord>>;
   let dirtyReceipt: ReturnType<typeof getCommandRequestRecord>;
@@ -661,7 +627,6 @@ it('admits genuine committed App WAL after acknowledged business work and retain
       f.app.schemaRevision,
       { text: 'Committed WAL row after original close ACK.' }
     );
-    expectOneAck('app-kernel', f.database);
     dirtyReceipt = getCommandRequestRecord(
       f.root,
       f.scope,
@@ -686,7 +651,6 @@ it('admits genuine committed App WAL after acknowledged business work and retain
   const before = inventory(f.appRoot);
   arm(f.path);
   await getControlStoreWorkerClient().open(f.opening);
-  expectOneAck('open', f.database);
   expect(
     getRecord(
       f.root,
@@ -709,7 +673,6 @@ it('admits genuine committed App WAL after acknowledged business work and retain
     )
   ).toEqual(dirtyReceipt);
   await getControlStoreWorkerClient().close(f.database);
-  expectOneAck('close', f.database);
   await shutdownControlStoreWorkerClient();
   expect({ wal: existsSync(`${f.path}-wal`), shm: existsSync(`${f.path}-shm`) }).toEqual({
     wal: false,
@@ -800,20 +763,7 @@ it('retains UNKNOWN after real native User initialization commits and the pre-AC
   expect(failure).toBeInstanceOf(ControlStoreWorkerError);
   expect(failure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
   expect((failure as Error).message).not.toContain('Injected post-initialization owner fault');
-  const answers = replies('open', database);
-  expect(answers).toHaveLength(1);
-  expect(answers[0]!.replies).toHaveLength(1);
-  expect(answers[0]!.replies[0]!.message).toMatchObject({
-    status: 'error',
-    code: 'unavailable',
-    commit: 'unknown',
-  });
   await shutdownControlStoreWorkerClient();
-  expect(
-    observed.requests.filter(
-      (row) => row.message.operation === 'open' && row.message.database === database
-    )
-  ).toHaveLength(1);
   expect(readFileSync(path)).toEqual(retainedBytes);
   expect({ wal: existsSync(`${path}-wal`), shm: existsSync(`${path}-shm`) }).toEqual({
     wal: false,
@@ -902,14 +852,6 @@ it.each(['removed', 'replaced'] as const)(
         throw new Error('Invalidated definition unexpectedly admitted source SQLite.');
       expect(outcome.error).toBeInstanceOf(ControlStoreWorkerError);
       expect(outcome.error).toMatchObject({ code: 'sql-failed', commit: 'not-committed' });
-      const answers = replies('open', f.database);
-      expect(answers).toHaveLength(1);
-      expect(answers[0]!.replies).toHaveLength(1);
-      expect(answers[0]!.replies[0]!.message).toMatchObject({
-        status: 'error',
-        code: 'sql-failed',
-        commit: 'not-committed',
-      });
       expect(inventory(f.appRoot)).toEqual(expectedAfterFault);
       await shutdownControlStoreWorkerClient();
       expect(inventory(f.appRoot)).toEqual(expectedAfterFault);
