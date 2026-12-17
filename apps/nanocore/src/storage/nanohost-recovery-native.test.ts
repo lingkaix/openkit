@@ -118,7 +118,7 @@ import {
   releaseCoreNanoHostTerminalInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
-import type { NanoHostSnapshotRead } from './core-write-reads.js';
+import { type NanoHostSnapshotRead, pairedQueries } from './core-write-reads.js';
 import { arm, observe, within } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openCoreReadDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
@@ -2635,12 +2635,28 @@ it.each([
     f.owner.setup((sqlite) =>
       sqlite.prepare("UPDATE harness_handles SET cleanup_state='clean'").run()
     );
+    const pairedOwner = {
+      ...f.owner.storage.owner,
+      readSnapshot: (async (queryName, params, signal) => {
+        if (Object.hasOwn(pairedQueries, queryName as string)) {
+          const query = pairedQueries[queryName as keyof typeof pairedQueries];
+          return {
+            state: 'ready' as const,
+            value: Reflect.apply(query, undefined, [
+              { core, sqlite: f.owner.sqlite },
+              ...(params as readonly unknown[]),
+            ]),
+          };
+        }
+        return f.owner.storage.owner.readSnapshot(queryName, params, signal);
+      }) as NanoHostSnapshotRead,
+    };
     const runtime = createConfiguredWorkerLifecycleRuntime({
       coreDb: core,
       env: {},
       store,
       nanoHostRecovery: {
-        owner: { state: 'ready', value: f.owner.storage.owner },
+        owner: { state: 'ready', value: pairedOwner },
         releaseTerminalScopes,
       },
     });
@@ -2756,7 +2772,12 @@ it.each([
     [attemptId, originalFence],
     [attemptId, originalFence],
   ]);
-  expect(resolveAdmittedNanoHostWorkerBinding(core, f.owner.sqlite, binding)).toEqual({
+  expect(
+    resolveAdmittedNanoHostWorkerBinding(core, f.owner.sqlite, {
+      ...binding,
+      tokenFamily: 'worker-control',
+    })
+  ).toEqual({
     status: 'rejected',
     reason: 'attempt-not-live',
   });
