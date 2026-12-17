@@ -5,6 +5,7 @@ import type { AuthVariables } from './auth/middleware.js';
 import type { ChannelServices } from './channel-services.js';
 import { discordPrivateReply, verifyDiscordInteraction } from './channels/discord-interaction.js';
 import type { OpenKitConfig } from './config/openkit-config.js';
+import { logRedactedErrorCause } from './internal-agents/redaction.js';
 import { OperationError } from './operation-error.js';
 
 /** Registers Discord's separately signed entry before ordinary App authentication middleware. */
@@ -81,6 +82,11 @@ export function registerDiscordInteractionRoutes(input: {
           if (timer) clearTimeout(timer);
         }
       } catch (error) {
+        try {
+          logRedactedErrorCause('replaced_error', error);
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         if (error instanceof OperationError)
           return c.json(
             apiErrorPayload({ code: error.code, message: 'Discord input was refused.' }),
