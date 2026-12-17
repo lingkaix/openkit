@@ -406,11 +406,17 @@ it('fails terminally when the transcript owner rejects the transcript after fina
       )
     ).toMatchObject({ status: 'completed', stopReason: 'completed' });
     expect(fixture.store.getTurnById(fixture.turnId).status).toBe('failed');
-    expect(
-      fixture.store
-        .getTurnEvents(fixture.turnId)
-        .filter((event) => event.event === 'turn.completed')
-    ).toHaveLength(1);
+    expect(fixture.store.getTurnById(fixture.turnId).error).toMatchObject({
+      code: 'worker_transcript_validation_failed',
+    });
+    const completed = fixture.store
+      .getTurnEvents(fixture.turnId)
+      .filter((event) => event.event === 'turn.completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.data).toMatchObject({
+      type: 'turn-completed',
+      turn: { error: { code: 'worker_transcript_validation_failed' } },
+    });
   } finally {
     diagnostics.mockRestore();
     await admitted?.cleanup();
