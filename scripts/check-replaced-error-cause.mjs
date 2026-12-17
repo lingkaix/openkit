@@ -268,9 +268,7 @@ function fixedSentences(statement) {
     const raw = statement.slice(i + 1, end - 1);
     const parts = c === '`' ? raw.split(/\$\{[\s\S]*\}/) : [raw];
     for (const part of parts) {
-      // A one-word sentence, such as new Error('Denied.'), is still a fixed message.
-      const oneWordSentence = /^[A-Z][A-Za-z]*[.!?]$/.test(part);
-      if (!part.includes(' ') && !oneWordSentence) continue;
+      if (!part.includes(' ')) continue;
       if (part.startsWith('http') || part.startsWith('./') || part.includes('SELECT ')) continue;
       if (part.includes('=>')) continue;
       const pre = statement.slice(Math.max(0, i - 40), i);
@@ -557,6 +555,16 @@ function isBareStringReturn(statement) {
   return /^\s*return\s+(?:'[^'\n]*'|"[^"\n]*"|`[^`\n]*`)\s*;?\s*$/.test(statement.trim());
 }
 
+/**
+ * A catch that throws a new built-in error with a fixed message drops the cause, whatever the
+ * message text. Spelling and punctuation do not decide this.
+ */
+function throwsFixedErrorMessage(statement) {
+  return /\bnew\s+(?:AggregateError|EvalError|RangeError|ReferenceError|SyntaxError|TypeError|URIError|Error)\s*\(\s*['"`]/.test(
+    statement
+  );
+}
+
 function splitArgs(text) {
   const args = [];
   let start = 0;
@@ -689,7 +697,11 @@ for (const path of walk(root, [])) {
       continue;
     }
     for (const statement of statements) {
-      if (fixedSentences(statement).length === 0 || isBareStringReturn(statement)) continue;
+      if (
+        (fixedSentences(statement).length === 0 && !throwsFixedErrorMessage(statement)) ||
+        isBareStringReturn(statement)
+      )
+        continue;
       if (statementKeeps(statement, name, block.body)) continue;
       if (statement.trimStart().startsWith('return') && returnKeeps(block.body, statement, name))
         continue;
