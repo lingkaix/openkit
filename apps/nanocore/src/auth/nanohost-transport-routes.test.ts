@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   existsSync,
@@ -34,6 +35,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
@@ -373,7 +375,7 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           status: 200,
           body: { deploymentId, connectionGeneration: 1 },
         });
-        expect(before.value.owner.readRuntimeTarget(host.identityId)).toMatchObject({
+        expect(await before.value.owner.readRuntimeTarget(host.identityId)).toMatchObject({
           state: 'ready',
           value: {
             deploymentId,
@@ -406,7 +408,7 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
         });
         // P1/H1: Core restart expires carriage without invalidating the Host Epoch.
         expect(fenced.state).toBe('ready');
-        expect(after.value.owner.readRuntimeTarget(host.identityId)).toMatchObject({
+        expect(await after.value.owner.readRuntimeTarget(host.identityId)).toMatchObject({
           state: 'ready',
           value: {
             deploymentId,
@@ -2575,9 +2577,26 @@ describe('definition-derived deployment administration cutover', () => {
         // H1 keeps the Epoch. A direct row write never admits it, so the fence refuses.
         const throughOwner = loss === 'revoke';
         async function admitTarget(input: ControlRuntimeTargetInput) {
+          const closeIdentity =
+            input.kind === 'close'
+              ? {
+                  originalOccurrenceKey: formatCloseOccurrenceKey({
+                    form: 'session-fence',
+                    targetId: input.targetId,
+                    generation: input.closedGeneration,
+                    id: randomUUID(),
+                  }),
+                  closedGeneration: input.closedGeneration,
+                  observedAuthorityGeneration: input.authoritativeGeneration,
+                  entry: 'session-close' as const,
+                }
+              : undefined;
           const result = await transitionAdmittedNanoHostRuntimeTarget(
             f.nanoHostStorage.value,
-            input
+            input,
+            closeIdentity
+              ? { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity }
+              : undefined
           );
           if (result.state !== 'ready' || !result.value) {
             throw new Error(`Admitted NanoHost ${input.kind} was not committed.`);

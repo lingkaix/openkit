@@ -29,6 +29,10 @@ import {
   updateLightAppSchema,
 } from '../generative-kernel/commands.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { disposeTestStore } from '../test-support/store.js';
@@ -48,12 +52,19 @@ import {
 } from './control-store-worker-client.js';
 import {
   CONTROL_WORKER_VERSION,
-  ControlPhysicalForecastDecisionSchema,
   ControlPhysicalForecastSchema,
   type ControlWorkerCommand,
   type ControlWorkerReply,
   isControlWorkerReply,
+  isCoreWriteOriginalSlotWireMessage,
 } from './control-store-worker-protocol.js';
+import { computeCanonicalOperationDigest } from './core-write-command.js';
+import {
+  createCommandDecisionCell,
+  createMultiStageDecisionPlan,
+} from './core-write-decision-word.js';
+import type { CoreWriteWireCommandEnvelope } from './core-write-ports.js';
+import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { openCoreDb } from './db.js';
 import {
   ensureUserLayout,
@@ -141,7 +152,8 @@ vi.mock('node:worker_threads', async (load) => {
         const cleanupGate = new Int32Array(workerData.cleanupGate);
         const postInitGate = new Int32Array(workerData.postInitGate);
         const copyCloseGate = new Int32Array(workerData.copyCloseGate);
-        parentPort.on('message', request => {
+        parentPort.on('message', raw => {
+          const request = raw && raw.kind === 'core-write-command' ? raw.command : raw;
           if (request?.operation !== 'open') return;
           if (request.physicalScope?.kind === 'app' || request.initialize === 'user') selected.add(request.path);
           if (request.initialize === 'user') users.add(request.path);
@@ -277,14 +289,15 @@ vi.mock('node:worker_threads', async (load) => {
         });
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>): void {
-        const message = args[0] as Record<string, unknown>;
+        const message = observedWorkerCommand(args[0]);
         if (
+          message &&
           message.operation === 'open' &&
           typeof message.database === 'string' &&
           message.physicalScope
         )
           observed.owners.set(message.database, this);
-        if (observed.armed) observed.requests.push({ worker: this, message });
+        if (observed.armed && message) observed.requests.push({ worker: this, message });
         super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
@@ -336,8 +349,11 @@ vi.mock('node:worker_threads', async (load) => {
             });
           return true;
         }
-        if (event === 'message' && observed.armed && message)
-          observed.replies.push({ worker: this, message, sequence: ++observed.sequence });
+        if (event === 'message' && observed.armed) {
+          const reply = observedWorkerReply(args[0]);
+          if (reply)
+            observed.replies.push({ worker: this, message: reply, sequence: ++observed.sequence });
+        }
         return super.emit(event, ...args);
       }
     },
@@ -882,6 +898,7 @@ async function rawAppScope(f: Awaited<ReturnType<typeof fixture>>) {
     return current.bavail * current.bsize;
   };
   const admission = new FileStorageAdmission(f.root, () => 1_000_000_000n, availableBytes);
+  const hostIncarnation = 'raw-app-scope';
   const worker = new Worker(
     pathToFileURL(join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'control-store-worker.mjs'))
   );
@@ -910,26 +927,39 @@ async function rawAppScope(f: Awaited<ReturnType<typeof fixture>>) {
   };
   worker.on('message', (value: unknown) => {
     try {
-      if (
+      let forecastValue: unknown;
+      if (isCoreWriteOriginalSlotWireMessage(value) && value.message.slotKind === 'forecast') {
+        forecastValue = {
+          version: CONTROL_WORKER_VERSION,
+          id: value.message.id,
+          database: value.message.database,
+          status: 'physical-forecast',
+          files: value.message.files,
+        };
+      } else if (
         typeof value === 'object' &&
         value !== null &&
         'status' in value &&
         value.status === 'physical-forecast'
       ) {
-        const forecast = ControlPhysicalForecastSchema.parse(value);
+        forecastValue = value;
+      }
+      if (forecastValue !== undefined) {
+        const forecast = ControlPhysicalForecastSchema.parse(forecastValue);
         const operation = pending.get(forecast.id);
         if (!operation || forecast.database !== f.database)
           throw new Error('Uncorrelated actual raw OPEN forecast.');
         operation.forecast(forecast);
         return;
       }
-      if (!isControlWorkerReply(value)) throw new Error('Invalid actual raw native reply.');
-      const operation = pending.get(value.id);
-      terminalCounts.set(value.id, (terminalCounts.get(value.id) ?? 0) + 1);
+      const replyValue = observedWorkerReply(value) ?? value;
+      if (!isControlWorkerReply(replyValue)) throw new Error('Invalid actual raw native reply.');
+      const operation = pending.get(replyValue.id);
+      terminalCounts.set(replyValue.id, (terminalCounts.get(replyValue.id) ?? 0) + 1);
       if (!operation) throw new Error('Unexpected or duplicate actual raw terminal reply.');
-      pending.delete(value.id);
+      pending.delete(replyValue.id);
       release(operation.reservations);
-      operation.resolve(value);
+      operation.resolve(replyValue);
     } catch (error) {
       fail(error instanceof Error ? error : new Error(String(error)));
     }
@@ -966,7 +996,42 @@ async function rawAppScope(f: Awaited<ReturnType<typeof fixture>>) {
     const reply = new Promise<ControlWorkerReply>((resolve, reject) => {
       pending.set(id, { resolve, reject, forecast: markForecast, reservations });
       try {
-        worker.postMessage({ version: CONTROL_WORKER_VERSION, id, ...body });
+        const database =
+          'database' in body && typeof body.database === 'string' ? body.database : undefined;
+        const databaseKey = database ?? 'control-store';
+        const originalKey = {
+          kind: 'receipt' as const,
+          scope: databaseKey,
+          key: `${body.operation}:${hostIncarnation}:${id}`,
+        };
+        const inputDigest = computeCanonicalOperationDigest({
+          operation: body.operation,
+          databaseKey,
+          originalKey,
+          payload: body,
+        });
+        const stagePlan =
+          body.operation === 'open' ? createMultiStageDecisionPlan(['migration']) : null;
+        const envelope: CoreWriteWireCommandEnvelope = {
+          kind: 'core-write-command',
+          protocolVersion: CONTROL_WORKER_VERSION,
+          hostIncarnation,
+          id,
+          operation: body.operation,
+          portKind: 'ordinary',
+          crossPortOrder: {
+            causalLaneKey: database ?? `host:${hostIncarnation}`,
+            barrierEpoch: 0,
+          },
+          originalKey,
+          inputDigest,
+          expectedTenure: null,
+          deadline: deadlineFromTimeoutMs(30_000),
+          decisionCell: stagePlan?.stages[0]?.cell ?? createCommandDecisionCell(),
+          stagePlan,
+          command: body,
+        };
+        worker.postMessage(envelope);
       } catch (error) {
         pending.delete(id);
         release(reservations);
@@ -1013,15 +1078,17 @@ async function rawAppScope(f: Awaited<ReturnType<typeof fixture>>) {
       refusal = error;
       decision = 'no-space';
     }
-    worker.postMessage(
-      ControlPhysicalForecastDecisionSchema.parse({
-        version: CONTROL_WORKER_VERSION,
-        operation: 'physical-forecast',
+    worker.postMessage({
+      kind: 'core-write-original-slot',
+      protocolVersion: CONTROL_WORKER_VERSION,
+      hostIncarnation,
+      message: {
+        slotKind: 'forecast-decision',
         id: forecast.id,
         database: forecast.database,
         decision,
-      })
-    );
+      },
+    });
     return { decision, refusal };
   }
   return {

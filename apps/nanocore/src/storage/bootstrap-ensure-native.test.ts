@@ -20,6 +20,10 @@ import {
   ensureServerBootstrapToken,
   writeServerBootstrapTokenEmission,
 } from '../auth/bootstrap-token.js';
+import {
+  observedWorkerCommand,
+  observedWorkerReply,
+} from '../test-support/control-worker-observation.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
@@ -40,7 +44,7 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     Worker: class extends actual.Worker {
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const packet: unknown = args[0];
+        const packet: unknown = observedWorkerCommand(args[0]);
         if (
           isRecord(packet) &&
           packet.operation === 'bootstrap-ensure' &&
@@ -59,7 +63,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply = observedWorkerReply(args[0]);
         if (
           event === 'message' &&
           isRecord(reply) &&
