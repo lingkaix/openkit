@@ -3616,11 +3616,9 @@ describe('worker MCP routes', () => {
           workspaceMcpServerCatalogs: [],
           openKitConfig: { policy: { mediation } },
         });
-      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
-        readRuntimeConfig: readConfiguration,
-      });
-      await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
-      if (scenario === 'containment-check' || consumer) {
+      const needsContainmentPolicy = scenario === 'containment-check' || consumer;
+      let runtimeManager: ReturnType<typeof createRuntimeConfigManager>;
+      if (needsContainmentPolicy) {
         fs.mkdirSync(join(dataRoot, 'config'), { recursive: true });
         writeFileSync(join(dataRoot, 'config/server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
         if (consumer) {
@@ -3645,11 +3643,24 @@ describe('worker MCP routes', () => {
             })
           );
         }
+        // The native fixture publishes with its own manager when this Core has
+        // no publisher. Bind this manager first so propose/apply keeps that publisher.
+        runtimeManager = createRuntimeConfigManager({
+          dataRoot,
+          initialSnapshot: readConfiguration(),
+        });
+        await runtimeManager.bindNativePolicyPublication(coreDb);
       }
-      const runtimeManager = createRuntimeConfigManager({
-        dataRoot: scenario === 'containment-check' || consumer ? dataRoot : null,
-        initialSnapshot: readConfiguration(),
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: readConfiguration,
       });
+      await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+      if (!needsContainmentPolicy) {
+        runtimeManager = createRuntimeConfigManager({
+          dataRoot: null,
+          initialSnapshot: readConfiguration(),
+        });
+      }
       const gateway = createDefaultWorkerMcpGateway(coreDb);
       const taskApp = createApp({
         coreDb,
