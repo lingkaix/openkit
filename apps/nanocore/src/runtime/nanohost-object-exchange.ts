@@ -1608,11 +1608,14 @@ export function createNanoHostObjectExchange(
     let body: Uint8Array;
     try {
       body = freezePlainEntryValue(rawBody, { maxByteLength: NANOHOST_OBJECT_EXCHANGE_MAX_BYTES });
-    } catch {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_object_sync_invalid',
-        'Invalid inventory bytes.'
+    } catch (cause) {
+      throw Object.assign(
+        new NanoHostObjectExchangeError(
+          400,
+          'nanohost_object_sync_invalid',
+          'Invalid inventory bytes.'
+        ),
+        { cause }
       );
     }
     const readiness = Object.freeze({ ...deps.requireExchangeReadiness(physicalConnection) });
@@ -1679,11 +1682,14 @@ export function createNanoHostObjectExchange(
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(Buffer.from(body).toString('utf8'));
-    } catch {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_object_sync_invalid',
-        'Host inventory snapshot is not valid JSON.'
+    } catch (cause) {
+      throw Object.assign(
+        new NanoHostObjectExchangeError(
+          400,
+          'nanohost_object_sync_invalid',
+          'Host inventory snapshot is not valid JSON.'
+        ),
+        { cause }
       );
     }
     const parsedInventory = HostObjectInventorySchema.safeParse(parsedJson);
@@ -1926,11 +1932,14 @@ export function createNanoHostObjectExchange(
     let payload: unknown;
     try {
       payload = await request.json();
-    } catch {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_build_input_invalid',
-        'Build input request body must be valid JSON.'
+    } catch (cause) {
+      throw Object.assign(
+        new NanoHostObjectExchangeError(
+          400,
+          'nanohost_build_input_invalid',
+          'Build input request body must be valid JSON.'
+        ),
+        { cause }
       );
     }
     const record =
@@ -2038,11 +2047,14 @@ export function createNanoHostObjectExchange(
     let payload: unknown;
     try {
       payload = await request.json();
-    } catch {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_transfer_bytes_invalid',
-        'Transfer import bytes request body must be valid JSON.'
+    } catch (cause) {
+      throw Object.assign(
+        new NanoHostObjectExchangeError(
+          400,
+          'nanohost_transfer_bytes_invalid',
+          'Transfer import bytes request body must be valid JSON.'
+        ),
+        { cause }
       );
     }
     const objectId =
@@ -2191,11 +2203,14 @@ export function createNanoHostObjectExchange(
     let payload: unknown;
     try {
       payload = await request.json();
-    } catch {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_transfer_bytes_invalid',
-        'Transfer collect checks request body must be valid JSON.'
+    } catch (cause) {
+      throw Object.assign(
+        new NanoHostObjectExchangeError(
+          400,
+          'nanohost_transfer_bytes_invalid',
+          'Transfer collect checks request body must be valid JSON.'
+        ),
+        { cause }
       );
     }
     const objectId =

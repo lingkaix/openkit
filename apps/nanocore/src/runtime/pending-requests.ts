@@ -2856,11 +2856,14 @@ function parseObject(value: string | null): Readonly<Record<string, unknown>> | 
 function parseJson(value: string): unknown {
   try {
     return JSON.parse(value);
-  } catch {
-    throw new PendingRequestCommandError(
-      'recovery_required',
-      'The pending request JSON is not readable.',
-      409
+  } catch (cause) {
+    throw Object.assign(
+      new PendingRequestCommandError(
+        'recovery_required',
+        'The pending request JSON is not readable.',
+        409
+      ),
+      { cause }
     );
   }
 }

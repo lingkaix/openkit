@@ -1162,8 +1162,11 @@ export function pinNanoHostOriginalReservation(
   let workspace: ReturnType<typeof readWorkspaceLifecycle>;
   try {
     workspace = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
-  } catch {
-    throw new BackendSessionRefusal('Original Sandbox placement cannot read Workspace generation.');
+  } catch (cause) {
+    throw Object.assign(
+      new BackendSessionRefusal('Original Sandbox placement cannot read Workspace generation.'),
+      { cause }
+    );
   }
   if (
     workspace?.state !== 'active' ||

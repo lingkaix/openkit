@@ -30,7 +30,7 @@ import {
 } from '../internal-agents/internal-agent-loop.js';
 import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { logRedactedErrorCause, redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
   internalContextFailure,
   prepareInternalAgentContext,
@@ -222,6 +222,11 @@ export function createGoalTools(input: {
                 : result;
             return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
           } catch (error) {
+            try {
+              logRedactedErrorCause('replaced_error', error);
+            } catch {
+              // A cause log cannot replace the fixed result.
+            }
             return {
               content: [
                 {
@@ -338,6 +343,11 @@ export function createGoalTools(input: {
           }
           return { content: [{ type: 'text' as const, text: JSON.stringify(output) }] };
         } catch (error) {
+          try {
+            logRedactedErrorCause('replaced_error', error);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           return {
             content: [
               {
@@ -432,6 +442,11 @@ export function createGoalTools(input: {
           throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
         return { content: [{ type: 'text', text }] };
       } catch (error) {
+        try {
+          logRedactedErrorCause('replaced_error', error);
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         return {
           isError: true,
           content: [
@@ -500,6 +515,11 @@ export function createGoalTools(input: {
           await current();
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } catch (error) {
+          try {
+            logRedactedErrorCause('replaced_error', error);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           return {
             isError: true,
             content: [
@@ -588,6 +608,11 @@ export function createGoalTools(input: {
             ],
           };
         } catch (error) {
+          try {
+            logRedactedErrorCause('replaced_error', error);
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
           return {
             isError: true,
             content: [

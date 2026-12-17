@@ -358,17 +358,20 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         });
       } catch (error) {
         if (error === cancellationReason) {
-          throw new WorkerMcpGatewayCallError(
-            'mcp-server-unavailable',
-            'MCP server is unavailable.',
-            503,
-            'unknown',
-            true,
-            hasCredentials(input)
+          throw Object.assign(
+            new WorkerMcpGatewayCallError(
+              'mcp-server-unavailable',
+              'MCP server is unavailable.',
+              503,
+              'unknown',
+              true,
+              hasCredentials(input)
+            ),
+            { cause: error }
           );
         }
         const normalized = normalizeMcpListError(error, true);
-        throw hasCredentials(input)
+        throw Object.assign(hasCredentials(input), { cause: error })
           ? new WorkerMcpGatewayCallError(
               normalized.code,
               normalized.message,
@@ -1142,12 +1145,15 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       try {
         // The shared promise preserves the raw failure. Each caller applies its own original fence.
         await publication.promise;
-      } catch {
+      } catch (cause) {
         if (state === 'starting' && hasCredentials(input)) {
-          throw new WorkerControlGatewayError(
-            'mcp-server-unavailable',
-            'MCP credential-bearing server start could not be audited.',
-            503
+          throw Object.assign(
+            new WorkerControlGatewayError(
+              'mcp-server-unavailable',
+              'MCP credential-bearing server start could not be audited.',
+              503
+            ),
+            { cause }
           );
         }
       }
@@ -1313,12 +1319,15 @@ function httpHeaders(input: WorkerMcpGatewayServerInput): Headers {
   for (const [name, value] of injected) {
     try {
       if (new Headers([[name, value]]).get(name) !== value) throw new Error();
-    } catch {
-      throw new WorkerMcpGatewayCallError(
-        'mcp-server-unavailable',
-        'MCP credential material was rejected.',
-        503,
-        'not-contacted'
+    } catch (cause) {
+      throw Object.assign(
+        new WorkerMcpGatewayCallError(
+          'mcp-server-unavailable',
+          'MCP credential material was rejected.',
+          503,
+          'not-contacted'
+        ),
+        { cause }
       );
     }
     if (bearer === undefined || name.toLowerCase() !== 'authorization') headers.set(name, value);
@@ -1834,13 +1843,19 @@ export async function resolveWorkerMcpCredentials(input: {
       });
     } catch (cleanupError) {
       reportMcpCredentialFailure(cleanupError, 'cleanup');
-      throw new WorkerControlGatewayError(
-        'recovery_required',
-        'MCP server cleanup recovery is required.',
-        409
+      throw Object.assign(
+        new WorkerControlGatewayError(
+          'recovery_required',
+          'MCP server cleanup recovery is required.',
+          409
+        ),
+        { cause: error }
       );
     }
-    throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
+    throw Object.assign(
+      new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403),
+      { cause: error }
+    );
   }
 
   return {

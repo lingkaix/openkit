@@ -7,6 +7,7 @@ import {
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { prepareMemoryForgetEvidence, readMemoryForgetIntent } from '../knowledge/memory-forget.js';
 import { readMemorySuppressions } from '../knowledge/memory-maintenance.js';
 import type { FsStore } from '../lib/store.js';
@@ -137,7 +138,12 @@ export function projectApprovalEffect(input: {
       record.description ?? 'Inspect the complete exact effect.'
     );
     return { status: 'available', summary: `${copy.title}\n${copy.description}`, detail };
-  } catch {
+  } catch (cause) {
+    try {
+      logRedactedErrorCause('replaced_error', cause);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return { status: 'unavailable', reason: 'Complete captured effect could not be loaded.' };
   }
 }

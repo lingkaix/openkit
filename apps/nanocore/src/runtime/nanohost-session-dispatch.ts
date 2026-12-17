@@ -1204,8 +1204,11 @@ export function createNanoHostSessionDispatch(
             throw new Error('Physical readiness changed.');
           await requireCurrentReadinessAsync(readiness);
           assertCurrentCarriage(physicalConnection, readiness);
-        } catch {
-          throw effectTransportError(409, 'Native Login physical authority is unavailable.');
+        } catch (cause) {
+          throw Object.assign(
+            effectTransportError(409, 'Native Login physical authority is unavailable.'),
+            { cause }
+          );
         }
       };
       await assertCurrent();
@@ -1229,9 +1232,9 @@ export function createNanoHostSessionDispatch(
           connectionGeneration: readiness.connectionGeneration,
           assertCurrent,
         });
-      } catch {
+      } catch (cause) {
         await assertCurrent();
-        throw effectTransportError(503, 'Native Login lifecycle failed.');
+        throw Object.assign(effectTransportError(503, 'Native Login lifecycle failed.'), { cause });
       }
       await assertCurrent();
       return response;
@@ -2762,8 +2765,10 @@ async function* verifiedImportChunks(
       hash.update(bytes);
       yield bytes;
     }
-  } catch {
-    throw effectTransportError(500, 'NanoHost import source is unavailable.');
+  } catch (cause) {
+    throw Object.assign(effectTransportError(500, 'NanoHost import source is unavailable.'), {
+      cause,
+    });
   }
   if (received !== byteLength || `sha256:${hash.digest('hex')}` !== sha256)
     throw effectTransportError(409, 'NanoHost import bytes do not match their identity.');
@@ -3011,8 +3016,10 @@ function decodeRelativePath(value: string): string {
       .split('/')
       .map((segment) => decodeURIComponent(segment))
       .join('/');
-  } catch {
-    throw effectTransportError(400, 'NanoHost file-data relative path is invalid.');
+  } catch (cause) {
+    throw Object.assign(effectTransportError(400, 'NanoHost file-data relative path is invalid.'), {
+      cause,
+    });
   }
   if (encodeRelativePath(decoded) !== value) {
     throw effectTransportError(400, 'NanoHost file-data relative path is noncanonical.');

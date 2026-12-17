@@ -133,9 +133,12 @@ function currentSourceThreadScopes(
       threadId,
       ...readThreadPolicyAncestors({ getThread: (_workspaceId, id) => read(id) }, read(threadId)),
     ];
-  } catch {
-    throw blockedWorkspaceSource(
-      'Current source Thread Policy lineage is unavailable. Restore Thread metadata and submit a new request, or remove this source input.'
+  } catch (cause) {
+    throw Object.assign(
+      blockedWorkspaceSource(
+        'Current source Thread Policy lineage is unavailable. Restore Thread metadata and submit a new request, or remove this source input.'
+      ),
+      { cause }
     );
   } finally {
     db?.sqlite.close();
@@ -158,9 +161,12 @@ export function assertCurrentWorkspaceSources(
   let current: WorkspaceSourceAuthorityConfiguration | undefined;
   try {
     current = readCurrent?.();
-  } catch {
-    throw blockedWorkspaceSource(
-      'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.'
+  } catch (cause) {
+    throw Object.assign(
+      blockedWorkspaceSource(
+        'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.'
+      ),
+      { cause }
     );
   }
   try {

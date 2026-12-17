@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { logRedactedErrorCause } from '../internal-agents/redaction.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { WorkspaceDb } from '../storage/db.js';
@@ -316,7 +317,12 @@ export async function resolveThreadSessionPlanFromContinuityAsync(
           continuity.proof.launchId,
           continuity.proof.packageSnapshotId
         );
-  } catch {
+  } catch (cause) {
+    try {
+      logRedactedErrorCause('replaced_error', cause);
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return {
       mode: 'refuse',
       reason: 'incomplete_package_evidence',
@@ -372,7 +378,12 @@ export function selectThreadSessionPlan(
         continuity.proof.launchId,
         continuity.proof.packageSnapshotId
       );
-    } catch {
+    } catch (cause) {
+      try {
+        logRedactedErrorCause('replaced_error', cause);
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return {
         mode: 'refuse',
         reason: 'incomplete_package_evidence',

@@ -375,8 +375,11 @@ export function prepareWorkerArtifact(input: {
       ) {
         throw new Error('contradictory proposal');
       }
-    } catch {
-      throw transcriptError('recovery_required', 'Material proposal authority is contradictory.');
+    } catch (cause) {
+      throw Object.assign(
+        transcriptError('recovery_required', 'Material proposal authority is contradictory.'),
+        { cause }
+      );
     }
   }
   const artifact = ArtifactSchema.safeParse({

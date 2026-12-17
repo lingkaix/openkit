@@ -337,11 +337,12 @@ async function classifyFilesystemChange(
         continue;
       }
       content = await readFile(filePath);
-    } catch {
+    } catch (cause) {
       throw new OperationError(
         'workspace_sync_review_failed',
         'Filesystem snapshot files are unavailable or unsupported. Capture fresh before and after snapshots and retry.',
-        409
+        409,
+        { cause }
       );
     }
     if (content.length !== entry.size || digestBuffer(content) !== entry.digest) {

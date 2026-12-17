@@ -577,16 +577,21 @@ export async function recoverWorkerCheckpointStopReason(
   let turn: ReturnType<FsStore['getTurnById']>;
   try {
     turn = store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
-  } catch {
-    throw workerCheckpointProofRefusal('Worker checkpoint is missing its Turn owner.');
+  } catch (cause) {
+    throw Object.assign(
+      workerCheckpointProofRefusal('Worker checkpoint is missing its Turn owner.'),
+      { cause }
+    );
   }
   if (!checkpoint.workerSessionId)
     throw workerCheckpointProofRefusal('Worker checkpoint has no launch.');
   let run: ReturnType<typeof readTurnSandboxRun>;
   try {
     run = readTurnSandboxRun(workspaceDb.sqlite, checkpoint);
-  } catch {
-    throw workerCheckpointProofRefusal('Worker checkpoint has no original run.');
+  } catch (cause) {
+    throw Object.assign(workerCheckpointProofRefusal('Worker checkpoint has no original run.'), {
+      cause,
+    });
   }
   const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
     workspaceId: checkpoint.workspaceId,
@@ -641,8 +646,11 @@ export async function recoverWorkerCheckpointStopReason(
       if (!record)
         throw workerCheckpointProofRefusal('Missing original worker environment package.');
       environmentPackage = record.snapshot;
-    } catch {
-      throw workerCheckpointProofRefusal('Worker checkpoint is missing its environment package.');
+    } catch (cause) {
+      throw Object.assign(
+        workerCheckpointProofRefusal('Worker checkpoint is missing its environment package.'),
+        { cause }
+      );
     }
     if (
       environmentPackage.agent.agentId !== turn.agentId ||

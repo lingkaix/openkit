@@ -4672,10 +4672,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   provenance.nativeHandleDigest !== inspection.nativeHandleDigest
                 )
                   throw new NanoHostCleanupFencePendingError();
-              } catch {
-                throw new WorkerGovernanceCapacityUnavailableError(
-                  'The original Sandbox member proof is unavailable before adoption.',
-                  'placement'
+              } catch (cause) {
+                throw Object.assign(
+                  new WorkerGovernanceCapacityUnavailableError(
+                    'The original Sandbox member proof is unavailable before adoption.',
+                    'placement'
+                  ),
+                  { cause }
                 );
               }
               originalMembers.push({ member, inspection });
