@@ -40,6 +40,7 @@ import {
 } from './control-store-worker-client.js';
 import { refuseIdleReceipt } from './core-write-idle-receipt.fixture.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import {
   host,
@@ -129,7 +130,11 @@ async function checkPrunedRetry(readBeforeRetry: boolean) {
     referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
   });
   const read = () =>
-    client.reconciler.readbackByOriginalKey({ databaseKey, originalKey, inputDigest: digests[0]! });
+    getCoreWriteTestSeams().readbackByOriginalKey({
+      databaseKey,
+      originalKey,
+      inputDigest: digests[0]!,
+    });
   expect(await read()).toMatchObject({ kind: 'still-unknown', reason: 'pruned-history' });
   await shutdownControlStoreWorkerClient();
   client = getControlStoreWorkerClient();
@@ -180,12 +185,19 @@ it('BR2 R6: an advance cannot occupy a sibling admission key', async () => {
 });
 it('BR3 R6: large replay is not a protocol fault at the public exchange', async () => {
   const f = await open();
+  const body = Buffer.alloc(20_000, 0x23);
+  const spec = buildSpec(body);
   const call = () =>
-    f.exchange.upsertDesiredObject(targetId, image, {
-      ...identity,
-      operation: 'image.acquire',
-      note: 'a'.repeat(20000),
-    });
+    f.exchange.upsertDesiredObject(
+      targetId,
+      { id: objectId, kind: 'image', want: 'run', spec },
+      { ...identity, operation: 'image.build' },
+      {
+        digest: spec.dockerfileDigest,
+        byteLength: spec.dockerfileByteLength,
+        contentBase64: body.toString('base64'),
+      }
+    );
   const revision = await call();
   const second = await observe(call());
   expect(f.object(objectId)?.desiredRevision).toBe(revision);
@@ -236,9 +248,7 @@ it('C5 R7: a root backup also drains SQL receipt readback', async () => {
 });
 
 async function checkReadbackDrain(
-  request: Parameters<
-    ReturnType<typeof getControlStoreWorkerClient>['reconciler']['readbackByOriginalKey']
-  >[0],
+  request: Parameters<ReturnType<typeof getCoreWriteTestSeams>['readbackByOriginalKey']>[0],
   pauseKey?: string
 ) {
   const client = getControlStoreWorkerClient();
@@ -246,6 +256,12 @@ async function checkReadbackDrain(
   const entered = Promise.withResolvers<void>();
   const post = Worker.prototype.postMessage;
   let resume: (() => void) | undefined;
+  let resumed = false;
+  const releaseHeld = () => {
+    if (resumed) return;
+    resumed = true;
+    resume?.();
+  };
   const hook = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
     this: Worker,
     ...args
@@ -257,18 +273,22 @@ async function checkReadbackDrain(
     }
     post.apply(this, args);
   });
-  const read = client.reconciler.readbackByOriginalKey(request);
-  const active = await Promise.race([entered.promise.then(() => true), delay(3000, false)]);
-  hook.mockRestore();
-  expect(active).toBe(true);
-  const hold = client.pauseForDataRootBackup(pauseKey);
-  const before = await Promise.race([hold.then(() => 'held'), delay(100, 'draining')]);
-  resume!();
-  const snapshot = await read;
-  const release = await hold;
-  release();
-  expect(snapshot.kind).toBe('committed');
-  expect(before).toBe('draining');
+  try {
+    const read = getCoreWriteTestSeams().readbackByOriginalKey(request);
+    const active = await Promise.race([entered.promise.then(() => true), delay(3000, false)]);
+    expect(active).toBe(true);
+    const hold = client.pauseForDataRootBackup(pauseKey);
+    const before = await Promise.race([hold.then(() => 'held'), delay(100, 'draining')]);
+    releaseHeld();
+    const snapshot = await read;
+    const release = await hold;
+    release();
+    expect(snapshot.kind).toBe('committed');
+    expect(before).toBe('draining');
+  } finally {
+    hook.mockRestore();
+    releaseHeld();
+  }
 }
 
 it('BR5 R8: a zero-row revision update rolls back the bound cancellation and revision', async () => {
@@ -312,10 +332,10 @@ it('BR6 R8: failed is not a release proof for an exposed storage object', async 
     objectId,
     spec: { operation: 'inspect', storageRef: 'wst_u4', attachmentGeneration: 1 },
   });
-  await f.sync(1, 0);
-  const rev = await f.exchange.withdrawStorageObject(objectId, targetId);
+  const sent = await f.sync(1, 0);
+  await f.exchange.withdrawStorageObject(objectId, targetId);
   expect(f.object(objectId)).toMatchObject({ want: 'absent', contactLevel: 1 });
-  await f.sync(2, rev, {
+  await f.sync(2, sent.revision, {
     id: objectId,
     kind: 'storage',
     phase: 'failed',
@@ -330,8 +350,8 @@ it('BR7 R8: an object returned by the Sync handoff is exposed, even if admitted 
   const f = await open(async () => {
     await f.exchange.upsertDesiredObject(targetId, { ...image, id: sibling });
   });
-  const admitted = await build(f);
-  const reply = await f.sync(1, admitted.revision, success({ digest: imageDigest }));
+  await build(f);
+  const reply = await f.sync(1, 0, success({ digest: imageDigest }));
   const emitted = reply.objects.some((o) => o.id === sibling && o.want === 'run');
   const contact = f.object(sibling)?.contactLevel;
   await f.exchange.advanceDesiredWant(targetId, sibling, 'absent');
@@ -350,7 +370,7 @@ it('BR8 R10: refuse a build whose complete handoff projection cannot be construc
     })
   );
   if (!admitted.ok) return;
-  await f.sync(1, admitted.value.revision, success({ digest: imageDigest }));
+  await f.sync(1, 0, success({ digest: imageDigest }));
   const outbox = f.core.sqlite
     .prepare(
       'SELECT state,projection_json AS projection FROM host_native_handoff_outbox WHERE object_id=?'
@@ -384,8 +404,9 @@ it('BR9 R10: Native does not accept the correct acquisition digest for a differe
     throw new Error('stop the original delivery');
   });
   const a = await acquire(f);
-  const admitted = await a.send();
-  await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  await a.send();
+  const sent = await f.sync(1, 0);
+  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(forwarded).toBe(true);
   expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
   await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
@@ -420,15 +441,16 @@ async function checkForeignStop(explicitStop: boolean) {
     deploymentId: f.deploymentId,
     physicalEpoch,
   });
-  const rev = await f.exchange.upsertDesiredObject(targetId, {
+  await f.exchange.upsertDesiredObject(targetId, {
     id,
     kind: 'sandbox',
     want: 'absent',
     spec,
   });
+  const sent = await f.sync(1, 0);
   const refusal = refuseIdleReceipt(f.core, spec.deleteRequestId);
   await refusal.reject(
-    f.sync(1, rev, { id, kind: 'sandbox', phase: 'absent', proof: exact(spec) })
+    f.sync(2, sent.revision, { id, kind: 'sandbox', phase: 'absent', proof: exact(spec) })
   );
   refusal.pending();
   refusal.release();
@@ -602,36 +624,41 @@ async function checkUnrelatedInspection(mismatch: 'target' | 'storage' | 'genera
       })
     )
   )();
-  await f.exchange.upsertDesiredObject(
-    targetId,
-    {
-      id: requestId,
-      kind: 'storage',
-      want: 'run',
-      spec: {
-        operation: 'inspect',
-        storageRef: mismatch === 'storage' ? 'wst_other' : storageRef,
-        attachmentGeneration: mismatch === 'generation' ? 2 : 1,
+  const admitted = await observe(
+    f.exchange.upsertDesiredObject(
+      targetId,
+      {
+        id: requestId,
+        kind: 'storage',
+        want: 'run',
+        spec: {
+          operation: 'inspect',
+          storageRef: mismatch === 'storage' ? 'wst_other' : storageRef,
+          attachmentGeneration: mismatch === 'generation' ? 2 : 1,
+        },
       },
-    },
-    { retirementInspection: true },
-    undefined,
-    physicalEpoch
+      { retirementInspection: true },
+      undefined,
+      physicalEpoch
+    )
   );
-  expect(f.object(requestId)?.contactLevel).toBe(0);
   const state = () => readExecutionJournalInvocation(f.core, ref).state;
   expect(state()).toBe('intent');
-  await f.exchange.withdrawStorageObject(requestId, targetId);
+  if (admitted.ok) {
+    expect(f.object(requestId)?.contactLevel).toBe(0);
+    await f.exchange.withdrawStorageObject(requestId, targetId);
+  }
   expect(state()).toBe('intent');
 }
 
 it('BR13 R10: a failed outbox insert rolls back the build decision', async () => {
   const f = await open();
-  const admitted = await build(f);
+  await build(f);
+  const sent = await f.sync(1, 0);
   f.core.sqlite.exec(
     'CREATE TRIGGER miss_outbox BEFORE INSERT ON host_native_handoff_outbox BEGIN SELECT RAISE(IGNORE); END'
   );
-  const result = await observe(f.sync(1, admitted.revision, success({ digest: imageDigest })));
+  const result = await observe(f.sync(2, sent.revision, success({ digest: imageDigest })));
   f.core.sqlite.exec('DROP TRIGGER miss_outbox');
   const record = f.object(objectId);
   const evidence = {
@@ -647,11 +674,12 @@ it('BR13 R10: a failed outbox insert rolls back the build decision', async () =>
 });
 it('BR14 R10: a missing outbox completion update may not forget a pending build', async () => {
   const f = await open();
-  const admitted = await build(f);
+  await build(f);
+  const sent = await f.sync(1, 0);
   f.core.sqlite.exec(
     "CREATE TRIGGER miss_outbox BEFORE UPDATE ON host_native_handoff_outbox WHEN NEW.state='completed' BEGIN SELECT RAISE(IGNORE); END"
   );
-  const result = await observe(f.sync(1, admitted.revision, success({ digest: imageDigest })));
+  const result = await observe(f.sync(2, sent.revision, success({ digest: imageDigest })));
   f.core.sqlite.exec('DROP TRIGGER miss_outbox');
   const record = f.object(objectId);
   const outbox = f.core.sqlite
@@ -709,14 +737,22 @@ it('BR16 R6: a replay whose worker exits after commit cannot lose a previous suc
   const kill = arm((seams) => seams.armKillAfterCommitBeforeReply(wire.target(id)));
   const pending = wire.submit(id);
   try {
-    await within(kill.killed);
+    const killed = await within(kill.killed);
     await within(pending);
     await vi.waitFor(() => expect(post.writer(id).threadId).toBe(-1));
+    await getCoreWriteTestSeams().awaitWorkerExit(killed.hostIncarnation);
+    await vi.waitFor(
+      () => expect(getCoreWriteTestSeams().isHostIsolated(killed.hostIndex)).toBe(false),
+      { timeout: 5000 }
+    );
     await vi.waitFor(
       async () => expect(await post.readback(id)).toMatchObject({ kind: 'committed' }),
       { timeout: 5000 }
     );
-    expect(await wire.submit('after-restart')).toMatchObject({ ok: true });
+    const restarted = await wire.submit('after-restart');
+    expect(restarted, restarted.ok ? 'restarted' : String(restarted.error)).toMatchObject({
+      ok: true,
+    });
     expect(
       f.core.sqlite
         .prepare('SELECT acknowledged_at AS ack FROM idempotency_requests WHERE request_id=?')
@@ -742,8 +778,9 @@ it('BR17 R10: Native refuses a spurious execution on a committed build', async (
     forwarded = true;
     throw new Error('stop the original delivery');
   });
-  const admitted = await build(f);
-  await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  await build(f);
+  const sent = await f.sync(1, 0);
+  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(forwarded).toBe(true);
   expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toBeDefined();
   await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
@@ -812,8 +849,9 @@ it('C1 R6: losing the writer before dequeue returns the batch carried by a fresh
   expect(await wire.submit(older)).toMatchObject({ ok: true });
   const pause = arm((s) => s.pauseWorkerAt('before-dequeue', wire.target(carrier)));
   const pending = wire.submit(carrier);
+  let held: Awaited<typeof pause.reached> | undefined;
   try {
-    await within(pause.reached);
+    held = await within(pause.reached);
     const [posted] = posts.posted(carrier);
     expect(posted?.acknowledgedReceipts?.some((r) => r.requestKey.includes(older))).toBe(true);
     const worker = posts.writer(carrier);
@@ -825,11 +863,18 @@ it('C1 R6: losing the writer before dequeue returns the batch carried by a fresh
     await within(pending);
   }
   expect(f.object(carrier)).toBeNull();
+  if (!held) return;
+  await getCoreWriteTestSeams().awaitWorkerExit(held.hostIncarnation);
+  await vi.waitFor(
+    () => expect(getCoreWriteTestSeams().isHostIsolated(held.hostIndex)).toBe(false),
+    { timeout: 5000 }
+  );
   await vi.waitFor(
     async () => expect(await posts.readback(older)).toMatchObject({ kind: 'committed' }),
     { timeout: 5000 }
   );
-  expect(await wire.submit('replacement-write')).toMatchObject({ ok: true });
+  const replaced = await wire.submit('replacement-write');
+  expect(replaced, replaced.ok ? 'replaced' : String(replaced.error)).toMatchObject({ ok: true });
   expect(
     f.core.sqlite
       .prepare(
@@ -908,8 +953,9 @@ it('C9 control R10: a prepared acquisition cannot lose its original execution at
     throw new Error('stop original delivery');
   });
   const a = await acquire(f);
-  const admitted = await a.send();
-  await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  await a.send();
+  const sent = await f.sync(1, 0);
+  await expect(f.sync(2, sent.revision, success({ digest: imageDigest }))).rejects.toThrow();
   expect(attempted).toBe(true);
   await getControlStoreWorkerClient().pumpNativeHandoffOutbox({
     databaseKey: `core:${f.core.sqlite.name}`,
