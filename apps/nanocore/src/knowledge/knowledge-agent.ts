@@ -186,7 +186,7 @@ export async function askKnowledgeAgent(
     const bound = { ...target, access };
     // Bind the current self projection and private Timeline after Thread and Turn admission.
     if (memory) {
-      const prepared = await prepareAuthorizedMemoryUser(bound, 'retrieval');
+      const prepared = await prepareAuthorizedMemoryUser.forAsk(bound);
       access.userDb = prepared.userDb;
       access.memoryRead = prepared.memoryRead;
       input.signal.throwIfAborted();
@@ -402,14 +402,19 @@ export async function askKnowledgeAgent(
       if (memory) admitUserMemoryRetrieval(bound);
       else admitKnowledgeRetrieval(bound);
     };
-    const assertCurrent = () => {
-      assertCallerCurrent();
-      // Overviews and cited pages share their pinned revision. Batch each source at the same
-      // live boundary, rather than reloading its Git tree and proof closure once per page.
+    // The pages the ask has read: every overview and every page read.
+    const readPages = () => {
       const selected = new Map<string, KnowledgeRetrievalCandidate>();
       for (const overview of overviews)
         selected.set(overview.pageId, candidates.get(overview.pageId)!);
       for (const { candidate } of read.values()) selected.set(citationId(candidate), candidate);
+      return selected;
+    };
+    const assertCurrent = () => {
+      assertCallerCurrent();
+      // Overviews and cited pages share their pinned revision. Batch each source at the same
+      // live boundary, rather than reloading its Git tree and proof closure once per page.
+      const selected = readPages();
       for (const server of [false, true]) {
         const source = [...selected.values()].filter(
           (candidate) =>
@@ -775,6 +780,21 @@ export async function askKnowledgeAgent(
       });
       const answer = answerSchema.parse(JSON.parse(result.text));
       assertCurrent();
+      if (memoryAccess) {
+        // The answer is accepted in this synchronous step. It stands only if no page the ask read
+        // differs at the live head read here; nothing may yield between this read and the return.
+        const { published, head } = memoryAccess.memoryRead!;
+        const live = head();
+        if (live !== baseRevision) {
+          const pinned = published.notebook.inspectRevision(baseRevision).entries;
+          const current = published.notebook.inspectRevision(live).entries;
+          for (const { reference } of readPages().values()) {
+            const path = `${reference.objectId}.md`;
+            if (pinned[path] === undefined || current[path] !== pinned[path])
+              throw new Error('Knowledge evidence is no longer available.');
+          }
+        }
+      }
       const primarySources = memory
         ? new Map(
             [

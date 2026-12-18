@@ -703,6 +703,18 @@ export class KnowledgeNotebook {
   async preparePublishedRead(
     input: { readonly paths?: readonly string[]; readonly sources?: boolean } = {}
   ) {
+    return this.preparePublishedSelection(input, false);
+  }
+
+  /** Git selects the published commit for one operation. Reads keep it when the ref moves; the caller compares what it read against `head` before it accepts a result. */
+  async preparePinnedRead() {
+    return this.preparePublishedSelection({}, true);
+  }
+
+  private async preparePublishedSelection(
+    input: { readonly paths?: readonly string[]; readonly sources?: boolean },
+    pinned: boolean
+  ) {
     if (this.selectedRevision) throw new NotebookError('invalid_request');
     const notebook = await this.withPreparedReadsAsync([]);
     const ref = resolve(this.repositoryPath, PUBLISHED_REF);
@@ -732,14 +744,24 @@ export class KnowledgeNotebook {
     if (!original.startsWith('packed:') && original !== `${revision}\n`)
       throw new NotebookError('conflict', revision);
     await notebook.preloadRevisionAsync(revision, input);
-    const current = (repositoryPath: string) => {
+    const live = (repositoryPath: string) => {
       if (resolve(repositoryPath) !== this.repositoryPath)
         throw new NotebookError('recovery_required');
-      if (identity() !== original) throw new NotebookError('conflict');
+      return identity();
+    };
+    const current = (repositoryPath: string) => {
+      if (live(repositoryPath) !== original && !pinned) throw new NotebookError('conflict');
       return revision;
     };
+    // The live published revision, read within the caller's synchronous step.
+    const head = (repositoryPath: string) => {
+      const now = live(repositoryPath);
+      if (now === original) return revision;
+      if (!now.startsWith('packed:')) return now.trimEnd();
+      return this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`]).trim();
+    };
     current(this.repositoryPath);
-    return { notebook, revision, current };
+    return { notebook, revision, current, head };
   }
 
   /** Pins current validated metadata without blocking on Git subprocesses. */

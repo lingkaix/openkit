@@ -598,7 +598,7 @@ export async function retrieveWorkspaceKnowledge(
 export async function retrieveUserMemory(
   input: RetrieveUserMemoryInput
 ): Promise<KnowledgeRetrievalResponse> {
-  const prepared = await prepareAuthorizedMemoryUser(input, 'retrieval');
+  const prepared = await prepareAuthorizedMemoryUser.forRetrieval(input);
   return retrieveNotebookSelection({ ...input, access: { ...input.access, ...prepared } }, true);
 }
 

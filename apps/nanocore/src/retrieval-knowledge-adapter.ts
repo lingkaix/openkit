@@ -396,29 +396,35 @@ export function admitUserMemoryRetrieval(input: Target): void {
 }
 
 /** Prepare an existing-only self projection. The synchronous reader still checks current admission. */
-export function prepareAuthorizedMemoryUser(input: Target): Promise<MemoryUser>;
-export function prepareAuthorizedMemoryUser(
-  input: Target,
-  purpose: 'retrieval'
-): Promise<{
-  userDb: MemoryUser;
-  memoryRead: Awaited<ReturnType<typeof prepareAuthorizedMemoryRead>>;
-}>;
-export async function prepareAuthorizedMemoryUser(input: Target, purpose?: 'retrieval') {
+export async function prepareAuthorizedMemoryUser(input: Target): Promise<MemoryUser> {
   admitUserMemoryRetrieval(input);
   const actor = input.access.requestActor!;
   const userDb = await readMemoryUser(input.dataRoot, actor.userId);
-  const current = { ...input, access: { ...input.access, userDb } };
-  admitUserMemoryRetrieval(current);
-  if (purpose === 'retrieval') {
-    const memoryRead = input.access.memoryRead ?? (await prepareAuthorizedMemoryRead(current));
-    return { userDb, memoryRead };
-  }
+  admitUserMemoryRetrieval({ ...input, access: { ...input.access, userDb } });
   return userDb;
 }
 
+/** Retrieval reads one published revision and fails if the ref moves; an ask's prepared read is reused. */
+prepareAuthorizedMemoryUser.forRetrieval = async (input: Target) => {
+  const userDb = await prepareAuthorizedMemoryUser(input);
+  const memoryRead =
+    input.access.memoryRead ??
+    (await prepareAuthorizedMemoryRead({ ...input, access: { ...input.access, userDb } }, false));
+  return { userDb, memoryRead };
+};
+
+/** An ask reads one pinned revision while other pages are published; it compares the pages it read against `head` when it accepts the answer. */
+prepareAuthorizedMemoryUser.forAsk = async (input: Target) => {
+  const userDb = await prepareAuthorizedMemoryUser(input);
+  const memoryRead = await prepareAuthorizedMemoryRead(
+    { ...input, access: { ...input.access, userDb } },
+    true
+  );
+  return { userDb, memoryRead };
+};
+
 /** Bind immutable Memory data to this request. Admission and suppression remain live. */
-async function prepareAuthorizedMemoryRead(input: Target) {
+async function prepareAuthorizedMemoryRead(input: Target, pinned: boolean) {
   admitUserMemoryRetrieval(input);
   const owner = admitMemoryContext({
     coreDb: input.access.coreDb!,
@@ -426,7 +432,8 @@ async function prepareAuthorizedMemoryRead(input: Target) {
     userDb: input.access.userDb!,
   });
   const repositoryPath = join(owner.notebookRoot, 'notebook.git');
-  const published = await new KnowledgeNotebook({ repositoryPath }).preparePublishedRead();
+  const git = new KnowledgeNotebook({ repositoryPath });
+  const published = await (pinned ? git.preparePinnedRead() : git.preparePublishedRead());
   const { notebook } = published;
   const reader = await prepareScopedNotebookReader(owner.context, notebook, published.revision);
   const selected = input.notebookRevision ?? published.revision;
@@ -453,7 +460,7 @@ async function prepareAuthorizedMemoryRead(input: Target) {
   }
   admitUserMemoryRetrieval(input);
   published.current(repositoryPath);
-  return { published, reader, selected };
+  return { published, reader, selected, head: () => published.head(repositoryPath) };
 }
 
 /** Reads exact published User pages after current self, private audience, schema, Source integrity and page-id suppression admission. */
