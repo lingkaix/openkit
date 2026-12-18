@@ -552,10 +552,10 @@
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/runtime/worker-image-settlements.test.ts",
-          "lineStart": 170,
-          "lineEnd": 170,
-          "name": "writes v1 and reopens annotated environment bytes without rewriting them"
+          "path": "apps/nanocore/src/runtime/worker-image-environment.test.ts",
+          "lineStart": 233,
+          "lineEnd": 233,
+          "name": "reopens exact NanoHost image records and refuses changed replays and defaults"
         }
       ]
     },
