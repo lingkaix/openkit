@@ -264,6 +264,7 @@ export interface RealBackedModeledExchangeConfig {
     readonly physicalEpoch: string;
     readonly connectionGeneration: number;
     readonly receiptStoreId: string;
+    readonly reportCleanupStatus?: boolean | undefined;
   };
 }
 
@@ -750,6 +751,7 @@ export function createRealBackedModeledNanoHostExchange(
     },
     async readImageObjectStatus(objectId, targetId) {
       if (!storage) return null;
+      if (shared) await ensureStorage(targetId);
       return realExchange.readImageObjectStatus(objectId, targetId);
     },
     async withdrawImageObject(objectId, targetId) {
@@ -920,9 +922,11 @@ export function createRealBackedModeledNanoHostExchange(
       const result = (await config.effect(
         config.buildBridgeCloseEffectRequest(request, spec)
       )) as Record<string, unknown>;
-      if (!shared && isPlainRecord(result)) {
+      const reportCleanup = !shared || shared.reportCleanupStatus === true;
+      if (reportCleanup && isPlainRecord(result)) {
         const current = await realExchange.readDesiredObject(activeTargetId, request.incarnationId);
         if (current?.kind === 'sandbox' && current.lastStatus?.phase !== 'absent') {
+          await reportHostStatus(activeTargetId, null);
           await reportHostStatus(activeTargetId, {
             id: request.incarnationId,
             kind: 'sandbox',
@@ -1000,7 +1004,9 @@ export function createRealBackedModeledNanoHostExchange(
           }),
         });
       }
-      if (hostStatus && !shared) {
+      const reportCleanup = !shared || shared.reportCleanupStatus === true;
+      if (hostStatus && reportCleanup) {
+        await reportHostStatus(activeTargetId, null);
         await reportHostStatus(activeTargetId, hostStatus);
       }
       return result;

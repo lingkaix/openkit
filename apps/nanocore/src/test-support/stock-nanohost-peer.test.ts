@@ -155,8 +155,8 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
     const makeSpec = (binding: string) => ({
       incarnationId,
       sandboxId: incarnationId,
-      attemptId: 'attempt-a10',
-      leaseId: 'attempt-a10',
+      attemptId: 'attempt_00000000-0000-7000-8000-0000000000a0',
+      leaseId: 'attempt_00000000-0000-7000-8000-0000000000a0',
       packageSnapshotId: 'pkg-a10',
       backendSessionId: incarnationId,
       originPhysicalEpoch: epoch,
@@ -195,8 +195,8 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
     const spec = {
       incarnationId,
       sandboxId: incarnationId,
-      attemptId: 'attempt-a11a',
-      leaseId: 'attempt-a11a',
+      attemptId: 'attempt_00000000-0000-7000-8000-0000000000a1',
+      leaseId: 'attempt_00000000-0000-7000-8000-0000000000a1',
       packageSnapshotId: 'pkg-a11a',
       backendSessionId: incarnationId,
       originPhysicalEpoch: epoch,
@@ -250,7 +250,9 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
       operation: 'image.acquire' as const,
       inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
     };
-    await f.sync(1, admitted.revision, {
+    const sent = await f.sync(1, 0);
+    expect(sent.revision).toBe(admitted.revision);
+    await f.sync(2, sent.revision, {
       id: objectId,
       kind: 'image',
       phase: 'failed',

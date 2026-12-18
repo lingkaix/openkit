@@ -149,6 +149,7 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
       sandboxId: incarnationId,
       operation: 'sandbox.delete',
       deleteRequestId,
+      originPhysicalEpoch: epoch,
       consumeResult: async (value) => {
         consumed.push(value);
       },

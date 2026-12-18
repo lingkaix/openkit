@@ -33,7 +33,6 @@ import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.j
 import { resolvePublicNativeEnvironment } from '../runtime/native-environment.js';
 import * as schedulerDispatch from '../runtime/scheduler-dispatch-loop.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
-import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-bindings.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -44,7 +43,7 @@ import {
 import { type CoreDb, openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { readAdmittedNanoHostNamed } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -277,6 +276,7 @@ describe('Worker environment App composition', () => {
         await vi.waitFor(async () =>
           expect(await read()).toMatchObject({ objectId: id, want: 'run', spec: { operation } })
         );
+        await host.poll();
         const startedAtMs = Date.now();
         await host.poll();
         await host.sync({
@@ -403,6 +403,7 @@ describe('Worker environment App composition', () => {
             (o) => o.kind === 'image' && o.spec.operation === 'inspect'
           );
         await vi.waitFor(async () => expect(await inspection()).toBeDefined());
+        await host.poll();
         await host.sync({
           id: (await inspection())!.id,
           kind: 'image',
@@ -1457,12 +1458,9 @@ describe('Worker environment App composition', () => {
         workspaceId: productWorkspace.id,
       })[0];
       if (!predecessorLease) throw new Error('Predecessor scheduler lease is absent.');
-      const attached = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getWorkerStorageBindingForSandbox(
-          { sqlite },
-          { sandboxBindingRef: predecessorLease.bindingRef! }
-        )
-      );
+      const attached = await readAdmittedNanoHostNamed(coreDb, 'nanohost.sandbox-storage', [
+        predecessorLease.bindingRef!,
+      ]);
       if (!attached) throw new Error('Predecessor native storage is absent.');
 
       const preparedResponse = await app.request(
