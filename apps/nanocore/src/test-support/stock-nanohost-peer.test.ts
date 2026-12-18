@@ -2,6 +2,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt-records.js';
 import { recoverTurnSandboxCleanup } from '../runtime/nanohost-sandbox-objects.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
@@ -368,11 +369,7 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
         targets: [{ target: '/openkit/threads', volumeRef: 'vol-shared-a1' }],
       },
     };
-    const countAttempts = () =>
-      coreDb.sqlite
-        .prepare('SELECT count(*) FROM scheduler_execution_attempts')
-        .pluck()
-        .get() as number;
+    const countAttempts = () => listOpenSchedulerExecutionAttempts(coreDb).length;
     expect(countAttempts()).toBe(0);
     await expect(exchange.admitSandboxObject({ spec })).rejects.toThrow(/allocation step/);
     expect(countAttempts()).toBe(0);
