@@ -817,7 +817,7 @@ export function createRealBackedModeledNanoHostExchange(
         setSessionEpoch(request.spec.originPhysicalEpoch, true);
         await ensureStorage(request.targetId);
       }
-      if (coreDb) await seedModeledSandboxLineage(coreDb, request.spec);
+      if (!shared && coreDb) await seedModeledSandboxLineage(coreDb, request.spec);
       return realExchange.admitSandboxObject(request);
     },
     async readSandboxObjectStatus(incarnationId, targetId) {
@@ -841,7 +841,7 @@ export function createRealBackedModeledNanoHostExchange(
           if (!(await realExchange.readDesiredObject(targetId, parsedSpec.data.incarnationId))) {
             setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
             await ensureStorage(request.targetId);
-            if (coreDb) await seedModeledSandboxLineage(coreDb, parsedSpec.data);
+            if (!shared && coreDb) await seedModeledSandboxLineage(coreDb, parsedSpec.data);
             await realExchange.admitSandboxObject({
               spec: parsedSpec.data,
               ...(request.targetId ? { targetId: request.targetId } : {}),
@@ -856,7 +856,7 @@ export function createRealBackedModeledNanoHostExchange(
       if (parsedSpec.success) {
         setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
         await ensureStorage(request.targetId);
-        if (coreDb) await seedModeledSandboxLineage(coreDb, parsedSpec.data);
+        if (!shared && coreDb) await seedModeledSandboxLineage(coreDb, parsedSpec.data);
         const admitted = await realExchange.admitSandboxObject({
           spec: parsedSpec.data,
           ...(request.targetId ? { targetId: request.targetId } : {}),

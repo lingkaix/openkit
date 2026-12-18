@@ -644,15 +644,26 @@ it('RB29 WB4 transfer withdrawal cannot adopt the successor after a snapshot wai
   } as const;
   await f.exchange.admitTransferObject({ operation: 'file.export', objectId, spec: exportSpec });
   await f.sync(1, 0);
-  const v2 = f.storage.v2!;
-  const read = v2.readCoreSnapshot.bind(v2);
+  const owner = f.storage;
+  const v2 = owner.v2;
+  if (!v2) throw new Error('Missing admitted desired-object reader');
   const entered = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const hook = vi.spyOn(v2, 'readCoreSnapshot').mockImplementationOnce(async (...args) => {
-    const result = await read(...args);
-    entered.resolve();
-    await resume.promise;
-    return result;
+  const restore = () => Object.defineProperty(owner, 'v2', { value: v2, configurable: true });
+  const hook = vi.fn(
+    async (
+      ...args: Parameters<typeof v2.readCoreSnapshot>
+    ): ReturnType<typeof v2.readCoreSnapshot> => {
+      const result = await v2.readCoreSnapshot(...args);
+      restore();
+      entered.resolve();
+      await resume.promise;
+      return result;
+    }
+  );
+  Object.defineProperty(owner, 'v2', {
+    configurable: true,
+    value: { ...v2, readCoreSnapshot: hook },
   });
   const wire = observeEntries();
   const withdrawal = observe(f.exchange.withdrawTransferObject(objectId, targetId));
@@ -687,7 +698,7 @@ it('RB29 WB4 transfer withdrawal cannot adopt the successor after a snapshot wai
   } finally {
     resume.resolve();
     await withdrawal;
-    hook.mockRestore();
+    restore();
   }
 }, 20000);
 

@@ -266,14 +266,16 @@ export function preparationImagePeer(
   async function syncInventory() {
     await loadFixtureTarget();
     const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
-    // The Turn and preparation peers model a single Host. Preserve the running
-    // Sandbox and transfers. Image observations come only from this peer.
-    const objects = [...inventory.objects];
+    // The Turn and preparation peers model a single Host. The joint inventory covers
+    // every object Core sent — any kind, any want — until its Forget is received and
+    // applied (desired-object-decide). Fresh report() statuses overlay the stored ones.
+    const byId = new Map<string, HostObjectStatus>();
     for (const desired of (await objectExchange.readDesiredSet(targetId)).objects) {
-      if (desired.kind === 'image' || desired.want === 'forget') continue;
       const resident = await objectExchange.readDesiredObject(targetId, desired.id);
-      objects.push(
-        resident?.lastStatus ?? {
+      if (!resident || resident.contactLevel === 0) continue;
+      byId.set(
+        desired.id,
+        resident.lastStatus ?? {
           id: desired.id,
           kind: desired.kind,
           phase: 'queued',
@@ -281,6 +283,8 @@ export function preparationImagePeer(
         }
       );
     }
+    for (const status of inventory.objects) byId.set(status.id, status);
+    const objects = [...byId.values()];
     // An unchanged Sync advances the peer's sequence without a Core write.
     inventory.seq = Math.max(
       inventory.seq + 1,
@@ -300,11 +304,18 @@ export function preparationImagePeer(
       )
     );
     inventory.sentRevision = emitted.revision;
+    // The Host applies the reply: an object whose Forget was received, or one Core
+    // closed out of the desired set, leaves the joint inventory.
+    const desiredNow = new Map(emitted.objects.map((object) => [object.id, object]));
+    inventory.objects = objects.filter((status) => {
+      const desired = desiredNow.get(status.id);
+      return desired !== undefined && desired.want !== 'forget';
+    });
   }
   async function report(revision: number, status: HostObjectStatus) {
     if (revision > inventory.sentRevision) await syncInventory();
     inventory.revision = revision;
-    inventory.objects = [status];
+    inventory.objects = [...inventory.objects.filter((object) => object.id !== status.id), status];
     await syncInventory();
   }
   function withFreshTarget(exchange: NanoHostObjectExchange): NanoHostObjectExchange {

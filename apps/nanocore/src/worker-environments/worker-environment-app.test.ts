@@ -279,7 +279,6 @@ describe('Worker environment App composition', () => {
         await vi.waitFor(async () =>
           expect(await read()).toMatchObject({ objectId: id, want: 'run', spec: { operation } })
         );
-        await host.poll();
         const startedAtMs = Date.now();
         await host.poll();
         await host.sync({

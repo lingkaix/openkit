@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { recoverTurnSandboxCleanup } from '../runtime/nanohost-sandbox-objects.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
@@ -6,6 +9,9 @@ import {
   receiptStoreId,
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyMigrations } from '../storage/migrate.js';
+import { currentAdmittedTestNanoHostStorage } from './admitted-nanohost.js';
 import {
   acquire,
   identity,
@@ -14,7 +20,12 @@ import {
   openImageSession,
 } from './core-write-witness-image.fixture.js';
 import { nanoHostObjectExchangeFromEffects } from './nanohost-object-adapter.js';
-import { createModeledNanoHostObjectExchange } from './stock-nanohost-peer.js';
+import { recordTestNativeRuntimeTarget } from './native-environment.js';
+import {
+  createModeledNanoHostObjectExchange,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from './stock-nanohost-peer.js';
+import { createTestCoreDb, disposeTestStore } from './store.js';
 
 /**
  * Modeled-peer recovery fidelity witnesses (repair A6/R3-F): recovery consumes the
@@ -279,7 +290,7 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
       nanoHostObjectExchangeFromEffects(effect, sharedLifecycle),
       createModeledNanoHostObjectExchange({ effect, sharedLifecycle }),
     ]) {
-      expect((await exchange.readImageObjectStatus(objectId))?.want).toBe('forget');
+      expect((await exchange.readImageObjectStatus(objectId))?.want).toBe('absent');
       await expect(
         exchange.recoverImageObject({
           objectId,
@@ -289,5 +300,82 @@ describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
       ).rejects.toMatchObject({ status: 500, code: 'effect_failed' });
       expect(effect).not.toHaveBeenCalled();
     }
+  });
+
+  /**
+   * Shared-mode authority witness (REV-PS2-N7N8 A1): admission through the shared lifecycle
+   * must find the caller's explicitly scheduled attempt — the model never creates the
+   * Workspace, Thread or attempt it is asked to check. A missing attempt refuses the
+   * admission and leaves zero attempts and zero allocations (host-desired-obligations.ts
+   * allocation-step resolution).
+   */
+  async function openSharedLifecycle(epoch: string) {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-stock-peer-shared-'));
+    const coreDb = createTestCoreDb(dir);
+    onTestFinished(() => disposeTestStore(dir, coreDb));
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, 'modeled-shared-target', {
+      deploymentId,
+      identityId: 'modeled-shared-target',
+      physicalEpoch: epoch,
+    });
+    const storage = currentAdmittedTestNanoHostStorage(coreDb);
+    if (!storage) throw new Error('NanoHost admission missing for shared target');
+    return {
+      coreDb,
+      sharedLifecycle: {
+        coreDb,
+        storage,
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? epoch,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
+      },
+    };
+  }
+
+  it('a missing scheduler attempt through the shared model refuses with no new attempt and no allocation', async () => {
+    const epoch = 'hepoch_01950000-0000-7000-8000-0000000000b2';
+    const { coreDb, sharedLifecycle } = await openSharedLifecycle(epoch);
+    const attemptId = 'attempt_00000000-0000-7000-8000-000000000099';
+    const sandboxId = 'sbxi_01950000-0000-7000-8000-0000000000b2';
+    const exchange = createModeledNanoHostObjectExchange({
+      effect: async () => ({}),
+      sharedLifecycle,
+    });
+    const spec = {
+      incarnationId: sandboxId,
+      sandboxId,
+      attemptId,
+      leaseId: attemptId,
+      packageSnapshotId: 'pkg-shared-a1',
+      backendSessionId: sandboxId,
+      originPhysicalEpoch: epoch,
+      createRequestId: 'create-shared-a1',
+      deleteRequestId: 'e'.repeat(64),
+      imageDigest: `sha256:${'c'.repeat(64)}`,
+      sandboxBindingRef: 'bind-shared-a1',
+      sandboxIntegrationBindingRef: 'int-shared-a1',
+      policyIntent: {},
+      storage: {
+        attachmentGeneration: 1,
+        layoutDigest: `sha256:${'c'.repeat(64)}`,
+        scopeDigest: `sha256:${'c'.repeat(64)}`,
+        storageRef: 'storage-shared-a1',
+        targets: [{ target: '/openkit/threads', volumeRef: 'vol-shared-a1' }],
+      },
+    };
+    const countAttempts = () =>
+      coreDb.sqlite
+        .prepare('SELECT count(*) FROM scheduler_execution_attempts')
+        .pluck()
+        .get() as number;
+    expect(countAttempts()).toBe(0);
+    await expect(exchange.admitSandboxObject({ spec })).rejects.toThrow(/allocation step/);
+    expect(countAttempts()).toBe(0);
+    expect(await exchange.readDesiredObject(sharedLifecycle.targetId, sandboxId)).toBeNull();
   });
 });
