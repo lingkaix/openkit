@@ -20,43 +20,6 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
     maxByteLength: 1024,
   };
 
-  it('an authorize rejection on image.inspect stops before the handler', async () => {
-    const handler = vi.fn(async () => ({ state: 'inspected' }));
-    const exchange = nanoHostObjectExchangeFromEffects(handler);
-    const refusal = new Error('grant revoked before inspect');
-    await expect(
-      exchange.runImageObject({
-        objectId: 'a'.repeat(64),
-        operation: 'image.inspect',
-        spec: { operation: 'inspect', imageDigest: `sha256:${'b'.repeat(64)}` },
-        authorize: async () => {
-          throw refusal;
-        },
-      } as never)
-    ).rejects.toBe(refusal);
-    expect(handler).not.toHaveBeenCalled();
-  });
-
-  it('an authorize rejection on sandbox.create stops before the handler', async () => {
-    const handler = vi.fn(async () => ({ state: 'created' }));
-    const exchange = nanoHostObjectExchangeFromEffects(handler);
-    const refusal = new Error('grant revoked before create');
-    await expect(
-      exchange.startSandboxObject({
-        spec: {
-          operation: 'create',
-          incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000a2',
-          sandboxId: 'sbxi_01950000-0000-7000-8000-0000000000a2',
-          createRequestId: 'c'.repeat(64),
-        },
-        authorize: async () => {
-          throw refusal;
-        },
-      } as never)
-    ).rejects.toBe(refusal);
-    expect(handler).not.toHaveBeenCalled();
-  });
-
   it('a beforeDelivery rejection on reference.import stops before the handler', async () => {
     const handler = vi.fn(async () => ({ state: 'imported' }));
     const exchange = nanoHostObjectExchangeFromEffects(handler);

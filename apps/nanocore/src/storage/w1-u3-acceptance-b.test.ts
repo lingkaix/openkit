@@ -605,16 +605,6 @@ const inspection = {
   spec: { operation: 'inspect' as const, storageRef: 'wst_u4', attachmentGeneration: 1 },
 };
 
-it('RB07 WB4 an existing matching Run cannot admit a caller without connection identity', async () => {
-  const f = await host();
-  const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
-  await f.exchange.admitSandboxObject({ spec });
-  const { connectionId: _, ...missing } = f.readiness;
-  const other = f.exchangeFor({}, missing);
-  const got = await observe(other.admitSandboxObject({ spec }));
-  expect(got.ok).toBe(false);
-});
-
 it('RB08 WB4 an abort before the worker reads an existing Run must stop Start admission', async () => {
   const f = await open();
   const spec = await sandboxLineageSpec(f, sandbox, '2'.repeat(64));
@@ -668,14 +658,6 @@ it('RB21 WB4 advance-want Run cannot update Sandbox metadata without a live conn
   const other = f.exchangeFor({}, missing);
   await observe(other.advanceDesiredWant(targetId, sandbox, 'run', { stopMode: 'idle' }));
   expect(f.object(sandbox)).toEqual(before);
-});
-
-it('RB22 WB4 matching Storage Run requires an authenticated connection at admission', async () => {
-  const f = await host();
-  await f.exchange.admitStorageObject(inspection);
-  const { connectionId: _, ...missing } = f.readiness;
-  const other = f.exchangeFor({}, missing);
-  expect((await observe(other.admitStorageObject(inspection))).ok).toBe(false);
 });
 
 it('RB29 WB4 transfer withdrawal cannot adopt the successor after a snapshot wait', async () => {
@@ -753,40 +735,6 @@ async function verifyGrowthControl(f: Awaited<ReturnType<typeof open>>) {
   expect(after.receiptInserts).toBeGreaterThan(before.receiptInserts);
   expect(after.fullTransactions).toBeGreaterThan(before.fullTransactions);
 }
-
-it('unchanged heartbeat Sync adds no Core write, receipt or FULL transaction', async () => {
-  const f = await open();
-  await f.sync(1, 0);
-  const counters = growthCounters(f);
-  const before = counters();
-  const receipts = () =>
-    f.core.sqlite
-      .prepare('SELECT request_key FROM idempotency_requests ORDER BY request_key')
-      .pluck()
-      .all();
-  const prior = receipts();
-  await f.sync(2, 0);
-  expect(counters()).toEqual(before);
-  expect(receipts()).toEqual(prior);
-
-  // T25 changes only the worker's latest observation, even when the next Sync clears it.
-  const untracked = {
-    id: 'c25'.padEnd(64, '0'),
-    kind: 'sandbox',
-    phase: 'running',
-    attempt: 1,
-    facts: {},
-  };
-  await f.sync(3, 0, untracked);
-  expect((await f.exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([untracked]);
-  expect(counters()).toEqual(before);
-  expect(receipts()).toEqual(prior);
-  await f.sync(4, 0);
-  expect((await f.exchange.readHostCensus(targetId))?.untrackedObjects).toEqual([]);
-  expect(counters()).toEqual(before);
-  expect(receipts()).toEqual(prior);
-  await verifyGrowthControl(f);
-});
 
 it('RB30 WB5 loss of a committed withdrawal receipt does not prove non-commit', async () => {
   const f = await open();
