@@ -3,10 +3,16 @@ import { join } from 'node:path';
 import { operationToolName } from '@openkit/app-api-schemas';
 import { expect, it, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import * as manager from '../internal-agents/knowledge-manager-agent.js';
 import { memoryFixture } from '../test-support/knowledge-main-git-fixture.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import type { KnowledgeAgentQuestion } from './knowledge-agent.js';
-import { type MemoryWriter, readMemoryUser, saveMemoryPage } from './memory-lifecycle.js';
+import {
+  editMemoryPage,
+  type MemoryWriter,
+  readMemoryUser,
+  saveMemoryPage,
+} from './memory-lifecycle.js';
 import { appendMemorySuppression } from './memory-maintenance.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { resolveScopedNotebookOwner } from './scoped-notebook-owner.js';
@@ -179,6 +185,70 @@ it('answers a current-self Memory ask after an unrelated Memory page is publishe
   });
   expect(publishedRevision).not.toBe(pinnedRevision);
   expect(outcome.answer).toMatchObject(citedAnswer(f, pinnedRevision));
+}, 60_000);
+
+it('fails the ask when the asked Memory page is edited before answer submission', async () => {
+  captured.question = undefined;
+  const f = await memoryFixture();
+  let pinnedRevision = '';
+  let publishedRevision = '';
+  const outcome = await driveMemoryAsk(f, async () => {
+    const writer = await currentSelfWriter();
+    const { notebook } = memoryNotebook(writer);
+    pinnedRevision = notebook.publishedRevision();
+    const original = notebook.readRevision(pinnedRevision).files[`${PREFERENCE_PAGE}.md`]!;
+    const published = await editMemoryPage(writer, {
+      requestId: randomUUID(),
+      baseRevision: pinnedRevision,
+      pageId: PREFERENCE_PAGE,
+      summary: 'Edit the asked page during the ask',
+      content: original.replace('meridian violet tea', 'ocean blue tea'),
+    });
+    publishedRevision = published.notebookRevision;
+  });
+  expect(publishedRevision).not.toBe(pinnedRevision);
+  expect(outcome.answer).toBeUndefined();
+  expect(outcome.error).toMatchObject({
+    code: 'knowledge_query_failed',
+    status: 422,
+    details: { threadId: expect.any(String), turnId: expect.any(String) },
+  });
+}, 60_000);
+
+it('fails the ask when the asked Memory page changes after the final snapshot', async () => {
+  captured.question = undefined;
+  const f = await memoryFixture();
+  let pinnedRevision = '';
+  let publishedRevision = '';
+  // The manager has finished every async evidence preparation. Publish before the
+  // ask resumes to validate and accept the returned answer.
+  const run = manager.runKnowledgeManagerAgent;
+  const spy = vi
+    .spyOn(manager, 'runKnowledgeManagerAgent')
+    .mockImplementationOnce(async (...args) => {
+      const result = await run(...args);
+      const writer = await currentSelfWriter();
+      const { notebook } = memoryNotebook(writer);
+      pinnedRevision = notebook.publishedRevision();
+      const original = notebook.readRevision(pinnedRevision).files[`${PREFERENCE_PAGE}.md`]!;
+      const published = await editMemoryPage(writer, {
+        requestId: randomUUID(),
+        baseRevision: pinnedRevision,
+        pageId: PREFERENCE_PAGE,
+        summary: 'Edit the asked page after the final snapshot',
+        content: original.replace('meridian violet tea', 'ocean blue tea'),
+      });
+      publishedRevision = published.notebookRevision;
+      return result;
+    });
+  const outcome = await driveMemoryAsk(f).finally(() => spy.mockRestore());
+  expect(publishedRevision).not.toBe(pinnedRevision);
+  expect(outcome.answer).toBeUndefined();
+  expect(outcome.error).toMatchObject({
+    code: 'knowledge_query_failed',
+    status: 422,
+    details: { threadId: expect.any(String), turnId: expect.any(String) },
+  });
 }, 60_000);
 
 it('still fails the ask when the cited Memory page is suppressed after the ask has started', async () => {
