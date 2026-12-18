@@ -68,6 +68,8 @@ export type ProductReadbackRouteExecutor = (input: {
   readonly expectedProductDigest?: string | undefined;
   readonly workerRealExitObserved: boolean;
   readonly attemptStartedAtMs?: number | undefined;
+  /** The remaining allowance of the operation being answered; the read never starts its own. */
+  readonly deadline: AbsoluteMonotonicDeadline;
 }) => Promise<CoreWriteReadbackEvidence>;
 
 /** Host observation callbacks supplied by `ControlStoreWorkerClient` to `CoreWriteC1Reconciler`. */
@@ -258,6 +260,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     readonly databaseKey: string;
     readonly originalKey: CoreWriteOriginalKey;
     readonly inputDigest: string;
+    readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   }): Promise<CoreWriteReadbackEvidence> {
     const input = freezePlainEntryValue(rawInput);
     emitCoreWriteEntryObservation({
@@ -343,7 +346,16 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
             : 'incomplete-history',
       };
     }
+    // The product read spends only the answered operation's remaining allowance (W8).
+    if (input.deadline === undefined || !hasRemainingTime(input.deadline)) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'incomplete-history',
+      };
+    }
     const evidence = await this.productReadbackExecutor({
+      deadline: input.deadline,
       databaseKey: input.databaseKey,
       originalKey: input.originalKey,
       inputDigest: input.inputDigest,
@@ -877,7 +889,16 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
   }
 
   readbackByOriginalKey(request: ProductReadbackRequest): Promise<CoreWriteReadbackEvidence> {
-    return this.reconciler.readbackByOriginalKey(request);
+    // A test inspection answers no operation, so it grants its own read allowance. Descriptors are
+    // copied so that the reconciler, not this seam, decides how caller accessors are read.
+    return this.reconciler.readbackByOriginalKey(
+      Object.defineProperties(
+        { deadline: deadlineFromTimeoutMs(5_000) } as ProductReadbackRequest & {
+          readonly deadline: AbsoluteMonotonicDeadline;
+        },
+        Object.getOwnPropertyDescriptors(request)
+      )
+    );
   }
 
   /** Releases all active external SQLite locks, wakes any paused worker gates, and resets test-seam state during client shutdown. */

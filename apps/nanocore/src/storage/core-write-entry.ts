@@ -103,7 +103,7 @@ import {
   formatCoreWriteReceiptKey,
   sameCoreWriteOriginalKey,
 } from './core-write-original-key.js';
-import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
+import type { CoreWriteClassifiedOutcome, UnknownOutcomeReadback } from './core-write-outcomes.js';
 import {
   type AdmittedNanoHostOwnerV2,
   attachClassifiedWriteInputDigest,
@@ -513,6 +513,17 @@ interface CloseoutIdentity {
   readonly database: string;
   readonly callId: string;
 }
+
+/** Address and allowance of the one original-key readback for a keyed write (W8). */
+interface PossibleCommitReadback {
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly inputDigest: string;
+  readonly deadline: AbsoluteMonotonicDeadline;
+}
+
+/** Readback already taken for a rejected keyed write, so no later receiver reads it again. */
+const unknownRejectionReadbacks = new WeakMap<ControlStoreWorkerError, UnknownOutcomeReadback>();
 
 /** Sealed Core write entry instance owned exclusively by `ControlStoreWorkerClient`. */
 export interface CoreWriteEntry<
@@ -1490,6 +1501,7 @@ export function createCoreWriteEntry<
       expectedProductDigest,
       workerRealExitObserved,
       attemptStartedAtMs,
+      deadline,
     }) => {
       const opening = deps.openings.get(databaseKey);
       const verifiedOpening =
@@ -1512,7 +1524,7 @@ export function createCoreWriteEntry<
         expectedProductDigest,
         writerRealEndObserved: workerRealExitObserved,
         attemptStartedAtMs,
-        deadline: deadlineFromTimeoutMs(5_000),
+        deadline,
       });
     },
   });
@@ -3231,6 +3243,9 @@ export function createCoreWriteEntry<
       readonly onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
       readonly captureInputDigest?: ((digest: string) => void) | undefined;
       readonly captureOriginalKey?: ((originalKey: CoreWriteOriginalKey) => void) | undefined;
+      readonly captureReadback?:
+        | ((request: PossibleCommitReadback | undefined) => void)
+        | undefined;
     }
   ): Promise<SuccessReply> => {
     let callOptions: CoreWriteCallOptions | undefined;
@@ -3593,6 +3608,14 @@ export function createCoreWriteEntry<
         originalKey,
         payload: requestPayload,
       });
+      // Only a caller or table key has a deciding receipt; a generated correlation key never proves absence.
+      const readbackRequest: PossibleCommitReadback | undefined =
+        keyless ||
+        database === undefined ||
+        posted.operation === 'open' ||
+        posted.operation === 'close'
+          ? undefined
+          : { databaseKey: database, originalKey, inputDigest, deadline };
       const footprint = commandDatabases(command, opening);
       let admittedRequest = request;
       if (hasConflictingBackupTicket([...footprint.databases]) || ready !== undefined) {
@@ -3651,6 +3674,7 @@ export function createCoreWriteEntry<
       try {
         internalFlags?.captureInputDigest?.(inputDigest);
         internalFlags?.captureOriginalKey?.(originalKey);
+        internalFlags?.captureReadback?.(readbackRequest);
         trackFrozenPayloadRetention(originalKey, admittedRequest);
       } catch (error) {
         for (const reservation of capacity) reservation.release();
@@ -3973,7 +3997,9 @@ export function createCoreWriteEntry<
             )
           : result;
       deps.trackOperation(operation, workspaceLeases);
-      return result;
+      return readbackRequest === undefined
+        ? result
+        : result.catch((error: unknown) => settleUnknownRejection(readbackRequest, error));
     } catch (error) {
       return Promise.reject(error);
     } finally {
@@ -3984,47 +4010,60 @@ export function createCoreWriteEntry<
   };
   executeInternalRef = executeInternal;
 
-  const reconcileUnknownFailureBeforeThrow = async (
-    command: ControlWorkerCommand,
-    originalKey: CoreWriteOriginalKey | undefined,
-    inputDigest: string,
+  /**
+   * The one original-key readback (W8) after a keyed write whose commit is possible but unproved.
+   * Every entry reads back here before it answers unknown: one bounded read inside the operation's
+   * remaining allowance. The result is final for that answer, including a read that failed.
+   */
+  const readbackPossibleCommit = async (
+    request: PossibleCommitReadback | undefined
+  ): Promise<UnknownOutcomeReadback> => {
+    if (request === undefined || request.inputDigest.length === 0 || deps.isStoppingOrClosed()) {
+      return 'not-read';
+    }
+    try {
+      return (await reconciler.readbackByOriginalKey(request)).kind;
+    } catch {
+      return 'read-failed';
+    }
+  };
+
+  /**
+   * Settles a keyed write rejected with an unknown commit or classified outcome before any entry
+   * answers it, preserving proven rollback evidence and attaching the single readback result.
+   */
+  const settleUnknownRejection = async (
+    request: PossibleCommitReadback,
     error: unknown
   ): Promise<never> => {
     if (
-      error instanceof ControlStoreWorkerError &&
-      error.commit === 'unknown' &&
-      originalKey !== undefined &&
-      inputDigest.length > 0 &&
-      'database' in command &&
-      command.operation !== 'open' &&
-      command.operation !== 'close' &&
-      !deps.isStoppingOrClosed()
+      !(error instanceof ControlStoreWorkerError) ||
+      (error.commit !== 'unknown' && error.classified?.outcomeClass !== 'unknown')
     ) {
-      try {
-        const evidence = await reconciler.readbackByOriginalKey({
-          databaseKey: command.database,
-          originalKey,
-          inputDigest,
-        });
-        if (evidence.kind === 'proved-not-committed') {
-          throw new ControlStoreWorkerError(
-            error.code,
-            'not-committed',
-            error.domain,
-            error.classified,
-            error.ack
-          );
-        }
-      } catch (readbackError) {
-        if (
-          readbackError instanceof ControlStoreWorkerError &&
-          readbackError.commit === 'not-committed'
-        ) {
-          throw readbackError;
-        }
-      }
+      throw error;
     }
-    throw error;
+    const readback = await readbackPossibleCommit(request);
+    const commit = readback === 'proved-not-committed' ? 'not-committed' : error.commit;
+    const classified =
+      error.classified?.outcomeClass === 'unknown'
+        ? { ...error.classified, readback }
+        : error.classified;
+    const settled =
+      commit !== error.commit || classified !== error.classified
+        ? new ControlStoreWorkerError(
+            error.code,
+            commit,
+            error.domain,
+            classified,
+            error.ack,
+            error.cause !== undefined ? { cause: error.cause } : undefined
+          )
+        : error;
+    if (settled !== error) {
+      attachClassifiedWriteInputDigest(settled, request.inputDigest);
+    }
+    unknownRejectionReadbacks.set(settled, readback);
+    throw settled;
   };
 
   const executeSqlWrite = async (
@@ -4032,29 +4071,11 @@ export function createCoreWriteEntry<
     args?: CoreWriteEntryExecuteArgs<TRecovery>
   ): Promise<CoreWriteSqlOutcome> => {
     let workerAck: CommandFinalAck | undefined;
-    let capturedOriginalKey: CoreWriteOriginalKey | undefined;
-    let capturedInputDigest = '';
-    let reply: SuccessReply;
-    try {
-      reply = await executeInternal(command, args, {
-        onInternalFinalAck: (ack) => {
-          workerAck = ack;
-        },
-        captureOriginalKey: (key) => {
-          capturedOriginalKey = key;
-        },
-        captureInputDigest: (digest) => {
-          capturedInputDigest = digest;
-        },
-      });
-    } catch (error) {
-      return await reconcileUnknownFailureBeforeThrow(
-        command,
-        capturedOriginalKey,
-        capturedInputDigest,
-        error
-      );
-    }
+    const reply = await executeInternal(command, args, {
+      onInternalFinalAck: (ack) => {
+        workerAck = ack;
+      },
+    });
     const writeReply = reply as Extract<SuccessReply, { operation: 'write' }>;
     if (workerAck?.exactReplay) {
       if (workerAck.replyNotRetained) {
@@ -4083,31 +4104,19 @@ export function createCoreWriteEntry<
     args?: CoreWriteEntryExecuteArgs<TRecovery>
   ): Promise<CoreWriteOperationOutcome<TResult>> => {
     let workerAck: CommandFinalAck | undefined;
-    let capturedOriginalKey: CoreWriteOriginalKey | undefined;
-    let capturedInputDigest = '';
-    let reply: SuccessReply;
-    try {
-      reply = await executeInternal(command, args, {
-        onInternalFinalAck: (ack) => {
-          workerAck = ack;
-        },
-        captureOriginalKey: (key) => {
-          capturedOriginalKey = key;
-        },
-        captureInputDigest: (digest) => {
-          capturedInputDigest = digest;
-        },
-      });
-    } catch (error) {
-      return await reconcileUnknownFailureBeforeThrow(
-        command,
-        capturedOriginalKey,
-        capturedInputDigest,
-        error
-      );
-    }
+    let readbackRequest: PossibleCommitReadback | undefined;
+    const reply = await executeInternal(command, args, {
+      onInternalFinalAck: (ack) => {
+        workerAck = ack;
+      },
+      captureReadback: (request) => {
+        readbackRequest = request;
+      },
+    });
     if (!workerAck) {
-      throw new ControlStoreWorkerError('unavailable', 'unknown');
+      const unknown = new ControlStoreWorkerError('unavailable', 'unknown');
+      if (readbackRequest === undefined) throw unknown;
+      return await settleUnknownRejection(readbackRequest, unknown);
     }
     const productWritten = workerAck.productWritten === true;
     const auditWritten = workerAck.auditWritten === true;
@@ -4126,6 +4135,21 @@ export function createCoreWriteEntry<
       replyNotRetained,
       result: extractResult(reply as Extract<SuccessReply, { operation: Op }>),
     });
+  };
+
+  /**
+   * Answers an unknown classified result only after the one original-key readback (W8). A result
+   * whose rejection was already settled carries that readback and is never read again.
+   */
+  const answerAfterReadback = async <Result>(
+    request: PossibleCommitReadback | undefined,
+    inputDigest: string,
+    result: CoreWriteSubmitResult<Result>,
+    settled?: UnknownOutcomeReadback
+  ): Promise<{ readonly result: CoreWriteSubmitResult<Result>; readonly inputDigest: string }> => {
+    if (result.ok || result.outcome.outcomeClass !== 'unknown') return { inputDigest, result };
+    const readback = settled ?? (await readbackPossibleCommit(request));
+    return { inputDigest, result: { ...result, outcome: { ...result.outcome, readback } } };
   };
 
   const executeClassified = async <Op extends ControlWorkerCommand['operation']>(
@@ -4172,6 +4196,7 @@ export function createCoreWriteEntry<
       };
     }
     let originalKey: CoreWriteOriginalKey = fallbackKey;
+    let readbackRequest: PossibleCommitReadback | undefined;
     let capturedDigest = '';
     try {
       let workerAck: CommandFinalAck | undefined;
@@ -4188,14 +4213,18 @@ export function createCoreWriteEntry<
           captureOriginalKey: (key) => {
             originalKey = key;
           },
+          captureReadback: (request) => {
+            readbackRequest = request;
+          },
           ...(expectedOpeningGeneration !== undefined ? { expectedOpeningGeneration } : {}),
         }
       );
       const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
       if (!workerAck) {
-        return {
-          inputDigest: capturedDigest,
-          result: buildCoreWriteFailureResult({
+        return await answerAfterReadback(
+          readbackRequest,
+          capturedDigest,
+          buildCoreWriteFailureResult({
             originalKey,
             ack: null,
             candidate: {
@@ -4206,17 +4235,18 @@ export function createCoreWriteEntry<
               productWritten: 'unknown',
               auditWritten: 'unknown',
             },
-          }),
-        };
+          })
+        );
       }
       const successResult = settleAttemptFromFinalAck(
         { kind: 'command-final-ack', ack: workerAck },
         typedReply
       );
       if (!successResult) {
-        return {
-          inputDigest: capturedDigest,
-          result: buildCoreWriteFailureResult({
+        return await answerAfterReadback(
+          readbackRequest,
+          capturedDigest,
+          buildCoreWriteFailureResult({
             originalKey,
             ack: workerAck,
             candidate: {
@@ -4227,8 +4257,8 @@ export function createCoreWriteEntry<
               productWritten: 'unknown',
               auditWritten: workerAck.auditWritten,
             },
-          }),
-        };
+          })
+        );
       }
       return {
         inputDigest: capturedDigest,
@@ -4271,14 +4301,16 @@ export function createCoreWriteEntry<
               domainCode: workerErr.domain.reasonCode,
             }
           : baseClassified;
-      return {
-        inputDigest: capturedDigest,
-        result: buildCoreWriteFailureResult({
+      return await answerAfterReadback(
+        readbackRequest,
+        capturedDigest,
+        buildCoreWriteFailureResult({
           originalKey,
           ack: workerAck,
           candidate: classified,
         }),
-      };
+        unknownRejectionReadbacks.get(workerErr)
+      );
     }
   };
 

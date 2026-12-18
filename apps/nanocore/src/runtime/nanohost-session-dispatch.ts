@@ -46,6 +46,7 @@ import {
   parseCoreImageIntentAdmissionResult,
   projectOutcomeForRoute,
   type RouteResponseWritability,
+  readClassifiedWriteInputDigest,
 } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservationAsync } from '../storage/nanohost-observation-reader.js';
@@ -2501,7 +2502,7 @@ export async function projectClassifiedRouteError(
   route: CoreWriteRouteKind,
   error: unknown,
   outgoing?: Http2ServerResponse,
-  _storage?: AdmittedNanoHostTransportStorage
+  storage?: AdmittedNanoHostTransportStorage
 ): Promise<Response> {
   const responseState: RouteResponseWritability = outgoing
     ? {
@@ -2534,7 +2535,15 @@ export async function projectClassifiedRouteError(
       case 'keep-existing-route-failure':
         return refuseNativeEffect(outgoing, error);
       case 'reconcile-original-key': {
-        if (responseState.headersSent || responseState.streamClosed || responseState.destroyed) {
+        await readbackBeforeAnswer(error, storage);
+        // The stream can close during the readback; only the live state decides whether a status is sent.
+        if (
+          outgoing &&
+          (outgoing.headersSent ||
+            outgoing.stream.closed ||
+            outgoing.destroyed ||
+            outgoing.stream.destroyed)
+        ) {
           if (outgoing && !outgoing.stream.closed && !outgoing.stream.destroyed) {
             outgoing.stream.close(http2Constants.NGHTTP2_INTERNAL_ERROR);
           }
@@ -2554,6 +2563,28 @@ export async function projectClassifiedRouteError(
   }
 
   return refuseNativeEffect(outgoing, error);
+}
+
+/**
+ * Takes the original-key readback (W8) for an unknown outcome that no Core entry decided. An outcome
+ * that carries `readback` (including a failed or skipped read) is final and is not read again. The
+ * route holds no operation allowance, so the reconciler answers without starting a product read.
+ */
+async function readbackBeforeAnswer(
+  error: NanoHostClassifiedWriteError,
+  storage: AdmittedNanoHostTransportStorage | undefined
+): Promise<void> {
+  const { outcome } = error;
+  if (outcome.outcomeClass !== 'unknown' || outcome.readback !== undefined || !storage?.v2) return;
+  try {
+    await storage.v2.client.reconciler.readbackByOriginalKey({
+      databaseKey: storage.v2.coreOpening.databaseKey,
+      originalKey: outcome.originalKey,
+      inputDigest: readClassifiedWriteInputDigest(error),
+    });
+  } catch {
+    // A failed readback leaves the outcome unknown; the route keeps its unknown answer.
+  }
 }
 
 /** Checks fallible header encoding before the dispatch owner can accept the operation. */

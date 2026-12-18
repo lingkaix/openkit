@@ -1522,6 +1522,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     this.#entry.bindAdmittedNanoHostOwnerV2;
   readonly revokeConnectionCommands: CoreWriteClientPort['revokeConnectionCommands'] =
     this.#entry.revokeConnectionCommands;
+  readonly reconciler: CoreWriteClientPort['reconciler'] = this.#entry.reconciler;
   readonly coreJournalClassified: CoreWriteClientPort['coreJournalClassified'] =
     this.#entry.coreJournalClassified;
   readonly pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'] =

@@ -1,5 +1,5 @@
 import type { CommandFinalAck, StageCommitOutcome } from './core-write-decision-word.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 
 /** Closed three-way outcome classification owned by the Database classifier (W9, D1-W9, F258). */
 export type CoreWriteOutcomeClass = 'temporary' | 'refused' | 'unknown';
@@ -19,6 +19,14 @@ export type UnknownOutcomeReason =
   | 'unproved-rollback'
   | 'partial-stage-unknown'
   | 'unclassified-driver-error';
+
+/**
+ * Original-key readback (W8) behind an unknown answer: the value the read returned, a read that was
+ * attempted and failed, or no read (keyless command, stopping client). A read with no remaining
+ * allowance returns `still-unknown` without touching storage.
+ * Each value is final for that answer; no receiver reads the same outcome again.
+ */
+export type UnknownOutcomeReadback = CoreWriteReadbackEvidence['kind'] | 'read-failed' | 'not-read';
 
 /**
  * Typed classified outcome returned from Database to receiving owners and route mappers (W9, D1-W9, A12).
@@ -49,6 +57,8 @@ export type CoreWriteClassifiedOutcome =
       readonly productWritten: boolean | 'unknown';
       readonly auditWritten: boolean | 'unknown';
       readonly driverCode?: string | undefined;
+      /** The one original-key readback (W8) behind this answer; absent only when no entry decided it. */
+      readonly readback?: UnknownOutcomeReadback | undefined;
     };
 
 /**

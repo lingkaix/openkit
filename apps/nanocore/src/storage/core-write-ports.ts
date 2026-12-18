@@ -432,6 +432,9 @@ export interface CoreWriteClientPort {
   /** Synchronously revokes every undecided command registered under `connectionId` (R4). */
   revokeConnectionCommands(connectionId: string): number;
 
+  /** Core reconciler read by original key, for a receiver that gets an unknown outcome not yet read back (W8). */
+  readonly reconciler: Pick<CoreWriteLostAckReconciler, 'readbackByOriginalKey'>;
+
   /** Typed Core-journal mutation returning classified outcome + canonical input digest (R1, R2). */
   coreJournalClassified(
     database: string,

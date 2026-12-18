@@ -1,4 +1,5 @@
 import type { CommandFinalAck, StageCommitOutcome } from './core-write-decision-word.js';
+import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 
 /** Closed taxonomy of original durable keys used to correlate writes and W8 lost-ACK readbacks. */
 export type CoreWriteOriginalKeyKind =
@@ -97,6 +98,8 @@ export interface CoreWriteLostAckReconciler {
     readonly databaseKey: string;
     readonly originalKey: CoreWriteOriginalKey;
     readonly inputDigest: string;
+    /** Remaining allowance of the answered operation; without one, no product read starts. */
+    readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   }): Promise<CoreWriteReadbackEvidence>;
   /** Settles a late valid ACK at most once; duplicate late ACKs return `false`. */
   settleLateAckOnce(ack: CommandFinalAck): boolean;
