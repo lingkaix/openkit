@@ -36,7 +36,6 @@ import {
 } from '../test-support/server-work-store.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { publishCoreJournal } from './core-journal-owner.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
@@ -835,130 +834,163 @@ it('answers an identical image admission after reopen with the original intent a
 
 it('abandons a cold accepted image natively and preserves unknown bytes through late-result rollback and reopen', async () => {
   const { f, request, lateSettlement } = await coldImageFixture();
+  const exchange = f.dispatch.objectExchange;
+  const admittedObservation = observeImageAdmission();
+  const admitted = await exchange.admitImageObject(request);
+  const admissionOutcome = await admittedObservation();
+  expect(admissionOutcome).toMatchObject({
+    disposition: 'product-committed',
+    productWritten: true,
+  });
+  expect(JSON.parse(admissionOutcome.result!)).toMatchObject({
+    admission: 'fresh',
+    stepState: 'intent',
+  });
   const abort = new AbortController();
   onTestFinished(() => abort.abort());
-  const delivered = f.dispatch.objectExchange.runImageObject({ ...request, signal: abort.signal });
-  let deliveredError: unknown;
-  void delivered.catch((error: unknown) => {
-    deliveredError = error;
-  });
-  await vi.waitFor(
+  const emitted = await vi.waitFor(
     async () => {
-      if (deliveredError) throw deliveredError;
       const rows = f.db.sqlite
         .prepare("SELECT object_id FROM host_desired_objects WHERE kind = 'image'")
         .all();
       expect(rows.length).toBeGreaterThan(0);
       const desired = await f.sync();
-      expect(desired.objects).toContainEqual(
-        expect.objectContaining({ id: request.objectId, kind: 'image', want: 'run' })
+      const acquire = desired.objects.find(
+        (entry) =>
+          entry.id === request.objectId &&
+          entry.kind === 'image' &&
+          entry.want === 'run' &&
+          entry.spec?.operation === 'acquire'
       );
+      if (!acquire) throw new Error('Acquisition not delivered.');
+      return acquire.id;
     },
     { timeout: 5000 }
+  );
+  expect(emitted).toBe(request.objectId);
+  const delivered = exchange.waitForImageObject({
+    targetId: admitted.targetId,
+    objectId: request.objectId,
+    requireDurableSettlement: true,
+    signal: abort.signal,
+  });
+  void delivered.catch(() => undefined);
+  await nextTurn();
+  const attemptingStatus = {
+    id: request.objectId,
+    kind: 'image',
+    phase: 'attempting',
+    attempt: 1,
+    step: 'pulling',
+    startedAtMs: 1,
+    deadlineMs: 60_000,
+  };
+  const accepted = await f.sync([attemptingStatus]);
+  expect(accepted.objects).toContainEqual(
+    expect.objectContaining({ id: request.objectId, kind: 'image', want: 'run' })
   );
   abort.abort();
   await expect(delivered).rejects.toThrow();
   await f.reopen();
+
   const ref = readCoreImageAcquisitionRef(f.db, request.objectId);
   if (!ref || ref.execution.owner.kind !== 'server')
     throw new Error('Late receipt requires its original Core acquisition.');
-  f.db.sqlite.pragma('query_only = ON');
-  // Abandon the cold step natively so repeating admission is refused as result-only reconciliation.
-  const unknownAck = await heldCommit(2, () =>
-    publishCoreJournal(
-      f.db,
-      {
-        kind: 'image-abandon',
-        ref: {
-          execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
-          stepId: ref.stepId,
-        },
-        accepted: true,
-      },
-      {
-        originalKey: {
-          kind: 'execution-step',
-          scope: ref.execution.executionId,
-          key: `${ref.execution.executionId}:${ref.stepId}:abandon`,
-        },
-      }
-    )
-  );
-  expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
-    { state: 'unknown' },
-  ]);
-  releaseCommit();
-  await unknownAck.result;
-  const roots = () => f.db.sqlite.prepare('SELECT * FROM control_executions').all();
+  const roots = () => f.db.sqlite.prepare('SELECT * FROM control_executions ORDER BY rowid').all();
   const steps = () =>
-    f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY ordinal').all();
+    f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY rowid').all();
+  const desiredRows = () =>
+    f.db.sqlite.prepare('SELECT * FROM host_desired_objects ORDER BY object_id').all();
+  const outboxRows = () =>
+    f.db.sqlite.prepare('SELECT * FROM host_native_handoff_outbox ORDER BY handoff_id').all();
   const originalRoots = roots();
   const originalSteps = steps();
-  // Start cold with no piggyback acknowledgement pending from image-abandon.
-  await f.reopen();
-  expect(roots()).toStrictEqual(originalRoots);
-  expect(steps()).toStrictEqual(originalSteps);
-  f.db.sqlite.pragma('query_only = ON');
+  const originalDesired = desiredRows();
+  expect(originalRoots).toHaveLength(1);
+  expect(originalRoots[0]).toMatchObject({ phase: 'open' });
+  expect(originalSteps).toHaveLength(1);
+  expect(originalSteps[0]).toMatchObject({
+    execution_id: ref.execution.executionId,
+    step_id: ref.stepId,
+    state: 'intent',
+  });
+  expect(originalDesired).toHaveLength(1);
+  expect(originalDesired[0]).toMatchObject({ object_id: request.objectId, want: 'run' });
+  expect(outboxRows()).toEqual([]);
+
   const beforeRepeat = imageAdmissionRows(f.db);
   const repeated = observeImageAdmission();
-  const repeat = f.dispatch.objectExchange.runImageObject(request);
-  await expect(repeat).rejects.toMatchObject({
-    name: 'NanoHostObjectExchangeError',
-    status: 409,
-    code: 'recovery_required',
-  });
-  const outcome = await repeated();
-  expect(outcome).toMatchObject({
+  await f.dispatch.objectExchange.admitImageObject(request);
+  const repeatOutcome = await repeated();
+  expect(repeatOutcome).toMatchObject({
     disposition: 'exact-replay',
     productWritten: false,
     auditWritten: false,
     replyNotRetained: false,
   });
-  expect(JSON.parse(outcome.result!)).toMatchObject({
+  expect(JSON.parse(repeatOutcome.result!)).toMatchObject({
     admission: 'replay',
-    stepState: 'unknown',
+    stepState: 'intent',
     invocationJson: expect.any(String),
   });
   expect(imageAdmissionRows(f.db)).toStrictEqual(beforeRepeat);
   expect(roots()).toStrictEqual(originalRoots);
   expect(steps()).toStrictEqual(originalSteps);
+  expect(desiredRows()).toStrictEqual(originalDesired);
+  expect(outboxRows()).toEqual([]);
   expect(readSettlement(f.db, settlement.requestId)).toBeNull();
-  expect(originalRoots).toHaveLength(1);
-  expect(originalRoots[0]).toMatchObject({ phase: 'closing' });
-  const exclusion = (originalRoots[0] as { exclusion_refs_json: string }).exclusion_refs_json;
-  expect(JSON.parse(exclusion).length).toBeGreaterThan(0);
-  await f.reopen();
-  expect(roots()).toStrictEqual(originalRoots);
-  expect(steps()).toStrictEqual(originalSteps);
-  // Fail the last local step after the native receipt and consumption intent were attempted.
-  f.db.sqlite.exec(`CREATE TRIGGER reject_late_image_consumption
+
+  // Fail the exact terminal acquisition write after the late Host result reaches its owner.
+  f.db.sqlite.exec(`CREATE TRIGGER reject_late_image_outcome
     BEFORE UPDATE ON control_execution_steps
-    WHEN json_extract(NEW.control_json, '$.kind') = 'consume-receipt'
-    BEGIN SELECT RAISE(ABORT, 'injected late image consumption failure'); END`);
+    WHEN NEW.execution_id = '${ref.execution.executionId}'
+      AND NEW.step_id = '${ref.stepId}'
+      AND NEW.state = 'completed'
+    BEGIN SELECT RAISE(ABORT, 'injected late image outcome failure'); END`);
   f.db.sqlite.pragma('query_only = ON');
-  const syncResult = () =>
-    f.sync([
-      {
-        id: request.objectId,
-        kind: 'image',
-        phase: 'succeeded',
-        attempt: 1,
-        result: { digest: imageDigest },
-      },
-    ]);
+  const beforeFault = {
+    roots: roots(),
+    steps: steps(),
+    desired: desiredRows(),
+    outbox: outboxRows(),
+  };
+  const successStatus = {
+    id: request.objectId,
+    kind: 'image',
+    phase: 'succeeded',
+    attempt: 1,
+    result: { digest: imageDigest },
+  };
+  const syncResult = () => f.sync([successStatus]);
   await expect(syncResult()).rejects.toMatchObject({
-    code: 'recovery_required',
-    status: 503,
-    message: 'Worker image settlement persistence is deferred.',
+    name: 'NanoHostClassifiedWriteError',
+    message: 'NanoHost storage write outcome is unknown (unclassified-driver-error).',
+    outcome: {
+      outcomeClass: 'unknown',
+      reason: 'unclassified-driver-error',
+      productWritten: false,
+      auditWritten: false,
+      driverCode: 'SQLITE_CONSTRAINT_TRIGGER',
+      stages: [{ disposition: 'proved-not-committed' }],
+    },
   });
   expect(readSettlement(f.db, settlement.requestId)).toBeNull();
-  expect(roots()).toStrictEqual(originalRoots);
-  expect(steps()).toStrictEqual(originalSteps);
+  expect({
+    roots: roots(),
+    steps: steps(),
+    desired: desiredRows(),
+    outbox: outboxRows(),
+  }).toStrictEqual(beforeFault);
   await f.reopen();
   expect(readSettlement(f.db, settlement.requestId)).toBeNull();
-  expect(roots()).toStrictEqual(originalRoots);
-  expect(steps()).toStrictEqual(originalSteps);
-  f.db.sqlite.exec('DROP TRIGGER reject_late_image_consumption');
+  expect({
+    roots: roots(),
+    steps: steps(),
+    desired: desiredRows(),
+    outbox: outboxRows(),
+  }).toStrictEqual(beforeFault);
+
+  f.db.sqlite.exec('DROP TRIGGER reject_late_image_outcome');
   f.db.sqlite.pragma('query_only = ON');
   const heldLateReceipt = f.holdNextNativeReceipt();
   const lateResult = syncResult();
@@ -969,18 +1001,62 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
     }),
   ]);
   expect(readSettlement(f.db, settlement.requestId)).toStrictEqual(lateSettlement);
-  expect(steps()[0]).toStrictEqual(originalSteps[0]);
-  expect(roots()[0]).toMatchObject({ phase: 'closing', exclusion_refs_json: exclusion });
-  expect(steps()).toHaveLength(2);
-  expect(steps()[1]).toMatchObject({ state: 'completed' });
+  const heldRoots = roots();
+  const heldSteps = steps();
+  const heldDesired = desiredRows();
+  const heldOutbox = outboxRows();
+  expect(heldRoots).toHaveLength(1);
+  expect(heldRoots[0]).toMatchObject({ phase: 'closed' });
+  expect(heldSteps).toHaveLength(1);
+  expect(heldSteps[0]).toMatchObject({
+    execution_id: ref.execution.executionId,
+    step_id: ref.stepId,
+    state: 'completed',
+  });
+  expect(JSON.parse((heldSteps[0] as { control_json: string }).control_json).outputRefs).toEqual([
+    commandInputHash(lateSettlement),
+  ]);
+  expect(heldDesired).toHaveLength(1);
+  expect(heldDesired[0]).toMatchObject({ object_id: request.objectId, want: 'run' });
+  expect(heldOutbox).toHaveLength(1);
+  expect(heldOutbox[0]).toMatchObject({
+    handoff_kind: 'image-prepared',
+    original_key: request.objectId,
+    result_digest: imageDigest,
+    state: 'pending',
+  });
   expect(lateAck.completed()).toBe(false);
   releaseCommit();
-  await lateResult;
-  const lateRoots = roots();
-  const lateSteps = steps();
-  await syncResult();
+  const lateReply = await lateResult;
+  expect(lateReply.objects).toContainEqual(
+    expect.objectContaining({ id: request.objectId, kind: 'image', want: 'run' })
+  );
+  expect(desiredRows()).toHaveLength(1);
+  expect(desiredRows()[0]).toMatchObject({ object_id: request.objectId, want: 'forget' });
+  expect(outboxRows()).toMatchObject([
+    {
+      handoff_kind: 'image-prepared',
+      original_key: request.objectId,
+      result_digest: imageDigest,
+      state: 'completed',
+    },
+  ]);
+  const forgetReply = await syncResult();
+  expect(forgetReply.objects).toContainEqual(
+    expect.objectContaining({ id: request.objectId, kind: 'image', want: 'forget' })
+  );
+  const finalRows = {
+    roots: roots(),
+    steps: steps(),
+    desired: desiredRows(),
+    outbox: outboxRows(),
+  };
   await f.reopen();
   expect(readSettlement(f.db, settlement.requestId)).toStrictEqual(lateSettlement);
-  expect(roots()).toStrictEqual(lateRoots);
-  expect(steps()).toStrictEqual(lateSteps);
+  expect({
+    roots: roots(),
+    steps: steps(),
+    desired: desiredRows(),
+    outbox: outboxRows(),
+  }).toStrictEqual(finalRows);
 });
