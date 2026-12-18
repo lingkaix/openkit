@@ -34,6 +34,7 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
   type AdmittedNanoHostTransportStorage,
+  type TargetPublicationBarrierController,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
@@ -582,7 +583,9 @@ export function createRealBackedModeledNanoHostExchange(
       readyKeyByTarget.set(resolvedTarget, desiredReadyKey);
     }
     if (!shared) {
-      const barrier = readyStorage.v2?.publicationBarrier ?? readyStorage.publicationBarrier;
+      const barrier = (readyStorage.v2?.publicationBarrier ?? readyStorage.publicationBarrier) as
+        | TargetPublicationBarrierController
+        | undefined;
       barrier?.registerActiveConnection?.({
         targetId: resolvedTarget,
         identityId: activeIdentityId,

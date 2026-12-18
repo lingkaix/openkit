@@ -30,7 +30,10 @@ import {
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
 import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
-import { resolvePublicNativeEnvironment } from '../runtime/native-environment.js';
+import {
+  readImageEnvironment,
+  resolvePublicNativeEnvironment,
+} from '../runtime/native-environment.js';
 import * as schedulerDispatch from '../runtime/scheduler-dispatch-loop.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
@@ -824,15 +827,20 @@ describe('Worker environment App composition', () => {
         const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
         const actualReload = runtimeConfigManager.reload.bind(runtimeConfigManager);
         const nativeAtReload: ReturnType<typeof resolvePublicNativeEnvironment>[] = [];
-        const reload = vi.spyOn(runtimeConfigManager, 'reload').mockImplementation((input) => {
-          nativeAtReload.push(
-            resolvePublicNativeEnvironment(
+        const reload = vi
+          .spyOn(runtimeConfigManager, 'reload')
+          .mockImplementation(async (input) => {
+            const reloadManifest = AuthoredAgentConfigSchema.parse(
+              parse(readFileSync(agentPath, 'utf8'))
+            );
+            const { defaults: reloadDefaults } = await readImageEnvironment(
               coreDb,
-              AuthoredAgentConfigSchema.parse(parse(readFileSync(agentPath, 'utf8')))
-            )
-          );
-          return actualReload(input);
-        });
+              reloadManifest,
+              'defaults'
+            );
+            nativeAtReload.push(resolvePublicNativeEnvironment(reloadManifest, reloadDefaults));
+            return actualReload(input);
+          });
         // The injected peer is a connected ready target of the admitted NanoHost owner.
         const nanoHostStorage = await openTestNativeImagePeer(coreDb);
         const app = createApp({
@@ -941,17 +949,16 @@ describe('Worker environment App composition', () => {
         ]);
 
         if (alreadyPinned) {
-          expect(() =>
-            resolvePublicNativeEnvironment(
+          await expect(
+            readImageEnvironment(
               coreDb,
-              AuthoredAgentConfigSchema.parse(parse(initialAgentContent))
+              AuthoredAgentConfigSchema.parse(parse(initialAgentContent)),
+              'defaults'
             )
-          ).toThrow(
-            expect.objectContaining({
-              code: 'worker_environment_preparation_required',
-              status: 409,
-            })
-          );
+          ).rejects.toMatchObject({
+            code: 'worker_environment_preparation_required',
+            status: 409,
+          });
         }
         const prepareRequestId = '11111111-1111-4111-8111-111111111111';
         const logicalPreparation = {
@@ -1223,12 +1230,13 @@ describe('Worker environment App composition', () => {
         } else {
           expect(activatedAgentContent).not.toBe(initialAgentContent);
         }
-        expect(
-          resolvePublicNativeEnvironment(
-            coreDb,
-            AuthoredAgentConfigSchema.parse(parse(activatedAgentContent))
-          )
-        ).toEqual({
+        const activatedManifest = AuthoredAgentConfigSchema.parse(parse(activatedAgentContent));
+        const { defaults: activatedDefaults } = await readImageEnvironment(
+          coreDb,
+          activatedManifest,
+          'defaults'
+        );
+        expect(resolvePublicNativeEnvironment(activatedManifest, activatedDefaults)).toEqual({
           imageDigest: IMAGE_DIGEST,
           defaultsDigest,
           values,

@@ -125,6 +125,20 @@ export async function openPreparationHost(
   // The caller carries this across reopen. Core's sent row is not the Host's memory.
   let sentRevision = retained.sentRevision;
   let seq = 0;
+  /** Inventory of every object Core sent, overlaid with the caller's fresh statuses. */
+  const fullInventory = async (fresh: readonly HostObjectStatus[]) => {
+    const byId = new Map<string, HostObjectStatus>();
+    for (const object of (await objectsExchange.readDesiredSet(target.targetId)).objects) {
+      const stored = await objectsExchange.readDesiredObject(target.targetId, object.id);
+      if (!stored || stored.contactLevel === 0) continue;
+      byId.set(
+        object.id,
+        stored.lastStatus ?? { id: object.id, kind: object.kind, phase: 'queued', waitsFor: [] }
+      );
+    }
+    for (const status of fresh) byId.set(status.id, status);
+    return [...byId.values()];
+  };
   return {
     dispatch,
     nativeStorage,
@@ -149,7 +163,7 @@ export async function openPreparationHost(
             seq: ++seq,
             appliedRevision: sentRevision,
             health: { status: 'healthy', ownerReviewLagMs: 0 },
-            objects,
+            objects: await fullInventory(objects),
           })
         )
       );
@@ -170,7 +184,7 @@ export async function openPreparationHost(
               (await objectsExchange.readDesiredSet(target.targetId)).revision
             ),
             health: { status: 'healthy', ownerReviewLagMs: 0 },
-            objects: [status],
+            objects: await fullInventory([status]),
           })
         )
       );
