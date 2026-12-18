@@ -576,19 +576,25 @@ function preparedIdentityOf(meta: CallerSettlementMeta, objectId: string) {
   return { operation: op.data, ...parsed.data };
 }
 
-function targetBindingOf(ready: DesiredAuthoritativeReadyContext): {
-  readonly authority: string;
-  readonly binding: string;
-} {
-  return {
-    authority: `image-acquire-target/v1:${commandInputHash({
-      targetId: ready.targetId,
-      identityId: ready.identityId,
-      deploymentId: ready.deploymentId,
-      physicalEpoch: ready.physicalEpoch,
-    })}`,
-    binding: `nanohost-target/v1:${ready.deploymentId}:${ready.targetId}:${ready.connectionGeneration}:${ready.physicalEpoch}`,
-  };
+function targetAuthorityOf(ready: DesiredAuthoritativeReadyContext): string {
+  return `image-acquire-target/v1:${commandInputHash({
+    targetId: ready.targetId,
+    identityId: ready.identityId,
+    deploymentId: ready.deploymentId,
+    physicalEpoch: ready.physicalEpoch,
+  })}`;
+}
+
+/**
+ * The binding keeps the original connection generation. A transport reattach on the same live
+ * Epoch keeps the accepted effect, so any original generation up to the current one qualifies.
+ */
+function bindingOnReadyEpoch(binding: string, ready: DesiredAuthoritativeReadyContext): boolean {
+  const prefix = `nanohost-target/v1:${ready.deploymentId}:${ready.targetId}:`;
+  const suffix = `:${ready.physicalEpoch}`;
+  if (!binding.startsWith(prefix) || !binding.endsWith(suffix)) return false;
+  const generation = binding.slice(prefix.length, binding.length - suffix.length);
+  return /^[1-9]\d*$/.test(generation) && Number(generation) <= ready.connectionGeneration;
 }
 
 function resolveImageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObjectFacts {
@@ -694,14 +700,15 @@ function resolveImageFacts(db: CoreDb, query: DesiredFactQuery): DesiredObjectFa
         `Open Core image.acquire step for ${object.id} needs the authoritative Ready target authority.`
       );
     }
-    const expected = targetBindingOf(ready);
+    const binding = step.carriage.bindingRef;
     if (
-      !step.control.authorityRefs.includes(expected.authority) ||
-      !step.control.authorityRefs.includes(expected.binding) ||
-      step.carriage.bindingRef !== expected.binding
+      !step.control.authorityRefs.includes(targetAuthorityOf(ready)) ||
+      binding === null ||
+      !step.control.authorityRefs.includes(binding) ||
+      !bindingOnReadyEpoch(binding, ready)
     ) {
       throw factRefusal(
-        `Core execution step (${found.executionId}/${found.stepId}) authorityRefs disagree with current authoritative Ready target/epoch/generation (${expected.binding}).`
+        `Core execution step (${found.executionId}/${found.stepId}) authorityRefs disagree with current authoritative Ready target/epoch/generation (${ready.deploymentId}:${ready.targetId}:${ready.connectionGeneration}:${ready.physicalEpoch}).`
       );
     }
   } else if (query.mode === 'admit' && object.want === 'run') {
