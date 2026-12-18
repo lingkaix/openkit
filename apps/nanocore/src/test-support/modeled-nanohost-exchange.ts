@@ -2,12 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import {
   type HostDesiredSet,
   type HostObjectStatus,
   type HostSandboxObjectSpec,
   HostSandboxObjectSpecSchema,
 } from '@openkit/worker-protocol';
+import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
+} from '../runtime/execution-attempt-records.js';
 import {
   createNanoHostObjectExchange,
   type HostImageObjectRequest,
@@ -21,6 +27,7 @@ import {
 } from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
@@ -30,6 +37,9 @@ import {
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { ensureLocalUser } from './local-user.js';
+import { createTestStore } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const MODELED_RECEIPT_STORE_ID = 'b'.repeat(64);
 const DEFAULT_MODELED_PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -264,6 +274,58 @@ export interface RealBackedModeledExchangeConfig {
  * the real exchange, invokes the fixture effect handler, and posts Host status snapshots back
  * through `realExchange.exchange` strictly as provided by the fixture.
  */
+/**
+ * Seeds the durable scheduler lineage a Sandbox admission resolves against. A modeled
+ * Turn reaches the object exchange only after the scheduler admitted it, so the modeled
+ * Core carries the same open attempt the real dispatch would carry.
+ */
+async function seedModeledSandboxLineage(
+  coreDb: CoreDb,
+  spec: {
+    readonly attemptId: string;
+    readonly sandboxBindingRef: string;
+    readonly packageSnapshotId: string;
+  }
+) {
+  const existing = coreDb.sqlite
+    .prepare('SELECT attempt_id AS id FROM scheduler_execution_attempts WHERE attempt_id = ?')
+    .get(spec.attemptId);
+  if (existing) return;
+  const store = createTestStore({ dataRoot: coreDb.dataRoot });
+  const ownerUserId = ensureLocalUser(coreDb);
+  const { id: workspaceId } = await store.createWorkspace('Modeled lineage');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Modeled lineage');
+  const admission = createSchedulerAdmissionEntry(coreDb, {
+    workspaceId,
+    threadId,
+    turnId: allocateEntityId('tu'),
+    queueEntryId: `queue-modeled-${spec.attemptId}`,
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: `in_modeled_${spec.attemptId}`,
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+    entry: admission,
+    attemptId: spec.attemptId,
+    preparationInput: {},
+  });
+  bindSchedulerExecutionAttemptSession(coreDb, {
+    attemptId,
+    launchId: allocateEntityId('launch'),
+  });
+  finalizeSchedulerExecutionAttemptInput(coreDb, {
+    attemptId,
+    inputRef: spec.packageSnapshotId,
+    bindingRef: spec.sandboxBindingRef,
+  });
+}
+
 export function createRealBackedModeledNanoHostExchange(
   config: RealBackedModeledExchangeConfig
 ): NanoHostObjectExchange {
@@ -750,6 +812,7 @@ export function createRealBackedModeledNanoHostExchange(
         setSessionEpoch(request.spec.originPhysicalEpoch, true);
         await ensureStorage(request.targetId);
       }
+      if (coreDb) await seedModeledSandboxLineage(coreDb, request.spec);
       return realExchange.admitSandboxObject(request);
     },
     async readSandboxObjectStatus(incarnationId, targetId) {
@@ -773,6 +836,7 @@ export function createRealBackedModeledNanoHostExchange(
           if (!(await realExchange.readDesiredObject(targetId, parsedSpec.data.incarnationId))) {
             setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
             await ensureStorage(request.targetId);
+            if (coreDb) await seedModeledSandboxLineage(coreDb, parsedSpec.data);
             await realExchange.admitSandboxObject({
               spec: parsedSpec.data,
               ...(request.targetId ? { targetId: request.targetId } : {}),
@@ -787,6 +851,7 @@ export function createRealBackedModeledNanoHostExchange(
       if (parsedSpec.success) {
         setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
         await ensureStorage(request.targetId);
+        if (coreDb) await seedModeledSandboxLineage(coreDb, parsedSpec.data);
         const admitted = await realExchange.admitSandboxObject({
           spec: parsedSpec.data,
           ...(request.targetId ? { targetId: request.targetId } : {}),

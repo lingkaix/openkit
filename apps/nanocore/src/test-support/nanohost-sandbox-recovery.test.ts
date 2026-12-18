@@ -18,7 +18,11 @@ type EffectOverride = (
 
 const PHYSICAL_EPOCH = 'hepoch_00000000-0000-7000-8000-000000000000';
 const PACKAGE_SNAPSHOT_ID = 'package-snapshot-recovery-test';
-const ATTEMPT_ID = 'attempt-recovery-test';
+const ATTEMPT_ID = 'attempt_00000000-0000-7000-8000-000000000010';
+/** Each Sandbox admission resolves its own open scheduler attempt by id. */
+function attemptIdFor(incarnationId: string) {
+  return `attempt_${incarnationId.slice('sbxi_'.length)}`;
+}
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
 const LAYOUT_DIGEST = `sha256:${'b'.repeat(64)}`;
 const SCOPE_DIGEST = `sha256:${'c'.repeat(64)}`;
@@ -103,7 +107,7 @@ function executionIdentity(incarnationId: string) {
 async function createAndOpenSandbox(exchange: NanoHostObjectExchange, incarnationId: string) {
   await executeTurnSandboxObject(exchange, 'sandbox.create', {
     identity: executionIdentity(incarnationId),
-    attemptId: ATTEMPT_ID,
+    attemptId: attemptIdFor(incarnationId),
     originPhysicalEpoch: PHYSICAL_EPOCH,
     requestId: `create-${incarnationId}`,
     carriage: createCarriage(incarnationId),
@@ -114,7 +118,7 @@ async function createAndOpenSandbox(exchange: NanoHostObjectExchange, incarnatio
   });
   await executeTurnSandboxObject(exchange, 'bridge.open', {
     identity: executionIdentity(incarnationId),
-    attemptId: ATTEMPT_ID,
+    attemptId: attemptIdFor(incarnationId),
     originPhysicalEpoch: PHYSICAL_EPOCH,
     requestId: `open-${incarnationId}`,
     carriage: {},
@@ -128,13 +132,13 @@ function executeCleanup(
 ) {
   return executeTurnSandboxObject(exchange, operation, {
     identity: executionIdentity(incarnationId),
-    attemptId: ATTEMPT_ID,
+    attemptId: attemptIdFor(incarnationId),
     originPhysicalEpoch: PHYSICAL_EPOCH,
     requestId:
       operation === 'sandbox.delete'
         ? deriveNanoHostSandboxDeleteRequestId(
             executionIdentity(incarnationId),
-            ATTEMPT_ID,
+            attemptIdFor(incarnationId),
             incarnationId
           )
         : `original-${operation}-${incarnationId}`,
