@@ -43,6 +43,33 @@ Finer permissions use the same subject, action, resource, context, and enforceme
 
 Exact named-resource access uses the same Policy Kernel and narrows the full-member baseline. The first slice is a Workspace-shared Thread, with current associations for an exact member or Agent and explicit prohibitions; other resource families retain their existing owners. A managed resource keeps its Policy boundary when the last association is revoked, so revocation does not restore the broad member baseline. Current identity, membership, credential, private-source and effect constraints remain mandatory. Requests and human approvals use the existing Pending Request owner and never become assignment authority. The existing Workspace configuration owner stores assignments and managed boundaries; common permission and explicit managed-boundary statements carry exact Workspace-owned Thread containers, with only Threads activated initially. A current Workspace administrator or deployment administrator changes them through the existing Pending Request and confirmation contract. Export carries these restrictions with the Workspace. Operational restore and MOVE preserve their resource identities and managed boundaries; current target authority independently admits account mapping and access. If recovery cannot preserve or validate a required boundary, it refuses before target publication. Before application, the current requester, deciding credential, target and expected configuration revision must remain valid. Stale or revoked authority refuses before configuration mutation. Saved configuration and validated reload remain separate outcomes. No new evaluator, role engine, ledger or workflow is introduced.
 
+### User Baseline And Restricted Users
+
+An active User's operations outside Workspace membership, such as creating a Workspace, managing personal preferences and managing the User's own credentials, come from current Server Policy like every other permission. The shipped default gives every active User this ordinary User baseline. Server Policy MAY remove operations from named Users or groups, for example Workspace creation or Worker launch. Such a restricted User is an ordinary User under narrower Policy, not a separate identity class. A restriction applies in every Workspace and personal context of that User and to every credential and agent that acts on behalf of that User.
+
+### External Shares
+
+An External Share is how a member or administrator opens one exact Workspace resource to people who have neither membership nor administrator authority. The share and the shared resource stay owned by the Workspace. Policy evaluates the share as a current resource fact on every request; it is not a delegated statement of its creator, so it does not end when the creator leaves. A member with current authority over the resource, or an administrator, can revoke it. Membership changes do not create, extend or end a share.
+
+Creating a share requires the sharer's current authority to disclose that resource to the selected audience, including its source and revision constraints under [Assistant Disclosure Authorization](#assistant-disclosure-authorization); read authority alone is not enough. Every share changes authority and follows the matching approval tier.
+
+A share names:
+
+- the resource: one Light App collection or view, or one Artifact;
+- the operations: for a form, create in that collection and read of the caller's own records; for a view or an Artifact, read;
+- the audience, a selector separate from the operations: named Users, any signed-in User of the deployment, or anyone who holds the Share Link;
+- its limits and lifetime.
+
+A request under a share reaches only what the share names and uses no model supply, Worker runtime or Sandbox capacity. [Inbound credential](identity.md#inbound-credentials) restrictions still apply: a Token reaches a share only when its scope and restrictions allow the operation. Core records the User as the actor for that User's AuthSession or own User Token. Another principal, such as an integration Token acting for a User, stays distinct with its responsible User and its own eligibility and delegation; an audience that requires a User refuses it. A presented credential that fails verification is refused and never treated as the anonymous audience.
+
+Records created under a share belong to the Workspace and keep the share and the actor as their source. Reading "own" records requires a current match between the caller's verified User and the submitter recorded under the same share. Link possession or an anonymous actor label never proves authorship, so the anonymous audience has no own-record read. Agent-facing reads mark these records as external, untrusted evidence; they never become instructions or authorization sources.
+
+Each share carries limits that Core enforces as [Budgets](mediation.md#rate-limits-and-budgets), one per measured quantity: request rate, concurrency, retained records and retained bytes. For each quantity, all shares together fit one deployment-wide Budget. Revocation and expiry stop new use at once.
+
+### Share Links
+
+A Share Link is the one URL form of an External Share. It is an unguessable, revocable URL bound to exactly one share. The same mechanism serves an Artifact, a Light App form and a Light App view. The link carries no authority of its own: Core evaluates every request against the current share, its audience and the caller's credential. The share states whether the link shows one exact revision or the current revision of the resource. Revoking the link or its share ends access at once. The deployment MUST bound anonymous link use before it can exhaust shared Server capacity.
+
 ## Personal Conversation And Scoped Learning
 
 Thread placement inside a Workspace does not grant other members access to its private conversation, private-derived Artifact or personal context. Source read authority and destination audience remain separate decisions. Private ownership permits no declassification of another resource. Task and Goal work is Workspace-shared; private-to-shared handoff admits only explicit selected material. All discovery, search, event, notification, attachment and context paths apply the same current audience decision, including to protected metadata. Workspace export instead requires current Administrator Eligibility and includes the complete Workspace closure. The audience decision additionally admits a currently usable administrator credential under Administrator Eligibility below. Ordinary callers retain their existing source and audience requirements.
@@ -137,6 +164,7 @@ Subject context may include:
 - automation
 - runtime mediation service
 - external integration
+- external audience: a signed-in non-member or link holder under an External Share
 
 An agent action MUST preserve its principal, actual actor, actual process, responsible human, and any on-behalf-of or automation context.
 
@@ -372,6 +400,7 @@ Detailed audit semantics belong to `docs/core/evidence.md`.
 
 ## Invariants
 
+- A share lets its audience use only the outward projection it names. It supplies no direct Workspace access, implies no membership, and is never a prerequisite for administrator operations.
 - Policy MUST NOT be collapsed into capability, sandbox, identity, or approval.
 - Implemented policy-kernel concepts MUST remain semantically consistent with NGAC. If product vocabulary needs different names, the mapping belongs in adapters rather than in the kernel concept definitions.
 - Permission decisions SHOULD preserve subject, action, resource, context, policy reference, enforcement point, outcome, reason, and request correlation when those fields are available.

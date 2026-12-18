@@ -59,6 +59,8 @@ An `AuthSession` may carry a non-secret derived-authority Token reference when a
 
 `ActorRef` is the stable, non-secret identity summary attached to shared history and governed actions. It is a closed tagged union: a human actor carries `kind=user` and its stable `id`, and that same ID is the responsible user by definition; an `agent`, `automation`, `integration`, or `system` actor additionally carries nullable `responsibleUserId`. This avoids duplicating a human identifier in two fields and keeps the complete invariant representable in the canonical protocol schema and its generated representations. Credential kind, credential ID, channel, display name, and email are request or audit projections rather than part of the stable actor reference.
 
+A new account is created by an administrator or through an invitation to register. An invitation to register admits account creation only; it neither requires nor grants Workspace membership. Open self-registration is a deployment option and is off by default. Every new account receives the ordinary [User baseline](policy.md#user-baseline-and-restricted-users).
+
 These are conceptual record families, not a complete field list.
 
 ### Inbound Credentials
@@ -67,7 +69,7 @@ Every inbound credential MUST select exactly one principal and MUST NOT add auth
 
 All inbound credential kinds MUST appear in one management list and surface for their supported issuance, listing, rotation, revocation and expiry operations, over their existing stores. This includes the User's own AuthSessions and run credentials. Durable credential secrets MUST remain opaque, hashed and verified online. Sandbox credentials MUST stay short-lived, run-bound and in memory; ending the run revokes them. Existing User Tokens retain their principal binding.
 
-Outbound secrets remain in [Vault](vault.md). Channel participants map through the verified sender identity and receive no Token. External-person principals have no default grant. The [Security](security.md) charter coordinates these rules.
+Outbound secrets remain in [Vault](vault.md). Channel participants map through the verified sender identity and receive no Token. External-person principals have no default grant. A request with no applicable membership-derived or administrator authority uses a Workspace resource only through an [External Share](policy.md#external-shares); the existing intersection checks still apply, and the credential still selects the principal and its attribution. The [Security](security.md) charter coordinates these rules.
 
 The [Control Kernel](storage.md#server-storage-owners) owns account-backed sign-in and current Token revocation. Those operations MUST remain available when the communication or backend owner is unavailable. [Communication](communication.md#common-channel-contract) proves the current binding for a channel effect and the disclosure when the effect requires one. A valid kernel ledger does not establish restored binding currentness.
 
@@ -170,7 +172,7 @@ The canonical owner must also have active membership. Ownership is stored once a
 ## Invariants
 
 - Identity records MUST NOT be treated as permission decisions.
-- Workspace content access MUST come from current permission evaluation of active membership or a currently usable administrator credential under the administrator eligibility rule in `docs/core/policy.md`. Filesystem presence, a user-owned link, an invitation, or an administrator Token that is neither the administrator's current Web session nor a presented administrator bearer supplies no authority. Private conversation ownership stays with the original owner for attribution and does not exclude that credential.
+- Workspace content access MUST come from current permission evaluation of active membership or a currently usable administrator credential under the administrator eligibility rule in `docs/core/policy.md`. Filesystem presence, a user-owned link, an invitation, or an administrator Token that is neither the administrator's current Web session nor a presented administrator bearer supplies no authority. Private conversation ownership stays with the original owner for attribution and does not exclude that credential. A member or administrator MAY share one exact resource outward through an [External Share](policy.md#external-shares); the outside audience acts only under that share, gains no membership, and the resource stays owned by its Workspace.
 - Deployment recovery authority MAY change ownership or membership through an explicit audited recovery operation. The administrator eligibility rule is owned by the Policy Model. When the operation recovers a resource another user deleted, it records the administrator as the actor and that recovered resource returns to its original owner. An explicit access-recovery operation may still add or transfer membership to the administrator, and that operation records the administrator as the actor.
 - Workspace owner transfer MUST preserve workspace identity and history.
 - Workspace-scoped human, agent, automation, and integration actions MUST preserve an `ActorRef` when attribution is required to explain who or what caused them.

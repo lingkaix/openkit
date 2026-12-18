@@ -94,6 +94,8 @@ Local data and external effects are different transaction domains. After an exte
 
 The initial Workspace membership baseline is owned by [Policy](policy.md): an active member is eligible for the full Workspace operation set, including its Light Apps. No per-app role hierarchy or collection/field ACL is required. This is an authorization baseline, not a claim that every credential, internal role, or external account has every capability.
 
+A Light App form or view reaches people without membership or administrator authority only through an [External Share](policy.md#external-shares).
+
 Current identity, membership, credential restrictions, Policy, Vault, disclosure, and required human decisions continue to govern each effect. Future finer rules use the same subject/action/resource/context seam; they should not require redesigning the Kernel or its clients. Sensitive and consequential operations MUST preserve attributable evidence under [Evidence](evidence.md#audit), including the actor, target, relevant schema or implementation revision, request lineage, and outcome or explicit uncertainty, without recording secrets or creating a second audit authority.
 
 ## Observable Conformance
@@ -106,6 +108,7 @@ These are normative requirements for a conforming implementation, not claims tha
 - A failed migration or interrupted local transaction exposes either committed valid state or the prior state; backup and restore demonstrate exact data recovery for the supported contract.
 - Copying an app preserves schema meaning and data relationships while establishing new app identity and no inherited external authority.
 - Publishing shared executable presentation resources applies the existing effect-proportional preview/confirmation and Policy rules; an already admitted exact render does not invent another approval lifecycle.
+- A shared feedback form accepts reports without membership from any User signed in on the Web and from any MCP client presenting that User's own Token whose scope and restrictions allow the submission. Through either surface, that User reads only that User's own reports.
 - A selected Plugin operation runs only its admitted version through the owning capability or runtime; Skill text, MCP metadata, and widget declarations cannot grant execution rights.
 - A widget over existing non-Kernel data works independently; saved views reopen without model regeneration or action replay and display missing or stale sources explicitly.
 - Two active Workspace members receive the same membership-derived operation eligibility; removed members and unrelated users do not. Credential, Policy, and human-decision restrictions still apply, and sensitive effects retain attributable evidence.

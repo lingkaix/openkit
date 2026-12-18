@@ -171,7 +171,7 @@ Agent-private task graphs should stay private unless Core needs to schedule, ret
 
 ## Personal Workspace
 
-Each User receives a default personal Workspace. It is an ordinary Workspace with Task, Goal, Artifact, Sandbox, repository, and data-source capability under their existing owners. It cannot add members. User Memory belongs to the User independently of that Workspace.
+As a convenience, the system creates a personal Workspace for a User who may create Workspaces. Core does not require one: a deployment may turn this default off, and a User restricted from Workspace creation gets none. A personal Workspace is an ordinary Workspace with Task, Goal, Artifact, Sandbox, repository, and data-source capability under their existing owners. It cannot add members. User Memory belongs to the User independently of that Workspace.
 
 Exact kinds, provisioning, migration, and client selection belong to implementation-facing contracts.
 
@@ -412,7 +412,7 @@ Product surfaces must not expose raw adapter internals, process handles, provide
 
 ## Artifacts And Deliverables
 
-Product surfaces present an Artifact as a durable user-visible output that can be inspected, reused, exported, or referenced later. Artifact is an output role, not the universal identity for every editable material, source, external record, or piece of feedback.
+Product surfaces present an Artifact as a durable user-visible output that can be inspected, reused, exported, or referenced later. Artifact is an output role, not the universal identity for every editable material, source, external record, or piece of feedback. An Artifact reaches people without membership or administrator authority only through an [External Share](policy.md#external-shares).
 
 When work creates or changes an Artifact, that mutation must be represented in ordered Item history and remain traceable to its Workspace, Thread, Turn, and Item lineage. Artifact indexes, read models, and byte stores must not become a competing work log.
 

@@ -157,7 +157,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 | Sandbox, sandbox scope, shared Sandbox, isolation level, isolation area, sandbox summary, backend containment | `sandbox.md` |
 | AgentManifest, AgentProfile, AgentCatalog, AgentCatalogEntry, catalog readiness, setup materialization, Agent Environment Package | `agent-supply.md` |
 | User, WorkspaceMember, AuthSession, Token, Invitation, AutomationIdentity, IntegrationIdentity, ActorRef | `identity.md` |
-| Policy, Subject, Action, Resource, Context, PermissionDecision, policy statements and administration, delegated goal domain, approval gates, disclosure authorization, AssistantReadScope, OutputAudience | `policy.md` |
+| Policy, Subject, Action, Resource, Context, PermissionDecision, policy statements and administration, delegated goal domain, approval gates, disclosure authorization, AssistantReadScope, OutputAudience, User baseline, restricted User, External Share, Share Link | `policy.md` |
 | SecurityFinding, ResponseClass, ResponseLevel, AdvisoryFeed, ComponentInventory | `security.md` |
 | Operation, mediation point, enforcement point, Capability Mediation Boundary, CapabilityCall, gateway projection, gateway routing, Logical Model, Model Route, Provider Profile, transformer pipeline, capability traffic, rate limits, Budget | `mediation.md` |
 | SecretVault, VaultReference, VaultGrant, VaultInjection, VaultInjectionPlan, VaultInjectionReceipt, VaultUse, future VaultAudit | `vault.md` |
