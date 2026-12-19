@@ -3654,6 +3654,38 @@ describe('Catalog', () => {
     );
   });
 
+  it('shows the replacement instruction for retained stdio and keeps its rules read-only', async () => {
+    const digest = `sha256:${'a'.repeat(64)}`;
+    const inactive = { reason: 'stdio-inactive', instruction: 'Create a new HTTP entry.' };
+    const get = vi.fn().mockResolvedValue({
+      revision: 3,
+      candidates: [],
+      skills: [],
+      plugins: [],
+      mcp: [
+        {
+          availability: 'available',
+          allowedTools: ['echo'],
+          bindingRevision: 2,
+          currentVersionDigest: digest,
+          displayName: 'Echo',
+          enabled: false,
+          id: 'echo',
+          schemaPolicy: 'tracking',
+          timeoutMs: 60_000,
+          transportKind: 'stdio',
+          inactive,
+          versions: [{ createdAt: TIMESTAMP_NEW, digest, transportKind: 'stdio', inactive }],
+        },
+      ],
+    });
+    renderApp('/catalog', makeClient({ operations: { 'catalog.read': get } }));
+    expect(await screen.findByText(inactive.instruction)).toBeInTheDocument();
+    expect(screen.getByText('stdio · inactive')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enable' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: 'Echo allowed tools' })).toBeDisabled();
+  });
+
   it('binds MCP version selection to the exact observed current digest', async () => {
     const user = userEvent.setup();
     const currentDigest = `sha256:${'a'.repeat(64)}`;

@@ -460,8 +460,7 @@ describe('Workspace freeze public contract', () => {
   });
 });
 
-// ORACLE-STORE S7 K2: preparation admits only original Worker closeout, while
-// the real MCP capture participant and ordinary publishers share the same exclusion.
+// ORACLE-STORE S7 K2 permits only the original Worker closeout during preparation.
 describe('ORACLE S7 preparation cut and unknown exclusion', () => {
   it('drains admitted Worker closeout before the cut while refusing ordinary mutations', async () => {
     const root = mkdtempSync(join(tmpdir(), 'oracle-s7-publishers-'));

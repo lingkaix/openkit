@@ -200,6 +200,9 @@ export function SharedMcpScreen() {
                           ? 'enabled for selection'
                           : 'inactive'}
                     </p>
+                    {entry.inactive ? (
+                      <p className="text-xs text-fg-muted">{entry.inactive.instruction}</p>
+                    ) : null}
                   </div>
                   <Button
                     size="sm"
@@ -463,10 +466,26 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
       <h3 className="text-sm font-bold text-fg">Immutable versions</h3>
       {data.versions.map((version) => (
         <ListRow key={version.digest} className="flex-wrap">
-          <p className="min-w-0 flex-1 break-all text-xs text-fg-muted">
-            {version.digest} · {version.createdAt}
-            {version.digest === entry.currentVersionDigest ? ' · current' : ''}
-          </p>
+          <div className="min-w-0 flex-1 break-all text-xs text-fg-muted">
+            <p>
+              {version.digest} · {version.createdAt}
+              {version.digest === entry.currentVersionDigest ? ' · current' : ''}
+            </p>
+            {version.declaration.kind === 'stdio' ? (
+              <dl>
+                <dt>Retained stdio command</dt>
+                <dd className="whitespace-pre-wrap">
+                  <code>{redactSecretShapedText(version.declaration.command)}</code>
+                </dd>
+                <dt>Arguments</dt>
+                <dd>
+                  <code>
+                    {JSON.stringify(version.declaration.args.map(redactSecretShapedText))}
+                  </code>
+                </dd>
+              </dl>
+            ) : null}
+          </div>
           <Button
             size="sm"
             isDisabled={

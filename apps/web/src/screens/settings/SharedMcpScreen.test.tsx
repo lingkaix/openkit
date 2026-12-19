@@ -23,7 +23,7 @@ const entry = {
   transportKind: 'http',
 };
 /** Supply exact administrative read models without a Workspace or secret transport. */
-function setup() {
+function setup(server = entry) {
   const operations = {
     'administration.mcp-discovery-preview': vi.fn().mockResolvedValue({
       mcpId: entry.id,
@@ -32,7 +32,7 @@ function setup() {
       serverVersion: null,
       tools: [{ name: 'read', description: 'Observed tool metadata.', inputSchema: {} }],
     }),
-    'administration.server-mcp-list': vi.fn().mockResolvedValue({ entries: [entry], revision: 7 }),
+    'administration.server-mcp-list': vi.fn().mockResolvedValue({ entries: [server], revision: 7 }),
     'administration.server-mcp-read': vi.fn().mockResolvedValue({
       entry,
       revision: 7,
@@ -80,6 +80,45 @@ describe('Shared MCP administration', () => {
       nav: 'settings-admin',
     });
     expect(SURFACE_ELEMENTS['shared-mcp']).toBeTruthy();
+  });
+  it('shows retained stdio arguments and the replacement instruction without offering execution', async () => {
+    const retained = {
+      ...entry,
+      transportKind: 'stdio',
+      inactive: { reason: 'stdio-inactive', instruction: 'Create a new HTTP entry.' },
+    };
+    const operations = setup(retained);
+    operations['administration.server-mcp-read'].mockResolvedValueOnce({
+      entry: retained,
+      revision: 7,
+      credentialBindings: [],
+      pinnedSchemaSnapshotId: null,
+      versions: [
+        {
+          digest,
+          createdAt: '2026-10-16T12:00:00Z',
+          declaration: {
+            kind: 'stdio',
+            command: 'node',
+            args: ['old server.js', '--offline'],
+            cwd: null,
+            environment: {},
+            environmentSlots: {},
+          },
+          packageRootDigest: null,
+        },
+      ],
+    });
+    expect(await screen.findByText(retained.inactive.instruction)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Configure Shared example' }));
+    expect(await screen.findByText('node')).toBeInTheDocument();
+    expect(screen.getByText('["old server.js","--offline"]')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Preview tools once' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Stage version without selecting' })
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enable shared supply' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save binding' })).toBeDisabled();
   });
   it('creates disabled configuration through current Server authority with no Workspace input', async () => {
     const operations = setup();

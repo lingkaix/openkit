@@ -594,6 +594,9 @@ export function CatalogScreen() {
                       <p className="text-xs text-fg-muted">
                         {`${server.transportKind ?? 'unconfigured'} · ${server.enabled ? 'enabled' : 'inactive'}`}
                       </p>
+                      {server.inactive ? (
+                        <p className="text-xs text-fg-muted">{server.inactive.instruction}</p>
+                      ) : null}
                     </div>
                     <Button
                       size="sm"
