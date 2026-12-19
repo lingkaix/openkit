@@ -391,6 +391,9 @@ class ResidentRuntime {
           this.integration.registerSessionLoopback(body.launchId, {
             capabilityCredential: body.capabilityLoopbackCredential,
             inferenceCredential: body.inferenceLoopbackCredential,
+            ...(adapter.inferenceRequestKindHeader
+              ? { inferenceRequestKindHeader: adapter.inferenceRequestKindHeader }
+              : {}),
             ...(adapter.inferenceRuntimeHintMapping
               ? { inferenceRuntimeHintMapping: adapter.inferenceRuntimeHintMapping }
               : {}),
@@ -697,6 +700,9 @@ class ResidentRuntime {
       return runResidentTurn({
         ...(this.clock ? { clock: this.clock } : {}),
         adapterId: this.adapterId as string,
+        createInputConsumptionObserver:
+          this.adapters[this.adapterId!]?.createInputConsumptionObserver,
+        leaseId: body.leaseId,
         credentialValues: session.credentialValues,
         registerCredentialValues: (values) => {
           if (

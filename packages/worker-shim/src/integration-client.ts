@@ -117,12 +117,18 @@ interface BoundTurnRoutes {
   readonly inferenceToken: string;
   readonly helper?: CredentialHelperTurnBinding;
   actions?: ReturnType<typeof openActionClient>;
+  readonly observeInput?: (
+    path: string,
+    request: Record<string, unknown>,
+    kind?: string
+  ) => Promise<void>;
 }
 
 /** One AgentSession's session loopback credentials and its current Turn binding. */
 interface LoopbackSession {
   readonly capabilityCredential: string;
   readonly inferenceCredential: string;
+  readonly inferenceRequestKindHeader?: string;
   /** Mapping owned by the adapter bound at session registration. */
   readonly inferenceRuntimeHintMapping?: WorkerInferenceRuntimeHintMapping;
   /** In-flight native requests attributed to the bound Turn. */
@@ -383,6 +389,7 @@ export class SandboxIntegrationClient {
     credentials: {
       readonly capabilityCredential: string;
       readonly inferenceCredential: string;
+      readonly inferenceRequestKindHeader?: string;
       readonly inferenceRuntimeHintMapping?: WorkerInferenceRuntimeHintMapping;
     }
   ): void {
@@ -409,6 +416,9 @@ export class SandboxIntegrationClient {
     this.loopbackSessions.set(launchId, {
       capabilityCredential,
       inferenceCredential,
+      ...(credentials.inferenceRequestKindHeader
+        ? { inferenceRequestKindHeader: credentials.inferenceRequestKindHeader }
+        : {}),
       ...(credentials.inferenceRuntimeHintMapping
         ? { inferenceRuntimeHintMapping: credentials.inferenceRuntimeHintMapping }
         : {}),
@@ -446,7 +456,8 @@ export class SandboxIntegrationClient {
       readonly inferenceToken: string;
     },
     helper?: CredentialHelperTurnBinding,
-    actionClient?: Parameters<typeof openActionClient>[0]
+    actionClient?: Parameters<typeof openActionClient>[0],
+    observeInput?: BoundTurnRoutes['observeInput']
   ): void | Promise<void> {
     const session = this.loopbackSessions.get(launchId);
     if (!session) {
@@ -485,6 +496,7 @@ export class SandboxIntegrationClient {
       draining: false,
       inferenceToken,
       ...(binding ? { helper: binding } : {}),
+      ...(observeInput ? { observeInput } : {}),
     };
     if (!actionClient) return;
     const turn = session.turn;
@@ -888,7 +900,19 @@ export class SandboxIntegrationClient {
       }
       if (family === 'inference') {
         try {
-          body = await normalizeNativeInference(body, headers, session.inferenceRuntimeHintMapping);
+          const header = session.inferenceRequestKindHeader;
+          const kind = header ? headers[header] : undefined;
+          if (header) delete headers[header];
+          body = await normalizeNativeInference(
+            body,
+            headers,
+            session.inferenceRuntimeHintMapping,
+            async (parsed) => {
+              abort.signal.throwIfAborted();
+              if (turn === session.turn && !turn.draining)
+                await turn.observeInput?.(path, parsed, kind);
+            }
+          );
         } catch (error) {
           sendNativeError(response, error instanceof RangeError ? 413 : 400);
           return;
@@ -1322,7 +1346,8 @@ function waitForHttp2Drain(
 async function normalizeNativeInference(
   body: Buffer,
   headers: Record<string, string>,
-  mapping: WorkerInferenceRuntimeHintMapping | undefined
+  mapping: WorkerInferenceRuntimeHintMapping | undefined,
+  observe: (request: Record<string, unknown>) => Promise<void>
 ): Promise<Buffer> {
   let request: Record<string, unknown>;
   try {
@@ -1356,7 +1381,10 @@ async function normalizeNativeInference(
   }
   const suppliedCarriage = Object.hasOwn(request, 'openkit_runtime_hint');
   delete request.openkit_runtime_hint;
-  if (!mapping && !suppliedCarriage) return body;
+  if (!mapping && !suppliedCarriage) {
+    await observe(request);
+    return body;
+  }
   if (mapping) {
     const hint = mapping.map(new Headers(headers), request);
     for (const name of mapping.headers) delete headers[name];
@@ -1369,5 +1397,6 @@ async function normalizeNativeInference(
   }
   delete headers['content-length'];
   delete headers['content-encoding'];
+  await observe(request);
   return normalized;
 }

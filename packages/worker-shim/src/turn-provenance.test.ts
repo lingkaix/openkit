@@ -1,19 +1,7 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, rmSync } from 'node:fs';
 import { workerTurnCapturePaths } from '@openkit/worker-protocol';
-import { describe, expect, it, vi } from 'vitest';
-import type { WorkerResidentTurnInput } from './adapter-registry.js';
-import type { SandboxIntegrationClient } from './integration-client.js';
-import { runResidentTurn } from './turn.js';
-
-const lineage = {
-  launchId: 'launch_00000000-0000-7903-b6e3-9c24a9a663ee',
-  packageSnapshotId: 'pkg_provenance',
-  threadId: 'th_00000000-0000-71c6-9c44-9f6b3fa169f2',
-  turnId: 'tu_00000000-0000-757c-9567-a7db75693c37',
-  workspaceId: 'ws_00000000-0000-78cf-93c8-cdd8251ab364',
-};
+import { describe, expect, it } from 'vitest';
+import { residentTurnFixture as fixture, lineage } from './test-support/resident-turn.js';
 
 /** Supplies the exact Core projection without launching a native process. */
 function declaration(threadId = lineage.threadId, adapterId = 'codex', turnId = lineage.turnId) {
@@ -24,104 +12,6 @@ function declaration(threadId = lineage.threadId, adapterId = 'codex', turnId = 
     nativeOriginIndexPath: paths.nativeOriginIndexPath,
     maxStreamCount: 64,
     maxTotalBytes: 256 * 1024 * 1024,
-  };
-}
-
-/** Runs the real pre-launch parser and terminal publisher against an inert resident. */
-function fixture(provenance: unknown, adapterId = 'codex') {
-  const root = mkdtempSync(join(tmpdir(), 'worker-turn-provenance-'));
-  const packagePath = join(root, 'package.json');
-  writeFileSync(
-    packagePath,
-    JSON.stringify({
-      control: {
-        adapter: { kind: 'openkit-worker-shim', targetRuntime: adapterId },
-        mode: 'sandbox-integration',
-        bindings: {
-          capabilities: {
-            pathPrefix: '/capabilities/',
-            tokenRef: 'runtime://openkit/capability-token',
-          },
-          inference: { pathPrefix: '/inference/', tokenRef: 'runtime://openkit/inference-token' },
-          workerControl: {
-            pathPrefix: '/worker-control/',
-            tokenRef: 'runtime://openkit/worker-control-token',
-          },
-        },
-        transcript: { runtimeProvenance: provenance },
-      },
-      llm: {
-        mode: 'gateway',
-        preferredLogicalModelId: 'model',
-        routes: [
-          {
-            id: 'route',
-            model: 'model',
-            providerInstanceId: 'provider',
-            credentialVisibility: 'placeholder',
-            endpoint: { kind: 'openai-compatible', upstream: { kind: 'nanocore-gateway' } },
-          },
-        ],
-      },
-      observability: { captureCoverage: { scope: 'server', value: 'off' } },
-      runtime: { command: { argv: ['openkit-worker-shim'], workingDirectory: root } },
-      extensions: { openkit: { turnInput: 'Inspect the admitted capture.' } },
-      scope: { ...lineage, requestId: 'request_provenance' },
-    })
-  );
-  const startTurn = vi.fn(async (_input: WorkerResidentTurnInput) => ({
-    interrupt: async () => undefined,
-    settled: Promise.resolve({
-      assistantText: null,
-      status: 'completed' as const,
-      stopReason: 'completed',
-    }),
-  }));
-  const sessionDir = join(root, 'capture');
-  return {
-    root,
-    sessionDir,
-    startTurn,
-    run: () =>
-      runResidentTurn({
-        adapterId,
-        lineage,
-        packagePath,
-        sessionDir,
-        turnDirectory: join(root, 'turn'),
-        credentialValues: [],
-        environment: {},
-        nativeEnvironment: null,
-        runtimeEnvironmentNames: new Set(),
-        signal: new AbortController().signal,
-        tokens: {
-          capabilityToken: 'capability-value',
-          controlToken: 'control-value',
-          inferenceToken: 'inference-value',
-        },
-        onStarted() {},
-        onTurnBarrier() {},
-        integration: {
-          ready: Promise.resolve(),
-          bindTurnRouteTokens() {},
-          clearTurnRouteTokens() {},
-          async drainTurn() {
-            return 0;
-          },
-        } as unknown as SandboxIntegrationClient,
-        fetch: async () => ({
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify({ accepted: true, diagnostics: [], schemaVersion: 2 }),
-        }),
-        resident: {
-          startTurn,
-          exited: new Promise<void>(() => undefined),
-          childState: () => 'running',
-          close: async () => undefined,
-          nativeHandle: async () => ({ state: 'pending' }),
-        },
-      }),
   };
 }
 

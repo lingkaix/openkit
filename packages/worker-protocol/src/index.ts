@@ -16,6 +16,7 @@ export * from './native-environment.js';
 export * from './release-adapter-kinds.js';
 
 import { z } from 'zod';
+import { HarnessSha256HexSchema } from './harness-control.js';
 
 /**
  * Worker protocol schema version accepted by the first canonical contract.
@@ -572,6 +573,7 @@ export type WorkerObservationContentChunkData = z.infer<
  */
 export const WorkerCanonicalEventTypeSchema = z.enum([
   'worker.ready',
+  'input.consumed',
   'worker.heartbeat',
   'item.created',
   'item.delta',
@@ -587,6 +589,7 @@ export const WorkerCanonicalEventTypeSchema = z.enum([
 /** Canonical non-terminal event types accepted through ordinary live append. */
 export const WorkerCanonicalNonTerminalEventTypeSchema = z.enum([
   'worker.ready',
+  'input.consumed',
   'worker.heartbeat',
   'item.created',
   'item.delta',
@@ -627,11 +630,18 @@ export const WorkerCanonicalTerminalEventDataEmissionSchema = z
   .strict();
 
 /** Canonical worker event payload discriminated between ordinary and terminal records. */
+/** The receiver reports only the unique submission and the digest of the input it observed. */
+const consumedInput = z.strictObject({
+  submissionId: HarnessSha256HexSchema,
+  inputDigest: HarnessSha256HexSchema,
+});
+
 const WorkerCanonicalEventSchema = z
   .discriminatedUnion('type', [
     z
       .object({
         type: WorkerCanonicalNonTerminalEventTypeSchema.exclude([
+          'input.consumed',
           'observation.recorded',
           'observation.content.chunk',
         ]),
@@ -656,6 +666,7 @@ const WorkerCanonicalEventSchema = z
         data: WorkerCanonicalTerminalEventDataEmissionSchema,
       })
       .strict(),
+    z.strictObject({ type: z.literal('input.consumed'), data: consumedInput }),
   ])
   .superRefine(validateWorkerCanonicalEvent);
 
@@ -750,6 +761,12 @@ const WorkerCanonicalEventReaderSchema = z
       .safeExtend({
         requiredFeatures: z.never().optional(),
         data: WorkerCanonicalTerminalEventDataReaderSchema,
+      })
+      .strip(),
+    WorkerCanonicalEventSchema.options[4]
+      .safeExtend({
+        requiredFeatures: z.never().optional(),
+        data: consumedInput.safeExtend({ requiredFeatures: z.never().optional() }).strip(),
       })
       .strip(),
   ])

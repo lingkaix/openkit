@@ -25,6 +25,7 @@ import type {
   WorkerAdapterResult,
   WorkerAdapterRuntimeProvenance,
   WorkerNativeEvidence,
+  WorkerResidentAdapter,
   WorkerResidentSession,
   WorkerResidentTurn,
 } from './adapter-registry.js';
@@ -85,6 +86,10 @@ export interface ResidentTurnRouteTokens {
 export interface ResidentTurnOptions {
   /** Adapter fixed by the owning Harness. */
   readonly adapterId: string;
+  /** Processing evidence reader selected by the owning Harness. */
+  readonly createInputConsumptionObserver?: WorkerResidentAdapter['createInputConsumptionObserver'];
+  /** Original execution attempt carried by the authenticated Harness start. */
+  readonly leaseId?: string;
   /** Session-static native holder selected from the original admitted current version 1 package. */
   readonly hostManagedLogin?: boolean;
   /** Exact session credential values excluded from diagnostics, output, and publication. */
@@ -411,6 +416,8 @@ async function runResidentTurnImplementation(
     ownedTurnDirectory = await createOwnedDirectory({ exactPath: options.turnDirectory });
     progress.stage = 'integration_ready';
     await options.integration.ready;
+    const { createInputConsumptionObserver } = options;
+    let observeInput: ReturnType<NonNullable<typeof createInputConsumptionObserver>>;
     await options.integration.bindTurnRouteTokens(
       options.lineage.launchId,
       options.tokens,
@@ -429,7 +436,10 @@ async function runResidentTurnImplementation(
         skillSupply,
         mcpServerIds.length ? packageManifest.supply?.mcpServers : undefined,
         options.signal
-      )
+      ),
+      async (path, request, kind) => {
+        if (!interrupted && !nativeSettled) await observeInput?.(path, request, kind);
+      }
     );
     const clock = options.clock ?? SYSTEM_WORKER_CLOCK;
     const controlOptions = {
@@ -502,6 +512,13 @@ async function runResidentTurnImplementation(
 
     progress.stage = 'native_spawn';
     options.beforeNativeInput?.(turnInput);
+    if (options.leaseId && createInputConsumptionObserver)
+      observeInput = createInputConsumptionObserver(
+        options.adapterId,
+        options.leaseId,
+        turnInput,
+        (event) => writer.writeAndAppendEvent(event)
+      );
     // A returned handle transfers cleanup ownership, even when native intake is unproved.
     const startedTurn = await options.resident.startTurn({
       signal: AbortSignal.any([options.signal, controlAbortController.signal]),

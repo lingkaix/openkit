@@ -2,6 +2,8 @@
  * AgentSession-private OpenCode plugin. The source contains no credential, model, or URL.
  * At request time it reads those values from the sibling `loopback` directory.
  */
+export const OPENCODE_REQUEST_KIND = 'x-openkit-opencode-request-kind';
+
 export const OPENCODE_PLUGIN_SOURCE = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -43,6 +45,7 @@ export default {
     // The native SDK adds stored provider credentials after model.request.
     // Replace its final HTTP header with this binding's current relay bearer.
     await ctx.session.hook('http.request', async (evt) => {
+      evt.request.headers.set('${OPENCODE_REQUEST_KIND}', evt.kind === 'primary' ? 'primary' : 'other');
       evt.request.headers.set('authorization', 'Bearer ' + read('inference-bearer'));
     });
     if (ctx.permission && typeof ctx.permission.hook === 'function') {

@@ -1,7 +1,9 @@
 import type { ReasoningEffort } from '@openkit/protocol';
 import type { ReleaseAdapterKind, WorkerLineage } from '@openkit/worker-protocol';
 import { codexResidentAdapter } from './adapters/codex.js';
+import { createInputConsumptionObserver } from './adapters/input-consumption.js';
 import { opencodeAdapter } from './adapters/opencode.js';
+import { OPENCODE_REQUEST_KIND } from './adapters/opencode-plugin.js';
 import { piResidentAdapter } from './adapters/pi.js';
 import type { LifecycleDeadline } from './lifecycle-deadline.js';
 import type { NativeOpenControl } from './native-open-control.js';
@@ -295,6 +297,10 @@ export type WorkerStopDeclaration =
 
 /** Worker-side adapter for one resident native runtime. */
 export interface WorkerResidentAdapter {
+  /** Verifies the original submission against the active native inference request. */
+  readonly createInputConsumptionObserver?: typeof createInputConsumptionObserver;
+  /** Native request classifier consumed locally before forwarding inference. */
+  readonly inferenceRequestKindHeader?: string;
   /** Qualified stop scope. Legacy Harness injections may omit the declaration. */
   readonly stop?: WorkerStopDeclaration;
   /** Pinned native inference mapping, bound once at session registration. */
@@ -321,9 +327,14 @@ export interface WorkerResidentAdapter {
 export const WORKER_ADAPTERS: Readonly<
   Record<string, WorkerResidentAdapter & { readonly stop: WorkerStopDeclaration }>
 > = {
-  codex: { ...codexResidentAdapter, stop: { kind: 'best-effort' } },
-  opencode: { ...opencodeAdapter, stop: { kind: 'best-effort' } },
-  pi: { ...piResidentAdapter, stop: { kind: 'best-effort' } },
+  codex: { ...codexResidentAdapter, createInputConsumptionObserver, stop: { kind: 'best-effort' } },
+  opencode: {
+    ...opencodeAdapter,
+    createInputConsumptionObserver,
+    inferenceRequestKindHeader: OPENCODE_REQUEST_KIND,
+    stop: { kind: 'best-effort' },
+  },
+  pi: { ...piResidentAdapter, createInputConsumptionObserver, stop: { kind: 'best-effort' } },
 } satisfies Record<
   ReleaseAdapterKind,
   WorkerResidentAdapter & { readonly stop: WorkerStopDeclaration }
