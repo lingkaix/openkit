@@ -9,7 +9,6 @@ import {
   ListRow,
   Page,
   PageHeader,
-  Picker,
   Skeleton,
   StatusLight,
   TextField,
@@ -37,7 +36,7 @@ import { WorkspaceMcpRules } from './WorkspaceMcpRules';
 /**
  * Workspace Skill, MCP, and Agent Plugin catalog (product workflow, not an API console).
  *
- * Live reads use `operations['catalog.read']`. Skill import accepts an explicitly chosen ecosystem source, a SKILL.md file, or a Skill folder of regular files. Browser File API uploads cannot preserve executable flags or empty directories. Source imports remain inactive until the user selects a version. Owners can pin, select, and review candidates. Fresh create/import fields stay empty and show examples only as native placeholders. MCP create stays inactive until enabled; stdio enablement remains a deployment-admin authority on the server. Plugin import takes a package directory. Writes stay disabled while disconnected.
+ * Live reads use `operations['catalog.read']`. Skill import accepts an explicitly chosen ecosystem source, a SKILL.md file, or a Skill folder of regular files. Browser File API uploads cannot preserve executable flags or empty directories. Source imports remain inactive until the user selects a version. Owners can pin, select, and review candidates. Fresh create/import fields stay empty and show examples only as native placeholders. MCP create stays inactive until enabled. Plugin import takes a package directory. Writes stay disabled while disconnected.
  */
 export function CatalogScreen() {
   const workspaceId = useCurrentWorkspaceId();
@@ -63,8 +62,6 @@ export function CatalogScreen() {
   const [candidateSummary, setCandidateSummary] = useState('');
   const [mcpId, setMcpId] = useState('');
   const [mcpName, setMcpName] = useState('');
-  const [mcpKind, setMcpKind] = useState('stdio');
-  const [mcpCommand, setMcpCommand] = useState('');
   const [mcpEndpoint, setMcpEndpoint] = useState('');
   const [mcpTools, setMcpTools] = useState('');
   const skillFile = useRef<HTMLInputElement>(null);
@@ -587,10 +584,7 @@ export function CatalogScreen() {
 
           <Card>
             <h2 className="text-sm font-bold text-fg">MCP servers</h2>
-            <p className="text-xs text-fg-muted">
-              New configurations start inactive. Enabling a local stdio server requires
-              deployment-admin authority.
-            </p>
+            <p className="text-xs text-fg-muted">New configurations start inactive.</p>
             {summary?.mcp.length ? (
               summary.mcp.map((server) => (
                 <div key={`${workspaceId}:${server.id}`} className="flex flex-col gap-2">
@@ -603,7 +597,7 @@ export function CatalogScreen() {
                     </div>
                     <Button
                       size="sm"
-                      isDisabled={writeBlocked || updateBinding.isPending}
+                      isDisabled={!!server.inactive || writeBlocked || updateBinding.isPending}
                       onPress={() => {
                         if (!workspaceId) return;
                         updateBinding.mutate({
@@ -626,6 +620,7 @@ export function CatalogScreen() {
                     revision={revision}
                     server={server}
                     blocked={
+                      !!server.inactive ||
                       writeBlocked ||
                       catalog.isError ||
                       updateBinding.isPending ||
@@ -642,6 +637,8 @@ export function CatalogScreen() {
                       size="sm"
                       isDisabled={
                         writeBlocked ||
+                        !!server.inactive ||
+                        !!version.inactive ||
                         selectMcp.isPending ||
                         version.digest === server.currentVersionDigest
                       }
@@ -685,32 +682,13 @@ export function CatalogScreen() {
                 placeholder="Echo"
                 isDisabled={writeBlocked}
               />
-              <Picker
-                label="Transport"
-                selectedKey={mcpKind}
-                onSelectionChange={(key) => setMcpKind(String(key))}
-                items={[
-                  { id: 'stdio', label: 'Local stdio' },
-                  { id: 'http', label: 'HTTP' },
-                ]}
+              <TextField
+                label="Endpoint"
+                value={mcpEndpoint}
+                onChange={setMcpEndpoint}
+                placeholder="https://example.invalid/mcp"
                 isDisabled={writeBlocked}
               />
-              {mcpKind === 'stdio' ? (
-                <TextField
-                  label="Command"
-                  value={mcpCommand}
-                  onChange={setMcpCommand}
-                  isDisabled={writeBlocked}
-                />
-              ) : (
-                <TextField
-                  label="Endpoint"
-                  value={mcpEndpoint}
-                  onChange={setMcpEndpoint}
-                  placeholder="https://example.invalid/mcp"
-                  isDisabled={writeBlocked}
-                />
-              )}
               <TextField
                 label="Allowed tools"
                 value={mcpTools}
@@ -727,7 +705,7 @@ export function CatalogScreen() {
                   !mcpId.trim() ||
                   !mcpName.trim() ||
                   !mcpTools.trim() ||
-                  (mcpKind === 'stdio' ? !mcpCommand.trim() : !mcpEndpoint.trim())
+                  !mcpEndpoint.trim()
                 }
                 onPress={() => {
                   if (!workspaceId) return;
@@ -738,10 +716,7 @@ export function CatalogScreen() {
                         .split(',')
                         .map((tool) => tool.trim())
                         .filter(Boolean),
-                      declaration:
-                        mcpKind === 'stdio'
-                          ? { args: [], command: mcpCommand.trim(), kind: 'stdio' }
-                          : { endpoint: mcpEndpoint.trim(), kind: 'http' },
+                      declaration: { endpoint: mcpEndpoint.trim(), kind: 'http' },
                       displayName: mcpName.trim(),
                       expectedRevision: revision,
                       id: mcpId.trim(),

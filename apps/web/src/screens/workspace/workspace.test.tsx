@@ -3470,7 +3470,6 @@ describe('Catalog', () => {
     expect(mcpId).toHaveAttribute('placeholder', 'echo');
     expect(mcpName).toHaveValue('');
     expect(mcpName).toHaveAttribute('placeholder', 'Echo');
-    expect(screen.getByRole('textbox', { name: 'Command' })).toHaveValue('');
     const mcpTools = screen.getByRole('textbox', { name: 'Allowed tools' });
     expect(mcpTools).toHaveValue('');
     expect(mcpTools).toHaveAttribute('placeholder', 'echo');
@@ -3478,7 +3477,6 @@ describe('Catalog', () => {
     await user.click(screen.getByRole('button', { name: 'Add inactive configuration' }));
     expect(createMcpConfig).not.toHaveBeenCalled();
 
-    await selectListedOption(user, document.body, 'Transport', 'HTTP');
     const mcpEndpoint = screen.getByRole('textbox', { name: 'Endpoint' });
     expect(mcpEndpoint).toHaveValue('');
     expect(mcpEndpoint).toHaveAttribute('placeholder', 'https://example.invalid/mcp');
@@ -3677,10 +3675,10 @@ describe('Catalog', () => {
           id: 'echo',
           schemaPolicy: 'tracking',
           timeoutMs: 60_000,
-          transportKind: 'stdio',
+          transportKind: 'http',
           versions: [
-            { createdAt: TIMESTAMP_NEW, digest: currentDigest, transportKind: 'stdio' },
-            { createdAt: TIMESTAMP_NEW, digest: nextDigest, transportKind: 'stdio' },
+            { createdAt: TIMESTAMP_NEW, digest: currentDigest, transportKind: 'http' },
+            { createdAt: TIMESTAMP_NEW, digest: nextDigest, transportKind: 'http' },
           ],
         },
       ],
@@ -4042,8 +4040,8 @@ describe('Catalog', () => {
           id: 'echo',
           schemaPolicy: 'tracking',
           timeoutMs: 60_000,
-          transportKind: 'stdio',
-          versions: [{ createdAt: TIMESTAMP_NEW, digest, transportKind: 'stdio' }],
+          transportKind: 'http',
+          versions: [{ createdAt: TIMESTAMP_NEW, digest, transportKind: 'http' }],
         },
       ],
       plugins: [],
