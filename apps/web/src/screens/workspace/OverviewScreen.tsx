@@ -4,7 +4,6 @@ import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
 import {
-  Button,
   Card,
   CountBadge,
   EmptyState,
@@ -19,14 +18,12 @@ import {
   StatusLight,
   type StatusTone,
 } from '../../primitives';
-import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
-import { plainApprovalEffect } from '../chat/approval-effect';
 import {
   presentConversationNavigation,
   threadPath,
   threadRouteState,
   type useConversationNavigation,
-  useThreadDashboard,
+  type useThreadDashboard,
   useThreadDashboards,
 } from '../chat/data';
 import { useThreadAudience } from '../chat/timeline/audience';
@@ -35,14 +32,8 @@ import { fillCopy, timelineCopy } from '../chat/timeline/copy';
 import { isDeniedRead } from '../chat/timeline/degraded';
 import {
   type AttentionRow,
-  attentionDecisionErrorMessage,
-  canDecideInline,
   completionLabel,
-  inlineAttentionActionLabel,
-  isStaleAttentionDecision,
-  openHrefForRow,
   sortByWaitingTime,
-  useDecideAttention,
   useMemberWorkspaces,
   useWorkspaceOverviewReads,
   useWorkspaces,
@@ -87,7 +78,6 @@ export function OverviewScreen() {
   const workspaces = useMemberWorkspaces();
   // The decision mutation and this page stay mounted while member Workspaces arrive
   // or leave. The observers live beside the page; the queue is derived while rendering.
-  const decide = useDecideAttention();
   const { failed: disconnected } = useConnection();
   const memberWorkspaces = workspaces ?? [];
   const observed = useWorkspaceOverviewReads(memberWorkspaces);
@@ -105,7 +95,6 @@ export function OverviewScreen() {
       discoveryPending={(workspaces === null && !workspaceDiscovery.isError) || waitingForObservers}
       discoveryError={workspaceDiscovery.isError}
       retryDiscovery={() => void workspaceDiscovery.refetch()}
-      decide={decide}
       disconnected={disconnected}
     />
   );
@@ -174,7 +163,6 @@ function OverviewBody({
   discoveryPending,
   discoveryError,
   retryDiscovery,
-  decide,
   disconnected,
 }: {
   workspaces: readonly WorkspaceRecord[];
@@ -182,7 +170,6 @@ function OverviewBody({
   discoveryPending: boolean;
   discoveryError: boolean;
   retryDiscovery: () => void;
-  decide: ReturnType<typeof useDecideAttention>;
   disconnected: boolean;
 }) {
   const severalWorkspaces = workspaces.length > 1;
@@ -191,9 +178,6 @@ function OverviewBody({
     !discoveryError &&
     !workspaces.some((workspace) => workspace.kind !== 'personal');
   const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
-  const attentionReadByWorkspace = new Map(
-    reads.map((read) => [read.workspace.id, read.attention] as const)
-  );
   const attentionRows = sortByWaitingTime(reads.flatMap((read) => read.attention.data ?? []));
   const conversations = reads
     .flatMap((read) => read.navigation.data ?? [])
@@ -311,27 +295,6 @@ function OverviewBody({
   const showAttentionSkeleton =
     attentionLoading && attentionRows.length === 0 && extraNeedsYou.length === 0;
 
-  const decisionWorkspaceId = decide.variables?.row.workspaceId ?? null;
-  const decisionRead = reads.find((read) => read.workspace.id === decisionWorkspaceId);
-  const currentDecision = Boolean(
-    decisionWorkspaceId && workspaces.some((workspace) => workspace.id === decisionWorkspaceId)
-  );
-  const accessDenied =
-    decide.error instanceof ApiCallError && decide.error.code === 'workspace_access_denied';
-
-  const retryDecision = () => {
-    if (!currentDecision) return;
-    if (isStaleAttentionDecision(decide.error)) {
-      decide.reset();
-      void decisionRead?.attention.refetch();
-      void decisionRead?.navigation.refetch();
-      return;
-    }
-    if (decide.variables) {
-      decide.mutate(decide.variables);
-    }
-  };
-
   return (
     <Page>
       <PageHeader
@@ -355,13 +318,6 @@ function OverviewBody({
 
       <section className="flex flex-col gap-2">
         <p className="text-xs text-fg-muted">Longest waiting first</p>
-
-        {currentDecision && decide.isError ? (
-          <InlineAlert
-            message={attentionDecisionErrorMessage(decide.error)}
-            onRetry={disconnected || accessDenied ? undefined : retryDecision}
-          />
-        ) : null}
 
         {discoveryError ? (
           <InlineAlert message="Couldn't load workspaces." onRetry={retryDiscovery} />
@@ -400,14 +356,6 @@ function OverviewBody({
                     row.threadId ?? ('threadId' in row.source ? (row.source.threadId ?? '') : '')
                   ) ?? null
                 }
-                disabled={Boolean(
-                  disconnected ||
-                    (currentDecision &&
-                      (decide.isPending ||
-                        (decide.isError && decide.variables?.row.id === row.id))) ||
-                    attentionReadByWorkspace.get(row.workspaceId)?.isFetching
-                )}
-                onDecide={(action) => decide.mutate({ row, action, requestId: createRequestId() })}
               />
             ))}
             {extraNeedsYou.map((item) => (
@@ -527,49 +475,12 @@ function AttentionListRow({
   workspaceLabel,
   conversation,
   audience,
-  disabled,
-  onDecide,
 }: {
   row: AttentionRow;
   workspaceLabel?: string;
   conversation: ConversationItem | null;
   audience: ReturnType<typeof useThreadAudience>;
-  disabled: boolean;
-  onDecide: (action: AttentionRow['actions'][number]) => void;
 }) {
-  const openHref = openHrefForRow(row);
-  const approval = row.source.type === 'approval' ? row.source : null;
-  const dashboard = useThreadDashboard(
-    approval?.workspaceId ?? null,
-    approval?.threadId ?? '',
-    Boolean(approval)
-  );
-  const request = dashboard.data?.pendingRequests?.find(
-    (candidate) => candidate.requestId === approval?.approvalRequestId
-  );
-  const effect = dashboard.isSuccess && !dashboard.isError ? request?.approvalEffect : undefined;
-  const sourceEffectOversized =
-    effect?.status === 'available' &&
-    (outputExceedsInlineOutputCap(utf8ByteLength(effect.summary)) ||
-      outputExceedsInlineOutputCap(utf8ByteLength(effect.detail)));
-  const plainEffect =
-    effect?.status === 'available' && !sourceEffectOversized ? plainApprovalEffect(effect) : null;
-  const effectOversized = Boolean(
-    sourceEffectOversized ||
-      (plainEffect && outputExceedsInlineOutputCap(utf8ByteLength(plainEffect.detailText)))
-  );
-  const effectAvailable = Boolean(plainEffect && !effectOversized);
-  const decidable = row.actions.filter(
-    (action) =>
-      canDecideInline(row, action) &&
-      (!approval ||
-        (request?.state === 'pending' &&
-          request.canRespond === true &&
-          (action.kind !== 'grant_approval' || effectAvailable)))
-  );
-  const showOpen =
-    openHref &&
-    (decidable.length === 0 || row.actions.some((action) => action.kind === 'open_thread'));
   const activity = conversation?.activity;
   const detail = [
     workspaceLabel,
@@ -592,56 +503,12 @@ function AttentionListRow({
           audience={audience.sourceFor(attentionThread(row).threadId)}
         />
         <p className="mt-0.5 text-xs text-fg-muted">{detail}</p>
-        {approval &&
-          (plainEffect && !effectOversized ? (
-            <section aria-label="Complete exact effect">
-              <p className="overflow-auto whitespace-pre-wrap break-all">
-                {plainEffect.detailText}
-              </p>
-            </section>
-          ) : (
-            <p>
-              Exact effect unavailable; approval disabled
-              {effectOversized
-                ? ': The complete effect is over 1 MB.'
-                : effect?.status === 'unavailable'
-                  ? `: ${effect.reason}`
-                  : ': Complete detail has not been loaded.'}
-            </p>
-          ))}
       </div>
       {conversation ? (
         <StatusLight tone={conversation.state === 'needs-you' ? 'notice' : 'informative'}>
           {statusLabel(conversation.state)}
         </StatusLight>
       ) : null}
-      <div className="flex flex-wrap items-center gap-2">
-        {decidable.map((action) => (
-          <Button
-            key={action.kind}
-            size="sm"
-            variant={
-              action.kind === 'grant_approval' || action.kind === 'accept_review'
-                ? 'accent'
-                : 'secondary'
-            }
-            isDisabled={disabled || action.disabled}
-            onPress={() => onDecide(action)}
-          >
-            {inlineAttentionActionLabel(action)}
-          </Button>
-        ))}
-        {showOpen && openHref ? (
-          <Link
-            to={openHref}
-            state={activity ? threadRouteState(activity) : undefined}
-            aria-label={openLabelFor(openHref, activity)}
-            className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-          >
-            Open
-          </Link>
-        ) : null}
-      </div>
     </ListRow>
   );
 }
