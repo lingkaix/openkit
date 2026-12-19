@@ -183,8 +183,10 @@ function elementFor(surface: Surface) {
  */
 export function AppRoutes() {
   useDocumentTheme();
+  const { pathname, search } = useLocation();
+  const registration = pathname === '/' && new URLSearchParams(search).get('register') === '1';
   return (
-    <AccountBoundary>
+    <AccountBoundary registration={registration}>
       <Routes>
         {import.meta.env.DEV ? (
           <Route path="/__timeline-fixture" element={<TimelineFixtureScreen />} />

@@ -20,6 +20,7 @@ import { useWorkspaceStore } from '../workspace-store';
 import { useMyWorkspaceInvitations } from './data';
 import { InvitationsPanel } from './InvitationsPanel';
 import { MembersScreen } from './MembersScreen';
+import { RegistrationForm } from './RegistrationForm';
 import {
   type AccountMutationRequest,
   accountAdmissionKey,
@@ -72,12 +73,26 @@ function AccountReadFailure({ retry }: { retry: () => void }) {
  *
  * @param children Product routes rendered only after the protected read succeeds.
  */
-export function AccountBoundary({ children }: { children: ReactNode }) {
+export function AccountBoundary({
+  children,
+  registration = false,
+}: {
+  children: ReactNode;
+  registration?: boolean;
+}) {
   const queryClient = useQueryClient();
   const admission = useAccountAdmission();
 
   if (admission.isPending) return <AccountChecking />;
-  if (admission.isError && isUnauthenticated(admission.error)) return <SignInScreen />;
+  if (admission.isError && isUnauthenticated(admission.error)) {
+    return registration ? (
+      <AccountFrame>
+        <RegistrationForm />
+      </AccountFrame>
+    ) : (
+      <SignInScreen />
+    );
+  }
   if (admission.isError) {
     return (
       <AccountReadFailure
