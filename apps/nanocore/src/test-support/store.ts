@@ -11,7 +11,6 @@ import { collectionTableName, quoteIdent } from '../generative-kernel/native.js'
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { openExistingAppDb } from '../storage/app-db.js';
 import { commandRequestKey } from '../storage/command-request-records.js';
-import type { ControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -117,21 +116,8 @@ export function recordTestWorkspaceMember(
   );
 }
 
-const serverWorkReaders = new Set<ControlStoreProductReadHandle>();
-
-/** Follows the current native owner lifetime, including an explicit fixture restart. */
-export function retainTestServerWorkReader(reader: ControlStoreProductReadHandle): () => void {
-  serverWorkReaders.add(reader);
-  return () => {
-    serverWorkReaders.delete(reader);
-    if (reader.sqlite.open) reader.close();
-  };
-}
-
-/** Releases fixture composition readers before the real writer drains its admitted handles. */
+/** Drains the real writer with its admitted handles before fixture restart or disposal. */
 export async function shutdownTestStoreWorker(): Promise<void> {
-  for (const reader of serverWorkReaders) if (reader.sqlite.open) reader.close();
-  serverWorkReaders.clear();
   await shutdownControlStoreWorkerClient();
 }
 
