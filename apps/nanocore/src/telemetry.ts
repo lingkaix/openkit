@@ -486,6 +486,8 @@ export function createHttpTelemetryMiddleware(): MiddlewareHandler {
 /**
  * Starts one Turn's dispatch under its private context and ends the initiation span immediately.
  * Async work keeps the ended parent context without holding a span through effect delivery waits.
+ * Telemetry is diagnostic only: a span startup or completion failure never suppresses or repeats
+ * the dispatch, never replaces its original result, and never masks its thrown error.
  * @param turnId Existing accepted Turn identity, never minted for telemetry.
  * @param dispatch Existing dispatch invocation; its return value and errors are unchanged.
  * @returns The invocation's original result, including its unmodified Promise when asynchronous.
@@ -493,18 +495,54 @@ export function createHttpTelemetryMiddleware(): MiddlewareHandler {
 export function withTurnDispatchTelemetry<T>(turnId: string, dispatch: () => T): T {
   const manager = activeContextManager;
   if (!activeProvider || !manager) return dispatch();
-  const span = activeProvider.getTracer(SERVICE_NAME).startSpan(
-    'worker.turn.dispatch',
-    {
-      attributes: { 'openkit.turn.id': turnId },
-    },
-    manager.active()
-  );
+  let span: Span;
+  let context: Context;
   try {
-    return manager.with(trace.setSpan(manager.active(), span), dispatch);
-  } finally {
-    span.end();
+    span = activeProvider.getTracer(SERVICE_NAME).startSpan(
+      'worker.turn.dispatch',
+      {
+        attributes: { 'openkit.turn.id': turnId },
+      },
+      manager.active()
+    );
+    context = trace.setSpan(manager.active(), span);
+  } catch {
+    // A telemetry startup failure only loses the diagnostic span; dispatch is never suppressed.
+    return dispatch();
   }
+  let outcome:
+    | { readonly kind: 'return'; readonly value: T }
+    | { readonly kind: 'throw'; readonly error: unknown }
+    | undefined;
+  try {
+    manager.with(context, () => {
+      // The invocation settles inside the callback, before any frame exit path can interfere.
+      try {
+        const value = dispatch();
+        outcome = { kind: 'return', value };
+        return value;
+      } catch (error) {
+        outcome = { kind: 'throw', error };
+        throw error;
+      }
+    });
+  } catch {
+    // A frame failure is telemetry damage only. When it follows the invocation, the invocation's
+    // own outcome below still decides; a frame error can never replace the result or mask the
+    // dispatch exception. When it precedes the invocation, dispatch runs once after the frame.
+  } finally {
+    try {
+      span.end();
+    } catch {
+      // A telemetry completion failure can never replace the dispatch result or mask its error.
+    }
+  }
+  if (outcome === undefined) {
+    // The broken frame never reached the invocation; dispatch still runs exactly once.
+    return dispatch();
+  }
+  if (outcome.kind === 'throw') throw outcome.error;
+  return outcome.value;
 }
 
 /** Returns only the current private initiating context, without consulting global instrumentation. */
