@@ -106,7 +106,10 @@ async function fixture(agentId: 'security-review' | 'ordinary-reviewer') {
   });
 
   ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: BASE },
+  });
   const registration = await auth.handler(
     new Request(`${BASE}/api/auth/sign-up/email`, {
       method: 'POST',

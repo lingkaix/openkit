@@ -1658,7 +1658,10 @@ describe('native User reference owner withdrawal', () => {
     async (scenario) => {
       const f = await fixture('empty');
       const localUserId = ensureLocalUser(f.db);
-      const auth = createBetterAuth(f.db, { env: {} });
+      const auth = createBetterAuth(f.db, {
+        openKitConfig: { auth: { signup: { enabled: true } } },
+        env: {},
+      });
       const { user } = await auth.api.signUpEmail({
         body: {
           name: 'Native reference owner',
@@ -1850,7 +1853,10 @@ async function nativeLoginFixture() {
   const { openUserDb, openWorkspaceDb } = await import('./db.js');
   const { applyScopedMigrations } = await import('./migrate.js');
   const localUserId = ensureLocalUser(f.db);
-  const { user } = await createBetterAuth(f.db, { env: {} }).api.signUpEmail({
+  const { user } = await createBetterAuth(f.db, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  }).api.signUpEmail({
     body: {
       name: 'Native Login owner',
       email: `${randomUUID()}@example.invalid`,
@@ -2279,7 +2285,10 @@ async function nativeLoginShareFixture(useAdminBearer = false) {
   const { createVaultUnlockState } = await import('../vault/vault-unlock-state.js');
   const { FsStore } = await import('../lib/store.js');
   ensureLocalUser(f.db);
-  const auth = createBetterAuth(f.db, { env: {} });
+  const auth = createBetterAuth(f.db, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const response = await auth.api.signUpEmail({
     body: {
       name: 'Native share owner',

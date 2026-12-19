@@ -69,7 +69,10 @@ async function fixture(options: { coldUserHome?: boolean } = {}) {
   });
   applyMigrations(coreDb);
   const local: Actor = { kind: 'local', userId: ensureLocalUser(coreDb) };
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const humans = [];
   for (const name of ['Reference owner', 'Other human']) {
     const result = await auth.api.signUpEmail({

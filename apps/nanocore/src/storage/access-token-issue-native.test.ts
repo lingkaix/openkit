@@ -115,7 +115,10 @@ async function fixture(ordinaryMember = false) {
     rmSync(root, { recursive: true, force: true });
   });
   const administratorId = ensureLocalUser(db);
-  const auth = createBetterAuth(db, { env: {} });
+  const auth = createBetterAuth(db, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const sdk = await auth.$context;
   vi.spyOn(sdk.logger, 'error').mockImplementation(() => {});
   vi.spyOn(sdk.logger, 'warn').mockImplementation(() => {});

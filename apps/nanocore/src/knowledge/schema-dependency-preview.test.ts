@@ -47,7 +47,10 @@ it('previews real Workspace dependencies and keeps unreadable or malformed conta
     workspaceIds: [f.workspaceId],
     expiresAt: '2099-01-01T00:00:00.000Z',
   });
-  const auth = createBetterAuth(f.coreDb, { env: { PORT: '3000' } });
+  const auth = createBetterAuth(f.coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { PORT: '3000' },
+  });
   const app = createApp({
     auth,
     mode: 'server',

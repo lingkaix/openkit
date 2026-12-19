@@ -328,3 +328,16 @@ it('keeps signup and origins on strict rejection and applies them independently 
   expect((await f.health(first)).status).toBe(403);
   expect((await f.signup(second)).status).toBe(400);
 });
+
+it('closes open registration for both App and SDK when the opt-in is removed', async () => {
+  const f = await fixture();
+  const retained = f.auth.api;
+  expect((await f.signup(first)).status).toBe(200);
+  await f.publish({ schemaVersion: 1, server: initial.server });
+  const response = await f.signup(first);
+  expect(response.status).toBe(400);
+  expect((await response.json()).code).toBe('EMAIL_PASSWORD_SIGN_UP_DISABLED');
+  await expect(retained.signUpEmail({ body: person() })).rejects.toMatchObject({
+    body: { code: 'EMAIL_PASSWORD_SIGN_UP_DISABLED' },
+  });
+});

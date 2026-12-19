@@ -26,7 +26,10 @@ async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'memory-search-public-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const userIds: string[] = [];
   const credentials: ReturnType<typeof createOpenKitAccessTokenRecord>[] = [];
   const now = '2026-10-17T00:00:00.000Z';

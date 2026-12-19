@@ -3307,7 +3307,10 @@ it.each([false, true])(
 
     // Enrollment uses this fixture's real authentication owner. Generated registration values
     // stay inside this test; no response body, session, cookie or credential is retained or logged.
-    const auth = createBetterAuth(f.coreDb, { env: {} });
+    const auth = createBetterAuth(f.coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+    });
     const authContext = await auth.$context;
     vi.spyOn(authContext.logger, 'error').mockImplementation(() => {});
     vi.spyOn(authContext.logger, 'warn').mockImplementation(() => {});

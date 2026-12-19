@@ -85,7 +85,7 @@ Each owner validates its file and journal. An unavailable service or extension b
 | `server.fileReserveBytes` | Free bytes to keep on the Data Root filesystem. Reload applies the new reserve without releasing outstanding writes. Publication checks the current reserve again. |
 | `server.publicBaseUrl` | Reload changes the public App origin for new requests and links. `BETTER_AUTH_URL` overrides only the authentication URL. |
 | `server.cors.origins` | Reload changes the additional exact browser origins accepted by both the App and authentication service. |
-| `auth.signup.enabled` | Reload changes email/password signup eligibility for new requests. |
+| `auth.signup.enabled` | Open registration is off by default. Set this to true and reload to allow registration. Removing the setting and reloading closes registration again. |
 | `auth.trustedProxyHops` | Reload changes how many proxy hops to trust from the right for sign-in. Zero uses the socket peer. Existing rate limits remain in effect. |
 | `vault.encryptedFile.keyFilePath` | Absolute path to the exact 32-byte `0600` Vault key file. To move it, keep the same key, validate the new path and reload. This does not unlock a locked Vault. |
 | `nanohost` | Optional private NanoHost HTTP/2 identity, bind, rendezvous, credential reference, and two file-backed rotation slots. |

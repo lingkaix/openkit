@@ -122,6 +122,7 @@ export async function fixture(
     return originalExec.call(this, sql);
   });
   const auth = createBetterAuth(db, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
     env: { BETTER_AUTH_URL: baseURL },
     ...options,
   });

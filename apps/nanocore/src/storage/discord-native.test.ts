@@ -132,6 +132,7 @@ async function fixture(
   };
   if (userKind === 'human') {
     const auth = createBetterAuth(coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
       env: { BETTER_AUTH_URL: 'https://auth.example.invalid' },
     });
     const created = await auth.api.signUpEmail({

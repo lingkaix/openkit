@@ -115,11 +115,11 @@ describe('nanocore e2e server boot', () => {
         await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
       ) as { deploymentId: string };
       expect(deploymentId).toMatch(/^dep_[0-9a-f-]{36}$/);
-      const token = await completeServerBootstrap(harness);
+      const cookie = await completeServerBootstrap(harness, 'session-cookie');
       const url = `${harness.baseUrl}/api/app/operations/nanohost.enroll`;
       const request = {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        headers: { cookie, 'content-type': 'application/json' },
         body: JSON.stringify({
           targetSlot: 'A',
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -150,7 +150,7 @@ describe('nanocore e2e server boot', () => {
   it.each(['corrupt', 'missing'] as const)(
     'serves a healthy sibling after restart with a %s Workspace database, without replacing authority',
     async (fault) => {
-      harness = await startNanoCoreHarness({ coreMode: 'server' });
+      harness = await startNanoCoreHarness({ coreMode: 'server', openRegistration: true });
       await completeServerBootstrap(harness);
       const signup = await postJson(`${harness.baseUrl}/api/auth/sign-up/email`, {
         email: 'workspace-owner@example.com',

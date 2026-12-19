@@ -158,7 +158,7 @@ async function fixture(otherUser = false) {
   const auth = createBetterAuth(coreDb, {
     env: { BETTER_AUTH_SECRET: randomUUID() + randomUUID() },
     mode: 'server',
-    openKitConfig: { server: { publicBaseUrl: baseURL } },
+    openKitConfig: { auth: { signup: { enabled: true } }, server: { publicBaseUrl: baseURL } },
   });
   const signIn = await auth.handler(
     new Request(`${baseURL}/api/auth/sign-in/email`, {

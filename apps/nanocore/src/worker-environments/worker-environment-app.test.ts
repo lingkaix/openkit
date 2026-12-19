@@ -104,7 +104,10 @@ function noSessionAuth(): BetterAuthServer {
 
 /** Creates the active canonical human through the ordinary signup owner. */
 async function createCanonicalUser(coreDb: CoreDb): Promise<string> {
-  const { user } = await createBetterAuth(coreDb, { env: {} }).api.signUpEmail({
+  const { user } = await createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  }).api.signUpEmail({
     body: { name: 'Owner', email: randomUUID() + '@example.invalid', password: randomUUID() },
   });
   return user.id;
@@ -1299,7 +1302,10 @@ describe('Worker environment App composition', () => {
 
     try {
       applyMigrations(coreDb);
-      const auth = createBetterAuth(coreDb, { env: {} });
+      const auth = createBetterAuth(coreDb, {
+        openKitConfig: { auth: { signup: { enabled: true } } },
+        env: {},
+      });
       const signup = await auth.api.signUpEmail({
         asResponse: true,
         body: {

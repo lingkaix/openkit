@@ -139,7 +139,10 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
   const storage = await createAttemptAbandonmentStorage(dataRoot);
   let coreDb = storage.coreDb;
   await ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: 'http://localhost:3000' } });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: 'http://localhost:3000' },
+  });
   /** Uses the real HTTP session entry; credentials remain inside this fixture. */
   async function signUp(label: string) {
     const response = await auth.handler(

@@ -40,7 +40,10 @@ async function fixture(contextDefaults = false) {
   onTestFinished(async () => await disposeTestStore(dataRoot, coreDb));
   // Fresh local identity is initialized by its ORIGINAL native owner, never an invented request Actor.
   await ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: BASE },
+  });
   async function signUp(label: string) {
     const email = `${label}-${randomUUID()}@example.test`;
     const response = await auth.handler(

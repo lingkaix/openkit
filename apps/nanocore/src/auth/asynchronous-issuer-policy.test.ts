@@ -34,7 +34,10 @@ it.each(['token'] as const)(
     onTestFinished(() => disposeTestStore(dataRoot, coreDb));
     ensureLocalUser(coreDb);
     const base = 'http://localhost:3000';
-    const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: base } });
+    const auth = createBetterAuth(coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: { BETTER_AUTH_URL: base },
+    });
     const response = await auth.handler(
       new Request(`${base}/api/auth/sign-up/email`, {
         method: 'POST',

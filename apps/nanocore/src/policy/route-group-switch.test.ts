@@ -301,7 +301,10 @@ async function fixture(withReviewerDomain = false) {
     await disposeTestStore(dataRoot, ...workspaces, coreDb);
   });
   ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: BASE },
+  });
   async function human(label: string) {
     const response = await auth.handler(
       new Request(`${BASE}/api/auth/sign-up/email`, {

@@ -26,7 +26,10 @@ async function fixture() {
   const coreDb = createTestCoreDb(dataRoot);
   onTestFinished(() => disposeTestStore(dataRoot, coreDb));
   ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: BASE },
+  });
   async function signUp(label: string) {
     const response = await auth.handler(
       new Request(`${BASE}/api/auth/sign-up/email`, {

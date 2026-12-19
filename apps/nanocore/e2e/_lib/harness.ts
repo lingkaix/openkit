@@ -15,6 +15,7 @@ import {
 import { shutdownControlStoreWorkerClient } from '../../dist/storage/control-store-worker-client.js';
 import { readWorkspaceLifecycleAtRoot } from '../../dist/storage/db.js';
 import { workspaceGenerationPath } from '../../dist/storage/fs-layout.js';
+import { cookieHeader, postJson as postJsonResponse } from './http.js';
 
 /** Identifies the published SQLite file before a stopped-server fixture injects a fault. */
 export function publishedWorkspaceDatabasePath(dataRoot: string, workspaceId: string): string {
@@ -47,6 +48,8 @@ export interface NanoCoreHarnessOptions {
   env?: Record<string, string | undefined>;
   /** Fixed listener port reused across process restart. */
   port?: number;
+  /** Enable public signup only on a fresh fixture that needs additional accounts. */
+  openRegistration?: boolean;
   seedDemoWorkspace?: boolean;
   useSimulator?: boolean;
 }
@@ -193,6 +196,15 @@ export async function startNanoCoreHarness(
     PORT: String(port),
   };
 
+  if (options.openRegistration) {
+    if (!createdDataRoot) throw new Error('Signup fixtures require a new Data Root.');
+    await mkdir(join(dataRoot, 'config'), { recursive: true });
+    await writeFile(
+      join(dataRoot, 'config', 'server.jsonc'),
+      JSON.stringify({ schemaVersion: 1, auth: { signup: { enabled: true } } }),
+      { flag: 'wx' }
+    );
+  }
   if (options.seedDemoWorkspace ?? coreMode === 'local') {
     await seedSharedDemoWorkspaceDataRoot(dataRoot);
     await seedDemoWorkspaceAuthority(dataRoot);
@@ -253,7 +265,10 @@ export async function startNanoCoreHarness(
 }
 
 /** Completes first-admin setup through the public API using this disposable root's operator emission. */
-export async function completeServerBootstrap(harness: NanoCoreHarness): Promise<string> {
+export async function completeServerBootstrap(
+  harness: NanoCoreHarness,
+  credential: 'bearer' | 'session-cookie' = 'bearer'
+): Promise<string> {
   const owner = {
     email: 'bootstrap-owner@example.invalid',
     name: 'Bootstrap Owner',
@@ -292,6 +307,15 @@ export async function completeServerBootstrap(harness: NanoCoreHarness): Promise
   const body: unknown = await response.json();
   if (!body || typeof body !== 'object' || !('token' in body) || typeof body.token !== 'string')
     throw new Error('Public server bootstrap did not return administrator access.');
+  if (credential === 'session-cookie') {
+    const signedIn = await postJsonResponse(`${harness.baseUrl}/api/auth/sign-in/email`, {
+      email: owner.email,
+      password: owner.password,
+    });
+    if (!signedIn.ok) throw new Error('Bootstrap owner sign-in failed.');
+    await signedIn.body?.cancel();
+    return cookieHeader(signedIn);
+  }
   return body.token;
 }
 

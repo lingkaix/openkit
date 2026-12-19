@@ -42,7 +42,11 @@ async function fixture() {
   handles.push(coreDb);
   applyMigrations(coreDb);
   const userId = ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { mode: 'local', env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    mode: 'local',
+    env: {},
+  });
   for (const email of ['first@example.com', 'changed@example.com', 'second@example.com']) {
     await auth.api.signUpEmail({
       body: { name: 'Invitation fixture', email, password: 'synthetic-signup-password' },

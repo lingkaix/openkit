@@ -678,7 +678,11 @@ describe('worker.list operation', () => {
     }
     const ownerApp = createAuthorizedApp(coreDb, store);
     const viewerEmail = ['viewer-workers', 'example.com'].join('@');
-    const viewer = await createBetterAuth(coreDb, { env: {}, mode: 'local' }).api.signUpEmail({
+    const viewer = await createBetterAuth(coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+      mode: 'local',
+    }).api.signUpEmail({
       body: {
         name: 'Viewer',
         email: viewerEmail,

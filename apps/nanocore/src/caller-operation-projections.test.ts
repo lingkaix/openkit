@@ -55,7 +55,14 @@ async function fixture() {
   const store = new FsStore({ dataRoot });
   const auth = createBetterAuth(coreDb);
   const makeApp = (ownerStore = store, mode: 'local' | 'server' = 'server') =>
-    createApp({ auth, coreDb, dataRoot, mode, store: ownerStore });
+    createApp({
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      auth,
+      coreDb,
+      dataRoot,
+      mode,
+      store: ownerStore,
+    });
   const app = makeApp();
   const signup = await app.request('/api/auth/sign-up/email', {
     method: 'POST',
@@ -363,9 +370,9 @@ describe('caller operation projections', () => {
     expect(entry).toBeDefined();
     const cli = await entry.handler({ client }, entry.inputSchema.parse(input));
     const remote = await mcpRead(f, admin.secret, input);
-    const envelope = await remote.json();
-    const mcp = JSON.parse(envelope.result.content[0].text);
-    for (const result of [clientResult, native, cli, mcp]) {
+    expect(remote.status).toBe(403);
+    expect(await remote.text()).not.toContain(admin.secret);
+    for (const result of [clientResult, native, cli]) {
       expect(result).toMatchObject({
         userId: f.userId,
         credential: { kind: 'token', scope: 'server-admin' },

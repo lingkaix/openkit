@@ -539,7 +539,7 @@ Start in server mode:
 BETTER_AUTH_SECRET="replace-with-at-least-32-random-characters" OPENKIT_CORE_MODE=server OPENKIT_DATA_ROOT="$PWD/temp/nanocore-data" pnpm --filter @openkit/nanocore dev
 ```
 
-Create a user:
+After bootstrap, create an account through open registration only if the operator has explicitly enabled `auth.signup.enabled`. By default, open registration is disabled.
 
 ```bash
 curl -i http://127.0.0.1:3000/api/auth/sign-up/email \

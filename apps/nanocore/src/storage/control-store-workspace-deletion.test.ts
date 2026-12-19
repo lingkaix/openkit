@@ -556,7 +556,10 @@ describe('native Core Workspace deletion current administrator credential', () =
       const { isCanonicalUserActive } = await import('../auth/canonical-user-records.js');
       const owner = openCoreDb(f.root);
       try {
-        const auth = createBetterAuth(owner, { env: {} });
+        const auth = createBetterAuth(owner, {
+          openKitConfig: { auth: { signup: { enabled: true } } },
+          env: {},
+        });
         const { user } = await auth.api.signUpEmail({
           body: {
             name: 'Deletion administrator',

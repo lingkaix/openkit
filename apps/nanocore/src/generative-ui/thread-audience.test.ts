@@ -216,6 +216,7 @@ describe('Generative UI Thread audience', () => {
     });
 
     const app = createApp({
+      openKitConfig: { auth: { signup: { enabled: true } } },
       auth: createBetterAuth(coreDb),
       coreDb,
       dataRoot,

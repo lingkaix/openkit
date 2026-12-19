@@ -57,7 +57,10 @@ async function fixture() {
     closeTestCoreDb(coreDb);
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  const auth = createBetterAuth(coreDb, { env: { PORT: '3000' } });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { PORT: '3000' },
+  });
   const response = await auth.handler(
     new Request('http://127.0.0.1:3000/api/auth/sign-up/email', {
       method: 'POST',

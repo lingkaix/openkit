@@ -197,6 +197,7 @@ describe('server auth flow', () => {
       try {
         const store = new FsStore({ dataRoot });
         const app = createApp({
+          openKitConfig: { auth: { signup: { enabled: true } } },
           auth: createBetterAuth(coreDb, {
             onActiveUserSession: (userId) =>
               ensureUserQuickChatWorkspace({ coreDb, store, userId }),
@@ -290,6 +291,7 @@ describe('server auth flow', () => {
       const store = new FsStore({ dataRoot });
       expect(store.listWorkspaces()).toEqual([]);
       const app = createApp({
+        openKitConfig: { auth: { signup: { enabled: true } } },
         auth: createBetterAuth(coreDb, {
           onActiveUserSession: (userId) => ensureUserQuickChatWorkspace({ coreDb, store, userId }),
         }),
@@ -471,6 +473,7 @@ describe('server auth flow', () => {
 
     try {
       const app = createApp({
+        openKitConfig: { auth: { signup: { enabled: true } } },
         auth: createBetterAuth(coreDb),
         coreDb,
         dataRoot,
@@ -589,6 +592,7 @@ describe('server auth flow', () => {
       const manifest = createTestAgentSetup().manifest;
       const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, manifest);
       const app = createApp({
+        openKitConfig: { auth: { signup: { enabled: true } } },
         agentManifests: [manifest],
         auth: createBetterAuth(coreDb),
         coreDb,

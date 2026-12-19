@@ -690,7 +690,10 @@ async function createBoundaryFixture() {
   const store = new FsStore({ dataRoot });
   const workspaceA = await store.createWorkspace('Boundary A Workspace');
   const workspaceB = await store.createWorkspace('Boundary B Workspace secret');
-  const ownerSignup = await createBetterAuth(coreDb, { env: {} }).api.signUpEmail({
+  const ownerSignup = await createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  }).api.signUpEmail({
     body: {
       email: 'boundary-owner@example.invalid',
       name: 'Boundary owner',

@@ -190,6 +190,7 @@ async function server() {
   });
   const admin = await tokenActor(f, owner.token);
   const auth = createBetterAuth(f.db, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
     mode: 'local',
     env: { BETTER_AUTH_URL: 'https://auth.example.invalid' },
   });
@@ -380,6 +381,7 @@ describe('E8 person-invoked report preparation', () => {
     const f = s.f;
     await ensureUserQuickChatWorkspace({ coreDb: f.db, store: f.store, userId: s.admin.userId });
     const auth = createBetterAuth(f.db, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
       mode: 'server',
       env: { BETTER_AUTH_URL: 'http://localhost', BETTER_AUTH_SECRET: randomUUID() },
     });
@@ -513,6 +515,7 @@ describe('E8 person-invoked report preparation', () => {
     const productTurnStart = await import('../runtime/product-turn-start.js');
     const { f, actor, workspaceId, threadId } = await localAlarm();
     const auth = createBetterAuth(f.db, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
       mode: 'local',
       env: { BETTER_AUTH_URL: 'https://auth.example.invalid' },
     });

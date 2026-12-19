@@ -318,7 +318,7 @@ describe('createBetterAuth', () => {
           (await verifyOpenKitAccessTokenRecord(coreDb, consumed.secret, { now })) !== null
         ).toBe(true);
 
-        const permitted = enabled !== false;
+        const permitted = enabled === true;
         const after = await signUp();
         expect(after.status === 200).toBe(permitted);
         if (!permitted) expect(after.status >= 400 && after.status < 500).toBe(true);
@@ -555,7 +555,9 @@ describe('createBetterAuth', () => {
 
     try {
       applyMigrations(coreDb);
-      const auth = createBetterAuth(coreDb);
+      const auth = createBetterAuth(coreDb, {
+        openKitConfig: { auth: { signup: { enabled: true } } },
+      });
       const response = await auth.handler(
         new Request('http://127.0.0.1:3000/api/auth/sign-up/email', {
           body: JSON.stringify({
@@ -596,7 +598,9 @@ describe('createBetterAuth', () => {
 
     try {
       applyMigrations(coreDb);
-      const auth = createBetterAuth(coreDb);
+      const auth = createBetterAuth(coreDb, {
+        openKitConfig: { auth: { signup: { enabled: true } } },
+      });
       const rejectedOverride = await auth.handler(
         new Request('http://127.0.0.1:3000/api/auth/sign-up/email', {
           body: JSON.stringify({

@@ -22,7 +22,7 @@ afterEach(async () => {
 
 describe('nanocore e2e server workspace scoping', () => {
   it('keeps user-created workspaces scoped to the authenticated user', async () => {
-    harness = await startNanoCoreHarness({ coreMode: 'server' });
+    harness = await startNanoCoreHarness({ coreMode: 'server', openRegistration: true });
     await completeServerBootstrap(harness);
 
     const firstCookie = await signUpAndCookie(harness.baseUrl, 'scope-a@example.com', 'Scope A');

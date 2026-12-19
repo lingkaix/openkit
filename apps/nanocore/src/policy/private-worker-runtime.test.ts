@@ -125,7 +125,10 @@ async function fixture(
   ensureLocalUser(coreDb); // initialization only; no local Actor is ever used
   // Boot admits the NanoHost owner before the Worker control gateway is built (`app.ts`).
   const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
-  let auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
+  let auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: BASE },
+  });
   async function human(label: string, administrator: boolean) {
     const response = await auth.handler(
       new Request(`${BASE}/api/auth/sign-up/email`, {

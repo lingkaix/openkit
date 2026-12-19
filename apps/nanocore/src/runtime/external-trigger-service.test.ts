@@ -1009,7 +1009,10 @@ describe('bounded scheduled poll event admission', () => {
     if (reason === 'removed-member') {
       // Transfer to a real active member before removing the unchanged poll principal.
       const email = `${randomUUID()}@example.invalid`;
-      const { user } = await createBetterAuth(f.db, { env: {} }).api.signUpEmail({
+      const { user } = await createBetterAuth(f.db, {
+        openKitConfig: { auth: { signup: { enabled: true } } },
+        env: {},
+      }).api.signUpEmail({
         body: { name: 'Replacement owner', email, password: randomUUID() },
       });
       const removed = f.db.sqlite.transaction(() => {

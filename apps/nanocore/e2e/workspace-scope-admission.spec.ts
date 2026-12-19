@@ -119,7 +119,7 @@ it.each(['absent', 'empty'] as const)(
 );
 
 it('quarantines a server-registered Workspace whose entire directory is absent', async () => {
-  harness = await startNanoCoreHarness({ coreMode: 'server' });
+  harness = await startNanoCoreHarness({ coreMode: 'server', openRegistration: true });
   await completeServerBootstrap(harness);
   const signup = await postJson(`${harness.baseUrl}/api/auth/sign-up/email`, {
     email: 'registered-owner@example.invalid',

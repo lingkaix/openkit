@@ -2196,7 +2196,10 @@ describe('C-a private target refusal ordering', () => {
   it('keeps private and missing opaque Turn denials ahead of frozen disclosure while authorized siblings work', async () => {
     const f = await fixture();
     const email = 'frozen-member@example.invalid';
-    const { user: member } = await createBetterAuth(f.coreDb, { env: {} }).api.signUpEmail({
+    const { user: member } = await createBetterAuth(f.coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+    }).api.signUpEmail({
       body: { email, name: 'Ordinary Workspace member', password: randomUUID() },
     });
     const invitation = f.coreDb.sqlite.transaction(() =>
@@ -4617,7 +4620,10 @@ describe('C-a independent sealed generations', () => {
     const f = await fixture();
     const sourceDeploymentId = readDataRootLayoutMarker(f.dataRoot).deploymentId;
     const memberEmail = 'capture-member@example.invalid';
-    const auth = createBetterAuth(f.coreDb, { env: {} });
+    const auth = createBetterAuth(f.coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+    });
     const { user: member } = await auth.api.signUpEmail({
       body: { email: memberEmail, name: 'Captured member', password: randomUUID() },
     });

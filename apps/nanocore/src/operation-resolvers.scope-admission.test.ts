@@ -71,7 +71,10 @@ describe('quarantined Workspace native admission', () => {
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
     const ownerUserId = ensureLocalUser(coreDb);
-    const outsider = await createBetterAuth(coreDb, { env: {} }).api.signUpEmail({
+    const outsider = await createBetterAuth(coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+    }).api.signUpEmail({
       body: {
         email: ['outside-viewer', 'example.invalid'].join('@'),
         name: 'Outside viewer',
@@ -197,7 +200,10 @@ describe('administrator attempt-abandonment scoped admission', () => {
       generation: '1',
       observedAt: new Date().toISOString(),
     });
-    const outsider = await createBetterAuth(coreDb, { env: {} }).api.signUpEmail({
+    const outsider = await createBetterAuth(coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+    }).api.signUpEmail({
       body: {
         name: 'Other Workspace owner',
         email: 'other-abandon-owner@example.test',

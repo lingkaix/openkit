@@ -41,7 +41,10 @@ async function createFixture(): Promise<MembershipListFixture> {
   const coreDb = createTestCoreDb(dataRoot);
   const store = createTestStore({ dataRoot });
   const ownerUserId = ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const authContext = await auth.$context;
 
   const memberSignup = await auth.api.signUpEmail({

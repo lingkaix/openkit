@@ -35,7 +35,9 @@ function fixture(trustedProxyHops = 0) {
     workspaceIds: [],
     expiresAt: '2099-01-01T00:00:00.000Z',
   });
-  const auth = createBetterAuth(db, { openKitConfig: { auth: { trustedProxyHops } } });
+  const auth = createBetterAuth(db, {
+    openKitConfig: { auth: { signup: { enabled: true }, trustedProxyHops } },
+  });
   const signIn = (account: number, peer: string, forwarded?: string) =>
     auth.handler(
       new Request('http://localhost:3000/api/auth/sign-in/email', {

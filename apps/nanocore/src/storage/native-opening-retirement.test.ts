@@ -880,7 +880,10 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
   });
   const coreDb = storage.coreDb;
   const ownerUserId = ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const adminAccount = await auth.api.signUpEmail({
     body: {
       name: 'W1 retirement administrator',

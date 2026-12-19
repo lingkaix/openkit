@@ -111,6 +111,7 @@ export async function startIsolatedWebStack(
       JSON.stringify({
         schemaVersion: 1,
         mode: 'server',
+        auth: { signup: { enabled: true } },
         server: {
           bind: { host: '127.0.0.1', port: corePort },
           cors: { origins: webUrls },

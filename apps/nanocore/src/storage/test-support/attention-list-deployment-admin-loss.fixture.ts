@@ -67,7 +67,10 @@ export async function createAttentionListDeploymentAdminLossFixture(): Promise<A
   const store = new FsStore({ dataRoot });
 
   const ownerUserId = ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const authContext = await auth.$context;
   const callerEmail = `caller-${randomUUID()}@example.invalid`;
   const callerSignup = await auth.api.signUpEmail({

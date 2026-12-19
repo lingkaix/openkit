@@ -83,7 +83,10 @@ function noSessionAuth(): BetterAuthServer {
 async function createCanonicalUser(
   coreDb: Parameters<typeof createBetterAuth>[0]
 ): Promise<string> {
-  const { user } = await createBetterAuth(coreDb, { env: {} }).api.signUpEmail({
+  const { user } = await createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  }).api.signUpEmail({
     body: { name: 'Owner', email: `${randomUUID()}@example.invalid`, password: randomUUID() },
   });
   return user.id;

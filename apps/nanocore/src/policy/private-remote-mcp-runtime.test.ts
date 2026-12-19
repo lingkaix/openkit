@@ -93,7 +93,10 @@ async function fixture(
     await disposeTestStore(dataRoot, ...workspaceReaders, coreDb);
   });
   ensureLocalUser(coreDb); // initialization only; no local Actor is ever used
-  let auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
+  let auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { BETTER_AUTH_URL: BASE },
+  });
   async function human(label: string, administrator: boolean) {
     const response = await auth.handler(
       new Request(`${BASE}/api/auth/sign-up/email`, {

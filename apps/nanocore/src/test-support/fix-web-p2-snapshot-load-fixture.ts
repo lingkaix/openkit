@@ -68,7 +68,10 @@ export async function createSnapshotLoadListFixture(): Promise<SnapshotLoadListF
   const store = new FsStore({ dataRoot });
 
   const ownerUserId = ensureLocalUser(coreDb);
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const authContext = await auth.$context;
 
   const memberEmail = `member-${randomUUID()}@example.invalid`;

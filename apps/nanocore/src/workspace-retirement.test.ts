@@ -128,7 +128,10 @@ async function fixture(
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
   const adminEmail = [randomUUID(), ['example', 'invalid'].join('.')].join('@');
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const administrator = await auth.api.signUpEmail({
     body: { name: 'Retirement administrator', email: adminEmail, password: randomUUID() },
   });

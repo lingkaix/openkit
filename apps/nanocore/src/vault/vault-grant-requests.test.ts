@@ -1991,7 +1991,10 @@ async function loginShareFixture(quarantined = false) {
   const f = fixture();
   const { PolicyInterception } = await import('../policy/interception.js');
   const { createVaultReference, getVaultReference } = await import('./vault-references.js');
-  const auth = createBetterAuth(f.coreDb, { env: {} });
+  const auth = createBetterAuth(f.coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const humans = [];
   const cookies = new Map<string, string>();
   for (const name of ['Login owner', 'Other member', 'Independent administrator']) {

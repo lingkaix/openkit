@@ -18,7 +18,11 @@ import type { ThreadTimelineSnapshot } from './workspace-file-records.js';
 it('refuses a formerly privileged Artifact projection after acknowledged session administrator demotion', async () => {
   const f = await navigationFixture();
   // Real SDK registration and native session publication, not an injected actor or auth DTO.
-  const auth = createBetterAuth(f.coreDb, { env: {}, mode: 'local' });
+  const auth = createBetterAuth(f.coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+    mode: 'local',
+  });
   const origin = new URL(auth.options.baseURL).origin;
   const registration = await auth.handler(
     new Request(new URL('/api/auth/sign-up/email', origin), {

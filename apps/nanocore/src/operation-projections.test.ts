@@ -2086,7 +2086,10 @@ it('discloses and grants a Coordinator proposal to the current administrator wit
   const db = openWorkspaceDb(f.command.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   applyScopedMigrations(db);
   try {
-    const { user: administrator } = await createBetterAuth(f.coreDb, { env: {} }).api.signUpEmail({
+    const { user: administrator } = await createBetterAuth(f.coreDb, {
+      openKitConfig: { auth: { signup: { enabled: true } } },
+      env: {},
+    }).api.signUpEmail({
       body: {
         name: 'Proposal administrator',
         email: [randomUUID(), 'example.invalid'].join('@'),

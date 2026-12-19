@@ -955,7 +955,10 @@ it('keeps the producing human and another current Server administrator distinct 
   const { createOpenKitAccessTokenRecord } = await import('../auth/access-token-store.js');
   const { verifyOpenKitAccessTokenRecord } = await import('../auth/access-token-verification.js');
   const f = await fixture(false);
-  const auth = createBetterAuth(f.coreDb, { env: { PORT: '3000' } });
+  const auth = createBetterAuth(f.coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: { PORT: '3000' },
+  });
   const response = await auth.handler(
     new Request('http://127.0.0.1:3000/api/auth/sign-up/email', {
       method: 'POST',

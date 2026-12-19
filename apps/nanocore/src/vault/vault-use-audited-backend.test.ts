@@ -629,7 +629,10 @@ async function reviewedLoginUseFixture() {
     policyInterception: new PolicyInterception(),
   };
   const ownerApp = createApp(options);
-  const auth = createBetterAuth(coreDb, { env: {} });
+  const auth = createBetterAuth(coreDb, {
+    openKitConfig: { auth: { signup: { enabled: true } } },
+    env: {},
+  });
   const memberApp = createApp({ ...options, mode: 'server', auth });
   const workspaceHandles: WorkspaceDb[] = [];
   const close = async () => {

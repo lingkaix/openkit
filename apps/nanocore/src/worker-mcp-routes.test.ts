@@ -3443,7 +3443,11 @@ describe('worker MCP routes', () => {
         };
         expect(expectedActor.responsibleUserId).toBe(userId);
         // A real foreign User supplies malicious responsibility claims, not administrator authority.
-        const auth = createBetterAuth(coreDb, { mode: 'local', env: {} });
+        const auth = createBetterAuth(coreDb, {
+          openKitConfig: { auth: { signup: { enabled: true } } },
+          mode: 'local',
+          env: {},
+        });
         const signup = await auth.api.signUpEmail({
           body: {
             name: 'Canary foreign responsibility witness',

@@ -109,7 +109,7 @@ export function createBetterAuth(
       baseURL,
       trustedOrigins,
       browserOrigins,
-      signup: input.auth?.signup?.enabled !== false,
+      signup: input.auth?.signup?.enabled === true,
       hops: input.auth?.trustedProxyHops ?? 0,
     };
   }
