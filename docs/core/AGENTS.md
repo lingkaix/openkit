@@ -8,7 +8,7 @@ Read `README.md` first. This file holds only the rules that apply under this pat
 - Before you edit a core document, find the aspect that owns the terms you change in the README term index.
 - Define each canonical concept in exactly one owner document. Other core documents may project that concept into their aspect, but they must not redefine it. Replace a duplicated concept definition with a cross-reference to the canonical owner and keep only the aspect-specific projection.
 - Keep or add an explicit owns / does-not-own boundary near the top of each aspect file when you make a substantial edit.
-- Preserve distinct sections or equivalent content for purpose, principles, boundaries and non-goals, invariants, relationships to other core aspects, and abstract realization notes.
+- Keep the content that the README aspect file standard requires: purpose, owns and does-not-own boundary, principles, owned terms, promises and invariants as anchors, and links to the neighboring owners.
 - Do not add `Open Points`, `Open Questions`, or `Related Specs` sections, or references to archived specifications or change records, to core documents. Resolve stable decisions directly in core text; move unresolved or implementation-facing questions to structured contracts, GitHub issues, or uncommitted working space.
 - Keep product-level mission, positioning, audience, and broad product direction in `docs/product-vision.md`; core aspect files contain module-level principles only.
 - When an archived accepted clause or a structured contract carries durable semantics, update the owning core aspect or record why the idea stays outside Core.

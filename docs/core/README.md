@@ -83,7 +83,7 @@ Core documents must not contain unresolved questions. If a candidate decision is
 
 ## Aspect File Standard
 
-Each core aspect file should move toward this shape:
+Each core aspect file has this shape:
 
 ```md
 ---
@@ -95,23 +95,14 @@ This document owns ...
 
 This document does not own ...
 
-## Purpose
-
 ## Principles
 
-## Canonical Terms
-
-## Boundaries And Non-Goals
+## <Concept and promise sections>
 
 ## Invariants
-
-## Relationships To Other Core Aspects
-
-## Abstract Realization Notes
-
 ```
 
-The exact headings may vary when a document has a good reason, but the information should be present.
+The opening states the purpose of the aspect, what it owns and what it does not own, and links the owners of the neighboring concerns; these links are its relationships to the other aspects. Concept sections define the owned terms. Promise sections and the Invariants section hold the anchors. A Core document has no section for implementation notes, because a mechanism belongs to code and tests.
 
 ## Requirement Keywords
 
@@ -119,7 +110,7 @@ Core documents use RFC 2119 style keywords when a sentence expresses a stable re
 
 `MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, `SHOULD NOT`, and `MAY` have their ordinary normative meanings.
 
-Descriptive text can explain intent, but stable protocol, model, ownership, and boundary constraints should use these keywords when they are required for conformance.
+Descriptive text can explain intent, but stable protocol, model, ownership, and boundary constraints should use these keywords when they are required for conformance. Every anchor uses them.
 
 ## Required Core Aspect Set
 
