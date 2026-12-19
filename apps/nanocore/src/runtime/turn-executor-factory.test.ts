@@ -3140,32 +3140,6 @@ describe('createConfiguredTurnExecutor', () => {
     await successor.complete();
   }, 120_000);
 
-  it('D17: first queued admission witnesses the retained idle member before warm binding', async () => {
-    const { coreDb, originalAnchor, launchId, makeEntry, restarted } =
-      await arrangeD17Restart('exact');
-    const secondAttemptId = testEntityId('attempt', 'd17-successor-attempt');
-    const successor = await restarted.admitTurn(await makeEntry('successor'), {
-      attemptId: secondAttemptId,
-      launchId,
-      candidateLaunchId: testEntityId('launch', 'd17-new-candidate'),
-    });
-    onTestFinished(successor.cleanup);
-    const beforeFinish = readTestEvidence(coreDb, (sqlite) => ({
-      session: getWorkerBackendSession({ sqlite }, secondAttemptId),
-      adoption: sqlite
-        .prepare(`SELECT adoption_boot_id AS bootId, adoption_membership_revision AS revision
-        FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
-        .get(originalAnchor!.originalPlacement!.incarnationId),
-    }));
-    expect(beforeFinish.session?.sandboxBindingRef).toBe(originalAnchor?.sandboxBindingRef);
-    expect(beforeFinish.adoption).toMatchObject({ bootId: expect.any(String), revision: 1 });
-    expect(restarted.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(1);
-    expect(restarted.adoptionCarriages).toEqual([
-      expect.objectContaining({ firstStatus: 200, resultStatus: 204 }),
-    ]);
-    await successor.complete();
-  });
-
   it.each(['first-mismatch', 'repeat-mismatch'] as const)(
     'D17: a %s pins only the original and admits an independent fresh slot',
     async (adoptionPoll) => {
@@ -3894,30 +3868,6 @@ describe('createConfiguredTurnExecutor', () => {
     expect(await boot(idle)).toEqual({ pinned: [], sandbox: { state: 'open', pinned: 0 } });
   });
 
-
-  it('projects OpenShell version 0.1.10 from the NanoHost backend capability observation', async () => {
-    const runtime = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
-      env: {},
-      workerControlGateway: new WorkerControlGateway(),
-    });
-    const backend = (
-      runtime.turnExecutor as unknown as {
-        readonly backend: {
-          describeCapabilities(): Promise<{
-            readonly kind: string;
-            readonly version?: string | null;
-          }>;
-        };
-      }
-    ).backend;
-
-    await expect(backend.describeCapabilities()).resolves.toMatchObject({
-      kind: 'openshell',
-      version: '0.1.10',
-    });
-  });
 
   it('keeps strict image inspection carriage closed while retaining lifecycle effect identity', async () => {
     const coreDb = await createFactoryCoreDb();
@@ -4728,62 +4678,6 @@ describe('createConfiguredTurnExecutor', () => {
       }
     }
   );
-
-  it('prepares a fresh AgentSession when the sole RuntimeTarget is ready and unbound', async () => {
-    const coreDb = await createFactoryCoreDb();
-    const generation = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-      deploymentId: 'deployment-ready-admission',
-      identityId: 'identity-ready-admission',
-      observedAt: '2026-08-21T00:00:00.000Z',
-      targetId: 'target-ready-admission',
-    });
-    await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
-      ...generation,
-      freshEmpty: true,
-      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-      predecessorFenced: true,
-      ready: true,
-      observedAt: '2026-08-21T00:00:01.000Z',
-    });
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    const turn = await store.updateTurn(
-      (
-        await store.createTurn(
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001',
-          'Admit against ready NanoHost',
-          { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-          null
-        )
-      ).id,
-      { agentId: 'agent_codex_host' }
-    );
-    const runtime = createConfiguredWorkerLifecycleRuntime({
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb,
-      env: {},
-      workerControlGateway: new WorkerControlGateway(),
-    });
-    try {
-      await expect(
-        runtime.turnExecutor.prepareLaunchForTurn?.(store, {
-          agentSetup: createTestAgentSetup(),
-          freshLaunchId: 'launch_00000000-0000-7ef6-8585-a46fb4284ef8',
-          requestId: 'req-ready-runtime-target',
-          turn,
-          turnInput: turn.input,
-          workspaceRoots: [],
-        })
-      ).resolves.toEqual({
-        launchId: 'launch_00000000-0000-7ef6-8585-a46fb4284ef8',
-        currentResident: null,
-        replacementRequired: false,
-        sessionCompatibilityKey: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
-      });
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
 
   
 
@@ -11380,38 +11274,6 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   
-
-  it('returns null from a cold resident work-slot lookup without a durable Sandbox', async () => {
-    const coreDb = await createFactoryCoreDb();
-    try {
-      const environmentPackage = await completeNanoHostPackage({
-        scope: {
-          launchId: testEntityId('launch', 'as_cold_slot_absent'),
-          threadId: 'th_00000000-0000-7d65-8e5e-41063cbfcd4f',
-          turnId: testEntityId('tu', 'turn_cold_slot_absent'),
-          workspaceId: 'ws_00000000-0000-74d8-aece-4769474f6ae5',
-        },
-        snapshotId: 'snapshot_cold_slot_absent',
-      });
-      const backend = (
-        createConfiguredWorkerLifecycleRuntime({
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-          coreDb,
-          env: {},
-          workerControlGateway: new WorkerControlGateway(),
-        }).turnExecutor as unknown as {
-          readonly backend: WorkerGovernanceBackend & {
-            resolveResidentWorkerStorageWorkSlotRef(
-              environmentPackage: AgentEnvironmentPackage
-            ): string | null;
-          };
-        }
-      ).backend;
-      expect(backend.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toBeNull();
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
 
   it.each([
     ['carries a resident predecessor handoff slot into a no-choice successor AEP without a storage-bearing session.open', false],

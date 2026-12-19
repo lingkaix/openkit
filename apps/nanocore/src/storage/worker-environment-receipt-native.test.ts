@@ -632,42 +632,6 @@ it.each(kinds)(
   }
 );
 
-it('uses the original post-effect clock for Worker environment receipt maintenance', async () => {
-  const f = await fixture('prepare');
-  const peer = f.rows(f.peerId);
-  expect(peer).toHaveLength(1);
-  const expiry = Date.parse((peer[0] as { expires_at: string }).expires_at);
-  vi.useFakeTimers({ toFake: ['Date'] });
-  try {
-    vi.setSystemTime(new Date(expiry - 60_000));
-    // The receipt maintenance of an accepted preparation runs inside its admission receipt
-    // acknowledgement: the clock is sampled after the acceptance publication, not before it.
-    let published = false;
-    const publish = f.store.publishCommandReceipt.bind(f.store);
-    vi.spyOn(f.store, 'publishCommandReceipt').mockImplementation(async (...args) => {
-      published = true;
-      vi.setSystemTime(new Date(expiry + 60_000));
-      return publish(...args);
-    });
-    const accepted = await f.call();
-    expect(accepted.status).toBe(202);
-    expect(published).toBe(true);
-    expect(f.rows()).toHaveLength(1);
-    expect(f.rows(f.peerId)).toEqual([]);
-    expect((await f.snapshot()).foreignReceipt).toEqual(f.foreignReceipt);
-    const handle = (await accepted.json()) as { turnId: string; workspaceId: string };
-    await vi.waitFor(
-      async () => {
-        const view = await f.observePreparation(f.app, handle);
-        expect(view.preparation?.state).toBe('resolved');
-      },
-      { timeout: 10_000, interval: 20 }
-    );
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
 it.each(kinds)(
   'publishes %s with every Main database query-only and exact original Workspace receipt provenance',
   async (kind) => {

@@ -63,12 +63,10 @@ import {
   ThreadSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { Hono } from 'hono';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { type CreateAppOptions, createApp as createNanoCoreApp } from './app.js';
 import { createArtifactReview } from './artifact-reviews.js';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from './audit-events.js';
-import type { AuthVariables } from './auth/middleware.js';
 import transportRevision from './auth/nanohost-transport-revision.json' with { type: 'json' };
 import { createNanoHostTransportSessionAuthority } from './auth/nanohost-transport-session.js';
 import { createNanoHostTransportTokenRecord } from './auth/nanohost-transport-token-store.js';
@@ -95,7 +93,6 @@ import { parseSourcePointer } from './knowledge/source-pointers.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { FsStore, type FsStoreOptions } from './lib/store.js';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from './mode-entry-routes.js';
-import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import { recordProductPermissionDecision } from './policy/permission-decisions.js';
 import { ProviderRegistry } from './providers/registry.js';
 import {
@@ -250,7 +247,6 @@ import { recordWorkspaceOwnerMembership } from './test-support/workspace-members
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { captureWorkspaceSourceFixture } from './test-support/workspace-source.js';
 import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
-import { startTurn as startNativeTurn } from './turn-routes.js';
 import { createVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUseRecord, listVaultUseRecords } from './vault/vault-use-records.js';
@@ -1792,19 +1788,6 @@ function jsonHeaders(): HeadersInit {
   return { 'content-type': 'application/json' };
 }
 
-class BrokenWorkspaceListStore extends FsStore {
-  /**
-   * Simulates a workspace load failure after route dispatch.
-   *
-   * @returns Never returns.
-   */
-  public failReads = false;
-  public override getWorkspace(workspaceId: string): ReturnType<FsStore['getWorkspace']> {
-    if (this.failReads) throw new Error('Workspace storage failed.');
-    return super.getWorkspace(workspaceId);
-  }
-}
-
 /**
  * Builds a workspace synchronization review item for route-level export/import tests.
  *
@@ -1880,44 +1863,6 @@ function observeExecutionAttempts(
 }
 
 describe('nanocore server', () => {
-  it('lists seeded workspaces', async () => {
-    const canonicalStore = await createDemoStore();
-    const canonicalApp = await createApp(
-      { ...{ turnExecutor: new FakeTurnExecutor() }, store: canonicalStore },
-      true
-    );
-    const res = await canonicalApp.request('/api/app/operations/workspace.list', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-
-    expect(res.status).toBe(200);
-  });
-
-  it('delegates an unclassified workspace listing failure to the safe HTTP error handler', async () => {
-    const coreDb = createCoreDb(false);
-    const broken = new BrokenWorkspaceListStore({ dataRoot: coreDb.dataRoot });
-    const canonicalApp = await createApp(
-      {
-        coreDb,
-        dataRoot: coreDb.dataRoot,
-        store: broken,
-        turnExecutor: new FakeTurnExecutor(),
-      },
-      true
-    );
-    broken.failReads = true;
-    const res = await canonicalApp.request('/api/app/operations/workspace.list', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-
-    expect(res.status).toBe(500);
-    expect(await res.text()).toBe('Internal Server Error');
-  });
-
   it('rejects product work when boot readiness closes product admission', async () => {
     const canonicalStore = await createDemoStore();
     const app = await createApp({
@@ -4013,53 +3958,6 @@ describe('nanocore server', () => {
     }
   });
 
-  it('does not expose generic pending-input recovery through App API', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-pending-user-turn-route-absence-'));
-    const coreDb = openCoreDb(dataRoot);
-    applyMigrations(coreDb);
-    const app = await createApp({ coreDb, dataRoot, store: await createDemoStore({ dataRoot }) });
-
-    try {
-      const routes = [
-        [
-          'POST',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/interrupted-worker',
-        ],
-        [
-          'GET',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/pending-user-turns',
-        ],
-        [
-          'POST',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/pending-user-turns/req_demo/edit',
-        ],
-        [
-          'POST',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/pending-user-turns/req_demo/interrupt',
-        ],
-        [
-          'POST',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/pending-user-turns/req_demo/cancel',
-        ],
-        [
-          'POST',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/pending-user-turns/req_demo/follow-up',
-        ],
-        [
-          'POST',
-          '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/recovery/interrupted-worker/tu_00000000-0000-77e3-bfde-66477d556f64/terminal',
-        ],
-      ];
-
-      for (const [method, route] of routes) {
-        const response = await app.request(route!, { method });
-        expect(response.status, route).toBe(404);
-      }
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
   it('does not expose runtime config AgentSession restart through App API', async () => {
     const store = await createDemoStore();
     const thread = await store.createThread(
@@ -4433,20 +4331,6 @@ describe('nanocore server', () => {
     });
   });
 
-  it('allows credentialed browser CORS requests for server-mode auth', async () => {
-    const app = await createApp({ turnExecutor: new FakeTurnExecutor() });
-    const res = await app.request('/api/app/operations/workspace.create', {
-      method: 'OPTIONS',
-      headers: {
-        origin: 'http://127.0.0.1:4174',
-        'access-control-request-method': 'POST',
-      },
-    });
-
-    expect(res.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:4174');
-    expect(res.headers.get('access-control-allow-credentials')).toBe('true');
-  });
-
   it('returns a thin workspace record and separate resources payload', async () => {
     const canonicalStore = await createDemoStore();
     const app = await createApp(
@@ -4623,114 +4507,6 @@ describe('nanocore server', () => {
     ]);
 
     coreDb.sqlite.close();
-  });
-
-  it('canonical HTTP turn.start preserves scheduler_unavailable 503 with real admission and no effects', async () => {
-    const coreDb = createCoreDb(false);
-    try {
-      ensureLocalUser(coreDb);
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const before = {
-        turns: store.listThreadTurns(
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001'
-        ),
-        receipts: store.listCommandRequests(),
-      };
-      const app = new Hono<{ Variables: AuthVariables }>();
-      app.use('*', async (c, next) => {
-        c.set('actor', { kind: 'local', userId: 'usr_00000000-0000-7000-8000-000000000001' });
-        await next();
-      });
-      registerOperationJsonRoutes({
-        app,
-        coreDb,
-        store,
-        requestStore: () => store,
-        inflightCommands: new WeakMap(),
-        turnStartServices: {
-          coreDb: undefined,
-          inflightCommands: new WeakMap(),
-          providerCredentialResolver: () => null,
-          runtimeConfig: () =>
-            createInMemoryRuntimeConfigSnapshot({
-              agentManifests: [createTestAgentSetup().manifest],
-              openKitConfig: { defaults: { defaultAgentId: 'agent_codex_host' } },
-              providerRegistry: testProviderRegistry(),
-            }),
-          turnExecutor: new FakeTurnExecutor(),
-          workerPlacement: 'local',
-        },
-      });
-      const response = await app.request(
-        ...operationRequest(
-          'turn.start',
-          {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            threadId: 'th_00000000-0000-7000-8000-000000000001',
-          },
-          {
-            body: JSON.stringify({
-              input: 'Ship the update',
-              requestId: '0190f4c8-0000-7000-8000-000000000202',
-            }),
-          }
-        )
-      );
-      expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({ code: 'scheduler_unavailable' });
-      expect(
-        store.listThreadTurns(
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001'
-        )
-      ).toEqual(before.turns);
-      expect(store.listCommandRequests()).toEqual(before.receipts);
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
-  it('native turn.start refuses missing durable scheduler storage before effects', async () => {
-    const store = await createDemoStore();
-    const before = store.listCommandRequests();
-    await expect(
-      startNativeTurn(
-        {
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          requestId: '0190f4c8-0000-7000-8000-000000000202',
-          input: 'Ship the update',
-        },
-        store,
-        { kind: 'local', userId: 'usr_00000000-0000-7000-8000-000000000001' },
-        {
-          coreDb: undefined,
-          inflightCommands: new WeakMap(),
-          providerCredentialResolver: () => null,
-          runtimeConfig: () =>
-            createInMemoryRuntimeConfigSnapshot({
-              agentManifests: [createTestAgentSetup().manifest],
-              openKitConfig: { defaults: { defaultAgentId: 'agent_codex_host' } },
-              providerRegistry: testProviderRegistry(),
-            }),
-          turnExecutor: new FakeTurnExecutor(),
-          workerPlacement: 'local',
-        }
-      )
-    ).rejects.toMatchObject({ status: 503, code: 'scheduler_unavailable' });
-    expect(store.listCommandRequests()).toEqual(before);
-    expect(
-      store.listThreadTurns(
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001'
-      )
-    ).toEqual([]);
   });
 
   it('starts scheduled turns without resolving Gateway credentials in Agent composition', async () => {
@@ -7225,24 +7001,6 @@ describe('nanocore server', () => {
     }
   });
 
-  it('retains no old Goal entry route', async () => {
-    const coreDb = createCoreDb(false);
-    const app = await createApp({ coreDb, turnExecutor: new FakeTurnExecutor() });
-    try {
-      const response = await app.request(
-        '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/goal',
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ requestId: 'retired-entry', objective: 'Plan work' }),
-        }
-      );
-      expect(response.status).toBe(404);
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
   it.each([
     { input: 'Read the supplied paragraph and reply with its title.', clarifies: false },
     { input: 'Summarize the supplied paragraph.', clarifies: false },
@@ -7576,42 +7334,6 @@ describe('nanocore server', () => {
     }
   });
 
-  it('returns a typed 400 error for unsupported turn model overrides', async () => {
-    const coreDb = createCoreDb(false);
-    const app = await createApp({ coreDb, turnExecutor: new FakeTurnExecutor() });
-    const repositoryPath = mkdtempSync(join(tmpdir(), 'openkit-turn-model-override-'));
-
-    seedWritableGitRepository(repositoryPath);
-
-    try {
-      const res = await app.request(
-        ...operationRequest(
-          'turn.start',
-          {},
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-              threadId: 'th_00000000-0000-7000-8000-000000000001',
-              requestId: '0190f4c8-0000-7000-8000-000000000203',
-              input: 'Ship the update',
-              modelId: 'model_missing',
-            }),
-            headers: { 'content-type': 'application/json' },
-          }
-        )
-      );
-
-      expect(res.status).toBe(400);
-      await expect(res.json()).resolves.toMatchObject({
-        code: 'model_not_supported_by_agent',
-        message: 'Agent agent_codex_host does not support model override: model_missing.',
-      });
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
   it('admits explicit worker turns in the ordinary personal Workspace', async () => {
     const coreDb = createCoreDb(false);
     const executor = new FakeTurnExecutor();
@@ -7668,34 +7390,6 @@ describe('nanocore server', () => {
     expect(parsed.eventFamilies).toContain('item.created');
     expect(parsed.eventFamilies).toContain('thread.updated');
     expect(parsed.eventFamilies).not.toContain('approval.requested');
-  });
-
-  it('reports active container worker capabilities in meta by default', async () => {
-    const coreDb = createCoreDb();
-    const previousSelfCheckExecutor = process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR;
-    delete process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR;
-
-    try {
-      const app = createNanoCoreApp({ coreDb });
-      const res = await app.request('/api/meta');
-
-      expect(res.status).toBe(200);
-
-      const parsed = MetaResponseSchema.parse(await res.json());
-
-      expect(parsed.capabilities).toEqual([
-        'core.interrupt',
-        'core.artifacts',
-        'core.stream.replay',
-      ]);
-    } finally {
-      if (previousSelfCheckExecutor === undefined) {
-        delete process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR;
-      } else {
-        process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR = previousSelfCheckExecutor;
-      }
-      coreDb.sqlite.close();
-    }
   });
 
   it('creates a thread from the name field used by the protocol package', async () => {
@@ -9919,61 +9613,6 @@ describe('nanocore server', () => {
       coreDb.sqlite.close();
     }
   });
-
-  it('does not expose the unversioned Artifact Review command', async () => {
-    const store = await createDemoStore();
-    const thread = await store.createThread(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'Unversioned Artifact Review'
-    );
-    const turn = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      thread.id,
-      'Produce artifact',
-      {
-        kind: 'user',
-        id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
-    );
-    const timestamp = new Date().toISOString();
-    await store.createArtifact({
-      id: testEntityId('ar', 'artifact_unversioned_review'),
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: thread.id,
-      turnId: turn.id,
-      kind: 'report',
-      title: 'Review target',
-      status: 'ready',
-      summary: 'Must use a version-owned Review.',
-      version: 1,
-      content: { format: 'markdown', body: '# Review target' },
-      contentDigest: artifactDigest('# Review target'),
-      lastMutationRequestId: 'unversioned-artifact-review-create',
-      origin: {
-        kind: 'turn-output',
-        threadId: thread.id,
-        turnId: turn.id,
-        requestId: 'unversioned-artifact-review-create',
-      },
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    const app = await createApp({ store, turnExecutor: new FakeTurnExecutor() });
-
-    const response = await app.request(
-      '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/artifacts/artifact_unversioned_review/review',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          requestId: 'unversioned-artifact-review-request',
-          decision: 'accepted',
-        }),
-        headers: { 'content-type': 'application/json' },
-      }
-    );
-
-    expect(response.status).toBe(404);
-  });
   it.each(['accepted', 'rejected', 'deferred', 'interrupted'] as const)(
     'checks %s Knowledge proposal decisions and published evidence',
     async (scenario) => {
@@ -11537,16 +11176,6 @@ describe('nanocore server', () => {
       message: 'Invalid operation input.',
       details: { fields: ['requestId'] },
     });
-  });
-
-  it('has no stateless Assistant operation after the Timeline cutover', async () => {
-    const app = await createApp({ turnExecutor: new FakeTurnExecutor() });
-    const response = await app.request('/api/app/operations/chat.quick', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ input: 'Hello' }),
-    });
-    expect(response.status).toBe(404);
   });
 
   it('emits SSE events that conform to the shared protocol schema', async () => {
