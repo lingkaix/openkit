@@ -1,11 +1,13 @@
 import type {
   ConversationNavigationResponse,
+  HumanAttentionRow,
   OperationOutput,
   WorkerEnvironmentSummary,
 } from '@openkit/app-api-schemas';
 import {
   ApiCallError,
   type CoreClient,
+  createRequestId,
   type SseEventEnvelope,
   type Thread,
 } from '@openkit/core-client';
@@ -39,6 +41,7 @@ import { accountGeneration } from '../account/generation';
 import { admitWorkspaceReads } from '../account/leave-scope';
 import { reuseAdmissionList } from '../account/session';
 import { useWorkspaceStore } from '../workspace-store';
+import { availableApprovalEffect } from './approval-effect';
 import { submitConversationDraft } from './file-drafts';
 import { watchPageVisibility } from './stream-visibility';
 import { publishDashboardClockSample } from './timeline/clock-offset';
@@ -1580,88 +1583,340 @@ export function useCreateThread() {
   });
 }
 
-/** Respond to an approval, then refresh its authoritative item and dashboard projections. */
-export function useRespondApproval(workspaceId: string, threadId: string) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (args: {
-      approvalRequestId: string;
-      requestId: string;
-      turnId: string;
-      decision: 'granted' | 'denied';
-    }) =>
-      client.operations['approval.respond']({
-        approvalRequestId: args.approvalRequestId,
-        workspaceId,
-        threadId,
-        turnId: args.turnId,
-        decision: args.decision,
-        requestId: args.requestId,
-      }),
-    onSuccess: () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey: chatKeys.items(workspaceId, threadId) }),
-        queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(workspaceId, threadId) }),
-      ]),
-  });
+export type DecisionItem = Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }>;
+
+function decisionRequestId(item: DecisionItem) {
+  return item.type === 'approval-request' ? item.approvalRequestId : item.userInputRequestId;
 }
 
-/**
- * Submit one complete non-secret user-input answer map and refresh its authoritative projections.
- *
- * @param workspaceId Workspace that owns the paused Turn.
- * @param threadId Thread that owns the paused Turn.
- * @returns Mutation retaining the exact Turn and answer map for visible retry.
- */
-export function useSubmitTurnAnswers(workspaceId: string, threadId: string) {
+function matchesDecision(item: ThreadItem, row: HumanAttentionRow): item is DecisionItem {
+  const source = row.source;
+  if (source.type !== 'protocol_item' && source.type !== 'approval') return false;
+  if (
+    item.owner.kind !== 'workspace' ||
+    item.owner.workspaceId !== source.workspaceId ||
+    item.threadId !== source.threadId ||
+    item.turnId !== source.turnId ||
+    (source.itemId !== undefined && item.id !== source.itemId) ||
+    (row.itemId !== undefined && row.itemId !== item.id) ||
+    (row.turnId !== undefined && row.turnId !== item.turnId)
+  )
+    return false;
+  return source.type === 'approval'
+    ? row.kind === 'approval' &&
+        item.type === 'approval-request' &&
+        item.approvalRequestId === source.approvalRequestId
+    : row.kind === 'question' &&
+        source.itemType === 'user-input-request' &&
+        item.type === 'user-input-request';
+}
+
+/** An attention summary never supplies question fields. Resolve only the selected original. */
+export function useDecisionItem(
+  workspaceId: string | null,
+  threadId: string,
+  row: HumanAttentionRow | undefined,
+  loaded: DecisionItem | null,
+  enabled: boolean
+) {
   const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: {
-      userInputRequestId: string;
-      answers: Record<string, [string]>;
-      requestId: string;
-    }) =>
-      client.operations['question.answer']({
-        userInputRequestId: input.userInputRequestId,
-        workspaceId,
-        threadId,
-        answers: input.answers,
-        requestId: input.requestId,
-      }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: chatKeys.items(workspaceId, threadId) });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(workspaceId, threadId) });
-      // The visible window polls on an idle interval. The answer has to refresh that read now.
-      void queryClient.invalidateQueries({
-        queryKey: ['thread-timeline', workspaceId, threadId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['thread-timeline-items', workspaceId, threadId],
-      });
+  const generation = accountGeneration();
+  const source = row?.source;
+  const request =
+    source?.type === 'approval' ||
+    (source?.type === 'protocol_item' && source.itemType === 'user-input-request');
+  const valid = !!(
+    workspaceId &&
+    request &&
+    row?.workspaceId === workspaceId &&
+    row.threadId === threadId &&
+    source.workspaceId === workspaceId &&
+    source.threadId === threadId &&
+    (row.turnId === undefined || row.turnId === source.turnId) &&
+    (!row.itemId || !source.itemId || source.itemId === row.itemId)
+  );
+  const read = useQuery({
+    queryKey: ['items', workspaceId, threadId, 'decision', generation, source, row?.itemId],
+    enabled: enabled && valid && !loaded,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      if (!valid || !workspaceId || !row || !request) throw new Error('Request unavailable.');
+      const scope = { workspaceId, threadId, turnId: source.turnId };
+      let itemId = source.itemId;
+      if (!itemId && source.type === 'approval') {
+        const page = await client.operations['thread.timeline'](
+          {
+            workspaceId,
+            threadId,
+            anchor: { kind: 'approval-request', approvalRequestId: source.approvalRequestId },
+          },
+          { signal }
+        );
+        if (
+          page.workspaceId !== workspaceId ||
+          page.threadId !== threadId ||
+          page.anchor?.turnId !== source.turnId ||
+          (page.itemWindow && page.itemWindow.turnId !== source.turnId)
+        )
+          throw new Error('Request anchor unavailable.');
+        itemId = page.anchor.itemId ?? undefined;
+      }
+      if (!itemId || (row.itemId && itemId !== row.itemId) || generation !== accountGeneration())
+        throw new Error('Request unavailable.');
+      const body = await client.operations['thread.item-body']({ ...scope, itemId }, { signal });
+      if (
+        generation !== accountGeneration() ||
+        body.workspaceId !== workspaceId ||
+        body.threadId !== threadId ||
+        body.turnId !== scope.turnId ||
+        body.item.id !== itemId ||
+        !matchesDecision(body.item, row)
+      )
+        throw new Error('Request Item unavailable.');
+      return body.item;
     },
   });
+  const item = loaded ?? (read.isSuccess && valid ? read.data : null);
+  return {
+    item: item && (!row || (valid && matchesDecision(item, row))) ? item : null,
+    loading: !loaded && read.isLoading,
+    failed: !loaded && read.isError,
+    retry: enabled && valid && !loaded ? read.refetch : undefined,
+  };
 }
 
-/** Withdraw a pending request, then refresh the existing authoritative projections. */
-export function useWithdrawPendingRequest(workspaceId: string, threadId: string) {
+type DecisionCommand = { id: string; requestId: string; itemId: string; rowId?: string } & (
+  | {
+      operation: 'approval.respond';
+      turnId: string;
+      decision: 'granted' | 'denied';
+      detail?: string;
+    }
+  | { operation: 'question.answer'; answers: Record<string, [string]> }
+  | { operation: 'pending-request.withdraw' }
+);
+
+function recordedDecision(command: DecisionCommand) {
+  switch (command.operation) {
+    case 'question.answer':
+      return 'Answers submitted.';
+    case 'approval.respond':
+      return 'Decision recorded.';
+    case 'pending-request.withdraw':
+      return 'Request withdrawn.';
+  }
+}
+
+/** The same command and its outcome follow a request across the card and sheet. */
+export function usePendingRequestDecision(
+  workspaceId: string,
+  threadId: string,
+  {
+    dashboard,
+    statusFailed,
+    holdReason,
+  }: { dashboard: ThreadDashboardData | undefined; statusFailed: boolean; holdReason?: string }
+) {
   const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { pendingRequestId: string; requestId: string }) =>
-      client.operations['pending-request.withdraw']({
-        pendingRequestId: input.pendingRequestId,
-        workspaceId,
-        threadId,
-        requestId: input.requestId,
-      }),
-    onSuccess: () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey: chatKeys.items(workspaceId, threadId) }),
-        queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(workspaceId, threadId) }),
-      ]),
+  const cache = useQueryClient();
+  const scope = { workspaceId, threadId };
+  const generation = accountGeneration();
+  const mutationKey = ['pending-request', workspaceId, threadId, generation];
+  const commands = useMutationState({
+    filters: { mutationKey, exact: true },
+    select: ({ state }) => ({
+      command: state.variables as DecisionCommand,
+      status: state.status,
+      error: state.error,
+    }),
   });
+  const refresh = async () => {
+    if (generation !== accountGeneration()) return;
+    await Promise.all(
+      [chatKeys.dashboard(workspaceId, threadId), ['attention', workspaceId]].map((queryKey) =>
+        cache.invalidateQueries({ queryKey })
+      )
+    );
+  };
+  const mutation = useMutation({
+    mutationKey,
+    retry: false,
+    mutationFn: async (command: DecisionCommand) => {
+      const { operation, id, requestId } = command;
+      switch (operation) {
+        case 'approval.respond':
+          return client.operations[operation]({
+            ...scope,
+            requestId,
+            approvalRequestId: id,
+            turnId: command.turnId,
+            decision: command.decision,
+          });
+        case 'question.answer':
+          return client.operations[operation]({
+            ...scope,
+            requestId,
+            userInputRequestId: id,
+            answers: command.answers,
+          });
+        case 'pending-request.withdraw':
+          return client.operations[operation]({ ...scope, requestId, pendingRequestId: id });
+      }
+    },
+    onSettled: async () => {
+      if (generation !== accountGeneration()) return;
+      await Promise.all([
+        refresh(),
+        ...[
+          chatKeys.items(workspaceId, threadId),
+          ['thread-timeline', workspaceId, threadId],
+          ['thread-timeline-items', workspaceId, threadId],
+        ].map((queryKey) => cache.invalidateQueries({ queryKey })),
+      ]);
+    },
+  });
+  function statusFor(selection: string) {
+    const last = commands.findLast(
+      ({ command }) => command?.itemId === selection || command?.rowId === selection
+    );
+    if (last?.status === 'success') return recordedDecision(last.command);
+    if (last?.status === 'pending') return 'Checking request status…';
+    return undefined;
+  }
+  function controls(item: DecisionItem, row?: HumanAttentionRow) {
+    const id = decisionRequestId(item);
+    const latest = commands.findLast(({ command }) => command?.id === id);
+    const pending = latest?.status === 'pending';
+    const failed = latest?.status === 'error';
+    const refused =
+      failed &&
+      latest.error instanceof ApiCallError &&
+      latest.error.status >= 400 &&
+      latest.error.status < 500 &&
+      latest.error.status !== 408;
+    const approval = item.type === 'approval-request';
+    const state = dashboard?.pendingRequests?.find((entry) => entry.requestId === id);
+    const effect = state?.approvalEffect;
+    const command = latest?.command;
+    const action =
+      command?.operation === 'approval.respond'
+        ? command.decision
+        : command?.operation === 'pending-request.withdraw'
+          ? ('withdraw' as const)
+          : undefined;
+    // Only approval.respond has a dashboard authority flag. Answers and withdrawals
+    // need their own enabled action, even for a fully loaded historical Item.
+    const offered = (kind: HumanAttentionRow['actions'][number]['kind']) =>
+      row
+        ? row.actions.some((entry) => entry.kind === kind && !entry.disabled)
+        : approval && (kind === 'grant_approval' || kind === 'deny_approval');
+    const secret = !approval && item.questions.some((entry) => entry.isSecret);
+    function unavailableReason() {
+      if (statusFailed) return 'Request status could not be loaded. Refresh to try again.';
+      if (!dashboard) return approval ? 'Checking approval status…' : 'Checking request status…';
+      if (!state) return 'Request status is unavailable. Refresh to check again.';
+      if (
+        item.threadId !== threadId ||
+        item.owner.kind !== 'workspace' ||
+        item.owner.workspaceId !== workspaceId ||
+        (row && !matchesDecision(item, row)) ||
+        (command && command.itemId !== item.id)
+      )
+        return 'Request details have changed. Refresh to check again.';
+      if (state.state !== 'pending')
+        return state.state === 'inspect-only'
+          ? 'This request requires inspection.'
+          : `This request is ${state.state}.`;
+      if (refused)
+        return action === 'withdraw'
+          ? 'Withdrawal was refused.'
+          : approval
+            ? 'This decision was refused.'
+            : 'Your answer was refused.';
+      if (latest?.status === 'success') return recordedDecision(latest.command);
+      if (
+        approval &&
+        (state.canRespond !== true || (!offered('grant_approval') && !offered('deny_approval')))
+      )
+        return 'Approval actions are unavailable for this viewer.';
+      if (!approval && !secret && !offered('answer_question'))
+        return 'Answers are unavailable for this request.';
+      return undefined;
+    }
+    const unavailable = unavailableReason();
+    const hold =
+      holdReason ??
+      (failed && !refused
+        ? 'Check the previous submission before making another decision.'
+        : undefined);
+    const mayRetry =
+      failed &&
+      !unavailable &&
+      !holdReason &&
+      (action === 'withdraw'
+        ? offered('withdraw_request')
+        : action === 'granted'
+          ? offered('grant_approval') &&
+            command?.operation === 'approval.respond' &&
+            effect?.status === 'available' &&
+            command.detail === effect.detail &&
+            !!availableApprovalEffect(effect).effect
+          : action === 'denied'
+            ? offered('deny_approval')
+            : !secret && offered('answer_question'));
+    const send = (next: DecisionCommand) => {
+      if (
+        generation !== accountGeneration() ||
+        unavailable ||
+        holdReason ||
+        (failed && (!mayRetry || next !== command))
+      )
+        return;
+      if (
+        !cache.isMutating({
+          mutationKey,
+          predicate: ({ state }) => (state.variables as DecisionCommand)?.id === id,
+        })
+      )
+        mutation.mutate(next);
+    };
+    const identity = () => ({ id, itemId: item.id, rowId: row?.id, requestId: createRequestId() });
+    const respond = (decision: 'granted' | 'denied') => {
+      if (decision === 'granted' && !availableApprovalEffect(effect).effect) return;
+      send({
+        ...identity(),
+        operation: 'approval.respond',
+        turnId: item.turnId,
+        decision,
+        detail: effect?.status === 'available' ? effect.detail : undefined,
+      });
+    };
+    return {
+      pending,
+      failed,
+      action,
+      effect,
+      unavailable,
+      hold,
+      refresh: unavailable || failed ? refresh : undefined,
+      retry: mayRetry && command ? () => send(command) : undefined,
+      approve: approval && offered('grant_approval') ? () => respond('granted') : undefined,
+      deny: approval && offered('deny_approval') ? () => respond('denied') : undefined,
+      onWithdraw:
+        !unavailable && offered('withdraw_request')
+          ? () => send({ ...identity(), operation: 'pending-request.withdraw' })
+          : undefined,
+      onAnswer:
+        !approval && !secret && !unavailable
+          ? (request: string, answers: Record<string, [string]>) => {
+              if (request === id) send({ ...identity(), operation: 'question.answer', answers });
+            }
+          : undefined,
+    };
+  }
+  return { controls, statusFor };
 }
 
 /** Steps fold into the run. Commands join tool calls, file changes, and reasoning. */

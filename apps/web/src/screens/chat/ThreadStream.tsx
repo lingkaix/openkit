@@ -1,5 +1,4 @@
 import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
-import { createRequestId } from '@openkit/core-client';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import {
   type ComponentProps,
@@ -28,16 +27,15 @@ import {
 } from '../../primitives';
 import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
 import { openHrefForRow } from '../workspace/data';
-import { plainApprovalEffect } from './approval-effect';
+import { availableApprovalEffect } from './approval-effect';
 import {
   type ThreadItem,
+  useDecisionItem,
   useLiveThreadItems,
   useLoadEarlierItems,
-  useRespondApproval,
-  useSubmitTurnAnswers,
+  usePendingRequestDecision,
   useThreadItemCursor,
   useThreadItems,
-  useWithdrawPendingRequest,
 } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { ItemView } from './ItemView';
@@ -52,7 +50,7 @@ import {
   unplacedUnreadIds,
 } from './timeline/catch-up';
 import { selectedRunLabel, timelineCopy } from './timeline/copy';
-import { DecisionRowSheet, DecisionSheet } from './timeline/decision-sheet';
+import { DecisionSheet } from './timeline/decision-sheet';
 import {
   classifyRunError,
   freshnessCopy,
@@ -1044,9 +1042,6 @@ export function ThreadStream({
           : null);
     }
   }, [anchoredItemId, expandedTurnId, feedItems, historyLoading, lens, phone, stepsSheetId]);
-  const respond = useRespondApproval(workspaceId ?? '', threadId);
-  const submitAnswers = useSubmitTurnAnswers(workspaceId ?? '', threadId);
-  const withdraw = useWithdrawPendingRequest(workspaceId ?? '', threadId);
   const controlsReadOnly = Boolean(readOnly || !workspaceId || !connection.connected);
   const unreadIds = useThreadUnreadIds(
     workspaceId,
@@ -1186,11 +1181,20 @@ export function ThreadStream({
     Date.now()
   );
   const admissionHold = controlsReadOnly
-    ? 'Reconnect to respond to this approval.'
+    ? 'Reconnect to respond to this request.'
     : live.isError
-      ? 'Approval status could not be loaded. Reload this conversation to try again.'
+      ? 'Request status could not be loaded. Refresh to try again.'
       : undefined;
   const holdReason = admissionHold ?? fresh ?? undefined;
+  const { controls: decisionControls, statusFor } = usePendingRequestDecision(
+    workspaceId ?? '',
+    threadId,
+    {
+      dashboard,
+      statusFailed: live.isError || attention.isError,
+      holdReason: holdReason ?? (attention.isPending ? 'Checking request status…' : undefined),
+    }
+  );
   const admittedHistory = Boolean(timelineOn ? timelineWindow.data : items.data);
   const historyFault = timelineOn ? timelineWindow.error : items.error;
   const historyBusy = isBusyStatus(historyFault);
@@ -1389,6 +1393,45 @@ export function ThreadStream({
   }, [chromeHost, holdContent, narrativeOnly, phone]);
 
   shortcutActions.current = {};
+  const scoped = orderNeedsYou(scopeNeedsYou(attention.data ?? [], [threadId])).map((row) =>
+    toNeedsYouRow(row, openHrefForRow(row), undefined, carriedQuestion(feedItems, row.itemId))
+  );
+  const decisionId = sheets?.decisionId ?? localDecision;
+  const decisionItems = feedItems.filter(
+    (item): item is Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }> =>
+      item.type === 'approval-request' || item.type === 'user-input-request'
+  );
+  const decisionWalk = attentionWalk(scoped, decisionItems);
+  const openDecisionItemIds = openDecisionIds(decisionItems);
+  const openEntry =
+    decisionId == null
+      ? null
+      : (decisionWalk.find(
+          (entry) =>
+            entry.key === decisionId || entry.itemId === decisionId || entry.rowId === decisionId
+        ) ?? null);
+  const openRow = openEntry ? scoped.find((row) => row.id === openEntry.rowId) : undefined;
+  const openItem =
+    openEntry?.item ??
+    (decisionId == null
+      ? null
+      : (decisionItems.find(
+          (item) => item.id === decisionId && openDecisionItemIds.includes(item.id)
+        ) ?? null));
+  const selectedRow = openRow ? attention.data?.find((row) => row.id === openRow.id) : undefined;
+  const selected = useDecisionItem(
+    workspaceId,
+    threadId,
+    selectedRow,
+    openItem,
+    !!decisionId &&
+      !holdContent &&
+      !historyLoading &&
+      !historyError &&
+      !attention.isError &&
+      !live.isError &&
+      connection.connected
+  );
   if (holdContent) {
     return (
       <div className="flex min-h-dvh flex-col gap-5" aria-busy="true">
@@ -1457,9 +1500,6 @@ export function ThreadStream({
     mode,
   });
   const profileId = profile.state === 'ready' ? profile.profile.id : 'default';
-  const scoped = orderNeedsYou(scopeNeedsYou(attention.data ?? [], [threadId])).map((row) =>
-    toNeedsYouRow(row, openHrefForRow(row), undefined, carriedQuestion(feedItems, row.itemId))
-  );
   const latestTurn = dashboard?.turns.at(-1);
   const dashboardNow = dashboard?.now;
   const lastKnownAt = latestTurn?.completedAt ?? latestTurn?.startedAt;
@@ -1507,7 +1547,6 @@ export function ThreadStream({
     turn: latestTurn ?? null,
     awaitingDecision: scoped.length > 0,
   });
-  const decisionId = sheets?.decisionId ?? (phone ? localDecision : null);
   function openSheet(
     kind: 'decision' | 'steps' | 'inspect',
     id: string,
@@ -1531,27 +1570,6 @@ export function ThreadStream({
     setLocalSteps(null);
     setLocalInspect(null);
   }
-  const decisionItems = feedItems.filter(
-    (item): item is Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }> =>
-      item.type === 'approval-request' || item.type === 'user-input-request'
-  );
-  const decisionWalk = attentionWalk(scoped, decisionItems);
-  const openDecisionItemIds = openDecisionIds(decisionItems);
-  const openEntry =
-    decisionId == null
-      ? null
-      : (decisionWalk.find(
-          (entry) =>
-            entry.key === decisionId || entry.itemId === decisionId || entry.rowId === decisionId
-        ) ?? null);
-  const openRow = openEntry ? scoped.find((row) => row.id === openEntry.rowId) : undefined;
-  const openItem =
-    openEntry?.item ??
-    (decisionId == null
-      ? null
-      : (decisionItems.find(
-          (item) => item.id === decisionId && openDecisionItemIds.includes(item.id)
-        ) ?? null));
   const remainingDecisions = openDecisionsAfter(
     decisionWalk,
     openEntry?.key ?? decisionId,
@@ -1782,6 +1800,7 @@ export function ThreadStream({
     return (
       <TimelineNowProvider now={clock}>
         {placedChrome}
+        {renderDecisionSheet()}
         <div
           ref={timelineRoot}
           className="ok-timeline flex flex-col gap-5"
@@ -1838,23 +1857,75 @@ export function ThreadStream({
     );
   }
 
-  /** Explains why this request cannot currently be answered; the server remains the command authority. */
-  function approvalUnavailableReason(item: ThreadItem): string | undefined {
-    if (item.type !== 'approval-request') return undefined;
-    if (controlsReadOnly) return 'Reconnect to respond to this approval.';
-    if (live.isError)
-      return 'Approval status could not be loaded. Reload this conversation to try again.';
-    if (!dashboard) return 'Checking approval status…';
-    const state = dashboard.pendingRequests?.find(
-      (record) => record.requestId === item.approvalRequestId
+  function renderDecisionSheet() {
+    if (!decisionId || (!openRow && (attention.isPending || live.isPending))) return null;
+    const refresh = () => {
+      void live.refetch();
+      void attention.refetch();
+      if (selected.retry) void selected.retry();
+    };
+    const navigation = {
+      more: decisionsAfter,
+      onNext:
+        decisionsAfter > 0 && nextWalk
+          ? () => openSheet('decision', nextWalk.key, 'replace')
+          : undefined,
+      onClose: closeSheet,
+      onRefresh: refresh,
+    };
+    const item = selected.item;
+    if (!item) {
+      return (
+        <DecisionSheet
+          key={decisionId}
+          item={null}
+          actor=""
+          effectText={null}
+          {...navigation}
+          blocking={openRow?.blocking ?? false}
+          placeholder={{
+            title: openRow?.title ?? 'Decision',
+            outcome: !openRow ? statusFor(decisionId) : undefined,
+            createdAt: openRow?.createdAt,
+            loading: selected.loading,
+            failed: selected.failed || attention.isError,
+            onOpen:
+              openRow?.surfaceHref && onOpen
+                ? () => {
+                    closeSheet();
+                    activateNeedsYouRow(openRow, { threadId, onOpen });
+                  }
+                : undefined,
+          }}
+        />
+      );
+    }
+    const control = decisionControls(item, selectedRow);
+    return (
+      <DecisionSheet
+        key={decisionId}
+        {...navigation}
+        item={item}
+        actor={plainActorName(authorFor(item), 'worker')}
+        blocking={openRow?.blocking ?? false}
+        effectSummary={control.effect?.status === 'available' ? control.effect.summary : undefined}
+        effectText={
+          item.type === 'approval-request'
+            ? (availableApprovalEffect(control.effect).effect?.text ?? null)
+            : null
+        }
+        pending={control.pending}
+        pendingDecision={control.action}
+        failed={control.failed}
+        unavailable={control.unavailable}
+        holdReason={control.hold}
+        onRetry={control.retry}
+        onSubmitAnswers={control.onAnswer}
+        onApprove={control.approve}
+        onDeny={control.deny}
+        onWithdraw={control.onWithdraw}
+      />
     );
-    if (!state) return 'Request status is unavailable. Reload this conversation to check again.';
-    if (state.state !== 'pending')
-      return state.state === 'inspect-only'
-        ? 'This request requires inspection.'
-        : `This request is ${state.state}.`;
-    if (state.canRespond !== true) return 'Approval actions are unavailable for this viewer.';
-    return undefined;
   }
 
   function authorFor(item: ThreadItem): string | undefined {
@@ -1894,6 +1965,22 @@ export function ThreadStream({
     ) {
       return null;
     }
+    const control =
+      item.type === 'approval-request' || item.type === 'user-input-request'
+        ? decisionControls(
+            item,
+            attention.data?.find(
+              (row) =>
+                row.threadId === threadId &&
+                (row.itemId === item.id ||
+                  ((row.source.type === 'protocol_item' || row.source.type === 'approval') &&
+                    row.source.itemId === item.id) ||
+                  (item.type === 'approval-request' &&
+                    row.source.type === 'approval' &&
+                    row.source.approvalRequestId === item.approvalRequestId))
+            )
+          )
+        : undefined;
     const matchedObjective =
       item.type === 'user-message'
         ? dashboard?.taskInputs?.find((entry) => entry.itemId === item.id)?.objective
@@ -1911,12 +1998,7 @@ export function ThreadStream({
         authorName={authorFor(item)}
         requestObjective={matchedObjective ?? parsedObjective ?? undefined}
         readOnly={
-          controlsReadOnly ||
-          (item.type === 'user-input-request' &&
-            (live.isError ||
-              dashboard?.pendingRequests?.find(
-                (record) => record.requestId === item.userInputRequestId
-              )?.state !== 'pending'))
+          controlsReadOnly || (item.type === 'user-input-request' && !!control?.unavailable)
         }
         resolvedApproval={
           item.type === 'approval-request'
@@ -1938,68 +2020,28 @@ export function ThreadStream({
               )?.title
             : undefined
         }
-        approvalEffect={
-          item.type === 'approval-request'
-            ? dashboard?.pendingRequests?.find((row) => row.requestId === item.approvalRequestId)
-                ?.approvalEffect
+        approvalEffect={control?.effect}
+        onWithdrawApproval={control?.onWithdraw}
+        approvalUnavailableReason={control?.unavailable}
+        pendingDecision={control?.action}
+        holdReason={control?.hold ?? holdReason}
+        approvalPending={control?.pending}
+        approvalError={control?.failed}
+        onRetryApproval={control?.retry}
+        canApprove={!!control?.approve}
+        canDeny={!!control?.deny}
+        onApprovalDecision={
+          control
+            ? (_, __, decision) => (decision === 'granted' ? control.approve?.() : control.deny?.())
             : undefined
         }
-        onWithdrawApproval={(pendingRequestId) =>
-          withdraw.mutate({ pendingRequestId, requestId: createRequestId() })
-        }
-        approvalUnavailableReason={approvalUnavailableReason(item)}
-        pendingDecision={
-          item.type !== 'approval-request'
-            ? undefined
-            : withdraw.isPending && withdraw.variables?.pendingRequestId === item.approvalRequestId
-              ? 'withdraw'
-              : respond.isPending && respond.variables?.approvalRequestId === item.approvalRequestId
-                ? respond.variables.decision
-                : undefined
-        }
-        holdReason={holdReason}
-        approvalPending={
-          item.type === 'approval-request' &&
-          ((respond.isPending && respond.variables?.approvalRequestId === item.approvalRequestId) ||
-            (withdraw.isPending && withdraw.variables?.pendingRequestId === item.approvalRequestId))
-        }
-        approvalError={
-          item.type === 'approval-request' &&
-          ((respond.isError && respond.variables?.approvalRequestId === item.approvalRequestId) ||
-            (withdraw.isError && withdraw.variables?.pendingRequestId === item.approvalRequestId))
-        }
-        onRetryApproval={() => {
-          if (withdraw.isError && withdraw.variables) withdraw.mutate(withdraw.variables);
-          else if (respond.variables) respond.mutate(respond.variables);
-        }}
-        onApprovalDecision={(approvalRequestId, turnId, decision) =>
-          respond.mutate({
-            approvalRequestId,
-            turnId,
-            decision,
-            requestId: createRequestId(),
-          })
-        }
-        onSubmitAnswers={(userInputRequestId, answers) =>
-          submitAnswers.mutate({
-            userInputRequestId,
-            answers,
-            requestId: createRequestId(),
-          })
-        }
-        answerPending={
-          submitAnswers.isPending &&
-          item.type === 'user-input-request' &&
-          submitAnswers.variables?.userInputRequestId === item.userInputRequestId
-        }
-        answerError={
-          submitAnswers.isError &&
-          item.type === 'user-input-request' &&
-          submitAnswers.variables?.userInputRequestId === item.userInputRequestId
-        }
-        onRetryAnswers={() => {
-          if (submitAnswers.variables) submitAnswers.mutate(submitAnswers.variables);
-        }}
+        onSubmitAnswers={control?.onAnswer}
+        answerPending={control?.pending}
+        answerError={control?.failed}
+        answerMessage={control?.unavailable}
+        onWithdrawQuestion={control?.onWithdraw}
+        onRetryAnswers={control?.retry}
+        onRefreshRequest={control?.refresh}
         emphasizePrimary={emphasized.has(item.id)}
         onFollowUp={onFollowUp}
         followUpUnavailableReason={followUpUnavailableReason}
@@ -2524,42 +2566,7 @@ export function ThreadStream({
         </div>
       </ThreadReadReceipts>
       {inspector && !phone ? (portalNode ? createPortal(inspector, portalNode) : inspector) : null}
-      {openItem ? (
-        <DecisionSheet
-          item={openItem}
-          actor={plainActorName(authorFor(openItem), 'worker')}
-          blocking={openRow?.blocking ?? false}
-          effectText={
-            openItem.type === 'approval-request'
-              ? (plainApprovalEffect(
-                  dashboard?.pendingRequests?.find(
-                    (row) => row.requestId === openItem.approvalRequestId
-                  )?.approvalEffect
-                )?.text ?? null)
-              : null
-          }
-          more={decisionsAfter}
-          onNext={
-            decisionsAfter > 0 && nextWalk
-              ? () => openSheet('decision', nextWalk.key, 'replace')
-              : undefined
-          }
-          onClose={closeSheet}
-        />
-      ) : openEntry && openRow ? (
-        <DecisionRowSheet
-          title={openRow.title}
-          createdAt={openRow.createdAt}
-          blocking={openRow.blocking}
-          more={decisionsAfter}
-          onNext={
-            decisionsAfter > 0 && nextWalk
-              ? () => openSheet('decision', nextWalk.key, 'replace')
-              : undefined
-          }
-          onClose={closeSheet}
-        />
-      ) : null}
+      {renderDecisionSheet()}
       {stepsSheetId ? (
         <PhoneSheetFrame
           label={timelineCopy.stepsSheet}

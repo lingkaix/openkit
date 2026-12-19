@@ -1,15 +1,7 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
-import { type ReactNode, useCallback, useState } from 'react';
+import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  AssistantMessage,
-  Button,
-  InlineAlert,
-  ItemCard,
-  RadioGroup,
-  TextField,
-  UserMessage,
-} from '../../primitives';
+import { AssistantMessage, Button, InlineAlert, ItemCard, UserMessage } from '../../primitives';
 import {
   capInlineOutput,
   outputExceedsInlineOutputCap,
@@ -17,98 +9,18 @@ import {
 } from '../../primitives/inline-output';
 import { useSteerController } from '../../primitives/steer-context';
 import { ArtifactReference } from '../artifacts/ArtifactReference';
-import { plainApprovalEffect } from './approval-effect';
-import { AssistantHandoffQuestion, AssistantTaskHandoffLink } from './assistant-handoff';
+import { availableApprovalEffect } from './approval-effect';
+import { AssistantTaskHandoffLink } from './assistant-handoff';
 import type { ThreadItem } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { useDisplayedMessageBody } from './ThreadReadReceipts';
 import { timelineCopy } from './timeline/copy';
+import { ApprovalActions, useQuestionForm } from './timeline/decision-sheet';
 import { visibleStatusSummary, visibleStatusTitle } from './timeline/present';
 import { SteerOutcome } from './timeline/SteerOutcome';
 import { contextSummaryCopy } from './timeline/source';
 import { TimelineTime } from './timeline/TimelineTime';
 import { durationDateTime, formatDuration } from './timeline/time';
-
-/** Approving, denying, or withdrawing, with the consequence beside each control. */
-function ApprovalActions({
-  itemId,
-  pending,
-  pendingDecision,
-  holdReason,
-  canApprove,
-  emphasizePrimary,
-  onApprove,
-  onDeny,
-  onWithdraw,
-}: {
-  itemId: string;
-  pending: boolean;
-  pendingDecision?: 'granted' | 'denied' | 'withdraw';
-  holdReason?: string;
-  canApprove: boolean;
-  emphasizePrimary?: boolean;
-  onApprove: () => void;
-  onDeny: () => void;
-  onWithdraw?: () => void;
-}) {
-  const approveId = `approve-why-${itemId}`;
-  const denyId = `deny-why-${itemId}`;
-  const waitId = `decision-wait-${itemId}`;
-  const approvingId = `approving-${itemId}`;
-  const held = Boolean(holdReason);
-  const described = (id: string, own: boolean) =>
-    pending && own ? approvingId : pending || held ? waitId : id;
-  return (
-    <div className="flex flex-col items-end gap-1">
-      <p id={approveId}>{timelineCopy.approveConsequence}</p>
-      <p id={denyId}>{timelineCopy.denyConsequence}</p>
-      {pending && pendingDecision === 'granted' ? (
-        <p id={approvingId} role="status">
-          {timelineCopy.approving}
-        </p>
-      ) : null}
-      {pending ? <p id={waitId}>{timelineCopy.waitForDecision}</p> : null}
-      {!pending && held ? <p id={waitId}>{holdReason}</p> : null}
-      <div className="flex flex-wrap justify-end gap-2">
-        {canApprove ? (
-          <Button
-            size="sm"
-            isDisabled={pending || held}
-            aria-describedby={described(approveId, pendingDecision === 'granted')}
-            variant={emphasizePrimary === false ? 'secondary' : 'accent'}
-            {...(emphasizePrimary ? { 'data-emphasis': 'true' } : {})}
-            onPress={onApprove}
-          >
-            Approve
-          </Button>
-        ) : null}
-        <Button
-          size="sm"
-          variant="negative"
-          fillStyle="outline"
-          isDisabled={pending || held}
-          aria-describedby={described(denyId, pendingDecision === 'denied')}
-          onPress={onDeny}
-        >
-          Deny
-        </Button>
-        {onWithdraw ? (
-          <Button
-            size="sm"
-            isDisabled={pending || held}
-            aria-describedby={described(denyId, pendingDecision === 'withdraw')}
-            onPress={onWithdraw}
-          >
-            Withdraw
-          </Button>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-/** Protocol user-input request rendered by the inline Gate control. */
-type UserInputRequestItem = Extract<ThreadItem, { type: 'user-input-request' }>;
 
 export interface ItemViewProps {
   /** Item projected by the authoritative Thread stream. */
@@ -118,6 +30,8 @@ export interface ItemViewProps {
   /** Display-name projection for the recorded Item actor or assigned Turn Agent. */
   authorName?: string;
   /** Grant/deny an inline approval; omitted (or read-only) disables the actions. */
+  canApprove?: boolean;
+  canDeny?: boolean;
   onApprovalDecision?: (
     approvalRequestId: string,
     turnId: string,
@@ -147,6 +61,9 @@ export interface ItemViewProps {
   answerPending?: boolean;
   /** Whether this item's latest answer command failed. */
   answerError?: boolean;
+  answerMessage?: string;
+  onWithdrawQuestion?: () => void;
+  onRefreshRequest?: () => void;
   /** Retry the exact answer command retained by its mutation owner. */
   onRetryAnswers?: () => void;
   /** Dashboard initiating-request objective for this Item id, when the verified trace supplied one. */
@@ -169,7 +86,11 @@ export interface ItemViewProps {
 /** Properties for one protocol user-input request's bounded inline form. */
 interface UserInputRequestViewProps {
   /** Exact Gate request Item. */
-  item: UserInputRequestItem;
+  item: Extract<ThreadItem, { type: 'user-input-request' }>;
+  holdReason?: string;
+  message?: string;
+  onRefresh?: () => void;
+  onWithdraw?: () => void;
   /** Whether controls must remain visible but non-interactive. */
   readOnly: boolean;
   /** Whether the current answer submission is pending. */
@@ -196,143 +117,46 @@ function UserInputRequestView({
   pending,
   failed,
   onSubmit,
+  holdReason,
+  message,
+  onRefresh,
+  onWithdraw,
   onRetry,
   emphasizePrimary,
 }: UserInputRequestViewProps) {
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const requestId = item.userInputRequestId;
-  const [readyRequestId, setReadyRequestId] = useState<string | null>(null);
-  const onHandoffReady = useCallback(
-    (ready: boolean) => {
-      setReadyRequestId((current) => {
-        if (ready) return requestId;
-        return current === requestId ? null : current;
-      });
-    },
-    [requestId]
-  );
-  const containsSecret = item.questions.some((question) => question.isSecret);
-  const complete = item.questions.every((question) => Boolean(answers[question.id]?.trim()));
-  const confirmsExactHandoff =
-    Boolean(item.assistantHandoff) && Object.values(answers).includes('Confirm exact handoff');
-  const handoffReady = !confirmsExactHandoff || readyRequestId === requestId;
-
+  const form = useQuestionForm({
+    item,
+    pending,
+    holdReason,
+    onSubmit: readOnly ? undefined : onSubmit,
+    emphasizePrimary,
+  });
   return (
     <div role="status" aria-label="Needs your input">
-      <ItemCard
-        decision
-        kind="notice"
-        title="Needs your input"
-        meta={
-          item.questions.some((question) => question.question === item.prompt)
-            ? undefined
-            : item.prompt
-        }
-      >
-        {containsSecret ? (
-          <div className="flex flex-col gap-3">
-            {item.questions.map((question) => (
-              <div key={question.id}>
-                <p className="font-bold text-fg-strong">{question.header}</p>
-                <p className="text-xs text-fg-muted">{question.question}</p>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <form
-            className="flex flex-col gap-4"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (readOnly || pending || !complete || !handoffReady || !onSubmit) return;
-              const completeAnswers = Object.fromEntries(
-                item.questions.map((question) => [question.id, [answers[question.id] as string]])
-              ) as Record<string, [string]>;
-              onSubmit(item.userInputRequestId, completeAnswers);
-            }}
-          >
-            {item.questions.map((question) => (
-              <div key={question.id} className="flex flex-col gap-2">
-                {item.assistantHandoff ? (
-                  <AssistantHandoffQuestion
-                    handoff={item.assistantHandoff}
-                    onReady={onHandoffReady}
-                  />
-                ) : (
-                  <p className="text-xs text-fg-muted">{question.question}</p>
-                )}
-                {question.options ? (
-                  <>
-                    <RadioGroup
-                      aria-label={question.header}
-                      isDisabled={readOnly || pending}
-                      value={answers[question.id] ?? null}
-                      onChange={(value) =>
-                        setAnswers((current) => ({ ...current, [question.id]: value }))
-                      }
-                      items={question.options.map((option) => ({
-                        id: option.label,
-                        label: option.label,
-                        content: (
-                          <>
-                            <span className="font-bold text-fg-strong">{option.label}</span>
-                            <span className="text-xs text-fg-muted">{option.description}</span>
-                          </>
-                        ),
-                      }))}
-                    />
-                    {question.isOther ? (
-                      <TextField
-                        label="Other"
-                        isDisabled={readOnly || pending}
-                        value={
-                          question.options.some((option) => option.label === answers[question.id])
-                            ? ''
-                            : (answers[question.id] ?? '')
-                        }
-                        onChange={(value) =>
-                          setAnswers((current) => ({ ...current, [question.id]: value }))
-                        }
-                      />
-                    ) : null}
-                  </>
-                ) : (
-                  <TextField
-                    label={question.header}
-                    isDisabled={readOnly || pending}
-                    value={answers[question.id] ?? ''}
-                    onChange={(value) =>
-                      setAnswers((current) => ({ ...current, [question.id]: value }))
-                    }
-                  />
-                )}
-              </div>
-            ))}
-            {failed ? <InlineAlert message="Couldn't submit answers." onRetry={onRetry} /> : null}
-            {!readOnly ? (
-              <>
-                <p id={`answer-why-${item.id}`}>{timelineCopy.answerConsequence}</p>
-                {pending ? (
-                  <p id={`answer-wait-${item.id}`}>{timelineCopy.waitForDecision}</p>
-                ) : null}
-                {!complete && !pending ? (
-                  <p id={`answer-wait-${item.id}`}>Answer every question first.</p>
-                ) : null}
-                <Button
-                  type="submit"
-                  className="self-start"
-                  isDisabled={!complete || pending || !handoffReady}
-                  aria-describedby={
-                    pending || !complete ? `answer-wait-${item.id}` : `answer-why-${item.id}`
-                  }
-                  variant={emphasizePrimary === false ? 'secondary' : 'accent'}
-                  {...(emphasizePrimary ? { 'data-emphasis': 'true' } : {})}
-                >
-                  {pending ? 'Submitting answers' : 'Submit answers'}
-                </Button>
-              </>
+      <ItemCard decision kind="notice" title="Needs your input">
+        <div className="flex flex-col gap-4">
+          <div className="flex min-w-0 flex-col gap-3 [overflow-wrap:anywhere]">{form?.body}</div>
+          {message ? <p>{message}</p> : null}
+          {failed && !message ? (
+            <InlineAlert
+              message="Couldn't submit answers. Check the request before retrying."
+              onRetry={readOnly ? undefined : onRetry}
+            />
+          ) : null}
+          <div className="flex flex-col items-start gap-2">
+            {form?.submit}
+            {onRefresh ? (
+              <Button variant="secondary" onPress={onRefresh}>
+                Refresh
+              </Button>
             ) : null}
-          </form>
-        )}
+            {onWithdraw ? (
+              <Button variant="secondary" isDisabled={pending || !!holdReason} onPress={onWithdraw}>
+                Withdraw
+              </Button>
+            ) : null}
+          </div>
+        </div>
       </ItemCard>
     </div>
   );
@@ -398,6 +222,8 @@ export function ItemView({
   viewerUserId,
   authorName,
   onApprovalDecision,
+  canApprove = true,
+  canDeny = true,
   approvalRequestTitle,
   resolvedApproval,
   approvalUnavailableReason,
@@ -410,6 +236,9 @@ export function ItemView({
   onSubmitAnswers,
   answerPending,
   answerError,
+  answerMessage,
+  onWithdrawQuestion,
+  onRefreshRequest,
   onRetryAnswers,
   requestObjective,
   emphasizePrimary,
@@ -548,18 +377,8 @@ export function ItemView({
     }
 
     case 'approval-request': {
-      const sourceEffectOversized =
-        approvalEffect?.status === 'available' &&
-        (outputExceedsInlineOutputCap(utf8ByteLength(approvalEffect.summary)) ||
-          outputExceedsInlineOutputCap(utf8ByteLength(approvalEffect.detail)));
-      const plainEffect =
-        approvalEffect?.status === 'available' && !sourceEffectOversized
-          ? plainApprovalEffect(approvalEffect)
-          : null;
-      const approvalEffectOversized = Boolean(
-        sourceEffectOversized ||
-          (plainEffect && outputExceedsInlineOutputCap(utf8ByteLength(plainEffect.detailText)))
-      );
+      const { effect: plainEffect, oversized: approvalEffectOversized } =
+        availableApprovalEffect(approvalEffect);
       const approvalEffectAvailable = Boolean(plainEffect && !approvalEffectOversized);
       return (
         <div aria-live="polite" className="flex flex-col gap-2">
@@ -579,16 +398,27 @@ export function ItemView({
               approvalUnavailableReason ||
               !onApprovalDecision ? undefined : (
                 <ApprovalActions
-                  itemId={item.id}
+                  key={plainEffect?.text}
+                  effectName={
+                    (approvalEffect?.status === 'available' && approvalEffect.summary.trim()) ||
+                    item.title
+                  }
+                  destructive={item.kind === 'destructive-action'}
                   pending={Boolean(approvalPending)}
                   pendingDecision={pendingDecision}
                   holdReason={holdReason}
                   canApprove={approvalEffectAvailable}
                   emphasizePrimary={emphasizePrimary}
-                  onApprove={() =>
-                    onApprovalDecision?.(item.approvalRequestId, item.turnId, 'granted')
+                  onApprove={
+                    !canApprove
+                      ? undefined
+                      : () => onApprovalDecision?.(item.approvalRequestId, item.turnId, 'granted')
                   }
-                  onDeny={() => onApprovalDecision?.(item.approvalRequestId, item.turnId, 'denied')}
+                  onDeny={
+                    !canDeny
+                      ? undefined
+                      : () => onApprovalDecision?.(item.approvalRequestId, item.turnId, 'denied')
+                  }
                   onWithdraw={
                     onWithdrawApproval
                       ? () => onWithdrawApproval(item.approvalRequestId)
@@ -637,9 +467,14 @@ export function ItemView({
             {approvalPending && pendingDecision !== 'granted' ? (
               <p role="status">{timelineCopy.waitForDecision}</p>
             ) : null}
-            {approvalError && !resolvedApproval ? (
+            {onRefreshRequest && !resolvedApproval ? (
+              <Button variant="secondary" onPress={onRefreshRequest}>
+                Refresh
+              </Button>
+            ) : null}
+            {approvalError && !resolvedApproval && !approvalUnavailableReason ? (
               <InlineAlert
-                message="Couldn't submit this decision."
+                message="Couldn't submit this decision. Check the request before retrying."
                 onRetry={readOnly || approvalUnavailableReason ? undefined : onRetryApproval}
               />
             ) : null}
@@ -662,6 +497,10 @@ export function ItemView({
         <UserInputRequestView
           item={item}
           readOnly={Boolean(readOnly)}
+          holdReason={holdReason}
+          message={answerMessage}
+          onRefresh={onRefreshRequest}
+          onWithdraw={onWithdrawQuestion}
           pending={Boolean(answerPending)}
           failed={Boolean(answerError)}
           onSubmit={onSubmitAnswers}

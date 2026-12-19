@@ -169,6 +169,39 @@ const USER_INPUT_ITEMS = ItemSchema.array().parse([
   },
 ]);
 
+function pendingActions(kind: 'question' | 'approval') {
+  const item = kind === 'question' ? USER_INPUT_ITEMS[0] : ITEMS[2];
+  if (!item || item.owner.kind !== 'workspace') throw new Error('Pending request fixture');
+  const scope = {
+    workspaceId: item.owner.workspaceId,
+    threadId: item.threadId,
+    turnId: item.turnId,
+    itemId: item.id,
+  };
+  const source =
+    item.type === 'approval-request'
+      ? { ...scope, type: 'approval', approvalRequestId: item.approvalRequestId }
+      : { ...scope, type: 'protocol_item', itemType: item.type };
+  const actions =
+    kind === 'question'
+      ? ['answer_question']
+      : ['grant_approval', 'deny_approval', 'withdraw_request'];
+  return async () => ({
+    items: [
+      {
+        ...scope,
+        source,
+        kind,
+        id: 'pending',
+        title: 'Review request',
+        summary: 'Pending',
+        createdAt: item.createdAt,
+        actions: actions.map((kind) => ({ kind, label: kind, method: 'POST' })),
+      },
+    ],
+  });
+}
+
 type CoreOverrides = Partial<Record<string, unknown>>;
 type AppOverrides = Partial<Record<string, unknown>>;
 
@@ -1847,6 +1880,7 @@ describe('chat thread (boards 02/03)', () => {
       {
         'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
         'pending-request.withdraw': vi.fn().mockResolvedValue({}),
+        'attention.list': pendingActions('approval'),
       },
       {
         'thread.dashboard': vi.fn().mockResolvedValue({
@@ -1927,6 +1961,8 @@ describe('chat thread (boards 02/03)', () => {
       screen.getByRole('region', { name: 'Runtime activity' }).querySelector('button')
     ).toBeNull();
     await user.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(respondApproval).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', { name: 'Confirm approval' }));
     expect(respondApproval).toHaveBeenCalledWith({
       approvalRequestId: 'ap1',
       ...{
@@ -2030,6 +2066,8 @@ describe('chat thread (boards 02/03)', () => {
       )
     );
     await userEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(respondApproval).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm approval' }));
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(screen.getByText('Approving…')).toBeInTheDocument();
     pending.reject(new Error('request failed'));
@@ -2212,6 +2250,7 @@ describe('chat thread (boards 02/03)', () => {
       {
         'thread.items': vi.fn().mockResolvedValue({ items: USER_INPUT_ITEMS, nextCursor: null }),
         'question.answer': answerUserInput,
+        'attention.list': pendingActions('question'),
       },
       {
         'thread.dashboard': vi.fn().mockResolvedValue({
@@ -2293,6 +2332,7 @@ describe('chat thread (boards 02/03)', () => {
       {
         'thread.items': vi.fn().mockResolvedValue({ items: otherItems, nextCursor: null }),
         'question.answer': answerUserInput,
+        'attention.list': pendingActions('question'),
       },
       {
         'thread.dashboard': vi.fn().mockResolvedValue({
@@ -2349,6 +2389,7 @@ describe('chat thread (boards 02/03)', () => {
       {
         'thread.items': vi.fn().mockResolvedValue({ items: USER_INPUT_ITEMS, nextCursor: null }),
         'question.answer': answerUserInput,
+        'attention.list': pendingActions('question'),
       },
       {
         'thread.dashboard': vi.fn().mockResolvedValue({
@@ -3815,6 +3856,8 @@ describe('live turn subscription (S6)', () => {
         await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
       } else {
         await user.click(await screen.findByRole('button', { name: 'Approve' }));
+        expect(respondApproval).not.toHaveBeenCalled();
+        await user.click(await screen.findByRole('button', { name: 'Confirm approval' }));
         await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
       }
 

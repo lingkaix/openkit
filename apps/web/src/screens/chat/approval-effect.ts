@@ -1,4 +1,5 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
+import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 
 /** Plain-text exact effect used by inline, overview, and phone approval decisions. */
 export type PlainApprovalEffect = {
@@ -59,7 +60,7 @@ export function approvalEffectDetailPlainText(detail: string): string | null {
     if (error instanceof EffectDepthExceeded) return null;
     throw error;
   }
-  return lines.length > 0 ? lines.join('\n') : 'No effect fields.';
+  return lines.length > 0 ? lines.join('\n') : null;
 }
 
 /** Projects the authorized server preview, or null when its detail cannot be shown completely. */
@@ -189,4 +190,15 @@ function quotedExactText(value: string): string {
 
 function spaces(count: number): string {
   return ' '.repeat(count);
+}
+
+/** Both decision surfaces require the full source and the complete rendered effect. */
+export function availableApprovalEffect(preview: ApprovalEffectPreview | undefined) {
+  const over = (text: string) => outputExceedsInlineOutputCap(utf8ByteLength(text));
+  if (preview?.status === 'available' && (over(preview.summary) || over(preview.detail)))
+    return { effect: null, oversized: true };
+  const effect = plainApprovalEffect(preview);
+  return effect && over(effect.text)
+    ? { effect: null, oversized: true }
+    : { effect, oversized: false };
 }

@@ -1,18 +1,13 @@
-import { useCallback, useState } from 'react';
-import { Button, RadioGroup, TextField } from '../../../primitives';
-import {
-  capInlineOutput,
-  outputExceedsInlineOutputCap,
-  utf8ByteLength,
-} from '../../../primitives/inline-output';
+import { type ReactNode, useCallback, useId, useState } from 'react';
+import { Button, InlineAlert, RadioGroup, Skeleton, TextField } from '../../../primitives';
+import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../../primitives/inline-output';
 import { AssistantHandoffQuestion } from '../assistant-handoff';
-import type { ThreadItem } from '../data';
+import type { DecisionItem, ThreadItem } from '../data';
 import { fillCopy, timelineCopy } from './copy';
 import { attentionRunClock } from './needs-you';
 import { PhoneSheetFrame } from './PhoneChrome';
 import { TimelineTime } from './TimelineTime';
 
-type DecisionItem = Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }>;
 type QuestionItem = Extract<ThreadItem, { type: 'user-input-request' }>;
 
 /**
@@ -22,9 +17,11 @@ type QuestionItem = Extract<ThreadItem, { type: 'user-input-request' }>;
  */
 export function DecisionSheet({
   item,
+  placeholder,
   actor,
   blocking,
   effectText,
+  effectSummary,
   pending,
   holdReason,
   more,
@@ -34,12 +31,25 @@ export function DecisionSheet({
   onNext,
   onClose,
   failed,
+  unavailable,
+  onWithdraw,
+  onRefresh,
+  pendingDecision,
   onRetry,
 }: {
-  item: DecisionItem;
+  item: DecisionItem | null;
+  placeholder?: {
+    title: string;
+    createdAt?: string;
+    outcome?: string;
+    loading: boolean;
+    failed: boolean;
+    onOpen?: () => void;
+  };
   actor: string;
   blocking: boolean;
   effectText: string | null;
+  effectSummary?: string;
   pending?: boolean;
   holdReason?: string;
   more: number;
@@ -50,151 +60,119 @@ export function DecisionSheet({
   onClose: () => void;
   /** The last command failed. Retry replays its retained variables. */
   failed?: boolean;
+  unavailable?: string;
+  onRefresh?: () => void;
+  onWithdraw?: () => void;
+  pendingDecision?: 'granted' | 'denied' | 'withdraw';
   onRetry?: () => void;
 }) {
-  const question = item.type === 'user-input-request';
-  const secret = question && item.questions.some((entry) => entry.isSecret);
-  const effectOversized =
-    !question && effectText !== null && outputExceedsInlineOutputCap(utf8ByteLength(effectText));
-  const missing = !question && (!effectText || effectOversized);
-  const held = Boolean(holdReason);
-  const approveId = `sheet-approve-${item.id}`;
-  const denyId = `sheet-deny-${item.id}`;
-  const missingId = `sheet-missing-${item.id}`;
-  const holdId = `sheet-hold-${item.id}`;
-  const handoff = question ? item.assistantHandoff : undefined;
-  const requestId = question ? item.userInputRequestId : '';
-  const [readyRequestId, setReadyRequestId] = useState<string | null>(null);
-  const onHandoffReady = useCallback(
-    (ready: boolean) => {
-      setReadyRequestId((current) => {
-        if (ready) return requestId;
-        return current === requestId ? null : current;
-      });
-    },
-    [requestId]
-  );
-  const answerState = useQuestionAnswers(question ? item : null);
-  const confirmsExactHandoff =
-    Boolean(handoff) && Object.values(answerState?.answers ?? {}).includes('Confirm exact handoff');
-  const handoffReady = !confirmsExactHandoff || readyRequestId === requestId;
+  const question = item?.type === 'user-input-request';
+  const form = useQuestionForm({
+    item: question ? item : null,
+    pending: !!pending,
+    holdReason,
+    onSubmit: onSubmitAnswers,
+  });
+  const navigation = { blocking, more, onNext, onClose, onRefresh };
+  if (!item) return <DecisionRowSheet title="Decision" {...navigation} {...placeholder} />;
+  const missing = !effectText || outputExceedsInlineOutputCap(utf8ByteLength(effectText));
   return (
-    <PhoneSheetFrame
-      label={timelineCopy.decisionSheet}
-      mode="full"
-      onClose={onClose}
-      footer={
-        <div data-decision-footer="" className="flex flex-col gap-3">
-          <p id={question ? `sheet-answer-${item.id}` : approveId}>
-            {question ? timelineCopy.answerConsequence : timelineCopy.approveConsequence}
-          </p>
-          {!question ? <p id={denyId}>{timelineCopy.denyConsequence}</p> : null}
-          {missing ? <p id={missingId}>{timelineCopy.exactEffectMissing}</p> : null}
-          {holdReason ? <p id={holdId}>{holdReason}</p> : null}
-          {failed && onRetry ? (
-            <button type="button" className="text-left underline" onClick={onRetry}>
-              Retry
-            </button>
-          ) : null}
-          {question && answerState && !secret ? (
-            <QuestionSubmit
-              item={item}
-              pending={Boolean(pending)}
-              held={held}
-              holdId={holdId}
-              state={answerState}
-              confirmationReady={handoffReady}
-              onSubmit={onSubmitAnswers}
+    <DecisionRowSheet
+      title={item.type === 'approval-request' ? item.title : item.prompt}
+      {...navigation}
+      actions={
+        <>
+          {form?.submit}
+          {!question && !unavailable ? (
+            <ApprovalActions
+              key={effectText}
+              sheet
+              canApprove={!missing}
+              pending={!!pending}
+              holdReason={holdReason}
+              pendingDecision={pendingDecision}
+              effectName={effectSummary?.trim() || item.title}
+              destructive={item.kind === 'destructive-action'}
+              onApprove={onApprove}
+              onDeny={onDeny}
+              onWithdraw={onWithdraw}
             />
           ) : null}
-          {!question ? (
-            <div className="flex gap-2">
-              <Button
-                variant="negative"
-                fillStyle="outline"
-                className="flex-1"
-                isDisabled={Boolean(pending) || held}
-                aria-describedby={held ? holdId : denyId}
-                onPress={onDeny}
-              >
-                Deny
-              </Button>
-              <Button
-                variant="accent"
-                className="flex-1"
-                isDisabled={missing || Boolean(pending) || held}
-                aria-describedby={held ? holdId : missing ? missingId : approveId}
-                onPress={onApprove}
-              >
-                Approve
-              </Button>
-            </div>
+          {question && onWithdraw ? (
+            <Button variant="secondary" isDisabled={!!holdReason || pending} onPress={onWithdraw}>
+              Withdraw
+            </Button>
           ) : null}
-          {more > 0 && onNext ? (
-            <button type="button" className="text-left" onClick={onNext}>
-              {fillCopy(timelineCopy.nextDecision, { count: more })}
-            </button>
+          {failed && onRetry ? (
+            <Button variant="secondary" onPress={onRetry}>
+              Retry
+            </Button>
           ) : null}
-        </div>
+          {onRefresh && (unavailable || failed || (!question && missing) || holdReason) ? (
+            <Button variant="secondary" onPress={onRefresh}>
+              Refresh
+            </Button>
+          ) : null}
+        </>
       }
     >
-      <div data-decision-body="" className="flex flex-col gap-3">
-        {question && answerState ? (
-          secret ? (
-            <SecretRefusal item={item} />
-          ) : (
-            <QuestionBody
-              item={item}
-              pending={Boolean(pending)}
-              held={held}
-              state={answerState}
-              onHandoffReady={onHandoffReady}
-            />
-          )
-        ) : (
-          <p className="text-base font-medium text-fg">
-            {item.type === 'approval-request' ? item.title : ''}
-          </p>
-        )}
-        <p className="ok-meta">
-          <span>{actor}</span>
-          <span aria-hidden="true"> · </span>
-          <TimelineTime iso={item.createdAt} />
-        </p>
-        <p className="ok-meta">
-          {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
-        </p>
-        {!question && effectText ? (
-          <section aria-label="Complete exact effect">
-            {capInlineOutput(
-              utf8ByteLength(effectText),
-              <p className="overflow-auto whitespace-pre-wrap break-all">{effectText}</p>
-            )}
-          </section>
-        ) : null}
-        {!question && !effectText ? <p>{timelineCopy.exactEffectMissing}</p> : null}
-      </div>
-    </PhoneSheetFrame>
+      <p className="ok-meta">
+        <span>{actor}</span> · <TimelineTime iso={item.createdAt} />
+      </p>
+      <p className="ok-meta">
+        {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
+      </p>
+      {failed && onRetry ? (
+        <InlineAlert
+          message={
+            question
+              ? "We couldn't confirm your answer. Check the request before retrying."
+              : "We couldn't confirm your decision. Check the request before retrying."
+          }
+        />
+      ) : null}
+      {unavailable ? <p role="status">{unavailable}</p> : null}
+      {form?.body}
+      {!question ? <p className="text-base font-medium text-fg">{item.title}</p> : null}
+      {!question && !missing && !unavailable ? (
+        <section aria-label="Complete exact effect">
+          <p className="overflow-auto whitespace-pre-wrap break-all">{effectText}</p>
+        </section>
+      ) : null}
+    </DecisionRowSheet>
   );
 }
 
 /**
- * One attention row whose request item is not in the loaded window.
- * The row's own title is shown. No question text is invented.
+ * Keep one focus trap mounted while the selected row resolves to an exact Item.
  */
 export function DecisionRowSheet({
+  children,
+  actions,
   title,
   createdAt,
   startedAt,
+  outcome,
+  loading,
+  failed,
+  onRefresh,
+  onOpen,
   blocking,
   more,
   onNext,
   onClose,
 }: {
+  children?: ReactNode;
+  actions?: ReactNode;
   title: string;
-  createdAt: string;
+  createdAt?: string;
   /** Recorded run start. Null or absent shows no run clock. */
   startedAt?: string | null;
+  outcome?: string;
+  loading?: boolean;
+  failed?: boolean;
+  onRefresh?: () => void;
+  onOpen?: () => void;
   blocking: boolean;
   more: number;
   onNext?: () => void;
@@ -207,39 +185,73 @@ export function DecisionRowSheet({
       mode="full"
       onClose={onClose}
       footer={
-        more > 0 && onNext ? (
-          <div data-decision-footer="">
-            <button type="button" className="text-left" onClick={onNext}>
+        <div
+          data-decision-footer=""
+          className="flex min-h-0 max-h-[50dvh] flex-col gap-2 overflow-y-auto pb-3"
+        >
+          {actions}
+          {!children && !outcome && onRefresh && !loading ? (
+            <Button onPress={onRefresh}>{failed ? 'Try again' : 'Refresh'}</Button>
+          ) : null}
+          {onOpen ? (
+            <Button variant="secondary" onPress={onOpen}>
+              Open conversation
+            </Button>
+          ) : null}
+          {more > 0 && onNext ? (
+            <Button variant="secondary" onPress={onNext}>
               {fillCopy(timelineCopy.nextDecision, { count: more })}
-            </button>
-          </div>
-        ) : undefined
+            </Button>
+          ) : null}
+        </div>
       }
     >
-      <div data-decision-body="" className="flex flex-col gap-3">
-        <p className="text-base font-medium text-fg">{title}</p>
-        {runAt ? <p className="ok-meta">{runAt}</p> : null}
-        <p className="ok-meta">
-          <TimelineTime iso={createdAt} />
-        </p>
-        <p className="ok-meta">
-          {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
-        </p>
+      <div data-decision-body="" className="flex flex-col gap-3 [overflow-wrap:anywhere]">
+        {children ??
+          (outcome ? (
+            <p role="status">{outcome}</p>
+          ) : (
+            <>
+              {loading ? (
+                <>
+                  <p role="status">Loading request…</p>
+                  <Skeleton lines={2} />
+                </>
+              ) : failed ? (
+                <InlineAlert message="Couldn't load this request." />
+              ) : (
+                <p role="status">Request status is unavailable.</p>
+              )}
+              <p className="text-base font-medium text-fg">{title}</p>
+              {runAt ? <p className="ok-meta">{runAt}</p> : null}
+              {createdAt ? (
+                <p className="ok-meta">
+                  <TimelineTime iso={createdAt} />
+                </p>
+              ) : null}
+              <p className="ok-meta">
+                {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
+              </p>
+            </>
+          ))}
       </div>
     </PhoneSheetFrame>
   );
 }
 
 function useQuestionAnswers(item: QuestionItem | null) {
-  const [forItem, setForItem] = useState(item?.id ?? '');
+  const identity =
+    item && !item.questions.some((entry) => entry.isSecret)
+      ? [item.threadId, item.turnId, item.id, item.userInputRequestId].join('/')
+      : '';
+  const [forItem, setForItem] = useState(identity);
   const [answers, setAnswers] = useState<Record<string, string>>({});
-  if (!item) return null;
-  if (forItem !== item.id) {
-    setForItem(item.id);
+  if (forItem !== identity) {
+    setForItem(identity);
     setAnswers({});
   }
   return {
-    answers: forItem === item.id ? answers : {},
+    answers: forItem === identity ? answers : {},
     setAnswers,
   };
 }
@@ -248,10 +260,11 @@ function useQuestionAnswers(item: QuestionItem | null) {
 function SecretRefusal({ item }: { item: QuestionItem }) {
   const seen = new Set<string>();
   const prompt = item.prompt.trim();
-  const showPrompt = prompt.length > 0;
+  const showPrompt = !item.assistantHandoff && prompt.length > 0;
   if (showPrompt) seen.add(prompt);
   return (
     <>
+      <p role="status">This request asks for a secret. Web can't send secret answers.</p>
       {showPrompt ? <p className="text-base font-medium text-fg">{item.prompt}</p> : null}
       {item.questions.map((entry) => {
         const text = entry.question.trim();
@@ -283,7 +296,7 @@ function QuestionBody({
 }) {
   const seen = new Set<string>();
   const prompt = item.prompt.trim();
-  const showPrompt = prompt.length > 0 && !seen.has(prompt);
+  const showPrompt = !item.assistantHandoff && prompt.length > 0 && !seen.has(prompt);
   if (showPrompt) seen.add(prompt);
   return (
     <>
@@ -345,47 +358,199 @@ function QuestionBody({
   );
 }
 
-function QuestionSubmit({
+/** The card and the sheet use the same fields, handoff readiness and exact answer map. */
+export function useQuestionForm({
   item,
   pending,
-  held,
-  holdId,
-  state,
-  confirmationReady,
+  holdReason,
   onSubmit,
+  emphasizePrimary,
 }: {
-  item: QuestionItem;
+  item: QuestionItem | null;
   pending: boolean;
-  held: boolean;
-  holdId: string;
-  state: { answers: Record<string, string> };
-  confirmationReady: boolean;
-  onSubmit?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
+  holdReason?: string;
+  onSubmit?: (requestId: string, answers: Record<string, [string]>) => void;
+  emphasizePrimary?: boolean;
 }) {
-  const complete = item.questions.every((entry) => Boolean(state.answers[entry.id]?.trim()));
-  const why = `sheet-answer-${item.id}`;
-  const canSubmit = complete && confirmationReady;
+  const why = useId();
+  const state = useQuestionAnswers(onSubmit ? item : null);
+  const requestId = item?.userInputRequestId;
+  const [readyRequestId, setReadyRequestId] = useState<string | undefined>();
+  const onHandoffReady = useCallback(
+    (ready: boolean) => {
+      setReadyRequestId((current) =>
+        ready ? requestId : current === requestId ? undefined : current
+      );
+    },
+    [requestId]
+  );
+  if (!item) return null;
+  if (item.questions.some((entry) => entry.isSecret)) {
+    return { body: <SecretRefusal item={item} />, submit: null };
+  }
+  const complete =
+    item.questions.length > 0 &&
+    item.questions.every((entry) => Boolean(state.answers[entry.id]?.trim()));
+  const confirming =
+    item.assistantHandoff && Object.values(state.answers).includes('Confirm exact handoff');
+  const canSubmit =
+    complete &&
+    (!confirming || readyRequestId === requestId) &&
+    !pending &&
+    !holdReason &&
+    !!onSubmit;
+  return {
+    body: (
+      <QuestionBody
+        item={item}
+        pending={pending}
+        held={!!holdReason || !onSubmit}
+        state={state}
+        onHandoffReady={onHandoffReady}
+      />
+    ),
+    submit: onSubmit ? (
+      <>
+        <p id={why}>
+          {holdReason ??
+            (pending
+              ? timelineCopy.waitForDecision
+              : !complete
+                ? 'Answer every question first.'
+                : timelineCopy.answerConsequence)}
+        </p>
+        {!complete && !holdReason && !pending ? <p>{timelineCopy.answerConsequence}</p> : null}
+        <Button
+          isDisabled={!canSubmit}
+          aria-describedby={why}
+          variant={emphasizePrimary === false ? 'secondary' : 'accent'}
+          {...(emphasizePrimary ? { 'data-emphasis': 'true' } : {})}
+          onPress={() => {
+            if (!canSubmit) return;
+            onSubmit(
+              item.userInputRequestId,
+              Object.fromEntries(
+                item.questions.map((entry) => [entry.id, [state.answers[entry.id] as string]])
+              )
+            );
+          }}
+        >
+          {pending ? 'Submitting answers' : 'Submit answers'}
+        </Button>
+      </>
+    ) : null,
+  };
+}
+
+/** Approving, denying, or withdrawing, with the consequence beside each control. */
+export function ApprovalActions({
+  sheet,
+  effectName,
+  destructive,
+  pending,
+  pendingDecision,
+  holdReason,
+  canApprove,
+  emphasizePrimary,
+  onApprove,
+  onDeny,
+  onWithdraw,
+}: {
+  sheet?: boolean;
+  effectName: string;
+  destructive?: boolean;
+  pending: boolean;
+  pendingDecision?: 'granted' | 'denied' | 'withdraw';
+  holdReason?: string;
+  canApprove: boolean;
+  emphasizePrimary?: boolean;
+  onApprove?: () => void;
+  onDeny?: () => void;
+  onWithdraw?: () => void;
+}) {
+  const itemId = useId();
+  const [confirm, setConfirm] = useState(false);
+  const missingId = useId();
+  const approveId = `approve-why-${itemId}`;
+  const denyId = `deny-why-${itemId}`;
+  const waitId = `decision-wait-${itemId}`;
+  const approvingId = `approving-${itemId}`;
+  const held = Boolean(holdReason);
+  if (confirm && (held || pending || !canApprove || !onApprove)) setConfirm(false);
+  const described = (id: string, own: boolean) =>
+    pending && own && pendingDecision === 'granted' ? approvingId : pending || held ? waitId : id;
   return (
-    <>
-      {!complete && !pending && !held ? (
-        <p id={`${why}-wait`}>Answer every question first.</p>
+    <div className={sheet ? 'flex flex-col gap-2' : 'flex flex-col items-end gap-1'}>
+      {sheet && !canApprove ? <p id={missingId}>{timelineCopy.exactEffectMissing}</p> : null}
+      <p id={approveId}>{timelineCopy.approveConsequence}</p>
+      <p id={denyId}>{timelineCopy.denyConsequence}</p>
+      {pending && pendingDecision === 'granted' ? (
+        <p id={approvingId} role="status">
+          {timelineCopy.approving}
+        </p>
       ) : null}
-      <Button
-        className="self-start"
-        isDisabled={!canSubmit || pending || held || !onSubmit}
-        aria-describedby={held ? holdId : !complete || pending ? `${why}-wait` : why}
-        onPress={() => {
-          if (!onSubmit || !canSubmit || held) return;
-          onSubmit(
-            item.userInputRequestId,
-            Object.fromEntries(
-              item.questions.map((entry) => [entry.id, [state.answers[entry.id] as string]])
-            )
-          );
-        }}
-      >
-        {pending ? 'Submitting answers' : 'Submit answers'}
-      </Button>
-    </>
+      {pending ? <p id={waitId}>{timelineCopy.waitForDecision}</p> : null}
+      {!pending && held ? <p id={waitId}>{holdReason}</p> : null}
+      {confirm && !held && !pending && canApprove && onApprove ? (
+        <>
+          <p role="status" className="[overflow-wrap:anywhere]">
+            Confirm “{effectName}”?{' '}
+            {destructive
+              ? 'This action cannot be undone.'
+              : 'You cannot withdraw this approval. Ending access later cannot undo completed actions, reverse charges or take back information already shared.'}
+          </p>
+          <Button
+            autoFocus
+            variant={destructive ? 'negative' : emphasizePrimary === false ? 'secondary' : 'accent'}
+            onPress={() => {
+              setConfirm(false);
+              onApprove();
+            }}
+          >
+            Confirm approval
+          </Button>
+          <Button variant="secondary" onPress={() => setConfirm(false)}>
+            Back
+          </Button>
+        </>
+      ) : (
+        <div className={sheet ? 'flex flex-col gap-2' : 'flex flex-wrap justify-end gap-2'}>
+          {canApprove || sheet ? (
+            <Button
+              size={sheet ? 'md' : 'sm'}
+              isDisabled={!canApprove || !onApprove || pending || held}
+              aria-describedby={
+                !canApprove ? missingId : described(approveId, pendingDecision === 'granted')
+              }
+              variant={emphasizePrimary === false ? 'secondary' : 'accent'}
+              {...(emphasizePrimary ? { 'data-emphasis': 'true' } : {})}
+              onPress={() => setConfirm(true)}
+            >
+              Approve
+            </Button>
+          ) : null}
+          <Button
+            size={sheet ? 'md' : 'sm'}
+            variant="secondary"
+            fillStyle="outline"
+            isDisabled={!onDeny || pending || held}
+            aria-describedby={described(denyId, pendingDecision === 'denied')}
+            onPress={onDeny}
+          >
+            Deny
+          </Button>
+          {onWithdraw ? (
+            <Button
+              size={sheet ? 'md' : 'sm'}
+              isDisabled={pending || held}
+              aria-describedby={described(denyId, pendingDecision === 'withdraw')}
+              onPress={onWithdraw}
+            >
+              Withdraw
+            </Button>
+          ) : null}
+        </div>
+      )}
+    </div>
   );
 }

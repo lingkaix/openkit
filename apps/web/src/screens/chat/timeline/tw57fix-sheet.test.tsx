@@ -149,6 +149,33 @@ function mountSheet(
     {
       'thread.timeline': async () => response,
       'thread.dashboard': async () => readWithDecision,
+      'attention.list': async () => ({
+        items:
+          kind === 'question'
+            ? [
+                {
+                  workspaceId: WS,
+                  threadId: THREAD,
+                  turnId: TURN,
+                  itemId: ITEM,
+                  id: 'waiting',
+                  kind,
+                  title: 'Choose a value',
+                  summary: 'Waiting',
+                  createdAt: item.createdAt,
+                  source: {
+                    type: 'protocol_item',
+                    itemType: item.type,
+                    workspaceId: WS,
+                    threadId: THREAD,
+                    turnId: TURN,
+                    itemId: ITEM,
+                  },
+                  actions: [{ kind: 'answer_question', label: 'Answer', method: 'POST' }],
+                },
+              ]
+            : [],
+      }),
       ...overrides,
     },
     { meta }
@@ -231,7 +258,10 @@ describe('TW57FIX sheet admission gates', () => {
     const { tree } = mountSheet('question');
     const view = render(tree());
     const dialog = await screen.findByRole('dialog', { name: 'Decision' });
-    await userEvent.type(within(dialog).getByRole('textbox', { name: 'Value' }), 'Use this value');
+    const field = within(dialog).getByRole('textbox', { name: 'Value' });
+    await waitFor(() => expect(field).toBeEnabled());
+    await userEvent.type(field, 'Use this value');
+    expect(field).toHaveValue('Use this value');
     const submit = within(dialog).getByRole('button', { name: 'Submit answers' });
     expect(submit).toBeEnabled();
     view.rerender(tree(true));
@@ -250,6 +280,8 @@ describe('TW57FIX sheet retry identity', () => {
     render(tree());
     const dialog = await screen.findByRole('dialog', { name: 'Decision' });
     await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+    expect(respond).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirm approval' }));
     await waitFor(() => expect(respond).toHaveBeenCalledTimes(1));
     const check = await within(dialog).findByRole('button', { name: /^(Check|Retry)$/ });
     await userEvent.click(check);
