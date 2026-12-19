@@ -107,10 +107,6 @@ export function admitLightAppDefinition(
     };
   });
   const admitted = LightAppSchemaInputSchema.parse({
-    format: 'openkit.light-app',
-    schemaVersion: 1,
-    title: parsed.data.title,
-    purpose: parsed.data.purpose,
     references: [...new Set(parsed.data.references ?? [])],
     collections: admittedCollections,
   });
