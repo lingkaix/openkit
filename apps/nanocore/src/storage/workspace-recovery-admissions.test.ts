@@ -115,12 +115,10 @@ beforeAll(async () => {
     { releaseIdentityPath }
   );
   expect(finishResult.disposition).toBe('sealed');
-  // Interrupt the admission after its inventory commit: the reply is lost, the import does
-  // not complete, and the genuine inventory retention stays in lifecycle restoring — the
-  // admission state every corruption below must close (workspace-restore.test.ts crash pattern).
+  const expectedW1Key = JSON.stringify(['workspace.backup-restore', workspaceId, requestId]);
   const client = getControlStoreWorkerClient();
   const write = client.write.bind(client);
-  let commitObserved = false;
+  let publishAttempted = false;
   // Interrupt exactly where a crash before the publish commit leaves the admission: the
   // verified candidate is placed, the inventory is retained, the lifecycle is restoring, and
   // the publish write never lands. From the operation the commit outcome is unknown — the
@@ -128,14 +126,9 @@ beforeAll(async () => {
   const spy = vi
     .spyOn(client, 'write')
     .mockImplementation(async (...args: Parameters<typeof write>) => {
-      const armed =
-        args[1].some(
-          (statement) =>
-            typeof statement.sql === 'string' &&
-            statement.sql.includes('DELETE FROM idempotency_requests')
-        ) && JSON.stringify(args[1]).includes(requestId);
-      if (armed) {
-        commitObserved = true;
+      const key = args[3]?.originalKey;
+      if (key?.kind === 'receipt' && key.scope === workspaceId && key.key === expectedW1Key) {
+        publishAttempted = true;
         throw Object.assign(new Error('Fixture crashed before the admission publish commit'), {
           commit: 'unknown',
         });
@@ -167,7 +160,7 @@ beforeAll(async () => {
   } finally {
     spy.mockRestore();
   }
-  expect(commitObserved).toBe(true);
+  expect(publishAttempted).toBe(true);
   await shutdownControlStoreWorkerClient();
   core = openCoreDb(target);
   const lifecycle = readWorkspaceLifecycle(core.sqlite, workspaceId);

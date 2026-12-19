@@ -1414,7 +1414,7 @@ describe('runtime Policy publication through the actual native FIFO', () => {
       policySource(
         f,
         'B',
-        mode === 'strict-rejected' ? { server: { publicBaseUrl: 'https://openkit.invalid' } } : {}
+        mode === 'strict-rejected' ? { server: { bind: { host: '127.0.0.1', port: 4101 } } } : {}
       );
       if (mode === 'invalid') writeFileSync(join(f.root, 'config/server.jsonc'), '{ invalid input');
       const result = await f.manager.reload({
@@ -1438,7 +1438,7 @@ describe('runtime Policy publication through the actual native FIFO', () => {
     expect(selectedWorkspaceRevision(before, f.workspaceId)).toBe(
       policyDigest(EMPTY_POLICY_DOCUMENT)
     );
-    // Safe reload retains this restart-required Server field; Policy is unchanged.
+    // The public URL reloads live without changing Policy.
     policySource(f, 'A', { server: { publicBaseUrl: 'https://openkit.invalid' } });
     expect((await f.manager.reload({ mode: 'safe', dryRun: false })).status).toBe('applied');
     expect(f.manager.current().version).toBeGreaterThan(version);
