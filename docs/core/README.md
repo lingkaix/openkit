@@ -118,7 +118,7 @@ The current required core aspect set contains 20 documents. The code in parenthe
 
 ### Doctrine
 
-- `doctrine.md` (`DOC`) — cross-aspect doctrine, human final authority, execution accountability, durable product truth, governed projections, source-traceable learning, and explicit trust boundaries.
+- `doctrine.md` (`DOC`) — cross-aspect doctrine, human final authority, execution accountability, the Core source of truth, governed projections, source-traceable learning, and explicit trust boundaries.
 - `core-concepts.md` (`CON`) — shared vocabulary and object boundaries.
 - `architecture.md` (`ARC`) — stable system architecture and layer boundaries.
 - `fault-tolerance.md` (`FLT`) — fault model, durable execution, correctness properties under failure, collection before loss, proportional recovery, and guarantee limits.
@@ -160,7 +160,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 
 | Term family | Canonical owner |
 | --- | --- |
-| Human final authority, execution accountability, durable product truth, governed projection, source-traceable learning, explicit trust boundary | `doctrine.md` |
+| Human final authority, execution accountability, Core source of truth, governed projection, source-traceable learning, explicit trust boundary | `doctrine.md` |
 | CoreServer, Workspace, Thread, Turn, Item, Artifact, ApprovalRequest, Channel, TriggerSource | `core-concepts.md` |
 | App, Core, Agent layer boundary, Agent Adapter, workspace service, Internal Core Role, Core Assistant, Workflow Coordinator, Coordinator, Task Evaluator | `architecture.md` |
 | Fault Source, Durable Execution, Acknowledgement Point, Collection Before Loss, Safe Point, Danger Window, End-To-End Owner, owning-scope failure and Workspace quarantine, correctness properties under failure, guarantee limits | `fault-tolerance.md` |

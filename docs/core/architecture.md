@@ -14,7 +14,7 @@ OpenKit coordinates work across changing product surfaces, agent runtimes, adapt
 ## Principles
 
 - Core coordinates and governs work; agents execute work; adapters translate between Core semantics and runtime-native operations.
-- Only Core validates and commits durable product truth. Apps, channels, internal roles, adapters, and runtimes may submit inputs, decisions, candidate records, results, or evidence through an owning Core contract.
+- Only Core validates and commits the Core source of truth. Apps, channels, internal roles, adapters, and runtimes may submit inputs, decisions, candidate records, results, or evidence through an owning Core contract.
 - Apps, channels, Skills, CLIs, and API clients are governed projections over Core contracts rather than independent workflow or state owners.
 - Runtime-native commands, events, sessions, provider payloads, and diagnostics remain behind the adapter boundary unless another Core aspect deliberately promotes a stable product projection.
 - Core storage and an Agent Runtime are separate effect domains. A local transaction can commit Core truth, but it cannot make an external process, provider, sandbox, repository, or network effect atomically commit with that truth.
@@ -143,7 +143,7 @@ Product target selection and runtime placement are independent. A product surfac
 
 ## Invariants
 
-- Only Core MAY validate and commit durable product truth; every other layer MUST submit through an owning Core contract.
+- Only Core MAY validate and commit the Core source of truth; every other layer MUST submit through an owning Core contract.
 - Apps and channels MUST NOT become a second source of workflow, policy, identity, review, storage, or lifecycle truth.
 - Agent adapters and runtimes MUST NOT write, terminalize, or reinterpret Core-owned product state directly.
 - Runtime-native commands, events, sessions, provider details, and evidence formats MUST remain behind the adapter boundary unless another Core aspect promotes a stable projection.

@@ -3,111 +3,69 @@ status: Accepted
 ---
 # Doctrine Model
 
-This document owns the cross-aspect doctrine that every OpenKit design, implementation, deployment, and product projection must preserve.
+This document owns the cross-aspect doctrine that every OpenKit design, implementation, deployment and product projection must keep: who has authority, where the Core source of truth lives, how execution stays accountable, and which boundaries no local implementation choice may weaken.
 
-This document does not own product positioning, target audiences, aspect-specific object definitions, package or service architecture, implementation contracts, storage schemas, API shapes, UI design, or rollout plans.
-
-## Purpose
-
-OpenKit coordinates human and agent work across many runtimes, adapters, stores, and product surfaces. Those parts need one compact foundation that states who has authority, where durable product truth lives, how execution becomes accountable, and which boundaries cannot be weakened by a local implementation choice.
-
-This model supplies those cross-aspect invariants without replacing the specialized Core aspect documents that define their own concepts and lifecycles.
+This document does not own product positioning or audiences ([product vision](../product-vision.md)), the objects and lifecycles of a single aspect (each aspect document owns its own), package or service architecture, exact contracts, storage schemas, API shapes, user interface design, or rollout plans.
 
 ## Principles
 
-- Humans retain final authority over goals, policy, consequential review decisions, and changes to the system's governing doctrine.
-- Agents should execute bounded assignments end to end and remain accountable through explicit lineage, outcomes, evidence, and stop reasons.
-- Core owns durable product truth. Runtime-native output, provider responses, sandbox state, logs, and adapter payloads remain evidence or implementation state until Core verifies and imports an accepted projection.
-- Consequential work must remain observable, explainable, and reviewable at the level needed for a human or supervising agent to understand state, ownership, risk, and required intervention.
-- Apps, channels, skills, CLIs, adapters, indexes, and caches are projections over Core contracts. A projection must not become an independent workflow or authority source.
-- Scattered mechanisms and interfaces MUST be unified, and every later design and implementation MUST follow that rule. Each mechanism has one semantic owner, and its surfaces are derived from that owner. The rule does not merge distinct authentication, storage, effect, lifecycle, or offline host authorities.
-- Core capabilities are agent-native. Each capability MUST be defined as one semantic operation that an authorized agent can discover and invoke as naturally and easily as a tool call. Its human surfaces and its agent tool surfaces MUST be projections of that one operation, not separate semantic paths, and they differ only in the acting identity and the permissions it holds. Where an owner reserves a decision to a human, an agent acting under its own identity can request, observe, and explain that decision within existing authorization boundaries, but the agent projection MUST NOT let it make the decision. An agent that presents a human's own credential acts as that human for authorization; OpenKit does not distinguish the two mechanically, and the agent-facing instructions direct such an agent to obtain the human's decision before answering for the human.
-- Every agent, whether a user's external agent, a NanoCore internal agent, or a worker, MUST have its own principal and grants under the accepted [Policy](policy.md#subject) design. Authority MUST remain traceable to a human-approved domain through a finite, acyclic responsibility chain ending at one current responsible human. That accountability supplies no inherited human rights or human-only decision authority. An agent acting for a User retains the distinct principal, actor, and restricted on-behalf-of authority defined by Policy.
-- Agent-native components, protocols, and clients evolve quickly, so designs are forward-looking. Where clients do not yet support a newer standard mechanism, a projection uses a supported fallback, even if it costs some performance, and adopts the standard mechanism once the protocol, SDKs, and clients support it well.
-- Learning and self-improvement must remain source-traceable, reviewable, and reversible. Derived knowledge must not silently replace human intent or accepted product truth.
-- Trust, authorization, credential, execution, data-loss, and external-effect boundaries must be explicit. Missing authority or unverifiable lineage fails closed.
-- Boundaries fail fast. A component validates what it admits and reports a violated known invariant or an unsupported required semantic immediately, with an explainable error that names its owner, instead of continuing with damaged state. Tolerance applies only to safely ignorable extensions under `docs/core/contract-evolution.md`, and failing fast does not mean retrying fast.
-- Reliability and assurance should be proportional to the documented deployment scale, consequence, and trust boundary. Safe interruption, inspection, or a new authorized attempt may be the correct outcome when transparent recovery would require another authority or workflow.
-- Future scale, availability, and deployment hypotheses are non-authorizing until an accepted current design promotes them.
-- Core should coordinate and govern work while specialized agents and runtimes perform heavy execution.
-- Routine setup and management are work for Core and its agents, not for the user. The default path asks a human only for goals, constraints, authorization, preferences, and decisions that an owner reserves to a human. Core agents do routine configuration inside current authority. A need for wider authority or a new external effect goes to a human.
-- External dependencies remain outside OpenKit's authority boundary. `docs/core/contract-evolution.md` owns their contract and missing-capability rules.
+- Humans keep final authority over goals, policy, consequential review decisions and changes to the governing doctrine.
+- Agents execute bounded assignments end to end and stay accountable through explicit lineage, outcomes, evidence and stop reasons.
+- Core owns the source of truth. Runtime-native output, provider responses, Sandbox state, logs and adapter payloads stay evidence or implementation state until Core verifies them and imports an accepted projection.
+- Consequential work stays observable, explainable and reviewable at the level that a human or a supervising agent needs to understand state, ownership, risk and required intervention.
+- Apps, Channels, skills, command-line tools, adapters, indexes and caches are projections over Core contracts. A projection never becomes an independent workflow or authority.
+- Scattered mechanisms and interfaces are unified, and every later design and implementation follows that rule: each mechanism has one semantic owner, and its surfaces are derived from that owner. Distinct authentication, storage, effect, lifecycle and offline host authorities stay separate.
+- Agent-native components, protocols and clients change fast, so designs look forward. Where clients do not yet support a newer standard mechanism, a projection uses a supported fallback, even at some performance cost, and adopts the standard mechanism when the protocol, the SDKs and the clients support it well.
+- Learning and self-improvement stay source-traceable, reviewable and reversible. Derived knowledge never silently replaces human intent or the accepted source of truth.
+- Trust, authorization, credential, execution, data-loss and external-effect boundaries are explicit. Missing authority or lineage that cannot be verified fails closed.
+- Boundaries fail fast. A component validates what it admits and reports a violated known invariant or an unsupported required meaning at once, with an explainable error that names its owner, instead of continuing with damaged state. Tolerance applies only to extensions that a reader can safely ignore under [Contract Evolution](contract-evolution.md), and failing fast does not mean retrying fast.
+- Reliability and assurance are proportional to the documented deployment scale, consequence and trust boundary. A safe interruption, an inspection or a new authorized attempt can be the correct outcome when transparent recovery would need another authority or workflow.
+- Future scale, availability and deployment hypotheses authorize nothing until an accepted current design promotes them.
+- Core coordinates and governs work; specialized agents and runtimes do the heavy execution.
+- Routine setup and management are work for Core and its agents, not for the user. The default path asks a human only for goals, constraints, authorization, preferences and the decisions that an owner reserves to a human.
+- External dependencies stay outside the OpenKit authority boundary. [Contract Evolution](contract-evolution.md) owns their contract and the rules for a missing capability.
 
 ## Canonical Terms
 
 `Human final authority` means a human can set or revise governing intent, inspect consequential work, decide required review gates, and stop or redirect delegated execution.
 
-`Execution accountability` means every governed execution can be attributed to its initiating intent, actor, assignment, runtime lineage, policy context, outputs, evidence, and terminal outcome.
+`Execution accountability` means every governed execution can be attributed to its initiating intent, actor, assignment, runtime lineage, policy context, outputs, evidence and terminal outcome.
 
-`Durable product truth` means the Core-owned records that determine current product state after validation, policy enforcement, and accepted lifecycle transitions.
+`Core source of truth` means the Core-owned records that determine the current product state after validation, policy enforcement and accepted lifecycle transitions.
 
-`Governed projection` means a read, interaction, or adapter surface that presents or operates on Core truth without redefining its authority or lifecycle.
+`Governed projection` means a read, interaction or adapter surface that presents or operates on the Core source of truth without redefining its authority or lifecycle.
 
-`Source-traceable learning` means a derived preference, evaluation, knowledge claim, or improvement proposal retains the evidence, provenance, confidence, review state, and supersession path needed to inspect or reverse it.
+`Source-traceable learning` means a derived preference, evaluation, knowledge claim or improvement proposal keeps the evidence, provenance, confidence, review state and supersession path that are needed to inspect or reverse it.
 
-`Explicit trust boundary` means a named boundary where identity, authority, data sensitivity, execution freedom, or external effects change and therefore require validation and enforcement.
+`Explicit trust boundary` means a named boundary where identity, authority, data sensitivity, execution freedom or external effects change, and which therefore requires validation and enforcement.
 
 ## Boundaries And Non-Goals
 
-Doctrine owns doctrine shared by every Core aspect. Specialized concepts remain owned by their aspect documents even when they realize a Doctrine principle.
-
-Doctrine does not define which actions require review, how a permission decision is represented, how evidence is stored, which runtime executes a task, how a projection is transported, or how a user interface presents state.
-
-Doctrine does not require every action to wait for a human. Automation may proceed within explicit delegated authority, policy, scope, and stop conditions.
-
-Doctrine does not make runtime-native state authoritative merely because it is durable inside a provider, sandbox, repository, or external service.
-
-Doctrine does not require every accepted operation to recover transparently after process, transport, or runtime failure. A bounded fallback may preserve the authoritative history, expose an `interrupted` or otherwise explicitly uncertain outcome, and require inspection or a new authorized attempt.
-
-Doctrine does not promise compatibility with obsolete internal contracts. Contract evolution follows the clean current model.
+- Doctrine states what every aspect shares. Specialized concepts stay with their aspect documents even when they realize a doctrine principle.
+- Doctrine does not define which actions need review, how a permission decision is represented, how evidence is stored, which runtime executes a task, how a projection is transported, or how a user interface presents state.
+- Doctrine does not make every action wait for a human. Automation can proceed within explicit delegated authority, policy, scope and stop conditions.
+- Doctrine does not make runtime-native state authoritative only because it is durable inside a provider, a Sandbox, a repository or an external service.
+- Doctrine does not require every accepted operation to recover transparently after a process, transport or runtime failure. A bounded fallback can keep the authoritative history, show an interrupted or otherwise explicitly uncertain outcome, and require an inspection or a new authorized attempt.
+- Doctrine does not promise compatibility with obsolete internal contracts. Contracts evolve toward the clean current model.
 
 ## Invariants
 
-- Humans MUST retain final authority over governing intent, policy, and required consequential review decisions.
-- Delegated execution MUST remain bounded by explicit scope, authority, and stop conditions.
-- Governed work MUST preserve sufficient lineage and evidence to attribute its inputs, actor, execution, outputs, and outcome.
-- Runtime-native and external-system state MUST NOT become durable product truth until an owning Core boundary validates and imports it.
-- Product projections MUST NOT create a second source of workflow, policy, identity, review, or storage truth.
-- Each mechanism MUST have one semantic owner, and every surface of that mechanism MUST be derived from it. Distinct authentication, storage, effect, lifecycle, and offline host authorities MUST remain separate.
-- Consequential state transitions and external effects MUST be observable and explainable through product-safe records.
-- Learning and self-improvement outputs MUST retain source provenance and a reviewable supersession or reversal path.
-- Every system responsibility, bounded fallback, and accepted compromise MUST have one accepted owner, an explicit scope, and defined failure behavior; a component MUST NOT expand into parallel product, workflow, orchestration, or authority ownership.
-- Assurance depth MUST follow the documented risk and deployment profile. Security, authorization, credential, containment, data-loss, and irreversible-effect boundaries MUST remain strict, while ordinary availability and recovery MAY end in a safe, explicit, inspectable interruption.
-- Future scale or availability goals MUST NOT create current entities, states, abstractions, compatibility paths, runners, harnesses, or verification obligations before an accepted current design authorizes them.
-- Secret values MUST NOT enter stable product records.
-- Private runtime handles and unrestricted native payloads MUST remain private unless an owning Core boundary validates a bounded product-safe projection.
-- Missing authority, unverifiable lineage, ambiguous ownership, and unsupported required semantics MUST fail closed.
-- Heavy execution SHOULD remain in specialized agents and runtimes while Core coordinates, governs, and records the work.
-- A default work path SHOULD NOT require a user to author or maintain Workspace, Agent, Policy, or execution-environment configuration. An agent that does this work MUST act inside current authority and MUST NOT widen its own authority.
-
-## Relationships To Other Core Aspects
-
-`core-concepts.md` owns the shared objects and naming boundaries used to express durable product truth.
-
-`work-model.md` owns the user-facing projection of human authority, work state, review, and intervention, together with workflow, gates, checkpoints, and stop semantics.
-
-`architecture.md` owns the stable App, Core, Agent, service, and projection boundaries that realize this doctrine.
-
-`fault-tolerance.md` owns the fault model, durable execution, the correctness properties that hold under failure, and the limits of what OpenKit guarantees.
-
-`runtime-model.md` own bounded execution and continuity.
-
-`protocol.md`, `communication.md`, and `storage.md` own the contracts that carry and persist Core truth.
-
-`identity.md`, `policy.md`, `vault.md`, and `sandbox.md` own the concrete trust, authority, credential, and execution boundaries.
-
-`mediation.md` and `evidence.md` own governed external effects, accountability projections, measured consumption, Capture Coverage, and telemetry boundaries.
-
-`knowledge.md` owns reusable understanding and reviewed learning records.
-
-`generative-apps.md` owns Light Apps, the Generative Kernel, and Generative UI.
-
-`contract-evolution.md` owns how the clean current contract replaces obsolete internal shapes while preserving this doctrine.
-
-## Abstract Realization Notes
-
-An implementation may realize durable product truth through different stores and may expose it through different apps, skills, channels, or APIs. Conformance depends on preserving authority, ownership, lineage, validation, and lifecycle semantics rather than copying one package layout or deployment topology.
-
-Runtime and provider integrations may retain native evidence for diagnosis, but an owning Core boundary should convert accepted facts into bounded product records and keep private payloads outside stable projections.
-
-Automation may be highly autonomous inside an approved scope. Review depth should follow consequence and policy, while the ability to attribute, inspect, stop, and supersede the work remains invariant.
+- Humans MUST keep final authority over governing intent, policy and required consequential review decisions. (`A-DOC-1`; enforced by: review)
+- Delegated execution MUST stay bounded by explicit scope, authority and stop conditions. (`A-DOC-2`; enforced by: review)
+- Governed work MUST keep enough lineage and evidence to attribute its inputs, actor, execution, outputs and outcome. (`A-DOC-3`; enforced by: review)
+- Runtime-native and external-system state MUST NOT become part of the Core source of truth until an owning Core boundary validates and imports it. (`A-DOC-4`; enforced by: review)
+- A product projection MUST NOT create a second source of workflow, policy, identity, review or storage truth. (`A-DOC-5`; enforced by: review)
+- Each mechanism MUST have one semantic owner, and every surface of that mechanism MUST be derived from it. Distinct authentication, storage, effect, lifecycle and offline host authorities MUST stay separate. (`A-DOC-6`; enforced by: review)
+- Each Core capability MUST be one semantic operation that an authorized agent can discover and invoke as easily as a tool call. Its human surfaces and its agent tool surfaces MUST be projections of that one operation, not separate semantic paths; they differ only in the acting identity and its permissions. (`A-DOC-7`; enforced by: review)
+- Where an owner reserves a decision to a human, an agent that acts under its own identity MAY request, observe and explain that decision within its authorization, but the agent projection MUST NOT let it make the decision. An agent that presents a human's own credential acts as that human for authorization, because OpenKit cannot tell the two apart mechanically; the agent-facing instructions direct such an agent to get the human's decision before it answers for the human. (`A-DOC-8`; enforced by: review)
+- Every agent, whether a user's external agent, a Core internal agent or a Worker, MUST have its own principal and grants under [Policy](policy.md). Its authority MUST stay traceable to a human-approved domain through a finite, acyclic responsibility chain that ends at one current responsible human. That chain gives the agent no inherited human rights and no human-only decision authority. An agent that acts for a User keeps the distinct principal, actor and restricted on-behalf-of authority that Policy defines. (`A-DOC-9`; enforced by: review)
+- Consequential state transitions and external effects MUST be observable and explainable through product-safe records. (`A-DOC-10`; enforced by: review)
+- Learning and self-improvement outputs MUST keep their source provenance and a reviewable supersession or reversal path. (`A-DOC-11`; enforced by: review)
+- Every system responsibility, bounded fallback and accepted compromise MUST have one accepted owner, an explicit scope and a defined failure behavior. A component MUST NOT expand into parallel product, workflow, orchestration or authority ownership. (`A-DOC-12`; enforced by: review)
+- Assurance depth MUST follow the documented risk and deployment profile. Security, authorization, credential, containment, data-loss and irreversible-effect boundaries MUST stay strict; ordinary availability and recovery MAY end in a safe, explicit, inspectable interruption. (`A-DOC-13`; enforced by: review)
+- Future scale or availability goals MUST NOT create current entities, states, abstractions, compatibility paths, runners, harnesses or verification obligations before an accepted current design authorizes them. (`A-DOC-14`; enforced by: review)
+- Secret values MUST NOT enter stable product records. (`A-DOC-15`; enforced by: review)
+- Private runtime handles and unrestricted native payloads MUST stay private unless an owning Core boundary validates a bounded, product-safe projection. (`A-DOC-16`; enforced by: review)
+- Missing authority, lineage that cannot be verified, ambiguous ownership and unsupported required meaning MUST fail closed. (`A-DOC-17`; enforced by: review)
+- Heavy execution SHOULD stay in specialized agents and runtimes while Core coordinates, governs and records the work. (`A-DOC-18`; enforced by: review)
+- A default work path SHOULD NOT require a user to write or maintain Workspace, Agent, Policy or execution-environment configuration. Core agents do routine configuration inside current authority; an agent that does this work MUST act inside current authority and MUST NOT widen its own authority, and a need for wider authority or a new external effect goes to a human. (`A-DOC-19`; enforced by: review)
