@@ -24,7 +24,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './capture-fence.js';
 import { readFixtureNanoHost, syntheticSchedulerEpoch } from './demo-data.js';
-import { startIsolatedWebStack } from './servers.js';
+import { assertNanoCoreBuilt, startIsolatedWebStack } from './servers.js';
 
 const SYNTHETIC_LOCAL_EPOCH = syntheticSchedulerEpoch(1);
 
@@ -245,6 +245,176 @@ test('keeps polling incomplete or non-positive JSON PID fields', () => {
       writeFileSync(marker, JSON.stringify({ [field]: 12345 }));
       expect(readPublishedPid(marker, field)).toBe(12345);
     }
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+/** Runs git inside one disposable checkout fixture. */
+function gitIn(root: string, ...args: string[]): string {
+  const result = spawnSync(
+    'git',
+    [
+      '-c',
+      'user.name=Build Identity Fixture',
+      '-c',
+      'user.email=build-identity@example.com',
+      '-c',
+      'commit.gpgsign=false',
+      ...args,
+    ],
+    { cwd: root, encoding: 'utf8' }
+  );
+  if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+/** Creates a real one-commit checkout whose HEAD is the returned commit. */
+function createCheckoutWithCommit(root: string, content: string): string {
+  mkdirSync(root, { recursive: true });
+  gitIn(root, 'init', '--quiet');
+  writeFileSync(join(root, 'file.txt'), content);
+  gitIn(root, 'add', 'file.txt');
+  gitIn(root, 'commit', '--quiet', '-m', content);
+  return gitIn(root, 'rev-parse', 'HEAD');
+}
+
+/** Creates a disposable dist layout with the entry present and optional recorded provenance. */
+function createBuiltDist(
+  root: string,
+  sourceCommit?: string
+): { entry: string; identityPath: string } {
+  const dist = join(root, 'dist');
+  mkdirSync(dist, { recursive: true });
+  const entry = join(dist, 'index.js');
+  writeFileSync(entry, '// fixture build output');
+  const identityPath = join(dist, 'source-build-identity.json');
+  if (sourceCommit !== undefined)
+    writeFileSync(identityPath, `${JSON.stringify({ releaseTag: null, sourceCommit })}\n`);
+  return { entry, identityPath };
+}
+
+test('accepts a NanoCore build recorded from the current checkout commit', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-match-'));
+  try {
+    const checkout = join(root, 'checkout');
+    const commit = createCheckoutWithCommit(checkout, 'matching source');
+    const { entry, identityPath } = createBuiltDist(root, commit);
+    await expect(
+      assertNanoCoreBuilt({ entry, identityPath, checkoutRoot: checkout })
+    ).resolves.toBeUndefined();
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('rejects a NanoCore build recorded from a different source commit before stack setup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-stale-'));
+  try {
+    const checkout = join(root, 'checkout');
+    const recorded = createCheckoutWithCommit(checkout, 'built source');
+    const current = createCheckoutWithCommit(checkout, 'current source');
+    expect(current).not.toBe(recorded);
+    const { entry, identityPath } = createBuiltDist(root, recorded);
+    const failure = await assertNanoCoreBuilt({
+      entry,
+      identityPath,
+      checkoutRoot: checkout,
+    }).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    expect(message).toContain(recorded);
+    expect(message).toContain(current);
+    expect(message).toContain('pnpm --filter @openkit/nanocore build');
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('accepts an unidentified NanoCore build from a supported dirty build', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-dirty-'));
+  try {
+    const checkout = join(root, 'checkout');
+    createCheckoutWithCommit(checkout, 'dirty-build source');
+    const { entry, identityPath } = createBuiltDist(root);
+    expect(existsSync(identityPath)).toBe(false);
+    await expect(
+      assertNanoCoreBuilt({ entry, identityPath, checkoutRoot: checkout })
+    ).resolves.toBeUndefined();
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('accepts a recorded build when the supported checkout is dirty', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-dirtytree-'));
+  try {
+    const checkout = join(root, 'checkout');
+    const commit = createCheckoutWithCommit(checkout, 'clean-built source');
+    writeFileSync(join(checkout, 'file.txt'), 'uncommitted edit');
+    const { entry, identityPath } = createBuiltDist(root, commit);
+    await expect(
+      assertNanoCoreBuilt({ entry, identityPath, checkoutRoot: checkout })
+    ).resolves.toBeUndefined();
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('accepts a recorded build in a supported Git-free run', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-gitfree-'));
+  try {
+    const checkout = join(root, 'checkout');
+    mkdirSync(checkout, { recursive: true });
+    const { entry, identityPath } = createBuiltDist(
+      root,
+      'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3'
+    );
+    await expect(
+      assertNanoCoreBuilt({ entry, identityPath, checkoutRoot: checkout })
+    ).resolves.toBeUndefined();
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('accepts a recorded build in a Git-free copy nested inside an unrelated repository', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-nested-'));
+  try {
+    const enclosing = join(root, 'enclosing');
+    const enclosingHead = createCheckoutWithCommit(enclosing, 'unrelated enclosing history');
+    // The nested copy holds no Git metadata of its own; rev-parse climbs to the enclosing
+    // repository, whose unrelated HEAD must never be compared against the recording.
+    const nestedCopy = join(enclosing, 'nested-copy');
+    mkdirSync(nestedCopy, { recursive: true });
+    const foreignRecording = 'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3';
+    expect(foreignRecording).not.toBe(enclosingHead);
+    const { entry, identityPath } = createBuiltDist(root, foreignRecording);
+    await expect(
+      assertNanoCoreBuilt({ entry, identityPath, checkoutRoot: nestedCopy })
+    ).resolves.toBeUndefined();
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('rejects a missing NanoCore entry with the rebuild command', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-build-missing-'));
+  try {
+    const failure = await assertNanoCoreBuilt({
+      entry: join(root, 'dist', 'index.js'),
+      identityPath: join(root, 'dist', 'source-build-identity.json'),
+      checkoutRoot: root,
+    }).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('NanoCore build missing');
+    expect((failure as Error).message).toContain('pnpm --filter @openkit/nanocore build');
   } finally {
     rmSync(root, { force: true, recursive: true });
   }

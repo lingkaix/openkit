@@ -1,14 +1,14 @@
-import { type ChildProcessByStdio, spawn } from 'node:child_process';
+import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { stripVTControlCharacters } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
@@ -491,19 +491,86 @@ function buildRetrievalKernel(): Promise<void> {
   });
 }
 
-/**
- * Ensures NanoCore was built before spawning `dist/index.js`.
- *
- * @throws {Error} When the NanoCore entry is missing.
- */
-async function assertNanoCoreBuilt(): Promise<void> {
+const execFileAsync = promisify(execFile);
+
+/** Reads the recorded build provenance commit, or undefined when the build is unidentified. */
+async function readRecordedSourceCommit(identityPath: string): Promise<string | undefined> {
   try {
-    await access(nanoCoreEntry);
+    const parsed: unknown = JSON.parse(await readFile(identityPath, 'utf8'));
+    if (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      'sourceCommit' in parsed &&
+      typeof parsed.sourceCommit === 'string' &&
+      /^[0-9a-f]{40}$/.test(parsed.sourceCommit)
+    )
+      return parsed.sourceCommit;
+  } catch {
+    /* An absent or unreadable identity cannot establish provenance either way. */
+  }
+  return undefined;
+}
+
+/**
+ * Reads the checkout commit, or undefined for a supported Git-free run. Mirrors the writer's
+ * ownership check: rev-parse climbs into an enclosing repository, so only an exact canonical
+ * root match is a real checkout of that repository — a nested copy stays unidentified.
+ */
+async function readCheckoutCommit(checkoutRoot: string): Promise<string | undefined> {
+  try {
+    const git = async (...args: string[]) => {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['-c', `safe.directory=${checkoutRoot}`, ...args],
+        {
+          cwd: checkoutRoot,
+          encoding: 'utf8',
+        }
+      );
+      return stdout.trim();
+    };
+    if (
+      (await realpath(await git('rev-parse', '--show-toplevel'))) !== (await realpath(checkoutRoot))
+    )
+      return undefined;
+    const commit = await git('rev-parse', '--verify', 'HEAD');
+    return /^[0-9a-f]{40}$/.test(commit) ? commit : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Ensures NanoCore was built before spawning `dist/index.js`, and rejects a build whose recorded
+ * source commit differs from the checkout. Unidentified builds stay supported: a dirty or Git-free
+ * build records no provenance, and a Git-free checkout offers nothing to compare.
+ *
+ * @throws {Error} When the NanoCore entry is missing or positively stale against the checkout.
+ */
+export async function assertNanoCoreBuilt({
+  entry = nanoCoreEntry,
+  identityPath = join(nanoCoreRoot, 'dist', 'source-build-identity.json'),
+  checkoutRoot = repoRoot,
+}: {
+  entry?: string;
+  identityPath?: string;
+  checkoutRoot?: string;
+} = {}): Promise<void> {
+  try {
+    await access(entry);
   } catch {
     throw new Error(
-      `NanoCore build missing at ${nanoCoreEntry}. Run \`pnpm --filter @openkit/nanocore build\` before web e2e.`
+      `NanoCore build missing at ${entry}. Run \`pnpm --filter @openkit/nanocore build\` before web e2e.`
     );
   }
+  const [recorded, checkout] = await Promise.all([
+    readRecordedSourceCommit(identityPath),
+    readCheckoutCommit(checkoutRoot),
+  ]);
+  if (recorded !== undefined && checkout !== undefined && recorded !== checkout)
+    throw new Error(
+      `NanoCore build at ${entry} was recorded from source commit ${recorded}, but the checkout is ${checkout}. Run \`pnpm --filter @openkit/nanocore build\` before web e2e.`
+    );
 }
 
 /**
