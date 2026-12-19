@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { replaceWorkspaceEffectiveMcpCatalog } from '../catalog/resource-catalog.js';
 import { FsStore } from '../lib/store.js';
@@ -363,6 +363,9 @@ describe('runtime config loading and reload planning', () => {
       ', "server": { "bind": { "host": "127.0.0.1", "port": 3999 } }'
     );
     expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect(manager.status().pendingRestart).toContainEqual(
+      expect.objectContaining({ path: 'server.bind' })
+    );
     const before = manager.current();
     const status = manager.status();
     const capture = store.getLiveCaptureCoverage();
@@ -859,6 +862,7 @@ describe('runtime config loading and reload planning', () => {
       expect.objectContaining({
         action: 'requires-restart',
         category: 'restart-required',
+        path: 'server.bind',
       }),
       expect.objectContaining({
         action: 'requires-restart',
@@ -1198,6 +1202,39 @@ describe('runtime config loading and reload planning', () => {
     expect(manager.status().pendingRestart).toHaveLength(1);
   });
 
+  it('removes a reserve independently of the bound listener and reports launch overrides', async () => {
+    const dataRoot = createDataRoot();
+    try {
+      vi.stubEnv('OPENKIT_BIND_HOST', '127.0.0.1');
+      vi.stubEnv('PORT', '3100');
+      const server = { bind: { host: '127.0.0.1', port: 4100 }, fileReserveBytes: 100 };
+      const write = (config: unknown) =>
+        writeServerConfig(dataRoot, JSON.stringify({ schemaVersion: 1, server: config }));
+      write(server);
+      const manager = createRuntimeConfigManager({ dataRoot });
+      const initial = manager.current();
+      write({ ...server, fileReserveBytes: -1 });
+      expect((await manager.reload({ mode: 'safe' })).status).toBe('failed');
+      expect(manager.current()).toBe(initial);
+      write(undefined);
+      const reload = await manager.reload({ mode: 'safe' });
+      expect(reload.status).toBe('applied');
+      expect(reload.plan.applied).toContainEqual(
+        expect.objectContaining({ path: 'server.fileReserveBytes' })
+      );
+      expect(manager.status().pendingRestart).toEqual([
+        expect.objectContaining({
+          path: 'server.bind',
+          summary: expect.stringContaining('OPENKIT_BIND_HOST, PORT'),
+        }),
+      ]);
+      expect(manager.current().openKitConfig.server).toEqual({ bind: server.bind });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
   it('safe reload publishes Provider changes while retaining the startup server', async () => {
     const dataRoot = createDataRoot();
     writeConfiguredServer(dataRoot, 'openai/gpt-5.1');
@@ -1223,6 +1260,7 @@ describe('runtime config loading and reload planning', () => {
       expect.objectContaining({
         action: 'requires-restart',
         category: 'restart-required',
+        path: 'server.bind',
       }),
     ]);
   });
@@ -1498,6 +1536,7 @@ describe('runtime config loading and reload planning', () => {
         'providers',
         'gateway',
       ]);
+      expect(preview.plan.requiresRestart.map((change) => change.path)).toEqual(['server.bind']);
       expect(await manager.reload({ dryRun: true, mode: 'safe' })).toMatchObject({
         status: 'dry-run',
         plan: preview.plan,

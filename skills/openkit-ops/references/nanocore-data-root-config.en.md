@@ -81,7 +81,8 @@ Each owner validates its file and journal. An unavailable service or extension b
 | `schemaVersion` | Schema marker; the current value is `1`. |
 | `mode` | `local` or `server`; `OPENKIT_CORE_MODE` overrides it. |
 | `defaults.defaultAgentId` | Server fallback used only when no explicit, User, or Workspace Agent choice exists. |
-| `server.bind` | App listener host and port; `OPENKIT_BIND_HOST` and `PORT` override them. |
+| `server.bind` | App listener host and port. Changes require restart. `OPENKIT_BIND_HOST` and `PORT` override them. |
+| `server.fileReserveBytes` | Free bytes to keep on the Data Root filesystem. Reload applies the new reserve without releasing outstanding writes. Publication checks the current reserve again. |
 | `server.publicBaseUrl` | Exact public origin used by authentication; `BETTER_AUTH_URL` overrides it. |
 | `server.cors.origins` | Exact browser origins allowed to send credentialed requests. |
 | `auth.signup.enabled` | Email/password sign-up policy. |

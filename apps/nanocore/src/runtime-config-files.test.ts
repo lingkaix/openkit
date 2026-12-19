@@ -15,19 +15,24 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse } from 'jsonc-parser';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
 import {
   RuntimeConfigFileService,
   readRuntimeConfigPolicySource,
 } from './config/runtime-config-files.js';
-import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import { SimulatedTurnExecutor } from './lib/simulator.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
-import { createApp as createTestApp } from './test-support/app.js';
+import { createAppWithLocalIdentity, createApp as createTestApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { createTestOperationsAdministrator } from './test-support/operations-delegation.js';
 import { disposeTestStore, initializeTestCore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
@@ -86,6 +91,26 @@ function createDataRoot(): string {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-files-'));
   initializeTestCore(dataRoot);
   return dataRoot;
+}
+
+/** Supply changes require a delegated administrator, not the local human. */
+async function supplyFixture() {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-supply-'));
+  const coreDb = openCoreDb(dataRoot);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+    rmSync(dataRoot, { recursive: true, force: true });
+  });
+  applyMigrations(coreDb);
+  const { token: operator } = await createTestOperationsAdministrator(coreDb);
+  ensureLocalUser(coreDb);
+  writeServerConfig(dataRoot);
+  const supplyHeaders = {
+    'content-type': 'application/json',
+    authorization: `Bearer ${operator.secret}`,
+  };
+  return { dataRoot, coreDb, supplyHeaders };
 }
 
 /** Creates a simulated app whose runtime config owner reads the real test data root. */
@@ -441,11 +466,7 @@ describe('runtime config file API', () => {
   });
 
   it('creates Workspace MCP configurations through the catalog App API instead of runtime config files', async () => {
-    const dataRoot = createDataRoot();
-    const coreDb = openCoreDb(dataRoot);
-    applyMigrations(coreDb);
-    ensureLocalUser(coreDb);
-    writeServerConfig(dataRoot);
+    const { dataRoot, coreDb, supplyHeaders } = await supplyFixture();
     const store = await createDemoStore({ dataRoot });
     recordWorkspaceOwnerMembership({
       coreDb,
@@ -461,10 +482,7 @@ describe('runtime config file API', () => {
           {},
           {
             method: 'POST',
-            headers: {
-              ...{ 'content-type': 'application/json' },
-              'content-type': 'application/json',
-            },
+            headers: supplyHeaders,
             body: JSON.stringify({
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               ...{
@@ -509,9 +527,8 @@ describe('runtime config file API', () => {
   });
 
   it('creates provider and agent config files from server templates', async () => {
-    const dataRoot = createDataRoot();
-    writeServerConfig(dataRoot);
-    const app = createApp({ dataRoot });
+    const { dataRoot, coreDb, supplyHeaders } = await supplyFixture();
+    const app = createApp({ dataRoot, coreDb });
 
     const providerRes = await app.request(
       ...operationRequest(
@@ -519,7 +536,7 @@ describe('runtime config file API', () => {
         {},
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: supplyHeaders,
           body: JSON.stringify({
             id: 'providers/new-openrouter.provider.jsonc',
             kind: 'provider',
@@ -628,45 +645,39 @@ describe('runtime config file API', () => {
   it.each(['directory-fsync', 'receipt-stat'])(
     'reports recovery and permits exact readback after a replaced file loses %s',
     async (fault) => {
-      const dataRoot = createDataRoot();
-      writeServerConfig(dataRoot);
-      try {
-        const app = createApp({ dataRoot });
-        const id = 'gateway.jsonc';
-        const before = await app.request(...operationRequest('runtime.file-read', { id }));
-        expect(before.status).toBe(200);
-        const original = await before.json();
-        const content = `${original.content}\n// save test fault: ${fault}\n`;
-        const response = await app.request(
-          ...operationRequest(
-            'runtime.file-update',
-            { id },
-            {
-              method: 'PUT',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                kind: 'gateway',
-                expectedRevision: original.file.revision,
-                content,
-              }),
-            }
-          )
-        );
-        const readback = await app.request(...operationRequest('runtime.file-read', { id }));
-        expect(readback.status).toBe(200);
-        expect(await readback.json()).toMatchObject({
-          content,
-          file: { revision: `sha256:${createHash('sha256').update(content).digest('hex')}` },
-        });
-        expect(response.status).toBe(409);
-        expect(await response.json()).toMatchObject({
-          code: 'recovery_required',
-          message: expect.stringMatching(/read back the file and its revision before retrying/i),
-        });
-      } finally {
-        await shutdownControlStoreWorkerClient();
-        rmSync(dataRoot, { force: true, recursive: true });
-      }
+      const { dataRoot, coreDb, supplyHeaders } = await supplyFixture();
+      const app = createApp({ dataRoot, coreDb });
+      const id = 'gateway.jsonc';
+      const before = await app.request(...operationRequest('runtime.file-read', { id }));
+      expect(before.status).toBe(200);
+      const original = await before.json();
+      const content = `${original.content}\n// save test fault: ${fault}\n`;
+      const response = await app.request(
+        ...operationRequest(
+          'runtime.file-update',
+          { id },
+          {
+            method: 'PUT',
+            headers: supplyHeaders,
+            body: JSON.stringify({
+              kind: 'gateway',
+              expectedRevision: original.file.revision,
+              content,
+            }),
+          }
+        )
+      );
+      const readback = await app.request(...operationRequest('runtime.file-read', { id }));
+      expect(readback.status).toBe(200);
+      expect(await readback.json()).toMatchObject({
+        content,
+        file: { revision: `sha256:${createHash('sha256').update(content).digest('hex')}` },
+      });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: 'recovery_required',
+        message: expect.stringMatching(/read back the file and its revision before retrying/i),
+      });
     }
   );
 
@@ -977,6 +988,110 @@ describe('runtime config file API', () => {
     const listRes = await app.request(...operationRequest('runtime.file-list', {}));
 
     expect(listRes.status).toBe(401);
+  });
+
+  it('publishes the file reserve for new writes without replacing the pool or activating a bind change', async () => {
+    const dataRoot = createDataRoot();
+    try {
+      writeServerConfig(dataRoot);
+      const store = await createDemoStore({ dataRoot });
+      const manager = createRuntimeConfigManager({ dataRoot });
+      const app = createAppWithLocalIdentity({
+        dataRoot,
+        store,
+        runtimeConfigManager: manager,
+        turnExecutor: new SimulatedTurnExecutor(),
+      });
+      const admission = getControlStoreWorkerClient().getFileStorageAdmission(dataRoot);
+      if (!admission) throw new Error('Missing App file admission');
+      const writes = {
+        stagingBytes: 2n,
+        extractionBytes: 0n,
+        derivativeBytes: 0n,
+        publicationBytes: 0n,
+      };
+      const held = admission.reserve(writes);
+      try {
+        const id = 'server.jsonc';
+        const read = await app.request(...operationRequest('runtime.file-read', { id }));
+        expect(read.status).toBe(200);
+        const { file } = (await read.json()) as { file: { revision: string } };
+        const content = JSON.stringify({
+          ...parse(readFileSync(join(dataRoot, 'config', id), 'utf8')),
+          server: { bind: { host: '127.0.0.1', port: 3999 }, fileReserveBytes: 2_000_000_000 },
+        });
+        const headers = { 'content-type': 'application/json' };
+        const validate = await app.request(
+          ...operationRequest(
+            'runtime.validate',
+            {},
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ files: [{ id, content }] }),
+            }
+          )
+        );
+        expect(await validate.json()).toMatchObject({
+          plan: {
+            applied: [expect.objectContaining({ path: 'server.fileReserveBytes' })],
+            requiresRestart: [expect.objectContaining({ path: 'server.bind' })],
+          },
+        });
+        const save = () =>
+          app.request(
+            ...operationRequest(
+              'runtime.file-update',
+              {},
+              {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify({
+                  id,
+                  kind: 'server',
+                  expectedRevision: file.revision,
+                  content,
+                }),
+              }
+            )
+          );
+        expect((await save()).status).toBe(200);
+        expect((await save()).status).toBe(409);
+        const before = manager.current();
+        expect((await manager.reload({ mode: 'strict' })).status).toBe('rejected');
+        expect(manager.current()).toBe(before);
+        const reload = await manager.reload({ mode: 'safe' });
+        expect(reload.status).toBe('applied');
+        expect(manager.current().openKitConfig.server).toEqual({ fileReserveBytes: 2_000_000_000 });
+        expect(getControlStoreWorkerClient().getFileStorageAdmission(dataRoot)).toBe(admission);
+        const original = fs.statfsSync;
+        let available = 1_999_999_999n;
+        const sample = vi.spyOn(fs, 'statfsSync').mockImplementation((path, options) => ({
+          ...original(path, options as { bigint: true }),
+          bavail: available,
+          bsize: 1n,
+        }));
+        syncBuiltinESMExports();
+        try {
+          // The held bytes survive. Publication independently rechecks the current reserve.
+          held.recordWritten(1);
+          expect(() => held.assertAvailable()).toThrow('Storage capacity');
+          available = 2_000_000_002n;
+          expect(() => admission.reserve(writes)).toThrow('Storage capacity');
+          available = 2_000_000_003n;
+          held.assertAvailable();
+          admission.reserve(writes).release();
+        } finally {
+          sample.mockRestore();
+          syncBuiltinESMExports();
+        }
+      } finally {
+        held.release();
+      }
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
   });
 
   it('does not reload unsaved validation overlays', async () => {

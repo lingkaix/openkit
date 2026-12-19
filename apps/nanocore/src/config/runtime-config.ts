@@ -377,7 +377,10 @@ export interface RuntimeConfigManager {
 const SERVICE_CONFIG_PATHS = [
   'mode',
   'auth',
-  'server',
+  'server.bind',
+  'server.cors',
+  'server.publicBaseUrl',
+  'server.fileReserveBytes',
   'vault',
   'appUpdate',
   'channels',
@@ -651,6 +654,10 @@ export function createRuntimeConfigManager(
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
+  const bindOverrides = [
+    process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
+    process.env.PORT !== undefined ? 'PORT' : undefined,
+  ].filter(Boolean);
   let fenceNanoHostTransport: (() => Promise<void>) | undefined;
   let onWorkspaceMcpCatalogChange:
     | ((previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void)
@@ -700,6 +707,9 @@ export function createRuntimeConfigManager(
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
     const plan = diffRuntimeConfig(previous, candidate, options);
+    const bind = plan.requiresRestart.find((entry) => entry.path === 'server.bind');
+    if (bind && bindOverrides.length > 0)
+      bind.summary = `The authored server.bind changed. Launch overrides (${bindOverrides.join(', ')}) still take precedence after restart.`;
     if (plan.rejected.length > 0) {
       return { snapshot: candidate, plan: { ...plan, applied: [], deferred: [] } };
     }
@@ -1636,7 +1646,7 @@ export function diffRuntimeConfig(
   for (const path of SERVICE_CONFIG_PATHS) {
     if (equalSemantic(readPath(previous.openKitConfig, path), readPath(next.openKitConfig, path)))
       continue;
-    if (path === 'appUpdate' || path === 'channels') {
+    if (path === 'server.fileReserveBytes' || path === 'appUpdate' || path === 'channels') {
       applied.push(change(path, 'hot-swappable', 'applied', `${path} changed for later requests.`));
     } else if (path === 'vault' && supply?.verifyVaultKeyFile) {
       applied.push(

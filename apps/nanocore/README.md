@@ -228,6 +228,8 @@ Before creating a receiving Thread or Turn, selected-Worker submission validates
 
 ## Runtime
 
+Reload publishes `server.fileReserveBytes` to the existing file admission owner. Held writes remain counted, and publication still rechecks current capacity and reserve. A changed `server.bind` waits for restart independently of the reserve.
+
 After validating a new service configuration, use `runtime.reload`. A replacement Vault key path must unlock the existing store; it does not change lock state. New App-update preparations use the published target. In the running process, start and status retain the preparation's original transport, including after an uncertain response. Keep that target available for receipt inspection.
 
 To rotate a serving TLS certificate without interrupting connections, replace the matching pair at the launch-selected paths, validate, and run `runtime.reload`. On a successful reload the existing HTTPS and secure HTTP/2 listeners use the new pair for fresh handshakes. A preview does not switch contexts. Listener addresses, ports, TLS file selectors and transport topology remain launch settings.
