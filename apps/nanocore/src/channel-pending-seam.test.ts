@@ -21,6 +21,7 @@ import {
 import { type DiscordReply, verifyDiscordInteraction } from './channels/discord-interaction.js';
 import { prepareDiscordPublication } from './channels/discord-publication-intent.js';
 import { raiseDiscordPublicationFallback } from './channels/discord-publication-pending.js';
+import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { FsStore } from './lib/store.js';
 import {
   type AttentionDelivery,
@@ -58,6 +59,7 @@ import type { CommunicationSnapshotRead } from './storage/core-write-reads.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { ensureLayout } from './storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import { createApp } from './test-support/app.js';
 import {
   controlWorkerReply,
   controlWorkerRequest,
@@ -455,6 +457,9 @@ async function fixture(
     retainedAttention,
     get communicationDb() {
       return communicationDb;
+    },
+    get communication() {
+      return owner;
     },
     get owners() {
       return owner.owners;
@@ -1344,6 +1349,126 @@ describe('Discord to native Pending Request seam', () => {
       expect(f.record()).toEqual(pending);
     }
   );
+
+  it('keeps an unknown Discord send on its admitted transport across reload and uses the successor once', async () => {
+    const f = await fixture();
+    await f.pair();
+    const { dataRoot } = f.coreDb;
+    const original = f.record();
+    const publish = (generation: 'OLD' | 'NEW') => {
+      mkdirSync(join(dataRoot, 'config'), { recursive: true });
+      writeFileSync(
+        join(dataRoot, 'config', 'server.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          mode: 'server',
+          server: { publicBaseUrl: `https://${generation.toLowerCase()}.invalid` },
+          channels: {
+            discord: { applicationId, publicKey, botTokenRef: `env:TEST_DISCORD_${generation}` },
+          },
+        })
+      );
+    };
+    const oldBot = randomUUID();
+    const newBot = randomUUID();
+    vi.stubEnv('TEST_DISCORD_OLD', oldBot);
+    vi.stubEnv('TEST_DISCORD_NEW', newBot);
+    const pendingReply = Promise.withResolvers<Response>();
+    const sends: Array<{ generation: string; origin: string; requestId: string | null }> = [];
+    const channelId = '323456789012345678';
+    // Intercept only the external REST boundary. Never forward a request to Discord.
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const authorization = new Headers(init.headers).get('Authorization');
+      const generation =
+        authorization === `Bot ${oldBot}`
+          ? 'old'
+          : authorization === `Bot ${newBot}`
+            ? 'new'
+            : 'unexpected';
+      if (url === 'https://discord.com/api/v10/users/@me/channels') {
+        return Response.json({ id: channelId, type: 1, recipients: [{ id: discordUserId }] });
+      }
+      if (url !== `https://discord.com/api/v10/channels/${channelId}/messages`)
+        throw new Error('Unexpected transport target.');
+      const { content } = JSON.parse(String(init.body));
+      const link = new URL(content.split(' ').at(-1));
+      sends.push({
+        generation,
+        origin: link.origin,
+        requestId: link.searchParams.get('requestId'),
+      });
+      if (sends.length === 1) return pendingReply.promise;
+      return Response.json({ id: '523456789012345678', channel_id: channelId });
+    });
+    try {
+      publish('OLD');
+      const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
+      createApp({
+        coreDb: f.coreDb,
+        store: f.store,
+        dataRoot,
+        mode: 'server',
+        runtimeConfigManager,
+        communicationStorage: { binding: { state: 'ready', value: f.communication } },
+      });
+      // Startup recovers the existing pending request through the real Attention owner.
+      await vi.waitFor(() => expect(sends).toHaveLength(1), { timeout: 15_000 });
+      const first = f.retainedAttention()[0]!;
+      expect(first.status).toBe('sending');
+      expect(first.attempt?.id).toBeTruthy();
+      publish('NEW');
+      expect((await runtimeConfigManager.reload({ mode: 'strict' })).status).toBe('applied');
+      pendingReply.resolve(new Response(null, { status: 504 }));
+      await vi.waitFor(() => expect(f.retainedAttention()[0]?.status).toBe('delivery-unknown'), {
+        timeout: 15_000,
+      });
+
+      const workspaceDb = openWorkspaceDb(dataRoot, f.target.workspace);
+      try {
+        await raiseRecordedPendingRequest(f.store, workspaceDb.sqlite, {
+          workspaceId: f.target.workspace,
+          threadId: f.target.thread,
+          raisingTurnId: original.raisingTurnId,
+          responsibleUserId: actor.userId,
+          now: original.createdAt,
+          requestId: 'ap_after_reload',
+          requestItemId: testEntityId('it', 'channel-after-reload'),
+          requesterKind: 'person',
+          kind: 'approval',
+          governedIntent: { action: 'review.apply', page: 'page_after_reload' },
+          approval: {
+            kind: 'permission',
+            title: 'Review publication',
+            description: 'Publish the next page.',
+          },
+        });
+      } finally {
+        workspaceDb.sqlite.close();
+      }
+      await vi.waitFor(
+        () =>
+          expect(
+            f.retainedAttention().find((row) => row.source.requestId === 'ap_after_reload')?.status
+          ).toBe('sent'),
+        { timeout: 15_000 }
+      );
+      await f.services.recoverAttention();
+      expect(f.retainedAttention().find((row) => row.id === first.id)).toMatchObject({
+        status: 'delivery-unknown',
+        attempt: { id: first.attempt!.id },
+      });
+      expect(sends).toEqual([
+        { generation: 'old', origin: 'https://old.invalid', requestId: f.target.request },
+        { generation: 'new', origin: 'https://new.invalid', requestId: 'ap_after_reload' },
+      ]);
+      expect(f.sendAttention).not.toHaveBeenCalled();
+      expect(f.record()).toEqual(original);
+    } finally {
+      pendingReply.resolve(new Response(null, { status: 504 }));
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('keeps notification uncertainty across restart without changing or resending its Core request', async () => {
     const f = await fixture();
