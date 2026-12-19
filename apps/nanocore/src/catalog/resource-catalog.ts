@@ -849,7 +849,6 @@ export function createMcpConfig(input: {
   readonly pluginMemberKey?: string | null;
   readonly pluginVersionDigest?: string | null;
   readonly selectCurrent?: boolean;
-  readonly stdioHostAuthorized?: boolean;
   readonly owner: ResourceCatalogOwner;
 }): { catalog: ResourceCatalogDocument; version: McpConfigVersionRecord } {
   const declaration = McpValidatedDeclarationSchema.parse(input.declaration);
@@ -863,20 +862,6 @@ export function createMcpConfig(input: {
   const existingBinding = current.mcp.bindings.find((item) => item.entryId === id);
   const entry = current.mcp.entries.find((item) => item.id === id);
   if (entry?.availability === 'removed') throw new CatalogNotFoundError('MCP entry was removed.');
-  const currentVersion = current.mcp.versions.find(
-    (item) => item.entryId === id && item.digest === entry?.currentVersionDigest
-  );
-  if (
-    input.selectCurrent &&
-    existingBinding?.enabled &&
-    entry?.currentVersionDigest !== digest &&
-    (declaration.kind === 'stdio' || currentVersion?.declaration.kind === 'stdio') &&
-    !input.stdioHostAuthorized
-  ) {
-    throw new CatalogForbiddenError(
-      'Selecting a new or changed stdio MCP configuration requires deployment-admin authority.'
-    );
-  }
   const version: McpConfigVersionRecord = {
     createdAt: input.createdAt,
     declaration,
@@ -915,7 +900,6 @@ export function createMcpConfig(input: {
   const bindings = [...current.mcp.bindings];
   if (!existingBinding && allowedTools.length > 0) {
     const packageDataKey = mcpDataKey(current, input.owner, id);
-    prepareMcpData(input.dataRoot, input.owner, packageDataKey);
     bindings.push({
       allowedTools,
       credentialBindings: [],
@@ -967,7 +951,6 @@ export function updateMcpBinding(input: {
   }
   const packageDataKey =
     existing?.packageDataKey ?? mcpDataKey(current, input.owner, input.entryId);
-  prepareMcpData(input.dataRoot, input.owner, packageDataKey);
   const nextBinding: McpBindingRecord = {
     ...existing,
     ...input.binding,
@@ -1011,7 +994,6 @@ export function selectMcpVersion(input: {
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly expectedCurrentDigest?: string | null;
-  readonly stdioHostAuthorized?: boolean;
   readonly owner: ResourceCatalogOwner;
 }): ResourceCatalogDocument {
   const current = readResourceCatalog(input.dataRoot, input.owner);
@@ -1028,20 +1010,6 @@ export function selectMcpVersion(input: {
   );
   if (!version) {
     throw new CatalogNotFoundError(`MCP configuration version not found: ${input.digest}`);
-  }
-  const binding = current.mcp.bindings.find((item) => item.entryId === input.entryId);
-  const currentVersion = current.mcp.versions.find(
-    (item) => item.entryId === input.entryId && item.digest === entry?.currentVersionDigest
-  );
-  if (
-    binding?.enabled &&
-    entry?.currentVersionDigest !== input.digest &&
-    (version.declaration.kind === 'stdio' || currentVersion?.declaration.kind === 'stdio') &&
-    !input.stdioHostAuthorized
-  ) {
-    throw new CatalogForbiddenError(
-      'Selecting a new or changed stdio MCP configuration requires deployment-admin authority.'
-    );
   }
   return publishResourceCatalog({
     catalog: {
@@ -1379,16 +1347,6 @@ function mcpDataKey(
   return keys.values().next().value ?? `plugin_${owner.workspaceId}_${installation.pluginId}`;
 }
 
-/** Mutable MCP data is never created under the Server catalog. */
-function prepareMcpData(dataRoot: string, owner: ResourceCatalogOwner, key: string): void {
-  if (owner.kind === 'workspace') {
-    ensureCanonicalDirectory(
-      join(ensureWorkspaceLayout(dataRoot, owner.workspaceId).catalogMcpData, key),
-      0o777
-    );
-  }
-}
-
 /** Joins current shared supply without copying Server declarations into Workspace authority. */
 export function composeWorkspaceMcpCatalog(input: {
   readonly dataRoot: string;
@@ -1504,7 +1462,6 @@ export function replaceWorkspaceEffectiveMcpCatalog(input: {
   const entries: ResourceCatalogDocument['mcp']['entries'] = [];
   const versions: ResourceCatalogDocument['mcp']['versions'] = [];
   const bindings: ResourceCatalogDocument['mcp']['bindings'] = [];
-  const layout = ensureWorkspaceLayout(input.dataRoot, input.workspaceId);
   for (const server of input.catalog.servers) {
     if (server.id === 'openkit-generative') {
       throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
@@ -1527,7 +1484,6 @@ export function replaceWorkspaceEffectiveMcpCatalog(input: {
     const packageRootDigest = server.packageRootDigest ?? null;
     const digest = digestMcpConfig(declaration, packageRootDigest);
     const packageDataKey = `mcp_${server.id}`;
-    ensureCanonicalDirectory(join(layout.catalogMcpData, packageDataKey), 0o777);
     entries.push({
       availability: 'available',
       currentVersionDigest: digest,
@@ -1792,38 +1748,6 @@ function pluginMcpDeclaration(server: Record<string, unknown>): McpValidatedDecl
       kind: 'http',
     });
   }
-  let cwd: string | null = null;
-  if (server.cwd !== undefined) {
-    if (typeof server.cwd !== 'string' || server.cwd.includes('\\') || server.cwd.includes('\0'))
-      throw new CatalogInputError('Invalid Agent Plugin MCP cwd.');
-    const root = server.cwd.startsWith('./')
-      ? '.'
-      : /* biome-ignore lint/suspicious/noTemplateCurlyInString: Portable placeholders stay literal. */
-        ['${PLUGIN_ROOT}', '${PLUGIN_DATA}'].find(
-          (value) => server.cwd === value || (server.cwd as string).startsWith(`${value}/`)
-        );
-    if (!root) throw new CatalogInputError('Invalid Agent Plugin MCP cwd root.');
-    const relative = server.cwd.slice(root.length).replace(/^\//, '');
-    const normalized = posix.normalize(relative || '.');
-    if (
-      normalized === '..' ||
-      normalized.startsWith('../') ||
-      normalized.startsWith('/') ||
-      relative.includes(`${'$'}{PLUGIN_ROOT}`) ||
-      relative.includes(`${'$'}{PLUGIN_DATA}`)
-    )
-      throw new CatalogInputError('Agent Plugin MCP cwd escapes its declared root.');
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: Portable placeholders stay literal.
-    const placeholder = root === '.' ? '${PLUGIN_ROOT}' : root;
-    cwd = normalized === '.' ? placeholder : `${placeholder}/${normalized}`;
-  }
-  return McpValidatedDeclarationSchema.parse({
-    args: server.args,
-    command: server.command,
-    cwd,
-    environment: server.env,
-    kind: 'stdio',
-  });
 }
 
 /** Validates authored Skill metadata without changing payload bytes or granting tool authority. */

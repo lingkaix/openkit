@@ -6,11 +6,7 @@ import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { prepareWorkspaceAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
-import {
-  DeploymentAdminRequiredError,
-  evaluateProductAuthorization,
-  isWorkspaceOperationAuthorized,
-} from '../auth/operation-authorizer.js';
+import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
@@ -188,23 +184,6 @@ export function createCatalogOperationImplementations(
     );
   };
   const management = createSkillManagementCommands(dependencies, afterMutation);
-  const administrator = (context: AdmittedOperationContext) => {
-    if (!dependencies.coreDb) return false;
-    try {
-      return (
-        evaluateProductAuthorization(
-          dependencies.coreDb,
-          publicOperationActor(context),
-          { kind: 'server' },
-          'workspace.configure',
-          true
-        ).effect === 'allow'
-      );
-    } catch (error) {
-      if (error instanceof DeploymentAdminRequiredError) return false;
-      throw error;
-    }
-  };
   /** Reuses the existing receipt/Audit owners; no catalog-specific ledger is created. */
   const commandOwners = (workspaceId: string) => {
     if (
@@ -543,7 +522,6 @@ export function createCatalogOperationImplementations(
         expectedRevision: input.expectedRevision,
         ...(stage ? { id: input.mcpId } : input.id ? { id: input.id } : {}),
         selectCurrent: !stage,
-        stdioHostAuthorized: administrator(context),
         owner: { kind: 'workspace', workspaceId: input.workspaceId },
       });
       await auditMutation(
@@ -936,7 +914,6 @@ export function createCatalogOperationImplementations(
           entryId: input.mcpId,
           expectedRevision: input.expectedRevision,
           expectedCurrentDigest: input.expectedCurrentDigest,
-          stdioHostAuthorized: administrator(context),
           owner: { kind: 'workspace', workspaceId: input.workspaceId },
         });
         await auditMutation(
@@ -961,19 +938,6 @@ export function createCatalogOperationImplementations(
         const catalog = loadWorkspaceResourceCatalog(root(), input.workspaceId);
         const entryId = input.mcpId;
         const existingBinding = catalog.mcp.bindings.find((item) => item.entryId === entryId);
-        const version = catalog.mcp.versions.find(
-          (item) =>
-            item.entryId === entryId &&
-            item.digest ===
-              catalog.mcp.entries.find((entry) => entry.id === entryId)?.currentVersionDigest
-        );
-        if (input.enabled && version?.declaration.kind === 'stdio' && !administrator(context)) {
-          throw new OperationError(
-            'mcp_binding_failed',
-            'Enabling a stdio MCP server requires deployment-admin authority.',
-            403
-          );
-        }
         const next = updateMcpBinding({
           binding: {
             allowedTools: input.allowedTools,

@@ -1313,10 +1313,7 @@ interface WorkspaceMutationGateState {
 }
 
 /** Registered canonical publishers that can write after ordinary handler admission. */
-export const WORKSPACE_MUTATION_LATE_PUBLISHERS = [
-  'worker-turn-closeout',
-  'mcp-workspace-data',
-] as const;
+export const WORKSPACE_MUTATION_LATE_PUBLISHERS = ['worker-turn-closeout'] as const;
 
 /** Registered canonical publisher that must name late mutation admission. */
 export type WorkspaceMutationLatePublisher = (typeof WORKSPACE_MUTATION_LATE_PUBLISHERS)[number];

@@ -10,7 +10,6 @@ import {
 import {
   authorizeWorkspace,
   DeploymentAdminRequiredError,
-  evaluateProductAuthorization,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { mcpEntries } from '../catalog/catalog-operations.js';
@@ -323,14 +322,6 @@ export function createServerMcpOperationImplementations(
           createdAt: new Date().toISOString(),
           selectCurrent: !stage,
           ...(stage ? { id: input.mcpId! } : {}),
-          stdioHostAuthorized:
-            evaluateProductAuthorization(
-              coreDb!,
-              publicOperationActor(context),
-              { kind: 'server' },
-              'workspace.configure',
-              true
-            ).effect === 'allow',
         });
         await dependencies.closeServerMcpSessions?.(undefined, result.version.entryId);
         return {
@@ -396,14 +387,6 @@ export function createServerMcpOperationImplementations(
             dataRoot: root(),
             owner: { kind: 'server' },
             entryId: input.mcpId,
-            stdioHostAuthorized:
-              evaluateProductAuthorization(
-                coreDb!,
-                publicOperationActor(context),
-                { kind: 'server' },
-                'workspace.configure',
-                true
-              ).effect === 'allow',
           });
           await dependencies.closeServerMcpSessions?.(undefined, input.mcpId);
           return { revision: result.revision };

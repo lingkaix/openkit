@@ -90,7 +90,6 @@ import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-r
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import { readPendingRequest } from '../runtime/pending-requests.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { hasWorkspaceMcpData, quiesceWorkspaceMcpData } from '../runtime/worker-mcp-capture.js';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-bindings.js';
 import {
   listWorkspaceApplyPlans,
@@ -487,17 +486,6 @@ function readWorkspaceBlockerFacts(
           });
       }
     };
-    if (
-      input.operation !== undefined &&
-      input.operation !== 'capture' &&
-      hasWorkspaceMcpData(coreDb.dataRoot, workspaceId)
-    )
-      add({
-        kind: 'publication',
-        reason: 'pending-publication',
-        reference: { workspaceId },
-        actions: [],
-      });
     if (input.operation === 'delete') {
       addCaptureBlockers();
       return blockers;
@@ -1985,16 +1973,6 @@ async function runWorkspaceCapture(
                     });
                   const captureBlockers = async (): Promise<readonly WorkspaceBlocker[]> => {
                     const blockers = await workspaceBlockers();
-                    // A destructive caller keeps its existing freeze/blockers, not a new stop permission.
-                    if (live.freezeOwner && hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId))
-                      return [
-                        {
-                          kind: 'publication',
-                          reason: 'pending-publication',
-                          reference: { workspaceId: targetWorkspaceId },
-                          actions: [],
-                        },
-                      ];
                     if (blockers.length) return blockers;
                     nativeCaptureClient = getControlStoreWorkerClient();
                     hold = nativeCaptureClient.tryPauseForWorkspaceCapture(
@@ -2046,8 +2024,6 @@ async function runWorkspaceCapture(
                       async () => {
                         const blockers = await workspaceBlockers();
                         if (blockers.length) return blockers;
-                        if (hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId))
-                          await quiesceWorkspaceMcpData(live.dataRoot, targetWorkspaceId);
                         await producerDrain;
                       },
                       captureBlockers,

@@ -1,7 +1,4 @@
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   Client,
   InMemoryResponseCacheStore,
@@ -11,12 +8,10 @@ import {
   SdkHttpError,
   StreamableHTTPClientTransport,
 } from '@modelcontextprotocol/client';
-import { getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
 import {
   ProtocolErrorCode,
   ProtocolError as ServerProtocolError,
 } from '@modelcontextprotocol/server';
-import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { type ResolvedWorkspaceMcpServer, resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -26,7 +21,6 @@ import { composeWorkspaceMcpCatalog, loadResourceCatalog } from '../catalog/reso
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
-import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
 import { type VaultBackend, vaultSecretMaterialToString } from '../vault/vault-backend.js';
@@ -36,7 +30,6 @@ import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import type { RegisterWorkerMcpRoutesInput } from '../worker-mcp-routes.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
-import { enterMcpCaptureCall, registerMcpCaptureParticipant } from './worker-mcp-capture.js';
 
 /** Maximum complete MCP result or explicit discovery observation, including metadata. */
 export const MCP_RESULT_MAX_BYTES = 512 * 1024;
@@ -49,9 +42,6 @@ const MCP_SESSION_IDLE_MS = 60_000;
 const MCP_CATALOG_CACHE_MS = 10_000;
 /** Page cap for one auto-aggregated tools/list. Matches the SDK default and fails closed without a partial list. */
 const MCP_TOOL_LIST_MAX_PAGES = 64;
-const MCP_STDIO_SUPERVISOR =
-  "const{spawn}=require('node:child_process');const reap=()=>{try{process.kill(-process.pid,'SIGKILL')}catch{process.exit(71)}};process.on('SIGTERM',reap);process.on('disconnect',reap);if(!process.connected||process.ppid!==Number(process.argv[1]))reap();else{const child=spawn(process.argv[2],process.argv.slice(3),{stdio:'inherit'});child.on('error',reap);child.on('exit',reap)}";
-
 /** Product-safe process-local MCP server health. */
 export type WorkerMcpServerHealth = 'inactive' | 'starting' | 'ready' | 'degraded' | 'failed';
 
@@ -110,8 +100,6 @@ export class WorkerMcpGatewayCallError extends WorkerControlGatewayError {
 export interface WorkerMcpGatewayCredentials {
   /** Unchanged HTTP bearer material; serializable for private session identity, never a provider. */
   readonly bearer?: string;
-  /** Environment variables visible only to a gateway-owned stdio process. */
-  readonly environment?: Readonly<Record<string, string>>;
   /** HTTP headers visible only to a gateway-owned HTTP transport. */
   readonly headers?: Readonly<Record<string, string>>;
   /** HTTP query values visible only to a gateway-owned HTTP transport. */
@@ -173,8 +161,6 @@ export interface WorkerMcpGatewayServerInput {
     ResolvedWorkspaceMcpServer,
     'id' | 'scope' | 'transport' | 'timeoutMs' | 'packageRootDigest' | 'catalogDigest'
   >;
-  /** Trusted one-off preview paths; never accepted from a Worker or public operation payload. */
-  readonly temporaryContext?: { readonly dataDirectory: string; readonly packageRoot?: string };
   /** Consuming Workspace, or the isolated invocation partition for a Server preview. */
   readonly workspaceId: string;
 }
@@ -233,84 +219,11 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
   private readonly sessionTeardowns = new Map<string, () => Promise<void>>();
   private readonly teardowns = new Map<string, Promise<void>>();
   private readonly teardownRequired = new Set<string>();
-  private readonly releaseCaptureParticipant: (() => void) | undefined;
 
   public constructor(
     private readonly coreDb?: CoreDb,
     private readonly previewAudit?: McpPreviewAuditContext
-  ) {
-    this.releaseCaptureParticipant = coreDb
-      ? registerMcpCaptureParticipant(coreDb.dataRoot, {
-          hasWorkspaceData: (workspaceId) => this.hasWorkspaceData(workspaceId),
-          stopWorkspace: (workspaceId) => this.stopWorkspaceForCapture(workspaceId),
-        })
-      : undefined;
-  }
-
-  /** Reserves the original exchange through actual settlement; capture never cancels it. */
-  private async withCaptureAdmission<T>(
-    input: WorkerMcpGatewayServerInput,
-    call: () => Promise<T>
-  ): Promise<T> {
-    if (
-      input.signal?.aborted ||
-      !this.coreDb ||
-      input.temporaryContext ||
-      input.server.transport.kind !== 'stdio'
-    )
-      return call();
-    const release = enterMcpCaptureCall(this.coreDb.dataRoot, input.workspaceId);
-    if (!release)
-      throw new WorkerMcpGatewayCallError(
-        'mcp-server-unavailable',
-        'Workspace MCP capture is in progress.',
-        503,
-        'not-contacted'
-      );
-    try {
-      return await call();
-    } finally {
-      release();
-    }
-  }
-
-  public async listTools(input: WorkerMcpGatewayServerInput): Promise<WorkerMcpLiveTools> {
-    return this.withCaptureAdmission(input, () => this.listToolsAdmitted(input));
-  }
-
-  public async callTool(
-    input: Parameters<WorkerMcpGateway['callTool']>[0]
-  ): Promise<Awaited<ReturnType<Client['callTool']>>> {
-    return this.withCaptureAdmission(input, () => this.callToolAdmitted(input));
-  }
-
-  private hasWorkspaceData(workspaceId?: string): boolean {
-    return [...this.sessionInputs.values()].some(
-      (input) =>
-        (workspaceId === undefined || input.workspaceId === workspaceId) &&
-        input.server.transport.kind === 'stdio' &&
-        !input.temporaryContext
-    );
-  }
-
-  /** Stop only this Workspace's canonical stdio pools; the same Gateway reconnects lazily after cut. */
-  private async stopWorkspaceForCapture(workspaceId: string): Promise<void> {
-    const keys = [...this.sessionInputs]
-      .filter(
-        ([, input]) =>
-          input.workspaceId === workspaceId &&
-          input.server.transport.kind === 'stdio' &&
-          !input.temporaryContext
-      )
-      .map(([key]) => key);
-    const stopped = await Promise.allSettled(keys.map((key) => this.discard(key, 'inactive')));
-    const errors = stopped
-      .filter((result) => result.status === 'rejected')
-      .map((result) => result.reason);
-    if (errors.length)
-      throw new AggregateError(errors, 'MCP Workspace process close is unconfirmed.');
-  }
-
+  ) {}
   /** Lists live tools, following pagination up to the page cap and the result byte bound. */
   private async listToolsAdmitted(input: WorkerMcpGatewayServerInput): Promise<WorkerMcpLiveTools> {
     if (input.signal?.aborted) {
@@ -626,7 +539,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       while (entry.pending) await entry.pending.promise.catch(() => undefined);
     }
     this.health.clear();
-    this.releaseCaptureParticipant?.();
   }
 
   /** Stops every cached session for one Workspace server authority. */
@@ -785,17 +697,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     // Transport callbacks outlive this invocation; retain no caller admission closure in them.
     const input = { ...operationInput };
     delete input.recheckAdmission;
-    if (
-      (input.credentials?.bearer !== undefined && input.server.transport.kind !== 'http') ||
-      Object.values(input.credentials?.environment ?? {}).some((value) => value.includes('\0'))
-    ) {
-      throw new WorkerMcpGatewayCallError(
-        'mcp-server-unavailable',
-        'MCP credential material was rejected.',
-        503,
-        'not-contacted'
-      );
-    }
     const headers = input.server.transport.kind === 'http' ? httpHeaders(input) : undefined;
     const key = workerMcpSessionKey(input);
     await this.transition(input, 'starting');
@@ -821,9 +722,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       }
     );
     this.observeRequestEntry(client);
-    let transportClosed = false;
     client.onclose = () => {
-      transportClosed = true;
       if (this.teardownRequired.has(key)) return;
       const pending = this.sessions.get(key);
       if (!pending) return;
@@ -836,76 +735,16 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         () => undefined
       );
     };
-    let transport: StdioServerTransport | StreamableHTTPClientTransport;
-    let processGroupId: number | null = null;
-    if (input.server.transport.kind === 'stdio') {
-      const pluginEnvironment = pluginOwnedEnvironment(this.coreDb, input);
-      if (pluginEnvironment.PLUGIN_DATA) {
-        mkdirSync(pluginEnvironment.PLUGIN_DATA, { recursive: true });
-      }
-      const cwdSource =
-        input.server.transport.cwd ??
-        pluginEnvironment.PLUGIN_ROOT ??
-        input.temporaryContext?.dataDirectory;
-      const child = spawn(
-        process.execPath,
-        [
-          '-e',
-          MCP_STDIO_SUPERVISOR,
-          String(process.pid),
-          input.server.transport.command,
-          ...input.server.transport.args.map((argument) =>
-            expandPluginPlaceholders(argument, pluginEnvironment)
-          ),
-        ],
-        {
-          detached: true,
-          env: {
-            ...getDefaultEnvironment(),
-            ...Object.fromEntries(
-              Object.entries(input.server.transport.environmentValues ?? {}).map(
-                ([name, value]) => [name, expandPluginPlaceholders(value, pluginEnvironment)]
-              )
-            ),
-            ...pluginEnvironment,
-            ...input.credentials?.environment,
-          },
-          ...(cwdSource ? { cwd: expandPluginPlaceholders(cwdSource, pluginEnvironment) } : {}),
-          stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-        }
-      );
-      processGroupId = child.pid ?? null;
-      // The SDK's stream transport is role-neutral; Node owns spawning and process groups.
-      const streams = new StdioServerTransport(child.stdout!, child.stdin!, {
-        maxBufferSize: MCP_PROTOCOL_RESPONSE_MAX_BYTES,
-      });
-      /** Settles native termination through the SDK close path at most once. */
-      const close = () => {
-        if (!transportClosed) void streams.close();
-      };
-      /** Fences the transport after a child or pipe failure. */
-      const fail = (error: Error) => {
-        streams.onerror?.(error);
-        close();
-      };
-      child.on('error', fail);
-      child.once('exit', close);
-      child.stdin!.on('error', fail);
-      child.stderr!.on('data', () => undefined);
-      child.stderr!.on('error', fail);
-      transport = streams;
-    } else {
-      transport = new StreamableHTTPClientTransport(httpEndpoint(input), {
-        fetch: boundedMcpFetch(input.server.timeoutMs, hasCredentials(input)),
-        ...(input.credentials?.bearer !== undefined
-          ? { authProvider: { token: async () => input.credentials!.bearer } }
-          : {}),
-        onInsufficientScope: 'throw',
-        requestInit: {
-          headers: headers!,
-        },
-      });
-    }
+    transport = new StreamableHTTPClientTransport(httpEndpoint(input), {
+      fetch: boundedMcpFetch(input.server.timeoutMs, hasCredentials(input)),
+      ...(input.credentials?.bearer !== undefined
+        ? { authProvider: { token: async () => input.credentials!.bearer } }
+        : {}),
+      onInsufficientScope: 'throw',
+      requestInit: {
+        headers: headers!,
+      },
+    });
     // The SDK's optional sessionId declaration conflicts with exactOptionalPropertyTypes.
     const connection = client.connect(
       transport as Parameters<Client['connect']>[0],
@@ -1039,12 +878,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     this.healthTimers.set(key, timer);
   }
 
-  /** Reuses idle HTTP clients; credential-bearing stdio processes retain immediate cleanup. */
-  private async release(
-    key: string,
-    pending: Promise<WorkerMcpSession>,
-    closeCredentialsNow = false
-  ): Promise<void> {
+  private async release(key: string, pending: Promise<WorkerMcpSession>): Promise<void> {
     if (this.sessions.get(key) !== pending) return;
     const active = (this.activeUses.get(key) ?? 1) - 1;
     if (active > 0) {
@@ -1054,20 +888,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     this.activeUses.delete(key);
     if (this.teardownRequired.has(key)) return;
     const input = this.sessionInputs.get(key);
-    if (
-      input &&
-      hasCredentials(input) &&
-      input.server.transport.kind === 'stdio' &&
-      closeCredentialsNow
-    ) {
-      try {
-        await this.discard(key, 'inactive', pending);
-      } catch (error) {
-        await this.transition(input, 'failed');
-        throw cleanupRecoveryError(error, 'contacted', input);
-      }
-      return;
-    }
     const timer = setTimeout(
       () => {
         void this.discard(key, 'inactive', pending).catch(async () => {
@@ -1178,93 +998,27 @@ interface WorkerMcpSession {
 async function closeMcpSession(
   client: Client,
   transport: StdioServerTransport | StreamableHTTPClientTransport,
-  processGroupId: number | null,
   temporaryPreview: boolean
 ): Promise<void> {
-  if (transport instanceof StreamableHTTPClientTransport) {
+  try {
+    await transport.terminateSession();
+  } catch (error) {
+    // A one-off administrator preview must prove its temporary upstream session ended.
+    if (temporaryPreview) throw error;
+    // Remote session deletion is best effort; local transport closure still owns cleanup proof.
     try {
-      await transport.terminateSession();
-    } catch (error) {
-      // A one-off administrator preview must prove its temporary upstream session ended.
-      if (temporaryPreview) throw error;
-      // Remote session deletion is best effort; local transport closure still owns cleanup proof.
-      try {
-        console.warn(
-          JSON.stringify({
-            event: 'worker.mcp.session-termination-failed',
-            method: 'DELETE',
-            cleanup: 'best-effort',
-          })
-        );
-      } catch {
-        // A diagnostic sink failure cannot turn cleanup into a Tool or Turn failure.
-      }
+      console.warn(
+        JSON.stringify({
+          event: 'worker.mcp.session-termination-failed',
+          method: 'DELETE',
+          cleanup: 'best-effort',
+        })
+      );
+    } catch {
+      // A diagnostic sink failure cannot turn cleanup into a Tool or Turn failure.
     }
-    await client.close();
-    return;
-  }
-  if (processGroupId) {
-    await client.close().catch(() => undefined);
-    await terminateMcpProcessGroup(processGroupId);
-    return;
   }
   await client.close();
-}
-
-/** Terminates one gateway-owned detached stdio process group under bounded TERM-to-KILL cleanup. */
-async function terminateMcpProcessGroup(groupId: number): Promise<void> {
-  signalMcpProcessGroup(groupId, 'SIGTERM');
-  if (await waitForMcpProcessGroupExit(groupId, 1_000)) return;
-  signalMcpProcessGroup(groupId, 'SIGKILL');
-  if (!(await waitForMcpProcessGroupExit(groupId, 1_000))) {
-    throw new Error('MCP stdio process group remained addressable after SIGKILL.');
-  }
-}
-
-/** Signals one gateway-owned detached stdio group.
- *
- * A refused group signal is not absence. Only SIGTERM is repeated to the
- * leader, so its handler can reap the group. SIGKILL is never sent to the leader.
- */
-function signalMcpProcessGroup(groupId: number, signal: NodeJS.Signals): void {
-  const group = deliverMcpSignal(-groupId, signal);
-  if (group === 'delivered' || group === 'gone') return;
-  if (signal === 'SIGTERM') deliverMcpSignal(groupId, 'SIGTERM');
-}
-
-/** Waits for one gateway-owned stdio process group to disappear. */
-async function waitForMcpProcessGroupExit(groupId: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (mcpProcessGroupExited(groupId)) return true;
-    await new Promise((resolve) => setTimeout(resolve, 1));
-  }
-  return mcpProcessGroupExited(groupId);
-}
-
-/** Reports whether the process group is proved gone.
- *
- * Absence is only `kill(-groupId, 0)` returning ESRCH. A refused group signal
- * is not absence. The wait yields between checks, so a zombie-leader refusal
- * can clear to ESRCH once that leader is reaped.
- */
-function mcpProcessGroupExited(groupId: number): boolean {
-  return deliverMcpSignal(-groupId, 0) === 'gone';
-}
-
-type McpSignalDelivery = 'delivered' | 'gone' | 'refused';
-
-/** Delivers one signal. ESRCH means that pid is gone. EPERM is a refusal, not absence. */
-function deliverMcpSignal(pid: number, signal: NodeJS.Signals | 0): McpSignalDelivery {
-  try {
-    process.kill(pid, signal);
-    return 'delivered';
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH') return 'gone';
-    if (code === 'EPERM') return 'refused';
-    throw error;
-  }
 }
 
 /** Builds the in-memory identity for one exact catalog and credential selection. */
@@ -1400,7 +1154,6 @@ function containsCredential(result: unknown, credentials?: WorkerMcpGatewayCrede
       ...(credentials.bearer !== undefined
         ? [credentials.bearer, `Bearer ${credentials.bearer}`]
         : []),
-      ...Object.values(credentials.environment ?? {}),
       ...Object.values(credentials.headers ?? {}),
       ...queryValues,
       ...queryValues.map((value) =>
@@ -1424,66 +1177,10 @@ function containsCredential(result: unknown, credentials?: WorkerMcpGatewayCrede
   return false;
 }
 
-/** Core-owned plugin paths injected after configured env and before Vault, pinned to the resolved package-root digest. */
-function pluginOwnedEnvironment(
-  coreDb: CoreDb | undefined,
-  input: WorkerMcpGatewayServerInput
-): Record<string, string> {
-  if (input.temporaryContext)
-    return {
-      PLUGIN_DATA: input.temporaryContext.dataDirectory,
-      ...(input.temporaryContext.packageRoot
-        ? { PLUGIN_ROOT: input.temporaryContext.packageRoot }
-        : {}),
-    };
-  if (!coreDb) return {};
-  const catalog = loadResourceCatalog(
-    coreDb.dataRoot,
-    input.server.scope === 'server'
-      ? { kind: 'server' }
-      : { kind: 'workspace', workspaceId: input.workspaceId }
-  );
-  const binding = catalog.mcp.bindings.find((item) => item.entryId === input.server.id);
-  if (!binding) return {};
-  const layout = ensureWorkspaceLayout(coreDb.dataRoot, input.workspaceId);
-  mkdirSync(join(layout.catalogMcpData, binding.packageDataKey), { recursive: true });
-  const environment: Record<string, string> = {
-    PLUGIN_DATA: join(layout.catalogMcpData, binding.packageDataKey),
-  };
-  if (input.server.packageRootDigest && input.server.scope !== 'server') {
-    const plugin = catalog.plugins.versions.find(
-      (item) => item.digest === input.server.packageRootDigest
-    );
-    if (plugin) {
-      environment.PLUGIN_ROOT = join(
-        layout.catalogPluginSnapshots,
-        plugin.entryId,
-        plugin.digest.slice('sha256:'.length)
-      );
-    }
-  }
-  return environment;
-}
-
-/** Expands `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` once in stdio args, env values, and cwd. */
-function expandPluginPlaceholders(
-  value: string,
-  environment: Readonly<Record<string, string>>
-): string {
-  let expanded = value;
-  for (const name of ['PLUGIN_ROOT', 'PLUGIN_DATA'] as const) {
-    const replacement = environment[name];
-    if (!replacement) continue;
-    expanded = expanded.replaceAll(`\${${name}}`, replacement);
-  }
-  return expanded;
-}
-
 /** Returns true when one server operation carries gateway-only credential material. */
 function hasCredentials(input: WorkerMcpGatewayServerInput): boolean {
   return (
     input.credentials?.bearer !== undefined ||
-    Object.keys(input.credentials?.environment ?? {}).length > 0 ||
     Object.keys(input.credentials?.headers ?? {}).length > 0 ||
     Object.keys(input.credentials?.query ?? {}).length > 0
   );
@@ -1753,7 +1450,6 @@ export async function resolveWorkerMcpCredentials(input: {
     throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
   }
   const coreDb = input.input.coreDb!;
-  const environment: Record<string, string> = {};
   const headers: Record<string, string> = {};
   const query: Record<string, string> = {};
   let bearer: string | undefined;
@@ -1832,7 +1528,6 @@ export async function resolveWorkerMcpCredentials(input: {
         if (value.length === 0) throw new Error('Empty MCP bearer credential.');
         bearer = value;
       }
-      if (binding.sink.kind === 'env') environment[binding.sink.name] = value;
       if (binding.sink.kind === 'header' && binding.presentation !== 'bearer') {
         headers[binding.sink.name] = value;
       }
@@ -1876,7 +1571,6 @@ export async function resolveWorkerMcpCredentials(input: {
   return {
     credentials: {
       ...(bearer !== undefined ? { bearer } : {}),
-      ...(Object.keys(environment).length ? { environment } : {}),
       ...(Object.keys(headers).length ? { headers } : {}),
       ...(Object.keys(query).length ? { query } : {}),
     },

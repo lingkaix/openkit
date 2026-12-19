@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { digestOpenKitTree } from '@openkit/config-schema';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
-import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { authorizeWorkspace, requireAdministratorOperation } from '../auth/operation-authorizer.js';
 import { loadResourceCatalog, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
@@ -92,7 +90,6 @@ export async function previewMcpDiscovery(
     };
     const source = current();
     const backend = dependencies.vaultUnlockState?.backend();
-    const environment: Record<string, string> = {};
     const headers: Record<string, string> = {};
     const query: Record<string, string> = {};
     let bearer: string | undefined;
@@ -209,23 +206,6 @@ export async function previewMcpDiscovery(
       sinks.add(sinkKey);
       authority(binding.vaultGrantId);
     }
-    if (
-      transport.kind === 'stdio' &&
-      Object.entries(transport.environment).some(
-        ([name, value]) =>
-          !input.credentialBindings.some(
-            (binding) =>
-              binding.slot === value.credentialSlot &&
-              binding.sink.kind === 'env' &&
-              binding.sink.name === name
-          )
-      )
-    )
-      throw new OperationError(
-        'forbidden',
-        'MCP preview requires explicit credential bindings.',
-        403
-      );
     let packageRoot: string | undefined;
     if (source.version.packageRootDigest) {
       const plugin = source.catalog.plugins.versions.find(
@@ -276,7 +256,6 @@ export async function previewMcpDiscovery(
       workspaceId,
       requestId: previewId,
     });
-    let temporaryDirectory: string | undefined;
     let delivered = false;
     let cleanupProved = false;
     let failure: OperationError | undefined;
@@ -340,7 +319,6 @@ export async function previewMcpDiscovery(
             403
           );
         if (binding.presentation === 'bearer') bearer = value;
-        else if (binding.sink.kind === 'env') environment[binding.sink.name] = value;
         else if (binding.sink.kind === 'header') headers[binding.sink.name] = value;
         else query[binding.sink.name] = value;
         injections.push({
@@ -355,12 +333,9 @@ export async function previewMcpDiscovery(
       }
       const credentials: WorkerMcpGatewayCredentials = {
         ...(bearer !== undefined ? { bearer } : {}),
-        environment,
         headers,
         query,
       };
-      if (transport.kind === 'stdio')
-        temporaryDirectory = createPrivateTreeSync(tmpdir(), 'openkit-mcp-preview-');
       const connection: WorkerMcpGatewayServerInput = {
         // The invocation owns authority; the Gateway repeats this after its starting Audit wait.
         recheckAdmission: async () => {
@@ -384,14 +359,6 @@ export async function previewMcpDiscovery(
         },
         credentials,
         signal,
-        ...(temporaryDirectory
-          ? {
-              temporaryContext: {
-                dataDirectory: temporaryDirectory,
-                ...(packageRoot ? { packageRoot } : {}),
-              },
-            }
-          : {}),
       };
       if (signal.aborted)
         throw new OperationError('mcp_preview_unavailable', 'MCP preview was interrupted.', 503);
@@ -406,10 +373,6 @@ export async function previewMcpDiscovery(
         throw new OperationError('mcp_preview_unavailable', 'MCP preview was interrupted.', 503);
       await gateway.close();
       cleanupProved = true;
-      if (temporaryDirectory) {
-        removePrivateTreeSync(temporaryDirectory);
-        temporaryDirectory = undefined;
-      }
       current();
       for (const item of injections) {
         const now = authority(item.grantId);
@@ -447,7 +410,6 @@ export async function previewMcpDiscovery(
         await gateway.close();
         cleanupProved = true;
       }
-      if (temporaryDirectory) removePrivateTreeSync(temporaryDirectory);
     } catch (error) {
       failure = new OperationError(
         'recovery_required',

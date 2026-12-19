@@ -1302,22 +1302,6 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                       signal: cancellation.signal,
                       workspaceDb: workspaceDb,
                     });
-                    if (observed.credentials && resolved.transport.kind === 'stdio') {
-                      try {
-                        await input.workerMcpGateway.closeServerIfIdle({
-                          server: resolved,
-                          workspaceId: environmentPackage.scope.workspaceId,
-                        });
-                      } catch (cause) {
-                        throw new WorkerControlGatewayError(
-                          'recovery_required',
-                          'MCP credential cleanup recovery is required.',
-                          409,
-                          { cause }
-                        );
-                      }
-                    }
-                    // Credential cleanup can await a Policy change after the original observation.
                     await finishCapabilityCall({
                       callId: call.id,
                       status: 'succeeded',
@@ -2537,11 +2521,6 @@ async function currentMcpEscalationSnapshot(input: WorkerMcpToolCallInput) {
         input: input.input,
         operation: 'mcp.list-tools',
       });
-      if (observed.credentials && input.resolved.transport.kind === 'stdio')
-        await input.input.workerMcpGateway.closeServerIfIdle({
-          server: input.resolved,
-          workspaceId: input.environmentPackage.scope.workspaceId,
-        });
       if (!hasCurrentMcpWorkspaceAuthority(input.input.coreDb!, input.environmentPackage, true))
         throw mcpDeniedError();
       await finishCapabilityCall({
@@ -3640,19 +3619,6 @@ async function observeWorkerMcpTools(input: {
   const snapshotId = captured.schemaSnapshotId;
   const fixed = bound ?? readTurnMcpToolSchemaSnapshot(input);
   snapshotTools = fixed?.tools ?? snapshotTools;
-  if (resolvedCredentials.credentials && input.resolved.transport.kind === 'stdio') {
-    try {
-      // Credential-bearing processes retain immediate cleanup after schema publication.
-      await input.input.workerMcpGateway.closeServerIfIdle(gatewayInput);
-    } catch (cause) {
-      throw new WorkerControlGatewayError(
-        'recovery_required',
-        'MCP credential cleanup recovery is required.',
-        409,
-        { cause }
-      );
-    }
-  }
   return {
     ...(resolvedCredentials.credentials ? { credentials: resolvedCredentials.credentials } : {}),
     injections: resolvedCredentials.injections,
