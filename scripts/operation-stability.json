@@ -1407,7 +1407,7 @@
     "vault.server-mcp-grant-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fdf6c24126db44327e9bc63995b4c7f329058e1fd40056d1e8824c88e468ef43"
+      "digest": "sha256:6540a0b76b25cdbeb60179202a9518ae0c04acf7b5dab65bc1264f7eb694f8d9"
     },
     "vault.server-mcp-grant-list": {
       "stability": "release-coupled",

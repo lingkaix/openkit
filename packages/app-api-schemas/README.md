@@ -394,3 +394,7 @@ The `connector-operations.ts` family takes an explicit catalog scope for adminis
 The four Action operations accept the Worker package credential. The Worker Tool projection omits the bound Workspace and request IDs. The Agent Environment Package supplies connector selections separately from operation input.
 
 `action.read` requires Action read and Workspace read access. `action.call` requires Action execution and Workspace write access. Both require admission for the pinned target before dispatch.
+
+## Server connector grants
+
+`vault.server-mcp-grant-create` accepts an optional `connectorTarget` with the Server catalog `entryId`, staged `versionDigest`, `slot` (`appKey` or `secretKey`) and `connection`. Supply `connectionId`, `region`, `corporationId` and the exact `workspaceIds` audience in that connection. Omit grant IDs from the target. The target excludes `targetAgentId`, `targetLaunchId` and `targetCapabilityId` on the same request. Use a different active Server reference for each slot. The returned grant carries its derived capability ID. The existing MCP grant request without `connectorTarget` grants no connector access.

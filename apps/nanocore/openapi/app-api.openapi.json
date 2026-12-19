@@ -15250,7 +15250,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Authorize Gateway-only Server MCP credential use.",
+        "summary": "Authorize Gateway-only use for Server MCP or one credential slot of a staged Server connector version.",
         "security": [
           {
             "bearerAuth": []
@@ -15282,7 +15282,7 @@
         },
         "responses": {
           "200": {
-            "description": "Authorize Gateway-only Server MCP credential use.",
+            "description": "Authorize Gateway-only use for Server MCP or one credential slot of a staged Server connector version.",
             "content": {
               "application/json": {
                 "schema": {
@@ -143177,6 +143177,72 @@
               "mcp.list-tools",
               "mcp.call-tool"
             ]
+          },
+          "connectorTarget": {
+            "type": "object",
+            "properties": {
+              "entryId": {
+                "type": "string",
+                "maxLength": 128,
+                "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+              },
+              "versionDigest": {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              "connection": {
+                "type": "object",
+                "properties": {
+                  "connectionId": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                  },
+                  "region": {
+                    "type": "string",
+                    "enum": [
+                      "CN",
+                      "SEA",
+                      "US",
+                      "EU"
+                    ]
+                  },
+                  "corporationId": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                  },
+                  "workspaceIds": {
+                    "maxItems": 256,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  }
+                },
+                "required": [
+                  "connectionId",
+                  "region",
+                  "corporationId",
+                  "workspaceIds"
+                ],
+                "additionalProperties": false
+              },
+              "slot": {
+                "type": "string",
+                "enum": [
+                  "appKey",
+                  "secretKey"
+                ]
+              }
+            },
+            "required": [
+              "entryId",
+              "versionDigest",
+              "connection",
+              "slot"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -190856,5 +190922,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:f3cada155744e5b5360b86d2cc08650c8a21da7ec7c2c3765fb1b142aec10e94"
+  "x-openkit-source-digest": "sha256:77f26e57f0677a74647acb751b262ff4ebd0aa719deae1d36c4237927b1d51eb"
 }

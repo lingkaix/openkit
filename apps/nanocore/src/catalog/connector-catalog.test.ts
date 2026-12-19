@@ -1,9 +1,10 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
+  ConnectorConnection,
   ConnectorDeclaration,
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
@@ -26,6 +27,7 @@ import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -507,4 +509,142 @@ it('limits Worker Action discovery to current authorized connector pins from thi
   select(3);
   expect(await invoke('action.search', search, admitted)).toEqual({ items: [] });
   await expect(invoke('action.describe', pin, admitted)).rejects.toMatchObject({ status: 404 });
+});
+
+// Vault Model and ENG-DESIGN-FORMAT-1219. Only exact, current Server grants can activate a connector.
+it('requires two distinct current Server connector grants for the exact reviewed target', async () => {
+  const f = await operatorFixture();
+  const vaultUnlockState = createVaultUnlockState({
+    backendKind: 'encrypted-file',
+    storeDir: join(f.dataRoot, 'server/vault'),
+  });
+  const masterKey = randomBytes(32);
+  vaultUnlockState.unlock({ masterKey });
+  onTestFinished(() => {
+    vaultUnlockState.lock();
+    masterKey.fill(0);
+  });
+  const invoke = createOperationInvocation({
+    ...f,
+    vaultUnlockState,
+    inflightCommands: new WeakMap(),
+  });
+  const operator = { kind: 'public' as const, actor: f.operator.actor };
+  const stage = (expectedRevision: number, purpose: string) =>
+    invoke(
+      'administration.connector-stage',
+      {
+        ...target,
+        requestId: randomUUID(),
+        expectedRevision,
+        declaration: manifest(purpose),
+      },
+      operator
+    );
+  const first = await stage(0, 'List shops');
+  const second = await stage(1, 'Changed mapping');
+  const versionDigest = first.versionDigest;
+  const { grants: _unused, ...account } = connection;
+  const reference = async () =>
+    (
+      await invoke(
+        'vault.server-mcp-secret-create',
+        {
+          requestId: randomUUID(),
+          material: randomUUID(),
+        },
+        operator
+      )
+    ).referenceId;
+  const app = await reference();
+  const signing = await reference();
+  const reviewed = { entryId: target.entryId, versionDigest, connection: account };
+  const issue = (referenceId: string, slot: 'appKey' | 'secretKey') =>
+    invoke(
+      'vault.server-mcp-grant-create',
+      {
+        requestId: randomUUID(),
+        referenceId,
+        connectorTarget: { ...reviewed, slot },
+      },
+      operator
+    );
+  const select = (binding: ConnectorConnection, digest = versionDigest, expectedRevision = 2) =>
+    invoke(
+      'administration.connector-select',
+      {
+        ...target,
+        requestId: randomUUID(),
+        expectedRevision,
+        versionDigest: digest,
+        connection: binding,
+      },
+      operator
+    );
+  await expect(
+    invoke(
+      'vault.server-mcp-grant-create',
+      {
+        requestId: randomUUID(),
+        referenceId: app,
+        targetCapabilityId: 'mcp.call-tool',
+        connectorTarget: { ...reviewed, slot: 'appKey' },
+      },
+      operator
+    )
+  ).rejects.toMatchObject({ status: 400 });
+  await expect(
+    invoke(
+      'vault.server-mcp-grant-create',
+      {
+        requestId: randomUUID(),
+        referenceId: app,
+        connectorTarget: { ...reviewed, slot: 'appKey', versionDigest: `sha256:${'0'.repeat(64)}` },
+      },
+      operator
+    )
+  ).rejects.toMatchObject({ status: 404 });
+  const appGrant = await issue(app, 'appKey');
+  const signingGrant = await issue(signing, 'secretKey');
+  const shared = await invoke(
+    'vault.server-mcp-grant-create',
+    {
+      requestId: randomUUID(),
+      referenceId: app,
+    },
+    operator
+  );
+  const sameReference = await issue(app, 'secretKey');
+  const grants = { appKey: appGrant.grantId, secretKey: signingGrant.grantId };
+  const binding = { ...account, grants };
+  const denied = { status: 403 };
+  for (const change of [
+    { connectionId: 'another' },
+    { corporationId: 'another' },
+    { region: 'EU' as const },
+    { workspaceIds: [workspaceId, testEntityId('ws', 'other')] },
+    { grants: { ...grants, appKey: shared.grantId } },
+    { grants: { ...grants, secretKey: sameReference.grantId } },
+    { grants: { appKey: signingGrant.grantId, secretKey: appGrant.grantId } },
+  ]) {
+    await expect(select({ ...binding, ...change })).rejects.toMatchObject(denied);
+  }
+  await expect(select(binding, second.versionDigest)).rejects.toMatchObject(denied);
+  vaultUnlockState.lock();
+  await expect(select(binding)).rejects.toMatchObject(denied);
+  vaultUnlockState.unlock({ masterKey });
+  await expect(select(binding)).resolves.toMatchObject({ revision: 3 });
+  await invoke(
+    'vault.server-mcp-grant-revoke',
+    {
+      requestId: randomUUID(),
+      grantId: signingGrant.grantId,
+    },
+    operator
+  );
+  await expect(select(binding, versionDigest, 3)).rejects.toMatchObject(denied);
+  expect(await invoke('administration.connector-inspect', target, operator)).toMatchObject({
+    revision: 3,
+    entry: { currentDigest: versionDigest },
+  });
 });

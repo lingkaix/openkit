@@ -1,4 +1,9 @@
 import {
+  ConnectorConnectionSchema,
+  ConnectorDigestSchema,
+  ConnectorIdSchema,
+} from '@openkit/config-schema/action-declaration';
+import {
   McpDiscoveryToolsSchema,
   McpHttpEndpointSchema,
   WorkspaceMcpCredentialBindingSchema,
@@ -31,6 +36,12 @@ const mcpId = z.string().min(1);
 const request = z.object({ requestId: RequestIdSchema }).strict();
 const referenceRequest = request.safeExtend({ referenceId: VaultReferenceIdSchema });
 const grantRequest = request.safeExtend({ grantId: VaultGrantIdSchema });
+const connectorTarget = z.strictObject({
+  entryId: ConnectorIdSchema,
+  versionDigest: ConnectorDigestSchema,
+  connection: ConnectorConnectionSchema.omit({ grants: true }),
+  slot: ConnectorConnectionSchema.shape.grants.keyof(),
+});
 const material = z.string().min(1).max(65_536);
 const reference = z
   .object({
@@ -240,11 +251,19 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
     'settled'
   ),
   'vault.server-mcp-grant-create': serverOperation(
-    'Authorize Gateway-only Server MCP credential use.',
-    CreateWorkspaceVaultGrantRequestSchema.omit({ injectionPath: true }).safeExtend({
-      requestId: RequestIdSchema,
-      referenceId: VaultReferenceIdSchema,
-    }),
+    'Authorize Gateway-only use for Server MCP or one credential slot of a staged Server connector version.',
+    CreateWorkspaceVaultGrantRequestSchema.omit({ injectionPath: true })
+      .safeExtend({
+        requestId: RequestIdSchema,
+        referenceId: VaultReferenceIdSchema,
+        connectorTarget: connectorTarget.optional(),
+      })
+      .refine(
+        (input) =>
+          !input.connectorTarget ||
+          (!input.targetCapabilityId && !input.targetAgentId && !input.targetLaunchId),
+        'A connector grant cannot include MCP or Worker targets.'
+      ),
     grant,
     true,
     false,

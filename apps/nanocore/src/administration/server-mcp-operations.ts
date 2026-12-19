@@ -7,9 +7,10 @@ import type {
 import { digestMcpConfig, McpHttpDeclarationSchema } from '@openkit/config-schema';
 import type {
   ConnectorAction,
+  ConnectorSelection,
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, compareCodeUnits } from '@openkit/protocol';
 import { z } from 'zod';
 import {
   listServerAuditEvents,
@@ -75,6 +76,21 @@ import {
 } from '../vault/vault-references.js';
 import { previewMcpDiscovery } from './mcp-discovery-preview.js';
 
+type ServerConnectorTarget = NonNullable<
+  OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
+>;
+
+/** The reviewed digest covers every action and HTTP mapping. Grant IDs are assigned after approval. */
+function serverConnectorCapability(target: ServerConnectorTarget): string {
+  const { entryId, versionDigest, connection, slot } = target;
+  return `server-connector:${commandInputHash({
+    entryId,
+    versionDigest,
+    connection: { ...connection, workspaceIds: connection.workspaceIds.toSorted(compareCodeUnits) },
+    slot,
+  })}`;
+}
+
 /** Server-shared MCP administration uses the existing catalog CAS, Core Vault records, receipts and Audit. */
 export function createServerMcpOperationImplementations(
   dependencies: OperationInvocationDependencies
@@ -87,6 +103,44 @@ export function createServerMcpOperationImplementations(
     return dataRoot;
   };
   const server = () => loadResourceCatalog(root(), { kind: 'server' });
+  function canSelectServerConnector(selection: ConnectorSelection): boolean {
+    const vault = dependencies.vaultUnlockState?.backend();
+    if (!vault || selection.owner.kind !== 'server') return false;
+    const { grants, ...connection } = selection.connection;
+    const references = new Set<string>();
+    for (const slot of ['appKey', 'secretKey'] as const) {
+      const grant = getVaultGrant(coreDb!, grants[slot]);
+      if (
+        !isServerMcpGrant(grant) ||
+        grant.issuance !== 'target' ||
+        grant.status !== 'active' ||
+        grant.approvalId !== null ||
+        grant.targetAgentId !== null ||
+        grant.targetLaunchId !== null ||
+        grant.targetCapabilityId !==
+          serverConnectorCapability({
+            entryId: selection.entryId,
+            versionDigest: selection.version.digest,
+            connection,
+            slot,
+          })
+      )
+        return false;
+      if (grant.expiresAt !== null) {
+        const expiry = Date.parse(grant.expiresAt);
+        if (
+          !Number.isFinite(expiry) ||
+          expiry <= Date.now() ||
+          new Date(expiry).toISOString() !== grant.expiresAt
+        )
+          return false;
+      }
+      const reference = getVaultReference(coreDb!, grant.vaultReferenceId);
+      if (!reference || !isCurrentServerMcpMaterial(vault, reference)) return false;
+      references.add(reference.referenceId);
+    }
+    return references.size === 2;
+  }
   const reference = (id: string) => {
     const value = getVaultReference(coreDb!, id);
     if (!isServerMcpReference(value))
@@ -436,9 +490,13 @@ export function createServerMcpOperationImplementations(
                     kind: 'select',
                     connection: input.connection,
                     versionDigest: input.versionDigest,
-                    // Activation needs both current administrator admission and exact connector grants.
-                    authorize: (selection) =>
-                      dependencies.authorizeConnectorSelection?.(selection, context) === true,
+                    authorize: (selection) => {
+                      const authorize = dependencies.authorizeConnectorSelection;
+                      if (owner.kind === 'workspace')
+                        return authorize?.(selection, context) === true;
+                      if (authorize && authorize(selection, context) !== true) return false;
+                      return canSelectServerConnector(selection);
+                    },
                   }
                 : {
                     ...base,
@@ -744,6 +802,18 @@ export function createServerMcpOperationImplementations(
           const { value: expectedReference } = currentBackendReference(input.referenceId);
           if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
             throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
+          const target = input.connectorTarget;
+          if (target) {
+            const catalog = server().connectors;
+            if (
+              !catalog?.entries.some((entry) => entry.id === target.entryId && !entry.removed) ||
+              !catalog.versions.some(
+                (version) =>
+                  version.entryId === target.entryId && version.digest === target.versionDigest
+              )
+            )
+              throw new OperationError('not_found', 'Server connector version not found.', 404);
+          }
           const created = await getControlStoreWorkerClient().vault(coreDb!, 'grant-create', {
             serverMcp: { actor: publicOperationActor(context), reference: expectedReference },
             grantId: allocateEntityId('grant'),
@@ -751,10 +821,14 @@ export function createServerMcpOperationImplementations(
             ownerScope: 'server',
             lifetime: 'server',
             allowedInjectionPaths: ['gateway-only'],
-            subjectSummary: 'Shared MCP Gateway-only credential',
+            subjectSummary: target
+              ? 'Server connector Gateway-only credential'
+              : 'Shared MCP Gateway-only credential',
             targetAgentId: input.targetAgentId ?? null,
             targetLaunchId: input.targetLaunchId ?? null,
-            targetCapabilityId: input.targetCapabilityId ?? null,
+            targetCapabilityId: target
+              ? serverConnectorCapability(target)
+              : (input.targetCapabilityId ?? null),
             expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
           });
           return grant(created.grantId);
