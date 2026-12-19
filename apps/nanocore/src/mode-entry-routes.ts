@@ -2335,6 +2335,19 @@ function hasClosedDirectTaskGateReceipt(store: FsStore, turn: z.infer<typeof Tur
   return receipt?.response.kind === 'approval' && receipt.response.id === request.approvalRequestId;
 }
 
+/** Reports a bounded cause without changing the recovery refusal if diagnostics fail. */
+function logTaskPreparationRefusal(
+  cause: unknown,
+  correlation?: { requestId: string; threadId: string }
+): void {
+  if (cause === undefined) return;
+  try {
+    logRedactedErrorCause('task.knowledge.preparation_refused', cause, correlation);
+  } catch {
+    // Optional diagnostics cannot replace the original recovery refusal.
+  }
+}
+
 /**
  * Creates the strict recovery error shared by direct Task replay and closeout.
  *
@@ -2343,13 +2356,7 @@ function hasClosedDirectTaskGateReceipt(store: FsStore, turn: z.infer<typeof Tur
  * @returns Typed recovery-required error.
  */
 function directTaskModeRecoveryError(message: string, cause?: unknown): TurnStartValidationError {
-  if (cause !== undefined) {
-    try {
-      logRedactedErrorCause('task.knowledge.preparation_refused', cause);
-    } catch {
-      // Optional diagnostics cannot replace the original recovery refusal.
-    }
-  }
+  logTaskPreparationRefusal(cause);
   return new TurnStartValidationError(
     'recovery_required',
     message,
@@ -2521,11 +2528,14 @@ async function prepareTaskKnowledgeSelection(input: {
       }
     );
   } catch (error) {
-    throw directTaskModeRecoveryError(
+    logTaskPreparationRefusal(error, { requestId: input.requestId, threadId: input.threadId });
+    throw new TurnStartValidationError(
+      'recovery_required',
       error instanceof OperationError && error.code === 'idempotency_key_conflict'
         ? 'Task Knowledge retrieval exists without a provable worker owner.'
         : 'Task Knowledge retrieval could not establish one coherent selection.',
-      error
+      409,
+      { cause: error }
     );
   }
 }
@@ -4351,41 +4361,17 @@ export function createConversationService({
             reviewRequired: false,
             prepare: async () => {
               assertPendingClaim();
-              const dataRoot = store.getDataRoot();
-              if (!dataRoot) {
-                throw directTaskModeRecoveryError(
-                  'Task Knowledge retrieval requires a file-backed data root.'
-                );
-              }
-              let knowledgeSelectionInput: {
-                readonly retrievalTraceRef: RetrievalTraceReference;
-              };
-              try {
-                knowledgeSelectionInput = await createTaskKnowledgePreparation({
-                  coreDb,
-                  store,
-                  repositoryWorkspaceDb,
-                })(
-                  { workspaceId, query: chatInput.input },
-                  {
-                    actor: actor,
-                    traceId: directTaskKnowledgeRetrievalTraceId(
-                      actorId,
-                      workspaceId,
-                      receivingThreadId,
-                      chatInput.requestId
-                    ),
-                    threadId: receivingThreadId,
-                  }
-                );
-              } catch (error) {
-                throw directTaskModeRecoveryError(
-                  error instanceof OperationError && error.code === 'idempotency_key_conflict'
-                    ? 'Task Knowledge retrieval exists without a provable worker owner.'
-                    : 'Task Knowledge retrieval could not establish one coherent selection.',
-                  error
-                );
-              }
+              const knowledgeSelectionInput = await prepareTaskKnowledgeSelection({
+                coreDb,
+                store,
+                repositoryWorkspaceDb,
+                actor,
+                actorId,
+                workspaceId,
+                threadId: receivingThreadId,
+                requestId: chatInput.requestId,
+                query: chatInput.input,
+              });
               assertPendingClaim();
               if (filePayloadPaths) files!.assertCurrent();
               return {

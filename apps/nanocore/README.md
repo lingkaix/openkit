@@ -220,6 +220,8 @@ Direct `task.start` accepts `modelId` on the wire and hashes an explicit selecti
 
 `conversation.submit` verifies file bytes and selected Artifact versions before it admits an attachment-only message. The Item retains the empty text and the receiving Thread keeps its preview.
 
+If Task Knowledge preparation fails, match the operator event `task.knowledge.preparation_refused` to the original `requestId` and `threadId`. The event carries the redacted cause chain. The public response retains its fixed recovery message.
+
 Direct `task.start` supplies trusted explicit delegation intent from the operation and admits one bounded worker attempt for a structurally valid nonempty instruction under the existing hard admission and effect controls. It preserves exact instruction bytes and skips semantic reclassification and keyword Goal creation; see the [explicit Task entry](src/README.md) and [Task Mode contract](legacy:docs/specs/20260704-task_mode_worker_delegation.md#decision). Exact receipt replay projects live progress promptly and joins the original closeout when native publication advances the Turn to terminal between reads; terminal proof remains required.
 
 Selected-Worker `conversation.submit` returns HTTP 202 with the exact pending Turn before Worker preparation. The full Worker loop retains its preparing checkpoint with nullable AgentSession, binds the prepared session before effects, and owns checkpoint, output, evidence and cleanup through closeout. The existing result Item reflects terminal failure or interruption; exact replay validates durable owners without relaunch. Web and remote MCP follow the receiving Thread and Turn for progress.

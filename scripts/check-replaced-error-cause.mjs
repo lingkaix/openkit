@@ -231,7 +231,7 @@ material-operation-implementations.ts 3835788ee34a0be1 357c2dedbc9950b0 2e472e6e
 material-operation-implementations.ts f6beb716cf3922ea | The owner adds refusal metadata with Object.assign after passing the caught cause to Error.
 memory-operations.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 mode-entry-routes.ts 759e73a0f09c2cd4 1de0d5cdadeab961 bce41a34e661bed6 bce41a34e661bed6 7792e44fe9e030ba | Mode entry classifies the failed Task checkpoint through its recovery mapper.
-mode-entry-routes.ts 315e72b779b75856 cac39c9989ed5d9d f5016878c6e212f7 288cb383143ee06a 315e72b779b75856 4ead29ee82ef9bf4 315e72b779b75856 7110dc6ea39ba1da 7110dc6ea39ba1da 51651a27c0720e98 d3554b58ea32e447 0445cffd6a1d95c3 e1440c811e764de8 | Task recovery uses the Mode owner to classify missing checkpoint evidence.
+mode-entry-routes.ts 315e72b779b75856 cac39c9989ed5d9d f5016878c6e212f7 288cb383143ee06a 315e72b779b75856 4ead29ee82ef9bf4 315e72b779b75856 51651a27c0720e98 d3554b58ea32e447 0445cffd6a1d95c3 e1440c811e764de8 | Task recovery uses the Mode owner to classify missing checkpoint evidence.
 mode-entry-routes.ts c5b2b6ffd7535cb0 | Assistant terminal persistence closeout projects the fixed persistence failure after settlement.
 mode-entry-routes.ts 5c3d9d7e6d538b28 | Mode entry maps provider command failures to its public response.
 mode-entry-routes.ts 337fcea426c0c782 810a8428fb463e7a 7daed45b017103f8 bd0e39f698275f81 a2e52e2e4be8baee | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
