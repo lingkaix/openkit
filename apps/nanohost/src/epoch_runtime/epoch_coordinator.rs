@@ -1052,6 +1052,24 @@ async fn await_gateway_health(
         .unwrap_or(Err(EpochFault::PartialStart))
 }
 
+/// Retry only transient Gateway failures within the original startup deadline.
+async fn await_gateway_startup_readiness(
+    startup_deadline: tokio::time::Instant,
+    mut attempt: impl AsyncFnMut() -> Result<(), EpochFault>,
+) -> Result<(), EpochFault> {
+    await_gateway_health(startup_deadline, async {
+        loop {
+            match attempt().await {
+                Err(EpochFault::PartialStart | EpochFault::MemberExited(_)) => {
+                    crate::exec_core::ExecCtx::sleep_async_step(Duration::from_millis(50)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+}
+
 /// After the process-start predecessor fence, prove the successor empty before any work.
 fn observe_fresh_writer_renewal(
     runtime: &Handle,
@@ -1296,26 +1314,9 @@ impl EpochCoordinator {
 
             let health = crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
                 runtime.block_on(async {
-                    await_gateway_health(startup_deadline, async {
-                        loop {
-                            let readiness = match client.connect().await {
-                                Ok(()) => client.health().await,
-                                Err(fault) => Err(fault),
-                            };
-                            match readiness {
-                                Ok(()) => break Ok(()),
-                                Err(EpochFault::IdentityMismatch) => {
-                                    break Err(EpochFault::IdentityMismatch);
-                                }
-                                Err(EpochFault::PartialStart | EpochFault::MemberExited(_)) => {
-                                    crate::exec_core::ExecCtx::sleep_async_step(
-                                        Duration::from_millis(50),
-                                    )
-                                    .await;
-                                }
-                                Err(fault) => break Err(fault),
-                            }
-                        }
+                    await_gateway_startup_readiness(startup_deadline, async || {
+                        client.connect().await?;
+                        client.health().await
                     })
                     .await
                 })
@@ -6617,7 +6618,7 @@ mod tests {
             .split("block_on(async")
             .nth(1)
             .expect("startup future entered through the Tokio runtime");
-        assert!(runtime_future.contains("await_gateway_health(startup_deadline,"));
+        assert!(runtime_future.contains("await_gateway_startup_readiness(startup_deadline,"));
         assert!(runtime_future.contains(".await"));
     }
 
@@ -6692,8 +6693,8 @@ mod tests {
         assert!(after_stop.contains("worker.join()"));
     }
 
-    #[test]
-    fn wp3a_u3a1_retries_transient_gateway_readiness_without_retrying_identity_mismatch() {
+    #[tokio::test(start_paused = true)]
+    async fn wp3a_u3a1_retries_transient_gateway_readiness_without_retrying_identity_mismatch() {
         let production = include_str!("epoch_coordinator.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
@@ -6707,17 +6708,71 @@ mod tests {
             .find("plan.members()[3]")
             .expect("Gateway spawn path");
         let bounded_readiness = startup
-            .find("await_gateway_health(startup_deadline,")
+            .find("await_gateway_startup_readiness(startup_deadline,")
             .expect("bounded Gateway readiness path");
         assert!(gateway_spawn < bounded_readiness);
 
         let readiness_future = &startup[bounded_readiness..];
-        assert!(readiness_future.contains("loop"));
-        assert!(!readiness_future.contains("client.connect().await?"));
         assert!(readiness_future.contains("client.connect().await"));
         assert!(readiness_future.contains("client.health().await"));
-        assert!(readiness_future.contains("EpochFault::IdentityMismatch"));
-        assert!(readiness_future.contains("sleep_async_step("));
+
+        let began = tokio::time::Instant::now();
+        let deadline = began + Duration::from_secs(1);
+        let mut gateway_responses = [Err(EpochFault::PartialStart), Ok(())].into_iter();
+        assert_eq!(
+            super::await_gateway_startup_readiness(deadline, async || {
+                gateway_responses
+                    .next()
+                    .expect("bounded transient Gateway response script")
+            })
+            .await,
+            Ok(())
+        );
+        assert_eq!(gateway_responses.next(), None);
+        assert!(tokio::time::Instant::now() > began);
+        assert!(tokio::time::Instant::now() < deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_startup_readiness_refuses_identity_mismatch_immediately() {
+        let began = tokio::time::Instant::now();
+        let deadline = began + Duration::from_secs(1);
+        let mut gateway_responses = [Err(EpochFault::IdentityMismatch), Ok(())].into_iter();
+        assert_eq!(
+            super::await_gateway_startup_readiness(deadline, async || {
+                gateway_responses
+                    .next()
+                    .expect("bounded identity-refusal Gateway response script")
+            })
+            .await,
+            Err(EpochFault::IdentityMismatch)
+        );
+        assert_eq!(gateway_responses.next(), Some(Ok(())));
+        assert_eq!(tokio::time::Instant::now(), began);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_startup_readiness_exhausts_the_original_deadline() {
+        let began = tokio::time::Instant::now();
+        let deadline = began + Duration::from_millis(120);
+        tokio::time::advance(Duration::from_millis(45)).await;
+        let mut gateway_responses = [
+            Err(EpochFault::PartialStart),
+            Err(EpochFault::PartialStart),
+            Ok(()),
+        ]
+        .into_iter();
+        assert_eq!(
+            super::await_gateway_startup_readiness(deadline, async || {
+                gateway_responses
+                    .next()
+                    .expect("bounded deadline-exhaustion Gateway response script")
+            })
+            .await,
+            Err(EpochFault::PartialStart)
+        );
+        assert_eq!(gateway_responses.next(), Some(Ok(())));
+        assert_eq!(tokio::time::Instant::now(), deadline);
     }
 
     #[test]
