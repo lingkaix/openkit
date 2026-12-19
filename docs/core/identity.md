@@ -3,188 +3,88 @@ status: Accepted
 ---
 # Identity Model
 
-This document defines OpenKit identity semantics.
+This document owns Users, Workspace memberships, authentication sessions, Tokens, invitations, automation identities, integration identities, and the actor reference that the other aspects attach to work and history.
 
-This document owns users, workspace memberships, authentication sessions, tokens, invitations, automation identities, integration identities, and the actor context that other core aspects use.
+Identity answers who or what is acting. Permission answers whether that actor may perform an action. The two are related, but they are separate models: [Policy](policy.md) owns permission.
 
-This document does not own authorization policy, permission decisions, audit projection shape, App API auth endpoints, auth-provider table layout, OAuth provider payloads, secret material, or workspace data ownership.
-
-Identity answers who or what is acting. Permission answers whether that actor may perform an action. The two are related, but they are not the same model.
-
-## Purpose
-
-OpenKit supports both single-user local operation and shared server workspaces with invitations, policy attributes, tokens, automations, and external integrations.
-
-The identity model provides stable names for the actors and credentials that appear in ownership, audit, permission, usage, and protocol records.
+This document does not own authorization policy or permission decisions ([Policy](policy.md)), audit record shape ([Evidence](evidence.md)), secret material ([Vault](vault.md)), the data that a Workspace owns ([Storage](storage.md)), or exact record fields and wire values (the protocol and API schemas). Sign-in, invitation and profile endpoints are projections of these concepts, not their definition.
 
 ## Principles
 
-- Identity answers who or what is acting; permission answers whether that actor may perform an action.
-- Workspace membership is the bridge between account-level identity and workspace-scoped work.
-- Tokens, automations, integrations, and human users must all have explicit actor context when they cause work.
-- Implementation auth libraries may use their own table names, but core docs and OpenKit-authored records should use the conceptual identity names defined here.
-- Raw credential material belongs to the vault or auth backend, not identity summaries or normal protocol records.
-
-## Boundary
-
-Identity owns authentication subjects and membership relationships.
-
-Permission owns authorization policy and decisions.
-
-Audit records preserve identity context for later review.
-
-App API may expose sign-in, invitation, and profile endpoints, but those endpoints are implementation projections.
+- Identity names the actor; it never decides permission.
+- Workspace membership is the bridge between an account and the work in a Workspace.
+- Every human, Token, automation and integration that causes work carries an explicit actor reference.
+- Raw credential material stays in the Vault or in the authentication backend, never in identity summaries or in ordinary protocol records.
+- OpenKit-authored records and Core text use the identity names defined here, whatever names an authentication library uses inside.
 
 ## Core Concepts
 
-`User` is Core's canonical human-subject record family. Account-backed humans and the implicit local human use the same family; `kind = local` is an implementation projection for the implicit local human, not a distinct identity type.
+- `User` is the one record family for a human subject. An account-backed human and the implicit local human are both ordinary Users; the local human is not a separate identity type.
+- A User is also the subject of personal preferences: a personal choice of Agent, profile, logical model or internal-role setting. A personal preference applies to that User in the addressed Workspace, wins over the Workspace and Server defaults for that User, and never changes either shared scope. [Core Concepts](core-concepts.md) owns the precedence between scopes; Identity owns the User as the subject and the attribution of the preference.
+- `WorkspaceMember` is the membership of one User in one Workspace. An agent principal is not a membership today, but membership design must allow agent members: an agent that joins a Workspace, including a Worker and the Coordinator, is expected to become a member with its own permission scope under Policy.
+- `Role` is a named grouping of members or policy. Policy owns what a Role means.
+- `AuthSession` is a client or login session. OpenKit-authored text never calls it only "Session", because Channel sessions and other session-like concepts exist.
+- An AuthSession may carry a non-secret reference to a Token from which it derives authority. The AuthSession stays the authenticating credential, and its use does not count as a presentation of the referenced Token.
+- `Token` is a credential that a client, integration, automation, agent or bridge uses to authenticate to Core or to another OpenKit service.
+- `Invitation` is a pending request for a User to join a Workspace.
+- `AutomationIdentity` is a non-human actor that triggers work under a declared owner or policy context. It has no credential and no membership of its own unless an accepted design adds them. A recurring instruction acts as an AutomationIdentity bound to one responsible User and checks current Policy; its trigger permissions and its activity history create no credential and no membership.
+- `IntegrationIdentity` is the identity of an external system, for example a webhook source, a repository app, a provider integration or an MCP client. It MAY belong to a User and span Workspaces. Its current Token restrictions and Policy decide its authority.
+- `ActorRef` is the stable, non-secret summary of an actor that shared history and governed actions carry. A human actor is its own responsible User. An agent, automation, integration or system actor also names its responsible User when one exists. Credential kind and ID, channel, display name and email are request or audit details, not part of the ActorRef. The protocol schema owns its exact fields.
+- An AutomationIdentity is the subject that acts. A `TriggerSource` ([Core Concepts](core-concepts.md)) is the event or mechanism that caused a Turn or an input. They are different concepts.
 
-User is also the subject of personal persistent preferences. A personal Agent, profile, logical-model, or applicable internal-role preference is scoped to that User and the addressed Workspace, wins over the Workspace and Server defaults for that User, and never rewrites either shared scope. Core Concepts owns the cross-scope precedence and composition relationship; Identity owns the User subject and attribution of the preference.
+## Account Creation
 
-`WorkspaceMember` is a user's membership in one workspace. An agent principal is not a membership row. The accepted direction is that an agent woken into or joining a Workspace, including a worker and the product Coordinator, also becomes a member with its own permission scope under the Policy Kernel, so membership design must not preclude agent members.
-
-`Role` is a named membership or policy grouping. Role semantics belong to permission policy.
-
-`AuthSession` is a client or login session. OpenKit-authored records must not call this concept just `Session`, to avoid collision with `ChannelSession` and other session-like concepts.
-
-`Token` is a credential used by a client, integration, automation, agent, or bridge to authenticate to Core or another OpenKit service.
-
-An `AuthSession` may carry a non-secret derived-authority Token reference when an owning authentication specification authorizes it, but the session remains the authenticating credential and the referenced Token's presentation evidence must not be updated.
-
-`Invitation` is a pending request to join a workspace.
-
-`AutomationIdentity` is a non-human actor that can trigger work under a declared owner or policy context. The concept alone does not define a token-issuance or Workspace-membership contract; any such contract requires a separate owning specification. A recurring instruction may realize that identity by binding to one responsible user and checking current Policy; derived trigger permissions and activity history do not create independent credentials or membership.
-
-`IntegrationIdentity` is an external system identity such as a webhook source, repository app, provider integration or MCP client. It MAY be User-owned and span Workspaces. Current Token restrictions and Policy determine its authority.
-
-`ActorRef` is the stable, non-secret identity summary attached to shared history and governed actions. It is a closed tagged union: a human actor carries `kind=user` and its stable `id`, and that same ID is the responsible user by definition; an `agent`, `automation`, `integration`, or `system` actor additionally carries nullable `responsibleUserId`. This avoids duplicating a human identifier in two fields and keeps the complete invariant representable in the canonical protocol schema and its generated representations. Credential kind, credential ID, channel, display name, and email are request or audit projections rather than part of the stable actor reference.
-
-A new account is created by an administrator or through an invitation to register. An invitation to register admits account creation only; it neither requires nor grants Workspace membership. Open self-registration is a deployment option and is off by default. Every new account receives the ordinary [User baseline](policy.md#user-baseline-and-restricted-users).
-
-These are conceptual record families, not a complete field list.
+- By default, account creation MUST require an administrator action or an invitation to register. Open self-registration MUST require an operator opt-in. (`A-IDN-1`; enforced by: review)
+- An invitation to register admits account creation only: it MUST NOT require or grant Workspace membership. (`A-IDN-2`; enforced by: review)
+- Every new account MUST receive the ordinary [User baseline](policy.md#user-baseline-and-restricted-users). (`A-IDN-3`; enforced by: review)
 
 ### Inbound Credentials
 
-Every inbound credential MUST select exactly one principal and MUST NOT add authority. A Token MUST bind to exactly one principal; scope and binding remain mandatory restrictions alongside [Policy](policy.md). A child credential's principal acts on behalf of its issuer under Policy's intersection. Verification MUST require every issuer in the chain to remain active, so revocation and disabling cascade.
+- Every inbound credential MUST select exactly one principal and MUST NOT add authority. (`A-IDN-4`; enforced by: review)
+- A Token MUST bind to exactly one principal and MUST keep the principal binding that it was issued with. Its scope and its binding are mandatory restrictions in addition to [Policy](policy.md). (`A-IDN-5`; enforced by: review)
+- The principal of a child credential acts on behalf of its issuer and MUST NOT have more authority than the issuer has. Verification MUST require every issuer in the chain to be active, so revoking or disabling an issuer also stops every credential below it. (`A-IDN-6`; enforced by: review)
+- All inbound credential kinds, including the User's own AuthSessions and run credentials, MUST appear in one management list, with issuance, listing, rotation, revocation and expiry as each kind supports. (`A-IDN-7`; enforced by: review)
+- A durable credential secret MUST stay opaque, be stored only as a hash and be verified online. (`A-IDN-8`; enforced by: review)
+- A Sandbox credential MUST be short-lived, bound to one run and held only in memory; the end of the run revokes it. (`A-IDN-9`; enforced by: review)
+- A Channel participant MUST be identified through the verified sender identity and MUST NOT receive a Token. An external-person principal MUST NOT have a default grant. (`A-IDN-10`; enforced by: review)
+- A request with no applicable authority from membership or from an administrator MUST use a Workspace resource only through an [External Share](policy.md#external-shares). The credential still selects the principal and its attribution, and all other restrictions still apply. (`A-IDN-11`; enforced by: review)
+- The [Control Kernel](architecture.md) owns account sign-in and current Token revocation. Both MUST stay available when the communication owner or a backend owner is unavailable, so that a credential can always be stopped. (`A-IDN-12`; enforced by: review)
+- A Channel effect MUST have proof that the Channel binding is current, and proof of disclosure when the effect requires it; [Communication](communication.md) owns that proof. A ledger restored from a backup does not prove that a binding is still current. (`A-IDN-13`; enforced by: review)
 
-All inbound credential kinds MUST appear in one management list and surface for their supported issuance, listing, rotation, revocation and expiry operations, over their existing stores. This includes the User's own AuthSessions and run credentials. Durable credential secrets MUST remain opaque, hashed and verified online. Sandbox credentials MUST stay short-lived, run-bound and in memory; ending the run revokes them. Existing User Tokens retain their principal binding.
-
-Outbound secrets remain in [Vault](vault.md). Channel participants map through the verified sender identity and receive no Token. External-person principals have no default grant. A request with no applicable membership-derived or administrator authority uses a Workspace resource only through an [External Share](policy.md#external-shares); the existing intersection checks still apply, and the credential still selects the principal and its attribution. The [Security](security.md) charter coordinates these rules.
-
-The [Control Kernel](storage.md#server-storage-owners) owns account-backed sign-in and current Token revocation. Those operations MUST remain available when the communication or backend owner is unavailable. [Communication](communication.md#common-channel-contract) proves the current binding for a channel effect and the disclosure when the effect requires one. A valid kernel ledger does not establish restored binding currentness.
+Outbound secrets stay in the [Vault](vault.md). The [Security](security.md) charter coordinates these credential rules.
 
 ### Implicit Local Human
 
-The implicit local human is one ordinary canonical User in the existing Core users authority. A fresh local deployment allocates its `usr` UUIDv7 once under the existing single-writer initialization and User transaction boundary. Local actor, ownership, personal-Workspace and recovery consumers resolve that recorded User. A fixed textual singleton or separate lookup registry supplies no identity authority.
+A local deployment has one implicit local human, who acts without signing in. The local human is one ordinary User in the same User authority as every other User, with no separate lifecycle.
 
-Restart requires exactly one consistent recorded local User and reuses its ID. Updates, disabled state and retained history preserve that identity under the existing User lifecycle. Missing or ambiguous local authority on an initialized deployment fails the critical local-identity phase before recovery. Startup must not mint a replacement or select an unrelated User.
+- A fresh local deployment allocates the local User ID once, inside the normal single-writer initialization and User transaction. Every local consumer (actor attribution, ownership, the personal Workspace and recovery) MUST resolve that recorded User. A fixed text value or a separate lookup registry gives no identity authority. (`A-IDN-14`; enforced by: review)
+- A restart MUST find exactly one consistent recorded local User and reuse its ID. Updates, the disabled state and retained history keep that identity. On an initialized deployment, a missing or ambiguous local User stops the local-identity startup phase before recovery; startup MUST NOT create a replacement or select an unrelated User. (`A-IDN-15`; enforced by: review)
+- Only the fresh-deployment initialization permits the first allocation. An empty lookup on a used deployment does not prove a fresh deployment; when existing records cannot prove it, startup MUST fail closed. This rule adds no initialization marker and no registry. (`A-IDN-16`; enforced by: review)
+- A server deployment MUST NOT create an implicit local User. An explicitly authorized reset before the stable release MAY initialize a fresh local deployment; a startup failure gives no reset authority. Demo records and tests use their own canonical IDs; these MUST NOT become product defaults. (`A-IDN-17`; enforced by: review)
 
-Only the existing fresh-deployment initialization boundary permits first allocation. An empty lookup on a used deployment does not prove that boundary. If existing authority cannot prove fresh initialization, fail closed. This rule creates no initialization marker or durable registry.
+A contract test for these promises checks one allocation, the same identity after reopen, unchanged local permissions, and the refusal of a missing or duplicate local User after initialization.
 
-Server mode creates no implicit local User. An explicitly authorized pre-stable reset may initialize a fresh local deployment; startup failure grants no reset authority. Demo Workspace and Thread records use fixture-owned canonical allocations. Tests may inject canonical IDs without making them product defaults. Acceptance requires one allocation, stable identity after reopen, unchanged local permissions, and refusal of missing or duplicate authority after initialization. There is no separate local-identity lifecycle.
+## User and Membership Lifecycle
 
-## Typical Record Areas
-
-`User` record areas include stable identity, `kind` (`local` only for the implicit local-human projection or `human` for an account-backed human), display name, contact handles, status, creation time, last activity time, and profile metadata. Both `kind` values remain projections of the same Core `User` family.
-
-The current User lifecycle has exactly these status values:
-
-```text
-active
-disabled
-```
-
-`disabled` preserves the stable User identity and historical references while denying new authentication and authority. The lifecycle exposes no re-enable or hard-delete transition; adding either requires an accepted owning specification before implementation.
-
-`WorkspaceMember` record areas include workspace ID, user ID, membership status, policy attributes, invitation reference, joined time, removed time, and revision.
-
-Workspace member status values may include:
-
-```text
-active
-removed
-```
-
-`removed` is a durable membership tombstone that denies new Workspace authority while preserving the historical edge. Discovery, import, and other projections MUST NOT synthesize a missing membership or implicitly revive a removed membership. Reactivation requires an explicit authorized operation that updates the canonical membership record and preserves its history.
-
-`AuthSession` record areas include user ID, client or channel summary, issued time, last seen time, expiration time, revoked time, and status.
-
-Auth session status values may include:
-
-```text
-active
-expired
-revoked
-```
-
-`Token` record areas include token ID, owner identity, scope, token type, issued time, expiration time, revocation time, rotation metadata, status, and optional non-secret selection metadata owned outside the credential secret. Token records must not expose raw token secret material after issuance.
-
-Token status values may include:
-
-```text
-active
-expired
-revoked
-rotated
-```
-
-`Invitation` record areas include workspace ID, inviter identity, canonical invitee user ID, proposed policy attributes, issued time, expiration time, accepted time, declined time, revoked time, and status. A pending invitation is not a membership and grants no Workspace authority.
-
-Invitation status values may include:
-
-```text
-pending
-accepted
-revoked
-declined
-```
-
-`AutomationIdentity` record areas include workspace ID, owner identity, automation name, trigger permissions, status, created time, disabled time, and last trigger time.
-
-`IntegrationIdentity` record areas include workspace ID, provider or integration name, external subject summary, allowed trigger sources, token references, status, created time, and last activity time.
-
-Status values for a recurring-schedule realization of `AutomationIdentity` may include:
-
-```text
-paused
-active
-deleted
-```
-
-Automation identity and trigger source are different concepts. `AutomationIdentity` is the subject that acts. `TriggerSource` is the event or mechanism that caused a turn or input.
+- A User is active or disabled. A disabled User MUST keep its stable identity and all historical references, and MUST NOT get new authentication or new authority. Re-enabling a User or deleting a User record needs an accepted design first, because history and ownership refer to the User. (`A-IDN-18`; enforced by: review)
+- A removed membership MUST stay as a durable record that denies new Workspace authority and keeps the historical relationship. Discovery, import and other projections MUST NOT create a missing membership or revive a removed one. Only an explicit authorized operation MAY reactivate a membership; it updates the canonical membership record and keeps its history. (`A-IDN-19`; enforced by: review)
+- A pending invitation is not a membership and MUST NOT grant Workspace authority. (`A-IDN-20`; enforced by: review)
 
 ## Workspace Membership
 
-Workspace membership is the default bridge between identity and workspace-scoped work.
+Workspace membership is the default bridge between identity and the work in a Workspace. Every shared Workspace can answer: which Users belong to it, which policy attributes they have, which invitations are pending, which Tokens or automations can act in it, and which User or automation caused a Turn, an approval, a Vault use or a capability call.
 
-Every shared workspace must be able to answer:
-
-- which users belong to a workspace
-- which policy attributes they have
-- which invitations are pending
-- which tokens or automations can act in the workspace
-- which user or automation caused a turn, approval, vault use, or capability call
-
-Workspace ownership is a distinguished lifecycle and recovery relationship. It grants no higher ordinary operation-permission tier. It does not make the owner's user storage the parent of canonical workspace data, and changing the owner must not change workspace identity or move workspace-owned state.
-
-The canonical owner must also have active membership. Ownership is stored once and effective owner authority is derived from that relationship rather than duplicated as a mutable membership role. Disabling a user preserves ownership for explicit administrator recovery and cannot cascade-delete a Workspace. Any future destructive user-deletion design must transfer ownership first or fail.
+- Workspace ownership is a distinct lifecycle and recovery relationship. It MUST NOT grant a higher tier of ordinary operation permission. The owner's user storage is not the parent of the Workspace data, and a change of owner MUST keep the Workspace identity and MUST NOT move Workspace-owned state. (`A-IDN-21`; enforced by: review)
+- The owner MUST also have an active membership. Ownership is stored once, and owner authority is derived from it; it is not a second, mutable membership role. Disabling a User MUST keep that User's ownership for an explicit administrator recovery and MUST NOT delete a Workspace. A future design that deletes Users MUST transfer ownership first or fail. (`A-IDN-22`; enforced by: review)
 
 ## Invariants
 
-- Identity records MUST NOT be treated as permission decisions.
-- Workspace content access MUST come from current permission evaluation of active membership or a currently usable administrator credential under the administrator eligibility rule in `docs/core/policy.md`. Filesystem presence, a user-owned link, an invitation, or an administrator Token that is neither the administrator's current Web session nor a presented administrator bearer supplies no authority. Private conversation ownership stays with the original owner for attribution and does not exclude that credential. A member or administrator MAY share one exact resource outward through an [External Share](policy.md#external-shares); the outside audience acts only under that share, gains no membership, and the resource stays owned by its Workspace.
-- Deployment recovery authority MAY change ownership or membership through an explicit audited recovery operation. The administrator eligibility rule is owned by the Policy Model. When the operation recovers a resource another user deleted, it records the administrator as the actor and that recovered resource returns to its original owner. An explicit access-recovery operation may still add or transfer membership to the administrator, and that operation records the administrator as the actor.
-- Workspace owner transfer MUST preserve workspace identity and history.
-- Workspace-scoped human, agent, automation, and integration actions MUST preserve an `ActorRef` when attribution is required to explain who or what caused them.
-- Credential scope, token binding, applicable membership or a currently usable administrator credential, and current permission MUST be evaluated at request time. For an ordinary caller, no one fact is sufficient by itself. The administrator eligibility rule does not make a revoked, expired, or read-only credential sufficient, and it does not skip a per-effect authority object.
-- OpenKit-authored prose and concept names MUST use `AuthSession`, `ChannelSession`, or another prefixed term instead of the bare word Session. Audit `credentialKind` and the request actor's `kind` use the wire values `local`, `session`, and `token`. The value `session` is the syntax-required AuthSession discriminator defined with those values in `docs/core/evidence.md`. It does not name a bare Session concept.
-- Raw token secret material MUST NOT be exposed after issuance through identity records, item payloads, audit records, or protocol summaries.
-- Automation and integration identities MUST remain distinguishable from trigger sources.
-- A User preference MUST remain attributable to one User and, when Workspace-dependent, one Workspace; it MUST NOT mutate or impersonate Workspace-shared or Server configuration.
-
-## Related Docs
-
-- `docs/core/core-concepts.md`
-- `docs/core/policy.md`
-- `docs/core/protocol.md`
-- `docs/core/evidence.md`
+- An identity record MUST NOT be treated as a permission decision. (`A-IDN-23`; enforced by: review)
+- Workspace content access MUST come only from a current permission evaluation of an active membership, or of a currently usable administrator credential under the [administrator eligibility](policy.md#administrator-eligibility) rule. File presence, a link that a User owns, an invitation, or an administrator Token that is neither the administrator's current Web session nor a presented administrator bearer gives no authority. The original owner of a private conversation keeps it for attribution, and that ownership does not exclude an eligible administrator credential. A member or an administrator MAY share one exact resource outward through an [External Share](policy.md#external-shares): the outside audience acts only under that share and gains no membership, and the resource stays owned by its Workspace. (`A-IDN-24`; enforced by: review)
+- Deployment recovery authority MAY change ownership or membership through an explicit, audited recovery operation. When the operation recovers a resource that another User deleted, it records the administrator as the actor, and the resource returns to its original owner. An explicit access-recovery operation can add or transfer membership to the administrator, and it records the administrator as the actor. (`A-IDN-25`; enforced by: review)
+- A transfer of Workspace ownership MUST keep the Workspace identity and history. (`A-IDN-26`; enforced by: review)
+- A human, agent, automation or integration action in a Workspace MUST keep an ActorRef wherever attribution must explain who or what caused it. (`A-IDN-27`; enforced by: review)
+- Credential scope, Token binding, the applicable membership or a currently usable administrator credential, and current permission MUST all be evaluated at request time. For an ordinary caller, no single fact is enough. The administrator eligibility rule MUST NOT make a revoked, expired or read-only credential enough, and MUST NOT skip the authority object that an effect requires. (`A-IDN-28`; enforced by: review)
+- A raw Token secret MUST NOT be exposed after issuance, in identity records, Item payloads, audit records or protocol summaries. (`A-IDN-29`; enforced by: review)
+- Automation and integration identities MUST stay distinguishable from trigger sources. (`A-IDN-30`; enforced by: review)
+- A User preference MUST stay attributable to one User and, when it depends on a Workspace, to one Workspace. It MUST NOT change or impersonate shared Workspace or Server configuration. (`A-IDN-31`; enforced by: review)
