@@ -9,11 +9,11 @@ import {
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createAppOpenApiDocument } from '../openapi.js';
 import type { CoreDb } from '../storage/db.js';
 import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestUserClient } from '../test-support/operations-delegation.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 
 const OPERATION_ID = 'worker-environment.idle-stop';
@@ -79,12 +79,7 @@ describe('withdrawn worker-environment.idle-stop', () => {
     const mcpStore = createTestStore({ dataRoot: mcpRoot });
     const coreDb = createTestCoreDb(mcpRoot);
     fixtures.push({ dataRoot: mcpRoot, databases: [coreDb] });
-    const issued = createOpenKitAccessTokenRecord(coreDb, {
-      ownerUserId: ensureLocalUser(coreDb),
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const issued = createTestUserClient(coreDb, ensureLocalUser(coreDb));
     const mcpApp = createApp({
       coreDb,
       dataRoot: mcpRoot,

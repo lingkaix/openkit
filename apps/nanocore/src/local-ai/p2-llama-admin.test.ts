@@ -231,7 +231,11 @@ describe('llama admin', () => {
   });
 
   it('keeps the title binding across a validated gateway save and reload', async () => {
-    const installation = await remember({ titleLogicalModelId: null, attachLlama: false });
+    const installation = await remember({
+      titleLogicalModelId: null,
+      attachLlama: false,
+      delegateSupply: true,
+    });
     expect((await diagnostics(installation)).gateway.titleModelId).toBeNull();
     const read = await installation.app.request(
       ...operationRequest('runtime.file-read', { id: 'gateway.jsonc' })
@@ -257,6 +261,7 @@ describe('llama admin', () => {
         {},
         {
           method: 'PUT',
+          headers: { authorization: installation.adminAuthorization },
           body: JSON.stringify({
             id: 'gateway.jsonc',
             kind: 'gateway',

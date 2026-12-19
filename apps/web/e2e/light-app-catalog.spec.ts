@@ -6,7 +6,11 @@ import {
 } from '@openkit/app-api-schemas';
 import { createCoreClient, createRequestId } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  signInWithSupplyOperator,
+  startIsolatedWebStack,
+} from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
 
@@ -20,7 +24,8 @@ test.afterEach(async () => {
 test('imports a definition, creates and activates a Light App, then restores its automatic snapshot', async ({
   page,
 }) => {
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  const operator = await signInWithSupplyOperator(stack, page);
   await page.goto(`${stack.webUrl}/settings/workspaces/new`);
   await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Light App recovery');
   const creation = page.waitForResponse(
@@ -35,7 +40,22 @@ test('imports a definition, creates and activates a Light App, then restores its
     await created.json()
   );
   await expect(page.getByRole('heading', { name: 'Needs you', exact: true })).toBeVisible();
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const client = createCoreClient({
+    baseUrl: stack.coreUrl,
+    // Keep business data operations in the signed-in browser's request context.
+    fetch: async (url, init) => {
+      const request = new Request(url, init);
+      const response = await page.request.fetch(request.url, {
+        method: request.method,
+        headers: Object.fromEntries(request.headers),
+        ...(request.body ? { data: await request.text() } : {}),
+      });
+      return new Response(await response.body(), {
+        status: response.status(),
+        headers: response.headers(),
+      });
+    },
+  });
   const definition = LightAppSchemaInputSchema.parse({
     format: 'openkit.light-app',
     schemaVersion: 1,
@@ -71,10 +91,25 @@ test('imports a definition, creates and activates a Light App, then restores its
   );
   await page.getByRole('button', { name: 'Import definition', exact: true }).click();
   const importedResponse = await importing;
-  expect(importedResponse.ok()).toBe(true);
+  expect(importedResponse.status()).toBe(403);
+  const importInput = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
+    'catalog.light-app-import'
+  ].inputSchema.parse({
+    ...importedResponse.request().postDataJSON(),
+    requestId: await importedResponse.request().headerValue('x-openkit-request-id'),
+  });
+  expect(importInput).toMatchObject({
+    workspaceId,
+    entryId: 'recovery-notes',
+    displayName: 'Recovery notes',
+    selectDefault: false,
+    definition,
+  });
+  expect(importInput.parentDigest).toBeUndefined();
   const imported = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
     'catalog.light-app-import'
-  ].outputSchema.parse(await importedResponse.json());
+  ].outputSchema.parse(await operator.operations['catalog.light-app-import'](importInput));
+  await page.reload();
   await page
     .getByRole('button', { name: 'Inspect definition Recovery notes', exact: true })
     .click();
@@ -122,10 +157,28 @@ test('imports a definition, creates and activates a Light App, then restores its
   );
   await page.getByRole('button', { name: 'Import definition', exact: true }).click();
   const revisionResponse = await revising;
-  expect(revisionResponse.ok()).toBe(true);
+  expect(revisionResponse.status()).toBe(403);
+  const revisionInput = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
+    'catalog.light-app-import'
+  ].inputSchema.parse({
+    ...revisionResponse.request().postDataJSON(),
+    requestId: await revisionResponse.request().headerValue('x-openkit-request-id'),
+  });
+  expect(revisionInput).toMatchObject({
+    workspaceId,
+    entryId: 'recovery-notes',
+    displayName: 'Recovery notes',
+    selectDefault: false,
+    definition: revised,
+    parentDigest: imported.version.digest,
+  });
   const revision = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
     'catalog.light-app-import'
-  ].outputSchema.parse(await revisionResponse.json());
+  ].outputSchema.parse(await operator.operations['catalog.light-app-import'](revisionInput));
+  await page.reload();
+  await page
+    .getByRole('button', { name: 'Inspect definition Recovery notes', exact: true })
+    .click();
   expect(revision.version.parentDigest).toBe(imported.version.digest);
   await page
     .getByRole('button', { name: `Choose version ${revision.version.digest}`, exact: true })

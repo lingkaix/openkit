@@ -4,7 +4,14 @@ import {
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
 } from '@openkit/app-api-schemas';
-import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
+import {
+  type ActorRef,
+  type AuditEvent,
+  allocateEntityId,
+  deriveEntityId,
+  responsibleUserIdForActor,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { sql } from 'drizzle-orm';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
@@ -34,18 +41,28 @@ import {
   prepareWorkspaceQueueInput,
 } from './workspace-queue-inputs.js';
 
+type DefinitionCaller = {
+  readonly actor: ActorRef;
+  readonly authentication?: AuditEvent['authentication'];
+  readonly userId: string;
+};
+
 /** Decides exactly one definition tuple within the caller's existing transaction or native savepoint. */
 export function applyAutomationDefinitionInDb(
   db: WorkspaceDb,
-  userId: string,
+  actor: ActorRef,
   mutation: AutomationDefinitionMutation,
-  timestamp: string
+  timestamp: string,
+  authentication?: AuditEvent['authentication']
 ): Schedule | null {
+  const userId = responsibleUserIdForActor(actor);
+  if (!userId) throw new AutomationMutationError('Schedule changes require a responsible User.');
+  const caller = { userId, actor, authentication };
   if (mutation.action === 'create')
-    return createAutomationDefinition(db, userId, mutation.id, mutation.input, timestamp);
+    return createAutomationDefinition(db, caller, mutation.id, mutation.input, timestamp);
   if (mutation.action === 'update')
-    return updateAutomationDefinition(db, userId, mutation.id, mutation.input, timestamp);
-  deleteAutomationDefinition(db, userId, mutation.id, timestamp);
+    return updateAutomationDefinition(db, caller, mutation.id, mutation.input, timestamp);
+  deleteAutomationDefinition(db, caller, mutation.id, timestamp);
   return null;
 }
 /** Reads the existing immutable definition identity before its current lifecycle decision. */
@@ -58,7 +75,7 @@ function requireAutomationDefinition(db: WorkspaceDb, id: string): Schedule {
 /** Creates the original paused definition and caller Audit atomically. */
 function createAutomationDefinition(
   db: WorkspaceDb,
-  userId: string,
+  caller: DefinitionCaller,
   id: string,
   value: CreateAutomationRequest,
   timestamp: string
@@ -68,8 +85,8 @@ function createAutomationDefinition(
   const record: Schedule = {
     ...input,
     id,
-    responsibleUserId: userId,
-    actor: { kind: 'automation', id, responsibleUserId: userId },
+    responsibleUserId: caller.userId,
+    actor: { kind: 'automation', id, responsibleUserId: caller.userId },
     status: 'paused',
     revision: 1,
     authorization: null,
@@ -80,14 +97,14 @@ function createAutomationDefinition(
     deletedAt: null,
   };
   writeRecurringScheduleInDb(db, record, true);
-  auditAutomationDefinition(db, record, userId, 'create');
+  auditAutomationDefinition(db, record, caller, 'create');
   return record;
 }
 
 /** Revalidates revision and seals only the original cadence inside the deciding section. */
 function updateAutomationDefinition(
   db: WorkspaceDb,
-  userId: string,
+  caller: DefinitionCaller,
   automationId: string,
   value: UpdateAutomationRequest,
   timestamp: string
@@ -117,7 +134,7 @@ function updateAutomationDefinition(
     schedule = {
       ...schedule,
       status,
-      authorization: { userId, revision: schedule.revision + 1 },
+      authorization: { userId: caller.userId, revision: schedule.revision + 1 },
       nextScheduledAt: new Date(scheduledAt).toISOString(),
     };
     requireRecurringSuccessor(schedule, Date.parse(scheduledAt));
@@ -139,7 +156,7 @@ function updateAutomationDefinition(
   auditAutomationDefinition(
     db,
     updated,
-    userId,
+    caller,
     status === 'active' ? 'resume' : status === 'paused' ? 'pause' : 'edit'
   );
   return updated;
@@ -148,7 +165,7 @@ function updateAutomationDefinition(
 /** Retains the exact terminal tombstone without cancelling accepted work. */
 function deleteAutomationDefinition(
   db: WorkspaceDb,
-  userId: string,
+  caller: DefinitionCaller,
   automationId: string,
   timestamp: string
 ): void {
@@ -163,7 +180,7 @@ function deleteAutomationDefinition(
     deletedAt: timestamp,
   };
   writeRecurringScheduleInDb(db, deleted);
-  auditAutomationDefinition(db, deleted, userId, 'delete');
+  auditAutomationDefinition(db, deleted, caller, 'delete');
 }
 
 /** Seals all old-cadence instants through the mutation time before pause, edit or delete. */
@@ -306,13 +323,14 @@ export function newRecurringOccurrence(
 function auditAutomationDefinition(
   db: WorkspaceDb,
   schedule: Schedule,
-  userId: string,
+  caller: DefinitionCaller,
   action: 'create' | 'edit' | 'pause' | 'resume' | 'delete'
 ): void {
   recordWorkspaceAuditEvent({
     workspaceDb: db,
     workspaceId: schedule.workspaceId,
-    actor: { kind: 'user', id: userId },
+    actor: caller.actor,
+    ...(caller.authentication ? { authentication: caller.authentication } : {}),
     threadId: schedule.threadId,
     category: 'command',
     action: `recurring.schedule.${action}`,

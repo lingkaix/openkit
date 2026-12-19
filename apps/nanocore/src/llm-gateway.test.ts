@@ -46,6 +46,7 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { createTestOperationsAdministrator } from './test-support/operations-delegation.js';
 import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-double.js';
 import { openTestServerWork } from './test-support/server-work-store.js';
 import { createTestStore, openTestNativeWorkspace } from './test-support/store.js';
@@ -4515,6 +4516,8 @@ it('the API-key path restores the same member on next resolve without reload', a
   const dataRoot = mkdtempSync(join(tmpdir(), 'gateway-key-activation-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  const { token: operator } = await createTestOperationsAdministrator(coreDb);
+  ensureLocalUser(coreDb);
   const vaultUnlockState = createVaultUnlockState({
     backendKind: 'encrypted-file',
     storeDir: join(dataRoot, 'server', 'vault'),
@@ -4555,7 +4558,7 @@ it('the API-key path restores the same member on next resolve without reload', a
         { providerId: 'activation-profile' },
         {
           method: 'PUT',
-          headers: { 'content-type': 'application/json' },
+          headers: { authorization: `Bearer ${operator.secret}` },
           body: JSON.stringify({ apiKey: 'synthetic-activation-key' }),
         }
       )

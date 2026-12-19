@@ -333,6 +333,7 @@ function admission(f: Awaited<ReturnType<typeof fixture>>) {
     vaultGrantId: null,
     requestId: f.input.requestId,
     actor: { kind: 'user', id: f.userId },
+    authentication: { credentialKind: 'token', credentialId: f.token.tokenId },
     subject: null,
     agentId: 'ag_synthetic_native',
     launchId: null,

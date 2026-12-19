@@ -15,6 +15,7 @@ import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Real authority and durable requests; every differing audience/admission fact is explicit. */
@@ -176,7 +177,7 @@ async function fixture(
 
 /** Actual HTTP, schema-derived client and CLI catalog execution over the same owner records. */
 async function projections(
-  f: ReturnType<typeof fixture>,
+  f: Awaited<ReturnType<typeof fixture>>,
   scope: 'workspace' | 'workspace-readonly' | 'server-admin' = 'workspace',
   workspaceIds: string[] = ['ws_00000000-0000-7000-8000-000000000001']
 ) {
@@ -186,11 +187,21 @@ async function projections(
     workspaceIds: scope === 'server-admin' ? [] : workspaceIds,
     expiresAt: '2099-01-01T00:00:00.000Z',
   }).secret;
-  const app = createApp({ ...f.appOptions, mode: 'server' });
+  const human =
+    scope === 'workspace-readonly'
+      ? undefined
+      : await signInTestUser(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001');
+  const app = createApp({ ...f.appOptions, mode: 'server', auth: human?.auth });
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
   const client = createCoreClient({
     baseUrl: 'http://127.0.0.1',
     headers,
+    fetch: (input, init) => app.fetch(new Request(input, init)),
+  });
+  const sessionHeaders = human ? { 'content-type': 'application/json', ...human.headers } : headers;
+  const sessionClient = createCoreClient({
+    baseUrl: 'http://127.0.0.1',
+    headers: sessionHeaders,
     fetch: (input, init) => app.fetch(new Request(input, init)),
   });
   const { operationCatalog } = await import(
@@ -202,7 +213,7 @@ async function projections(
       const response = await app.request(`/api/app/operations/${id}`, {
         method: 'POST',
         headers: {
-          ...headers,
+          ...(humanDecision(id) ? sessionHeaders : headers),
           ...(requestId ? { 'x-openkit-request-id': String(requestId) } : {}),
         },
         body: JSON.stringify(body),
@@ -212,9 +223,12 @@ async function projections(
       return result;
     },
     client: (id: string, input: Record<string, unknown>) =>
-      (client.operations as unknown as Record<string, (input: unknown) => Promise<unknown>>)[id]!(
-        input
-      ),
+      (
+        (humanDecision(id) ? sessionClient : client).operations as unknown as Record<
+          string,
+          (input: unknown) => Promise<unknown>
+        >
+      )[id]!(input),
     cli: (id: string, input: Record<string, unknown>) => {
       const entry = operationCatalog.find((entry: { id: string }) => entry.id === id);
       expect(entry, id).toBeDefined();
@@ -222,9 +236,12 @@ async function projections(
     },
   };
 }
+function humanDecision(id: string) {
+  return ['approval.respond', 'question.answer', 'pending-request.withdraw'].includes(id);
+}
 
 /** Complete logical inputs with one stable command identity per operation. */
-function inputs(f: ReturnType<typeof fixture>) {
+function inputs(f: Awaited<ReturnType<typeof fixture>>) {
   const common = { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', threadId: f.thread.id };
   return {
     'conversation.targets': common,
@@ -302,10 +319,14 @@ describe('Task conversation and Pending Request definition projections', () => {
       'apps/nanocore/src/openapi.ts',
       'apps/nanocore/src/auth/operation-access.ts',
     ]) {
-      const source = readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8').replace(
+      let source = readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8').replace(
         /policyOperation: ['"]approval\.respond['"]/g,
         ''
       );
+      if (path === 'apps/nanocore/src/auth/operation-access.ts')
+        source = source.replace(/const decisions = definitions\([\s\S]*?\);/, (block) =>
+          block.replace(/'(?:approval\.respond|question\.answer|pending-request\.withdraw)'/g, '')
+        );
       for (const id of expected)
         expect(source, `${path}: ${id}`).not.toMatch(
           new RegExp(`['"\x60]${id.replaceAll('.', '\\.')}['"\x60]`)
@@ -314,7 +335,7 @@ describe('Task conversation and Pending Request definition projections', () => {
   });
 
   it.each(['workspace', 'server-admin'] as const)(
-    'preserves authorized request decisions and read results across HTTP client and CLI for %s',
+    'preserves human decisions, CLI refusals and three-way read parity for %s',
     async (scope) => {
       const f = await fixture(
         scope === 'server-admin'
@@ -328,6 +349,15 @@ describe('Task conversation and Pending Request definition projections', () => {
         for (const [id, input] of Object.entries(all).filter(
           ([id]) => id !== 'conversation.submit' && id !== 'task.start'
         )) {
+          if (humanDecision(id)) {
+            await expect(projectors.cli(id, input)).rejects.toMatchObject({
+              code: 'workspace_access_denied',
+              status: 403,
+            });
+            const decision = await projectors.http(id, input);
+            expect(await projectors.client(id, input), id).toEqual(decision);
+            continue;
+          }
           const values = [];
           for (const project of Object.values(projectors)) values.push(await project(id, input));
           expect(values[1], id).toEqual(values[0]);
@@ -408,7 +438,7 @@ describe('Task conversation and Pending Request definition projections', () => {
           await expect(
             project(id, { ...inputs(f)[id], workspaceId: other.id, threadId: otherThread.id })
           ).rejects.toMatchObject(
-            id === 'approval.respond'
+            project === projectors.cli || id === 'approval.respond'
               ? { code: 'workspace_access_denied', status: 403 }
               : { code: 'recovery_required', status: 409 }
           );
@@ -436,10 +466,11 @@ describe('Task conversation and Pending Request definition projections', () => {
       const projectors = await projections(f);
       for (const id of ['approval.respond', 'question.answer', 'pending-request.withdraw'] as const)
         for (const project of Object.values(projectors))
-          await expect(project(id, inputs(f)[id])).rejects.toMatchObject({
-            code: 'recovery_required',
-            status: 409,
-          });
+          await expect(project(id, inputs(f)[id])).rejects.toMatchObject(
+            project === projectors.cli
+              ? { code: 'workspace_access_denied', status: 403 }
+              : { code: 'recovery_required', status: 409 }
+          );
     } finally {
       await f.close();
     }
@@ -458,7 +489,7 @@ describe('Task conversation and Pending Request definition projections', () => {
       ] as const) {
         for (const project of Object.values(projectors))
           await expect(project(id, { ...all[id], [field]: 'missing-child' })).rejects.toMatchObject(
-            id === 'approval.respond'
+            project === projectors.cli || id === 'approval.respond'
               ? { code: 'workspace_access_denied', status: 403 }
               : { code: 'recovery_required', status: 409 }
           );
@@ -562,7 +593,11 @@ describe('Task conversation and Pending Request definition projections', () => {
               answers: { other: ['src'] },
             })
           )
-          .rejects.toMatchObject({ code: 'request_not_pending', status: 409 });
+          .rejects.toMatchObject(
+            project === projectors.cli
+              ? { code: 'workspace_access_denied', status: 403 }
+              : { code: 'request_not_pending', status: 409 }
+          );
       expect(f.store.listAllItems()).toEqual(beforeItems);
       expect(f.store.listCommandRequests()).toEqual(beforeCommands);
     } finally {
@@ -581,7 +616,11 @@ describe('Task conversation and Pending Request definition projections', () => {
             ...inputs(f)['question.answer'],
             userInputRequestId: 'ui_secret',
           })
-        ).rejects.toMatchObject({ code: 'secret_input_not_supported', status: 400 });
+        ).rejects.toMatchObject(
+          project === projectors.cli
+            ? { code: 'workspace_access_denied', status: 403 }
+            : { code: 'secret_input_not_supported', status: 400 }
+        );
       const db = openWorkspaceDb(f.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       try {
         expect(readPendingRequest(db.sqlite, 'ui_secret')?.state).toBe('pending');

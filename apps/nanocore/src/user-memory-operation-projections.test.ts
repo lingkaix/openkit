@@ -283,6 +283,6 @@ it('refuses a shared caller before User recall or tell and keeps human Review un
       },
       f.context
     )
-  ).rejects.toMatchObject({ code: 'human_review_required' });
+  ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
   expect(listWorkspaceCapabilityCalls(f.workspaceDb, f.workspace.id)).toEqual([]);
 });

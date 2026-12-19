@@ -5,6 +5,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { z } from 'zod';
 import { createApp } from '../app.js';
@@ -15,8 +16,10 @@ import {
 } from '../auth/access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { createBetterAuth } from '../auth/better-auth.js';
+import { ensureServerBootstrapToken } from '../auth/bootstrap-token.js';
 import { ensureLocalUser } from '../auth/identity.js';
 import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
+import { createOperationInvocation } from '../operation-composition.js';
 import { confirmContextDefaultsForApp } from '../test-support/context-defaults.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
@@ -34,28 +37,44 @@ type TokenIssue = {
   };
 };
 
-async function fixture(contextDefaults = false) {
+async function fixture(setup: 'standard' | 'context-defaults' | 'issuer-chain' = 'standard') {
   const dataRoot = mkdtempSync(joinPath(tmpdir(), 'openkit-e11-native-client-'));
   const coreDb = createTestCoreDb(dataRoot);
   onTestFinished(async () => await disposeTestStore(dataRoot, coreDb));
-  // Fresh local identity is initialized by its ORIGINAL native owner, never an invented request Actor.
-  await ensureLocalUser(coreDb);
+  if (setup !== 'issuer-chain') await ensureLocalUser(coreDb);
   const auth = createBetterAuth(coreDb, {
     openKitConfig: { auth: { signup: { enabled: true } } },
     env: { BETTER_AUTH_URL: BASE },
   });
   async function signUp(label: string) {
     const email = `${label}-${randomUUID()}@example.test`;
-    const response = await auth.handler(
-      new Request(BASE + '/api/auth/sign-up/email', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', origin: BASE },
-        body: JSON.stringify({
-          name: label,
+    const password = randomUUID();
+    const bootstrapIssuer = setup === 'issuer-chain' && label === 'issuer';
+    // Only the original server owner can delegate operations to a retained administrator.
+    if (bootstrapIssuer) {
+      const invoke = createOperationInvocation({ coreDb, mode: 'server' });
+      await invoke(
+        'bootstrap.consume',
+        {
+          ownerUserId: allocateEntityId('usr'),
+          token: ensureServerBootstrapToken(coreDb)!.token,
+          displayName: label,
           email,
-          password: 'synthetic-native-client-password',
-        }),
-      })
+          password,
+          tokenExpiresAt: EXPIRY,
+        },
+        { kind: 'bootstrap' }
+      );
+    }
+    const response = await auth.handler(
+      new Request(
+        BASE + (bootstrapIssuer ? '/api/auth/sign-in/email' : '/api/auth/sign-up/email'),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: BASE },
+          body: JSON.stringify({ name: label, email, password }),
+        }
+      )
     );
     expect(response.status).toBe(200);
     const body = await response.json();
@@ -65,7 +84,7 @@ async function fixture(contextDefaults = false) {
       .map((value) => value.split(';')[0])
       .join('; ');
     expect(cookie.length).toBeGreaterThan(0);
-    // Original issuer-fixture bootstrap owner. All tested issuance still uses real token.create SDK admission.
+    // Additional administrator for the independent authority checks.
     const bootstrap = createOpenKitAccessTokenRecord(coreDb, {
       ownerUserId: body.user.id,
       scope: 'server-admin',
@@ -104,7 +123,7 @@ async function fixture(contextDefaults = false) {
     usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
   }));
   const app = createApp(
-    contextDefaults
+    setup === 'context-defaults'
       ? await confirmContextDefaultsForApp({
           mode: 'server',
           coreDb,
@@ -389,7 +408,7 @@ describe('E11 original native MCP client binding and issuer-chain consumers', ()
           f.session(f.issuer)
         )
       ).status
-    ).toBe(400);
+    ).toBe(403);
     expect(
       (
         await f.request(
@@ -444,7 +463,7 @@ describe('E11 original native MCP client binding and issuer-chain consumers', ()
   }, 30_000);
 
   it('preserves client identity across real rotation and stops a descendant at an actual ancestor Token revoke or disabled issuer User', async () => {
-    const f = await fixture();
+    const f = await fixture('issuer-chain');
     const ancestor = await f.issue({
       ownerUserId: f.issuer.userId,
       scope: 'server-admin',
@@ -454,10 +473,44 @@ describe('E11 original native MCP client binding and issuer-chain consumers', ()
       kind: 'user',
       id: f.issuer.userId,
     });
-    const intermediate = await f.issue(
-      { ownerUserId: f.issuer.userId, scope: 'server-admin', workspaceIds: [] },
+    const rejected = await f.request(
+      'token.create',
+      {
+        ownerUserId: f.issuer.userId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: EXPIRY,
+      },
       f.bearer(ancestor.token)
     );
+    expect(rejected.status).toBe(403);
+    const retained = createOpenKitAccessTokenRecord(f.coreDb, {
+      ownerUserId: f.issuer.userId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: EXPIRY,
+      issuerRef: { kind: 'token', id: ancestor.record.tokenId },
+    });
+    const intermediate = { token: retained.secret, record: retained.record };
+    await f.command(
+      'token.set-delegation',
+      {
+        tokenId: retained.tokenId,
+        enabled: true,
+      },
+      f.session(f.issuer)
+    );
+    const delegatedRefusal = await f.request(
+      'token.create',
+      {
+        ownerUserId: f.issuer.userId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: EXPIRY,
+      },
+      f.bearer(intermediate.token)
+    );
+    expect(delegatedRefusal.status).toBe(403);
     const child = await f.issue({ forMcpClient: true }, f.bearer(intermediate.token));
     const principal = f.principal(child.record.tokenId);
     expect(Reflect.get(f.privateRecord(intermediate.record.tokenId), 'issuerRef')).toEqual({
@@ -547,7 +600,7 @@ describe('E11 original native MCP client binding and issuer-chain consumers', ()
 });
 
 it('intersects the actual private Thread audience with every current MCP credential issuer', async () => {
-  const f = await fixture(true);
+  const f = await fixture('context-defaults');
   const thread = await f.store.createThread(
     f.workspace.id,
     'Exact private issuer context',

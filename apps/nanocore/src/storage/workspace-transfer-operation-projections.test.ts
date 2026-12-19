@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,6 +33,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
+import { createTestUserClient } from '../test-support/operations-delegation.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import { queueTestOccurrence } from '../test-support/scheduling.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -613,12 +615,7 @@ describe('Workspace JSON transfer cutover', () => {
     );
     expect(exportedResponse.status).toBe(200);
     await exportedResponse.json();
-    const token = createOpenKitAccessTokenRecord(db, {
-      ownerUserId: FIXTURE_LOCAL_USER_ID,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const product = createTestUserClient(db, FIXTURE_LOCAL_USER_ID);
     const exportsRoot = join(root, 'server', 'exports', 'workspaces', DEMO_WORKSPACE_ID);
     const trees = readdirSync(exportsRoot);
     const registry = db.sqlite
@@ -645,7 +642,7 @@ describe('Workspace JSON transfer cutover', () => {
       headers: {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
-        authorization: `Bearer ${token.secret}`,
+        authorization: `Bearer ${product.secret}`,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',

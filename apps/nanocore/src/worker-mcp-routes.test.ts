@@ -20,6 +20,7 @@ import { importWorkspaceVaultGrants } from './storage/test-support/vault-retaine
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
+import { signInTestUser } from './test-support/user-session.js';
 
 // openkit-test-platform: posix
 
@@ -83,6 +84,7 @@ import {
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
+  setDefaultServerAdminTokenId,
 } from './auth/access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from './auth/access-token-verification.js';
 import { createBetterAuth } from './auth/better-auth.js';
@@ -4342,8 +4344,11 @@ describe('worker MCP routes', () => {
       readRuntimeConfig: () => runtimeConfig,
     });
     await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    const reviewerSession = await signInTestUser(coreDb, actor.id);
     const taskApp = createApp({
+      mode: 'server',
       coreDb,
+      auth: reviewerSession.auth,
       store,
       workerMcpGateway,
       fileAdmission: native.fileAdmission,
@@ -4361,7 +4366,7 @@ describe('worker MCP routes', () => {
           { workspaceId, threadId },
           {
             body: JSON.stringify({ input: 'Use current MCP schema', requestId }),
-            headers: { 'content-type': 'application/json' },
+            headers: { ...reviewerSession.headers, 'content-type': 'application/json' },
             method: 'POST',
           }
         )
@@ -4695,6 +4700,8 @@ describe('worker MCP routes', () => {
         workspaceIds: [],
         expiresAt: '2999-01-01T00:00:00.000Z',
       });
+      if (!setDefaultServerAdminTokenId(coreDb, actor.id, administrator.tokenId))
+        throw new Error('The review owner has no usable administrator credential.');
       const pendingWrites = vi.spyOn(getControlStoreWorkerClient(), 'pendingCommand');
       try {
         const granted = await taskApp.request(
@@ -4710,7 +4717,7 @@ describe('worker MCP routes', () => {
               method: 'POST',
               headers: {
                 'content-type': 'application/json',
-                authorization: `Bearer ${administrator.secret}`,
+                ...reviewerSession.headers,
               },
               body: JSON.stringify({ decision: 'granted', requestId: randomUUID() }),
             }
@@ -4745,9 +4752,10 @@ describe('worker MCP routes', () => {
           resolved.claim !== 'unclaimed' ||
           resolved.disposition !== null ||
           resolved.decidingActor?.id !== actor.id ||
-          resolved.decidingActorContext?.kind !== 'token' ||
-          resolved.decidingActorContext.tokenId !== administrator.tokenId ||
-          resolved.decidingActorContext.tokenScope !== 'server-admin' ||
+          resolved.decidingActorContext?.kind !== 'session' ||
+          resolved.decidingActorContext.userId !== actor.id ||
+          resolved.decidingActorContext.sessionId !== reviewerSession.actor.sessionId ||
+          resolved.decidingActorContext.adminTokenId !== administrator.tokenId ||
           canonicalJsonText(resolved.governedIntent) !== canonicalJsonText(definitionIntent)
         )
           throw new Error(

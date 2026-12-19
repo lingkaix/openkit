@@ -3,6 +3,7 @@ import type {
   CreateLightAppResponse,
   LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
+import { CatalogProducerSchema } from '@openkit/config-schema';
 import { prepareWorkspaceAuditEvent } from './audit-events.js';
 import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import { catalogFailure } from './catalog/catalog-operations.js';
@@ -221,6 +222,7 @@ export function createLightAppDefinitionOperationImplementations(
             workspaceId: input.workspaceId,
             requestId: input.requestId,
             actor: context.actorRef,
+            ...(context.authentication ? { authentication: context.authentication } : {}),
             action: operation,
             resource: `light-app-definition:${options.responseId(result)}`,
             outcome: 'succeeded',
@@ -284,8 +286,9 @@ export function createLightAppDefinitionOperationImplementations(
           kind: 'light_app_definition',
           responseId: (result) => result.version.digest,
           work: () => {
-            const producer = context.actorRef;
-            if (producer.kind !== 'user' && producer.kind !== 'agent' && producer.kind !== 'system')
+            const { kind, id } = context.actorRef;
+            const producer = CatalogProducerSchema.safeParse({ kind, id });
+            if (!producer.success)
               throw new CatalogForbiddenError('Definition producer kind is unavailable.');
             const result = importWorkspaceLightAppDefinition({
               ...scope(input.workspaceId),
@@ -295,7 +298,7 @@ export function createLightAppDefinitionOperationImplementations(
               definition: input.definition,
               ...(input.parentDigest === undefined ? {} : { parentDigest: input.parentDigest }),
               selectDefault: input.selectDefault,
-              producer: { kind: producer.kind, id: producer.id },
+              producer: producer.data,
               createdAt: new Date().toISOString(),
             });
             return { revision: result.catalog.revision, version: result.version };

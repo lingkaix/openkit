@@ -269,6 +269,12 @@ export async function completeServerBootstrap(
   harness: NanoCoreHarness,
   credential: 'bearer' | 'session-cookie' = 'bearer'
 ): Promise<string> {
+  const owner = await bootstrapServerOwner(harness);
+  return credential === 'session-cookie' ? owner.signIn() : owner.token;
+}
+
+/** Keep the bootstrap credential and the owner's Web sign-in distinct for mixed workflows. */
+export async function bootstrapServerOwner(harness: NanoCoreHarness) {
   const owner = {
     email: 'bootstrap-owner@example.invalid',
     name: 'Bootstrap Owner',
@@ -307,7 +313,15 @@ export async function completeServerBootstrap(
   const body: unknown = await response.json();
   if (!body || typeof body !== 'object' || !('token' in body) || typeof body.token !== 'string')
     throw new Error('Public server bootstrap did not return administrator access.');
-  if (credential === 'session-cookie') {
+  if (
+    !('record' in body) ||
+    !body.record ||
+    typeof body.record !== 'object' ||
+    !('tokenId' in body.record) ||
+    typeof body.record.tokenId !== 'string'
+  )
+    throw new Error('The administrator credential has no public identity.');
+  const signIn = async () => {
     const signedIn = await postJsonResponse(`${harness.baseUrl}/api/auth/sign-in/email`, {
       email: owner.email,
       password: owner.password,
@@ -315,8 +329,8 @@ export async function completeServerBootstrap(
     if (!signedIn.ok) throw new Error('Bootstrap owner sign-in failed.');
     await signedIn.body?.cancel();
     return cookieHeader(signedIn);
-  }
-  return body.token;
+  };
+  return { token: body.token, tokenId: body.record.tokenId, signIn };
 }
 
 /** Reads a directory incarnation without following a caller's replacement symlink. */

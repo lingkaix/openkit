@@ -2151,13 +2151,7 @@ async function runStoppedPurgeProducer(cut: Hp28ProducerCut, expireDelete = fals
   cleanupRoots.push(dataRoot);
   const retainedFile = join(dataRoot, 'retained-volume-bytes.txt');
   writeFileSync(retainedFile, 'intact-retained-volume-bytes');
-  const actor: Actor = {
-    kind: 'token',
-    tokenId: 'token_admin_local',
-    tokenScope: 'server-admin',
-    userId: seed.actor.userId,
-    tokenWorkspaceIds: [],
-  };
+  const actor = seed.actor;
   const initialBinding = seed.binding;
   const oldRequestId = randomUUID();
   initializedAttachmentRoots.clear();
@@ -2844,13 +2838,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       await shutdownControlStoreWorkerClient();
       fixture.coreDb.sqlite.close();
 
-      const actor: Actor = {
-        kind: 'token',
-        tokenId: 'token_admin_local',
-        tokenScope: 'server-admin',
-        userId: fixture.actor.userId,
-        tokenWorkspaceIds: [],
-      };
+      const actor = fixture.actor;
       const reopened = await reopenPublicWorkerEnvironmentApp(fixture.coreDb.dataRoot, actor, {
         onEffect: (request) => {
           expect(request.kind).toBe('storage.inspect');

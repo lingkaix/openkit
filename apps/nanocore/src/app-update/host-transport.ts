@@ -19,6 +19,8 @@ export type AppUpdateHostResult =
 
 /** Process-independent host helper transport. */
 export interface AppUpdateHostTransport {
+  /** A fixed transport is configured. A receipt router reports the current prepare target. */
+  readonly configured?: boolean;
   /** Sends one closed helper command and returns the host observation. */
   invoke(command: AppUpdateHostCommand): Promise<AppUpdateHostResult>;
 }
@@ -229,6 +231,9 @@ export function createAppUpdateReceiptTransport(
   const boot = current();
   const prepared = new Map<string, AppUpdateHostTransport>();
   return {
+    get configured() {
+      return current() !== undefined;
+    },
     async invoke(command) {
       const config = command.op === 'prepare' ? current() : boot;
       const owner = command.op === 'prepare' ? undefined : prepared.get(command.requestId);

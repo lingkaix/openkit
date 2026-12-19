@@ -37,6 +37,7 @@ import { expectOnlyReattachAndReads } from '../test-support/control-native-trans
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -235,7 +236,7 @@ function clock() {
   return { lookup: now - 2 * DAY, after: now };
 }
 
-async function fixture(kind: Kind) {
+async function fixture(kind: Kind, revokeReviewSession = false) {
   release();
   observation.readonly = false;
   observation.workers.length = 0;
@@ -253,14 +254,15 @@ async function fixture(kind: Kind) {
     workspaceIds: [],
     expiresAt: '2999-01-01T00:00:00.000Z',
   });
-  const actor = {
-    kind: 'token' as const,
-    userId,
-    tokenId: token.tokenId,
-    tokenScope: 'server-admin' as const,
-    tokenWorkspaceIds: [],
-  };
   let authorityDb = openCoreDb(dataRoot);
+  // The expiry scenarios age the command beyond a browser session lifetime.
+  const session = revokeReviewSession ? await signInTestUser(authorityDb, userId) : undefined;
+  const actor = {
+    kind: 'session' as const,
+    userId,
+    ...session?.actor,
+    adminTokenId: token.tokenId,
+  };
   let store = await createDemoStore({ dataRoot });
   const workspaceId =
     kind === 'configuration' ? quickChatWorkspaceIdForUser(userId) : DEMO_WORKSPACE_ID;
@@ -641,8 +643,10 @@ async function fixture(kind: Kind) {
         coreDb.sqlite.prepare('SELECT * FROM idempotency_requests ORDER BY request_key').all()
       ).toEqual(originalCoreReceipts);
     },
-    revoke() {
+    async revoke() {
       revokeOpenKitAccessTokenRecord(authorityDb, token.tokenId);
+      // The Workspace owner also has independent member rights. End the presented session.
+      if (session) await session.auth.api.signOut({ headers: new Headers(session.headers) });
     },
     async cold() {
       await shutdownControlStoreWorkerClient();
@@ -957,7 +961,7 @@ it.each(['retry', 'cancel'] as const)(
 it.each(receiptKinds)(
   'natively preserves %s historical evidence but refuses disclosure after genuine revocation across receipt ACK',
   async (kind) => {
-    const f = await fixture(kind);
+    const f = await fixture(kind, kind === 'review');
     f.select(await f.prepare());
     f.protect();
     arm(1);
@@ -966,12 +970,12 @@ it.each(receiptKinds)(
     effect(f);
     receipt(f);
     const retained = f.snapshot();
-    f.revoke();
+    await f.revoke();
     release();
     const error = await pending.catch((error: unknown) => error);
     expect(error).toBeInstanceOf(Error);
     if (kind === 'review')
-      expect(error).toMatchObject({ code: 'workspace_access_denied', status: 403 });
+      expect(error).toMatchObject({ code: 'core.auth.unauthenticated', status: 401 });
     else expect(error).toBeInstanceOf(DeploymentAdminRequiredError);
     expect(f.snapshot()).toEqual(retained);
     await f.cold();

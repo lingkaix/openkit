@@ -204,11 +204,9 @@ async function fixture(
       )
       .run(identityId, fixtureDeploymentId, clock.toISOString());
   const actor: Actor = {
-    kind: 'token',
+    kind: 'session',
     userId: administratorId,
-    tokenId: admin.tokenId,
-    tokenScope: 'server-admin',
-    tokenWorkspaceIds: [],
+    adminTokenId: admin.tokenId,
   };
   const authority = createNanoHostTransportSessionAuthority();
   const slots = {

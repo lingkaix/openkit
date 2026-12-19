@@ -4,6 +4,8 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
+import { deleteTestAuthSession } from '../test-support/store.js';
+import { signInTestUser } from '../test-support/user-session.js';
 // openkit-test-platform: posix
 
 import { createHash } from 'node:crypto';
@@ -350,6 +352,7 @@ async function fixture(
     workspaceIds: options.administrator ? [] : ['ws_00000000-0000-7000-8000-000000000001'],
     expiresAt: '2099-01-01T00:00:00.000Z',
   });
+  const human = await signInTestUser(coreDb, issued.record.ownerUserId);
   const app = createApp({
     coreDb,
     store,
@@ -366,7 +369,7 @@ async function fixture(
             },
           }),
         }
-      : {}),
+      : { auth: human.auth }),
     ...(options.accepting === false
       ? {
           getBootReadiness: () => ({
@@ -382,10 +385,18 @@ async function fixture(
     headers,
     fetch: (input, init) => app.fetch(new Request(input, init)),
   });
+  const humanClient = createCoreClient({
+    baseUrl: 'http://127.0.0.1',
+    headers: human.headers,
+    fetch: (input, init) => app.fetch(new Request(input, init)),
+  });
   const http = (
     id: string,
     input: Record<string, unknown>,
-    credentials: Record<string, string> = { authorization: headers.authorization }
+    credentials: Record<string, string> = !options.readonly &&
+    (id === 'sync.review-decide' || id === 'sync.recovery-decide')
+      ? human.headers
+      : { authorization: headers.authorization }
   ) => {
     const { requestId, ...body } = input;
     return app.request(`/api/app/operations/${id}`, {
@@ -429,7 +440,7 @@ async function fixture(
     coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  return { app, coreDb, db, store, item, http, mcp, client, observed, issued };
+  return { app, coreDb, db, store, item, http, mcp, client, humanClient, human, observed, issued };
 }
 
 /** All complete selectors share the existing closed input schemas. */
@@ -458,8 +469,8 @@ function inputs() {
 }
 
 /** Creates a real foreign-owned filesystem review with staged bytes and exact no-write observations. */
-async function foreignFilesystemFixture() {
-  const f = await fixture({ administrator: true, sessionAuth: true });
+async function foreignFilesystemFixture(sessionAuth = false) {
+  const f = await fixture({ administrator: true, sessionAuth });
   const targetRoot = mkdtempSync(join(tmpdir(), 'openkit-sync-admin-target-'));
   const workerRoot = mkdtempSync(join(tmpdir(), 'openkit-sync-admin-worker-'));
   const stagingRoot = mkdtempSync(join(tmpdir(), 'openkit-sync-admin-staging-'));
@@ -530,7 +541,7 @@ async function foreignFilesystemFixture() {
 }
 
 /** Signs in through the real Web authentication route and returns the authenticated user's cookie. */
-async function webSession(f: ReturnType<typeof fixture>) {
+async function webSession(f: Awaited<ReturnType<typeof fixture>>) {
   const response = await f.app.request('http://localhost:3000/api/auth/sign-in/email', {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: 'http://localhost:3000' },
@@ -550,7 +561,7 @@ async function webSession(f: ReturnType<typeof fixture>) {
 }
 
 /** Verifies that authentication and application preserve the foreign owner and every membership row. */
-function workspaceOwnership(f: ReturnType<typeof fixture>) {
+function workspaceOwnership(f: Awaited<ReturnType<typeof fixture>>) {
   return {
     owner: f.coreDb.sqlite
       .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id = ?')
@@ -622,13 +633,7 @@ describe('Workspace synchronization native projections', () => {
         inflightCommands: new WeakMap(),
         repositoryWorkspaceDb,
       });
-      const actor = {
-        kind: 'token' as const,
-        userId: f.issued.record.ownerUserId,
-        tokenId: f.issued.record.tokenId,
-        tokenScope: 'workspace' as const,
-        tokenWorkspaceIds: [workspaceId],
-      };
+      const actor = f.human.actor;
       const context = { kind: 'public' as const, actor };
       const input = {
         workspaceId,
@@ -961,137 +966,116 @@ describe('Workspace synchronization native projections', () => {
     }
   );
 
-  it.each(['bearer', 'session'] as const)(
-    'allows a trusted native administrator %s to apply a foreign Workspace review without membership',
-    async (kind) => {
-      const f = await foreignFilesystemFixture();
-      const item = f.filesystemItem;
-      const targetRoot = f.targetRoot;
-      const invoke = createOperationInvocation({
-        coreDb: f.coreDb,
-        store: f.store,
-        inflightCommands: new WeakMap(),
-        repositoryWorkspaceDb: (workspaceId) =>
-          openWorkspaceDb(f.store.getDataRoot()!, workspaceId),
-      });
-      const actor =
-        kind === 'bearer'
-          ? {
-              kind: 'token' as const,
-              userId: 'usr_00000000-0000-7000-8000-000000000001',
-              tokenId: f.issued.record.tokenId,
-              tokenScope: 'server-admin' as const,
-              tokenWorkspaceIds: [],
-            }
-          : {
-              kind: 'session' as const,
-              userId: 'usr_00000000-0000-7000-8000-000000000001',
-              adminTokenId: f.issued.record.tokenId,
-            };
-      const result = await invoke(
-        'sync.review-decide',
-        {
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          reviewId: item.review.id,
-          requestId: 'admin-apply',
-          decision: 'accepted',
-        },
-        { kind: 'public', actor }
-      );
-      expect(result.review.status).toBe('accepted');
-      expect(result.workspaceApplyResult).toMatchObject({ status: 'applied', commitIds: [] });
-      expect(readFileSync(join(targetRoot, 'review.txt'), 'utf8')).toBe('after\n');
-      expect(
-        f.coreDb.sqlite
-          .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id = ?')
-          .get('ws_00000000-0000-7000-8000-000000000001')
-      ).toMatchObject({ owner_user_id: 'usr_00000000-0000-7ed5-9b62-226e0a66887f' });
-    }
-  );
+  it('allows a trusted native administrator session to apply a foreign Workspace review without membership', async () => {
+    const f = await foreignFilesystemFixture();
+    const item = f.filesystemItem;
+    const targetRoot = f.targetRoot;
+    const invoke = createOperationInvocation({
+      coreDb: f.coreDb,
+      store: f.store,
+      inflightCommands: new WeakMap(),
+      repositoryWorkspaceDb: (workspaceId) => openWorkspaceDb(f.store.getDataRoot()!, workspaceId),
+    });
+    const actor = { ...f.human.actor, adminTokenId: f.issued.record.tokenId };
+    const result = await invoke(
+      'sync.review-decide',
+      {
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        reviewId: item.review.id,
+        requestId: 'admin-apply',
+        decision: 'accepted',
+      },
+      { kind: 'public', actor }
+    );
+    expect(result.review.status).toBe('accepted');
+    expect(result.workspaceApplyResult).toMatchObject({ status: 'applied', commitIds: [] });
+    expect(readFileSync(join(targetRoot, 'review.txt'), 'utf8')).toBe('after\n');
+    expect(
+      f.coreDb.sqlite
+        .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id = ?')
+        .get('ws_00000000-0000-7000-8000-000000000001')
+    ).toMatchObject({ owner_user_id: 'usr_00000000-0000-7ed5-9b62-226e0a66887f' });
+  });
 
-  it.each(['bearer', 'session'] as const)(
-    'authenticates an administrator %s over HTTP and applies the foreign Workspace without manufacturing membership',
-    async (kind) => {
-      const f = await foreignFilesystemFixture();
-      const session = kind === 'session' ? await webSession(f) : null;
-      const userId = session?.userId ?? 'usr_00000000-0000-7000-8000-000000000001';
-      const issued = session
-        ? createOpenKitAccessTokenRecord(f.coreDb, {
-            ownerUserId: userId,
-            scope: 'server-admin',
-            workspaceIds: [],
-            expiresAt: '2099-01-01T00:00:00.000Z',
-          })
-        : f.issued;
-      const credentials = session?.credentials ?? { authorization: `Bearer ${issued.secret}` };
-      const ownership = workspaceOwnership(f);
-      expect(ownership.owner).toEqual({
-        owner_user_id: 'usr_00000000-0000-7ed5-9b62-226e0a66887f',
-      });
-      expect(ownership.members).toEqual([
-        expect.objectContaining({ user_id: 'usr_00000000-0000-7ed5-9b62-226e0a66887f' }),
-      ]);
-      const owner = vi.spyOn(workspaceReviewApplication, 'decideWorkspaceSyncReview');
-      const response = await f.http(
-        'sync.review-decide',
-        {
+  it('authenticates an administrator session over HTTP and applies the foreign Workspace without manufacturing membership', async () => {
+    const f = await foreignFilesystemFixture(true);
+    const session = await webSession(f);
+    const userId = session.userId;
+    const issued = createOpenKitAccessTokenRecord(f.coreDb, {
+      ownerUserId: userId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    const credentials = session.credentials;
+    const ownership = workspaceOwnership(f);
+    expect(ownership.owner).toEqual({
+      owner_user_id: 'usr_00000000-0000-7ed5-9b62-226e0a66887f',
+    });
+    expect(ownership.members).toEqual([
+      expect.objectContaining({ user_id: 'usr_00000000-0000-7ed5-9b62-226e0a66887f' }),
+    ]);
+    const owner = vi.spyOn(workspaceReviewApplication, 'decideWorkspaceSyncReview');
+    const response = await f.http(
+      'sync.review-decide',
+      {
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        reviewId: f.filesystemItem.review.id,
+        requestId: 'http-admin-apply',
+        decision: 'accepted',
+      },
+      credentials
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      review: {
+        id: f.filesystemItem.review.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        status: 'accepted',
+      },
+      workspaceApplyResult: {
+        reviewId: f.filesystemItem.review.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        status: 'applied',
+        commitIds: [],
+      },
+    });
+    expect(owner).toHaveBeenCalledOnce();
+    expect(owner.mock.calls[0]?.[0]).toMatchObject({
+      authorityActor: { kind: 'user', id: userId },
+      requestActor: { kind: 'session', userId, adminTokenId: issued.record.tokenId },
+    });
+    const after = f.observedFilesystem();
+    expect(after.targetBytes.toString()).toBe('after\n');
+    expect(after.plans).toHaveLength(1);
+    expect(after.results).toHaveLength(1);
+    expect(after.receipts).toEqual([
+      expect.objectContaining({
+        command: 'workspace_sync.review.decide',
+        requestId: 'http-admin-apply',
+        scope: {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           reviewId: f.filesystemItem.review.id,
-          requestId: 'http-admin-apply',
-          decision: 'accepted',
         },
-        credentials
-      );
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({
-        review: {
-          id: f.filesystemItem.review.id,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          status: 'accepted',
-        },
-        workspaceApplyResult: {
-          reviewId: f.filesystemItem.review.id,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          status: 'applied',
-          commitIds: [],
-        },
-      });
-      expect(owner).toHaveBeenCalledOnce();
-      expect(owner.mock.calls[0]?.[0]).toMatchObject({
-        authorityActor: { kind: 'user', id: userId },
-        requestActor:
-          kind === 'bearer'
-            ? { kind: 'token', userId, tokenId: issued.record.tokenId, tokenScope: 'server-admin' }
-            : { kind: 'session', userId, adminTokenId: issued.record.tokenId },
-      });
-      const after = f.observedFilesystem();
-      expect(after.targetBytes.toString()).toBe('after\n');
-      expect(after.plans).toHaveLength(1);
-      expect(after.results).toHaveLength(1);
-      expect(after.receipts).toEqual([
-        expect.objectContaining({
-          command: 'workspace_sync.review.decide',
-          requestId: 'http-admin-apply',
-          scope: {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            reviewId: f.filesystemItem.review.id,
-          },
-        }),
-      ]);
-      expect(workspaceOwnership(f)).toEqual(ownership);
-    }
-  );
+      }),
+    ]);
+    expect(workspaceOwnership(f)).toEqual(ownership);
+  });
 
   it.each([
+    'active administrator bearer',
     'non-member bearer',
     'session without its last administrator token',
     'revoked administrator bearer',
   ] as const)(
     'refuses a foreign Workspace apply over HTTP for a %s without changing protected state',
     async (condition) => {
-      const f = await foreignFilesystemFixture();
+      const f = await foreignFilesystemFixture(true);
       let credentials = { authorization: `Bearer ${f.issued.secret}` } as Record<string, string>;
-      if (condition !== 'revoked administrator bearer') {
+      if (
+        condition !== 'revoked administrator bearer' &&
+        condition !== 'active administrator bearer'
+      ) {
         const session = await webSession(f);
         const issued = createOpenKitAccessTokenRecord(f.coreDb, {
           ownerUserId: session.userId,
@@ -1119,7 +1103,7 @@ describe('Workspace synchronization native projections', () => {
           expect(authenticated.status).toBe(200);
           expect(await authenticated.json()).toMatchObject({ user: { id: session.userId } });
         }
-      } else {
+      } else if (condition === 'revoked administrator bearer') {
         revokeOpenKitAccessTokenRecord(f.coreDb, f.issued.record.tokenId);
       }
       const before = f.observedFilesystem();
@@ -1150,55 +1134,50 @@ describe('Workspace synchronization native projections', () => {
     }
   );
 
-  it.each(['bearer', 'session'] as const)(
-    're-evaluates administrator %s authority at the filesystem effect after HTTP admission',
-    async (kind) => {
-      const f = await foreignFilesystemFixture();
-      const session = kind === 'session' ? await webSession(f) : null;
-      const issued = session
-        ? createOpenKitAccessTokenRecord(f.coreDb, {
-            ownerUserId: session.userId,
-            scope: 'server-admin',
-            workspaceIds: [],
-            expiresAt: '2099-01-01T00:00:00.000Z',
-          })
-        : f.issued;
-      const credentials = session?.credentials ?? { authorization: `Bearer ${issued.secret}` };
-      const before = f.observedFilesystem();
-      const ownership = workspaceOwnership(f);
-      const client = getControlStoreWorkerClient();
-      const enter = client.enterWorkspaceMutation.bind(client);
-      const admission = vi
-        .spyOn(client, 'enterWorkspaceMutation')
-        .mockImplementation((dataRoot, workspaceId) => {
-          const release = enter(dataRoot, workspaceId);
-          expect(release).not.toBeNull();
-          revokeOpenKitAccessTokenRecord(f.coreDb, issued.record.tokenId);
-          return release;
-        });
-      const owner = vi.spyOn(workspaceReviewApplication, 'decideWorkspaceSyncReview');
-      const response = await f.http(
-        'sync.review-decide',
-        {
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          reviewId: f.filesystemItem.review.id,
-          requestId: 'effect-time-revocation',
-          decision: 'accepted',
-        },
-        credentials
-      );
-      expect(response.status).toBe(403);
-      expect(await response.json()).toMatchObject({ code: 'workspace_access_denied' });
-      expect(admission).toHaveBeenCalledExactlyOnceWith(
-        f.coreDb.dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'ordinary'
-      );
-      expect(owner).toHaveBeenCalledOnce();
-      expect(f.observedFilesystem()).toEqual(before);
-      expect(workspaceOwnership(f)).toEqual(ownership);
-    }
-  );
+  it('re-evaluates administrator session authority at the filesystem effect after HTTP admission', async () => {
+    const f = await foreignFilesystemFixture(true);
+    const session = await webSession(f);
+    const issued = createOpenKitAccessTokenRecord(f.coreDb, {
+      ownerUserId: session.userId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    const credentials = session.credentials;
+    const before = f.observedFilesystem();
+    const ownership = workspaceOwnership(f);
+    const client = getControlStoreWorkerClient();
+    const enter = client.enterWorkspaceMutation.bind(client);
+    const admission = vi
+      .spyOn(client, 'enterWorkspaceMutation')
+      .mockImplementation((dataRoot, workspaceId) => {
+        const release = enter(dataRoot, workspaceId);
+        expect(release).not.toBeNull();
+        revokeOpenKitAccessTokenRecord(f.coreDb, issued.record.tokenId);
+        return release;
+      });
+    const owner = vi.spyOn(workspaceReviewApplication, 'decideWorkspaceSyncReview');
+    const response = await f.http(
+      'sync.review-decide',
+      {
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        reviewId: f.filesystemItem.review.id,
+        requestId: 'effect-time-revocation',
+        decision: 'accepted',
+      },
+      credentials
+    );
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: 'workspace_access_denied' });
+    expect(admission).toHaveBeenCalledExactlyOnceWith(
+      f.coreDb.dataRoot,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'ordinary'
+    );
+    expect(owner).toHaveBeenCalledOnce();
+    expect(f.observedFilesystem()).toEqual(before);
+    expect(workspaceOwnership(f)).toEqual(ownership);
+  });
 
   it('refuses a non-accepted review decision when its credential is revoked during the scoped SQL hold', async () => {
     const f = await fixture();
@@ -1244,11 +1223,11 @@ describe('Workspace synchronization native projections', () => {
       ]);
       expect(delivered).toBe(false);
       expect(f.observed()).toEqual(before);
-      revokeOpenKitAccessTokenRecord(f.coreDb, f.issued.record.tokenId);
+      deleteTestAuthSession(f.coreDb, f.human.actor.sessionId);
       resume();
       const refused = await response;
-      expect(refused.status).toBe(403);
-      expect(await refused.json()).toMatchObject({ code: 'workspace_access_denied' });
+      expect(refused.status).toBe(401);
+      expect(await refused.json()).toMatchObject({ code: 'core.auth.unauthenticated' });
       expect(f.observed()).toEqual(before);
       expect(workspaceOwnership(f)).toEqual(ownership);
     } finally {
@@ -1297,11 +1276,11 @@ describe('Workspace synchronization native projections', () => {
       await entered.promise;
       expect(delivered).toBe(false);
       expect(f.observed()).toEqual(before);
-      revokeOpenKitAccessTokenRecord(f.coreDb, f.issued.record.tokenId);
+      deleteTestAuthSession(f.coreDb, f.human.actor.sessionId);
       resume();
       const refused = await response;
-      expect(refused.status).toBe(403);
-      expect(await refused.json()).toMatchObject({ code: 'workspace_access_denied' });
+      expect(refused.status).toBe(401);
+      expect(await refused.json()).toMatchObject({ code: 'core.auth.unauthenticated' });
       expect(f.observed()).toEqual(before);
       expect(workspaceOwnership(f)).toEqual(ownership);
     } finally {
@@ -1311,7 +1290,7 @@ describe('Workspace synchronization native projections', () => {
     }
   });
 
-  it('reaches all fifteen owner outcomes through HTTP, Core Client, CLI and remote MCP with exact replay', async () => {
+  it('replays fifteen HTTP outcomes through the typed client and protects human decisions on CLI and MCP', async () => {
     const f = await fixture();
     const { operationCatalog } = await import(
       new URL('../../../../skills/openkit-operations.mjs', import.meta.url).href
@@ -1348,17 +1327,24 @@ describe('Workspace synchronization native projections', () => {
       const expected = await response.json();
       expect(expected, id).toMatchObject(ownedResponses[id]);
       const after = f.observed();
-      const method = f.client.operations[id as keyof typeof SYNC_OPERATION_DEFINITIONS] as (
+      const decision = id === 'sync.review-decide' || id === 'sync.recovery-decide';
+      const selected = decision ? f.humanClient : f.client;
+      const method = selected.operations[id as keyof typeof SYNC_OPERATION_DEFINITIONS] as (
         input: unknown
       ) => Promise<unknown>;
       expect(await method(input), id).toEqual(expected);
       const entry = operationCatalog.find((entry: { id: string }) => entry.id === id);
       expect(entry).toBeDefined();
       expect(() => entry.inputSchema.parse({ ...input, unknownField: true })).toThrow();
-      expect(await entry.handler({ client: f.client }, entry.inputSchema.parse(input)), id).toEqual(
-        expected
-      );
-      expect(await f.mcp(id, input), id).toEqual({ isError: false, value: expected });
+      const cli = entry.handler({ client: f.client }, entry.inputSchema.parse(input));
+      if (decision) {
+        const denial = { status: 403, code: 'workspace_access_denied' };
+        await expect(cli).rejects.toMatchObject(denial);
+        expect(await f.mcp(id, input)).toMatchObject({ isError: true, value: denial });
+      } else {
+        expect(await cli, id).toEqual(expected);
+        expect(await f.mcp(id, input), id).toEqual({ isError: false, value: expected });
+      }
       expect(f.observed(), id).toEqual(after);
     }
     expect(f.observed().review?.review.status).toBe('rejected');
@@ -1447,7 +1433,7 @@ describe('Workspace synchronization native projections', () => {
       expect(f.observed()).toEqual(before);
       expect(await f.mcp(id, conflictingInput)).toMatchObject({
         isError: true,
-        value: { code: 'idempotency_key_conflict' },
+        value: { code: 'workspace_access_denied', status: 403 },
       });
       expect(f.observed()).toEqual(before);
     }
@@ -1477,7 +1463,9 @@ describe('Workspace synchronization native projections', () => {
     if (condition === 'revoked') {
       revokeOpenKitAccessTokenRecord(f.coreDb, f.issued.record.tokenId);
       const before = f.observed();
-      expect((await f.http(id, input)).status).toBe(401);
+      expect((await f.http(id, input, { authorization: `Bearer ${f.issued.secret}` })).status).toBe(
+        401
+      );
       const revokedMcp = await f.app.request('/mcp', {
         method: 'POST',
         headers: {
@@ -1520,19 +1508,21 @@ describe('Workspace synchronization native projections', () => {
       condition === 'closed readiness' ? 503 : condition === 'deletion fence' ? 409 : 403
     );
     expect(await response.json()).toMatchObject(refusal);
-    expect(await f.mcp(id, input)).toMatchObject({ isError: true, value: refusal });
+    expect(await f.mcp(id, input)).toMatchObject({
+      isError: true,
+      value:
+        condition === 'deletion fence' ? { code: 'workspace_access_denied', status: 403 } : refusal,
+    });
     expect(f.observed()).toEqual(before);
   });
 });
 
 it.each([
   ['sync.review-decide', 'HTTP'],
-  ['sync.review-decide', 'MCP'],
   ['sync.recovery-decide', 'HTTP'],
-  ['sync.recovery-decide', 'MCP'],
 ] as const)(
   'preserves classified native terminal %s refusal through %s without changes',
-  async (id, projection) => {
+  async (id, _projection) => {
     const f = await fixture();
     const selectors =
       id === 'sync.review-decide'
@@ -1552,7 +1542,7 @@ it.each([
       decision: id === 'sync.review-decide' ? 'accepted' : 'abandon',
       requestId: crypto.randomUUID(),
     };
-    const result = projection === 'HTTP' ? await f.http(id, input) : await f.mcp(id, input);
+    const result = await f.http(id, input);
     expect(f.observed()).toEqual(before);
     const code =
       id === 'sync.review-decide'
@@ -1562,23 +1552,17 @@ it.each([
       id === 'sync.review-decide'
         ? `Workspace synchronization review is already resolved: ${f.item.review.id}`
         : 'Workspace reconciliation record is already terminal: wrr_projection';
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else {
-      expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
-    }
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
 it.each([
   ['sync.review-decide', 'HTTP'],
-  ['sync.review-decide', 'MCP'],
   ['sync.recovery-decide', 'HTTP'],
-  ['sync.recovery-decide', 'MCP'],
 ] as const)(
   'preserves classified native unavailable %s refusal through %s without changes',
-  async (id, projection) => {
+  async (id, _projection) => {
     const f = await fixture();
     if (id === 'sync.recovery-decide')
       f.db.sqlite
@@ -1592,7 +1576,7 @@ it.each([
         ? { reviewId: f.item.review.id, decision: 'accepted' }
         : { reconciliationRecordId: 'wrr_projection', decision: 'resume_collection' }),
     };
-    const result = projection === 'HTTP' ? await f.http(id, input) : await f.mcp(id, input);
+    const result = await f.http(id, input);
     expect(f.observed()).toEqual(before);
     const code =
       id === 'sync.review-decide'
@@ -1602,18 +1586,14 @@ it.each([
       id === 'sync.review-decide'
         ? 'Git review application is unavailable; publish through the selected vendor MCP.'
         : 'Workspace recovery collection has no durable output manifest: wrr_projection';
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else {
-      expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
-    }
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
-it.each(['HTTP', 'MCP'] as const)(
+it.each(['HTTP'] as const)(
   'preserves classified native retained review integrity refusal through %s without changes',
-  async (projection) => {
+  async (_projection) => {
     const f = await fixture();
     const patchPayload = { ...f.item.patchPayload!, text: 'tampered retained patch' };
     f.db.sqlite
@@ -1641,25 +1621,18 @@ it.each(['HTTP', 'MCP'] as const)(
       decision: 'rejected',
       requestId: crypto.randomUUID(),
     };
-    const result =
-      projection === 'HTTP'
-        ? await f.http('sync.review-decide', input)
-        : await f.mcp('sync.review-decide', input);
+    const result = await f.http('sync.review-decide', input);
     expect(observed()).toEqual(before);
     const code = 'workspace_sync_review_failed';
     const message = 'The record could not be processed.';
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else {
-      expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
-    }
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
-it.each(['HTTP', 'MCP'] as const)(
+it.each(['HTTP'] as const)(
   'preserves classified native filesystem identity refusal through %s and its existing preparation plan',
-  async (projection) => {
+  async (_projection) => {
     const f = await foreignFilesystemFixture();
     const heldRoot = `${f.targetRoot}.held`;
     renameSync(f.targetRoot, heldRoot);
@@ -1674,10 +1647,7 @@ it.each(['HTTP', 'MCP'] as const)(
       decision: 'accepted',
       requestId: crypto.randomUUID(),
     };
-    const result =
-      projection === 'HTTP'
-        ? await f.http('sync.review-decide', input)
-        : await f.mcp('sync.review-decide', input);
+    const result = await f.http('sync.review-decide', input);
     const { plans, ...after } = f.observedFilesystem();
     expect(after).toEqual(before);
     expect(plans).toHaveLength(1);
@@ -1687,18 +1657,14 @@ it.each(['HTTP', 'MCP'] as const)(
     });
     const code = 'workspace_sync_review_failed';
     const message = 'Filesystem workspace root identity changed after review staging.';
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else {
-      expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
-    }
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
-it.each(['HTTP', 'MCP'] as const)(
+it.each(['HTTP'] as const)(
   'keeps an unknown native Sync failure unclassified through %s without changes',
-  async (projection) => {
+  async (_projection) => {
     const f = await fixture();
     const sentinel = new Error('private native Sync sentinel');
     const owner = vi
@@ -1716,37 +1682,21 @@ it.each(['HTTP', 'MCP'] as const)(
       decision: 'rejected',
       requestId: crypto.randomUUID(),
     };
-    const result =
-      projection === 'HTTP'
-        ? await f.http('sync.review-decide', input)
-        : await f.mcp('sync.review-decide', input);
+    const result = await f.http('sync.review-decide', input);
     expect(f.observed()).toEqual(before);
     expect(owner).toHaveBeenCalledTimes(1);
-    if (result instanceof Response) {
-      expect(errors).toEqual([sentinel]);
-      expect(result.status).toBe(500);
-      expect(await result.text()).toBe('Internal Server Error');
-    } else {
-      expect(errors).toEqual([]);
-      expect(result).toEqual({
-        isError: true,
-        value: {
-          code: 'operation_failed',
-          message: 'Operation failed. Inspect the owner outcome before retrying.',
-        },
-      });
-    }
+    expect(errors).toEqual([sentinel]);
+    expect(result.status).toBe(500);
+    expect(await result.text()).toBe('Internal Server Error');
   }
 );
 
 it.each([
   ['staging payload', 'HTTP'],
-  ['staging payload', 'MCP'],
   ['apply plan', 'HTTP'],
-  ['apply plan', 'MCP'],
 ] as const)(
   'preserves classified native %s refusal through %s without changes',
-  async (subject, projection) => {
+  async (subject, _projection) => {
     const f = await foreignFilesystemFixture();
     const input = {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -1787,31 +1737,24 @@ it.each([
         .all(),
     });
     const before = observed();
-    const result =
-      projection === 'HTTP'
-        ? await f.http('sync.review-decide', input)
-        : await f.mcp('sync.review-decide', input);
+    const result = await f.http('sync.review-decide', input);
     expect(observed()).toEqual(before);
     const code = 'workspace_sync_review_failed';
     const message =
       subject === 'staging payload'
         ? 'The record could not be processed.'
         : `Workspace apply plan replay conflict: wap_${input.reviewId}`;
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
 it.each([
   ['symlink', 'HTTP'],
-  ['symlink', 'MCP'],
   ['file', 'HTTP'],
-  ['file', 'MCP'],
 ] as const)(
   'preserves the live rollback-root %s guard reason through %s without effects',
-  async (kind, projection) => {
+  async (kind, _projection) => {
     const f = await foreignFilesystemFixture();
     const rollbackName =
       '.openkit-workspace-rollback-' +
@@ -1832,10 +1775,7 @@ it.each([
       decision: 'accepted',
       requestId: crypto.randomUUID(),
     };
-    const result =
-      projection === 'HTTP'
-        ? await f.http('sync.review-decide', input)
-        : await f.mcp('sync.review-decide', input);
+    const result = await f.http('sync.review-decide', input);
     const after = f.observedFilesystem();
     expect(after.review).toEqual(before.review);
     expect(after.review?.review.status).toBe('pending');
@@ -1845,16 +1785,14 @@ it.each([
     expect(readFileSync(outside, 'utf8')).toBe('private external bytes');
     const code = 'workspace_sync_review_failed';
     const message = 'Unsafe filesystem rollback root.';
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
-it.each(['HTTP', 'MCP'] as const)(
+it.each(['HTTP'] as const)(
   'redacts malformed current manifest decoding through %s without changes',
-  async (projection) => {
+  async (_projection) => {
     const f = await fixture();
     const workspaceId = f.db.workspaceId;
     const writer = getControlStoreWorkerClient();
@@ -1881,10 +1819,7 @@ it.each(['HTTP', 'MCP'] as const)(
       decision: 'resume_collection',
       requestId: 'malformed-current-manifest',
     };
-    const result =
-      projection === 'HTTP'
-        ? await f.http('sync.recovery-decide', input)
-        : await f.mcp('sync.recovery-decide', input);
+    const result = await f.http('sync.recovery-decide', input);
     expect(observed()).toEqual(before);
     expect(decision).toHaveBeenCalledTimes(1);
     expect(decision).toHaveBeenCalledWith(
@@ -1896,12 +1831,8 @@ it.each(['HTTP', 'MCP'] as const)(
     );
     const code = 'workspace_recovery_decision_failed';
     const message = 'The record could not be processed.';
-    if (result instanceof Response) {
-      expect(result.status).toBe(404);
-      expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
-    } else {
-      expect(result).toEqual({ isError: true, value: { code, message, status: 404 } });
-    }
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ protocolVersion: PROTOCOL_VERSION, code, message });
   }
 );
 
@@ -1927,11 +1858,7 @@ it.each(['stage_verified', 'quarantine'] as const)(
       });
       expect(await f.mcp('sync.recovery-decide', input)).toMatchObject({
         isError: true,
-        value: {
-          code: 'workspace_recovery_decision_failed',
-          status: 409,
-          message: expect.stringMatching(/resume_collection.*abandon/),
-        },
+        value: { code: 'workspace_access_denied', status: 403 },
       });
       expect(f.observed()).toEqual(before);
       expect(f.db.sqlite.prepare('SELECT * FROM backend_workspace_handles').all()).toEqual(

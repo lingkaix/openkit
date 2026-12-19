@@ -360,6 +360,7 @@ it('refuses a public definition mutation when its real bearer is revoked after p
     kind: 'public',
     actor,
     actorRef: { kind: 'user', id: f.userId },
+    authentication: { credentialKind: 'token', credentialId: issued.tokenId },
     scope: { kind: 'workspace', workspaceId: workspace.id },
     resolvedLineage: { workspaceId: workspace.id, ownerUserId: f.userId },
     recheckAdmission: async () => {

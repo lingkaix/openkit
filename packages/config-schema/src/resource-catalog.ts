@@ -30,7 +30,7 @@ export const ResourceDigestSchema = z.string().regex(SHA256_DIGEST);
 export const CatalogProducerSchema = z
   .object({
     id: z.string().min(1),
-    kind: z.enum(['user', 'agent', 'system']),
+    kind: z.enum(['user', 'agent', 'system', 'integration']),
   })
   .strict();
 

@@ -12,7 +12,7 @@ import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';
 
 describe('Vault administration Audit attribution', () => {
   for (const kind of ['local', 'session', 'token'] as const) {
-    it(`keeps the same human actor in the original ${kind} Audit event`, async () => {
+    it(`records the exact ${kind} actor and credential in the original Vault Audit`, async () => {
       const root = mkdtempSync(join(tmpdir(), 'openkit-vault-attribution-'));
       const db = openCoreDb(root);
       try {
@@ -24,21 +24,25 @@ describe('Vault administration Audit attribution', () => {
             ? { tokenId: allocateEntityId('tok'), tokenScope: 'server-admin' as const }
             : {}),
         };
+        const action = kind === 'token' ? 'vault.set_provider_api_key' : 'vault.lock';
         const auditEventId = allocateEntityId('aud');
         await recordVaultAdminAuditEvent({
           coreDb: db,
           actor,
           auditEventId,
-          action: 'vault.lock',
+          action,
           outcome: 'succeeded',
-          summary: 'Vault lock succeeded.',
+          summary: 'Vault administration succeeded.',
           backendKind: 'encrypted-file',
         });
         expect(listServerAuditEvents(db)).toEqual([
           expect.objectContaining({
             id: auditEventId,
-            action: 'vault.lock',
-            actor: { kind: 'user', id: actor.userId },
+            action,
+            actor:
+              kind === 'token'
+                ? { kind: 'integration', id: actor.tokenId, responsibleUserId: actor.userId }
+                : { kind: 'user', id: actor.userId },
             authentication: { credentialKind: kind, credentialId: actor.tokenId ?? null },
             kernelEvidence: { kind: 'vault.admin', backendKind: 'encrypted-file' },
           }),

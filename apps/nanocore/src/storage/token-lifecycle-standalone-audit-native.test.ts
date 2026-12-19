@@ -119,11 +119,9 @@ async function fixture(stage: (typeof stages)[number], refuseAuditSql = false) {
   const context: AdmittedOperationContext = {
     kind: 'public',
     actor: {
-      kind: 'token',
+      kind: 'session',
       userId,
-      tokenId: owner.record.tokenId,
-      tokenScope: 'server-admin',
-      tokenWorkspaceIds: [],
+      adminTokenId: owner.record.tokenId,
     },
     actorRef: { kind: 'user', id: userId },
     scope: { kind: 'server' },

@@ -11,6 +11,8 @@ import type { ControlLocalIdentity } from './local-identity-codecs.js';
  * Request actor used by the NanoCore auth facade.
  */
 export interface Actor {
+  /** Trusted per-invocation self projection, never a Token attribute or caller input. */
+  readonly selfMemoryAccess?: 'read' | 'create';
   /** Stable user id for request ownership. */
   userId: string;
   /** Actor source kind. */

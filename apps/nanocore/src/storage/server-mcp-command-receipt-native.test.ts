@@ -5,10 +5,7 @@ import { join } from 'node:path';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import type { OperationId } from '@openkit/app-api-schemas';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import {
-  createOpenKitAccessTokenRecord,
-  revokeOpenKitAccessTokenRecord,
-} from '../auth/access-token-store.js';
+import { revokeOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { loadResourceCatalog, loadWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { commandRequestKey, FsStore } from '../lib/store.js';
@@ -17,7 +14,7 @@ import { OperationError } from '../operation-error.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
@@ -227,7 +224,7 @@ const refusal = (error: unknown, code = 'recovery_required', status = 409) => {
   expect(error).toMatchObject({ code, status });
 };
 
-async function fixture(command: Command) {
+async function fixture(command: Command, receiptTime?: number) {
   release();
   fault.queryOnly = false;
   fault.workers.length = 0;
@@ -236,19 +233,13 @@ async function fixture(command: Command) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'mcp-command-receipts-'));
   let coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
-  const admin = createOpenKitAccessTokenRecord(coreDb, {
-    ownerUserId: userId,
-    scope: 'server-admin',
-    workspaceIds: [],
-    expiresAt: '2999-01-01T00:00:00.000Z',
-  });
-  const actor = {
-    kind: 'token' as const,
-    userId,
-    tokenScope: 'server-admin' as const,
-    tokenId: admin.tokenId,
-  };
+  const { token: admin, actor } = await createTestOperationsAdministrator(coreDb);
+  const userId = actor.userId;
+  // Bootstrap checks expiry on the worker's real clock. Age only the original receipts.
+  if (receiptTime !== undefined) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(receiptTime);
+  }
   // A separate setup-owned handle is used only for genuine later revocation faults.
   let authorityDb = openCoreDb(dataRoot);
   let store = new FsStore({ dataRoot });
@@ -397,6 +388,7 @@ async function fixture(command: Command) {
   return {
     dataRoot,
     userId,
+    admin,
     workspaceId: workspace.id,
     command,
     input,
@@ -483,7 +475,11 @@ function audit(f: Fixture, count = 2) {
       vault_grant_id: null,
     });
     expect(event.workspace_id).toBe(f.physical === 'workspace' ? f.workspaceId : null);
-    expect(JSON.parse(event.actor_json)).toEqual({ kind: 'user', id: f.userId });
+    expect(JSON.parse(event.actor_json)).toEqual({
+      kind: 'integration',
+      id: f.admin.tokenId,
+      responsibleUserId: f.userId,
+    });
   }
   if (count === 2)
     expect(events.find((event) => event.outcome === 'succeeded')?.resource).toBe(
@@ -554,9 +550,7 @@ function success(f: Fixture, result: unknown) {
 }
 function clocks() {
   const now = Date.now();
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(now - 8 * DAY);
-  return { lookup: now - 2 * DAY, after: now };
+  return { seed: now - 8 * DAY, lookup: now - 2 * DAY, after: now };
 }
 async function lateBoundary(f: Fixture) {
   if (f.physical === 'core') {
@@ -596,7 +590,7 @@ it.each(commands)(
   'preserves original %s separate committed receipt after a genuine late DELETE failure',
   async (command) => {
     const time = clocks(),
-      f = await fixture(command);
+      f = await fixture(command, time.seed);
     vi.setSystemTime(time.lookup);
     const peerId = f.physical === 'core' ? f.corePeerRequest : f.workspacePeerRequest;
     const peer = f.rows(f.targetDb(), peerId);
@@ -632,7 +626,7 @@ it.each([coreCommands[0], workspaceCommand] as const)(
   'samples original %s maintenance clock after its authentic completion boundary',
   async (command) => {
     const time = clocks(),
-      f = await fixture(command);
+      f = await fixture(command, time.seed);
     vi.setSystemTime(time.lookup);
     const peerId = f.physical === 'core' ? f.corePeerRequest : f.workspacePeerRequest;
     expect(f.rows(f.targetDb(), peerId)).toHaveLength(1);
@@ -800,7 +794,7 @@ it.each([coreCommands[0], workspaceCommand] as const)(
   'natively prunes %s only in its exact physical receipt database',
   async (command) => {
     const time = clocks(),
-      f = await fixture(command);
+      f = await fixture(command, time.seed);
     vi.setSystemTime(time.lookup);
     const peerId = f.physical === 'core' ? f.corePeerRequest : f.workspacePeerRequest;
     const otherDb = f.physical === 'core' ? f.workspaceDb : f.coreDb,
@@ -832,12 +826,13 @@ it('preserves an Original public shared-disable identity beyond the structured A
   const dataRoot = mkdtempSync(join(tmpdir(), 'shared-mcp-large-identity-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
+  const { token: admin, actor } = await createTestOperationsAdministrator(coreDb);
+  const userId = actor.userId;
   let store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Shared disable identity');
   const thread = await store.createThread(workspace.id, 'Unrelated protected Thread');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
-  let app = createAppWithLocalIdentity({ coreDb, dataRoot, store });
+  let app = createAppWithLocalIdentity({ coreDb, dataRoot, store, mode: 'server' });
   let db = openWorkspaceDb(dataRoot, workspace.id);
   onTestFinished(async () => {
     await shutdownControlStoreWorkerClient();
@@ -864,7 +859,11 @@ it('preserves an Original public shared-disable identity beyond the structured A
   const call = () =>
     app.request(`/api/app/operations/${command}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+      headers: {
+        authorization: `Bearer ${admin.secret}`,
+        'content-type': 'application/json',
+        'x-openkit-request-id': requestId,
+      },
       body,
     });
   const response = await call();
@@ -922,7 +921,7 @@ it('preserves an Original public shared-disable identity beyond the structured A
   db.sqlite.close();
   db = openWorkspaceDb(dataRoot, workspace.id);
   store = new FsStore({ dataRoot });
-  app = createAppWithLocalIdentity({ coreDb, dataRoot, store });
+  app = createAppWithLocalIdentity({ coreDb, dataRoot, store, mode: 'server' });
   expect(digest(audits())).toBe(auditDigest);
   expect(digest(receipt())).toBe(receiptDigest);
   expect(

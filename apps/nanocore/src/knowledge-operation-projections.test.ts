@@ -31,6 +31,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { createKnowledgeAnswerApp } from './test-support/knowledge-agent.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 
@@ -101,7 +102,7 @@ async function fixture(member = true, citedAnswer = false) {
 }
 
 /** Re-reads the admitted Workspace SQL head; Git refs do not select this publication. */
-function notebook(f: ReturnType<typeof fixture>) {
+function notebook(f: Awaited<ReturnType<typeof fixture>>) {
   return readTestWorkspaceNotebookSelection(f.dataRoot, DEMO_WORKSPACE_ID).notebook;
 }
 
@@ -132,17 +133,28 @@ const entryIds = [
 const acceptedIds = [...governedIds, ...entryIds].sort();
 
 /** Executes the three real public projections without an HTTP stand-in. */
-async function projections(f: ReturnType<typeof fixture>, token?: string) {
+async function projections(
+  f: Awaited<ReturnType<typeof fixture>>,
+  token?: string,
+  human?: Awaited<ReturnType<typeof signInTestUser>>
+) {
   const headers = {
     'content-type': 'application/json',
-    ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...(human ? human.headers : token ? { authorization: `Bearer ${token}` } : {}),
   };
-  const app = token
-    ? createKnowledgeAnswerApp(
-        { mode: 'server', coreDb: f.coreDb, dataRoot: f.dataRoot, store: f.store },
-        f.answerPlans
-      ).app
-    : f.app;
+  const app =
+    human || token
+      ? createKnowledgeAnswerApp(
+          {
+            mode: 'server',
+            auth: human?.auth,
+            coreDb: f.coreDb,
+            dataRoot: f.dataRoot,
+            store: f.store,
+          },
+          f.answerPlans
+        ).app
+      : f.app;
   const client = createCoreClient({
     baseUrl: 'http://127.0.0.1',
     headers,
@@ -348,7 +360,14 @@ describe('Knowledge operation definition cutover', () => {
       'apps/nanocore/src/openapi.ts',
       'apps/nanocore/src/auth/operation-access.ts',
     ]) {
-      const source = readFileSync(new URL(path, root), 'utf8');
+      let source = readFileSync(new URL(path, root), 'utf8');
+      if (path === 'apps/nanocore/src/auth/operation-access.ts')
+        source = source.replace(/const decisions = definitions\([\s\S]*?\);/, (block) =>
+          block.replace(
+            /'(?:knowledge\.schema\.apply|knowledge\.proposal\.decide|knowledge\.proposal\.reverse|knowledge\.notebook\.delete)'/g,
+            ''
+          )
+        );
       for (const id of ids)
         expect(source, `${path}: ${id}`).not.toMatch(
           new RegExp(`['"\x60]${id.replaceAll('.', '\\.')}['"\x60]`)
@@ -393,6 +412,13 @@ describe('Knowledge operation definition cutover', () => {
               }).secret
             : undefined;
         const projectors = await projections(f, token);
+        const human = token
+          ? await projections(
+              f,
+              undefined,
+              await signInTestUser(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001')
+            )
+          : undefined;
         const selector = { workspaceId: 'ws_00000000-0000-7000-8000-000000000001' };
         const compared = new Set<string>();
         async function compare<K extends schemas.ProductOperationId>(
@@ -401,7 +427,31 @@ describe('Knowledge operation definition cutover', () => {
         ): Promise<schemas.OperationOutput<K>> {
           let expected: unknown;
           let first: unknown;
-          for (const project of Object.values(projectors)) {
+          const personal = [
+            'knowledge.proposal.decide',
+            'knowledge.proposal.reverse',
+            'knowledge.notebook.delete',
+          ].includes(id);
+          const userOnly = [
+            'knowledge.proposal.draft',
+            'knowledge.notebook.create',
+            'knowledge.notebook.update',
+            'knowledge.notebook.restore',
+            'knowledge.source.register',
+            'knowledge.retrieval',
+            'knowledge.context.prepare',
+            'knowledge.answer',
+          ].includes(id);
+          if (human && personal)
+            await expect(projectors.cli(id, { ...selector, ...input })).rejects.toMatchObject({
+              code: 'workspace_access_denied',
+              status: 403,
+            });
+          const paths =
+            human && (personal || userOnly)
+              ? [human.http, human.client]
+              : Object.values(projectors);
+          for (const project of paths) {
             const result = await project(id, { ...selector, ...input });
             first ??= result;
             const view = observationView(result);
@@ -734,9 +784,15 @@ describe('Knowledge operation definition cutover', () => {
           workspaceIds: [],
           expiresAt: '2099-01-01T00:00:00.000Z',
         });
-        const projectors = [member, await projections(f, administrator.secret)][
-          credential === 'a member' ? 0 : 1
-        ]!;
+        const asAdmin = credential !== 'a member';
+        const human = asAdmin
+          ? await projections(
+              f,
+              undefined,
+              await signInTestUser(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001')
+            )
+          : undefined;
+        const projectors = asAdmin ? await projections(f, administrator.secret) : member;
         let sourceFailure: unknown;
         for (const project of Object.values(projectors)) {
           try {
@@ -757,6 +813,16 @@ describe('Knowledge operation definition cutover', () => {
             sourceFailure ??= view;
             expect(view).toEqual(sourceFailure);
           }
+          if (human && project === projectors.cli) {
+            await expect(
+              project('knowledge.retrieval', {
+                workspaceId: DEMO_WORKSPACE_ID,
+                query: 'audience budget baseline',
+              })
+            ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+            continue;
+          }
+          const query = human ? (project === projectors.http ? human.http : human.client) : project;
           for (const id of [
             'knowledge.retrieval',
             'knowledge.context.prepare',
@@ -768,7 +834,7 @@ describe('Knowledge operation definition cutover', () => {
                 .flatMap((thread) => f.store.listThreadTurns(DEMO_WORKSPACE_ID, thread.id))
                 .map((turn) => turn.id)
             );
-            const result = await project(id, {
+            const result = await query(id, {
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               query: 'audience budget baseline',
               ...(id === 'knowledge.retrieval'

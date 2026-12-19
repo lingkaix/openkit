@@ -12,8 +12,8 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { loadWorkspaceResourceCatalog } from './resource-catalog.js';
 
@@ -22,13 +22,14 @@ describe('Catalog mutation Audit', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'catalog-mutation-audit-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
-    const userId = ensureLocalUser(coreDb);
+    const { token: operator, actor } = await createTestOperationsAdministrator(coreDb);
+    const userId = actor.userId;
     const store = new FsStore({ dataRoot });
     const workspace = await store.createWorkspace('Audit');
     recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
     const workspaceDb = openWorkspaceDb(dataRoot, workspace.id);
     applyScopedMigrations(workspaceDb);
-    const app = createApp({ coreDb, dataRoot, store, mode: 'local' });
+    const app = createApp({ coreDb, dataRoot, store, mode: 'server' });
     const requests = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const call = (id: OperationId, input: unknown) =>
       app.request(
@@ -37,7 +38,10 @@ describe('Catalog mutation Audit', () => {
           {},
           {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${operator.secret}`,
+            },
             body: JSON.stringify(input),
           }
         )
@@ -138,8 +142,8 @@ describe('Catalog mutation Audit', () => {
       ];
       for (const [index, action] of actions.entries()) {
         expect(events.find((event) => event.action === action)).toMatchObject({
-          actor: { kind: 'user', id: userId },
-          authentication: { credentialKind: 'local', credentialId: null },
+          actor: { kind: 'integration', id: operator.tokenId, responsibleUserId: userId },
+          authentication: { credentialKind: 'token', credentialId: operator.tokenId },
           requestId: requests[index],
           resource: resources[index],
           resourceRevision: index + 1,

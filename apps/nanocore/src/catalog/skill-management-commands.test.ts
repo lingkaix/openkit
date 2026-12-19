@@ -17,8 +17,8 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -55,7 +55,8 @@ async function fixture() {
     if (coreDb.sqlite.open) coreDb.sqlite.close();
   });
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
+  const { token: operator, actor } = await createTestOperationsAdministrator(coreDb);
+  const userId = actor.userId;
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Skill management');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
@@ -84,7 +85,7 @@ async function fixture() {
     activate: false,
     tree: tree('Version B'),
   });
-  const app = createApp({ coreDb, dataRoot, store });
+  const app = createApp({ coreDb, dataRoot, store, mode: 'server' });
   const call = (
     operation: Parameters<typeof operationRequest>[0],
     input: Record<string, unknown>
@@ -93,12 +94,16 @@ async function fixture() {
       ...operationRequest(
         operation,
         {},
-        { body: JSON.stringify({ workspaceId: workspace.id, ...input }) }
+        {
+          headers: { authorization: `Bearer ${operator.secret}` },
+          body: JSON.stringify({ workspaceId: workspace.id, ...input }),
+        }
       )
     );
   return {
     dataRoot,
     userId,
+    operator,
     coreDb,
     store,
     workspace,
@@ -148,7 +153,11 @@ describe('native Skill management command evidence', () => {
     expect(winning).toMatchObject({ digest: f.first, pinAuditRef: winner.id });
     expect(winner.id).not.toBe(firstAudit.id);
     expect(winner.requestId).toBe(repeated.requestId);
-    expect(JSON.parse(winner.actor)).toEqual({ kind: 'user', id: f.userId });
+    expect(JSON.parse(winner.actor)).toEqual({
+      kind: 'integration',
+      id: f.operator.tokenId,
+      responsibleUserId: f.userId,
+    });
     const read = await f.call('catalog.read', {});
     expect(read.status, await read.clone().text()).toBe(200);
     expect((await read.json()).skills[0]).toMatchObject({
@@ -409,8 +418,9 @@ describe('native Skill management command evidence', () => {
         events.some(
           (event) =>
             event.outcome === 'succeeded' &&
-            event.actor?.kind === 'user' &&
-            event.actor.id === f.userId &&
+            event.actor?.kind === 'integration' &&
+            event.actor.id === f.operator.tokenId &&
+            event.actor.responsibleUserId === f.userId &&
             event.resourceRevision === 3
         )
       ).toBe(true);

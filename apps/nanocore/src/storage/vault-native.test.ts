@@ -47,6 +47,7 @@ import {
   resolveSessionCompatibilityKey,
 } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { deleteTestAuthSession } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant, getVaultGrant } from '../vault/vault-grants.js';
 import {
@@ -1534,10 +1535,9 @@ it.each([
       expiresAt: '2999-01-01T00:00:00Z',
     });
     const actor = {
-      kind: 'token',
+      kind: 'session',
       userId,
-      tokenId: token.tokenId,
-      tokenScope: 'server-admin',
+      adminTokenId: token.tokenId,
     } as const;
     const store = new FsStore({ dataRoot: f.db.dataRoot });
     const workspace = await store.createWorkspace('Late issuer withdrawal');
@@ -1853,16 +1853,27 @@ async function nativeLoginFixture() {
   const { openUserDb, openWorkspaceDb } = await import('./db.js');
   const { applyScopedMigrations } = await import('./migrate.js');
   const localUserId = ensureLocalUser(f.db);
-  const { user } = await createBetterAuth(f.db, {
+  const auth = createBetterAuth(f.db, {
     openKitConfig: { auth: { signup: { enabled: true } } },
     env: {},
-  }).api.signUpEmail({
+  });
+  const {
+    response: { user },
+    headers,
+  } = await auth.api.signUpEmail({
+    returnHeaders: true,
     body: {
       name: 'Native Login owner',
       email: `${randomUUID()}@example.invalid`,
       password: randomUUID(),
     },
   });
+  const cookie = headers
+    .getSetCookie()
+    .map((value) => value.split(';')[0])
+    .join('; ');
+  const signedIn = await auth.api.getSession({ headers: new Headers({ cookie }) });
+  if (signedIn?.user.id !== user.id) throw new Error('Login owner session is unavailable.');
   const actor: Actor = { kind: 'session', userId: user.id };
   const input = {
     ...createInput(),
@@ -1922,6 +1933,7 @@ async function nativeLoginFixture() {
   return {
     ...f,
     fixtureSql: userFixtureSql(f.db, user.id),
+    sessionId: signedIn.session.id,
     actor,
     localUserId,
     login,
@@ -2105,7 +2117,7 @@ describe('Login metadata native acknowledgement and currentness', () => {
 
   it.each([
     'requester-disabled',
-    'token-revoked',
+    'session-ended',
     'owner-changed',
     'version-changed',
     'reference-revoked',
@@ -2114,25 +2126,15 @@ describe('Login metadata native acknowledgement and currentness', () => {
     'rechecks exact captured authority after native FIFO admission (%s)',
     async (change) => {
       const f = await nativeLoginFixture();
-      let actor: Actor = f.actor;
-      let tokenId: string | undefined;
-      if (change === 'token-revoked') {
-        const token = createOpenKitAccessTokenRecord(f.db, {
-          ownerUserId: f.actor.userId,
-          scope: 'server-admin',
-          workspaceIds: [],
-          expiresAt: '2999-01-01T00:00:00.000Z',
-        });
-        tokenId = token.record.tokenId;
-        actor = { kind: 'token', userId: f.actor.userId, tokenId, tokenScope: 'server-admin' };
-      }
+      const actor: Actor =
+        change === 'session-ended' ? { ...f.actor, sessionId: f.sessionId } : f.actor;
       const boundary = interceptLoginVault(f, 1);
       const pending = f.start(() => f.call('vault.login-quarantine', actor));
       try {
         await reached(f, pending);
         if (change === 'requester-disabled')
           f.db.sqlite.transaction(() => disableCanonicalUser(f.db, f.actor.userId))();
-        else if (change === 'token-revoked') revokeOpenKitAccessTokenRecord(f.db, tokenId!);
+        else if (change === 'session-ended') deleteTestAuthSession(f.db, f.sessionId);
         else if (change === 'owner-changed')
           moveVaultFixtureRow(f.db, f.actor.userId, f.localUserId, f.login.referenceId);
         else if (change === 'version-changed')
@@ -2278,7 +2280,7 @@ describe('Login release retained lifecycle and metadata currentness', () => {
 import { createApp } from '../test-support/app.js';
 
 /** Real public request/review and native User Login creation precede every armed storage fault. */
-async function nativeLoginShareFixture(useAdminBearer = false) {
+async function nativeLoginShareFixture() {
   const f = await fixture();
   const { allocateEntityId } = await import('@openkit/protocol');
   const { operationRequest } = await import('../test-support/operation-request.js');
@@ -2325,12 +2327,7 @@ async function nativeLoginShareFixture(useAdminBearer = false) {
     mode: 'server',
     auth,
   });
-  const send = (
-    app: typeof localApp,
-    operation: string,
-    body: Record<string, unknown>,
-    secret?: string
-  ) =>
+  const send = (app: typeof localApp, operation: string, body: Record<string, unknown>) =>
     app.request(
       ...operationRequest(
         operation as import('@openkit/app-api-schemas').OperationId,
@@ -2340,7 +2337,6 @@ async function nativeLoginShareFixture(useAdminBearer = false) {
           headers: {
             'content-type': 'application/json',
             ...(app === ownerApp ? { cookie } : {}),
-            ...(secret ? { authorization: `Bearer ${secret}` } : {}),
           },
           body: JSON.stringify(body),
         }
@@ -2415,48 +2411,24 @@ async function nativeLoginShareFixture(useAdminBearer = false) {
     'Expected feature baseline is unsupported runtime-token, after valid native Login setup'
   ).toBe(200);
   const request = await raised.json();
-  const decidingToken = useAdminBearer
-    ? createOpenKitAccessTokenRecord(f.db, {
-        ownerUserId: user.id,
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      })
-    : undefined;
-  const reviewApp = decidingToken
-    ? createApp({
-        coreDb: f.db,
-        dataRoot: f.db.dataRoot,
-        store,
-        vaultUnlockState: unlock,
-        mode: 'server',
-        auth: { api: { getSession: async () => null }, handler: async () => Response.json({}) },
-      })
-    : ownerApp;
   expect(
     (
-      await send(
-        reviewApp,
-        'approval.respond',
-        {
-          workspaceId,
-          threadId,
-          turnId: request.raisingTurnId,
-          approvalRequestId: request.approvalRequestId,
-          decision: 'granted',
-          requestId: randomUUID(),
-        },
-        decidingToken?.secret
-      )
+      await send(ownerApp, 'approval.respond', {
+        workspaceId,
+        threadId,
+        turnId: request.raisingTurnId,
+        approvalRequestId: request.approvalRequestId,
+        decision: 'granted',
+        requestId: randomUUID(),
+      })
     ).status
   ).toBe(200);
   const issue = async () => {
-    const response = await send(
-      reviewApp,
-      'vault.grant-issue',
-      { workspaceId, threadId, approvalRequestId: request.approvalRequestId },
-      decidingToken?.secret
-    );
+    const response = await send(ownerApp, 'vault.grant-issue', {
+      workspaceId,
+      threadId,
+      approvalRequestId: request.approvalRequestId,
+    });
     return { status: response.status, body: await response.json() };
   };
   return {
@@ -2468,7 +2440,7 @@ async function nativeLoginShareFixture(useAdminBearer = false) {
     reference,
     request,
     unlock,
-    decidingToken,
+    sessionId: authenticated!.session.id,
     issue,
   };
 }
@@ -2538,17 +2510,16 @@ describe('User Login share native publication', () => {
     'unbound',
     'account',
     'ordinary',
-    'token-revoked',
+    'session-ended',
   ] as const)('rechecks %s after FIFO without a grant or fabricated success', async (change) => {
-    const f = await nativeLoginShareFixture(change === 'token-revoked');
+    const f = await nativeLoginShareFixture();
     interceptLoginVault(f, 1);
     const pending = f.start(f.issue);
     try {
       await reached(f, pending);
       if (change === 'owner-disabled')
         f.db.sqlite.transaction(() => disableCanonicalUser(f.db, f.user.id))();
-      else if (change === 'token-revoked')
-        revokeOpenKitAccessTokenRecord(f.db, f.decidingToken!.tokenId);
+      else if (change === 'session-ended') deleteTestAuthSession(f.db, f.sessionId);
       else if (change === 'membership-removed') {
         const { getWorkspaceMember, leaveWorkspace } = await import('../workspace-sharing.js');
         const member = getWorkspaceMember(f.db, f.workspaceId, f.user.id);

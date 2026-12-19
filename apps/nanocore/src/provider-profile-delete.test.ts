@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import {
   existsSync,
   mkdirSync,
@@ -24,6 +25,7 @@ import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { createTestOperationsAdministrator } from './test-support/operations-delegation.js';
 import { closeRevokedCredentialBindings } from './vault/vault-operation-implementations.js';
 import { createVaultReference, getVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
@@ -40,6 +42,8 @@ async function fixture(subscription = false) {
   cleanups.push(() => rmSync(dataRoot, { recursive: true, force: true }));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  const { token: operator } = await createTestOperationsAdministrator(coreDb);
+  const supplyHeaders = { authorization: `Bearer ${operator.secret}` };
   ensureLocalUser(coreDb);
   cleanups.push(() => coreDb.sqlite.close());
   const vaultUnlockState = createVaultUnlockState({
@@ -171,7 +175,7 @@ async function fixture(subscription = false) {
         {},
         {
           method: 'DELETE',
-          headers: { 'content-type': 'application/json' },
+          headers: supplyHeaders,
           body: JSON.stringify({
             id,
             kind: 'provider',
@@ -182,6 +186,7 @@ async function fixture(subscription = false) {
     );
   };
   return {
+    supplyHeaders,
     app,
     dataRoot,
     coreDb,
@@ -213,7 +218,7 @@ describe('Provider configuration identity', () => {
         {},
         {
           method: 'PUT',
-          headers: { 'content-type': 'application/json' },
+          headers: f.supplyHeaders,
           body: JSON.stringify({
             id: f.id,
             kind: 'provider',
@@ -232,7 +237,7 @@ describe('Provider configuration identity', () => {
         { providerId: 'removed' },
         {
           method: 'PUT',
-          headers: { 'content-type': 'application/json' },
+          headers: f.supplyHeaders,
           body: JSON.stringify({ apiKey: 'synthetic-successor' }),
         }
       )
@@ -478,7 +483,7 @@ describe('provider profile removal', () => {
         {},
         {
           method: 'DELETE',
-          headers: { 'content-type': 'application/json' },
+          headers: f.supplyHeaders,
           body: JSON.stringify({ id: f.id, kind: 'provider', expectedRevision: 'irrelevant' }),
         }
       )
@@ -496,7 +501,7 @@ describe('provider profile removal', () => {
           {},
           {
             method: 'DELETE',
-            headers: { 'content-type': 'application/json' },
+            headers: f.supplyHeaders,
             body: JSON.stringify({ id, kind: 'provider', expectedRevision: 'irrelevant' }),
           }
         )

@@ -242,6 +242,7 @@ it('attributes a member edit to the actual caller while preserving the responsib
     kind: 'public',
     actor: { kind: 'session', userId: localUserId },
     actorRef: { kind: 'user', id: localUserId },
+    authentication: { credentialKind: 'session', credentialId: null },
     scope: {
       kind: 'workspace',
       workspaceId: input.workspaceId,

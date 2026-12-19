@@ -122,10 +122,10 @@ it('admits member management while owner-only W8 preserves private history and e
     });
     const auth: BetterAuthServer = {
       api: {
-        getSession: async () => ({
-          session: { id: 'synthetic-owner-session' },
-          user: { id: USER_IDS.owner },
-        }),
+        getSession: async ({ headers }) =>
+          headers.has('x-test-member-session')
+            ? { session: { id: 'member-session' }, user: { id: USER_IDS.member } }
+            : { session: { id: 'synthetic-owner-session' }, user: { id: USER_IDS.owner } },
       },
       handler: async () => Response.json({ status: 'auth-ok' }),
     };
@@ -141,13 +141,21 @@ it('admits member management while owner-only W8 preserves private history and e
       turnExecutor: new SimulatedTurnExecutor({ coreDb }),
       releaseIdentity: { releaseTag: 'v0.1.0-test', sourceCommit: '1'.repeat(40) },
     });
-    const call = (operation: string, input: Record<string, unknown>, token?: string) => {
+    const call = (
+      operation: string,
+      input: Record<string, unknown>,
+      token?: string | { member: true }
+    ) => {
       const { requestId, ...body } = input;
       return app.request(`/api/app/operations/${operation}`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(typeof token === 'string'
+            ? { authorization: `Bearer ${token}` }
+            : token
+              ? { 'x-test-member-session': '1' }
+              : {}),
           ...(requestId ? { 'x-openkit-request-id': String(requestId) } : {}),
         },
         body: JSON.stringify(body),
@@ -156,7 +164,7 @@ it('admits member management while owner-only W8 preserves private history and e
     const invitation = await call(
       'workspace.invitation-create',
       { workspaceId: workspace.id, requestId: randomUUID(), inviteeEmail: 'invitee@example.test' },
-      member.secret
+      { member: true }
     );
     expect(invitation.status, await invitation.clone().text()).toBe(201);
     expect(await invitation.json()).toMatchObject({

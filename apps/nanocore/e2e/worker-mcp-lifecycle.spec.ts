@@ -58,7 +58,7 @@ import {
 import { createMcpHttpStub, type McpHttpStub } from '../src/test-support/mcp-http-stub.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
-  completeServerBootstrap,
+  bootstrapServerOwner,
   type NanoCoreHarness,
   startNanoCoreHarness,
 } from './_lib/harness.js';
@@ -82,6 +82,7 @@ let workerReleaseIdentity: unknown = null;
 interface PublicApp {
   baseUrl: string;
   administratorToken: string;
+  ownerCookie: string;
 }
 
 interface LifecycleStageLog {
@@ -267,12 +268,15 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       useSimulator: false,
     });
     recordLifecycleStage('server.start');
-    const administratorToken = requireString(
-      await completeServerBootstrap(harness),
-      'Bootstrap administrator access'
-    );
+    const owner = await bootstrapServerOwner(harness);
+    const administratorToken = requireString(owner.token, 'Bootstrap administrator access');
+    const ownerCookie = await owner.signIn();
     recordLifecycleStage('server.bootstrap');
-    const initialApp: PublicApp = { baseUrl: harness.baseUrl, administratorToken };
+    const initialApp: PublicApp = { baseUrl: harness.baseUrl, administratorToken, ownerCookie };
+    await publicOperation(initialApp, 'token.set-delegation', {
+      tokenId: owner.tokenId,
+      enabled: true,
+    });
     const administration = SubmitAdministrationConversationResponseSchema.parse(
       await publicOperation(initialApp, 'administration.conversation-submit', {
         input: 'Prepare this isolated Worker environment.',
@@ -300,7 +304,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       useSimulator: false,
     });
     recordLifecycleStage('server.start');
-    const app: PublicApp = { baseUrl: harness.baseUrl, administratorToken };
+    const app: PublicApp = { baseUrl: harness.baseUrl, administratorToken, ownerCookie };
     const validated = await publicOperation<{ valid: boolean; diagnostics: unknown[] }>(
       app,
       'runtime.validate',
@@ -440,7 +444,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     });
     h2 = resources.h2 = secondPeer.h2;
     const secondTurn = await runPublicWorkerMcpTurn({
-      app: { baseUrl: harness.baseUrl, administratorToken },
+      app: { baseUrl: harness.baseUrl, administratorToken, ownerCookie },
       h2,
       physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
       workspaceId,
@@ -1583,7 +1587,9 @@ async function publicOperation<T = unknown>(
     method: 'POST',
     body: JSON.stringify(body),
     headers: {
-      authorization: `Bearer ${app.administratorToken}`,
+      ...(operation === 'nanohost.enroll' || operation === 'worker-environment.activate'
+        ? { cookie: app.ownerCookie }
+        : { authorization: `Bearer ${app.administratorToken}` }),
       'content-type': 'application/json',
       ...(typeof body.requestId === 'string' ? { 'x-openkit-request-id': body.requestId } : {}),
     },

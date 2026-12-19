@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 /** Storage65 and User-owned Read Receipts: current public admission and physical lifetime survive a real cold OPEN wait. */
+
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -17,6 +18,7 @@ import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
@@ -357,30 +359,32 @@ async function fixture(server = false) {
         expiresAt: '2999-01-01T00:00:00.000Z',
       })
     : undefined;
-  const administrator = server
-    ? createOpenKitAccessTokenRecord(coreDb, {
-        ownerUserId: userId,
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2999-01-01T00:00:00.000Z',
-      })
-    : undefined;
+  const administrator = server ? await signInTestUser(coreDb, userId) : undefined;
+  if (server)
+    createOpenKitAccessTokenRecord(coreDb, {
+      ownerUserId: userId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: '2999-01-01T00:00:00.000Z',
+    });
   const app = createApp({
     coreDb,
     dataRoot: root,
     store,
-    ...(server ? { mode: 'server' as const } : {}),
+    ...(administrator ? { mode: 'server' as const, auth: administrator.auth } : {}),
   });
   const request = async (
     name: Parameters<typeof operationRequest>[0],
     input: Record<string, unknown>,
-    secret = token?.secret
+    credentials = token
+      ? ({ authorization: `Bearer ${token.secret}` } as Record<string, string>)
+      : {}
   ): Promise<Response> =>
     app.request(
       ...operationRequest(name, input, {
         headers: {
           'x-openkit-request-id': randomUUID(),
-          ...(secret ? { authorization: `Bearer ${secret}` } : {}),
+          ...credentials,
         },
       })
     );
@@ -447,7 +451,7 @@ it('repeats actual public Timeline admission after its original cold User OPEN w
   const revoked = await f.request(
     'credential.revoke',
     { kind: 'access-token', id: f.token!.tokenId },
-    f.administrator!.secret
+    f.administrator!.headers
   );
   expect(revoked.status).toBe(200);
   expect(await revoked.json()).toMatchObject({

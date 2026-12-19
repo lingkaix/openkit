@@ -149,7 +149,7 @@ function serverAdministrator(coreDb: CoreDb) {
   });
   return {
     kind: 'public',
-    actor: { kind: 'token', userId, tokenScope: 'server-admin', tokenId },
+    actor: { kind: 'session', userId, adminTokenId: tokenId },
     delivery: 'human',
   } as const;
 }
@@ -207,7 +207,10 @@ describe('Independently admitted credential owners', () => {
                 })('credential.list', {}, context);
           expect(inventory).toEqual({
             canManageServerCredentials: true,
-            items: [expect.objectContaining({ kind: 'access-token', id: context.actor.tokenId })],
+            canManageOperationsDelegation: false,
+            items: [
+              expect.objectContaining({ kind: 'access-token', id: context.actor.adminTokenId }),
+            ],
           });
         } finally {
           observe.mockRestore();
@@ -227,7 +230,7 @@ describe('Independently admitted credential owners', () => {
       });
       const inventory = await invoke('credential.list', {}, context);
       expect(inventory.items).toEqual([
-        expect.objectContaining({ kind: 'access-token', id: context.actor.tokenId }),
+        expect.objectContaining({ kind: 'access-token', id: context.actor.adminTokenId }),
         { kind: 'nanohost-transport', id: ready.value[0].tokenId, record: ready.value[0] },
       ]);
       expect(listNanoHostTransportTokens).toHaveBeenCalledTimes(1);

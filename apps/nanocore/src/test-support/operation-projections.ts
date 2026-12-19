@@ -33,7 +33,7 @@ import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 /** Isolated domain authority shared by every projection in this invariant. */
 export async function operationFixture(
-  options: Pick<CreateAppOptions, 'llmGatewayDispatcher' | 'mode'> & {
+  options: Pick<CreateAppOptions, 'llmGatewayDispatcher' | 'mode' | 'auth'> & {
     readonly serverWork?: true;
   } = {}
 ) {

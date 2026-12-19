@@ -229,6 +229,7 @@ it.each(cases)(
       vaultGrantId: null,
       requestId,
       actor: { kind: 'user', id: f.userId },
+      authentication: { credentialKind: 'local', credentialId: null },
       subject: null,
       agentId: null,
       launchId: null,

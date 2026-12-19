@@ -176,7 +176,6 @@ const decisions = definitions(
   'question.answer',
   'pending-request.withdraw',
   'goal.intent.revise',
-  'goal.plan.approve',
   'evaluation.judgement-add',
   'evaluation.candidate-set-select',
   'artifact.review.select',
@@ -218,7 +217,6 @@ const identity = definitions(
   'provider-subscription.login-start',
   'provider-subscription.login-cancel',
   'provider-subscription.account-logout',
-  'vault.binding-deliver',
   'vault.binding-replace',
   'vault.binding-revoke',
   'vault.login-release',
@@ -311,7 +309,7 @@ export function credentialLimits(actor: PresentedCredential, workspaceId?: strin
 export interface EntryFacts {
   readonly definition: OperationDefinition;
   readonly input: Readonly<Record<string, unknown>>;
-  readonly model: boolean;
+  readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
   readonly delegated: boolean;
   readonly actor: PresentedCredential | null;
   readonly principal: string;
@@ -323,11 +321,12 @@ export interface EntryFacts {
 export function entryClasses({
   definition,
   input,
-  model,
+  modelRole,
   delegated,
   actor,
   ceremony,
 }: EntryFacts): [string, boolean][] {
+  const model = modelRole !== null;
   const human = !model && (actor?.kind === 'session' || actor?.kind === 'local');
   const administratorBearer =
     !model && actor?.kind === 'token' && actor.tokenScope === 'server-admin';
@@ -342,10 +341,17 @@ export function entryClasses({
     classes.push(['administrator', administratorBearer], ['supply', delegated]);
   }
   if (identity.has(definition)) classes.push(['identity', human]);
-  // A Coordinator can submit a candidate, never the human's answer.
-  const completionDecision =
-    definition === OPERATION_DEFINITIONS['goal.completion.accept'] && !(input.proposal === true);
-  if (decisions.has(definition) || completionDecision) classes.push(['decision', human]);
+  // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
+  if (definition === OPERATION_DEFINITIONS['vault.binding-deliver'])
+    classes.push(['delivery', human || modelRole === 'worker']);
+  // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
+  if (
+    definition === OPERATION_DEFINITIONS['goal.plan.approve'] ||
+    definition === OPERATION_DEFINITIONS['goal.completion.accept']
+  ) {
+    classes.push(['decision', human || modelRole === 'coordinator']);
+  }
+  if (decisions.has(definition)) classes.push(['decision', human]);
   if (definition === OPERATION_DEFINITIONS['workspace.my-invitation-accept']) {
     // The invitation owner independently verifies the exact invitee for User credentials.
     classes.push([

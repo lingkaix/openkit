@@ -55,6 +55,7 @@ import {
   writeManagedThreadPolicyFixture,
 } from '../test-support/resource-policy.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
@@ -679,8 +680,10 @@ it('applies only a reviewed complete schema report and respects an existing exte
   let store = createTestStore({ dataRoot });
   const workspace = await store.createWorkspace('Reviewed schema application');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
+  const owner = await signInTestUser(coreDb, userId);
   let app = createAppWithLocalIdentity({
     mode: 'server',
+    auth: owner.auth,
     coreDb,
     dataRoot,
     store,
@@ -693,12 +696,6 @@ it('applies only a reviewed complete schema report and respects an existing exte
     rmSync(dataRoot, { recursive: true, force: true });
   });
 
-  const owner = createOpenKitAccessTokenRecord(coreDb, {
-    ownerUserId: userId,
-    scope: 'workspace',
-    workspaceIds: [workspace.id],
-    expiresAt: '2999-01-01T00:00:00.000Z',
-  });
   const reader = createOpenKitAccessTokenRecord(coreDb, {
     ownerUserId: userId,
     scope: 'workspace-readonly',
@@ -707,14 +704,16 @@ it('applies only a reviewed complete schema report and respects an existing exte
   });
   const request = (
     operation: string,
-    token: Pick<OpenKitAccessTokenRecord, 'secret'>,
+    credential: typeof owner | Pick<OpenKitAccessTokenRecord, 'secret'>,
     input: Record<string, unknown>
   ) => {
     const requestId = typeof input.requestId === 'string' ? input.requestId : randomUUID();
     return app.request(`/api/app/operations/${operation}`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${token.secret}`,
+        ...('headers' in credential
+          ? credential.headers
+          : { authorization: `Bearer ${credential.secret}` }),
         'content-type': 'application/json',
         'x-openkit-request-id': requestId,
       },
@@ -723,10 +722,10 @@ it('applies only a reviewed complete schema report and respects an existing exte
   };
   const call = async (
     operation: string,
-    token: Pick<OpenKitAccessTokenRecord, 'secret'>,
+    credential: typeof owner | Pick<OpenKitAccessTokenRecord, 'secret'>,
     input: Record<string, unknown>
   ) => {
-    const response = await request(operation, token, input);
+    const response = await request(operation, credential, input);
     const text = await response.clone().text();
     let body: unknown = text;
     try {
@@ -933,6 +932,7 @@ it('applies only a reviewed complete schema report and respects an existing exte
   store = createTestStore({ dataRoot });
   app = createAppWithLocalIdentity({
     mode: 'server',
+    auth: owner.auth,
     coreDb,
     dataRoot,
     store,
@@ -963,6 +963,7 @@ it('applies only a reviewed complete schema report and respects an existing exte
 });
 
 interface NativeSchemaReviewFixtureInput {
+  session: Pick<Awaited<ReturnType<typeof signInTestUser>>, 'headers' | 'actor'>;
   dataRoot: string;
   coreDb: CoreDb;
   userId: string;
@@ -978,7 +979,7 @@ interface NativeSchemaReviewFixtureInput {
  * page publication while every test copy starts with the retained Source bytes.
  */
 function openNativeSchemaReviewFixture(input: NativeSchemaReviewFixtureInput) {
-  const { dataRoot, coreDb, userId, workspace, store: appStore } = input;
+  const { dataRoot, coreDb, userId, workspace, store: appStore, session } = input;
   const sourceRef = { pin: input.sourcePin, path: input.sourcePath };
   const runtimeConfigManager = createRuntimeConfigManager({
     dataRoot,
@@ -994,6 +995,7 @@ function openNativeSchemaReviewFixture(input: NativeSchemaReviewFixtureInput) {
     coreDb,
     dataRoot,
     store: appStore,
+    auth: createBetterAuth(coreDb, { env: {} }),
     runtimeConfigManager,
     fileAdmission,
   });
@@ -1016,7 +1018,9 @@ function openNativeSchemaReviewFixture(input: NativeSchemaReviewFixtureInput) {
     const response = await app.request(`/api/app/operations/${operation}`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${owner.secret}`,
+        ...(operation === 'knowledge.schema.apply' || operation === 'knowledge.proposal.decide'
+          ? session.headers
+          : { authorization: `Bearer ${owner.secret}` }),
         'content-type': 'application/json',
         'x-openkit-request-id': requestId,
       },
@@ -1107,29 +1111,27 @@ function openNativeSchemaReviewFixture(input: NativeSchemaReviewFixtureInput) {
     dispose,
     // This operation's strict input has no requestId. Keep the original call helper
     // unchanged and use the same App, manager and genuine credential for publication.
-    applyApprovedResourcePolicy: async (input: { threadId: string; approvalRequestId: string }) => {
+    applyApprovedResourcePolicy: async (approval: {
+      threadId: string;
+      approvalRequestId: string;
+    }) => {
       const response = await app.request('/api/app/operations/workspace.resource-access-apply', {
         method: 'POST',
-        headers: { authorization: `Bearer ${owner.secret}`, 'content-type': 'application/json' },
+        headers: { ...session.headers, 'content-type': 'application/json' },
         body: JSON.stringify({
           workspaceId: workspace.id,
-          ...input,
+          ...approval,
           confirmation: 'APPLY WORKSPACE RESOURCE POLICY',
         }),
       });
       return { status: response.status, body: await response.json() };
     },
-    requestActor: {
-      kind: 'token' as const,
-      userId,
-      tokenId: owner.tokenId,
-      tokenScope: owner.record.scope,
-      tokenWorkspaceIds: [...owner.record.workspaceIds],
-    },
+    requestActor: session.actor,
   };
 }
 
 interface PreparedNativeSchemaReviewBase {
+  session: NativeSchemaReviewFixtureInput['session'];
   dataRoot: string;
   workspaceId: string;
   userId: string;
@@ -1148,7 +1150,10 @@ beforeAll(async () => {
   const store = createTestStore({ dataRoot });
   const workspace = await store.createWorkspace('Native schema review');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
+  const { headers, actor } = await signInTestUser(coreDb, userId);
+  const session = { headers, actor };
   const fixture = openNativeSchemaReviewFixture({
+    session,
     dataRoot,
     coreDb,
     userId,
@@ -1174,6 +1179,7 @@ beforeAll(async () => {
     await fixture.dispose();
   }
   preparedNativeSchemaReviewBase = {
+    session,
     dataRoot,
     workspaceId: workspace.id,
     userId,
@@ -1201,6 +1207,7 @@ async function nativeSchemaReviewFixture() {
     dataRoot,
     coreDb,
     userId: base.userId,
+    session: base.session,
     workspace,
     store,
     sourcePin: base.sourcePin,
@@ -1859,7 +1866,7 @@ it('requires current native schema-write admission when replaying the same User 
   expect(original.request).toEqual({ workspaceId: f.workspace.id, ...input });
   expect(original.producer).toEqual({ kind: 'user', id: f.userId });
   expect(original.requestActor.userId).toBe(f.userId);
-  expect(original.requestActor.tokenScope).toBe('workspace');
+  expect(original.requestActor).toMatchObject(f.requestActor);
   expect(original.candidateHead.schemaContent.reference.contentDigest).toBe(
     reviewed.candidateSchemaDigest
   );
@@ -1937,7 +1944,9 @@ it('requires current native schema-write admission when replaying the same User 
   };
   expect(readOnlyActor.userId).toBe(original.producer.id);
   expect(readOnlyActor.tokenScope).toBe('workspace-readonly');
-  expect(readOnlyActor.tokenId === original.requestActor.tokenId).toBe(false);
+  expect(original.requestActor.kind).toBe('session');
+  expect(readOnlyActor.kind).toBe('token');
+  expect(readOnlyActor.tokenId).toBe(verified.tokenId);
   expect(
     isWorkspaceOperationAuthorized(f.coreDb, readOnlyActor, f.workspace.id, {
       mutating: false,

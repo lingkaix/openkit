@@ -101,6 +101,14 @@ const agentExecutionEntries: ReadonlySet<OperationDefinition> = new Set([
   OPERATION_DEFINITIONS['scheduler.retry'],
 ]);
 
+const memoryClients = new Map<OperationDefinition, 'read' | 'create'>([
+  [OPERATION_DEFINITIONS['memory.create'], 'create'],
+  [OPERATION_DEFINITIONS['memory.read'], 'read'],
+  [OPERATION_DEFINITIONS['memory.list'], 'read'],
+  [OPERATION_DEFINITIONS['memory.source.read'], 'read'],
+  [OPERATION_DEFINITIONS['memory.source.list'], 'read'],
+]);
+
 /** Uniform scope refusal reveals neither child content nor credential details. */
 function denied(cause?: unknown): OperationError {
   return new OperationError('workspace_access_denied', 'Workspace access denied.', 403, { cause });
@@ -266,6 +274,14 @@ export async function admitOperation(
     (!token || token.ownerUserId !== entry.actor.userId)
   )
     throw denied();
+  // A fresh actor per invocation keeps nested notebook checks tied to this exact operation.
+  const memory = memoryClients.get(definition);
+  if (memory && entry.kind === 'public' && token?.scope === 'user' && token.principalRef)
+    entry = {
+      ...entry,
+      delivery: 'model',
+      actor: { ...entry.actor, selfMemoryAccess: memory },
+    };
   const actorRef =
     entry.kind === 'worker'
       ? entry.actor
@@ -336,7 +352,12 @@ export async function admitOperation(
       if (
         entry.kind !== 'public' ||
         !coreDb ||
-        !isCanonicalUserOperationAuthorized(coreDb, entry.actor, definition.policyOperation)
+        !isCanonicalUserOperationAuthorized(
+          coreDb,
+          entry.actor,
+          definition.policyOperation,
+          memory === 'create'
+        )
       )
         throw denied();
       scope = { kind: 'user' };
@@ -636,14 +657,16 @@ export async function admitOperation(
         forMcpClient: input.forMcpClient,
         injectionPath: input.injectionPath,
         kind: input.kind,
-        proposal:
-          entry.kind === 'coordinator' &&
-          input.candidate !== undefined &&
-          input.pendingRequestId === undefined &&
-          input.decision === undefined,
       },
       actor: entry.kind === 'public' ? entry.actor : null,
-      model: entry.kind !== 'public' || entry.delivery === 'model',
+      modelRole:
+        entry.kind === 'coordinator'
+          ? 'coordinator'
+          : entry.kind === 'worker'
+            ? 'worker'
+            : entry.delivery === 'model'
+              ? 'other'
+              : null,
       principal: actorRef.kind + ':' + actorRef.id,
       delegated: token?.principalRef?.delegation === 'operations',
     })

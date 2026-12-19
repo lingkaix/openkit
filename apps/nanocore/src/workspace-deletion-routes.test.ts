@@ -1455,6 +1455,10 @@ it('terminates a pre-transition deletion request when its owner is disabled in t
       coreDb,
       dataRoot,
       mode: 'server',
+      auth: {
+        api: { getSession: async () => ({ user: { id: admin.record.ownerUserId } }) },
+        handler: async () => Response.json({}),
+      },
       store,
       turnExecutor: new SimulatedTurnExecutor({ coreDb }),
       releaseIdentity: {
@@ -1544,7 +1548,6 @@ it('terminates a pre-transition deletion request when its owner is disabled in t
         {
           body: JSON.stringify({ requestId: '00000000-0000-4000-8000-000000000024' }),
           headers: {
-            authorization: `Bearer ${admin.secret}`,
             'content-type': 'application/json',
           },
           method: 'POST',

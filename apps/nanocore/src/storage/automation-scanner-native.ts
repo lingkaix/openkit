@@ -1,6 +1,9 @@
 import { deriveEntityId, readRetainedV1 } from '@openkit/protocol';
 import { sql } from 'drizzle-orm';
-import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
+import {
+  currentAccessTokenActor,
+  isWorkspaceOperationAuthorized,
+} from '../auth/operation-authorizer.js';
 import {
   accountRecurringExpiredPrefix,
   advanceRecurringSchedule,
@@ -99,23 +102,32 @@ export function applyAutomationScannerInDb(
       };
     }
     case 'definition': {
-      if (input.actor) {
-        if (
-          !core ||
-          input.actor.userId !== input.userId ||
-          !isWorkspaceOperationAuthorized(core, presentControlFacts(input.actor), db.workspaceId, {
+      const { mutation, userId, timestamp } = input;
+      const actor = input.actor && presentControlFacts(input.actor);
+      if (
+        actor &&
+        (!core ||
+          actor.userId !== userId ||
+          input.authentication?.credentialKind !== actor.kind ||
+          !isWorkspaceOperationAuthorized(core, actor, db.workspaceId, {
             mutating: true,
             policyOperation: 'workspace.configure',
-          })
-        )
-          return { kind: 'denied', message: 'Workspace admission denied.' };
-      }
-      const { mutation, userId, timestamp } = input;
+          }))
+      )
+        return { kind: 'denied', message: 'Workspace admission denied.' };
       if (mutation.action === 'create' && mutation.input.workspaceId !== db.workspaceId)
         throw new ControlProductPreconditionError();
       return {
         kind: 'schedule',
-        record: applyAutomationDefinitionInDb(db, userId, mutation, timestamp),
+        record: applyAutomationDefinitionInDb(
+          db,
+          actor?.kind === 'token' && core
+            ? currentAccessTokenActor(core, actor)
+            : { kind: 'user', id: userId },
+          mutation,
+          timestamp,
+          input.authentication
+        ),
       };
     }
     case 'wake':

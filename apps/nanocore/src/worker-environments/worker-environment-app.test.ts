@@ -103,14 +103,24 @@ function noSessionAuth(): BetterAuthServer {
 }
 
 /** Creates the active canonical human through the ordinary signup owner. */
-async function createCanonicalUser(coreDb: CoreDb): Promise<string> {
-  const { user } = await createBetterAuth(coreDb, {
+async function createCanonicalSession(coreDb: CoreDb) {
+  const auth = createBetterAuth(coreDb, {
     openKitConfig: { auth: { signup: { enabled: true } } },
     env: {},
-  }).api.signUpEmail({
+  });
+  const { response, headers } = await auth.api.signUpEmail({
+    returnHeaders: true,
     body: { name: 'Owner', email: randomUUID() + '@example.invalid', password: randomUUID() },
   });
-  return user.id;
+  const cookie = headers
+    .getSetCookie()
+    .map((value) => value.split(';')[0])
+    .join('; ');
+  return { auth, headers: { cookie }, userId: response.user.id };
+}
+
+async function createCanonicalUser(coreDb: CoreDb) {
+  return (await createCanonicalSession(coreDb)).userId;
 }
 
 /** Computes the runtime configuration service's exact content revision. */
@@ -778,7 +788,8 @@ describe('Worker environment App composition', () => {
 
       try {
         applyMigrations(coreDb);
-        const USER_ID = await createCanonicalUser(coreDb);
+        const human = await createCanonicalSession(coreDb);
+        const USER_ID = human.userId;
         const store = new FsStore({ dataRoot });
         await ensureUserQuickChatWorkspace({ coreDb, store, userId: USER_ID });
         const privateWorkspace = await store.ensureQuickChatWorkspace(USER_ID);
@@ -849,7 +860,7 @@ describe('Worker environment App composition', () => {
         const app = createApp({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           runtimeConfigManager,
-          auth: noSessionAuth(),
+          auth: human.auth,
           coreDb,
           dataRoot,
           llmGatewayDispatcher: { createResponses },
@@ -1013,10 +1024,10 @@ describe('Worker environment App composition', () => {
               params: remoteMcpInvocation(operation, input),
             }),
           });
-          expect(remote.status).toBe(200);
-          const remoteBody = await remote.json();
-          expect(remoteBody.result.isError).not.toBe(true);
-          expect(JSON.parse(remoteBody.result.content[0].text)).toEqual(result);
+          expect(remote.status).toBe(403);
+          expect(await remote.json()).toMatchObject({
+            error: { code: 'core.auth.scope_forbidden' },
+          });
           const conflict = await app.request(`/api/app/operations/${operation}`, {
             method: 'POST',
             headers: {
@@ -1058,11 +1069,9 @@ describe('Worker environment App composition', () => {
               params: remoteMcpInvocation(operation, input),
             }),
           });
-          const remoteBody = await remoteConflict.json();
-          expect(remoteBody.result.isError).toBe(true);
-          expect(JSON.parse(remoteBody.result.content[0].text)).toMatchObject({
-            code: 'idempotency_key_conflict',
-            status: 409,
+          expect(remoteConflict.status).toBe(403);
+          expect(await remoteConflict.json()).toMatchObject({
+            error: { code: 'core.auth.scope_forbidden' },
           });
         }
         const foreignUserId = 'usr_00000000-0000-7d99-87e6-45245a236d32';
@@ -1131,9 +1140,16 @@ describe('Worker environment App composition', () => {
                 params: remoteMcpInvocation(operation, refusedInput),
               }),
             });
-            const remoteBody = await remote.json();
-            expect(remoteBody.result.isError).toBe(true);
-            expect(JSON.parse(remoteBody.result.content[0].text)).toMatchObject({ status, code });
+            if (secret === foreignAdmin.secret) {
+              expect(remote.status).toBe(403);
+              expect(await remote.json()).toMatchObject({
+                error: { code: 'core.auth.scope_forbidden' },
+              });
+            } else {
+              const remoteBody = await remote.json();
+              expect(remoteBody.result.isError).toBe(true);
+              expect(JSON.parse(remoteBody.result.content[0].text)).toMatchObject({ status, code });
+            }
             expect(store.listThreadTurns(foreignHome.id, foreignThread.id)).toEqual([]);
           }
         }
@@ -1159,7 +1175,7 @@ describe('Worker environment App composition', () => {
               {},
               {
                 method: 'POST',
-                headers: adminHeaders,
+                headers: human.headers,
                 body: JSON.stringify(activationInput),
               }
             )

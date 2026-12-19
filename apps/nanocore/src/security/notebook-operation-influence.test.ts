@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished } from 'vitest';
-import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { FsStore } from '../lib/store.js';
@@ -14,6 +13,7 @@ import { userMemoryRoot } from '../storage/fs-layout.js';
 import { createApp } from '../test-support/app.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestUserClient } from '../test-support/operations-delegation.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import {
   createTestServerThread,
@@ -313,13 +313,8 @@ it.each(readOperations)(
 
 it('keeps remote MCP Memory reads and writes available without local Turn lineage and marks those writes influenced (#740)', async () => {
   const f = await fixture(false);
-  const token = createOpenKitAccessTokenRecord(f.coreDb, {
-    ownerUserId: f.userId,
-    scope: 'server-admin',
-    workspaceIds: [],
-    expiresAt: '2099-01-01T00:00:00.000Z',
-  });
-  const call = async (operation: string, input: unknown) => {
+  const token = createTestUserClient(f.coreDb, f.userId);
+  const request = async (operation: string, input: unknown) => {
     const response = await f.app.request('http://127.0.0.1/mcp', {
       method: 'POST',
       headers: {
@@ -335,7 +330,10 @@ it('keeps remote MCP Memory reads and writes available without local Turn lineag
       }),
     });
     expect(response.status).toBe(200);
-    const result = (await response.json()).result;
+    return (await response.json()).result;
+  };
+  const call = async (operation: string, input: unknown) => {
+    const result = await request(operation, input);
     expect(result.isError, `${operation}: ${JSON.stringify(result.content)}`).not.toBe(true);
     return JSON.parse(result.content[0].text);
   };
@@ -364,12 +362,26 @@ it('keeps remote MCP Memory reads and writes available without local Turn lineag
   });
   expect(memory.readRevision(saved.notebookRevision).metadata.externallyInfluenced).toBe(true);
   const base = readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id);
-  const changed = await call('knowledge.notebook.update', {
+  const update = {
     workspaceId: f.workspace.id,
     requestId: randomUUID(),
     baseRevision: base.head.notebookCommit,
     changes: [{ path: 'index.md', content: '---\nokf_version: "0.2"\n---\n# Remote navigation\n' }],
     summary: 'Remote model Notebook write',
+  };
+  const refusal = await request('knowledge.notebook.update', update);
+  expect(refusal.isError).toBe(true);
+  expect(JSON.parse(refusal.content[0].text)).toMatchObject({
+    code: 'workspace_access_denied',
+    status: 403,
+  });
+  expect(readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id).head.notebookCommit).toBe(
+    base.head.notebookCommit
+  );
+  const changed = await f.invoke('knowledge.notebook.update', update, {
+    kind: 'public',
+    actor: f.context.actor,
+    delivery: 'model',
   });
   expect(base.notebook.readRevision(changed.notebookRevision).metadata.externallyInfluenced).toBe(
     true

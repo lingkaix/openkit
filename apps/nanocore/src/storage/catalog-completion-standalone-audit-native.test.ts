@@ -23,6 +23,7 @@ import { FsStore } from '../lib/store.js';
 import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
@@ -226,6 +227,7 @@ async function fixture(action: Action) {
     workspaceIds: [],
     expiresAt: '2099-01-01T00:00:00Z',
   });
+  const human = await signInTestUser(coreDb, userId);
   const manager = createRuntimeConfigManager({ dataRoot });
   const app = await createApp({
     coreDb,
@@ -233,10 +235,7 @@ async function fixture(action: Action) {
     store,
     runtimeConfigManager: manager,
     mode: 'server',
-    auth: {
-      api: { getSession: async () => null },
-      handler: async () => new Response(null, { status: 404 }),
-    },
+    auth: human.auth,
   });
   const reload = vi.spyOn(manager, 'reload'); // Delegates to the actual runtime owner.
   const catalog = () => loadWorkspaceResourceCatalog(dataRoot, workspace.id);
@@ -249,10 +248,19 @@ async function fixture(action: Action) {
     summary: 'Synthetic completion.',
     tree,
   };
-  const headers = { authorization: `Bearer ${token.secret}` };
+  const submitHeaders = { authorization: `Bearer ${token.secret}` };
   const request = (operation: Action, input: unknown) =>
     Promise.resolve(
-      app.request(...operationRequest(operation, {}, { headers, body: JSON.stringify(input) }))
+      app.request(
+        ...operationRequest(
+          operation,
+          {},
+          {
+            headers: operation === 'catalog.skill-candidate-submit' ? submitHeaders : human.headers,
+            body: JSON.stringify(input),
+          }
+        )
+      )
     );
   if (action !== 'catalog.skill-candidate-submit') {
     const response = await request('catalog.skill-candidate-submit', submit);
@@ -292,6 +300,7 @@ async function fixture(action: Action) {
     workspace,
     token,
     userId,
+    sessionId: human.actor.sessionId,
     store,
     input,
     db,
@@ -352,6 +361,17 @@ function completedPrefix(f: Awaited<ReturnType<typeof fixture>>) {
   const events = f.events();
   expect(events).toHaveLength(2);
   expect(events.filter((event) => event.action === `${f.action}.admit`)).toHaveLength(1);
+  const attribution =
+    f.action === 'catalog.skill-candidate-submit'
+      ? {
+          actor: { kind: 'integration', id: f.token.tokenId, responsibleUserId: f.userId },
+          authentication: { credentialKind: 'token', credentialId: f.token.tokenId },
+        }
+      : {
+          actor: { kind: 'user', id: f.userId },
+          authentication: { credentialKind: 'session', credentialId: f.sessionId },
+        };
+  expect(events.find((event) => event.action === `${f.action}.admit`)).toMatchObject(attribution);
   const completion = events.find((event) => event.action === f.action);
   expect(completion).toEqual({
     id: expect.any(String),
@@ -363,7 +383,7 @@ function completedPrefix(f: Awaited<ReturnType<typeof fixture>>) {
     permissionDecisionId: null,
     vaultGrantId: null,
     requestId: f.input.requestId,
-    actor: { kind: 'user', id: f.userId },
+    ...attribution,
     subject: null,
     agentId: null,
     launchId: null,

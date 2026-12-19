@@ -162,6 +162,13 @@ const self = {
   successStatus: 200,
 } as const;
 
+// Only the User's own page creation and page/Source reads have a client projection.
+const clientRead = {
+  ...self,
+  credentials: [...credentials, 'user-bearer'],
+  policyOperation: 'knowledge.read',
+} as const;
+
 /** Explicit self Memory and literal Source management; no Worker, automatic capture or caller-selected owner is admitted. */
 export const MEMORY_OPERATION_DEFINITIONS = {
   'memory.ask': {
@@ -237,7 +244,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
   },
   'memory.source.list': {
     stability: 'settled',
-    ...self,
+    ...clientRead,
     description: 'List explicit User Source metadata under current self authority.',
     inputSchema: z.object({}).strict(),
     outputSchema: z.object({ items: z.array(UserMemorySourceSchema) }),
@@ -245,7 +252,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
   },
   'memory.source.read': {
     stability: 'settled',
-    ...self,
+    ...clientRead,
     description: 'Read the exact captured bytes of one currently authorized User Source.',
     inputSchema: z.object({ sourceId: KnowledgeSourceIdSchema }).strict(),
     outputSchema: z.object({
@@ -255,7 +262,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
   },
   'memory.list': {
     stability: 'release-coupled',
-    ...self,
+    ...clientRead,
     description: 'List current admitted Memory without disclosing suppressed entries.',
     inputSchema: z.object({}).strict(),
     outputSchema: z.object({
@@ -266,7 +273,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
   },
   'memory.read': {
     stability: 'release-coupled',
-    ...self,
+    ...clientRead,
     description: 'Read one current admitted Memory page.',
     inputSchema: z.object({ pageId: PageIdSchema }).strict(),
     outputSchema: z.object({
@@ -279,7 +286,8 @@ export const MEMORY_OPERATION_DEFINITIONS = {
   },
   'memory.create': {
     stability: 'release-coupled',
-    ...self,
+    ...clientRead,
+    policyOperation: 'knowledge.write',
     description: 'Save exact personally authored Memory under a new page identity.',
     inputSchema: CreateMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,

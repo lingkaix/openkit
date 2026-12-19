@@ -25,6 +25,7 @@ import {
   removeLocalAiOracleDataRoot,
 } from '../test-support/local-ai-temp-root.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { listWorkspaceCapabilityCalls, listWorkspaceUsageRecords } from './capability-ledger.js';
 import { confirmContextDefaults } from './context-defaults.js';
@@ -190,6 +191,7 @@ export async function openTitleInstallation(input: {
   readonly mode?: 'local' | 'server';
   readonly withDefaultAgent?: boolean;
   readonly attachLlama?: boolean;
+  readonly delegateSupply?: boolean;
   readonly wideAssistant?: boolean;
   readonly llmPiAiClient?: PiAiGatewayClient;
 }): Promise<TitleInstallation> {
@@ -375,6 +377,7 @@ async function bootTitle(
     readonly mode?: 'local' | 'server';
     readonly withDefaultAgent?: boolean;
     readonly attachLlama?: boolean;
+    readonly delegateSupply?: boolean;
     readonly wideAssistant?: boolean;
     readonly llmPiAiClient?: PiAiGatewayClient;
   }
@@ -397,6 +400,9 @@ async function bootTitle(
   });
   if (input.withDefaultAgent) installDefaultAgent(dataRoot, mode);
   const coreDb = createTestCoreDb(dataRoot);
+  const operator = input.delegateSupply
+    ? await createTestOperationsAdministrator(coreDb)
+    : undefined;
   ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Local AI');
@@ -441,12 +447,14 @@ async function bootTitle(
     scope: 'workspace',
     workspaceIds: [workspace.id],
   });
-  const admin = createOpenKitAccessTokenRecord(coreDb, {
-    expiresAt: TOKEN_EXPIRY,
-    ownerUserId: FIXTURE_LOCAL_USER_ID,
-    scope: 'server-admin',
-    workspaceIds: [],
-  });
+  const admin =
+    operator?.token ??
+    createOpenKitAccessTokenRecord(coreDb, {
+      expiresAt: TOKEN_EXPIRY,
+      ownerUserId: FIXTURE_LOCAL_USER_ID,
+      scope: 'server-admin',
+      workspaceIds: [],
+    });
   return {
     app,
     manager,

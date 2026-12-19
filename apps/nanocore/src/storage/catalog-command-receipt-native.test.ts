@@ -20,6 +20,7 @@ import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createThread } from '../thread-routes.js';
 import {
@@ -224,6 +225,7 @@ async function fixture(c: Case = cases[0]) {
     rmSync(dataRoot, { recursive: true, force: true });
   });
   applyMigrations(coreDb);
+  const { token: operator } = await createTestOperationsAdministrator(coreDb);
   const userId = ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Original Catalog receipt');
@@ -321,7 +323,19 @@ async function fixture(c: Case = cases[0]) {
   });
   const call = (body: object = input, operation: OperationId = c.operation) =>
     Promise.resolve(
-      app.request(...operationRequest(operation, {}, { body: JSON.stringify(body) }))
+      app.request(
+        ...operationRequest(
+          operation,
+          {},
+          {
+            headers:
+              operation === 'catalog.shared-mcp-set-disabled'
+                ? { authorization: `Bearer ${operator.secret}` }
+                : {},
+            body: JSON.stringify(body),
+          }
+        )
+      )
     );
   const track = <T>(promise: Promise<T>) => {
     pending.add(promise);

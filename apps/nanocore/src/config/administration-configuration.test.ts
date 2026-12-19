@@ -1200,7 +1200,11 @@ describe('administration catalog configuration', () => {
     const f = await fixture();
     const app = new Hono<{ Variables: AuthVariables }>();
     app.use('*', async (context, next) => {
-      context.set('actor', f.actor);
+      context.set('actor', {
+        kind: 'session',
+        userId: f.actor.userId,
+        adminTokenId: f.token.tokenId,
+      });
       await next();
     });
     recordWorkspaceOwnerMembership({

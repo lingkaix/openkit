@@ -4,6 +4,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
+  setDefaultServerAdminTokenId,
 } from '../auth/access-token-store.js';
 import { listWorkspaceUsageRecords } from '../capability/usage-ledger.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
@@ -16,6 +17,7 @@ import {
 import { operationRequest } from '../test-support/operation-request.js';
 import { createPendingRequestFixture } from '../test-support/pending-request.js';
 import { setTestTurnTriggerActor, shutdownTestStoreWorker } from '../test-support/store.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { getWorkspaceMember } from '../workspace-sharing.js';
 import { commandInputHash } from './idempotent-command.js';
 import { type PendingRequestRecord, pendingRequestItemId } from './pending-requests.js';
@@ -105,13 +107,16 @@ async function fixture(
       await f.close();
     }
   });
+  if (!setDefaultServerAdminTokenId(f.coreDb, FIXTURE_LOCAL_USER_ID, admin.record.tokenId))
+    throw new Error('The session requires current administrator authority.');
+  const session = await signInTestUser(f.coreDb, FIXTURE_LOCAL_USER_ID);
   const post = (operation: string, input: Record<string, unknown>) =>
     f.app.request(
       ...operationRequest(
         operation,
         {},
         {
-          headers: { authorization: `Bearer ${admin.secret}`, 'content-type': 'application/json' },
+          headers: session.headers,
           body: JSON.stringify({ requestId: randomUUID(), ...input }),
         }
       )
@@ -142,7 +147,19 @@ async function fixture(
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
-  return { ...f, cleanup, workspaceId, pending, admin, post, raise, answer, turn, complete };
+  return {
+    ...f,
+    cleanup,
+    workspaceId,
+    pending,
+    admin,
+    session,
+    post,
+    raise,
+    answer,
+    turn,
+    complete,
+  };
 }
 
 /** Holds only the external Provider response; native admission and context remain real. */
@@ -468,7 +485,9 @@ it('validates a different administrator handoff decision separately from P execu
   expect(f.pending.read(secondItem.userInputRequestId)?.decidingActorContext).toEqual(
     expect.objectContaining({
       userId: FIXTURE_LOCAL_USER_ID,
-      tokenId: f.admin.record.tokenId,
+      kind: 'session',
+      sessionId: f.session.actor.sessionId,
+      adminTokenId: f.admin.record.tokenId,
     })
   );
   expect(

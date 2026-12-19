@@ -403,13 +403,21 @@ it('admits member Workspace updates once and refuses readonly or removed authori
     expect(store.getWorkspace('ws_00000000-0000-7000-8000-000000000001')).toEqual(before);
     expect(store.listCommandRequests()).toEqual(committedReceipts);
 
-    const owner = createOpenKitAccessTokenRecord(coreDb, {
-      ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-      scope: 'workspace',
-      workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
-      expiresAt: '2999-01-01T00:00:00.000Z',
+    const ownerApp = createAppWithWorkspaceAuthority({
+      store,
+      coreDb,
+      mode: 'server',
+      auth: {
+        api: {
+          getSession: async () => ({
+            session: { id: 'session_owner' },
+            user: { id: 'usr_00000000-0000-7011-88df-c2b1e8466b6f' },
+          }),
+        },
+        handler: async () => Response.json({ status: 'auth-ok' }),
+      },
     });
-    const removed = await app.request(
+    const removed = await ownerApp.request(
       ...operationRequest(
         'workspace.member-remove',
         {
@@ -417,7 +425,6 @@ it('admits member Workspace updates once and refuses readonly or removed authori
           targetUserId: 'usr_00000000-0000-7609-aed5-db4b5c95e76c',
         },
         {
-          headers: { authorization: `Bearer ${owner.secret}` },
           body: JSON.stringify({ expectedRevision: 1, requestId: randomUUID() }),
         }
       )

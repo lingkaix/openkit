@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,7 @@ import {
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -275,7 +277,8 @@ async function fixture(workspace = false) {
   release();
   const root = mkdtempSync(join(tmpdir(), 'mcp-lifecycle-native-'));
   const coreDb = createTestCoreDb(root);
-  const userId = ensureLocalUser(coreDb);
+  const { token: operator, actor } = await createTestOperationsAdministrator(coreDb);
+  const userId = actor.userId;
   const store = new FsStore({ dataRoot: root });
   let workspaceDb: ReturnType<typeof createTestWorkspaceDb> | undefined;
   const vault = createVaultUnlockState({
@@ -287,8 +290,7 @@ async function fixture(workspace = false) {
     coreDb,
     dataRoot: root,
     store,
-    localUserId: userId,
-    mode: 'local',
+    mode: 'server',
     vaultUnlockState: vault,
   });
   const id = `lifecycle-${randomUUID()}`;
@@ -337,7 +339,13 @@ async function fixture(workspace = false) {
   const send = (operation: OperationId, input: object) =>
     track(
       Promise.resolve(
-        app.request(...operationRequest(operation, {}, { body: JSON.stringify(input) }))
+        app.request(
+          ...operationRequest(
+            operation,
+            {},
+            { headers: { authorization: `Bearer ${operator.secret}` }, body: JSON.stringify(input) }
+          )
+        )
       )
     );
   const ok = async (operation: OperationId, input: object) => {
@@ -436,6 +444,7 @@ async function fixture(workspace = false) {
     root,
     coreDb,
     userId,
+    operator,
     store,
     ws,
     workspaceDb,
@@ -470,7 +479,11 @@ function previewIdentity(f: Fixture) {
   expect(new Set(started.map((event) => event.requestId))).toEqual(
     new Set([started[0]!.requestId])
   );
-  expect(started[0]!.actor).toEqual({ kind: 'user', id: f.userId });
+  expect(started[0]!.actor).toEqual({
+    kind: 'integration',
+    id: f.operator.tokenId,
+    responsibleUserId: f.userId,
+  });
   expect(started[0]!.requestId).toEqual(expect.any(String));
   return started[0]!.requestId;
 }
@@ -484,7 +497,9 @@ function original(f: Fixture, state: State, preview: boolean, credentials = fals
   if (state === 'starting') expect(f.contacts(), 'HTTP contact must await Audit.').toEqual([]);
   expect(event).toMatchObject({
     workspaceId: preview ? null : f.ws!.id,
-    actor: preview ? { kind: 'user', id: f.userId } : null,
+    actor: preview
+      ? { kind: 'integration', id: f.operator.tokenId, responsibleUserId: f.userId }
+      : null,
     requestId: preview ? previewIdentity(f) : null,
     category: 'capability',
     resource: `mcp-server:${f.id}`,
@@ -583,7 +598,7 @@ it.each(['ack', 'rollback', 'lost-ack'] as const)(
     expect(selected()).toHaveLength(1);
     expect(selected()[0]).toMatchObject({
       requestId,
-      actor: { kind: 'user', id: f.userId },
+      actor: { kind: 'integration', id: f.operator.tokenId, responsibleUserId: f.userId },
       action,
       outcome: 'unknown',
     });

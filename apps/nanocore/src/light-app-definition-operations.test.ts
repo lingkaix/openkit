@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   renameSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -17,6 +16,7 @@ import { openCoreDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { createTestOperationsAdministrator } from './test-support/operations-delegation.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
@@ -25,15 +25,23 @@ it('imports, pins, activates and restores a reusable definition through public o
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-definition-operations-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
-  const ownerUserId = ensureLocalUser(coreDb);
+  const {
+    token,
+    signInOwner,
+    actor: { userId: ownerUserId },
+  } = await createTestOperationsAdministrator(coreDb);
   const store = createTestStore({ dataRoot });
   const workspace = await store.createWorkspace('Definition lifecycle');
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
-  const app = createApp({ coreDb, dataRoot, store, mode: 'local' });
+  const human = await signInOwner();
+  const app = createApp({ coreDb, dataRoot, store, mode: 'server', auth: human.auth });
   const call = (operation: string, input: object) =>
     app.request(`/api/app/operations/${operation}`, {
       method: 'POST',
       headers: {
+        ...(operation.startsWith('catalog.')
+          ? { authorization: `Bearer ${token.secret}` }
+          : human.headers),
         'content-type': 'application/json',
         ...('requestId' in input && typeof input.requestId === 'string'
           ? { 'x-openkit-request-id': input.requestId }

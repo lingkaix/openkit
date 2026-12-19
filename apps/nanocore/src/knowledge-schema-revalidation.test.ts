@@ -12,10 +12,7 @@ import {
 } from '@openkit/protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from './audit-events.js';
-import {
-  createOpenKitAccessTokenRecord,
-  revokeOpenKitAccessTokenRecord,
-} from './auth/access-token-store.js';
+import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import * as notebookAdmission from './knowledge/notebook-workspace-owner.js';
 import * as retrieval from './retrieval-knowledge-adapter.js';
 import * as knowledgePreparation from './storage/control-store-knowledge.js';
@@ -32,7 +29,9 @@ import {
   createTestCoreDb,
   createTestStore,
   createTestWorkspaceDb,
+  deleteTestAuthSession,
 } from './test-support/store.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 
@@ -382,14 +381,23 @@ async function fixture() {
     workspaceIds: [workspace.id],
     expiresAt: '2999-01-01T00:00:00.000Z',
   });
-  const app = createAppWithWorkspaceAuthority({ mode: 'server', coreDb, dataRoot, store });
+  const human = await signInTestUser(coreDb, userId);
+  const app = createAppWithWorkspaceAuthority({
+    mode: 'server',
+    coreDb,
+    dataRoot,
+    store,
+    auth: human.auth,
+  });
   const call = async (operation: string, input: Record<string, unknown>) => {
     const requestId = typeof input.requestId === 'string' ? input.requestId : randomUUID();
     const response = await app.request(`/api/app/operations/${operation}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${writer.secret}`,
+        ...(operation === 'knowledge.schema.apply'
+          ? human.headers
+          : { authorization: `Bearer ${writer.secret}` }),
         'x-openkit-request-id': requestId,
       },
       body: JSON.stringify({
@@ -444,7 +452,17 @@ async function fixture() {
     baseRevision: initial.head.notebookCommit,
     schemaText: `${initial.scopeSchemaText}\n# Explicit reviewed schema change for QA039.\n`,
   };
-  return { coreDb, userId, store, workspace, writer, call, selection, initial, input };
+  return {
+    coreDb,
+    userId,
+    store,
+    workspace,
+    writerSessionId: human.actor.sessionId,
+    call,
+    selection,
+    initial,
+    input,
+  };
 }
 
 it('checks the complete schema closure once per synchronous preview and apply inspection', async () => {
@@ -614,7 +632,7 @@ it('checks the complete schema closure once per synchronous preview and apply in
   }
 });
 
-it('refuses schema publication when the actual writer token is revoked before the native forecast decision', async () => {
+it('refuses schema publication when the actual writer session ends before the native forecast decision', async () => {
   const f = await fixture();
   const preview = await f.call('knowledge.schema.preview', f.input);
   expect(preview.status, JSON.stringify(preview.body)).toBe(200);
@@ -642,7 +660,7 @@ it('refuses schema publication when the actual writer token is revoked before th
     decisions: [],
     histories: [],
     proofs: [],
-    beforeForecast: () => revokeOpenKitAccessTokenRecord(f.coreDb, f.writer.tokenId),
+    beforeForecast: () => deleteTestAuthSession(f.coreDb, f.writerSessionId),
     injections: 0,
     injectionError: undefined,
   });
@@ -668,7 +686,8 @@ it('refuses schema publication when the actual writer token is revoked before th
           }))
       : []
   ).toEqual(historyBefore);
-  expect(applied.status, JSON.stringify(applied.body)).toBe(403);
+  expect(applied.status, JSON.stringify(applied.body)).toBe(401);
+  expect(applied.body).toMatchObject({ code: 'core.auth.unauthenticated' });
   expect(f.selection().head).toEqual(f.initial.head);
   expect(f.selection().scopeSchemaText).toBe(f.initial.scopeSchemaText);
   const db = createTestWorkspaceDb(f.coreDb.dataRoot, f.workspace.id);

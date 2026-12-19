@@ -189,6 +189,11 @@ async function server() {
     tokenExpiresAt: EXPIRY,
   });
   const admin = await tokenActor(f, owner.token);
+  const issuer: Actor = {
+    kind: 'session',
+    userId: admin.userId,
+    adminTokenId: owner.record.tokenId,
+  };
   const auth = createBetterAuth(f.db, {
     openKitConfig: { auth: { signup: { enabled: true } } },
     mode: 'local',
@@ -213,12 +218,13 @@ async function server() {
     .tokens()
     ['token.create'](
       { ownerUserId: human.userId, scope: 'server-admin', workspaceIds: [], expiresAt: EXPIRY },
-      context(admin)
+      context(issuer)
     );
   const backup = await tokenActor(f, issued.token);
   return {
     f,
     admin,
+    issuer,
     backup,
     adminTokenId: owner.record.tokenId,
     backupTokenId: issued.record.tokenId,
@@ -406,7 +412,7 @@ describe('E8 person-invoked report preparation', () => {
       .tokens()
       ['token.create'](
         { ownerUserId: other.userId, scope: 'server-admin', workspaceIds: [], expiresAt: EXPIRY },
-        context(s.admin)
+        context(s.issuer)
       );
     const adminTokenId = resolveSessionDeploymentAdminTokenId(f.db, other.userId);
     if (!adminTokenId) throw new Error('Actual current session administrator token required.');
@@ -438,7 +444,7 @@ describe('E8 person-invoked report preparation', () => {
       .tokens()
       ['token.create'](
         { ownerUserId: s.admin.userId, scope: 'server-admin', workspaceIds: [], expiresAt: EXPIRY },
-        context(s.admin)
+        context(s.issuer)
       );
     const app = createApp({ coreDb: f.db, store: f.store, mode: 'server', auth });
     const before = f.store.listArtifacts(otherWorkspaceId);

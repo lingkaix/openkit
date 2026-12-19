@@ -12,7 +12,7 @@ const SHA256 = /^sha256:[a-f0-9]{64}$/;
 
 /** Authenticated actor retained in Skill version and decision lineage. */
 export const SkillCatalogProducerSchema = z
-  .object({ id: z.string().min(1), kind: z.enum(['user', 'agent', 'system']) })
+  .object({ id: z.string().min(1), kind: z.enum(['user', 'agent', 'system', 'integration']) })
   .strict();
 
 /** Exact source facts of the first admission of immutable Skill bytes. */

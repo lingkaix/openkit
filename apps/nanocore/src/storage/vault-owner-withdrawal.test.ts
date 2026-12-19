@@ -496,10 +496,9 @@ describe('departed User owner withdrawal', () => {
       expiresAt: '2999-01-01T00:00:00.000Z',
     });
     const actor: Actor = {
-      kind: 'token',
+      kind: 'session',
       userId: f.other.userId,
-      tokenId: issued.record.tokenId,
-      tokenScope: 'server-admin',
+      adminTokenId: issued.record.tokenId,
     };
     const actualDb = openUserDb(f.root, f.other.userId);
     applyScopedMigrations(actualDb);
@@ -516,7 +515,7 @@ describe('departed User owner withdrawal', () => {
               operation: 'vault.grant-withdraw',
               subject: expect.objectContaining({
                 actor: { kind: 'user', id: actor.userId },
-                credentialKind: 'token',
+                credentialKind: 'session',
               }),
             }),
           }),
@@ -945,10 +944,9 @@ describe('personal Login metadata operations', () => {
       expiresAt: '2999-01-01T00:00:00.000Z',
     });
     const actor: Actor = {
-      kind: 'token',
+      kind: 'session',
       userId: f.other.userId,
-      tokenId: token.record.tokenId,
-      tokenScope: 'server-admin',
+      adminTokenId: token.record.tokenId,
     };
     const actualDb = openUserDb(f.root, actor.userId);
     applyScopedMigrations(actualDb);
@@ -967,7 +965,7 @@ describe('personal Login metadata operations', () => {
               role: 'final',
               subject: expect.objectContaining({
                 actor: { kind: 'user', id: actor.userId },
-                credentialKind: 'token',
+                credentialKind: 'session',
               }),
             }),
           }),
@@ -1603,7 +1601,7 @@ describe('User acquisition authority after stock refresh', () => {
           expiresAt: '2999-01-01T00:00:00.000Z',
         });
         tokenId = record.tokenId;
-        actor = { kind: 'token', userId: f.owner.userId, tokenId, tokenScope: 'server-admin' };
+        actor = { kind: 'session', userId: f.owner.userId, adminTokenId: tokenId };
       }
       const backend = f.unlockState.backend();
       const store = vi.spyOn(backend, 'store');

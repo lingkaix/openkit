@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,6 +26,7 @@ import {
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
@@ -50,6 +52,9 @@ async function fixture(explicitSetupVersion = true) {
   const coreDb = openCoreDb(dataRoot);
   databases.push(coreDb);
   applyMigrations(coreDb);
+  const operator = explicitSetupVersion
+    ? undefined
+    : await createTestOperationsAdministrator(coreDb);
   const localUserId = ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Exact Skill selection');
@@ -141,6 +146,7 @@ async function fixture(explicitSetupVersion = true) {
     app.request(...operationRequest('turn.start', {}, { body: JSON.stringify(input) }));
   return {
     app,
+    operator,
     call,
     coreDb,
     dataRoot,
@@ -348,6 +354,7 @@ it('retains the winning pin Audit only for pin-selected supply, without copying 
         'catalog.skill-pin',
         {},
         {
+          headers: { authorization: `Bearer ${f.operator!.token.secret}` },
           body: JSON.stringify({
             workspaceId: f.workspace.id,
             requestId,

@@ -1,7 +1,11 @@
 import { readFile } from 'node:fs/promises';
-import { createCoreClient, createRequestId } from '@openkit/core-client';
+import { createRequestId } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  signInWithSupplyOperator,
+  startIsolatedWebStack,
+} from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
 
@@ -12,10 +16,11 @@ test.afterEach(async () => {
 });
 
 /** Retained inspection preserves exact bytes and leaves selection to an explicit catalog command. */
-test('inspects retained Skill bytes and explicitly selects a different version', async ({
+test('inspects retained Skill bytes and shows selection only after a delegated change', async ({
   page,
 }) => {
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  const client = await signInWithSupplyOperator(stack, page);
   await page.goto(`${stack.webUrl}/settings/workspaces/new`);
   await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Skill inspection');
   const creation = page.waitForResponse(
@@ -29,7 +34,6 @@ test('inspects retained Skill bytes and explicitly selects a different version',
   const { id: workspaceId } = (await created.json()) as { id: string };
   await expect(page.getByRole('heading', { name: 'Needs you', exact: true })).toBeVisible();
 
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
   const binary = Buffer.from([0xff, 0xfe, 0x00, 0x80]);
   const firstText =
     '---\nname: browser-inspection\ndescription: Inspect retained Skill bytes.\n---\nFirst retained instructions.\n';
@@ -99,7 +103,22 @@ test('inspects retained Skill bytes and explicitly selects a different version',
   await page
     .getByRole('button', { name: `Use ${second.version.digest.slice(7, 15)}`, exact: true })
     .click();
-  expect((await selection).ok()).toBe(true);
+  expect((await selection).status()).toBe(403);
+  const unchanged = await client.operations['catalog.read']({ workspaceId });
+  expect(unchanged.revision).toBe(second.revision);
+  expect(unchanged.skills.find((entry) => entry.id === first.entry.id)?.currentDigest).toBe(
+    first.version.digest
+  );
+  await client.operations['catalog.skill-select']({
+    workspaceId,
+    skillId: first.entry.id,
+    digest: second.version.digest,
+    expectedCurrentDigest: first.version.digest,
+    expectedRevision: second.revision,
+    requestId: createRequestId(),
+  });
+  await page.reload();
+  await page.getByRole('button', { name: 'Inspect Skill history', exact: true }).click();
   await expect(
     page.getByRole('button', { name: `Current ${second.version.digest.slice(7, 15)}`, exact: true })
   ).toBeDisabled();

@@ -31,6 +31,7 @@ import { seedDemoWorkspace } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { closeTestCoreDb, createTestStore, initializeTestCore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getVaultGrant } from './vault-grants.js';
@@ -42,7 +43,7 @@ import { createVaultUnlockState } from './vault-unlock-state.js';
  *
  * @returns Hono app, migrated Core DB, and deterministic unlock key material.
  */
-async function createVaultAdminApp() {
+async function createVaultAdminApp(delegated = false) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-admin-routes-'));
   const coreDb = openCoreDb(dataRoot);
   const masterKey = Buffer.alloc(32, 9);
@@ -63,6 +64,7 @@ async function createVaultAdminApp() {
   });
 
   applyMigrations(coreDb);
+  const operator = delegated ? (await createTestOperationsAdministrator(coreDb)).token : undefined;
   ensureLocalUser(coreDb);
   const store = createTestStore({ dataRoot });
   await seedDemoWorkspace(store);
@@ -73,6 +75,7 @@ async function createVaultAdminApp() {
   });
 
   return {
+    operator,
     app: createApp({ coreDb, dataRoot, runtimeConfigManager, store, vaultUnlockState }),
     coreDb,
     dataRoot,
@@ -654,7 +657,7 @@ describe('vault admin app API', () => {
           )
         );
         expect(response.status).toBe(403);
-        await expect(response.json()).resolves.toMatchObject({ code: 'deployment_admin_required' });
+        await expect(response.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
       }
       expect(vaultUnlockState.backend().listReferences()).toEqual([]);
     } finally {
@@ -666,14 +669,18 @@ describe('vault admin app API', () => {
   it.each(['token', 'session'] as const)(
     'accepts workspace secret enrollment from a deployment-admin %s',
     async (kind) => {
-      const { coreDb, dataRoot, masterKey, vaultUnlockState } = await createVaultAdminApp();
+      const { operator, coreDb, dataRoot, masterKey, vaultUnlockState } = await createVaultAdminApp(
+        kind === 'token'
+      );
       vaultUnlockState.unlock({ masterKey });
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2999-01-01T00:00:00.000Z',
-      });
+      const admin =
+        operator ??
+        createOpenKitAccessTokenRecord(coreDb, {
+          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          scope: 'server-admin',
+          workspaceIds: [],
+          expiresAt: '2999-01-01T00:00:00.000Z',
+        });
       const auth: BetterAuthServer = {
         api: {
           getSession: async () =>
@@ -754,7 +761,8 @@ describe('vault admin app API', () => {
   });
 
   it('stores and rotates an authored provider API key without echoing secret material', async () => {
-    const { app, coreDb, dataRoot, masterKey, vaultUnlockState } = await createVaultAdminApp();
+    const { operator, app, coreDb, dataRoot, masterKey, vaultUnlockState } =
+      await createVaultAdminApp(true);
     const providersRoot = join(dataRoot, 'config', 'providers');
     const firstApiKey = 'xai-test-api-key-first';
     const replacementApiKey = 'xai-test-api-key-replacement';
@@ -787,7 +795,10 @@ describe('vault admin app API', () => {
           { providerId: 'xai-api' },
           {
             method: 'PUT',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              authorization: `Bearer ${operator!.secret}`,
+              'content-type': 'application/json',
+            },
             body: JSON.stringify({ apiKey: firstApiKey }),
           }
         )
@@ -819,7 +830,10 @@ describe('vault admin app API', () => {
           { providerId: 'xai-api' },
           {
             method: 'PUT',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              authorization: `Bearer ${operator!.secret}`,
+              'content-type': 'application/json',
+            },
             body: JSON.stringify({ apiKey: replacementApiKey }),
           }
         )
@@ -861,7 +875,8 @@ describe('vault admin app API', () => {
   });
 
   it('rejects a response-unsafe provider id before any Vault or Core effect', async () => {
-    const { app, coreDb, dataRoot, masterKey, vaultUnlockState } = await createVaultAdminApp();
+    const { operator, app, coreDb, dataRoot, masterKey, vaultUnlockState } =
+      await createVaultAdminApp(true);
     const providersRoot = join(dataRoot, 'config', 'providers');
 
     mkdirSync(providersRoot, { recursive: true });
@@ -885,7 +900,10 @@ describe('vault admin app API', () => {
           { providerId: 'okt_demo' },
           {
             method: 'PUT',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              authorization: `Bearer ${operator!.secret}`,
+              'content-type': 'application/json',
+            },
             body: JSON.stringify({ apiKey: 'response-safety-test-key' }),
           }
         )
@@ -904,7 +922,8 @@ describe('vault admin app API', () => {
   });
 
   it('returns an audited typed failure when any authored provider file is malformed', async () => {
-    const { app, coreDb, dataRoot, masterKey, vaultUnlockState } = await createVaultAdminApp();
+    const { operator, app, coreDb, dataRoot, masterKey, vaultUnlockState } =
+      await createVaultAdminApp(true);
     const providersRoot = join(dataRoot, 'config', 'providers');
 
     mkdirSync(providersRoot, { recursive: true });
@@ -929,7 +948,10 @@ describe('vault admin app API', () => {
           { providerId: 'provider-demo' },
           {
             method: 'PUT',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              authorization: `Bearer ${operator!.secret}`,
+              'content-type': 'application/json',
+            },
             body: JSON.stringify({ apiKey: 'malformed-config-test-key' }),
           }
         )
@@ -954,7 +976,8 @@ describe('vault admin app API', () => {
   });
 
   it('records recovery-required evidence when backend store succeeds before Core insert fails', async () => {
-    const { app, coreDb, dataRoot, masterKey, vaultUnlockState } = await createVaultAdminApp();
+    const { operator, app, coreDb, dataRoot, masterKey, vaultUnlockState } =
+      await createVaultAdminApp(true);
     const providersRoot = join(dataRoot, 'config', 'providers');
     const apiKey = 'partial-effect-test-key';
 
@@ -988,7 +1011,10 @@ describe('vault admin app API', () => {
           { providerId: 'provider-failure' },
           {
             method: 'PUT',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              authorization: `Bearer ${operator!.secret}`,
+              'content-type': 'application/json',
+            },
             body: JSON.stringify({ apiKey }),
           }
         )
@@ -1569,17 +1595,12 @@ describe('vault admin app API', () => {
     }
   });
 
-  it('allows server-admin bearer tokens to use the server-wide vault API', async () => {
+  it('allows delegated provider setup and use listing but refuses bearer lock', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-admin-token-authority-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
+    const { token: admin } = await createTestOperationsAdministrator(coreDb);
     ensureLocalUser(coreDb);
-    const admin = createOpenKitAccessTokenRecord(coreDb, {
-      expiresAt: '2999-01-01T00:00:00.000Z',
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      scope: 'server-admin',
-      workspaceIds: [],
-    });
     const workspaceToken = createOpenKitAccessTokenRecord(coreDb, {
       expiresAt: '2999-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -1686,7 +1707,10 @@ describe('vault admin app API', () => {
       expect(JSON.stringify(await apiKeyResponse.json())).not.toContain(
         'server-admin-provider-key'
       );
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(403);
+      await expect(response.clone().json()).resolves.toMatchObject({
+        code: 'workspace_access_denied',
+      });
       expect(JSON.stringify(await response.json())).not.toContain(admin.secret);
       expect(useRecords.status).toBe(200);
       for (const deniedResponse of denied) {

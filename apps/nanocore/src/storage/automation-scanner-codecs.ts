@@ -1,3 +1,4 @@
+import { AuditAuthenticationSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
   AutomationDefinitionMutationSchema,
@@ -24,6 +25,7 @@ export const ControlAutomationScannerSchema = z.discriminatedUnion('action', [
     mutation: AutomationDefinitionMutationSchema,
     userId: id,
     actor: automationActorSchema.optional(),
+    authentication: AuditAuthenticationSchema.optional(),
     timestamp,
   }),
   z.strictObject({ action: z.literal('wake') }),

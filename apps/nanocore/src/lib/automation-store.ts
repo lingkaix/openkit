@@ -4,7 +4,7 @@ import {
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
 } from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
+import { type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import type {
   ControlAutomationScanner,
@@ -24,7 +24,11 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 
 export { AutomationMutationError, AutomationRecordNotFoundError };
 
-type Auth = { readonly actor: Actor; readonly revalidate?: () => Promise<void> };
+type Auth = {
+  readonly actor: Actor;
+  readonly authentication: AuditEvent['authentication'];
+  readonly revalidate?: () => Promise<void>;
+};
 
 /** The registry selects the owner. Only the selected Workspace reads or writes a schedule. */
 export class AutomationStore {
@@ -162,7 +166,7 @@ export class AutomationStore {
           timestamp: this.now(),
           userId,
           mutation,
-          ...(auth ? { actor: auth.actor } : {}),
+          ...(auth ? { actor: auth.actor, authentication: auth.authentication } : {}),
         },
         'schedule',
         auth?.revalidate

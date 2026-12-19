@@ -20,6 +20,7 @@ import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { disposeTestStore } from './test-support/store.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from './workspace-materials.js';
 
@@ -129,13 +130,15 @@ async function fixture(member = true, acceptingProductWork = true, privateOrigin
 async function projections(
   f: Awaited<ReturnType<typeof fixture>>,
   token?: string,
-  operationId?: string
+  operationId?: string,
+  human?: Awaited<ReturnType<typeof signInTestUser>>
 ) {
   const headers = {
     'content-type': 'application/json',
-    ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...(human ? human.headers : token ? { authorization: `Bearer ${token}` } : {}),
   };
-  const app = token ? createApp({ ...f.options, mode: 'server' }) : f.app;
+  const app =
+    human || token ? createApp({ ...f.options, mode: 'server', auth: human?.auth }) : f.app;
   const client = createCoreClient({
     baseUrl: 'http://127.0.0.1',
     headers,
@@ -573,7 +576,11 @@ describe('Artifact definition projections', () => {
       'apps/nanocore/src/openapi.ts',
       'apps/nanocore/src/auth/operation-access.ts',
     ]) {
-      const source = readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8');
+      let source = readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8');
+      if (path === 'apps/nanocore/src/auth/operation-access.ts')
+        source = source.replace(/const decisions = definitions\([\s\S]*?\);/, (block) =>
+          block.replace(/'(?:artifact\.review\.select|artifact\.review\.decide)'/g, '')
+        );
       for (const id of [
         ...Object.keys(inputs).filter(
           (id) =>
@@ -653,9 +660,24 @@ describe('Artifact definition projections', () => {
               : ['ws_00000000-0000-7000-8000-000000000001'],
           expiresAt: '2099-01-01T00:00:00.000Z',
         }).secret;
+        const human = await signInTestUser(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001');
         async function compare(id: string, input: Record<string, unknown>) {
           let expected: unknown;
-          for (const [projection, project] of Object.entries(await projections(f, token, id))) {
+          const review = id === 'artifact.review.select' || id === 'artifact.review.decide';
+          const bearer = await projections(f, token, id);
+          let paths: Partial<typeof bearer> = bearer;
+          if (review) {
+            const request = { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', ...input };
+            for (const project of Object.values(bearer))
+              await expect(project(id, request)).rejects.toMatchObject({
+                code: 'workspace_access_denied',
+                status: 403,
+              });
+            const { http, client } = await projections(f, undefined, id, human);
+            paths = { http, client };
+          }
+          for (const [projection, project] of Object.entries(paths)) {
+            if (!project) throw new Error('Missing Artifact projection');
             let result: unknown;
             try {
               result = await project(id, {
@@ -999,13 +1021,22 @@ describe('Artifact definition projections', () => {
         workspaceIds: ['ws_00000000-0000-7000-8000-000000000001', other.id],
         expiresAt: '2099-01-01T00:00:00.000Z',
       }).secret;
-      for (const project of Object.values(await projections(f, token))) {
+      const human = await signInTestUser(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001');
+      const { http, client } = await projections(f, undefined, undefined, human);
+      for (const project of [http, client])
         await expect(
           project('artifact.review.select', {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             ...inputs['artifact.review.select'],
           })
         ).rejects.toMatchObject({ message: 'Artifact not found.', status: 404 });
+      for (const project of Object.values(await projections(f, token))) {
+        await expect(
+          project('artifact.review.select', {
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            ...inputs['artifact.review.select'],
+          })
+        ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
         await expect(
           project('artifact.read', {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

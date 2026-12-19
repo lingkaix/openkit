@@ -16,6 +16,8 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { loadWorkspaceResourceCatalog, readWorkspaceSkillSnapshot } from './resource-catalog.js';
 
@@ -45,7 +47,9 @@ async function fixture(
   const coreDb = openCoreDb(dataRoot);
   cleanups.push(() => coreDb.sqlite.close());
   applyMigrations(coreDb);
+  const { token: operator } = await createTestOperationsAdministrator(coreDb);
   const userId = ensureLocalUser(coreDb);
+  const owner = await signInTestUser(coreDb, userId);
   const privateOwnerUserId = options.privateOwner === 'self' ? userId : options.privateOwner;
   const store = new FsStore({ dataRoot });
   const workspace = options.personal
@@ -102,10 +106,7 @@ async function fixture(
     dataRoot,
     store,
     mode: 'server',
-    auth: {
-      api: { getSession: async () => null },
-      handler: async () => new Response(null, { status: 404 }),
-    },
+    auth: owner.auth,
   });
   const input = {
     workspaceId: workspace.id,
@@ -116,10 +117,24 @@ async function fixture(
     summary: 'Synthetic native submission.',
     artifact: { artifactId: artifact.id, version: artifact.version, contentDigest },
   };
-  return { app, artifact, coreDb, dataRoot, input, store, thread, token, turn, userId, workspace };
+  return {
+    app,
+    operator,
+    owner,
+    artifact,
+    coreDb,
+    dataRoot,
+    input,
+    store,
+    thread,
+    token,
+    turn,
+    userId,
+    workspace,
+  };
 }
 
-/** Crosses the real HTTP/native admission boundary with the current retained bearer. */
+/** The member submits, the human decides and the delegated operator pins. */
 function call(f: Awaited<ReturnType<typeof fixture>>, operation: OperationId, input: unknown) {
   return f.app.request(
     ...operationRequest(
@@ -127,7 +142,12 @@ function call(f: Awaited<ReturnType<typeof fixture>>, operation: OperationId, in
       {},
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${f.token.secret}` },
+        headers:
+          operation === 'catalog.skill-candidate-decide'
+            ? f.owner.headers
+            : {
+                authorization: `Bearer ${operation === 'catalog.skill-pin' ? f.operator.secret : f.token.secret}`,
+              },
         body: JSON.stringify(input),
       }
     )

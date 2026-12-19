@@ -22,6 +22,7 @@ import {
 } from '../knowledge/scoped-notebook-publication.js';
 import { FsStore } from '../lib/store.js';
 import { commandInputHash, type InflightIdempotentCommand } from '../runtime/idempotent-command.js';
+import { createTestSessionActor } from '../test-support/app.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
@@ -753,7 +754,11 @@ it('publishes and replays exact human Server Review through the public operation
     candidateRevision: proposal.candidateRevision,
     decision: 'accepted' as const,
   };
-  const human = { kind: 'public' as const, actor: f.input.actor, delivery: 'human' as const };
+  const human = {
+    kind: 'public' as const,
+    actor: createTestSessionActor(f.input.coreDb, f.input.actor.userId),
+    delivery: 'human' as const,
+  };
   f.queryOnly();
   const invoke = createOperationInvocation({
     ...f.input,

@@ -59,6 +59,7 @@ import {
   operationFixture,
   operationProjections,
 } from './test-support/operation-projections.js';
+import { createTestUserClient } from './test-support/operations-delegation.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
@@ -352,12 +353,7 @@ describe('shared family contract', () => {
         details: { limit: 'records', maximum: 2 },
         path: ['/data'],
       });
-      const token = createOpenKitAccessTokenRecord(f.coreDb, {
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      });
+      const token = createTestUserClient(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001');
       const remote = await f.app.request('/mcp', {
         method: 'POST',
         headers: {
@@ -1839,7 +1835,14 @@ import { executeGoalOperation, readGoalView } from './runtime/goal-owner.js';
 import { readPendingRequest } from './runtime/pending-requests.js';
 
 it('discloses and grants a Coordinator proposal to the current administrator without membership, retaining actual attribution and refusing revoked consumption', async () => {
-  const f = await operationFixture({ mode: 'server' });
+  let signedIn: { user: { id: string } } | null = null;
+  const f = await operationFixture({
+    mode: 'server',
+    auth: {
+      api: { getSession: async () => signedIn },
+      handler: async () => Response.json({}),
+    },
+  });
   const db = openWorkspaceDb(f.command.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   applyScopedMigrations(db);
   try {
@@ -1908,7 +1911,8 @@ it('discloses and grants a Coordinator proposal to the current administrator wit
       db
     );
     const request = proposed.requests[0]!;
-    const admin = await publicJourneyProjections(f, issued.secret);
+    signedIn = { user: { id: administrator.id } };
+    const admin = await publicJourneyProjections(f);
     expect(
       resolveWorkspaceMembershipRelation(f.coreDb, scope.workspaceId, administrator.id)
     ).toBeNull();
@@ -1940,9 +1944,9 @@ it('discloses and grants a Coordinator proposal to the current administrator wit
       governedIntent: request.exactIntent,
       decidingActor: { kind: 'user', id: administrator.id },
       decidingActorContext: {
-        kind: 'token',
+        kind: 'session',
         userId: administrator.id,
-        tokenId: issued.record.tokenId,
+        adminTokenId: issued.record.tokenId,
       },
     };
     expect(readPendingRequest(db.sqlite, request.requestId)).toMatchObject({
@@ -2203,12 +2207,7 @@ describe('#144 private native invocation and public exclusion', () => {
 
   it('omits and refuses the private operation in remote MCP discovery and invocation', async () => {
     const f = await operationFixture();
-    const token = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const token = createTestUserClient(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001');
     const request = async (name: string, args: Record<string, unknown>) => {
       const response = await f.app.request('/mcp', {
         method: 'POST',
@@ -2331,7 +2330,7 @@ describe('personal Login operation projections', () => {
     }
   );
 
-  it('preserves reference-only unknown observations through real HTTP, Core Client, CLI and remote MCP calls', async () => {
+  it('preserves personal Login observations for humans and denies all three calls to User MCP', async () => {
     for (const id of ['vault.login-list', 'vault.login-quarantine', 'vault.login-release'])
       expect(Object.hasOwn(OPERATION_DEFINITIONS, id)).toBe(true);
     const f = await operationFixture();
@@ -2357,12 +2356,7 @@ describe('personal Login operation projections', () => {
         'O1 prerequisite must succeed before this can decide public behavior'
       ).toMatchObject({ login: input.login });
       const projections = await publicJourneyProjections(f);
-      const issued = createOpenKitAccessTokenRecord(f.coreDb, {
-        ownerUserId: input.userId,
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2999-01-01T00:00:00.000Z',
-      });
+      const issued = createTestUserClient(f.coreDb, input.userId, '2999-01-01T00:00:00.000Z');
       const remote = async (operation: string, value: Record<string, unknown>) => {
         const response = await f.app.request('/mcp', {
           method: 'POST',
@@ -2382,10 +2376,18 @@ describe('personal Login operation projections', () => {
         const envelope = (await response.json()) as {
           result: { isError?: boolean; content: Array<{ text: string }> };
         };
-        expect(envelope.result.isError).not.toBe(true);
-        return JSON.parse(envelope.result.content[0]!.text) as unknown;
+        expect(envelope.result.isError).toBe(true);
+        expect(JSON.parse(envelope.result.content[0]!.text)).toMatchObject({
+          code: 'workspace_access_denied',
+          status: 403,
+        });
+        const { getVaultReference } = await import('./vault/vault-references.js');
+        expect(getVaultReference(f.coreDb, reference.referenceId)).toEqual(reference);
       };
-      for (const call of [...Object.values(projections), remote]) {
+      await remote('vault.login-list', {});
+      await remote('vault.login-quarantine', { referenceId: reference.referenceId });
+      await remote('vault.login-release', { referenceId: reference.referenceId });
+      for (const call of Object.values(projections)) {
         const view = {
           referenceId: reference.referenceId,
           provider: 'codex',
@@ -2401,6 +2403,7 @@ describe('personal Login operation projections', () => {
         await expect(
           call('vault.login-release', { referenceId: reference.referenceId })
         ).resolves.toEqual(view);
+        await expect(call('vault.login-list', {})).resolves.toEqual({ items: [view] });
       }
     } finally {
       f.coreDb.sqlite.close();

@@ -240,7 +240,12 @@ const SERVER_FAMILY_OPERATIONS = {
 
 /** Exact primary target; an explicit User id selects administrative inspection, while self omits it. */
 export type ProductAccessTarget =
-  | { readonly kind: 'user'; readonly userId?: string; readonly active?: boolean }
+  | {
+      readonly kind: 'user';
+      readonly userId?: string;
+      readonly active?: boolean;
+      readonly memory?: 'read' | 'create';
+    }
   | {
       readonly kind: 'invitation';
       readonly invitationId: string;
@@ -1040,7 +1045,11 @@ export function compilePolicyGraph(
           bind(
             member,
             facts.credential.scope === 'user'
-              ? ['workspace.write', 'invitation.respond']
+              ? current.memory === 'create'
+                ? ['knowledge.read', 'knowledge.write']
+                : current.memory === 'read'
+                  ? ['knowledge.read']
+                  : ['workspace.write', 'invitation.respond']
               : IDENTITY_OPERATIONS,
             'assoc:user-authenticated'
           );

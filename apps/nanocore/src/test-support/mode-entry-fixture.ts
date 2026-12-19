@@ -14,6 +14,7 @@ import {
 import { allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { expect, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import { createBetterAuth } from '../auth/better-auth.js';
 import {
   admitWorkspaceMemberInWorkspaceDb,
   withWorkspaceMembershipWriteTransaction,
@@ -304,6 +305,7 @@ export async function assistantWiringFixture(
   await preparePending?.({ coreDb, store, actorUserId, thread });
   const app = createApp({
     mode: memberCredential ? 'server' : 'local',
+    ...(memberCredential ? { auth: createBetterAuth(coreDb, { env: {} }) } : {}),
     coreDb,
     dataRoot,
     store,

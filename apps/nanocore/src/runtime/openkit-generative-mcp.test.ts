@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { afterEach, describe, expect, it } from 'vitest';
+import { importWorkspaceLightAppDefinition } from '../catalog/light-app-catalog.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
@@ -148,18 +149,30 @@ describe('openkit-generative MCP', () => {
       const apps = listed.structuredContent as { items: Array<{ appId: string; title: string }> };
       expect(apps.items.some((item) => item.title === SCHEMA.title)).toBe(true);
       expect(created.structuredContent).toMatchObject({ title: SCHEMA.title, lifecycle: 'active' });
-      const imported = await dispatchOpenkitGenerativeTool(
-        { ...context, protocolRequestId: randomUUID() },
-        'catalog_light-app-import',
-        {
-          expectedRevision: 0,
-          entryId: 'membership-map',
-          displayName: 'Membership map',
-          definition: SCHEMA,
-          selectDefault: true,
-        }
-      );
-      const version = imported.structuredContent as { version: { digest: string } };
+      await expect(
+        dispatchOpenkitGenerativeTool(
+          { ...context, protocolRequestId: randomUUID() },
+          'catalog_light-app-import',
+          {
+            expectedRevision: 0,
+            entryId: 'membership-map',
+            displayName: 'Membership map',
+            definition: SCHEMA,
+            selectDefault: true,
+          }
+        )
+      ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+      const version = importWorkspaceLightAppDefinition({
+        dataRoot,
+        workspaceId: context.workspaceId,
+        expectedRevision: 0,
+        entryId: 'membership-map',
+        displayName: 'Membership map',
+        definition: SCHEMA,
+        selectDefault: true,
+        producer: { kind: 'user', id: context.scope.triggerActor.id },
+        createdAt: new Date().toISOString(),
+      });
       const instantiated = await dispatchOpenkitGenerativeTool(
         { ...context, protocolRequestId: randomUUID() },
         'kernel_apps_instantiate',

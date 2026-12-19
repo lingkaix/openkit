@@ -1,5 +1,9 @@
 import { expect, type Page, type Response, test } from '@playwright/test';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  signInWithSupplyOperator,
+  startIsolatedWebStack,
+} from './_lib/servers.js';
 
 /**
  * Desktop initial navigation for Gateway.
@@ -35,7 +39,8 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   const counts = { validate: 0, update: 0, reload: 0, vault: 0, login: 0, usage: 0 };
   trackOperations(page, counts);
 
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withGateway: true });
+  const operator = await signInWithSupplyOperator(stack, page);
   await page.goto(stack.webUrl);
   await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
 
@@ -143,10 +148,21 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   const validateResponse = await validated;
   const updateResponse = await updated;
   expect(validateResponse.status()).toBe(200);
-  expect(updateResponse.status()).toBe(200);
+  expect(updateResponse.status()).toBe(403);
   expect(fileIds(validateResponse)).toEqual(['gateway.jsonc']);
   expect(wroteFailoverOff(updateResponse)).toBe(true);
-  await expect(dialog.getByRole('status').filter({ hasText: 'Persisted revision:' })).toBeVisible();
+  await expect(dialog.getByRole('status').filter({ hasText: 'Persisted revision:' })).toHaveCount(
+    0
+  );
+  const update = updateResponse.request().postDataJSON();
+  const prior = await operator.operations['runtime.file-read']({ id: update.id });
+  expect(prior.file.revision).toBe(update.expectedRevision);
+  const saved = await operator.operations['runtime.file-update'](update);
+  expect(saved.file.revision).toBeTruthy();
+  expect(saved.file.revision).not.toBe(prior.file.revision);
+  // The browser lost its editing context on refusal. Reopen the source the operator saved.
+  await page.reload();
+  await reasoning.getByRole('button', { name: 'Edit route', exact: true }).click();
   await expect(
     dialog.getByText(
       'Persisting routes does not apply them. Use Reload configuration to apply them.',
@@ -178,10 +194,21 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   const created = page.waitForResponse(operation('runtime.file-create'));
   await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
   const createResponse = await created;
-  expect(createResponse.status()).toBe(200);
+  expect(createResponse.status()).toBe(403);
   expect(createdLocalProfile(createResponse)).toBe(true);
-  await expect(page.getByText(/Provider persisted revision:/)).toBeVisible();
-  await expect(page.getByText(/Provider activation: restart required/)).toBeVisible();
+  await expect(page.getByText(/Provider persisted revision:/)).toHaveCount(0);
+  const create = createResponse.request().postDataJSON();
+  const createdProfile = await operator.operations['runtime.file-create'](create);
+  expect(createdProfile.file.id).toBe(create.id);
+  expect(createdProfile.file.revision).toBeTruthy();
+  const checkActiveProviders = async () => {
+    const diagnostics = await operator.operations['diagnostics.app']({});
+    const profiles = diagnostics.providers.registry.map((profile) => profile.id);
+    expect(profiles).toContain('agent-openrouter');
+    expect(profiles).not.toContain(LOCAL_PROFILE_ID);
+  };
+  await checkActiveProviders();
+  await expect(page.getByRole('region', { name: LOCAL_PROFILE_NAME })).toHaveCount(0);
 
   let removalConfirmed = false;
   page.once('dialog', (dialogEvent) => {
@@ -193,20 +220,22 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   const removed = page.waitForResponse(operation('runtime.file-delete'));
   await seeded.getByRole('button', { name: 'Remove Provider', exact: true }).click();
   const removeResponse = await removed;
-  expect(removeResponse.status()).toBe(204);
+  expect(removeResponse.status()).toBe(403);
   expect(removalConfirmed).toBe(true);
   expect(removedSeededProfile(removeResponse)).toBe(true);
-  await expect(
-    page.getByText(
-      'Profile removed from persisted configuration; restart required. Active registry retained until restart.',
-      { exact: true }
-    )
-  ).toBeVisible();
+  const remove = removeResponse.request().postDataJSON();
+  const existing = await operator.operations['runtime.file-read']({ id: remove.id });
+  expect(existing.file.revision).toBe(remove.expectedRevision);
+  expect(await operator.operations['runtime.file-delete'](remove)).toBeNull();
+  const inventory = await operator.operations['runtime.file-list']({});
+  expect(inventory.files.some((file) => file.id === remove.id && file.exists)).toBe(false);
+  expect(inventory.files.some((file) => file.id === create.id && file.exists)).toBe(true);
+  await checkActiveProviders();
   await expect(reasoning.getByText('Failover off', { exact: true })).toBeVisible();
   await expect(seeded.getByText('Used by: Reasoning (primary)', { exact: true })).toBeVisible();
 
   expect(counts.validate).toBe(1);
-  expect(counts.update).toBe(1);
+  expect(counts.update).toBe(0);
   expect(counts.reload).toBe(1);
   expect(counts.vault).toBe(0);
   expect(counts.login).toBe(0);

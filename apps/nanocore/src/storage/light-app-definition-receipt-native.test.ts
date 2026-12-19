@@ -14,6 +14,7 @@ import {
 } from '../catalog/light-app-catalog.js';
 import { catalogDocumentPath, loadWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import { commandRequestKey, FsStore } from '../lib/store.js';
+import { createOperationInvocation } from '../operation-composition.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { dispatchOpenkitGenerativeTool } from '../runtime/openkit-generative-mcp.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -21,7 +22,7 @@ import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -216,11 +217,12 @@ async function fixture(command: Command) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'definition-receipts-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
+  const { token: admin, actor: operator } = await createTestOperationsAdministrator(coreDb);
+  const userId = operator.userId;
   let store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Definition receipt authority');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
-  let app = createAppWithLocalIdentity({ coreDb, dataRoot, store });
+  let app = createAppWithLocalIdentity({ coreDb, dataRoot, store, mode: 'server' });
   let db = openWorkspaceDb(dataRoot, workspace.id);
   onTestFinished(async () => {
     release();
@@ -235,6 +237,7 @@ async function fixture(command: Command) {
     app.request(`/api/app/operations/${operation}`, {
       method: 'POST',
       headers: {
+        authorization: `Bearer ${admin.secret}`,
         'content-type': 'application/json',
         'x-openkit-request-id': (body as { requestId: string }).requestId,
       },
@@ -252,6 +255,7 @@ async function fixture(command: Command) {
   });
   expect(seeded.status, await seeded.clone().text()).toBe(201);
   const first = (await seeded.json()).version;
+  expect(first.producer).toEqual({ kind: 'integration', id: admin.tokenId });
   const second = importWorkspaceLightAppDefinition({
     dataRoot,
     workspaceId: workspace.id,
@@ -303,9 +307,18 @@ async function fixture(command: Command) {
     receipts: db.sqlite.prepare('SELECT * FROM idempotency_requests ORDER BY request_key').all(),
     apps: readdirSync(join(dataRoot, 'workspaces', workspace.id, 'light-apps')).sort(),
   });
+  const invoke = createOperationInvocation({
+    coreDb,
+    dataRoot,
+    store,
+    inflightCommands: new WeakMap(),
+    repositoryWorkspaceDb: (id) => openWorkspaceDb(dataRoot, id),
+  });
   return {
+    warm: () => invoke(command, input, { kind: 'public', actor: operator }),
     dataRoot,
     coreDb,
+    admin,
     userId,
     workspaceId: workspace.id,
     first,
@@ -336,7 +349,7 @@ async function fixture(command: Command) {
       db.sqlite.close();
       db = openWorkspaceDb(dataRoot, workspace.id);
       store = new FsStore({ dataRoot });
-      app = createAppWithLocalIdentity({ coreDb, dataRoot, store });
+      app = createAppWithLocalIdentity({ coreDb, dataRoot, store, mode: 'server' });
     },
   };
 }
@@ -347,11 +360,11 @@ function receipt(f: Fixture) {
   expect(rows[0]).toMatchObject({
     request_key: commandRequestKey(f.command, f.requestId, {
       workspaceId: f.workspaceId,
-      actorId: f.userId,
+      actorId: f.admin.tokenId,
     }),
     request_id: f.requestId,
     command_name: f.command,
-    scope_json: JSON.stringify({ workspaceId: f.workspaceId, actorId: f.userId }),
+    scope_json: JSON.stringify({ workspaceId: f.workspaceId, actorId: f.admin.tokenId }),
     input_hash: commandInputHash(f.input),
     response_kind: f.command === commands[0] ? 'light_app_definition' : 'light_app_catalog',
     response_id: f.command === commands[0] ? f.digest : f.workspaceId,
@@ -369,7 +382,7 @@ function effect(f: Fixture) {
       digest: f.digest,
       definitionJson: f.definitionJson,
       parentDigest: f.second.digest,
-      producer: { kind: 'user', id: f.userId },
+      producer: { kind: 'integration', id: f.admin.tokenId },
     });
   } else if (f.command === commands[1]) {
     expect(catalog.lightApps.versions).toEqual([
@@ -512,9 +525,20 @@ it.each(commands.flatMap((command) => [1, 2].map((stage) => ({ command, stage })
     expect((await pending).status).toBe(409);
     expect(f.snapshot()).toEqual(retained);
     expectOnlyReattachAndReads(fault.posts, count);
-    expect((await f.call()).status).toBe(successStatus(command));
+    const published = loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId);
+    const expected =
+      command === commands[0]
+        ? { revision: 3, version: published.lightApps.versions[2] }
+        : command === commands[1]
+          ? { revision: 3, entry: published.lightApps.entries.find((item) => item.id === 'copy') }
+          : { revision: 3 };
+    expect(await f.warm()).toEqual(expected);
     expect(f.snapshot()).toEqual(retained);
     expectOnlyReattachAndReads(fault.posts, count);
+    const httpWarm = await f.call();
+    expect(httpWarm.status).toBe(successStatus(command));
+    expect(await httpWarm.json()).toEqual(expected);
+    expect(f.snapshot()).toEqual(retained);
     await f.cold();
     expect(f.snapshot()).toEqual(retained);
     expect((await f.call()).status).toBe(successStatus(command));
@@ -591,6 +615,7 @@ it('natively maintains actual Artifact and Light App receipts in both directions
     const app = createAppWithLocalIdentity({
       coreDb: f.coreDb,
       dataRoot: f.dataRoot,
+      mode: 'server',
       store: f.store(),
     });
     const imported = await app.request(
@@ -598,6 +623,7 @@ it('natively maintains actual Artifact and Light App receipts in both directions
       {
         method: 'POST',
         headers: {
+          authorization: `Bearer ${f.admin.secret}`,
           'content-type': 'application/octet-stream',
           'x-openkit-request-id': artifactRequest,
         },
@@ -636,7 +662,7 @@ it('natively maintains actual Artifact and Light App receipts in both directions
   }
 });
 
-it('preserves the real admitted Worker agent actor in both original definition receipt kinds', async () => {
+it('refuses Worker import and pin before catalog, Audit or receipt publication', async () => {
   const f = await fixture(commands[0]);
   // Reuse the existing openkit-generative MCP owner fixture: real admitted
   // Turn/session/Scheduler attempt below the dispatcher, not backend acceptance.
@@ -705,55 +731,44 @@ it('preserves the real admitted Worker agent actor in both original definition r
     workspaceDb: f.db,
     scope,
   };
-  const imported = await dispatchOpenkitGenerativeTool(context, 'catalog_light-app-import', {
-    expectedRevision: 2,
-    entryId: 'worker-notes',
-    displayName: 'Worker notes',
-    definition: definition(),
-    selectDefault: true,
-  });
-  const result = imported.structuredContent as {
-    revision: number;
-    version: { digest: string; producer: typeof actor };
-  };
-  expect(result.revision).toBe(3);
-  expect(result.version.producer).toEqual({ kind: 'agent', id: agentId });
-  const pinRequestId = randomUUID();
-  const pinned = await dispatchOpenkitGenerativeTool(
-    { ...context, protocolRequestId: pinRequestId },
-    'catalog_light-app-pin',
-    {
-      expectedRevision: 3,
+  const before = f.snapshot();
+  const refusal = { code: 'workspace_access_denied', status: 403 };
+  await expect(
+    dispatchOpenkitGenerativeTool(context, 'catalog_light-app-import', {
+      expectedRevision: 2,
       entryId: 'worker-notes',
-      digest: result.version.digest,
-      expectedPinDigest: null,
+      displayName: 'Worker notes',
+      definition: definition(),
+      selectDefault: true,
+    })
+  ).rejects.toMatchObject(refusal);
+  expect(f.rows(requestId)).toEqual([]);
+  expect(f.snapshot()).toEqual(before);
+  const pinRequestId = randomUUID();
+  await expect(
+    dispatchOpenkitGenerativeTool(
+      { ...context, protocolRequestId: pinRequestId },
+      'catalog_light-app-pin',
+      {
+        expectedRevision: 2,
+        entryId: 'notes',
+        digest: f.second.digest,
+        expectedPinDigest: null,
+      }
+    )
+  ).rejects.toMatchObject(refusal);
+  const checkRefused = () => {
+    expect(f.snapshot()).toEqual(before);
+    for (const id of [requestId, pinRequestId]) {
+      expect(f.rows(id)).toEqual([]);
+      expect(
+        f.db.sqlite
+          .prepare('SELECT action FROM audit_events WHERE request_id=? AND action IN (?, ?)')
+          .all(id, commands[0], commands[3])
+      ).toEqual([]);
     }
-  );
-  expect(pinned.structuredContent).toEqual({ revision: 4 });
-  const actorScope = { workspaceId: f.workspaceId, actorId: agentId };
-  const importedRows = f.rows(requestId),
-    pinnedRows = f.rows(pinRequestId);
-  expect(importedRows).toHaveLength(1);
-  expect(pinnedRows).toHaveLength(1);
-  expect(importedRows[0]).toMatchObject({
-    request_key: commandRequestKey(commands[0], requestId, actorScope),
-    request_id: requestId,
-    command_name: commands[0],
-    scope_json: JSON.stringify(actorScope),
-    response_kind: 'light_app_definition',
-    response_id: result.version.digest,
-  });
-  expect(pinnedRows[0]).toMatchObject({
-    request_key: commandRequestKey(commands[3], pinRequestId, actorScope),
-    request_id: pinRequestId,
-    command_name: commands[3],
-    scope_json: JSON.stringify(actorScope),
-    response_kind: 'light_app_catalog',
-    response_id: f.workspaceId,
-  });
-  const retained = f.snapshot();
+  };
+  checkRefused();
   await f.cold();
-  expect(f.snapshot()).toEqual(retained);
-  expect(f.rows(requestId)).toEqual(importedRows);
-  expect(f.rows(pinRequestId)).toEqual(pinnedRows);
+  checkRefused();
 });

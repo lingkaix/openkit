@@ -2098,7 +2098,7 @@ describe('administrator cleanup public operation composition', () => {
     ).toBe('blocked');
   });
 
-  it('uses the same real JSON operation through generated CLI and eligible remote MCP', async () => {
+  it('reads cleanup through generated CLI and denies administrator MCP', async () => {
     const f = await fixture();
     await populate(f);
     // The read-only round trip needs no simulated Worker image or model setup.
@@ -2138,12 +2138,9 @@ describe('administrator cleanup public operation composition', () => {
         params: { name: 'openkit_read', arguments: { operation: OPERATION, input: {} } },
       }),
     });
-    expect(response.status).toBe(200);
-    const message = await response.json();
-    expect(message.error).toBeUndefined();
-    expect(message.result.isError).not.toBe(true);
-    expect(
-      bounded(JSON.parse(message.result.content[0].text)).items.map((item) => item.source)
-    ).toEqual(SOURCES);
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toEqual({
+      error: { code: 'core.auth.scope_forbidden', message: 'Credential is not eligible for MCP.' },
+    });
   });
 });

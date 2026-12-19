@@ -22,8 +22,8 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import type { InflightIdempotentCommand } from '../runtime/idempotent-command.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { expectOnlyReattachAndReads } from '../test-support/control-native-transport.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
@@ -198,7 +198,8 @@ async function fixture(c: Case = cases[0]) {
     rmSync(dataRoot, { recursive: true, force: true });
   });
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
+  const { token: admin, actor: operator } = await createTestOperationsAdministrator(coreDb);
+  const userId = operator.userId;
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Reusable definition only');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
@@ -247,7 +248,7 @@ async function fixture(c: Case = cases[0]) {
           ? { entryId: 'notes', digest: second.digest, expectedCurrentDigest: first.digest }
           : { entryId: 'notes', digest: second.digest, expectedPinDigest: null };
   const input = { workspaceId: workspace.id, requestId, expectedRevision: 2, ...specific };
-  const app = await createAppWithLocalIdentity({ coreDb, dataRoot, store, mode: 'local' });
+  const app = await createAppWithLocalIdentity({ coreDb, dataRoot, store, mode: 'server' });
   db = openWorkspaceDb(dataRoot, workspace.id);
   const reader = db;
   const catalog = () => loadWorkspaceResourceCatalog(dataRoot, workspace.id);
@@ -262,11 +263,18 @@ async function fixture(c: Case = cases[0]) {
   });
   const call = (body: object = input) =>
     Promise.resolve(
-      app.request(...operationRequest(c.operation, {}, { body: JSON.stringify(body) }))
+      app.request(
+        ...operationRequest(
+          c.operation,
+          {},
+          { headers: { authorization: `Bearer ${admin.secret}` }, body: JSON.stringify(body) }
+        )
+      )
     );
   return {
     c,
     coreDb,
+    admin,
     dataRoot,
     userId,
     store,
@@ -326,7 +334,7 @@ function effect(f: Fixture) {
       definitionJson: f.definitionJson,
       entryId: 'notes',
       parentDigest: f.second.digest,
-      producer: { kind: 'user', id: f.userId },
+      producer: { kind: 'integration', id: f.admin.tokenId },
       createdAt: expect.any(String),
     });
   } else if (f.c.stage === 2) {
@@ -364,7 +372,8 @@ function audit(f: Fixture) {
     permissionDecisionId: null,
     vaultGrantId: null,
     requestId: f.input.requestId,
-    actor: { kind: 'user', id: f.userId },
+    actor: { kind: 'integration', id: f.admin.tokenId, responsibleUserId: f.userId },
+    authentication: { credentialKind: 'token', credentialId: f.admin.tokenId },
     subject: null,
     agentId: null,
     launchId: null,
@@ -394,14 +403,14 @@ function receipt(f: Fixture) {
   const record = f.store.getCommandRequest(
     f.c.operation,
     f.input.requestId,
-    { workspaceId: f.workspaceId, actorId: f.userId },
+    { workspaceId: f.workspaceId, actorId: f.admin.tokenId },
     f.db
   );
   expect(record?.response).toEqual({
     kind: f.c.stage === 1 ? 'light_app_definition' : 'light_app_catalog',
     id: f.c.stage === 1 ? f.finalDigest : f.workspaceId,
   });
-  expect(record?.scope).toEqual({ workspaceId: f.workspaceId, actorId: f.userId });
+  expect(record?.scope).toEqual({ workspaceId: f.workspaceId, actorId: f.admin.tokenId });
   return record;
 }
 

@@ -577,7 +577,7 @@ it('recalls the exact Server candidate only after its human Review publishes the
       actor: f.requestActor,
       delivery: 'model',
     })
-  ).rejects.toMatchObject({ code: 'human_review_required', status: 403 });
+  ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
   expect(f.notebook.publishedRevision()).toBe(sourceBaseRevision);
   const afterRefusal = await readServerNotebookProposal(context, proposal.id);
   expect(afterRefusal.reviews).toEqual([]);

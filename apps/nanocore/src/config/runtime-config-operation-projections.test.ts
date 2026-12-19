@@ -16,8 +16,13 @@ import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  createTestOperationsAdministrator,
+  createTestUserClient,
+} from '../test-support/operations-delegation.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -138,6 +143,8 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
   const coreDb = openCoreDb(dataRoot);
   executorCoreDbs.push(coreDb);
   applyMigrations(coreDb);
+  const { token: operator, actor } = await createTestOperationsAdministrator(coreDb);
+  const product = createTestUserClient(coreDb, actor.userId);
   ensureLocalUser(coreDb);
   const vault = createVaultUnlockState({
     backendKind: 'encrypted-file',
@@ -198,6 +205,7 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
     expiresAt: '2099-01-01T00:00:00.000Z',
     workspaceIds: [],
   });
+  const human = await signInTestUser(coreDb, token.record.ownerUserId);
   let readiness = computeBootReadinessSnapshot({
     bootId: 'boot_b4',
     subsystems: {
@@ -210,6 +218,7 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
   const app = createApp({
     dataRoot,
     coreDb,
+    auth: human.auth,
     providerSubscriptionAccountManager: manager,
     mode: 'server',
     getBootReadiness: () => readiness,
@@ -292,7 +301,7 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
       const mcp = await app.request('/mcp', {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${token.secret}`,
+          authorization: `Bearer ${product.secret}`,
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
         },
@@ -360,10 +369,8 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
           params: remoteMcpInvocation(id, input),
         }),
       });
-      expect(mcp.status).toBe(200);
-      const result = (await mcp.json()).result;
-      expect(result.isError).toBe(true);
-      expect(JSON.parse(result.content[0].text)).toMatchObject({ code, message });
+      expect(mcp.status).toBe(403);
+      expect(await mcp.json()).toMatchObject({ error: { code: 'core.auth.scope_forbidden' } });
       expect(readFileSync(accountPath)).toEqual(accountBytes);
       expect(readFileSync(profilePath)).toEqual(profileBytes);
       expect(backend.listReferences()).toEqual(inventory);
@@ -377,7 +384,7 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
     const revision = (await read.json()).file.revision;
     const removed = await app.request('/api/app/operations/runtime.file-delete', {
       method: 'POST',
-      headers: { authorization: `Bearer ${token.secret}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${operator.secret}`, 'content-type': 'application/json' },
       body: JSON.stringify({
         id: 'providers/kept.provider.jsonc',
         kind: 'provider',
@@ -388,27 +395,17 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
     expect(removed.headers.get('content-type')).toBeNull();
     expect(await removed.text()).toBe('');
     expect(existsSync(profilePath)).toBe(false);
-    const accountRemoved = await app.request('/mcp', {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token.secret}`,
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'openkit_call',
-          arguments: { operation: 'provider-subscription.account-delete', input: pair },
-        },
-      }),
-    });
-    expect(accountRemoved.status).toBe(200);
-    const result = (await accountRemoved.json()).result;
-    expect(result.isError).not.toBe(true);
-    expect(JSON.parse(result.content[0].text)).toBeNull();
+    const accountRemoved = await app.request(
+      '/api/app/operations/provider-subscription.account-delete',
+      {
+        method: 'POST',
+        headers: { ...human.headers, 'content-type': 'application/json' },
+        body: JSON.stringify(pair),
+      }
+    );
+    expect(accountRemoved.status).toBe(204);
+    expect(accountRemoved.headers.get('content-type')).toBeNull();
+    expect(await accountRemoved.text()).toBe('');
     expect(existsSync(accountPath)).toBe(false);
     expect(backend.listReferences()).toEqual(inventory);
     expect(providerFetch).not.toHaveBeenCalled();
@@ -463,30 +460,13 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
       expect(url).toBe(consumeUrl);
       return Response.json({ code: 'reset', windows_reset: true });
     });
-    const reset = await app.request('/mcp', {
+    const reset = await app.request('/api/app/operations/provider-subscription.account-use-reset', {
       method: 'POST',
-      headers: {
-        authorization: `Bearer ${token.secret}`,
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'openkit_call',
-          arguments: {
-            operation: 'provider-subscription.account-use-reset',
-            input: cases['provider-subscription.account-use-reset'],
-          },
-        },
-      }),
+      headers: { ...human.headers, 'content-type': 'application/json' },
+      body: JSON.stringify(cases['provider-subscription.account-use-reset']),
     });
     expect(reset.status).toBe(200);
-    const resetResult = (await reset.json()).result;
-    expect(resetResult.isError).not.toBe(true);
-    expect(JSON.parse(resetResult.content[0].text)).toEqual({
+    expect(await reset.json()).toEqual({
       ...cases['provider-subscription.account-use-reset'],
       outcome: 'reset',
       creditId: 'b4-reset-credit',
@@ -508,21 +488,28 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
   }
 });
 
-it('reaches all ten owned runtime responses with explicit local authority', async () => {
+it('reaches all ten owned runtime responses with local and delegated provider authority', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-b4-runtime-outcomes-'));
   roots.push(dataRoot);
   mkdirSync(join(dataRoot, 'config'), { recursive: true });
   writeFileSync(join(dataRoot, 'config/server.jsonc'), '{"schemaVersion":1}');
   const executorCoreDb = createTestCoreDb(dataRoot);
   executorCoreDbs.push(executorCoreDb);
+  const { token: operator } = await createTestOperationsAdministrator(executorCoreDb);
+  ensureLocalUser(executorCoreDb);
+  const supply = createApp({ dataRoot, coreDb: executorCoreDb, mode: 'server' });
   const app = createApp({
     dataRoot,
     turnExecutor: new SimulatedTurnExecutor({ coreDb: executorCoreDb }),
   });
   const invoke = async (id: string, input: Record<string, unknown>, expectedStatus = 200) => {
-    const response = await app.request(`/api/app/operations/${id}`, {
+    const provider = input.kind === 'provider';
+    const response = await (provider ? supply : app).request(`/api/app/operations/${id}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        ...(provider ? { authorization: `Bearer ${operator.secret}` } : {}),
+      },
       body: JSON.stringify(input),
     });
     expect(response.status, id).toBe(expectedStatus);

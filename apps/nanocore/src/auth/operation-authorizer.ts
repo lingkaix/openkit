@@ -892,7 +892,14 @@ function readProductAuthorizationInput(
             : {}),
         }
       : target.kind === 'user'
-        ? { ...target, active: isCanonicalUserActive(coreDb, target.userId ?? actor.userId) }
+        ? {
+            kind: 'user',
+            ...(target.userId !== undefined ? { userId: target.userId } : {}),
+            active: isCanonicalUserActive(coreDb, target.userId ?? actor.userId),
+            ...(target.userId === undefined && actor.selfMemoryAccess
+              ? { memory: actor.selfMemoryAccess }
+              : {}),
+          }
         : target.kind === 'invitation'
           ? {
               ...target,
@@ -954,14 +961,15 @@ export function evaluateOwnedUserOperation(
 export function isCanonicalUserOperationAuthorized(
   coreDb: CoreDb,
   actor: Actor,
-  operation: string = 'api.call'
+  operation: string = 'api.call',
+  mutating = false
 ): boolean {
   const input = readProductAuthorizationInput(
     coreDb,
     actor,
     { kind: 'user' },
     operation,
-    false,
+    mutating,
     new Date()
   );
   const authority = readCurrentClientAuthorityInputs(
@@ -969,7 +977,7 @@ export function isCanonicalUserOperationAuthorized(
     actor,
     { kind: 'user' },
     operation,
-    false,
+    mutating,
     new Date()
   );
   try {
@@ -1438,7 +1446,7 @@ export function permitsNativeEntry(
     definition: OPERATION_DEFINITIONS[operation],
     input,
     actor,
-    model: false,
+    modelRole: null,
     principal: actor.tokenId ?? actor.userId,
     delegated:
       source?.principalRef?.delegation === 'operations' && source.ownerUserId === actor.userId,

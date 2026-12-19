@@ -24,6 +24,7 @@ import {
 } from '../test-support/knowledge-proposal-authority.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
+import { signInTestUser } from '../test-support/user-session.js';
 import { admitControlMaintenance } from './knowledge-agent-maintenance.js';
 
 it('previews real Workspace dependencies and keeps unreadable or malformed containers incomplete without disclosure', async () => {
@@ -41,6 +42,7 @@ it('previews real Workspace dependencies and keeps unreadable or malformed conta
   const accepted = await decide(f, 'accepted', 'schema-dependency-review');
   workspaceDb = createTestWorkspaceDb(f.dataRoot, f.workspaceId);
   const actor = { kind: 'user', id: FIXTURE_LOCAL_USER_ID } as const;
+  const human = await signInTestUser(f.coreDb, actor.id);
   const writer = createOpenKitAccessTokenRecord(f.coreDb, {
     ownerUserId: actor.id,
     scope: 'workspace',
@@ -215,10 +217,14 @@ it('previews real Workspace dependencies and keeps unreadable or malformed conta
   expect(signup.status).toBe(200);
   const otherUserId: string = (await signup.json()).user.id;
   const cookie = signup.headers.get('set-cookie')!.split(';')[0]!;
-  const { invitation } = await invoke('workspace.invitation-create', {
-    workspaceId: f.workspaceId,
-    inviteeEmail: 'schema-private@example.invalid',
-  });
+  const { invitation } = await invoke(
+    'workspace.invitation-create',
+    {
+      workspaceId: f.workspaceId,
+      inviteeEmail: 'schema-private@example.invalid',
+    },
+    human.headers
+  );
   await invoke(
     'workspace.my-invitation-accept',
     { invitationId: invitation.invitationId, expectedRevision: invitation.revision },

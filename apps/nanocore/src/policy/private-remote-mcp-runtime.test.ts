@@ -357,7 +357,7 @@ it('closes the actually mounted remote MCP discovery resource without revoking i
   const f = await fixture();
   const g = f.graph();
   const input = OPERATION_REGISTRY['token.create'].inputSchema.parse({
-    scope: 'server-admin',
+    scope: 'user',
     expiresAt: EXPIRY,
   });
   const issued = await g.app.request(
@@ -418,10 +418,10 @@ it('closes the actually mounted remote MCP discovery resource without revoking i
   await f.change(document(control(f.first.userId, 'active', group)));
   expect((await send(bearer)).status).toBe(403);
   // This protected independent owner must still really authenticate that same Native Token.
-  const tokens = await g.app.request(
-    ...operationRequest('token.my-admin-list', {}, { headers: bearer })
+  const workspaces = await g.app.request(
+    ...operationRequest('workspace.list', {}, { headers: bearer })
   );
-  expect(tokens.status).toBe(200);
+  expect(workspaces.status).toBe(200);
   expect(
     (
       await g.app.request('/api/auth/get-session', {

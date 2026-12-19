@@ -186,7 +186,8 @@ export const ControlStandaloneAuditInputSchema = z
           ? /^light-app-definition:sha256:[0-9a-f]{64}$/.test(event.resource ?? '') &&
             (event.actor.kind === 'user' ||
               event.actor.kind === 'agent' ||
-              event.actor.kind === 'system')
+              event.actor.kind === 'system' ||
+              attributedIntegration)
           : event.resource === `light-app-definition:${workspaceId}`)
       );
     if (stage === 'server.config.update')

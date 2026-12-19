@@ -101,27 +101,34 @@ export function createAutomationOperationImplementations(
       return { items, nextBefore: history.nextBefore };
     },
     'automation.create': async (input, context) => {
-      const actor = context.actorRef;
+      const actor = publicOperationActor(context);
       requireWorkspaceRecords([input.workspaceId]);
-      requireThread(input.workspaceId, input.threadId, actor.id, context);
-      return await store.createAutomation(actor.id, input, {
-        actor: publicOperationActor(context),
+      requireThread(input.workspaceId, input.threadId, actor.userId, context);
+      return await store.createAutomation(actor.userId, input, {
+        actor,
+        authentication: context.authentication,
         revalidate: async () => {
           await context.recheckAdmission?.();
           requireWorkspaceRecords([input.workspaceId]);
-          requireThread(input.workspaceId, input.threadId, actor.id, context);
+          requireThread(input.workspaceId, input.threadId, actor.userId, context);
         },
       });
     },
     'automation.update': async (input, context) => {
-      const actor = context.actorRef;
+      const actor = publicOperationActor(context);
       try {
         await requireAdmittedSchedule(input.automationId, context);
         if (input.threadId)
-          requireThread(context.resolvedLineage!.workspaceId, input.threadId, actor.id, context);
+          requireThread(
+            context.resolvedLineage!.workspaceId,
+            input.threadId,
+            actor.userId,
+            context
+          );
         const { automationId, ...mutation } = input;
-        return await store.updateAutomation(actor.id, automationId, mutation, {
-          actor: publicOperationActor(context),
+        return await store.updateAutomation(actor.userId, automationId, mutation, {
+          actor,
+          authentication: context.authentication,
           revalidate: async () => {
             await context.recheckAdmission?.();
             await requireAdmittedSchedule(automationId, context);
@@ -129,7 +136,7 @@ export function createAutomationOperationImplementations(
               requireThread(
                 context.resolvedLineage!.workspaceId,
                 input.threadId,
-                actor.id,
+                actor.userId,
                 context
               );
           },
@@ -148,11 +155,12 @@ export function createAutomationOperationImplementations(
       }
     },
     'automation.delete': async (input, context) => {
-      const actor = context.actorRef;
+      const actor = publicOperationActor(context);
       try {
         await requireAdmittedSchedule(input.automationId, context);
-        await store.deleteAutomation(actor.id, input.automationId, {
-          actor: publicOperationActor(context),
+        await store.deleteAutomation(actor.userId, input.automationId, {
+          actor,
+          authentication: context.authentication,
           revalidate: async () => {
             await context.recheckAdmission?.();
             await requireAdmittedSchedule(input.automationId, context);

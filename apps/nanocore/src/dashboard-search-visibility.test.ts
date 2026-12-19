@@ -19,6 +19,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestStore } from './test-support/store.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
@@ -305,11 +306,9 @@ describe('dashboard and search Thread audiences', () => {
     vi.spyOn(store, 'listThreads').mockImplementation((workspaceId) =>
       listThreads(workspaceId).map(unavailableAudience)
     );
+    const administrator = await signInTestUser(coreDb, 'usr_00000000-0000-7000-8000-000000000001');
     const app = createApp({
-      auth: {
-        api: { getSession: async () => null },
-        handler: async () => new Response(null, { status: 404 }),
-      },
+      auth: administrator.auth,
       coreDb,
       dataRoot,
       mode: 'server',
@@ -482,7 +481,11 @@ describe('dashboard and search Thread audiences', () => {
         }
         exposeUnavailableAudience = true;
         const search = await app.request(
-          ...operationRequest('app.search', { query: 'needle' }, { headers })
+          ...operationRequest(
+            'app.search',
+            { query: 'needle' },
+            { headers: scope === 'server-admin' ? administrator.headers : headers }
+          )
         );
         expect(search.status, await search.clone().text()).toBe(200);
         const hits = await search.json();

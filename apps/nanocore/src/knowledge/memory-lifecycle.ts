@@ -43,7 +43,7 @@ export async function readMemoryUser(dataRoot: string, userId: string): Promise<
   return readMemorySnapshot(dataRoot, userId, 'user.memory-source-evidence', []);
 }
 
-/** Internal direct-human self context. No caller-selected User, Worker context or output audience is admitted. */
+/** Authenticated self context. No caller-selected User, Worker context or output audience is admitted. */
 export interface MemoryContext {
   /** Request-local immutable Source bytes. Current owner and capture evidence are checked at use. */
   readonly published?: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>> | undefined;
@@ -70,9 +70,10 @@ export function admitMemoryContext(
   input: MemoryContext,
   operation: 'knowledge.read' | 'knowledge.write' | 'review.apply' = 'knowledge.read'
 ) {
+  const actor: Actor | undefined = input.actor ? { ...input.actor } : undefined;
   const context = {
     coreDb: input.coreDb,
-    actor: input.actor ? { ...input.actor } : undefined,
+    actor,
     target: { kind: 'user' as const },
     operation,
   };

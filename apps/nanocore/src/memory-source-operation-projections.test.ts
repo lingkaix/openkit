@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { appendMemorySuppression } from './knowledge/memory-maintenance.js';
 import { KnowledgeNotebook } from './knowledge/notebook.js';
 import { FsStore } from './lib/store.js';
@@ -14,6 +13,7 @@ import { applyMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { createTestUserClient } from './test-support/operations-delegation.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
 
 /** Actual User authority and isolated canonical files exercise explicit Source intake through HTTP. */
@@ -204,12 +204,7 @@ describe('public explicit self Source intake', () => {
       summary: 'Save my cited entry',
     });
     expect(saved.status).toBe(200);
-    const credential = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: f.userId,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const credential = createTestUserClient(f.coreDb, f.userId);
     const model = async (operation: string, input: Record<string, unknown> = {}) => {
       const response = await f.app.request('/mcp', {
         method: 'POST',

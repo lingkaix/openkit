@@ -141,19 +141,20 @@ async function fixture(otherUser = false) {
   const context: AdmittedOperationContext = {
     kind: 'public',
     actor: {
-      kind: 'token',
+      kind: 'session',
       userId,
-      tokenId: owner.record.tokenId,
-      tokenScope: 'server-admin',
-      tokenWorkspaceIds: [],
+      adminTokenId: owner.record.tokenId,
     },
     actorRef: { kind: 'user', id: userId },
     scope: { kind: 'server' },
   };
-  await tokenOperations['token.create'](
-    { scope: 'server-admin', workspaceIds: [], expiresAt: '2099-12-31T00:00:00.000Z' },
-    context
-  );
+  // Only self-disable needs multiple administrator credentials. A separate operator
+  // must lose eligibility when its single administrator credential is revoked.
+  if (!otherUser)
+    await tokenOperations['token.create'](
+      { scope: 'server-admin', workspaceIds: [], expiresAt: '2099-12-31T00:00:00.000Z' },
+      context
+    );
   const baseURL = 'http://127.0.0.1:3000';
   const auth = createBetterAuth(coreDb, {
     env: { BETTER_AUTH_SECRET: randomUUID() + randomUUID() },

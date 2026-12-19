@@ -183,7 +183,15 @@ it('sends unexpected lifecycle admission-read failures to the HTTP error handler
 });
 
 it('allows the administrator recovery-state read through a closed mutation gate while refusing recovery without state change', async () => {
-  const f = await fixture(undefined, 'server');
+  const f = await fixture(undefined, 'server', {
+    api: {
+      getSession: async () => ({
+        session: { id: 'recovery-admin' },
+        user: { id: testEntityId('usr', 'target') },
+      }),
+    },
+    handler: async () => Response.json({ status: 'auth-ok' }),
+  });
   try {
     const admin = createOpenKitAccessTokenRecord(f.coreDb, {
       ownerUserId: testEntityId('usr', 'target'),
@@ -228,7 +236,6 @@ it('allows the administrator recovery-state read through a closed mutation gate 
         'workspace.access-recover',
         { workspaceId: f.workspaceId },
         {
-          headers,
           body: JSON.stringify({
             action: 'add-self-as-member',
             expectedRegistryRevision: f.registryRevision,
@@ -476,125 +483,114 @@ it.each(cases)(
   }
 );
 
-it.each(['session', 'token'] as const)(
-  'uses current administrator %s authority on foreign members without impersonation',
-  async (kind) => {
-    const f = await fixture();
-    try {
-      const admin = createOpenKitAccessTokenRecord(f.coreDb, {
-        ownerUserId: testEntityId('usr', 'target'),
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      });
-      const actor: Actor =
-        kind === 'session'
-          ? createTestSessionActor(f.coreDb, testEntityId('usr', 'target'))
-          : {
-              kind,
-              userId: testEntityId('usr', 'target'),
-              tokenId: admin.record.tokenId,
-              tokenScope: 'server-admin',
-            };
-      const requestId = randomUUID();
-      const input = {
+it('uses current administrator session authority on foreign members without impersonation', async () => {
+  const f = await fixture();
+  try {
+    const admin = createOpenKitAccessTokenRecord(f.coreDb, {
+      ownerUserId: testEntityId('usr', 'target'),
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    const actor: Actor = createTestSessionActor(f.coreDb, testEntityId('usr', 'target'));
+    const requestId = randomUUID();
+    const input = {
+      workspaceId: f.workspaceId,
+      targetUserId: testEntityId('usr', 'member'),
+
+      expectedRevision: 1,
+      requestId,
+    };
+    const output = await f.invoke('workspace.member-remove', input, {
+      kind: 'public',
+      actor,
+    });
+    expect(output.member).toMatchObject({
+      userId: testEntityId('usr', 'member'),
+      status: 'removed',
+      revision: 2,
+    });
+    expect(
+      f.coreDb.sqlite
+        .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id = ?')
+        .get(f.workspaceId)
+    ).toEqual({ owner_user_id: 'usr_00000000-0000-7000-8000-000000000001' });
+    expect(
+      readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'target'))
+    ).toBeUndefined();
+    expect(
+      listServerAuditEvents(f.coreDb).filter((event) => event.requestId === requestId)
+    ).toEqual([
+      expect.objectContaining({
+        actor: { kind: 'user', id: testEntityId('usr', 'target') },
+        subject: { kind: 'user', id: testEntityId('usr', 'member') },
+      }),
+    ]);
+    runPlacementMembershipSql(f.coreDb, f.workspaceId, (db) => {
+      db.prepare(
+        'UPDATE workspace_invitations SET invitee_user_id = ? WHERE invitation_id = ?'
+      ).run(testEntityId('usr', 'member'), 'inv_00000000-0000-79cc-be8a-99985c4c44e4');
+    });
+    const accepted = await f.invoke(
+      'workspace.my-invitation-accept',
+      {
+        invitationId: 'inv_00000000-0000-79cc-be8a-99985c4c44e4',
+        expectedRevision: 1,
+        requestId: randomUUID(),
+      },
+      { kind: 'public', actor }
+    );
+    expect(accepted.invitation).toMatchObject({
+      inviteeUserId: testEntityId('usr', 'member'),
+      effectiveStatus: 'accepted',
+    });
+    expect(
+      readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'target'))
+    ).toBeUndefined();
+    const transfer = await f.invoke(
+      'workspace.ownership-transfer',
+      {
         workspaceId: f.workspaceId,
         targetUserId: testEntityId('usr', 'member'),
-
-        expectedRevision: 1,
-        requestId,
-      };
-      const output = await f.invoke('workspace.member-remove', input, {
-        kind: 'public',
-        actor,
-      });
-      expect(output.member).toMatchObject({
-        userId: testEntityId('usr', 'member'),
-        status: 'removed',
-        revision: 2,
-      });
-      expect(
-        f.coreDb.sqlite
-          .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id = ?')
-          .get(f.workspaceId)
-      ).toEqual({ owner_user_id: 'usr_00000000-0000-7000-8000-000000000001' });
-      expect(
-        readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'target'))
-      ).toBeUndefined();
-      expect(
-        listServerAuditEvents(f.coreDb).filter((event) => event.requestId === requestId)
-      ).toEqual([
-        expect.objectContaining({
-          actor: { kind: 'user', id: testEntityId('usr', 'target') },
-          subject: { kind: 'user', id: testEntityId('usr', 'member') },
-        }),
-      ]);
-      runPlacementMembershipSql(f.coreDb, f.workspaceId, (db) => {
-        db.prepare(
-          'UPDATE workspace_invitations SET invitee_user_id = ? WHERE invitation_id = ?'
-        ).run(testEntityId('usr', 'member'), 'inv_00000000-0000-79cc-be8a-99985c4c44e4');
-      });
-      const accepted = await f.invoke(
-        'workspace.my-invitation-accept',
-        {
-          invitationId: 'inv_00000000-0000-79cc-be8a-99985c4c44e4',
-          expectedRevision: 1,
-          requestId: randomUUID(),
-        },
+        expectedRegistryRevision: f.registryRevision,
+        requestId: randomUUID(),
+      },
+      { kind: 'public', actor }
+    );
+    expect(transfer.workspace.ownerUserId).toBe(testEntityId('usr', 'member'));
+    revokeOpenKitAccessTokenRecord(f.coreDb, admin.record.tokenId);
+    const deniedId = randomUUID();
+    const before = readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'));
+    await expect(
+      f.invoke(
+        'workspace.member-remove',
+        { ...input, expectedRevision: 3, requestId: deniedId },
         { kind: 'public', actor }
-      );
-      expect(accepted.invitation).toMatchObject({
-        inviteeUserId: testEntityId('usr', 'member'),
-        effectiveStatus: 'accepted',
-      });
-      expect(
-        readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'target'))
-      ).toBeUndefined();
-      const transfer = await f.invoke(
-        'workspace.ownership-transfer',
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
+    expect(readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'))).toEqual(
+      before
+    );
+    expect(
+      f.store.getCommandRequest(
+        'workspace.member.remove',
+        deniedId,
         {
-          workspaceId: f.workspaceId,
+          coreId: 'server',
+          actorId: testEntityId('usr', 'target'),
+          targetWorkspaceId: f.workspaceId,
           targetUserId: testEntityId('usr', 'member'),
-          expectedRegistryRevision: f.registryRevision,
-          requestId: randomUUID(),
         },
-        { kind: 'public', actor }
-      );
-      expect(transfer.workspace.ownerUserId).toBe(testEntityId('usr', 'member'));
-      revokeOpenKitAccessTokenRecord(f.coreDb, admin.record.tokenId);
-      const deniedId = randomUUID();
-      const before = readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'));
-      await expect(
-        f.invoke(
-          'workspace.member-remove',
-          { ...input, expectedRevision: 3, requestId: deniedId },
-          { kind: 'public', actor }
-        )
-      ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
-      expect(
-        readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'))
-      ).toEqual(before);
-      expect(
-        f.store.getCommandRequest(
-          'workspace.member.remove',
-          deniedId,
-          {
-            coreId: 'server',
-            actorId: testEntityId('usr', 'target'),
-            targetWorkspaceId: f.workspaceId,
-            targetUserId: testEntityId('usr', 'member'),
-          },
-          f.coreDb
-        )
-      ).toBeNull();
-      expect(
-        listServerAuditEvents(f.coreDb).filter((event) => event.requestId === deniedId)
-      ).toEqual([]);
-    } finally {
-      await f.close();
-    }
+        f.coreDb
+      )
+    ).toBeNull();
+    expect(listServerAuditEvents(f.coreDb).filter((event) => event.requestId === deniedId)).toEqual(
+      []
+    );
+  } finally {
+    await f.close();
   }
-);
+});
 
 it.each([
   'workspace.my-invitation-accept',

@@ -840,7 +840,7 @@ describe('worker.list operation', () => {
   });
 });
 
-it('admits current administrators to foreign private Threads under the accepted rule with HTTP and MCP Worker field parity', async () => {
+it('admits current administrators to foreign private Threads through HTTP and refuses administrator MCP', async () => {
   const coreDb = createCoreDb();
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
   const foreign = await store.createThread(
@@ -936,11 +936,10 @@ it('admits current administrators to foreign private Threads under the accepted 
         },
       }),
     });
-    expect(remote.status).toBe(200);
-    const body = await remote.json();
-    expect(body.error).toBeUndefined();
-    expect(body.result.isError).not.toBe(true);
-    expect(JSON.parse(body.result.content[0].text)).toEqual(expected);
+    expect(remote.status).toBe(403);
+    await expect(remote.json()).resolves.toEqual({
+      error: { code: 'core.auth.scope_forbidden', message: 'Credential is not eligible for MCP.' },
+    });
   } finally {
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();

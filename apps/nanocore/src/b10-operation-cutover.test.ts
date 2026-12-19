@@ -17,6 +17,7 @@ import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { createTestUserClient } from './test-support/operations-delegation.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
 import { disposeTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
@@ -159,6 +160,7 @@ async function admittedFixture() {
     workspaceIds: [],
     expiresAt: '2099-01-01T00:00:00.000Z',
   });
+  const product = createTestUserClient(coreDb, 'usr_00000000-0000-7000-8000-000000000001');
   let readiness = computeBootReadinessSnapshot({ bootId: 'boot_b10' });
   const host = vi.fn(async () => {
     throw new Error('Unexpected host effect.');
@@ -198,7 +200,7 @@ async function admittedFixture() {
       const response = await app.request('/mcp', {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${token.secret}`,
+          authorization: `Bearer ${product.secret}`,
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
         },
@@ -294,7 +296,7 @@ describe('B10 admission and family errors', () => {
         expect(await f.mcp(operation, input)).toMatchObject({
           isError: true,
           status: 403,
-          code: 'unsupported_operation',
+          code: 'deployment_admin_required',
         });
         expect(f.host).not.toHaveBeenCalled();
         expect(
@@ -306,7 +308,7 @@ describe('B10 admission and family errors', () => {
     }
   });
 
-  it('preserves a known Worker owner refusal through HTTP and MCP and lets unknown faults escape', async () => {
+  it('projects Worker owner errors over HTTP and denies the MCP client before owner access', async () => {
     const actual = workerOwner.createWorkerEnvironmentOperations;
     let failure: Error = new workerOwner.WorkerEnvironmentOperationError(
       'revision_conflict',
@@ -336,9 +338,8 @@ describe('B10 admission and family errors', () => {
         })
       ).toMatchObject({
         isError: true,
-        status: 409,
-        code: 'revision_conflict',
-        message: failure.message,
+        status: 403,
+        code: 'workspace_access_denied',
       });
       failure = new Error('CANARY_B10_NATIVE: Unexpected owner fault at /private/native/worker.');
       const unknown = await f.http('worker-environment.list', {
@@ -353,10 +354,10 @@ describe('B10 admission and family errors', () => {
       const mcp = await f.mcp('worker-environment.list', {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
-      expect(mcp).toEqual({
+      expect(mcp).toMatchObject({
         isError: true,
-        code: 'operation_failed',
-        message: 'Operation failed. Inspect the owner outcome before retrying.',
+        status: 403,
+        code: 'workspace_access_denied',
       });
       expect(JSON.stringify(mcp)).not.toContain('CANARY_B10_NATIVE');
       expect(JSON.stringify(mcp)).not.toContain(failure.message);

@@ -31,24 +31,32 @@ async function fixture() {
     env: {},
   });
   const userIds: string[] = [];
-  const credentials: ReturnType<typeof createOpenKitAccessTokenRecord>[] = [];
+  const cookies: string[] = [];
   const now = '2026-10-17T00:00:00.000Z';
   for (const name of ['Alice', 'Bob']) {
-    const { user } = await auth.api.signUpEmail({
+    const {
+      response: { user },
+      headers,
+    } = await auth.api.signUpEmail({
+      returnHeaders: true,
       body: { name, email: [randomUUID(), 'example.invalid'].join('@'), password: randomUUID() },
     });
     userIds.push(user.id);
-    credentials.push(
-      createOpenKitAccessTokenRecord(coreDb, {
-        ownerUserId: user.id,
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      })
+    createOpenKitAccessTokenRecord(coreDb, {
+      ownerUserId: user.id,
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    cookies.push(
+      headers
+        .getSetCookie()
+        .map((value) => value.split(';')[0])
+        .join('; ')
     );
   }
   const store = createTestStore({ dataRoot });
-  const app = createApp({ coreDb, dataRoot, store, mode: 'server' });
+  const app = createApp({ coreDb, auth, dataRoot, store, mode: 'server' });
   const workspace = await store.createWorkspace('Memory query context', {
     requestId: randomUUID(),
     producer: { kind: 'user', id: userIds[0]! },
@@ -66,7 +74,7 @@ async function fixture() {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${credentials[user]!.secret}`,
+        cookie: cookies[user]!,
         ...(requestId ? { 'x-openkit-request-id': String(requestId) } : {}),
       },
       body: JSON.stringify(body),

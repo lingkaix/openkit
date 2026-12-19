@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
+  setDefaultServerAdminTokenId,
 } from './auth/access-token-store.js';
 import { listWorkspaceCapabilityCalls } from './capability/usage-ledger.js';
 import { replaceWorkspaceEffectiveMcpCatalog } from './catalog/resource-catalog.js';
@@ -71,6 +72,7 @@ import { createNativeTaskAdmissionFixture } from './test-support/native-task-adm
 import { operationRequest } from './test-support/operation-request.js';
 import { createPendingRequestFixture } from './test-support/pending-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from './test-support/store.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 type Tools = Awaited<ReturnType<Client['listTools']>>['tools'];
@@ -120,18 +122,20 @@ describe('MCP definition review through real Pending and native admission', () =
       workspaceIds: [workspaceId],
       expiresAt: '2999-01-01T00:00:00.000Z',
     });
-    const administrator = createOpenKitAccessTokenRecord(initialCore, {
-      ownerUserId: actor.id,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2999-01-01T00:00:00.000Z',
-    });
-    const revokedAdministrator = createOpenKitAccessTokenRecord(initialCore, {
-      ownerUserId: actor.id,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2999-01-01T00:00:00.000Z',
-    });
+    function grantAdministrator(db: CoreDb) {
+      const credential = createOpenKitAccessTokenRecord(db, {
+        ownerUserId: actor.id,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: '2999-01-01T00:00:00.000Z',
+      });
+      if (!setDefaultServerAdminTokenId(db, actor.id, credential.tokenId))
+        throw new Error('The review owner has no usable administrator credential.');
+      return credential;
+    }
+    const revokedAdministrator = grantAdministrator(initialCore);
+    const initialAdministrator = grantAdministrator(initialCore);
+    const reviewerSession = await signInTestUser(initialCore, actor.id);
     const catalog: WorkspaceMcpServerCatalog = {
       schemaVersion: 1,
       servers: [
@@ -313,6 +317,8 @@ describe('MCP definition review through real Pending and native admission', () =
       };
       const gateway = createDefaultWorkerMcpGateway(coreDb);
       const app = createApp({
+        mode: 'server',
+        auth: reviewerSession.auth,
         nanoHostStorage,
         coreDb,
         store,
@@ -510,7 +516,11 @@ describe('MCP definition review through real Pending and native admission', () =
       expect(pkg.scope).toMatchObject({ workspaceId, threadId, turnId });
       return { turn: controller.store.getTurnById(turnId), pkg };
     };
-    const respond = (record: PendingRequestRecord, secret: string, requestId = randomUUID()) =>
+    const respond = (
+      record: PendingRequestRecord,
+      credentials: HeadersInit,
+      requestId = randomUUID()
+    ) =>
       controller.app.request(
         ...operationRequest(
           'approval.respond',
@@ -522,7 +532,7 @@ describe('MCP definition review through real Pending and native admission', () =
           },
           {
             method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
+            headers: credentials,
             body: JSON.stringify({ decision: 'granted', requestId }),
           }
         )
@@ -642,7 +652,7 @@ describe('MCP definition review through real Pending and native admission', () =
             actor: {
               kind: 'token',
               userId: actor.id,
-              tokenId: administrator.tokenId,
+              tokenId: initialAdministrator.tokenId,
               tokenScope: 'server-admin',
               tokenWorkspaceIds: [],
             },
@@ -739,7 +749,7 @@ describe('MCP definition review through real Pending and native admission', () =
             },
           ]);
           const responseRequestId = randomUUID();
-          const response = await respond(original, administrator.secret, responseRequestId);
+          const response = await respond(original, reviewerSession.headers, responseRequestId);
           expect(response.status, await response.clone().text()).toBe(409);
           expect(await response.json()).toMatchObject({ code: 'approval_preview_unavailable' });
           expect(requestSecurityReviewDecision).toHaveBeenCalledTimes(1);
@@ -794,14 +804,14 @@ describe('MCP definition review through real Pending and native admission', () =
                     decision.mediation.operation === 'mcp.definition.approve'
                 );
               expect(finalDecisions()).toHaveLength(1);
-              const replay = await respond(original, administrator.secret, randomUUID());
+              const replay = await respond(original, reviewerSession.headers, randomUUID());
               expect(replay.status, await replay.clone().text()).toBe(409);
               expect(requestSecurityReviewDecision).toHaveBeenCalledTimes(1);
               expect(finalDecisions()).toHaveLength(2);
               vi.useFakeTimers({ toFake: ['Date'] });
               try {
                 vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1000 + 1);
-                const expired = await respond(original, administrator.secret, randomUUID());
+                const expired = await respond(original, reviewerSession.headers, randomUUID());
                 expect(expired.status, await expired.clone().text()).toBe(409);
                 expect(requestSecurityReviewDecision).toHaveBeenCalledTimes(2);
                 expect(finalDecisions()).toHaveLength(3);
@@ -866,7 +876,7 @@ describe('MCP definition review through real Pending and native admission', () =
           },
           now: new Date().toISOString(),
         });
-        const refused = await respond(proposal, administrator.secret);
+        const refused = await respond(proposal, reviewerSession.headers);
         expect(
           refused.status,
           `${fault.name} must not be accepted as current B authority.`
@@ -884,17 +894,26 @@ describe('MCP definition review through real Pending and native admission', () =
           toolB.name
         );
       }
-      const nonadmin = await respond(original, caller.secret);
+      const nonadmin = await respond(original, { authorization: `Bearer ${caller.secret}` });
       expect(nonadmin.status).toBeGreaterThanOrEqual(400);
       expect(nonadmin.status).toBeLessThan(500);
       ApiErrorSchema.parse(await nonadmin.json());
       expect(
         revokeOpenKitAccessTokenRecord(controller.coreDb, revokedAdministrator.tokenId)?.status
       ).toBe('revoked');
-      const revoked = await respond(original, revokedAdministrator.secret);
+      const revoked = await respond(original, {
+        authorization: `Bearer ${revokedAdministrator.secret}`,
+      });
       expect(revoked.status).toBeGreaterThanOrEqual(400);
       expect(revoked.status).toBeLessThan(500);
       ApiErrorSchema.parse(await revoked.json());
+      // The same responsible member must reach the definition owner without administrator authority.
+      expect(
+        revokeOpenKitAccessTokenRecord(controller.coreDb, initialAdministrator.tokenId)?.status
+      ).toBe('revoked');
+      const member = await respond(original, reviewerSession.headers);
+      expect(member.status).toBe(403);
+      expect(ApiErrorSchema.parse(await member.json())).toMatchObject({ code: 'forbidden' });
       expect(pending().find((record) => record.requestId === original.requestId)).toMatchObject({
         state: 'pending',
         resolution: null,
@@ -903,9 +922,10 @@ describe('MCP definition review through real Pending and native admission', () =
       });
       expect((await discover('direct')).tools.map((tool) => tool.name)).not.toContain(toolB.name);
 
+      const administrator = grantAdministrator(controller.coreDb);
       const pendingWrites = vi.spyOn(getControlStoreWorkerClient(), 'pendingCommand');
       const decisionId = randomUUID();
-      const granted = await respond(original, administrator.secret, decisionId);
+      const granted = await respond(original, reviewerSession.headers, decisionId);
       expect(
         granted.status,
         'The actual current administrator must be able to admit exact B.'
@@ -934,9 +954,10 @@ describe('MCP definition review through real Pending and native admission', () =
         disposition: null,
         decidingActor: { kind: 'user', id: actor.id },
         decidingActorContext: {
-          kind: 'token',
-          tokenId: administrator.tokenId,
-          tokenScope: 'server-admin',
+          kind: 'session',
+          userId: actor.id,
+          sessionId: reviewerSession.actor.sessionId,
+          adminTokenId: administrator.tokenId,
         },
       });
       expect(resolvedB?.governedIntent).toEqual(original.governedIntent);

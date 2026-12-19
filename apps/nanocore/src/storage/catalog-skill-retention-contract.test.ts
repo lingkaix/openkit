@@ -3,6 +3,7 @@
 // Owners: legacy:docs/specs/20260711-skill_catalog_versioning_pinning.md (Removal and retention),
 // docs/core/storage.md (retention classes and legal hold), and
 // legacy:docs/specs/20260703-audit_usage_evidence_records.md (evidence lifecycle).
+
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,8 +29,8 @@ import {
 } from '../runtime/aep-snapshot-ledger.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -71,7 +72,8 @@ async function fixture() {
     if (coreDb.sqlite.open) coreDb.sqlite.close();
   });
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
+  const { token: operator, actor } = await createTestOperationsAdministrator(coreDb);
+  const userId = actor.userId;
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Skill retention');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
@@ -102,7 +104,7 @@ async function fixture() {
     activate: false,
     tree: secondTree,
   });
-  const app = createApp({ coreDb, dataRoot, store });
+  const app = createApp({ coreDb, dataRoot, store, mode: 'server' });
   const call = (
     operation: Parameters<typeof operationRequest>[0],
     input: Record<string, unknown>
@@ -111,12 +113,16 @@ async function fixture() {
       ...operationRequest(
         operation,
         {},
-        { body: JSON.stringify({ workspaceId: workspace.id, ...input }) }
+        {
+          headers: { authorization: `Bearer ${operator.secret}` },
+          body: JSON.stringify({ workspaceId: workspace.id, ...input }),
+        }
       )
     );
   return {
     dataRoot,
     userId,
+    operator,
     coreDb,
     store,
     workspace,
@@ -371,7 +377,7 @@ describe('public Skill retention through catalog.skill-purge', () => {
     ]);
     for (const event of audits) {
       expect(event).toMatchObject({
-        actor: { kind: 'user', id: f.userId },
+        actor: { kind: 'integration', id: f.operator.tokenId, responsibleUserId: f.userId },
         outcome: 'succeeded',
         resource: `skill:${ENTRY_ID}@${f.second}`,
       });

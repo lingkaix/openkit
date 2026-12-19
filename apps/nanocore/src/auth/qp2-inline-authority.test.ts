@@ -12,6 +12,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { createApp, createTestSessionActor } from '../test-support/app.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { createPendingRequestFixture } from '../test-support/pending-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -30,17 +31,18 @@ afterEach(async () => {
 });
 
 /** Builds current identities through their owners, with an invitee who has no Workspace membership. */
-async function fixture() {
+async function fixture(supply = false) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-qp2-inline-'));
   const db = createTestCoreDb(root);
   fixtures.push({ root, db });
+  const operator = supply ? await createTestOperationsAdministrator(db) : undefined;
   ensureLocalUser(db);
   const store = createTestStore({ dataRoot: root });
   const workspace = await store.createWorkspace('Inline authority');
   recordWorkspaceOwnerMembership({
     coreDb: db,
     workspaceId: workspace.id,
-    ownerUserId: FIXTURE_LOCAL_USER_ID,
+    ownerUserId: operator?.actor.userId ?? FIXTURE_LOCAL_USER_ID,
   });
   const local = createApp({ dataRoot: root, coreDb: db, store });
   const session = (userId: string) =>
@@ -91,7 +93,7 @@ async function fixture() {
     expect(response.status).toBe(201);
     return (await response.json()).invitation as { invitationId: string; revision: number };
   };
-  return { root, db, store, workspace, local, session, inviteeId, admin, invite };
+  return { root, db, store, workspace, local, session, inviteeId, admin, invite, operator };
 }
 
 /** Removes only the concrete operation's required grants while keeping the real Kernel evaluator active. */
@@ -276,8 +278,9 @@ describe('QP-2c remaining inline authority', () => {
   });
 
   it('permits Workspace HTTP configuration and refuses stdio even for an administrator', async () => {
-    const f = await fixture();
-    const app = f.session(FIXTURE_LOCAL_USER_ID);
+    const f = await fixture(true);
+    const app = f.local;
+    const authorization = `Bearer ${f.operator!.token.secret}`;
     const id = randomUUID();
     const rejected = await app.request(
       ...operationRequest(
@@ -291,7 +294,7 @@ describe('QP-2c remaining inline authority', () => {
           expectedRevision: 0,
           requestId: id,
         },
-        { headers: { 'x-openkit-request-id': id } }
+        { headers: { authorization, 'x-openkit-request-id': id } }
       )
     );
     expect(rejected.status).toBe(400);
@@ -308,7 +311,7 @@ describe('QP-2c remaining inline authority', () => {
           expectedRevision: 0,
           requestId: createRequestId,
         },
-        { headers: { 'x-openkit-request-id': createRequestId } }
+        { headers: { authorization, 'x-openkit-request-id': createRequestId } }
       )
     );
     expect(created.status, await created.clone().text()).toBe(201);
@@ -328,14 +331,15 @@ describe('QP-2c remaining inline authority', () => {
             expectedRevision: catalog.revision,
             requestId,
           },
-          { headers: { 'x-openkit-request-id': requestId } }
+          { headers: { authorization, 'x-openkit-request-id': requestId } }
         )
       );
     };
     expect((await binding(true)).status).toBe(200);
     removeOperationGrants('workspace.configure', true);
-    // Ordinary Workspace mutation remains eligible; disabling does not activate host code.
-    expect((await binding(false)).status).toBe(200);
-    expect((await binding(true)).status).toBe(200);
+    const before = loadWorkspaceResourceCatalog(f.root, f.workspace.id);
+    expect((await binding(false)).status).toBe(403);
+    expect((await binding(true)).status).toBe(403);
+    expect(loadWorkspaceResourceCatalog(f.root, f.workspace.id)).toEqual(before);
   });
 });

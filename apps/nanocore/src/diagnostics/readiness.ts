@@ -64,11 +64,12 @@ export async function observeOperationalReadiness(
         throw error;
     }
   }
+  const transport = dependencies.appUpdateServices?.transport;
   return {
     serviceAvailability: 'available',
     productWork: boot.acceptingProductWork ? 'ready' : 'blocked',
     update: {
-      state: dependencies.appUpdateServices?.transport ? 'configured' : 'unconfigured',
+      state: transport && transport.configured !== false ? 'configured' : 'unconfigured',
       qualification: 'prepare-required',
     },
     maintenanceSafety: { state: observation?.state ?? 'unknown', observation },

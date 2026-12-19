@@ -1,4 +1,5 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -8,13 +9,18 @@ import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
+import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
+import type { Page } from '@playwright/test';
 import {
   confirmFixtureAssistantContext,
   seedDemoWorkspaceDataRoot,
   seedSyntheticLocalSchedulerTarget,
 } from './demo-data.js';
-import { startFixtureAssistantProvider } from './simulator-inference.js';
+import {
+  seedSimulatorInferenceConfig,
+  startFixtureAssistantProvider,
+} from './simulator-inference.js';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const repoRoot = resolve(webRoot, '../..');
@@ -55,6 +61,8 @@ export interface IsolatedWebStackOptions {
   useSimulator?: boolean;
   /** Confirms context Policy as the local fixture owner and supplies a loopback Assistant provider. */
   withAssistant?: boolean;
+  /** Seed the same Gateway routes as the demo without creating a local identity. */
+  withGateway?: boolean;
 }
 
 /** Owner identity created by the disposable server bootstrap ceremony. */
@@ -135,6 +143,7 @@ export async function startIsolatedWebStack(
     if (mode === 'server' && !options.dataRoot) {
       await mkdir(join(dataRoot, 'config'), { recursive: true });
       await writeServerConfig();
+      if (options.withGateway) await seedSimulatorInferenceConfig(dataRoot);
     }
 
     if (mode === 'local') {
@@ -340,6 +349,30 @@ export async function completeServerBootstrap(
   stack: IsolatedWebStack,
   owner: ServerBootstrapOwner
 ): Promise<string> {
+  return (await bootstrapOwner(stack, owner)).ownerUserId;
+}
+
+/** Browser actions use an owner session. Only the Node client has the delegated supply credential. */
+export async function signInWithSupplyOperator(stack: IsolatedWebStack, page: Page) {
+  const owner = {
+    name: 'Supply owner',
+    email: `${randomUUID()}@example.test`,
+    password: randomUUID(),
+  };
+  const issued = await bootstrapOwner(stack, owner);
+  const operator = createCoreClient({
+    baseUrl: stack.coreUrl,
+    headers: { authorization: `Bearer ${issued.token}` },
+  });
+  await operator.operations['token.set-delegation']({ tokenId: issued.tokenId, enabled: true });
+  const session = await page.request.post(`${stack.coreUrl}/api/auth/sign-in/email`, {
+    data: { email: owner.email, password: owner.password },
+  });
+  if (!session.ok()) throw new Error(`Fixture owner sign-in failed with HTTP ${session.status()}.`);
+  return operator;
+}
+
+async function bootstrapOwner(stack: IsolatedWebStack, owner: ServerBootstrapOwner) {
   const refused = await fetch(`${stack.coreUrl}/api/auth/sign-up/email`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -374,12 +407,18 @@ export async function completeServerBootstrap(
     throw new Error(`Public server bootstrap must succeed; received ${response.status}.`);
   }
 
-  const body = (await response.json()) as { record?: { ownerUserId?: unknown } };
+  const body = (await response.json()) as {
+    token?: unknown;
+    record?: { ownerUserId?: unknown; tokenId?: unknown };
+  };
   const ownerUserId = body.record?.ownerUserId;
   if (typeof ownerUserId !== 'string' || ownerUserId.length === 0) {
     throw new Error('Public server bootstrap did not return a created owner.');
   }
-  return ownerUserId;
+  const tokenId = body.record?.tokenId;
+  if (typeof tokenId !== 'string' || typeof body.token !== 'string')
+    throw new Error('Public server bootstrap did not return administrator access.');
+  return { ownerUserId, tokenId, token: body.token };
 }
 
 /** One in-flight kernel build. A later stack waits for it instead of starting another. */

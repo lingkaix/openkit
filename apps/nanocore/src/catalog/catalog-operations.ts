@@ -105,6 +105,7 @@ export async function prepareCatalogSkillDecision(
       workspaceId: input.workspaceId,
       requestId: input.requestId,
       actor: context.actorRef,
+      authentication: auditAuthenticationFromActor(actor),
       action: `${input.operation}.admit`,
       resource: `skill-candidate:${input.candidateId}`,
       resourceRevision: input.expectedRevision > 0 ? input.expectedRevision : null,
@@ -337,6 +338,7 @@ export function createCatalogOperationImplementations(
         workspaceId: input.workspaceId,
         requestId: input.requestId,
         actor: context.actorRef,
+        authentication: auditAuthenticationFromActor(publicOperationActor(context)),
         action: operation,
         resource: `skill-candidate:${candidateId}`,
         resourceRevision: revision,
@@ -758,6 +760,7 @@ export function createCatalogOperationImplementations(
               workspaceId: input.workspaceId,
               requestId: input.requestId,
               actor: context.actorRef,
+              authentication: auditAuthenticationFromActor(publicOperationActor(context)),
               ...(admitted.admitted?.producingTurn
                 ? {
                     threadId: admitted.admitted.producingTurn.threadId,

@@ -7,7 +7,6 @@ import { dirname, join } from 'node:path';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { openAssistantTimeline } from './internal-agents/assistant-timeline.js';
@@ -26,6 +25,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
+import { signInTestUser } from './test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const { run } = vi.hoisted(() => ({ run: vi.fn() }));
@@ -195,23 +195,19 @@ describe('first private User Memory query', () => {
 
   it('returns an empty schema-valid public search with real User KB, Notebook and Timeline references', async () => {
     const f = await fixture();
-    const credential = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: f.userId,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const human = await signInTestUser(f.coreDb, f.userId);
     const app = createApp({
       coreDb: f.coreDb,
       dataRoot: f.dataRoot,
       store: f.store,
+      auth: human.auth,
       mode: 'server',
     });
     expect(existsSync(userDbPath(f.dataRoot, f.userId))).toBe(false);
     expect(existsSync(userMemoryRoot(f.dataRoot, f.userId))).toBe(false);
     const response = await app.request('https://localhost/api/app/operations/memory.search', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${credential.secret}` },
+      headers: { 'content-type': 'application/json', ...human.headers },
       body: JSON.stringify({ workspaceId: f.workspace.id, query: 'saved preference' }),
     });
     expect(response.status).toBe(200);

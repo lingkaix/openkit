@@ -595,7 +595,11 @@ export function createVaultOperationImplementations(
       if (
         original.scope.workspaceId !== input.workspaceId ||
         original.scope.threadId !== input.bindingThreadId ||
-        (context.kind === 'worker' && context.lineage.threadId !== input.bindingThreadId)
+        (context.kind === 'worker' &&
+          (context.lineage.threadId !== input.bindingThreadId ||
+            context.lineage.packageSnapshotId !== original.snapshotId ||
+            context.lineage.launchId !== original.scope.launchId ||
+            context.lineage.turnId !== original.scope.turnId))
       )
         throw new OperationError(
           'credential_binding_not_found',
@@ -679,10 +683,7 @@ export function createVaultOperationImplementations(
           materialVersion === undefined ||
           input.expectedReceiptId !== undefined ||
           context.harnessLoginRefresh ||
-          context.harnessLoginReplacement ||
-          context.lineage.packageSnapshotId !== original.snapshotId ||
-          context.lineage.launchId !== original.scope.launchId ||
-          context.lineage.turnId !== original.scope.turnId
+          context.harnessLoginReplacement
         )
           throw new OperationError(
             'credential_binding_unavailable',

@@ -135581,7 +135581,8 @@
                               "enum": [
                                 "user",
                                 "agent",
-                                "system"
+                                "system",
+                                "integration"
                               ]
                             }
                           },
@@ -135641,7 +135642,8 @@
                       "enum": [
                         "user",
                         "agent",
-                        "system"
+                        "system",
+                        "integration"
                       ]
                     }
                   },
@@ -135665,7 +135667,8 @@
                           "enum": [
                             "user",
                             "agent",
-                            "system"
+                            "system",
+                            "integration"
                           ]
                         }
                       },
@@ -136347,7 +136350,8 @@
                     "enum": [
                       "user",
                       "agent",
-                      "system"
+                      "system",
+                      "integration"
                     ]
                   }
                 },
@@ -136584,7 +136588,8 @@
                       "enum": [
                         "user",
                         "agent",
-                        "system"
+                        "system",
+                        "integration"
                       ]
                     }
                   },
@@ -136906,7 +136911,8 @@
                     "enum": [
                       "user",
                       "agent",
-                      "system"
+                      "system",
+                      "integration"
                     ]
                   }
                 },
@@ -137489,7 +137495,8 @@
                             "enum": [
                               "user",
                               "agent",
-                              "system"
+                              "system",
+                              "integration"
                             ]
                           }
                         },
@@ -137549,7 +137556,8 @@
                     "enum": [
                       "user",
                       "agent",
-                      "system"
+                      "system",
+                      "integration"
                     ]
                   }
                 },
@@ -137573,7 +137581,8 @@
                         "enum": [
                           "user",
                           "agent",
-                          "system"
+                          "system",
+                          "integration"
                         ]
                       }
                     },
@@ -148987,7 +148996,8 @@
                       "enum": [
                         "user",
                         "agent",
-                        "system"
+                        "system",
+                        "integration"
                       ]
                     }
                   },
@@ -149374,7 +149384,8 @@
                     "enum": [
                       "user",
                       "agent",
-                      "system"
+                      "system",
+                      "integration"
                     ]
                   }
                 },
@@ -149509,7 +149520,8 @@
                           "enum": [
                             "user",
                             "agent",
-                            "system"
+                            "system",
+                            "integration"
                           ]
                         }
                       },
@@ -149737,7 +149749,8 @@
                       "enum": [
                         "user",
                         "agent",
-                        "system"
+                        "system",
+                        "integration"
                       ]
                     }
                   },
@@ -190843,5 +190856,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:8d106efece9a2e2ec126e373780d174ec40ad9c545963c855a34dc7d731c01be"
+  "x-openkit-source-digest": "sha256:f3cada155744e5b5360b86d2cc08650c8a21da7ec7c2c3765fb1b142aec10e94"
 }

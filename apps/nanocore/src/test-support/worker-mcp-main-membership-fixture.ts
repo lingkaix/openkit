@@ -118,6 +118,11 @@ export async function createMainThreadMcpFixture(options?: {
   let threadId: string;
 
   if (options?.memberKind === 'member') {
+    await op(
+      'token.set-delegation',
+      { tokenId: adminTokenRow.tokenId, enabled: true },
+      admin.token
+    );
     const memberUserId = 'usr_0190f4c8-0000-7000-8000-000000000604';
     const nowMs = Date.now();
     coreDb.sqlite

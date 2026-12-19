@@ -7,16 +7,13 @@ import type { OperationId } from '@openkit/app-api-schemas';
 import { isEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
-import {
-  createOpenKitAccessTokenRecord,
-  revokeOpenKitAccessTokenRecord,
-} from '../auth/access-token-store.js';
+import { revokeOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { BetterAuthServer } from '../auth/middleware.js';
 import { loadResourceCatalog } from '../catalog/resource-catalog.js';
 import { FsStore } from '../lib/store.js';
 import { createApp } from '../test-support/app.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { commandInputHash } from './control-store-input.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
@@ -267,13 +264,8 @@ async function fixture() {
     rmSync(dataRoot, { recursive: true, force: true });
   });
   applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
-  const admin = createOpenKitAccessTokenRecord(coreDb, {
-    ownerUserId: userId,
-    scope: 'server-admin',
-    workspaceIds: [],
-    expiresAt: '2999-01-01T00:00:00.000Z',
-  });
+  const { token: admin, actor } = await createTestOperationsAdministrator(coreDb);
+  const userId = actor.userId;
   const store = new FsStore({ dataRoot });
   const app = await createApp({
     coreDb,
@@ -448,7 +440,7 @@ async function prepare(action: Action, f: Fixture) {
 function expectOriginal(
   event: ReturnType<Fixture['audits']>[number],
   requestId: string,
-  userId: string,
+  f: Fixture,
   action: Action,
   outcome: 'unknown' | 'succeeded',
   resource: string
@@ -456,7 +448,7 @@ function expectOriginal(
   expect(event).toMatchObject({
     workspaceId: null,
     requestId,
-    actor: { kind: 'user', id: userId },
+    actor: { kind: 'integration', id: f.admin.tokenId, responsibleUserId: f.userId },
     category: 'system',
     action,
     resource,
@@ -510,7 +502,7 @@ it.each(ACTIONS)(
     expect(f.receipts(requestId)).toEqual([]);
     const started = f.audits(requestId);
     expect(started).toHaveLength(1);
-    expectOriginal(started[0]!, requestId, f.userId, action, 'unknown', marker);
+    expectOriginal(started[0]!, requestId, f, action, 'unknown', marker);
 
     release(0);
     await hold(1, result, async (response) => {
@@ -525,7 +517,7 @@ it.each(ACTIONS)(
     expectOriginal(
       completed.find((event) => event.outcome === 'unknown')!,
       requestId,
-      f.userId,
+      f,
       action,
       'unknown',
       marker
@@ -533,7 +525,7 @@ it.each(ACTIONS)(
     expectOriginal(
       completed.find((event) => event.outcome === 'succeeded')!,
       requestId,
-      f.userId,
+      f,
       action,
       'succeeded',
       'catalog_mcp:shared'
@@ -583,7 +575,7 @@ it('keeps a truthful started prefix and no effect, receipt or repost when the fi
     catalog: f.snapshot(),
   };
   expect(prefix.audits).toHaveLength(1);
-  expectOriginal(prefix.audits[0]!, requestId, f.userId, action, 'unknown', marker);
+  expectOriginal(prefix.audits[0]!, requestId, f, action, 'unknown', marker);
   expect(prefix.receipts).toEqual([]);
   expect(prefix.catalog).toEqual(before);
 
@@ -638,7 +630,7 @@ it('keeps the catalog effect and completed Audit prefix without a receipt or aut
   expectOriginal(
     prefix.audits.find((event) => event.outcome === 'unknown')!,
     requestId,
-    f.userId,
+    f,
     action,
     'unknown',
     marker
@@ -646,7 +638,7 @@ it('keeps the catalog effect and completed Audit prefix without a receipt or aut
   expectOriginal(
     prefix.audits.find((event) => event.outcome === 'succeeded')!,
     requestId,
-    f.userId,
+    f,
     action,
     'succeeded',
     'catalog_mcp:shared'
@@ -688,7 +680,7 @@ it('refuses a revoked administrator after the first held ACK before any catalog 
   expect(f.receipts(requestId)).toEqual([]);
   const started = f.audits(requestId);
   expect(started).toHaveLength(1);
-  expectOriginal(started[0]!, requestId, f.userId, action, 'unknown', marker);
+  expectOriginal(started[0]!, requestId, f, action, 'unknown', marker);
 
   revokeOpenKitAccessTokenRecord(f.coreDb, f.admin.tokenId);
   release(0);

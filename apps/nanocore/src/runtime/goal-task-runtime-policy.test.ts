@@ -1021,6 +1021,78 @@ it.each(['B01', 'RG'] as const)(
   }
 );
 
+// Goal Mode keeps the decision with the person. The Coordinator can only consume it.
+it.each(['goal.plan.approve', 'goal.completion.accept'] as const)(
+  'refuses Coordinator self-approval before an exact human grant for %s',
+  async (operation) => {
+    const f = await fixture(operation === 'goal.plan.approve' ? { activation: 'pending' } : {});
+    const invoke = createOperationInvocation({
+      coreDb: f.coreDb,
+      store: f.store,
+      repositoryWorkspaceDb: (id) => openWorkspaceDb(f.dataRoot, id),
+      inflightCommands: new WeakMap(),
+      goalServices: f.services,
+    });
+    const context = () => ({
+      kind: 'coordinator' as const,
+      actor: f.actor,
+      ...f.scope,
+      turnId: f.coordinator.id,
+      requestId: randomUUID(),
+    });
+    if (operation === 'goal.completion.accept') {
+      await invoke(
+        operation,
+        {
+          candidate: {
+            intentRevision: f.goal.intentRevision,
+            intent: f.goal.intent,
+            planVersionId: f.plan.planVersionId,
+            evidence: [],
+            unresolvedWork: [],
+            summary: 'Review the issue report.',
+          },
+        },
+        context()
+      );
+    }
+    const view = () => readGoalView(f.store, f.db, f.scope.goalId);
+    const pending = view().requests.find(
+      (row) => row.operation === operation && row.state === 'pending'
+    )!;
+    const args = { pendingRequestId: pending.requestId, decision: 'granted' as const };
+    await expect(invoke(operation, args, context())).rejects.toMatchObject({
+      status: 403,
+      code: 'coordinator_self_approval_denied',
+    });
+    expect(view().requests).toContainEqual(
+      expect.objectContaining({
+        requestId: pending.requestId,
+        state: 'pending',
+        decidingActorId: null,
+        resolution: null,
+      })
+    );
+    await executeGoalOperation(
+      operation,
+      { ...f.scope, ...args, requestId: randomUUID() },
+      { actor: f.actor },
+      f.store,
+      f.db,
+      f.services
+    );
+    await invoke(operation, args, context());
+    expect(view().requests).toContainEqual(
+      expect.objectContaining({
+        requestId: pending.requestId,
+        resolution: 'granted',
+        decidingActorId: f.actor.userId,
+        disposition: 'approved-executed',
+      })
+    );
+  }
+);
+
 // Real Goal/Policy/Task owners; only inference and the unresolved Knowledge dependency are external fixtures.
 it.each([
   'activation',

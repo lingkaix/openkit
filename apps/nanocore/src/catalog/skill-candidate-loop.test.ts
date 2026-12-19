@@ -40,6 +40,7 @@ import {
 } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   CatalogConflictError,
@@ -226,6 +227,7 @@ describe('synthetic Skill Artifact/catalog component', () => {
     const coreDb = openCoreDb(dataRoot);
     cleanup.push(() => coreDb.sqlite.close());
     applyMigrations(coreDb);
+    const { token: operator } = await createTestOperationsAdministrator(coreDb);
     ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot });
     const workspaceId = DEMO_WORKSPACE_ID;
@@ -315,7 +317,16 @@ describe('synthetic Skill Artifact/catalog component', () => {
     });
     const call = (operation: OperationId, input: Record<string, unknown>) =>
       app.request(
-        ...operationRequest(operation, {}, { body: JSON.stringify({ workspaceId, ...input }) })
+        ...operationRequest(
+          operation,
+          {},
+          {
+            ...(operation === 'catalog.skill-pin'
+              ? { headers: { authorization: `Bearer ${operator.secret}` } }
+              : {}),
+            body: JSON.stringify({ workspaceId, ...input }),
+          }
+        )
       );
     const start = async (agentId: string, input: string) => {
       const thread = await store.createThread(workspaceId, 'SYNTHETIC Skill candidate Task');
