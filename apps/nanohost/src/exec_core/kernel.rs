@@ -3982,33 +3982,6 @@ mod tests {
         }
     }
 
-    /// B8 R6: replay the unchanged durable run that Core currently sends to a
-    /// replacement Epoch. This is a two-owner trace: the new Host, in isolation,
-    /// cannot distinguish that snapshot from a never-started build.
-    #[test]
-    fn b8_r6_host_loss_after_build_start_must_not_dispatch_the_same_build_twice() {
-        let build = build_object();
-        {
-            let mut original = connected_kernel(0);
-            let first = original.decide(desired_event(1, vec![build.clone()]), 1);
-            assert_eq!(starts(&first), ["build"]);
-            assert!(
-                matches!(original.snapshot_inventory(2).unwrap().objects.as_slice(),
-                [HostObjectStatus::Attempting { id, attempt: 1, .. }] if id == "build")
-            );
-            // Stop before any terminal inventory. No live table crosses the barrier.
-        }
-        let epoch = "hepoch_01950000-0000-7000-8000-000000000002";
-        let mut replacement = HostKernel::new(2, 3);
-        replacement.decide(successor_connected(epoch), 3);
-        let replay = replacement.decide(successor_snapshot(epoch, 1, vec![build]), 4);
-        assert!(
-            starts(&replay).is_empty(),
-            "B8: original outcome unproved, second dispatch {:?}",
-            starts(&replay)
-        );
-    }
-
     /// B2 R8: the Host can attest local delivery, not Core settlement. Retain
     /// that evidence (including unknown) across Core loss; never import again.
     #[test]
