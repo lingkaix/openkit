@@ -1333,6 +1333,11 @@ describe('database setup', () => {
         for (const allowed of exactDisposableStatements.get(path) ?? []) {
           source = source.replaceAll(allowed, '');
         }
+        // Match one complete literal at its disposable fixture, so a duplicate or a renamed table still fails.
+        if (path === join(sourceRoot, 'storage', 'w1-u3-delta-b-r2-acceptance.test.ts'))
+          source = source.replace("'CREATE TABLE ack_carrier(n INTEGER)'", '');
+        if (path === join(sourceRoot, 'worker-control-routes.test.ts'))
+          source = source.replace("'DROP TABLE worker_control_sequence_fingerprints'", '');
         return schemaMutationPattern.test(source);
       })
       .map((path) => relative(process.cwd(), path));
