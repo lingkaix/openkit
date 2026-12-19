@@ -230,18 +230,20 @@ export function useHumanAttention(workspaceId: string | null) {
  * Workspace, so this observes that same per-Workspace read once for each Workspace.
  *
  * @param workspaceIds Workspaces whose loaded attention rows are counted.
- * @returns The number of loaded rows; a Workspace whose read has no data yet counts zero.
+ * @returns The loaded row count and whether any Workspace failed to report.
  */
-export function useHumanAttentionCount(workspaceIds: readonly string[]): number {
+export function useHumanAttentionCount(workspaceIds: readonly string[]) {
   const client = useCoreClient();
   return useQueries({
     queries: workspaceIds.map((workspaceId) => humanAttentionQuery(client, workspaceId)),
-    combine: (results) =>
-      results.reduce(
+    combine: (results) => ({
+      incomplete: results.some((result) => result.isError),
+      count: results.reduce(
         (count, result) =>
           count + (result.isError && isDeniedRead(result.error) ? 0 : (result.data?.length ?? 0)),
         0
       ),
+    }),
   });
 }
 

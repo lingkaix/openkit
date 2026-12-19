@@ -16,11 +16,15 @@ type QuestionItem = Extract<ThreadItem, { type: 'user-input-request' }>;
  * Approve stays off until the exact effect is shown. The commit buttons stay in the bottom band.
  */
 export function DecisionSheet({
+  inline,
+  onOpen,
   item,
   placeholder,
   actor,
   blocking,
   effectText,
+  inspectEffect,
+  effectReason,
   effectSummary,
   pending,
   holdReason,
@@ -37,6 +41,8 @@ export function DecisionSheet({
   pendingDecision,
   onRetry,
 }: {
+  inline?: boolean;
+  onOpen?: () => void;
   item: DecisionItem | null;
   placeholder?: {
     title: string;
@@ -49,6 +55,8 @@ export function DecisionSheet({
   actor: string;
   blocking: boolean;
   effectText: string | null;
+  inspectEffect?: boolean;
+  effectReason?: string;
   effectSummary?: string;
   pending?: boolean;
   holdReason?: string;
@@ -73,7 +81,7 @@ export function DecisionSheet({
     holdReason,
     onSubmit: onSubmitAnswers,
   });
-  const navigation = { blocking, more, onNext, onClose, onRefresh };
+  const navigation = { inline, onOpen, blocking, more, onNext, onClose, onRefresh };
   if (!item) return <DecisionRowSheet title="Decision" {...navigation} {...placeholder} />;
   const missing = !effectText || outputExceedsInlineOutputCap(utf8ByteLength(effectText));
   return (
@@ -134,7 +142,8 @@ export function DecisionSheet({
       {unavailable ? <p role="status">{unavailable}</p> : null}
       {form?.body}
       {!question ? <p className="text-base font-medium text-fg">{item.title}</p> : null}
-      {!question && !missing && !unavailable ? (
+      {!question && missing && effectReason ? <p>{effectReason}</p> : null}
+      {!question && !missing && (!unavailable || inspectEffect) ? (
         <section aria-label="Complete exact effect">
           <p className="overflow-auto whitespace-pre-wrap break-all">{effectText}</p>
         </section>
@@ -147,6 +156,7 @@ export function DecisionSheet({
  * Keep one focus trap mounted while the selected row resolves to an exact Item.
  */
 export function DecisionRowSheet({
+  inline,
   children,
   actions,
   title,
@@ -162,6 +172,7 @@ export function DecisionRowSheet({
   onNext,
   onClose,
 }: {
+  inline?: boolean;
   children?: ReactNode;
   actions?: ReactNode;
   title: string;
@@ -179,62 +190,79 @@ export function DecisionRowSheet({
   onClose: () => void;
 }) {
   const runAt = attentionRunClock(startedAt);
+  const footer = (
+    <div
+      data-decision-footer=""
+      className="flex min-h-0 max-h-[50dvh] flex-col gap-2 overflow-y-auto pb-3"
+    >
+      {actions}
+      {!children && !outcome && onRefresh && !loading ? (
+        <Button onPress={onRefresh}>{failed ? 'Try again' : 'Refresh'}</Button>
+      ) : null}
+      {onOpen ? (
+        <Button variant="secondary" onPress={onOpen}>
+          Open conversation
+        </Button>
+      ) : null}
+      {more > 0 && onNext ? (
+        <Button variant="secondary" onPress={onNext}>
+          {fillCopy(timelineCopy.nextDecision, { count: more })}
+        </Button>
+      ) : null}
+    </div>
+  );
+  const body = (
+    <div data-decision-body="" className="flex flex-col gap-3 [overflow-wrap:anywhere]">
+      {children ??
+        (outcome ? (
+          <p role="status">{outcome}</p>
+        ) : (
+          <>
+            {loading ? (
+              <>
+                <p role="status">Loading request…</p>
+                <Skeleton lines={2} />
+              </>
+            ) : failed ? (
+              <InlineAlert message="Couldn't load this request." />
+            ) : (
+              <p role="status">Request status is unavailable.</p>
+            )}
+            <p className="text-base font-medium text-fg">{title}</p>
+            {runAt ? <p className="ok-meta">{runAt}</p> : null}
+            {createdAt ? (
+              <p className="ok-meta">
+                <TimelineTime iso={createdAt} />
+              </p>
+            ) : null}
+            <p className="ok-meta">
+              {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
+            </p>
+          </>
+        ))}
+    </div>
+  );
+  if (inline)
+    return (
+      <section
+        aria-label={timelineCopy.decisionSheet}
+        className="flex min-w-0 flex-col gap-3 border-t border-separator py-3"
+      >
+        <Button variant="secondary" onPress={onClose}>
+          Close
+        </Button>
+        {body}
+        {footer}
+      </section>
+    );
   return (
     <PhoneSheetFrame
       label={timelineCopy.decisionSheet}
       mode="full"
       onClose={onClose}
-      footer={
-        <div
-          data-decision-footer=""
-          className="flex min-h-0 max-h-[50dvh] flex-col gap-2 overflow-y-auto pb-3"
-        >
-          {actions}
-          {!children && !outcome && onRefresh && !loading ? (
-            <Button onPress={onRefresh}>{failed ? 'Try again' : 'Refresh'}</Button>
-          ) : null}
-          {onOpen ? (
-            <Button variant="secondary" onPress={onOpen}>
-              Open conversation
-            </Button>
-          ) : null}
-          {more > 0 && onNext ? (
-            <Button variant="secondary" onPress={onNext}>
-              {fillCopy(timelineCopy.nextDecision, { count: more })}
-            </Button>
-          ) : null}
-        </div>
-      }
+      footer={footer}
     >
-      <div data-decision-body="" className="flex flex-col gap-3 [overflow-wrap:anywhere]">
-        {children ??
-          (outcome ? (
-            <p role="status">{outcome}</p>
-          ) : (
-            <>
-              {loading ? (
-                <>
-                  <p role="status">Loading request…</p>
-                  <Skeleton lines={2} />
-                </>
-              ) : failed ? (
-                <InlineAlert message="Couldn't load this request." />
-              ) : (
-                <p role="status">Request status is unavailable.</p>
-              )}
-              <p className="text-base font-medium text-fg">{title}</p>
-              {runAt ? <p className="ok-meta">{runAt}</p> : null}
-              {createdAt ? (
-                <p className="ok-meta">
-                  <TimelineTime iso={createdAt} />
-                </p>
-              ) : null}
-              <p className="ok-meta">
-                {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
-              </p>
-            </>
-          ))}
-      </div>
+      {body}
     </PhoneSheetFrame>
   );
 }

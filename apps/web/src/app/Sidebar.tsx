@@ -417,7 +417,13 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
               icon="home"
               label="Needs you"
               active={pathname === '/needs-you' || pathname.startsWith('/needs-you/')}
-              trailing={<CountBadge count={needsYouCount} label="need you" tone="notice" />}
+              trailing={
+                needsYouCount.incomplete || !memberWorkspaces ? (
+                  <span className="text-xs text-fg-muted">Incomplete</span>
+                ) : (
+                  <CountBadge count={needsYouCount.count} label="need you" tone="notice" />
+                )
+              }
               onPress={() => go('/needs-you')}
             />
             <NavRow

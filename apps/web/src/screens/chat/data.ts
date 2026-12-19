@@ -1709,6 +1709,8 @@ function recordedDecision(command: DecisionCommand) {
   }
 }
 
+export type DecisionResult = { message: string; kind: 'recorded' | 'stale' | 'denied' | 'unknown' };
+
 /** The same command and its outcome follow a request across the card and sheet. */
 export function usePendingRequestDecision(
   workspaceId: string,
@@ -1717,7 +1719,13 @@ export function usePendingRequestDecision(
     dashboard,
     statusFailed,
     holdReason,
-  }: { dashboard: ThreadDashboardData | undefined; statusFailed: boolean; holdReason?: string }
+    onResult,
+  }: {
+    dashboard: ThreadDashboardData | undefined;
+    statusFailed: boolean;
+    holdReason?: string;
+    onResult?: (result: DecisionResult) => void;
+  }
 ) {
   const client = useCoreClient();
   const cache = useQueryClient();
@@ -1765,11 +1773,26 @@ export function usePendingRequestDecision(
           return client.operations[operation]({ ...scope, requestId, pendingRequestId: id });
       }
     },
-    onSettled: async () => {
+    onSettled: async (_, error, command) => {
       if (generation !== accountGeneration()) return;
+      if (!error) onResult?.({ kind: 'recorded', message: recordedDecision(command) });
+      else if (error instanceof ApiCallError && [401, 403].includes(error.status))
+        onResult?.({ kind: 'denied', message: 'Access denied.' });
+      else if (error instanceof ApiCallError && error.status === 409)
+        onResult?.({
+          kind: 'stale',
+          message: 'This request is no longer current. Refresh to check its status.',
+        });
+      else
+        onResult?.({
+          kind: 'unknown',
+          message: 'Could not confirm the decision. Check its status before trying again.',
+        });
       await Promise.all([
         refresh(),
         ...[
+          chatKeys.navigation(workspaceId),
+          ['settings', 'vault-grant-requests', workspaceId, threadId],
           chatKeys.items(workspaceId, threadId),
           ['thread-timeline', workspaceId, threadId],
           ['thread-timeline-items', workspaceId, threadId],

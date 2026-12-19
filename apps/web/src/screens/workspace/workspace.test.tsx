@@ -165,13 +165,17 @@ const ARTIFACT_INSPECTION_ROW = {
   ],
 };
 
+const READ_ONLY_ITEM = 'it_00000000-0000-7596-a3e2-be317d999eae';
+const SECOND_ITEM = 'it_00000000-0000-7596-a3e2-be317d999eaf';
 const DISABLED_APPROVAL_ROW = {
   ...APPROVAL_ROW,
   id: 'approval:ap_disabled',
+  itemId: READ_ONLY_ITEM,
   title: 'Read-only approval',
   source: {
     ...APPROVAL_ROW.source,
     approvalRequestId: 'ap_disabled',
+    itemId: READ_ONLY_ITEM,
   },
   actions: APPROVAL_ROW.actions.map((action) =>
     action.kind === 'grant_approval' || action.kind === 'deny_approval'
@@ -788,6 +792,24 @@ function makeClient(
           models: [],
         };
       }),
+      'thread.item-body': vi.fn(async ({ workspaceId, threadId, turnId, itemId }) => ({
+        workspaceId,
+        threadId,
+        turnId,
+        item: {
+          id: itemId,
+          owner: { kind: 'workspace', workspaceId },
+          threadId,
+          turnId,
+          type: 'approval-request',
+          status: 'completed',
+          title: 'Access request',
+          kind: 'permission',
+          createdAt: TIMESTAMP_OLD,
+          approvalRequestId:
+            itemId === READ_ONLY_ITEM ? 'ap_disabled' : itemId === SECOND_ITEM ? 'ap2' : 'ap1',
+        },
+      })),
       'thread.dashboard': vi.fn().mockResolvedValue({
         now: {
           turnId: null,
@@ -1115,6 +1137,17 @@ beforeEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: null });
 });
 
+async function inspectApproval(title = 'Scout asks to sign in to the vendor portal') {
+  const heading = await screen.findByRole('heading', { name: title });
+  const row = heading.closest('[class*="border-b"]') as HTMLElement;
+  await userEvent.click(within(row).getByRole('button', { name: 'View request' }));
+}
+async function grantApproval(user: ReturnType<typeof userEvent.setup>) {
+  await inspectApproval();
+  await user.click(await screen.findByRole('button', { name: 'Approve' }));
+  await user.click(await screen.findByRole('button', { name: 'Confirm approval' }));
+}
+
 describe('Needs you (board 07)', () => {
   it('shows a loading skeleton while Needs-you rows load', async () => {
     const client = makeClient({
@@ -1181,7 +1214,8 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    await inspectApproval();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     await act(async () =>
       detail.resolve({
         pendingRequests: [
@@ -1208,7 +1242,7 @@ describe('Needs you (board 07)', () => {
     expect(screen.getByText(/Field "subjects": array/)).toBeInTheDocument();
     expect(screen.getByText(/Field "uses": number 1/)).toBeInTheDocument();
     expect(screen.queryByText(effectDetail)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Allow' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
   it('withholds an over-cap exact effect and disables inline approval on Needs-you', async () => {
@@ -1232,9 +1266,11 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
+    await inspectApproval();
+    await screen.findByText(/exceeds the display limit/);
     expect(screen.queryByText(large)).not.toBeInTheDocument();
-    expect(screen.getByText(/Exact effect unavailable; approval disabled/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Exact effect unavailable. Approval stays off/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(await screen.findByRole('button', { name: 'Deny' })).toBeEnabled();
   });
 
@@ -1274,12 +1310,9 @@ describe('Needs you (board 07)', () => {
       },
     });
     renderApp('/needs-you', client);
-    expect(
-      await screen.findByText(
-        'Exact effect unavailable; approval disabled: Complete detail cannot be loaded.'
-      )
-    ).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    await inspectApproval();
+    expect(await screen.findByText('Complete detail cannot be loaded.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(await screen.findByRole('button', { name: 'Deny' })).toBeEnabled();
     await userEvent.setup().click(screen.getByRole('button', { name: 'Withdraw' }));
     expect(client.operations['pending-request.withdraw']).toHaveBeenCalledWith(
@@ -1316,8 +1349,9 @@ describe('Needs you (board 07)', () => {
       expect(
         await screen.findByText('Scout asks to sign in to the vendor portal')
       ).toBeInTheDocument();
-      expect(await screen.findByText('No fields.')).toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+      await inspectApproval();
+      expect(await screen.findByText(/No fields\./)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
     }
   );
@@ -1344,7 +1378,7 @@ describe('Needs you (board 07)', () => {
     expect(titles[0]).toBe('Scout asks to sign in to the vendor portal');
     expect(titles[1]).toBe('Answer required');
 
-    await user.click(await screen.findByRole('button', { name: 'Allow' }));
+    await grantApproval(user);
     await waitFor(() =>
       expect(respondApproval).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1378,7 +1412,7 @@ describe('Needs you (board 07)', () => {
       kind: 'item',
       itemId: 'it_00000000-0000-785f-a82d-59daa7b54760',
     });
-    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
   });
 
@@ -1438,9 +1472,10 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
+    await inspectApproval();
     await waitFor(
       () => {
-        expect(screen.getByRole('button', { name: 'Allow' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
       },
       { timeout: 3000 }
     );
@@ -2210,11 +2245,13 @@ describe('Needs you (board 07)', () => {
     const readOnly = screen
       .getByRole('heading', { name: 'Read-only approval' })
       .closest('[class*="border-b"]') as HTMLElement;
-    expect(await within(activeRow).findByRole('button', { name: 'Allow' })).toBeEnabled();
-    expect(await within(readOnly).findByRole('button', { name: 'Allow' })).toBeDisabled();
-    expect(within(readOnly).getByRole('button', { name: 'Deny' })).toBeDisabled();
-
-    await user.click(within(activeRow).getByRole('button', { name: 'Deny' }));
+    await user.click(within(readOnly).getByRole('button', { name: 'View request' }));
+    await screen.findByText(/Approval actions are unavailable/);
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
+    await user.click(within(activeRow).getByRole('button', { name: 'View request' }));
+    expect(await screen.findByRole('button', { name: 'Approve' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Deny' }));
     await waitFor(() =>
       expect(respondApproval).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2251,11 +2288,11 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
-    await user.click(await screen.findByRole('button', { name: 'Allow' }));
+    await grantApproval(user);
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/Couldn't save that decision/i);
+    expect(alert).toHaveTextContent(/couldn't confirm your decision/i);
     expect(alert).not.toHaveTextContent('private-approval-failure');
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(2));
     expect(requestIdFromCall(respondApproval.mock.calls[0])).toEqual(
       requestIdFromCall(respondApproval.mock.calls[1])
@@ -2282,6 +2319,7 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
+    await inspectApproval();
     await user.click(await screen.findByRole('button', { name: 'Deny' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/no longer current/i);
@@ -2308,9 +2346,9 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
-    await user.click(await screen.findByRole('button', { name: 'Allow' }));
+    await grantApproval(user);
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole('button', { name: 'Allow' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled();
   });
 
@@ -2357,7 +2395,7 @@ describe('Needs you (board 07)', () => {
     expect(
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
-    await user.click(await screen.findByRole('button', { name: 'Allow' }));
+    await grantApproval(user);
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
     const attentionReadsBefore = callsOn(listHumanAttention, WORKSPACE_A.id).length;
@@ -2386,8 +2424,9 @@ describe('Needs you (board 07)', () => {
     const other = {
       ...APPROVAL_ROW,
       id: 'other-approval',
+      itemId: SECOND_ITEM,
       title: 'Another approval',
-      source: { ...APPROVAL_ROW.source, approvalRequestId: 'ap2' },
+      source: { ...APPROVAL_ROW.source, approvalRequestId: 'ap2', itemId: SECOND_ITEM },
     };
     renderApp(
       '/needs-you',
@@ -2420,12 +2459,15 @@ describe('Needs you (board 07)', () => {
       })
     );
     await screen.findByRole('heading', { name: 'Another approval' });
-    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Allow' })).toHaveLength(2));
-    await user.click(screen.getAllByRole('button', { name: 'Allow' })[0]);
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: 'View request' })).toHaveLength(2)
+    );
+    await grantApproval(user);
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Access denied.');
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: 'Allow' })[1]).toBeEnabled();
+    await inspectApproval('Another approval');
+    expect(await screen.findByRole('button', { name: 'Approve' })).toBeEnabled();
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
     // Workspace selection does not hide part of the global queue or its decision failure.
     expect(
@@ -2454,12 +2496,17 @@ describe('Needs you (board 07)', () => {
       artifactVersion: 1,
       source: {
         type: 'artifact_review',
+        reviewId: allocateEntityId('arev'),
+        threadId: APPROVAL_ROW.threadId,
+        turnId: APPROVAL_ROW.turnId,
         workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
         artifactId: 'ar_00000000-0000-74db-816f-1af8204a4ae4',
         artifactVersion: 1,
       },
       actions: [{ kind: 'accept_review', label: 'Accept', disabled: false }],
     };
+    const contentDigest = `sha256:${'f'.repeat(64)}`;
+    const { artifactId, workspaceId, threadId, turnId, reviewId, artifactVersion } = row.source;
     renderApp(
       '/needs-you',
       makeClient({
@@ -2467,14 +2514,54 @@ describe('Needs you (board 07)', () => {
 
         operations: {
           'attention.list': vi.fn().mockResolvedValue({ items: [row] }),
+          'artifact.read': vi.fn().mockResolvedValue({
+            id: artifactId,
+            workspaceId,
+            threadId,
+            turnId,
+            version: artifactVersion,
+            kind: 'report',
+            title: 'Report draft',
+            status: 'ready',
+            contentDigest,
+            content: { format: 'text', body: 'Exact report body' },
+            origin: { kind: 'turn-output', threadId, turnId, requestId: 'draft' },
+            createdAt: TIMESTAMP_OLD,
+            updatedAt: TIMESTAMP_OLD,
+          }),
+          'artifact.review-list': vi.fn().mockResolvedValue({
+            reviews: [
+              {
+                workspaceId,
+                artifactId,
+                artifactVersion,
+                reviewId,
+                contentDigest,
+                sourceThreadId: threadId,
+                sourceTurnId: turnId,
+                materialProposal: null,
+                createdAt: TIMESTAMP_OLD,
+                decision: null,
+                feedback: null,
+              },
+            ],
+          }),
           'artifact.review.decide': submitArtifactReviewDecision,
         },
       })
     );
-    await user.click(await screen.findByRole('button', { name: 'Accept' }));
+    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    await user.click(await screen.findByRole('button', { name: 'Review' }));
+    await screen.findByText('Exact report body');
+    const accept = await screen.findByRole('button', { name: 'Accept' });
+    await waitFor(() => expect(accept).toBeEnabled());
+    await user.click(accept);
     await user.click(
       within(await screen.findByRole('alert')).getByRole('button', { name: 'Try again' })
     );
+    expect(submitArtifactReviewDecision).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(accept).toBeEnabled());
+    await user.click(accept);
     await waitFor(() => expect(submitArtifactReviewDecision).toHaveBeenCalledTimes(2));
     expect(submitArtifactReviewDecision.mock.calls[0][0]).toMatchObject({
       decision: 'accepted',
@@ -2499,7 +2586,7 @@ describe('Needs you (board 07)', () => {
       'href',
       '/w/ws_00000000-0000-73c3-900f-8d310e4ba201/t/th_00000000-0000-7bc1-aed1-ff6f35ab7b65/artifacts/ar_00000000-0000-74db-816f-1af8204a4ae4?review=rev1&version=1'
     );
-    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept review' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Request refinement' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Retry work' })).not.toBeInTheDocument();

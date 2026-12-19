@@ -1,9 +1,10 @@
-import { ApiCallError, createRequestId, type WorkspaceRecord } from '@openkit/core-client';
-import { useEffect, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { ApiCallError, type WorkspaceRecord } from '@openkit/core-client';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
 import {
+  Button,
   Card,
   CountBadge,
   EmptyState,
@@ -19,6 +20,7 @@ import {
   type StatusTone,
 } from '../../primitives';
 import {
+  type DecisionResult,
   presentConversationNavigation,
   threadPath,
   threadRouteState,
@@ -30,11 +32,17 @@ import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
 import { fillCopy, timelineCopy } from '../chat/timeline/copy';
 import { isDeniedRead } from '../chat/timeline/degraded';
+import { PhoneSheetFrame } from '../chat/timeline/PhoneChrome';
+import { ArtifactReviewPanel } from '../goal/ArtifactReviewScreen';
+import { usePhoneLayout } from '../settings/LongList';
+import { useWorkspaceStore } from '../workspace-store';
 import {
   type AttentionRow,
   completionLabel,
+  openHrefForRow,
   sortByWaitingTime,
   useMemberWorkspaces,
+  useSubmitKnowledgeProposalDecision,
   useWorkspaceOverviewReads,
   useWorkspaces,
   type WorkspaceDashboard,
@@ -42,6 +50,8 @@ import {
   waitingLabel,
   withoutDeniedReadData,
 } from './data';
+import { KnowledgeProposalReview } from './KnowledgeProposalRow';
+import { RequestDecision } from './RequestDecision';
 
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
 type ThreadDashboard = NonNullable<ReturnType<typeof useThreadDashboard>['data']>;
@@ -69,15 +79,13 @@ const ACTIVITY_LABEL: Record<ConversationItem['activity'], string> = {
  * conversation navigation. `attention.list`, `conversation.navigation`, and
  * `workspace.dashboard` each read one Workspace. The screen observes those existing
  * reads for every member Workspace and merges only their rows.
- * Approvals Allow or Deny inline; Goal and Workspace review stay inspect-first. Honors
+ * Open one exact request or review at a time. Goal and Workspace reviews keep their own links. Honors
  * §9.13: skeleton, "You're all caught up", error+retry, and stale counts / disabled
  * actions when disconnected.
  */
 export function OverviewScreen() {
   const workspaceDiscovery = useWorkspaces();
   const workspaces = useMemberWorkspaces();
-  // The decision mutation and this page stay mounted while member Workspaces arrive
-  // or leave. The observers live beside the page; the queue is derived while rendering.
   const { failed: disconnected } = useConnection();
   const memberWorkspaces = workspaces ?? [];
   const observed = useWorkspaceOverviewReads(memberWorkspaces);
@@ -172,13 +180,32 @@ function OverviewBody({
   retryDiscovery: () => void;
   disconnected: boolean;
 }) {
+  const knowledge = useSubmitKnowledgeProposalDecision();
+  const phone = usePhoneLayout();
+  const [selection, select] = useState<{ key: string; index: number } | null>(null);
+  const [outcome, setOutcome] = useState<
+    (DecisionResult & { workspaceId: string; key: string }) | null
+  >(null);
+  const waiting = useRef<HTMLElement>(null);
   const severalWorkspaces = workspaces.length > 1;
   const showWelcome =
     !discoveryPending &&
     !discoveryError &&
     !workspaces.some((workspace) => workspace.kind !== 'personal');
   const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const attentionReadByWorkspace = new Map(
+    reads.map((read) => [read.workspace.id, read.attention] as const)
+  );
   const attentionRows = sortByWaitingTime(reads.flatMap((read) => read.attention.data ?? []));
+  const disappeared =
+    selection && !attentionRows.some((row) => attentionKey(row) === selection.key);
+  useEffect(() => {
+    if (!selection || !disappeared) return;
+    select(null);
+    const targets = waiting.current?.querySelectorAll<HTMLButtonElement>('[data-review-request]');
+    const next = targets?.[Math.min(selection.index, targets.length - 1)];
+    (next ?? waiting.current)?.focus();
+  }, [selection, disappeared]);
   const conversations = reads
     .flatMap((read) => read.navigation.data ?? [])
     .toSorted(compareConversationActivity);
@@ -311,12 +338,34 @@ function OverviewBody({
               </Link>
             ) : null}
             <CountBadge count={needsYouCount} label="need you" />
+            {discoveryError || attentionErrors.length > 0 || navigationErrors.length > 0 ? (
+              <StatusLight tone="notice">Count incomplete</StatusLight>
+            ) : null}
             {disconnected ? <StatusLight tone="notice">Counts may be stale</StatusLight> : null}
           </span>
         }
       />
 
-      <section className="flex flex-col gap-2">
+      <section
+        ref={waiting}
+        tabIndex={-1}
+        aria-label="Waiting for you"
+        className="flex flex-col gap-2"
+      >
+        {outcome && workspaceById.has(outcome.workspaceId) ? (
+          outcome.kind === 'recorded' ? (
+            <p role="status">{outcome.message}</p>
+          ) : outcome.kind === 'unknown' && selection?.key === outcome.key ? null : (
+            <InlineAlert
+              message={outcome.message}
+              onRetry={
+                outcome.kind === 'stale'
+                  ? () => void attentionReadByWorkspace.get(outcome.workspaceId)?.refetch()
+                  : undefined
+              }
+            />
+          )
+        ) : null}
         <p className="text-xs text-fg-muted">Longest waiting first</p>
 
         {discoveryError ? (
@@ -343,19 +392,32 @@ function OverviewBody({
         ) : null}
         {needsYouCount > 0 ? (
           <Card className="p-0 px-4">
-            {attentionRows.map((row) => (
+            {attentionRows.map((row, index) => (
               <AttentionListRow
-                key={`${row.workspaceId}:${row.id}`}
-                row={row}
-                workspaceLabel={
-                  severalWorkspaces ? workspaceById.get(row.workspaceId)?.name : undefined
+                key={attentionKey(row)}
+                expanded={selection?.key === attentionKey(row)}
+                phone={phone}
+                knowledge={knowledge}
+                onResult={(result) =>
+                  setOutcome({ ...result, key: attentionKey(row), workspaceId: row.workspaceId })
                 }
+                onRefresh={() => void attentionReadByWorkspace.get(row.workspaceId)?.refetch()}
+                onSelect={(expand) => {
+                  select(expand ? { key: attentionKey(row), index } : null);
+                }}
+                row={row}
+                workspaceLabel={workspaceById.get(row.workspaceId)?.name}
                 audience={audience}
                 conversation={
                   conversationByThread.get(
                     row.threadId ?? ('threadId' in row.source ? (row.source.threadId ?? '') : '')
                   ) ?? null
                 }
+                disabled={Boolean(
+                  disconnected ||
+                    discoveryError ||
+                    !attentionReadByWorkspace.get(row.workspaceId)?.isSuccess
+                )}
               />
             ))}
             {extraNeedsYou.map((item) => (
@@ -470,17 +532,61 @@ function attentionThread(row: AttentionRow): { threadId: string | null; turnId: 
   return { threadId: null, turnId: null };
 }
 
+function attentionKey(row: AttentionRow) {
+  return JSON.stringify([row.workspaceId, row.id, row.source]);
+}
+
 function AttentionListRow({
+  expanded,
+  phone,
+  knowledge,
+  onRefresh,
+  onResult,
+  onSelect,
   row,
   workspaceLabel,
   conversation,
   audience,
+  disabled,
 }: {
+  expanded: boolean;
+  phone: boolean;
+  knowledge: ReturnType<typeof useSubmitKnowledgeProposalDecision>;
+  onRefresh: () => void;
+  onResult: (result: DecisionResult) => void;
+  onSelect: (expand: boolean) => void;
   row: AttentionRow;
   workspaceLabel?: string;
   conversation: ConversationItem | null;
   audience: ReturnType<typeof useThreadAudience>;
+  disabled: boolean;
 }) {
+  const opener = useRef<HTMLDivElement>(null);
+  const navigate = useNavigate();
+  const openHref = openHrefForRow(row);
+  const request =
+    row.source.type === 'approval' ||
+    (row.source.type === 'protocol_item' && row.source.itemType === 'user-input-request');
+  const review = row.source.type === 'artifact_review' || row.source.type === 'knowledge';
+  const threadId = attentionThread(row).threadId;
+  const inspectOnly =
+    request && !row.actions.some((action) => action.kind !== 'open_thread' && !action.disabled);
+  const canOpen = row.source.workspaceId === row.workspaceId && ((request && !!threadId) || review);
+  const close = () => {
+    onSelect(false);
+    opener.current?.querySelector<HTMLButtonElement>('[data-review-request]')?.focus();
+  };
+  const panel =
+    expanded && row.source.type === 'artifact_review' ? (
+      <ArtifactReviewPanel source={row.source} blocked={disabled} />
+    ) : expanded && row.source.type === 'knowledge' ? (
+      <KnowledgeProposalReview
+        row={row}
+        blocked={disabled}
+        decision={knowledge}
+        onRecorded={() => onResult({ kind: 'recorded', message: 'Proposal decision recorded.' })}
+      />
+    ) : null;
   const activity = conversation?.activity;
   const detail = [
     workspaceLabel,
@@ -492,24 +598,83 @@ function AttentionListRow({
     .join(' · ');
 
   return (
-    <ListRow className="flex-wrap items-start sm:items-center">
-      {activity ? <Icon name={ACTIVITY_ICON[activity]} label={ACTIVITY_LABEL[activity]} /> : null}
-      <div className="min-w-0 flex-1">
-        <h3 className="text-sm font-bold text-fg-strong">{row.title}</h3>
-        <BackLink
-          workspaceId={row.workspaceId}
-          threadId={attentionThread(row).threadId}
-          turnId={attentionThread(row).turnId}
-          audience={audience.sourceFor(attentionThread(row).threadId)}
+    <div ref={opener} className="min-w-0">
+      <ListRow className="flex-wrap items-start sm:items-center">
+        {activity ? <Icon name={ACTIVITY_ICON[activity]} label={ACTIVITY_LABEL[activity]} /> : null}
+        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+          <h3 className="text-sm font-bold text-fg-strong">{row.title}</h3>
+          {inspectOnly ? <StatusLight tone="informative">Inspection only</StatusLight> : null}
+          <BackLink
+            workspaceId={row.workspaceId}
+            threadId={attentionThread(row).threadId}
+            turnId={attentionThread(row).turnId}
+            audience={audience.sourceFor(attentionThread(row).threadId)}
+          />
+          <p className="mt-0.5 text-xs text-fg-muted">{detail}</p>
+        </div>
+        {conversation ? (
+          <StatusLight tone={conversation.state === 'needs-you' ? 'notice' : 'informative'}>
+            {statusLabel(conversation.state)}
+          </StatusLight>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {canOpen ? (
+            <Button
+              variant="secondary"
+              size="lg"
+              data-review-request=""
+              aria-expanded={expanded}
+              onPress={() => onSelect(!expanded)}
+            >
+              {expanded ? 'Collapse' : review ? 'Review' : 'View request'}
+            </Button>
+          ) : null}
+          {row.source.type === 'knowledge' && canOpen ? (
+            <Button
+              variant="secondary"
+              isDisabled={disabled}
+              onPress={() => {
+                useWorkspaceStore.getState().setCurrentWorkspaceId(row.workspaceId);
+                navigate('/knowledge');
+              }}
+            >
+              Open in Knowledge
+            </Button>
+          ) : openHref ? (
+            <Link
+              to={openHref}
+              state={activity ? threadRouteState(activity) : undefined}
+              aria-label={openLabelFor(openHref, activity)}
+              className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              Open
+            </Link>
+          ) : null}
+        </div>
+      </ListRow>
+      {expanded && request && threadId && canOpen ? (
+        <RequestDecision
+          row={row}
+          threadId={threadId}
+          phone={phone}
+          blocked={disabled}
+          label={conversation?.thread.name || workspaceLabel || 'Conversation'}
+          onClose={close}
+          onRefresh={onRefresh}
+          onResult={onResult}
+          href={openHref}
         />
-        <p className="mt-0.5 text-xs text-fg-muted">{detail}</p>
-      </div>
-      {conversation ? (
-        <StatusLight tone={conversation.state === 'needs-you' ? 'notice' : 'informative'}>
-          {statusLabel(conversation.state)}
-        </StatusLight>
       ) : null}
-    </ListRow>
+      {canOpen && panel ? (
+        phone ? (
+          <PhoneSheetFrame mode="full" label="Review" onClose={close}>
+            {panel}
+          </PhoneSheetFrame>
+        ) : (
+          panel
+        )
+      ) : null}
+    </div>
   );
 }
 
