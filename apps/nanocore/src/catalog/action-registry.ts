@@ -1,12 +1,4 @@
 import { createHash } from 'node:crypto';
-import {
-  ACTION_OPERATION_DEFINITIONS,
-  isJsonOperationId,
-  OPERATION_DEFINITIONS,
-  type OperationInput,
-  type OperationView,
-  operationMcpEligible,
-} from '@openkit/app-api-schemas';
 import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import {
   type ActionField,
@@ -233,33 +225,10 @@ function connectorStillBound(
   );
 }
 
-/** The caller filters exposure and current discovery authority before pagination or counting. */
-function* operationView(
-  connectors: Iterable<ConnectorAction>,
-  visible: (entry: OperationView<ConnectorAction>) => boolean
-): Generator<OperationView<ConnectorAction>> {
-  for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
-    if (
-      !isJsonOperationId(id) ||
-      Object.hasOwn(ACTION_OPERATION_DEFINITIONS, id) ||
-      !operationMcpEligible(definition) ||
-      !definition.credentials.some((credential) => credential === 'user-bearer')
-    )
-      continue;
-    const entry = { origin: 'core' as const, id, definition };
-    if (visible(entry)) yield entry;
-  }
-  for (const descriptor of connectors) {
-    const entry = { origin: 'connector' as const, descriptor };
-    if (visible(entry)) yield entry;
-  }
-}
-
 /** The scoped catalog binds these operations to its authoritative reader and publisher. */
 export const actionRegistry = {
   compileConnector,
   connectorActions,
   resolveConnectorAction,
   connectorStillBound,
-  operationView,
 };

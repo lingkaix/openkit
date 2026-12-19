@@ -438,10 +438,6 @@ export function isJsonOperationId(id: string): id is JsonOperationId {
   return Object.hasOwn(definitions, id) && definitions[id]?.binding === 'json';
 }
 
-export type OperationView<T> =
-  | { origin: 'core'; id: JsonOperationId; definition: OperationDefinition }
-  | { origin: 'connector'; descriptor: T };
-
 /** Complete logical input of an implemented operation. */
 export type OperationInput<K extends OperationId> = z.infer<
   (typeof OPERATION_DEFINITIONS)[K]['inputSchema']
