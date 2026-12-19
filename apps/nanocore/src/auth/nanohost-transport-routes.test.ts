@@ -720,7 +720,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -747,7 +747,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -794,7 +794,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -830,7 +830,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       ].join('\n');
       writeFileSync(join(slotRoot, 'A.token'), occupiedSecret, { mode: 0o600 });
       writeFileSync(join(slotRoot, 'A.meta'), occupiedCompanion, { mode: 0o600 });
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -852,7 +852,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -888,7 +888,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
       writeFileSync(blocked, 'not-a-directory');
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -922,7 +922,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -972,7 +972,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -996,7 +996,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -1018,7 +1018,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           { kind: 'nanohost-transport', id: enrollBody.record.tokenId },
           {
             method: 'POST',
-            headers: { authorization: `Bearer ${admin.secret}` },
+            headers: { [OWNER_SESSION_HEADER]: '1' },
           }
         )
       );
@@ -1034,7 +1034,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -1094,7 +1094,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -1135,7 +1135,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           { tokenId: rotateTokenId },
           {
             method: 'POST',
-            headers: { authorization: `Bearer ${admin.secret}` },
+            headers: { [OWNER_SESSION_HEADER]: '1' },
           }
         )
       );
@@ -1149,7 +1149,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {},
           {
             method: 'POST',
-            headers: { authorization: `Bearer ${admin.secret}` },
+            headers: { [OWNER_SESSION_HEADER]: '1' },
           }
         )
       );
@@ -1189,7 +1189,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         openKitConfig: { nanohost: config },
       });
       const headers = {
-        authorization: `Bearer ${admin.secret}`,
+        [OWNER_SESSION_HEADER]: '1',
         'content-type': 'application/json',
       };
       const enrolled = await app.request(
@@ -1233,7 +1233,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           { kind: 'nanohost-transport', id: enrolledBody.record.tokenId },
           {
             method: 'POST',
-            headers: { authorization: `Bearer ${admin.secret}` },
+            headers: { [OWNER_SESSION_HEADER]: '1' },
           }
         )
       );
@@ -1315,7 +1315,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {},
           {
             method: 'POST',
-            headers: { authorization: `Bearer ${admin.secret}` },
+            headers: { [OWNER_SESSION_HEADER]: '1' },
           }
         )
       );
@@ -1411,7 +1411,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         openKitConfig: { nanohost: config },
       });
       const headers = {
-        authorization: `Bearer ${admin.secret}`,
+        [OWNER_SESSION_HEADER]: '1',
         'content-type': 'application/json',
       };
       const enrolled = await app.request(
@@ -1443,7 +1443,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         ...operationRequest(
           'credential.revoke',
           { kind: 'nanohost-transport', id: predecessorId },
-          { method: 'POST', headers: { authorization: `Bearer ${admin.secret}` } }
+          { method: 'POST', headers: { [OWNER_SESSION_HEADER]: '1' } }
         )
       );
       expect(revokePredecessor.status).toBe(200);
@@ -1452,7 +1452,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         ...operationRequest(
           'nanohost.token-rotation-abort',
           { tokenId: successorId },
-          { method: 'POST', headers: { authorization: `Bearer ${admin.secret}` } }
+          { method: 'POST', headers: { [OWNER_SESSION_HEADER]: '1' } }
         )
       );
       // The mandatory failed-rotation Audit is the oracle, so it is checked first.
@@ -1521,7 +1521,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         .get(coreDb)!
         .sqlite.prepare('DELETE FROM nanohost_integration_identities WHERE identity_id = ?')
         .run(config.identityId);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -1579,7 +1579,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {},
           {
             method: 'POST',
-            headers: { authorization: `Bearer ${admin.secret}` },
+            headers: { [OWNER_SESSION_HEADER]: '1' },
           }
         )
       );
@@ -1640,7 +1640,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
            FROM nanohost_transport_tokens ORDER BY token_id`
         )
         .all();
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -1663,7 +1663,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -1712,7 +1712,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         const nanoHostStorage = await admitTransportFixture(coreDb);
         insertTokenOwnerUser(coreDb);
         const config = configuredNanoHost(slotRoot, dataRoot);
-        const admin = createOpenKitAccessTokenRecord(coreDb, {
+        createOpenKitAccessTokenRecord(coreDb, {
           expiresAt: '2999-01-01T00:00:00.000Z',
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           scope: 'server-admin',
@@ -1729,7 +1729,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           openKitConfig: { nanohost: config },
         });
         const headers = {
-          authorization: `Bearer ${admin.secret}`,
+          [OWNER_SESSION_HEADER]: '1',
           'content-type': 'application/json',
         };
         const enrolled = await app.request(
@@ -1767,7 +1767,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
             {},
             {
               method: 'POST',
-              headers: { authorization: `Bearer ${admin.secret}` },
+              headers: { [OWNER_SESSION_HEADER]: '1' },
             }
           )
         );
@@ -1824,7 +1824,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         'integration_nanohost_primary',
         readDataRootLayoutMarker(dataRoot).deploymentId
       );
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -1858,7 +1858,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -1927,7 +1927,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
             )
             .all();
         const historyBefore = history();
-        const admin = createOpenKitAccessTokenRecord(coreDb, {
+        createOpenKitAccessTokenRecord(coreDb, {
           expiresAt: '2999-01-01T00:00:00.000Z',
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           scope: 'server-admin',
@@ -1949,7 +1949,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
             {
               method: 'POST',
               headers: {
-                authorization: `Bearer ${admin.secret}`,
+                [OWNER_SESSION_HEADER]: '1',
                 'content-type': 'application/json',
               },
               body: JSON.stringify({
@@ -2023,7 +2023,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
       const config = configuredNanoHost(slotRoot, dataRoot);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -2046,7 +2046,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -2076,7 +2076,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({ overlapSeconds: 60 }),
@@ -2113,7 +2113,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
       const config = configuredNanoHost(slotRoot, dataRoot);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -2130,7 +2130,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         openKitConfig: { nanohost: config },
       });
       const headers = {
-        authorization: `Bearer ${admin.secret}`,
+        [OWNER_SESSION_HEADER]: '1',
         'content-type': 'application/json',
       };
       const enroll = () =>
@@ -2227,7 +2227,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
       const config = configuredNanoHost(slotRoot, dataRoot);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -2299,7 +2299,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -2353,7 +2353,14 @@ async function administrationFixture(acceptingProductWork = true) {
     scope: 'server-admin',
     workspaceIds: [],
   });
-  const headers = { authorization: `Bearer ${admin.secret}` };
+  const headers = { [OWNER_SESSION_HEADER]: '1' };
+  const reader = createOpenKitAccessTokenRecord(coreDb, {
+    expiresAt: '2999-01-01T00:00:00.000Z',
+    ownerUserId: admin.record.ownerUserId,
+    scope: 'workspace-readonly',
+    workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
+  });
+  const readerHeaders = { authorization: `Bearer ${reader.secret}` };
   const app = createApp({
     auth: ownerSessionAuth(),
     coreDb,
@@ -2369,9 +2376,8 @@ async function administrationFixture(acceptingProductWork = true) {
     headers,
     fetch: (input, init) => app.request(new Request(input, init)),
   });
-  /** Parses the actual MCP envelope; no Response object is treated as a JSON result. */
-  async function mcp(name: string, args: unknown, requestHeaders = headers) {
-    const response = await app.request('/mcp', {
+  function mcpRequest(name: string, args: unknown, requestHeaders: typeof readerHeaders) {
+    return app.request('/mcp', {
       method: 'POST',
       headers: {
         ...requestHeaders,
@@ -2385,6 +2391,11 @@ async function administrationFixture(acceptingProductWork = true) {
         params: { name, arguments: args },
       }),
     });
+  }
+
+  /** Parses the actual MCP envelope; no Response object is treated as a JSON result. */
+  async function mcp(name: string, args: unknown, requestHeaders = readerHeaders) {
+    const response = await mcpRequest(name, args, requestHeaders);
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.error).toBeUndefined();
@@ -2393,7 +2404,19 @@ async function administrationFixture(acceptingProductWork = true) {
       isError: body.result.isError === true,
     };
   }
-  return { dataRoot, slotRoot, coreDb, config, admin, headers, app, client, mcp, nanoHostStorage };
+  return {
+    dataRoot,
+    slotRoot,
+    coreDb,
+    config,
+    admin,
+    headers,
+    app,
+    client,
+    mcp,
+    mcpRequest,
+    nanoHostStorage,
+  };
 }
 
 describe('definition-derived deployment administration cutover', () => {
@@ -2499,7 +2522,7 @@ describe('definition-derived deployment administration cutover', () => {
   });
 
   it.each(['close', 'restart', 'revoke'] as const)(
-    'projects the stored physical Epoch through native, HTTP, MCP and CLI reads after %s',
+    'projects the stored physical Epoch through native, HTTP and CLI reads after %s',
     async (loss) => {
       const f = await administrationFixture();
       try {
@@ -2819,7 +2842,7 @@ describe('definition-derived deployment administration cutover', () => {
     }
   });
 
-  it('executes the family across client and MCP with redacted sinks, derived CLI metadata and CLI inventory execution', async () => {
+  it('executes the family through the administrator session with redacted sinks, derived CLI metadata and CLI inventory execution', async () => {
     const f = await administrationFixture();
     try {
       // The internal Tool is still the fixed RuntimeTarget read; growing the tables never selects enrollment.
@@ -2831,31 +2854,27 @@ describe('definition-derived deployment administration cutover', () => {
       });
       const target = await f.client.operations['nanohost.runtime-target']({});
       expect(target.connectionGeneration).toBe(generation.connectionGeneration);
-      const enrolled = await f.mcp('openkit_call', {
-        operation: 'nanohost.enroll',
-        input: { expiresAt: '2999-01-01T00:00:00.000Z' },
+      const enrolled = await f.client.operations['nanohost.enroll']({
+        expiresAt: '2999-01-01T00:00:00.000Z',
       });
-      const initial = enrolled.result.record.tokenId as string;
+      const initial = enrolled.record.tokenId;
       const initialSecret = readFileSync(f.config.credentialSlots.A.secretPath, 'utf8');
       expect(initialSecret).toMatch(/^okt_/);
-      expect(JSON.stringify(enrolled.result)).not.toContain(initialSecret.trim());
+      expect(JSON.stringify(enrolled)).not.toContain(initialSecret.trim());
       expect(statSync(f.config.credentialSlots.A.secretPath).mode & 0o777).toBe(0o600);
       expect(statSync(f.config.credentialSlots.A.companionPath).mode & 0o777).toBe(0o600);
       expect(
         (await f.client.operations['credential.list']({})).items.filter(
           (row) => row.kind === 'nanohost-transport'
         )
-      ).toEqual([{ kind: 'nanohost-transport', id: initial, record: enrolled.result.record }]);
-      const rotated = await f.mcp('openkit_call', {
-        operation: 'nanohost.token-rotate',
-        input: { tokenId: initial },
-      });
-      expect(rotated.result.targetSlot).toBe('B');
+      ).toEqual([{ kind: 'nanohost-transport', id: initial, record: enrolled.record }]);
+      const rotated = await f.client.operations['nanohost.token-rotate']({ tokenId: initial });
+      expect(rotated.targetSlot).toBe('B');
       expect(readFileSync(f.config.credentialSlots.A.secretPath, 'utf8')).toBe(initialSecret);
       const successorSecret = readFileSync(f.config.credentialSlots.B.secretPath, 'utf8');
-      expect(JSON.stringify(rotated.result)).not.toContain(successorSecret.trim());
+      expect(JSON.stringify(rotated)).not.toContain(successorSecret.trim());
       const aborted = await f.client.operations['nanohost.token-rotation-abort']({
-        tokenId: rotated.result.record.tokenId,
+        tokenId: rotated.record.tokenId,
       });
       expect(aborted.predecessor.status).toBe('active');
       expect(aborted.successor.status).toBe('revoked');
@@ -2868,19 +2887,21 @@ describe('definition-derived deployment administration cutover', () => {
           })
         ).status
       ).toBe('revoked');
-      const issued = await f.mcp('openkit_call', {
-        operation: 'nanohost.token-issue',
-        input: { targetSlot: 'B', expiresAt: '2999-01-01T00:00:00.000Z' },
+      const issued = await f.client.operations['nanohost.token-issue']({
+        targetSlot: 'B',
+        expiresAt: '2999-01-01T00:00:00.000Z',
       });
-      expect(issued.result.slotResult.slot).toBe('B');
+      expect(issued.slotResult.slot).toBe('B');
       expect(statSync(f.config.credentialSlots.B.secretPath).mode & 0o777).toBe(0o600);
-      expect(JSON.stringify(issued.result)).not.toContain(
+      expect(JSON.stringify(issued)).not.toContain(
         readFileSync(f.config.credentialSlots.B.secretPath, 'utf8').trim()
       );
       const layout = await f.client.operations['storage.layout-report']({});
-      expect(
-        (await f.mcp('openkit_read', { operation: 'storage.layout-report', input: {} })).result
-      ).toEqual(layout);
+      const response = await f.app.request(
+        ...operationRequest('storage.layout-report', {}, { headers: f.headers })
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(layout);
       const refused = await f.app.request(
         ...operationRequest('backup.create', {}, { method: 'POST', headers: f.headers })
       );
@@ -3029,9 +3050,9 @@ describe('definition-derived deployment administration cutover', () => {
       ).toEqual([]);
       expect(readdirSync(f.slotRoot)).toEqual([]);
       expect(existsSync(`${f.dataRoot}.backups`)).toBe(false);
-      expect(
-        (await f.mcp('openkit_read', { operation: 'credential.list', input: {} })).result
-      ).toMatchObject({ canManageServerCredentials: true });
+      expect(await f.client.operations['credential.list']({})).toMatchObject({
+        canManageServerCredentials: true,
+      });
     } finally {
       await shutdownControlStoreWorkerClient();
       f.coreDb.sqlite.close();
@@ -3121,7 +3142,7 @@ describe('definition-derived deployment administration cutover', () => {
     { refusal: 'unproved-slot', status: 409, code: 'nanohost_transport_predecessor_slot_unproved' },
     { refusal: 'missing-token', status: 404, code: 'nanohost_transport_token_not_found' },
   ])(
-    'preserves the $refusal rotation refusal on HTTP and MCP without changing Token rows or slot bytes',
+    'preserves the $refusal HTTP refusal and denies administrator MCP rotation without changing Token rows or slot bytes',
     async ({ refusal, status, code }) => {
       const f = await administrationFixture();
       try {
@@ -3172,6 +3193,13 @@ describe('definition-derived deployment administration cutover', () => {
         expect(readFileSync(f.config.credentialSlots.A.secretPath)).toEqual(secretBefore);
         expect(readFileSync(f.config.credentialSlots.A.companionPath)).toEqual(companionBefore);
         expect(readdirSync(f.slotRoot).sort()).toEqual(['A.meta', 'A.token']);
+        const denied = await f.mcpRequest(
+          'openkit_call',
+          { operation: 'nanohost.token-rotate', input: { tokenId } },
+          { authorization: `Bearer ${f.admin.secret}` }
+        );
+        expect(denied.status).toBe(403);
+        expect(await denied.json()).toMatchObject({ error: { code: 'core.auth.scope_forbidden' } });
         expect(
           nativeFixtures
             .get(f.coreDb)!
