@@ -694,6 +694,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'provider-subscription.login-import',
       'token.create',
       'token.rotate',
+      'user.registration-invite',
       'workspace.archive-download',
       'workspace.backup-download',
     ]

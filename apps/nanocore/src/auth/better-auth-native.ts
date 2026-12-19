@@ -1,8 +1,10 @@
-import { and, eq, gte, lt, ne, sql } from 'drizzle-orm';
+import { allocateEntityId } from '@openkit/protocol';
+import { and, eq, gte, like, lt, ne, sql } from 'drizzle-orm';
 import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
 import { account, session, users, verification } from '../storage/schema/better-auth/index.js';
+import { auditAuthenticationFromActor } from './audit-attribution.js';
 import {
   BetterAuthNativeError,
   type ControlBetterAuthActor,
@@ -11,15 +13,94 @@ import {
 } from './better-auth-codecs.js';
 import { isServerBootstrapComplete } from './bootstrap-token.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
-import { evaluateProductAuthorization } from './operation-authorizer.js';
+import {
+  currentAccessTokenActor,
+  evaluateProductAuthorization,
+  isCurrentDeploymentAdministrator,
+  permitsNativeEntry,
+} from './operation-authorizer.js';
 
 /** Applies one configured SDK stage in the existing native Core savepoint, without async callbacks. */
 export function applyControlBetterAuth(
   coreDb: CoreDb,
-  input: ControlBetterAuthInput
+  input: ControlBetterAuthInput,
+  auditInvitation: (event: {
+    actor: ReturnType<typeof currentAccessTokenActor>;
+    authentication: ReturnType<typeof auditAuthenticationFromActor>;
+    invitationId: string;
+  }) => void
 ): ControlBetterAuthResult {
   assertControlProductWriter(coreDb.sqlite);
   const db = coreDb.db;
+  if (input.kind === 'registration-invite' || input.kind === 'registration-complete') {
+    if (!isServerBootstrapComplete(coreDb)) throw new BetterAuthNativeError('bootstrap_incomplete');
+    const identifier = 'registration:' + input.digest;
+    const alreadyRegistered = (email: string) =>
+      db
+        .select({ id: users.id })
+        .from(users)
+        .where(sql`lower(trim(${users.email})) = ${email}`)
+        .get() !== undefined;
+    if (input.kind === 'registration-invite') {
+      const actor = presentControlFacts(input.requestActor);
+      if (
+        !permitsNativeEntry(coreDb, actor, 'user.registration-invite') ||
+        !isCurrentDeploymentAdministrator(coreDb, actor) ||
+        evaluateProductAuthorization(coreDb, actor, { kind: 'server' }, 'api.call', true).effect !==
+          'allow'
+      )
+        throw new BetterAuthNativeError('registration_forbidden');
+      if (input.expiresAt.getTime() <= Date.now())
+        throw new BetterAuthNativeError('registration_expiry_invalid');
+      const email = input.email.toLowerCase();
+      if (alreadyRegistered(email)) throw new BetterAuthNativeError('registration_unavailable');
+      // Replacement invalidates an undelivered invitation without affecting other verification purposes.
+      db.delete(verification)
+        .where(and(like(verification.identifier, 'registration:%'), eq(verification.value, email)))
+        .run();
+      const invitationId = allocateEntityId('verif');
+      const result = db
+        .insert(verification)
+        .values({ id: invitationId, identifier, value: email, expiresAt: input.expiresAt })
+        .run();
+      auditInvitation({
+        actor:
+          actor.kind === 'token'
+            ? currentAccessTokenActor(coreDb, actor)
+            : { kind: 'user', id: actor.userId },
+        authentication: auditAuthenticationFromActor(actor),
+        invitationId,
+      });
+      return { kind: 'mutation', ...result };
+    }
+    // The native savepoint commits redemption, User and credential together or rolls them all back.
+    const invitation = db
+      .delete(verification)
+      .where(eq(verification.identifier, identifier))
+      .returning()
+      .get();
+    if (
+      !invitation ||
+      invitation.expiresAt.getTime() <= Date.now() ||
+      alreadyRegistered(invitation.value)
+    )
+      throw new BetterAuthNativeError('registration_invalid');
+    const userId = allocateEntityId('usr');
+    db.insert(users)
+      .values({ id: userId, email: invitation.value, displayName: input.name, kind: 'human' })
+      .run();
+    const result = db
+      .insert(account)
+      .values({
+        id: allocateEntityId('acct'),
+        accountId: userId,
+        userId,
+        providerId: 'credential',
+        password: input.passwordHash,
+      })
+      .run();
+    return { kind: 'mutation', ...result };
+  }
   if (input.kind === 'session-owned-delete') {
     const requestActor = presentControlFacts(input.requestActor);
     if (

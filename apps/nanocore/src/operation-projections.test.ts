@@ -684,7 +684,12 @@ describe('operation projection cutover', () => {
       const before = f.coreDb.sqlite
         .prepare('SELECT * FROM openkit_access_tokens ORDER BY token_id')
         .all();
-      for (const id of ['token.create', 'token.rotate', 'bootstrap.consume']) {
+      for (const id of [
+        'token.create',
+        'token.rotate',
+        'bootstrap.consume',
+        'user.registration-invite',
+      ]) {
         const name = operationToolName(id);
         expect(selected[name]).toBeUndefined();
         selected[name] = id;
@@ -745,7 +750,12 @@ describe('operation projection cutover', () => {
         return response.json();
       };
       const listed = await request('tools/list', {});
-      for (const id of ['token.create', 'token.rotate', 'bootstrap.consume']) {
+      for (const id of [
+        'token.create',
+        'token.rotate',
+        'bootstrap.consume',
+        'user.registration-invite',
+      ]) {
         const name = operationToolName(id);
         expect(listed.result.tools).not.toContainEqual(expect.objectContaining({ name }));
         const result = await request('tools/call', { name, arguments: {} });

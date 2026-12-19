@@ -231,6 +231,7 @@ const identity = definitions(
   'vault.reference-rebind'
 );
 const delegable = definitions(
+  'user.registration-invite',
   'workspace.invitation-create',
   'workspace.invitation-revoke',
   'vault.server-mcp-secret-create',

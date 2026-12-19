@@ -369,7 +369,10 @@ async function callOperation(operationId, env, state, destination) {
   const rawInput = await readStdinObject();
   const input = validateInput(operation, rawInput);
   if (operation.inputSensitivity.startsWith('secret')) {
-    state.secrets.push(...collectSensitiveStrings(input));
+    // The invitation destination is the public delivery receipt. Keep all recipient data private.
+    const sensitive =
+      operationId === 'user.registration-invite' ? { ...input, destination: undefined } : input;
+    state.secrets.push(...collectSensitiveStrings(sensitive));
   }
 
   const endpoint = resolveEndpoint(env);

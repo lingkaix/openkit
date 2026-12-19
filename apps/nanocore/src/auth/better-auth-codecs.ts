@@ -1,3 +1,7 @@
+import {
+  HumanDisplayNameInputLimitSchema,
+  HumanEmailInputLimitSchema,
+} from '@openkit/app-api-schemas';
 import { z } from 'zod';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 
@@ -161,6 +165,19 @@ export const ControlBetterAuthInputSchema = z.discriminatedUnion('kind', [
       allowUnlinkingAll: z.boolean(),
     })
     .strict(),
+  z.strictObject({
+    kind: z.literal('registration-invite'),
+    requestActor: ControlCoreSharingActorSchema,
+    email: HumanEmailInputLimitSchema.email(),
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
+    expiresAt: z.date(),
+  }),
+  z.strictObject({
+    kind: z.literal('registration-complete'),
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
+    name: HumanDisplayNameInputLimitSchema.trim().min(1),
+    passwordHash: z.string().min(1),
+  }),
   z.object({ kind: z.literal('expired-verifications-delete'), before: z.date() }).strict(),
   z.object({ kind: z.literal('verification-consume'), verificationId: z.string() }).strict(),
   z.object({ kind: z.literal('verification-delete'), identifier: z.string() }).strict(),
@@ -197,6 +214,20 @@ export type ControlBetterAuthResult = z.infer<typeof ControlBetterAuthResultSche
 
 /** Closed, material-free SDK refusals that can cross the native boundary. */
 export const BETTER_AUTH_REFUSALS = {
+  registration_forbidden: {
+    message: 'Registration invitation requires current authority.',
+    status: 403,
+  },
+  registration_unavailable: {
+    message: 'Registration is unavailable for this account.',
+    status: 409,
+  },
+  registration_expiry_invalid: { message: 'Registration requires a future expiry.', status: 400 },
+  registration_invalid: {
+    message: 'Registration invitation is invalid or expired.',
+    status: 400,
+    apiCode: 'REGISTRATION_INVALID',
+  },
   bootstrap_incomplete: { message: 'Server bootstrap is incomplete.', status: 403 },
   user_disabled: { message: 'User is disabled.', status: 403 },
   session_invalid: { message: 'Unauthorized', status: 401, apiCode: 'UNAUTHORIZED' },

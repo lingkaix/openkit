@@ -372,6 +372,7 @@
     "workspace.backup-download": "settled",
     "token.my-admin-list": "release-coupled",
     "token.my-admin-default": "release-coupled",
+    "user.registration-invite": "release-coupled",
     "token.create": "settled",
     "token.set-delegation": "release-coupled",
     "token.rotate": "settled",
@@ -19899,6 +19900,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/token.my-admin-default.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/user.registration-invite": {
+      "post": {
+        "operationId": "user.registration-invite",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "user"
+        ],
+        "summary": "Invite one new account to finish registration without a password from the issuer.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/user.registration-invite.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Invite one new account to finish registration without a password from the issuer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/user.registration-invite.output"
                 }
               }
             }
@@ -186338,6 +186389,43 @@
         ],
         "additionalProperties": false
       },
+      "user.registration-invite.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "maxLength": 254,
+            "format": "email",
+            "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+            "description": "Human email: at most 254 UTF-8 bytes."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "email",
+          "expiresAt"
+        ],
+        "additionalProperties": false
+      },
+      "user.registration-invite.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "additionalProperties": false
+      },
       "token.create.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -190752,5 +190840,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:68e9eacdff43e3bfa8a12c716d0a1c0c8fcb10f8f887f941db6d7c1bc887104f"
+  "x-openkit-source-digest": "sha256:032573c6202d805952a1bbac114bc6595a4cd0d0857b05206a5b520ee5fa981b"
 }

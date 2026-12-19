@@ -1,18 +1,24 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isProduction as betterAuthProduction } from '@better-auth/core/env';
 import {
+  CompleteRegistrationRequestSchema,
   HumanCreationPasswordInputLimitSchema,
   HumanDisplayNameInputLimitSchema,
   HumanEmailInputLimitSchema,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { betterAuth } from 'better-auth';
-import { APIError, createAuthMiddleware } from 'better-auth/api';
+import { APIError, createAuthEndpoint, createAuthMiddleware } from 'better-auth/api';
+
 import { resolveBindHost, resolveBindPort } from '../config/bind-host.js';
 import type { CoreMode } from '../config/mode.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
 import { type CoreDb, getCoreDb } from '../storage/db.js';
-import { commitBetterAuthStage, nativeBetterAuthAdapter } from './better-auth-adapter.js';
+import {
+  commitBetterAuthStage,
+  nativeBetterAuthAdapter,
+  registrationDigest,
+} from './better-auth-adapter.js';
 import { isServerBootstrapComplete } from './bootstrap-token.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { BetterAuthServer } from './middleware.js';
@@ -275,6 +281,25 @@ function createSdk(
     plugins: [
       {
         id: 'openkit-auth-inputs',
+        endpoints: {
+          completeRegistration: createAuthEndpoint(
+            '/registration/complete',
+            {
+              method: 'POST',
+              body: CompleteRegistrationRequestSchema,
+            },
+            async ({ body, context }) => {
+              if (mode !== 'server') throw new APIError('FORBIDDEN');
+              await commitBetterAuthStage(coreDb, {
+                kind: 'registration-complete',
+                digest: registrationDigest(body.code),
+                name: body.name,
+                passwordHash: await context.password.hash(body.password),
+              });
+              return { success: true as const };
+            }
+          ),
+        },
         hooks: {
           before: [
             {

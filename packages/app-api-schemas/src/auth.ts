@@ -157,6 +157,17 @@ export const AuthSignUpEmailRequestSchema = AuthEmailRequestSchema.extend({
   password: HumanCreationPasswordInputLimitSchema.min(1),
 });
 
+/** Only the person setting up the account supplies a name and password. */
+export const RegistrationCodeSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const CompleteRegistrationRequestSchema = z.strictObject({
+  code: RegistrationCodeSchema,
+  name: HumanDisplayNameInputLimitSchema.trim().min(1),
+  password: HumanCreationPasswordInputLimitSchema.min(8),
+});
+export type CompleteRegistrationRequest = z.infer<typeof CompleteRegistrationRequestSchema>;
+export const CompleteRegistrationResponseSchema = z.strictObject({ success: z.literal(true) });
+export type CompleteRegistrationResponse = z.infer<typeof CompleteRegistrationResponseSchema>;
+
 /** Better Auth user payload returned to the browser. */
 export const AuthUserSchema = z
   .object({

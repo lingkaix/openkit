@@ -1648,6 +1648,7 @@ describe('remote MCP App endpoint', () => {
           'provider-subscription.login-import',
           'token.create',
           'token.rotate',
+          'user.registration-invite',
           'workspace.archive-download',
           'workspace.backup-download',
         ]);

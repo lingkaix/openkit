@@ -511,6 +511,8 @@ For external-event pull acceptance, use the [persistent live recipe](../../docs/
 
 ## Server Mode Auth
 
+For a new account, use `user.registration-invite` and have the recipient complete registration before signing in. The [operator guide](../../skills/openkit-ops/references/nanocore-operations.en.md) describes delivery.
+
 Use a User-scoped integration credential for remote MCP. It follows current membership, permits Workspace creation and own invitation acceptance, and conveys no deployment administration. For administrator delegation and Web limits see [authentication](src/auth/README.md).
 
 Policy candidate preparation checks the original scope of withdrawn restrictions and the current scope of changed bindings and direct grants before application. It refuses self-relaxation of a prohibition, approval condition or required gate. Review-agent decision and Audit subjects retain the direct human requester separately from the agent's responsible human. Run `src/policy/policy-ceiling.test.ts`, `src/policy/agent-attribution.test.ts` and the existing Policy and configuration suites for this first runtime-security cut; route and Thread audience guards exist. Complete disclosure containment remains [#534](https://github.com/lingkaix/openkit/issues/534). Shared conversations remain [#247](https://github.com/lingkaix/openkit/issues/247).

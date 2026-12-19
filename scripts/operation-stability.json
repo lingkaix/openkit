@@ -1297,6 +1297,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "user.registration-invite": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "vault.binding-deliver": {
       "stability": "release-coupled",
       "state": "active"

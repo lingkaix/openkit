@@ -160,6 +160,8 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['workspace.access-recovery-read', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.access-recover', 'skipped', 'fixture too heavy for slice 1'],
   ['user.disable', 'no-scoped-identifier'],
+  ['user.lookup', 'no-scoped-identifier'],
+  ['user.registration-invite', 'no-scoped-identifier'],
   ['workspace.retire-quarantined', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.archive', 'covered'],
   ['workspace.unarchive', 'covered'],
@@ -404,6 +406,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['workspace.backup-download', 'skipped', 'streaming fixture is outside slice 1'],
   ['token.my-admin-list', 'no-scoped-identifier'],
   ['token.my-admin-default', 'no-scoped-identifier'],
+  ['token.set-delegation', 'no-scoped-identifier'],
   ['token.create', 'skipped', 'fixture too heavy for slice 1'],
   [
     'token.rotate',

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type {
   ACCESS_TOKEN_OPERATION_DEFINITIONS,
   INBOUND_CREDENTIAL_OPERATION_DEFINITIONS,
@@ -39,7 +39,7 @@ import {
 } from './access-token-store.js';
 import { eligibleDelegationTarget, readBootstrapAuthority } from './administrator-delegation.js';
 import { auditAuthenticationFromActor } from './audit-attribution.js';
-import { commitBetterAuthStage } from './better-auth-adapter.js';
+import { commitBetterAuthStage, registrationDigest } from './better-auth-adapter.js';
 import { consumeServerBootstrapToken } from './bootstrap-token.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
@@ -476,6 +476,18 @@ export function createCommunicationCredentialOperationImplementations(
         }),
       });
       return { record: publicTokenRecord(consumed.record), token: consumed.secret };
+    },
+    'user.registration-invite': async (input, context) => {
+      const db = administratorStorage();
+      const code = randomBytes(32).toString('base64url');
+      await commitBetterAuthStage(db, {
+        kind: 'registration-invite',
+        requestActor: presentControlFacts(publicOperationActor(context)),
+        email: input.email.toLowerCase(),
+        digest: registrationDigest(code),
+        expiresAt: new Date(input.expiresAt),
+      });
+      return { code };
     },
     'token.create': async (input, context) => {
       const db = administratorStorage();

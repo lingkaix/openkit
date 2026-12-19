@@ -8,6 +8,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  writeFileSync,
 } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -210,6 +211,65 @@ async function deliverEndpointAccessToken({ credentialStore, endpoint }, issue) 
 /** Derives secret delivery from credential/result facts without an independent online operation row. */
 function secretDeliveryProjection(id, definition) {
   if (!definition.returnsOneTimeSecret) return {};
+  if (id === 'user.registration-invite') {
+    return {
+      requiredAccess:
+        'Human administrator in Web or administrator CLI with delegated invitation authority.',
+      outputSensitivity: 'New private file path and nonsecret setup link only.',
+      inputSchema: flatRequest(definition.inputSchema, {
+        destination: z.string().min(1).describe('Path for a new private setup code file.'),
+      }),
+      handler: async ({ endpoint, client }, input) => {
+        const { destination: destinationPath, ...request } = input;
+        const setupLink = new URL('/?register=1', new URL(endpoint).origin).href;
+        if (process.platform === 'win32')
+          throw localError(
+            'credential_storage_unavailable',
+            'Registration delivery needs POSIX private file permissions.'
+          );
+        let fd;
+        try {
+          fd = openSync(
+            destinationPath,
+            constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY,
+            0o600
+          );
+          fchmodSync(fd, 0o600);
+          const checkFile = () => {
+            const file = fstatSync(fd);
+            const path = lstatSync(destinationPath);
+            if (
+              !file.isFile() ||
+              file.nlink !== 1 ||
+              (file.mode & 0o777) !== 0o600 ||
+              file.ino !== path.ino ||
+              file.dev !== path.dev
+            )
+              throw localError(
+                'credential_storage_unavailable',
+                'Registration needs a new private file.'
+              );
+          };
+          checkFile();
+          const delivered = await client.operations[id](request);
+          checkFile();
+          writeFileSync(fd, delivered.code, 'utf8');
+          checkFile();
+          return { destinationPath, setupLink };
+        } catch (cause) {
+          if (cause?.syscall)
+            throw localError(
+              'credential_storage_failed',
+              'A new private delivery file could not be secured. Use a fresh path for a replacement invitation.',
+              cause
+            );
+          throw cause;
+        } finally {
+          if (fd !== undefined) closeSync(fd);
+        }
+      },
+    };
+  }
   const bootstrap = appSchemas.operationUsesBootstrapSecret(definition);
   return {
     outputSensitivity: 'redacted token records and credential storage metadata only',

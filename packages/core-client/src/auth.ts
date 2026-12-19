@@ -11,11 +11,17 @@ import {
   AuthSignUpEmailRequestSchema,
   type AuthSignUpEmailResponse,
   AuthSignUpEmailResponseSchema,
+  type CompleteRegistrationRequest,
+  CompleteRegistrationRequestSchema,
+  type CompleteRegistrationResponse,
+  CompleteRegistrationResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { ClientTransport } from './transport.js';
 
 /** Email/password auth client. */
 export interface EmailAuthClient {
+  /** Redeems a registration invitation once. Sign-in remains a separate action. */
+  completeRegistration(input: CompleteRegistrationRequest): Promise<CompleteRegistrationResponse>;
   /** Creates a Better Auth email/password user and session. */
   signUp(input: AuthSignUpEmailRequest): Promise<AuthSignUpEmailResponse>;
   /** Creates a Better Auth email/password session. */
@@ -29,6 +35,12 @@ export interface EmailAuthClient {
 /** Creates the email/password auth client. */
 export function createEmailAuthClient(transport: ClientTransport): EmailAuthClient {
   return {
+    completeRegistration: (input) =>
+      transport.postJson(
+        '/api/auth/registration/complete',
+        CompleteRegistrationRequestSchema.parse(input),
+        CompleteRegistrationResponseSchema
+      ),
     signUp: (input) =>
       transport.postJson(
         '/api/auth/sign-up/email',

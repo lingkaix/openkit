@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { getCurrentAuthContext } from '@better-auth/core/context';
 import { drizzleAdapter } from '@better-auth/drizzle-adapter';
 import { isRecord } from '@openkit/protocol';
@@ -76,7 +77,7 @@ export async function commitBetterAuthStage(coreDb: CoreDb, input: ControlBetter
   } catch (error) {
     if (!(error instanceof BetterAuthNativeError)) throw error;
     const refusal = BETTER_AUTH_REFUSALS[error.code];
-    if (input.kind === 'session-owned-delete')
+    if (input.kind === 'session-owned-delete' || input.kind === 'registration-invite')
       throw new OperationError(error.code, refusal.message, refusal.status, { cause: error });
     throw new APIError(
       refusal.status === 403
@@ -296,4 +297,9 @@ function predicate(
     throw new Error('Authentication predicate has no configured owner.');
   }
   return item.value;
+}
+
+/** The private writer and verification store receive only the digest of a setup code. */
+export function registrationDigest(code: string) {
+  return createHash('sha256').update(code).digest('hex');
 }

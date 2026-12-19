@@ -6153,7 +6153,23 @@ const transactionHandlers: {
   },
   'better-auth'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-    const result = applyControlBetterAuth(owner.scopeDb, request.input);
+    const coreDb = owner.scopeDb;
+    const result = applyControlBetterAuth(
+      coreDb,
+      request.input,
+      ({ actor, authentication, invitationId }) => {
+        recordServerAuditEvent({
+          coreDb,
+          actor,
+          authentication,
+          category: 'system',
+          action: 'user.registration-invite',
+          resource: 'registration:' + invitationId,
+          outcome: 'succeeded',
+          summary: 'Registration invitation issued.',
+        });
+      }
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
