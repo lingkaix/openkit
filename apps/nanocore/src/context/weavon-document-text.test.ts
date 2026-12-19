@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -45,7 +46,7 @@ const observations = vi.hoisted(() => ({
     code?: number | null;
     env?: NodeJS.ProcessEnv;
   }[],
-  onConvert: undefined as ((pid: number | undefined) => void) | undefined,
+  onConvert: undefined as ((child: ChildProcess) => void) | undefined,
 }));
 
 vi.mock('node:child_process', async (original) => {
@@ -53,13 +54,21 @@ vi.mock('node:child_process', async (original) => {
   return {
     ...actual,
     spawn: (...args: Parameters<typeof actual.spawn>) => {
-      const child = actual.spawn(...args);
       const command = args[0];
       const argv = (args[1] as string[] | undefined) ?? [];
       const options = args[2];
+      const hold = argv.includes('--sandbox') ? observations.onConvert : undefined;
+      // Keep stdin open without EOF so even a fast converter must wait for its input.
+      const childArgs = hold ? [...argv.slice(0, -1), '-'] : argv;
+      const child = hold
+        ? actual.spawn(command, childArgs, {
+            ...options,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+        : actual.spawn(...args);
       const entry = {
         command,
-        args: argv,
+        args: childArgs,
         cwd: options?.cwd,
         pid: child.pid,
         signal: null as string | null,
@@ -70,7 +79,7 @@ vi.mock('node:child_process', async (original) => {
         entry.signal = signal;
         Object.assign(entry, { code });
       });
-      if (argv.includes('--sandbox')) observations.onConvert?.(child.pid);
+      hold?.(child);
       return child;
     },
   };
@@ -100,6 +109,43 @@ afterEach(async () => {
 
 function sha(bytes: Uint8Array | string): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+// The pinned reader supports Linux only. Wait for prlimit to exec it, then confirm
+// the kernel observed the stop before allowing cancellation or crediting a timeout.
+function holdConversion(onStopped?: (pid: number) => void) {
+  const state = { stopped: false, rescued: false };
+  observations.onConvert = (child) => {
+    const pid = child.pid;
+    if (pid === undefined) return;
+    let requested = false;
+    const poll = setInterval(() => {
+      try {
+        if (!requested) {
+          if (readlinkSync(`/proc/${pid}/exe`) !== weavonBinary) return;
+          requested = child.kill('SIGSTOP');
+          return;
+        }
+        if (!/^State:\s+T\b/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'))) return;
+      } catch {
+        // Exit before readiness leaves stopped false. The close handler drains the timers.
+        return;
+      }
+      clearInterval(poll);
+      state.stopped = true;
+      onStopped?.(pid);
+    }, 2);
+    // A missing production kill must fail the test without leaking a stopped child.
+    const rescue = setTimeout(() => {
+      state.rescued = true;
+      child.kill('SIGKILL');
+    }, 2000);
+    child.once('close', () => {
+      clearInterval(poll);
+      clearTimeout(rescue);
+    });
+  };
+  return state;
 }
 
 /** Computes standard CRC-32 for stored in-memory ZIP container fixtures. */
@@ -653,19 +699,20 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
     // Wall-clock kill: pause real weavon child with SIGSTOP and assert SIGKILL at parent deadline.
     observations.launches.length = 0;
     const wall = await processorFixture(makeHtml(['Wall deadline body']), 'html');
-    observations.onConvert = (pid) => {
-      process.kill(pid!, 'SIGSTOP');
-    };
+    const wallHold = holdConversion();
     const started = Date.now();
-    expect(await processWeavonDocumentText({ ...wall.input, limits: { wallTimeMs: 200 } })).toEqual(
-      {
-        status: 'unavailable',
-        reason: 'resource-limited',
-        complete: false,
-        provesCompleteBodyAbsence: false,
-      }
-    );
+    const wallResult = await processWeavonDocumentText({
+      ...wall.input,
+      limits: { wallTimeMs: 200 },
+    });
     const wallLaunch = observations.launches.find((launch) => launch.args.includes('--sandbox'));
+    expect(wallHold).toEqual({ stopped: true, rescued: false });
+    expect(wallResult).toEqual({
+      status: 'unavailable',
+      reason: 'resource-limited',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
     expect(wallLaunch?.signal).toBe('SIGKILL');
     expect(Date.now() - started).toBeLessThan(2000);
     await expectClean(wall);
@@ -675,17 +722,20 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
     const cancelled = await processorFixture(makeHtml(['Cancel body']), 'html');
     const controller = new AbortController();
     let childPid: number | undefined;
-    observations.onConvert = (pid) => {
+    const cancelHold = holdConversion((pid) => {
       childPid = pid;
-      process.kill(pid!, 'SIGSTOP');
       controller.abort();
-    };
+    });
     expect(
       await processWeavonDocumentText({ ...cancelled.input, signal: controller.signal })
     ).toMatchObject({
       status: 'unavailable',
       reason: 'cancelled',
     });
+    expect(cancelHold).toEqual({ stopped: true, rescued: false });
+    expect(observations.launches.find((launch) => launch.args.includes('--sandbox'))?.signal).toBe(
+      'SIGKILL'
+    );
     expect(childPid).toBeTypeOf('number');
     expect(() => process.kill(childPid!, 0)).toThrow();
     await expectClean(cancelled);
