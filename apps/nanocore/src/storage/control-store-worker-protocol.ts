@@ -1719,6 +1719,7 @@ export type ControlWorkerCommand =
           readonly operation: 'worker-control-record';
           readonly input: ControlWorkerRecordInput;
           readonly content?: ArrayBuffer;
+          readonly nanoHostInputPeer?: z.infer<typeof nanoHostCoreReadPeer>;
           readonly nanoHostCoreIdentity?: string;
         }
       | {

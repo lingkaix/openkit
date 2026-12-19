@@ -1070,7 +1070,7 @@
         {
           "id": "P06",
           "path": "apps/nanocore/src/runtime/pending-request-flow.ts",
-          "exports": ["HistoryPort"]
+          "exports": ["HistoryPort", "projectWorkerInputFinding", "WorkerOutcomeStore"]
         },
         {
           "id": "P22",
@@ -1129,7 +1129,7 @@
         {
           "id": "P131",
           "path": "apps/nanocore/src/runtime/pending-requests.ts",
-          "exports": ["PendingRequestRecord"]
+          "exports": ["PendingRequestRecord", "readFrozenWorkerManifest"]
         },
         {
           "id": "P133",
@@ -1433,6 +1433,8 @@
         "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
         "apps/nanocore/src/runtime/worker-image-settlements-records.ts",
         "apps/nanocore/src/runtime/worker-image-settlements.ts",
+        "apps/nanocore/src/runtime/worker-outcome-delivery.ts",
+        "apps/nanocore/src/runtime/worker-outcome-input.ts",
         "apps/nanocore/src/runtime/worker-recovery-operations.ts",
         "apps/nanocore/src/runtime/worker-recovery.ts",
         "apps/nanocore/src/runtime/worker-release-identity.ts",
@@ -1540,6 +1542,11 @@
           "id": "P08",
           "path": "apps/nanocore/src/runtime/execution-backend.ts",
           "exports": ["ExecutionBackendPort"]
+        },
+        {
+          "id": "P181",
+          "path": "apps/nanocore/src/runtime/worker-outcome-delivery.ts",
+          "exports": ["readWorkerInputFinding"]
         },
         {
           "id": "P25",

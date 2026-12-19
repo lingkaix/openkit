@@ -27,7 +27,6 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-
 import { readSupportedAgentSetupFeatures } from '../agents/setup-resolver.js';
 import { publishedErrorMessage } from '../api-errors.js';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
@@ -113,14 +112,12 @@ import {
   matchesNanoHostCleanupInspection,
   type NanoHostRecoveryMutation,
 } from '../storage/nanohost-recovery-native.js';
-
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
 import {
   captureSandboxTurnRunningRead,
   readPublishedTurnRun,
 } from '../storage/work-turn-admission-read.js';
-
 import { LaunchRetainedStorageSchema } from '../storage/workspace-file-records.js';
 import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 import { withLifecycleStageTelemetry } from '../telemetry.js';
@@ -163,6 +160,7 @@ import {
   readReleasedResidentAsync,
   receiptWorkspace,
 } from './nanohost-attempt-records.js';
+import { workerOutcomeInput, workerSubmissionSuffix } from './worker-outcome-input.js';
 import { publishRecoveredWorkerReport } from './worker-recovery.js';
 
 export { sessionCompatibilityKeyFromPackage } from './aep-snapshot-ledger.js';
@@ -227,6 +225,17 @@ import {
   type ThreadBindResident,
 } from './native-resume-selection.js';
 import { TurnStartValidationError } from './orchestrator.js';
+import {
+  type AdmitNanoHostSubmission,
+  NanoHostStartupRefused,
+  NanoHostSubmissionHeld,
+  requireWorkerOutcomeReceiver,
+  submitWorkerInput,
+  type WorkerSubmissionAttempt,
+} from './worker-outcome-delivery.js';
+
+export { type AdmitNanoHostSubmission, NanoHostStartupRefused } from './worker-outcome-delivery.js';
+
 import { listThreadPendingRequests, pendingRequestSystemActor } from './pending-requests.js';
 import {
   readConfiguredWorkerProviderAccessShape,
@@ -1038,31 +1047,6 @@ export async function acceptPreparedWorkerTurnContextPackage(input: {
 
   preparedContext.markMaterialSelectionAccepted();
   return acceptedTrace;
-}
-
-type WorkerSubmissionAttempt = Awaited<ReturnType<typeof recordSchedulerExecutionOperation>>;
-
-/** The first FULL Core decision permits dispatch. An original inspection carries no new authority. */
-export type AdmitNanoHostSubmission = (input: {
-  readonly attemptId: string;
-  readonly observedAt?: string;
-}) => Promise<{
-  readonly state: 'admitted-now' | 'inspect-original';
-  readonly attempt: WorkerSubmissionAttempt;
-}>;
-
-/** Recovery owns an unresolved original submission. This invocation has no cleanup authority. */
-class NanoHostSubmissionHeld extends TurnStartValidationError {
-  constructor() {
-    super('recovery_required', 'Inspect the original NanoHost submission before continuing.', 503);
-  }
-}
-
-/** Carries proof from the original owner that this submission stopped before the Harness queue. */
-export class NanoHostStartupRefused extends Error {
-  constructor(readonly unenqueued: NanoHostUnenqueuedTurnStart) {
-    super('Native submission liveness or adoption proof is unavailable.');
-  }
 }
 
 /** Runs the existing submit continuation only with the recorded original operation. */
@@ -3600,6 +3584,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     )
       throw new Error('Successor launch changed its exact preparation.');
     let workerInput = input;
+    let carriesOutcomes = false;
     try {
       const scope = {
         workspaceId: workspaceIdForOwner(turn.owner),
@@ -3622,11 +3607,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           ? readFrozenSchedulerInput(this.coreDb.dataRoot, scope, admission.inputRef)
           : readFrozenSchedulerInputForTurn(this.coreDb.dataRoot, scope);
       if (!members) throw new Error('Original Pending delivery is incomplete.');
-      if (members.length > 0)
-        workerInput = JSON.stringify({
-          triggerInput: input,
-          pendingOutcomes: members.map(({ text }) => JSON.parse(text)),
-        });
+      carriesOutcomes = members.length > 0;
+      if (carriesOutcomes) workerInput = workerOutcomeInput(input, members);
     } catch {
       // Preserve the original attempt for recovery before preparing or contacting a Worker.
       throw new WorkerInputRecoveryRequiredError();
@@ -3697,6 +3679,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         resolvedLaunchId,
         launchPreparation
       );
+      if (carriesOutcomes)
+        await requireWorkerOutcomeReceiver(
+          store,
+          turn,
+          launchEnvironmentPackage,
+          this.admitNanoHostSubmission,
+          this.currentTime()
+        );
       await yieldToMain();
       await this.requireMaterializationCapacity(
         resolvedLaunchId,
@@ -3892,6 +3882,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const credentialReceipts: CreateVaultInjectionReceiptInput[] = [];
       this.recheckPreparedLogin(launchPreparation, resolvedLaunchId);
       await yieldToMain();
+      const renderedInput = preparedWorkerContext?.packageFiles.fileInventory.some(
+        (file) => file.path === 'knowledge-overview.md'
+      )
+        ? workerInputWithKnowledgeOverview(workerInput, resolvedLaunchId)
+        : workerInput;
       const resolvedEnvironmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage,
         ...(this.readRuntimeConfig ? { readRuntimeConfig: this.readRuntimeConfig } : {}),
@@ -3917,12 +3912,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         runtimeEnvCredentialSink: (credential) => runtimeEnvCredentials.push(credential),
         runtimeFileCredentialSink: (credential) => runtimeFileCredentials.push(credential),
         turn,
-        // The retained request stays exact; only native model input adds package navigation.
-        turnInput: preparedWorkerContext?.packageFiles.fileInventory.some(
-          (file) => file.path === 'knowledge-overview.md'
-        )
-          ? workerInputWithKnowledgeOverview(workerInput, resolvedLaunchId)
-          : workerInput,
+        // Only native input carries navigation and the identity of this submission.
+        turnInput: carriesOutcomes
+          ? renderedInput + workerSubmissionSuffix(executionAttempt.attemptId)
+          : renderedInput,
         triggerActor: context.triggerActor,
         ...(this.vaultBackend ? { vaultBackend: this.vaultBackend } : {}),
         ...(context.workspaceDataSourceCatalog
@@ -4460,24 +4453,27 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 this.readRuntimeConfig?.().openKitConfig.security?.pauseAgentWork
               );
               submissionInvoked = true;
-              const observed = await this.executionBackend.submit({
-                ...schedulerExecutionCorrelation(submission),
-                deadline: submission.deadline!,
-                ...((recycle || !existingResident) && runtimeFileCredentials.length > 0
-                  ? { credentialBindings: runtimeFileCredentials.map(workerCredentialFileBinding) }
-                  : {}),
-              });
-              const accepted = await acceptSchedulerExecutionObservation(this.coreDb!, observed);
-              if (!accepted || observed.disposition !== 'accepted')
-                throw new Error(
-                  'Native submission is unresolved; inspect its original operation without replay.'
-                );
-              return observed;
+              return submitWorkerInput(
+                this.coreDb!,
+                submission,
+                carriesOutcomes ? store : undefined,
+                () => this.currentTime(),
+                () =>
+                  this.executionBackend.submit({
+                    ...schedulerExecutionCorrelation(submission),
+                    deadline: submission.deadline!,
+                    ...((recycle || !existingResident) && runtimeFileCredentials.length > 0
+                      ? {
+                          credentialBindings: runtimeFileCredentials.map(
+                            workerCredentialFileBinding
+                          ),
+                        }
+                      : {}),
+                  })
+              );
             }
           );
         } finally {
-          // Publish the accepted observation before the Scheduler inspects its exact attempt.
-          // Definite and unknown failures still release this invocation's preparation claim.
           await context.onSubmissionSettled?.();
         }
       } catch (error) {
@@ -4491,13 +4487,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         throw error;
       }
       workspaceDb = this.openWorkspaceDb(submissionWorkspaceId);
-      if (workspaceDb)
-        await store.applyPendingRequestCommand(workspaceIdForOwner(turn.owner), {
-          action: 'delivery-prove',
-          workspaceId: workspaceIdForOwner(turn.owner),
-          turnId: turn.id,
-          now: this.currentTime(),
-        });
       // An original Stop may already own closing. Credential revocation still forbids late receipts.
       assertCurrentWorkerCredentialAuthority(this.coreDb!, environmentPackage, () =>
         this.currentTime()

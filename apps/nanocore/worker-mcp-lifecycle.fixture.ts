@@ -9,8 +9,12 @@ import {
   SubmitConversationResponseSchema,
 } from '@openkit/app-api-schemas';
 import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
-import { deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
-import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
+import { deriveEntityId, isRecord, workspaceIdForOwner } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  buildWorkerCanonicalTerminalEventRecord,
+  type WorkerCanonicalEventRecord,
+} from '@openkit/worker-protocol';
 import type { TestContext } from 'vitest';
 import { expect, vi } from 'vitest';
 import { createCoreClient } from '../../packages/core-client/src/index.js';
@@ -351,7 +355,9 @@ export async function assertCapturedOutcome(
   const workerControlGateway = createDefaultWorkerControlGateway(
     coreDb,
     undefined,
-    nanoHostStorage
+    nanoHostStorage,
+    undefined,
+    store
   );
   await workerControlGateway.waitForRestore();
   const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
@@ -567,6 +573,39 @@ export async function assertCapturedOutcome(
       method: 'POST',
     });
     expect(heartbeat.status, await heartbeat.clone().text()).toBe(200);
+    const events: WorkerCanonicalEventRecord[] = [];
+    if (!blocked) {
+      // Model the active processing step in worker-shim/src/adapters/input-consumption.ts.
+      const extension = environmentPackage.extensions?.openkit;
+      const observed = isRecord(extension) && extension.turnInput;
+      if (typeof observed !== 'string' || typeof commandBody.leaseId !== 'string')
+        throw new Error('The active outcome Turn has no input or lease.');
+      const submissionId = sha256Hex(commandBody.leaseId);
+      expect(observed.endsWith(`OpenKit submission ${submissionId}`)).toBe(true);
+      expect(JSON.parse(observed.split('\n', 1)[0]!)).toMatchObject({
+        pendingOutcomes: [expect.objectContaining({ requestId: repositoryApprovalId })],
+      });
+      const record: WorkerCanonicalEventRecord = {
+        schemaVersion: 1,
+        kind: 'event',
+        lineage,
+        sequence: 1,
+        event: {
+          type: 'input.consumed',
+          data: { submissionId, inputDigest: sha256Hex(observed) },
+        },
+      };
+      const appended = await app.request('/api/worker-control/events/append', {
+        body: JSON.stringify({ lineage, record }),
+        headers: {
+          authorization: `Bearer ${workerControlToken}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      });
+      expect(appended.status, await appended.clone().text()).toBe(200);
+      events.push(record);
+    }
 
     const work = new Client({ name: 'submission-composition-test', version: '1.0.0' });
     await work.connect(
@@ -709,17 +748,11 @@ export async function assertCapturedOutcome(
       status: 'completed' as const,
       stopReason: 'completed',
     };
+    const sequence = events.length + 1;
+    events.push(buildWorkerCanonicalTerminalEventRecord({ data: terminalBody, lineage, sequence }));
     terminalEvents.set(
       environmentPackage.snapshotId,
-      Buffer.from(
-        `${JSON.stringify(
-          buildWorkerCanonicalTerminalEventRecord({
-            data: terminalBody,
-            lineage,
-            sequence: 1,
-          })
-        )}\n`
-      )
+      Buffer.from(events.map((event) => `${JSON.stringify(event)}\n`).join(''))
     );
     const finalStatus = await app.request('/api/worker-control/final-status', {
       body: JSON.stringify({
@@ -727,7 +760,7 @@ export async function assertCapturedOutcome(
         lineage,
         operation: 'final_status',
         schemaVersion: 2,
-        sequence: 1,
+        sequence,
       }),
       headers: {
         authorization: `Bearer ${workerControlToken}`,

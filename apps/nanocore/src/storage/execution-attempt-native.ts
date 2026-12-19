@@ -1,4 +1,6 @@
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import * as records from '../runtime/execution-attempt-records.js';
+import { commitWorkerInputFinding } from '../runtime/execution-journal.js';
 import {
   armNanoHostAttemptReconnect,
   bindNanoHostAttemptPreparation,
@@ -17,6 +19,7 @@ import {
   createCoreHostObligationHooks,
   withdrawClosingAttemptAllocation,
 } from './host-desired-obligations.js';
+import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 
 /** Applies one original attempt tuple within the existing Core savepoint and FULL acknowledgement. */
 export function applyControlExecutionAttempt(
@@ -99,8 +102,28 @@ export function applyControlExecutionAttempt(
         ...(input.submission === undefined ? {} : { submission: input.submission }),
         ...now,
       });
-    case 'observe':
-      return records.acceptSchedulerExecutionObservation(db, input.observation);
+    case 'observe': {
+      const attempt = records.acceptSchedulerExecutionObservation(db, input.observation);
+      // A correlated refusal settles the original input in the same Core decision as the attempt.
+      if (
+        attempt?.backendId === 'nanohost' &&
+        attempt.deadline &&
+        attempt.phase !== 'closed' &&
+        attempt.disposition === 'not_accepted' &&
+        input.observation?.disposition === 'not_accepted'
+      ) {
+        const original = readRetainedNanoHostSubmission(db, attempt.attemptId);
+        if (
+          original &&
+          !commitWorkerInputFinding(db, original.lease, {
+            kind: 'non-submission',
+            digest: sha256CanonicalJson(input.observation),
+          })
+        )
+          throw new ControlProductPreconditionError();
+      }
+      return attempt;
+    }
     case 'observe-closing-fence':
       return records.commitClosingSchedulerAttemptFenceInDb(db, { ...input, ...now });
     case 'closing': {

@@ -4897,18 +4897,42 @@ const transactionHandlers: {
     };
   },
   'worker-control-record'(owner, sqlite, request) {
-    const { content, nanoHostCoreIdentity } = request;
-    if (!content || !nanoHostCoreIdentity) throw new ServerOwnerAdmissionError('recovery-required');
+    const { content, nanoHostCoreIdentity, nanoHostInputPeer } = request;
+    if (!content || !!nanoHostCoreIdentity === !!nanoHostInputPeer)
+      throw new ServerOwnerAdmissionError('recovery-required');
     const payload = ControlWorkerRecordPayloadSchema.parse(
       JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
     );
-    return {
+    const input = { ...request.input, payload };
+    const reply = {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
       status: 'ok',
       operation: request.operation,
-      result: withNanoHostCore(owner, nanoHostCoreIdentity, (coreDb) =>
-        applyControlWorkerRecord({ sqlite, coreDb, input: { ...request.input, payload } })
+    } as const;
+    if (nanoHostInputPeer) {
+      const core = requireCurrentKernelOpening(owner, nanoHostInputPeer.openingRequestId);
+      const result = withCurrentPeerRead(
+        serverStoragePath(core.dataRoot, 'nanohost'),
+        nanoHostInputPeer.ownerIdentity,
+        (native) =>
+          native
+            .transaction(() =>
+              applyControlWorkerRecord({
+                coreDb: core,
+                sqlite: native,
+                input,
+                stage: 'input-proof',
+              })
+            )
+            .deferred()
+      );
+      return { ...reply, result };
+    }
+    return {
+      ...reply,
+      result: withNanoHostCore(owner, nanoHostCoreIdentity!, (coreDb) =>
+        applyControlWorkerRecord({ sqlite, coreDb, input })
       ),
     };
   },

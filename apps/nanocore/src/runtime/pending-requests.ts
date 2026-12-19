@@ -17,6 +17,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { refuseScope } from '../bootstrap/readiness.js';
@@ -2485,6 +2486,15 @@ function moveFrozenDelivery(
   return move();
 }
 
+/** Reconstructs the original ordered selection under the submitting owner's Workspace read. */
+export function readFrozenWorkerManifest(
+  sqlite: Database.Database,
+  scope: { workspaceId: string; threadId: string; turnId: string }
+) {
+  const frozen = readFrozenDeliveryRows(sqlite, scope.turnId).sort(compareReadiness);
+  return pendingOutcomeBatchDraft(scope, frozen)?.manifest.input ?? null;
+}
+
 /**
  * Every row frozen on one delivery Turn, decoded as the delivery writer loads them; a row that
  * does not decode refuses the command.
@@ -3623,6 +3633,37 @@ export function applyControlPendingCommand(
     case 'delivery-prove':
     case 'delivery-release':
     case 'delivery-unknown': {
+      // A late Worker proof names the exact rows whose source hashes were checked above.
+      // An ordinary release or another executor's proof cannot move an unknown delivery.
+      if (command.action !== 'delivery-unknown' && command.expected?.length) {
+        const proved = command.expected.map(({ requestId }) => requireRequest(requestId));
+        if (
+          proved.some(
+            (row) =>
+              row.requesterKind !== 'worker' ||
+              row.deliveryTurnId !== command.turnId ||
+              row.delivery !== 'delivery-unknown'
+          )
+        )
+          pendingNativeConflict('Worker read-back conflicts with the original delivery.');
+        assertFrozenRowsScope(
+          command.workspaceId,
+          command.turnId,
+          proved,
+          (id) => turn(id).threadId
+        );
+        const changed =
+          command.action === 'delivery-prove'
+            ? db.db.run(sql`UPDATE pending_requests
+          SET delivery = 'delivered', held_result_json = NULL, updated_at = ${command.now}
+          WHERE delivery_turn_id = ${command.turnId} AND requester_kind = 'worker' AND delivery = 'delivery-unknown'`)
+            : db.db.run(sql`UPDATE pending_requests
+          SET delivery = 'undelivered',delivery_turn_id=NULL,delivery_cause=NULL,updated_at=${command.now}
+          WHERE delivery_turn_id = ${command.turnId} AND requester_kind = 'worker' AND delivery = 'delivery-unknown'`);
+        if (changed.changes !== proved.length)
+          pendingNativeConflict('Worker read-back does not cover the entire batch.');
+        return result(proved);
+      }
       assertFrozenDeliveryScope(
         db.sqlite,
         command.workspaceId,

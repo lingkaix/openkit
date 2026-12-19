@@ -45,6 +45,7 @@ import {
   type UpsertNanoHostRuntimeTargetInput,
 } from './nanohost-runtime-target.js';
 import { readConfiguredNanoHostRuntimeTargetStatusAsync } from './nanohost-runtime-target-status.js';
+import { readWorkerInputFinding } from './worker-outcome-delivery.js';
 
 const targetId = 'runtime-target-test';
 const physicalEpochA = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -792,6 +793,7 @@ function evaluateRuntimeTargetBootFence(
     }),
     fileAdmission: {},
     runtimeConfigManager: { current: () => ({}) },
+    readWorkerInputFinding,
     withWorkerWorkspaceMembership: async (_db: unknown, _req: unknown, fn: () => unknown) => fn(),
     isRestartHeld: () => false,
     releaseIdentity: {},

@@ -4865,12 +4865,25 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               this.workerControlHeartbeat(database, original, identity)
             );
           },
-          workerControlRecord: (rawInput) => {
+          workerControlRecord: async (rawInput) => {
             const input = freezeEntry(rawInput);
-            const original = input;
-            return writeWorkerObservation((identity) =>
-              this.workerControlRecord(database, original, identity)
+            const result = await writeWorkerObservation((identity) =>
+              this.workerControlRecord(database, input, identity)
             );
+            // An exact append retry also closes a crash between the Native receipt and Core proof.
+            const { payload } = input;
+            if (
+              payload.kind === 'record' &&
+              payload.operation === 'event_append' &&
+              payload.record.event.type === 'input.consumed'
+            )
+              await onHost0CoreAndNative((core, openingRequestId, ownerIdentity) =>
+                this.workerControlRecord(core.command.database, input, undefined, {
+                  openingRequestId,
+                  ownerIdentity,
+                })
+              );
+            return result;
           },
           workerControlFinalStatus,
           // The gate is a read. It runs off-Main on the dedicated bounded snapshot read worker (A-P2, D11, A15).
@@ -9332,7 +9345,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async workerControlRecord(
     database: string,
     command: ControlWorkerRecordCommand,
-    nanoHostCoreIdentity?: string
+    nanoHostCoreIdentity?: string,
+    nanoHostInputPeer?: { readonly openingRequestId: number; readonly ownerIdentity: string }
   ) {
     command = freezeEntry(command);
     return this.#runOperation(
@@ -9345,6 +9359,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             database,
             input: { ...metadata, byteLength: Buffer.byteLength(json) },
             ...(nanoHostCoreIdentity ? { nanoHostCoreIdentity } : {}),
+            ...(nanoHostInputPeer ? { nanoHostInputPeer } : {}),
           },
           { materialParts: [json] }
         );

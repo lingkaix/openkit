@@ -55,6 +55,7 @@ import {
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
 import {
+  admitKernelInputInDb,
   applyOriginalWorkspaceStop,
   CORE_CONTAINMENT_EXECUTION_DEFINITION,
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
@@ -130,10 +131,12 @@ import {
   transitionNanoHostParticipantClaims,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import { readFrozenWorkerManifest } from '../runtime/pending-requests.js';
 import {
   listWorkspaceRuntimeEvidence,
   workerBackendTeardownEvidenceId,
 } from '../runtime/runtime-evidence.js';
+import { readFrozenSchedulerInput } from '../runtime/scheduler-dispatch-frozen-input.js';
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
@@ -159,6 +162,7 @@ import {
   matchesAcceptedWorkerControlSequence,
 } from '../runtime/worker-control-sequences.js';
 import type { WorkerEnvironmentStorageInspection } from '../runtime/worker-environment-runtime-effects.js';
+import { workerOutcomeDigest } from '../runtime/worker-outcome-input.js';
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
@@ -290,6 +294,7 @@ import {
   listWorkspaceMaterializationRecords,
   requireCompleteBackendWorkspaceHandleHandoff,
 } from './workspace-handoff-read.js';
+import { findWorkspaceQueueInputRef } from './workspace-queue-inputs.js';
 
 function requireNanoHostEvidence<T>(result: StorageResult<'nanohost', T> | undefined): T {
   if (result?.state !== 'ready')
@@ -560,7 +565,7 @@ export function admitNanoHostFirstSubmissionInDb(
         startTimeUnixNano: BigInt(submittedAt) * 1_000_000n,
       },
     };
-    const { state } = recordSchedulerExecutionGrantInDb(
+    const { state, grant } = recordSchedulerExecutionGrantInDb(
       coreDb,
       {
         attemptId,
@@ -611,6 +616,56 @@ export function admitNanoHostFirstSubmissionInDb(
         }
       }
     );
+    // The ordered manifest commits to every member digest, including for a carried batch.
+    // Bind it with the grant, before the caller can contact the receiver.
+    if (state === 'admitted-now' && readers.workspace) {
+      const scope = { workspaceId, threadId, turnId };
+      const manifest = findWorkspaceQueueInputRef(
+        coreDb.dataRoot,
+        scope,
+        { inputId: turnId, originalInvocationId: turnId },
+        readers.workspace
+      );
+      const frozen = readFrozenWorkerManifest(readers.workspace.sqlite, scope);
+      if (
+        !isDeepStrictEqual(manifest, frozen) ||
+        (admission.inputRef.inputId === turnId && !isDeepStrictEqual(manifest, admission.inputRef))
+      )
+        throw new ExecutionAttemptRefusal('The frozen Worker batch conflicts with its admission.');
+      if (manifest) {
+        const pkg = findNamedAgentEnvironmentPackageSnapshot(
+          readers.workspace,
+          workspaceId,
+          launchId,
+          inputRef
+        )?.snapshot;
+        const members = readFrozenSchedulerInput(
+          coreDb.dataRoot,
+          scope,
+          manifest,
+          readers.workspace
+        );
+        const digest = pkg && members && workerOutcomeDigest(pkg, attemptId, members);
+        if (!digest)
+          throw new ExecutionAttemptRefusal('The Worker cannot prove the original frozen batch.');
+        const obligation = admitKernelInputInDb(
+          coreDb,
+          {
+            ...proposal,
+            control: { ...proposal.control, inputRefs: [inputRef, digest] },
+            span: {
+              ...proposal.span,
+              spanId: sha256Hex(`${operationId}:input`).slice(0, 16),
+              name: 'Worker input admission',
+            },
+          },
+          { input: manifest, originalInvocationId: turnId, order: 0, grant },
+          ({ input }) => isDeepStrictEqual(input, manifest)
+        );
+        if (obligation.state !== 'settled')
+          throw new ExecutionAttemptRefusal('The original frozen Worker batch is unavailable.');
+      }
+    }
     return ControlNanoHostFirstSubmissionResultSchema.parse({
       state,
       attempt: requireSchedulerExecutionAttempt(coreDb, attemptId),

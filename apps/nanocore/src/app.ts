@@ -246,6 +246,7 @@ import {
 import {
   admitIfIdle,
   type PendingAdmissionDependencies,
+  projectWorkerInputFinding,
   resumeFrozenPendingDelivery,
   setPendingRequestAttentionObserver,
 } from './runtime/pending-request-flow.js';
@@ -277,6 +278,7 @@ import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
 } from './runtime/worker-mcp-gateway.js';
+import { readWorkerInputFinding } from './runtime/worker-outcome-delivery.js';
 import {
   assertWorkerRawOutputFinalStatus,
   WorkerRawOutputAuthorityError,
@@ -672,6 +674,7 @@ export interface CreateAppOptions {
  * @param coreDb Optional server-scope database used for durable execution attempt binding checks.
  * @param onFinalStatusCommitted Optional closeout observer after both owners acknowledge the final.
  * @param nanoHostStorage Acknowledged owner shared with boot and the Worker runtime.
+ * @param store Workspace projection owner for committed input findings.
  * @returns Worker-control gateway.
  */
 export function createDefaultWorkerControlGateway(
@@ -680,7 +683,8 @@ export function createDefaultWorkerControlGateway(
   nanoHostStorage?: NanoHostAppStorage,
   onObservationStop?: NonNullable<
     ConstructorParameters<typeof WorkerControlGateway>[0]
-  >['onObservationStop']
+  >['onObservationStop'],
+  store?: FsStore
 ): WorkerControlGateway {
   if (!coreDb) return new WorkerControlGateway();
   if (
@@ -750,6 +754,18 @@ export function createDefaultWorkerControlGateway(
         if (accepted.kind !== 'sequence') return requireWorkerControlStorage();
         if (!omitObservation && (!accepted.duplicate || payload.operation === 'event_append'))
           await owner.workerControlRecord({ ...coordinates, payload });
+        if (
+          store &&
+          payload.operation === 'event_append' &&
+          payload.record.event.type === 'input.consumed'
+        )
+          await projectWorkerInputFinding(
+            store,
+            coreDb,
+            coordinates.lineage,
+            payload.acceptedAt,
+            readWorkerInputFinding
+          );
         const { duplicate, nextExpectedSequence } = accepted;
         if (
           duplicate &&
@@ -1381,7 +1397,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       options.coreDb,
       undefined,
       nanoHostStorage,
-      requestObservationStop
+      requestObservationStop,
+      sharedStore
     );
   const workerMcpGateway =
     options.workerMcpGateway ?? createDefaultWorkerMcpGateway(options.coreDb);
@@ -3395,6 +3412,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   };
 
   const pendingAdmission: PendingAdmissionDependencies = {
+    readWorkerInputFinding,
     withWorkspaceMembership: withWorkerWorkspaceMembership,
     agentAuthority: (record) =>
       runtimeConfig().agentManifests.some((manifest) => manifest.id === record.agentId),

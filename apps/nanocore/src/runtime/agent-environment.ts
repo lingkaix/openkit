@@ -892,6 +892,7 @@ async function resolveOpenShellAgentEnvironmentPackage(
       },
       events: [
         'worker.ready',
+        'input.consumed',
         'worker.heartbeat',
         'item.created',
         'artifact.created',

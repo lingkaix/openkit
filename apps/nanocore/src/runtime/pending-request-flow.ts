@@ -36,7 +36,7 @@ import {
   type ControlStorePublicationGuard,
   getControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { borrowAdmittedWorkspaceReadDb, type CoreDb, type WorkspaceDb } from '../storage/db.js';
 import { isWorkspaceMutationGateClosed } from '../storage/server-owner-bindings.js';
 import type { MemoryUser } from '../storage/user-memory-records.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
@@ -67,6 +67,7 @@ import {
   type PendingRequestRecord,
   renderPendingInvalidationItem as pendingInvalidationItem,
   pendingOutcomeActorId,
+  pendingOutcomeBatchDraft,
   renderPendingOutcomeItems as pendingOutcomeItems,
   pendingOutcomeTrigger,
   pendingRequestItemId,
@@ -152,6 +153,8 @@ export interface PendingOutcomeScope {
 interface PendingOutcome extends PendingOutcomeScope {
   readonly turnId: string;
   readonly executor: PendingExecutorKind | null;
+  /** Boot can finish a lost projection without contacting the Worker. */
+  readonly proof?: NonNullable<ReturnType<typeof workerDeliveryProof>>;
   /** The delivery owner's proved submission when the startup scan already ran its proof. */
   readonly prepared?: {
     readonly responsibleUserId: string;
@@ -175,6 +178,8 @@ function outcomeDelivery(
 export interface PendingAdmissionDependencies extends PendingRequestDatabase {
   /** A paused server retains ready agent outcomes without admitting a successor Turn. */
   agentWorkPaused?: () => boolean;
+  /** Execution owns the original grant and any committed receiver proof. */
+  readWorkerInputFinding?: WorkerInputFindingReader;
   /** Core authority used while re-evaluating a grant. */
   coreDb?: CoreDb;
   /** Detached delivery and recovery use current membership for the selected requesters. */
@@ -317,6 +322,83 @@ function buildPendingOutcomeFreeze(
   };
 }
 
+/** A Worker outcome may issue only a Pending command through this boundary. */
+export type WorkerOutcomeStore = Pick<FsStore, 'applyPendingRequestCommand'>;
+
+type WorkerInputFindingReader = (
+  db: CoreDb,
+  attemptId: string
+) =>
+  | (PendingOutcomeScope & {
+      readonly turnId: string;
+      readonly input: NonNullable<ReturnType<typeof pendingOutcomeBatchDraft>>['manifest']['input'];
+      readonly disposition: 'consumed' | 'non-submission';
+    })
+  | undefined;
+
+// Rebuild the ordered manifest from the same rows the Workspace writer will compare.
+function workerDeliveryProof(
+  finding: ReturnType<WorkerInputFindingReader>,
+  records: readonly PendingRequestRecord[],
+  now: string
+) {
+  if (!finding) return;
+  const { workspaceId, threadId, turnId, disposition } = finding;
+  const rows = records
+    .filter((row) => row.deliveryTurnId === turnId && row.requesterKind === 'worker')
+    .sort(compareReadiness);
+  if (!rows.length || rows.some((row) => row.delivery !== 'delivery-unknown')) return;
+  const batch = pendingOutcomeBatchDraft({ workspaceId, threadId, turnId }, rows)!;
+  if (!isDeepStrictEqual(batch.manifest.input, finding.input)) return;
+  return {
+    action:
+      disposition === 'consumed' ? ('delivery-prove' as const) : ('delivery-release' as const),
+    workspaceId,
+    turnId,
+    now,
+    expected: pendingSources(rows),
+  };
+}
+
+/** Projects the committed input decision for the original Worker attempt. */
+export async function inspectPendingWorkerDelivery(
+  store: WorkerOutcomeStore,
+  coreDb: CoreDb,
+  db: WorkspaceDb,
+  threadId: string,
+  attemptId: string,
+  now: string,
+  readFinding: WorkerInputFindingReader
+): Promise<void> {
+  if (db.dataRoot !== coreDb.dataRoot) throw associationGap();
+  const records = listThreadPendingRequests(db.sqlite, db.workspaceId, threadId);
+  const proof = workerDeliveryProof(readFinding(coreDb, attemptId), records, now);
+  if (proof) await store.applyPendingRequestCommand(db.workspaceId, proof);
+}
+
+/** An append or a refusal can arrive before the submit call has returned. Read the original grant. */
+export async function projectWorkerInputFinding(
+  store: WorkerOutcomeStore,
+  coreDb: CoreDb,
+  scope: { workspaceId: string; threadId: string; turnId: string },
+  now: string,
+  readFinding: WorkerInputFindingReader
+) {
+  const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, scope).filter(
+    (attempt) => attempt.deadline !== null
+  );
+  if (attempts.length !== 1) return;
+  await inspectPendingWorkerDelivery(
+    store,
+    coreDb,
+    borrowAdmittedWorkspaceReadDb(coreDb.dataRoot, scope.workspaceId),
+    scope.threadId,
+    attempts[0]!.attemptId,
+    now,
+    readFinding
+  );
+}
+
 /** Derives the original not-accepted release for the same native terminal tuple. */
 export function preparePendingDeliveryRelease(
   dependencies: PendingAdmissionDependencies,
@@ -393,9 +475,11 @@ export async function resumeFrozenPendingDeliveryAtStartup(
 ): Promise<void> {
   const decisions = await Promise.allSettled(
     scanFrozenPendingDelivery(store, dependencies, true).map((outcome) =>
-      outcome.prepared
-        ? deliverStartupOutcome(store, dependencies, { ...outcome, prepared: outcome.prepared })
-        : deliverWorkerOutcome(store, dependencies, outcome)
+      outcome.proof
+        ? store.applyPendingRequestCommand(outcome.workspaceId, outcome.proof)
+        : outcome.prepared
+          ? deliverStartupOutcome(store, dependencies, { ...outcome, prepared: outcome.prepared })
+          : deliverWorkerOutcome(store, dependencies, outcome)
     )
   );
   const shared = decisions.find((decision) => decision.status === 'rejected');
@@ -426,15 +510,35 @@ function scanFrozenPendingDelivery(
       withWorkspace(dependencies, workspaceId, (sqlite) => {
         for (const thread of store.listThreads(workspaceId)) {
           if (thread.status === 'archived') continue;
-          for (const record of listThreadPendingRequests(sqlite, workspaceId, thread.id)) {
+          const records = listThreadPendingRequests(sqlite, workspaceId, thread.id);
+          const inspected = new Set<string>();
+          for (const record of records) {
             if (
               record.requesterKind !== 'worker' ||
-              record.delivery !== 'frozen' ||
+              (record.delivery !== 'frozen' &&
+                !(startup && record.delivery === 'delivery-unknown')) ||
               !record.deliveryTurnId ||
               !canonicalRecordIsUsable(store, sqlite, record)
             )
               continue;
             const turn = recordTurn(store, record, record.deliveryTurnId);
+            if (record.delivery === 'delivery-unknown') {
+              if (!dependencies.coreDb || inspected.has(turn.id)) continue;
+              inspected.add(turn.id);
+              const scope = { workspaceId, threadId: thread.id, turnId: turn.id };
+              const submitted = listSchedulerExecutionAttemptsForTurn(
+                dependencies.coreDb,
+                scope
+              ).filter((attempt) => attempt.deadline !== null);
+              if (submitted.length !== 1) continue;
+              const proof = workerDeliveryProof(
+                dependencies.readWorkerInputFinding?.(dependencies.coreDb, submitted[0]!.attemptId),
+                records,
+                new Date().toISOString()
+              );
+              if (proof) found.push({ ...scope, executor: 'worker', proof });
+              continue;
+            }
             if (turn.status !== 'pending') continue;
             const outcome: PendingOutcome = {
               workspaceId,
@@ -2136,7 +2240,7 @@ async function deliverWorkerOutcome(
           );
         submitted = true;
         await delivery.startTurn(store, turnId, { workspaceId, threadId });
-        // The worker execution owner records delivery at native acceptance, before completion.
+        // Worker intake leaves the original batch pending receiver read-back.
       } catch (error) {
         const now = new Date().toISOString();
         if (error instanceof TurnStartValidationError) {

@@ -121,6 +121,7 @@ import {
   createConfiguredWorkerLifecycleRuntime,
 } from './runtime/turn-executor-factory.js';
 import { createDefaultWorkerMcpGateway } from './runtime/worker-mcp-gateway.js';
+import { readWorkerInputFinding } from './runtime/worker-outcome-delivery.js';
 import { terminalizeGovernedWorkerTurn } from './runtime/worker-turn-failure.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from './scheduler-records.js';
 import { drainSecurityNotices } from './security/publication.js';
@@ -628,7 +629,8 @@ const bootResult = await runBootPhases({
               stopReason: 'observation_limit_reached',
               observationLineage: lineage,
             });
-          }
+          },
+          recoveryStore
         );
         workerLifecycleRuntime = createConfiguredWorkerLifecycleRuntime({
           fileAdmission,
@@ -747,6 +749,7 @@ const bootResult = await runBootPhases({
         const schedulerRecovery = await runSchedulerRestartRecovery(recoveryCoreDb, recoveryInput);
         for (const [attemptId, state] of schedulerRecovery.held) restartHeld.set(attemptId, state);
         const pendingWorkspace = {
+          readWorkerInputFinding,
           withWorkspaceMembership: withWorkerWorkspaceMembership,
           coreDb: recoveryCoreDb,
           agentWorkPaused: () =>

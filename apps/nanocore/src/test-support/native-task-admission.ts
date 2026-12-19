@@ -8,8 +8,10 @@ import {
   ActorRefSchema,
   allocateEntityId,
   deriveEntityId,
+  isRecord,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import {
   HarnessCommandBodySchemas,
   type HostDesiredSet,
@@ -43,6 +45,7 @@ import type { TurnExecutor } from '../runtime/types.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import type { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
 import { WorkerGovernanceCapacityUnavailableError } from '../runtime/worker-governance-backend.js';
+import * as workerDelivery from '../runtime/worker-outcome-delivery.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -305,7 +308,8 @@ export async function createNativeTaskAdmissionFixture(
   const { owner } = admitted.value;
   const harnessWriter = owner.harnessTurnLifecycle;
   const workerControlGateway =
-    options.workerControlGateway ?? createDefaultWorkerControlGateway(coreDb, undefined, admitted);
+    options.workerControlGateway ??
+    createDefaultWorkerControlGateway(coreDb, undefined, admitted, undefined, store);
   const readFinal = (lineage: Parameters<typeof getWorkerControlAcceptedFinalStatus>[1]) =>
     readAdmittedNanoHostNamed(coreDb, 'nanohost.worker-final', [lineage]);
   const steerCalls: import('../runtime/nanohost-harness.js').NanoHostHarnessCommand[] = [];
@@ -1269,7 +1273,21 @@ export async function createNativeTaskAdmissionFixture(
               turn.lineage = nativeLineage;
               binding.turnId = turnId;
               const db = openWorkspaceDb(coreDb.dataRoot, nativeLineage.workspaceId);
+              let batchInput: string | undefined;
+              const submissionId = sha256Hex(String(wire.body.leaseId));
               try {
+                const pkg = requireAgentEnvironmentPackageSnapshot(
+                  db,
+                  db.workspaceId,
+                  nativeLineage.packageSnapshotId
+                ).snapshot;
+                const extension = pkg.extensions?.openkit;
+                const rendered = isRecord(extension) && extension.turnInput;
+                if (
+                  typeof rendered === 'string' &&
+                  rendered.endsWith(`OpenKit submission ${submissionId}`)
+                )
+                  batchInput = rendered;
                 const checkpoint = getWorkerCheckpoint(
                   db,
                   db.workspaceId,
@@ -1311,6 +1329,26 @@ export async function createNativeTaskAdmissionFixture(
                   : peerFaults.failedFinal
                     ? 'error'
                     : 'completed';
+                // Only the modeled peer's successful processing step consumes its active input.
+                if (status === 'completed' && batchInput !== undefined) {
+                  const record = {
+                    schemaVersion: 1,
+                    kind: 'event',
+                    lineage: nativeLineage,
+                    sequence: original.events.length + 1,
+                    event: {
+                      type: 'input.consumed',
+                      data: { submissionId, inputDigest: sha256Hex(batchInput) },
+                    },
+                  } as const;
+                  const consumed = await workerControlGateway.appendEvent({
+                    authorization: `Bearer ${wire.body.workerControlToken}`,
+                    lineage: nativeLineage,
+                    record,
+                  });
+                  expect(consumed.accepted).toBe(true);
+                  original.events.push(record);
+                }
                 const data = { status, stopReason, evidenceManifestDigests: {} } as const;
                 const sequence = original.events.length + 1;
                 original.events.push(terminalEvent({ lineage: nativeLineage, sequence, data }));
@@ -1546,8 +1584,14 @@ export async function createNativeTaskAdmissionFixture(
   };
 }
 
+type StartupListener = (dataRoot: string, turnId: string) => void;
+const startupListeners = new WeakMap<
+  typeof workerDelivery.submitWorkerInput,
+  Set<StartupListener>
+>();
+
 /**
- * Observes the original executor's startup delivery acknowledgement without submitting another write.
+ * Joins the original accepted submission independently of any Pending Request delivery.
  * @param store Store used by the real executor; install before starting its Turns.
  * @returns Exact per-Turn acknowledgement joins and the pass-through observer cleanup.
  */
@@ -1562,20 +1606,44 @@ export function observeNativeTaskStartup(store: FsStore) {
     }
     return gate;
   };
-  const apply = store.applyPendingRequestCommand.bind(store);
-  const observation = vi
-    .spyOn(store, 'applyPendingRequestCommand')
-    .mockImplementation((...args) => {
-      const result = apply(...args);
-      if (args[1].action === 'delivery-prove') {
-        const gate = acknowledgement(args[1].turnId);
-        void result.then(() => gate.resolve(), gate.reject);
-      }
+  // Vitest shares a single spy across overlapping peers. Only its last listener owns cleanup.
+  const owner = workerDelivery.submitWorkerInput;
+  const observation = vi.spyOn(workerDelivery, 'submitWorkerInput');
+  let listeners = startupListeners.get(observation);
+  if (!listeners) {
+    const submit: typeof owner | undefined = vi.isMockFunction(owner)
+      ? owner.getMockImplementation()
+      : owner;
+    if (!submit) throw new Error('Startup observation requires the original submission owner.');
+    const active = new Set<StartupListener>();
+    startupListeners.set(observation, active);
+    listeners = active;
+    observation.mockImplementation((...args) => {
+      const [db, submission] = args;
+      const waiting = [...active];
+      const result = submit(...args);
+      // A refused attempt may be followed by a distinct accepted attempt on this Turn.
+      void result.then(
+        () => {
+          for (const notify of waiting)
+            if (active.has(notify)) notify(db.dataRoot, submission.turnId);
+        },
+        () => undefined
+      );
       return result;
     });
+  }
+  const notify: StartupListener = (dataRoot, turnId) => {
+    if (dataRoot === store.getDataRoot()) acknowledgement(turnId).resolve();
+  };
+  listeners.add(notify);
   return {
     waitFor: (turnId: string) => acknowledgement(turnId).promise,
-    restore: () => observation.mockRestore(),
+    restore: () => {
+      if (!listeners.delete(notify) || listeners.size > 0) return;
+      startupListeners.delete(observation);
+      observation.mockRestore();
+    },
   };
 }
 

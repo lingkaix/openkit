@@ -210,7 +210,7 @@ export function requireWorkerControlBinding(
     readonly sqlite: Database.Database;
     readonly recordLineage?: ControlWorkerHeartbeatInput['lineage'];
   }
-): void {
+) {
   const { sqlite, recordLineage } = admitted;
   const original = requireOriginalWorkerControlCoordinates(db, sqlite, input);
   const native = inspectNanoHostWorkerBinding(sqlite, original, {
@@ -222,4 +222,5 @@ export function requireWorkerControlBinding(
     refuseBinding('lineage-mismatch');
   const live = nanoHostWorkerBindingLiveness(native, observedAt);
   if (live.status === 'rejected') refuseBinding(live.reason);
+  return { original, deploymentId: native.session.deploymentId };
 }
