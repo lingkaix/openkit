@@ -42,7 +42,6 @@ const read = {
   credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
   scope: { kind: 'body-workspace', field: 'workspaceId' },
   target: { kind: 'workspace' },
-  policyOperation: 'workspace.read',
   mutating: false,
 } as const;
 
@@ -78,7 +77,6 @@ export const ACTION_OPERATION_DEFINITIONS = {
     ...read,
     description: 'Request one exact mutating Action.',
     mutating: true,
-    policyOperation: 'workspace.write',
     inputSchema: invocation.extend({ requestId: RequestIdSchema }),
     outputSchema: z.strictObject({ result: z.json() }),
   },
