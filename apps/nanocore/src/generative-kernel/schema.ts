@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   LIGHT_APP_CAPABILITIES,
+  LightAppAdmittedDefinitionSchema,
   type LightAppAdmittedSchema,
   LightAppAdmittedSchemaSchema,
   type LightAppSchemaInput,
@@ -67,8 +68,10 @@ export function admitLightAppDefinition(
     collectionIds.set(collectionId, collectionId);
     return { collection, collectionId };
   });
+  const fieldsByCollection = new Map<string, Map<string, string>>();
   const admittedCollections = collections.map(({ collection, collectionId }) => {
     const fieldIds = new Map<string, string>();
+    fieldsByCollection.set(collectionId, fieldIds);
     const fields = collection.fields.map((field) => {
       const fieldId = resolveFieldId(field.id, field.name, collectionId, existing);
       fieldIds.set(field.name, fieldId);
@@ -106,10 +109,32 @@ export function admitLightAppDefinition(
       })),
     };
   });
-  const admitted = LightAppSchemaInputSchema.parse({
+  const exports = parsed.data.exports?.map((action) => {
+    const collection = resolveSelector(action.collection, collectionIds, 'export collection');
+    const fieldIds = fieldsByCollection.get(collection)!;
+    return {
+      ...action,
+      collection,
+      fields: action.fields.map((binding) => ({
+        ...binding,
+        field: resolveSelector(binding.field, fieldIds, 'export field'),
+      })),
+    };
+  });
+  const result = LightAppAdmittedDefinitionSchema.safeParse({
+    ...parsed.data,
     references: [...new Set(parsed.data.references ?? [])],
+    ...(exports && { exports }),
     collections: admittedCollections,
   });
+  if (!result.success) {
+    throw new KernelCommandError(
+      'validation_failed',
+      result.error.issues[0]?.message ?? 'Invalid Light App definition.',
+      { path: result.error.issues[0]?.path.map(String).join('.') || 'schema' }
+    );
+  }
+  const admitted = result.data;
   if (existing) {
     assertSafeSchemaEvolution(admitted, existing);
   }

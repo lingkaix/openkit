@@ -4,6 +4,7 @@ import {
   LightAppBatchRequestSchema,
   LightAppBatchResponseSchema,
   LightAppDefinitionSourceSchema,
+  LightAppNameSchema,
   LightAppRecordSchema,
   LightAppSchemaInputSchema,
   UpdateLightAppRecordRequestSchema,
@@ -97,6 +98,12 @@ export const ControlAppInputSchema = z
       z
         .object({
           kind: z.literal('record-create'),
+          action: z
+            .strictObject({
+              id: LightAppNameSchema,
+              definitionVersion: LightAppDefinitionSourceSchema.shape.digest,
+            })
+            .optional(),
           collectionSelector: z.string(),
           schemaRevision: revision,
           data: z.record(z.string(), z.unknown()),

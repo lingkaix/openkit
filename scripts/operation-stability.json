@@ -283,7 +283,7 @@
     "catalog.light-app-import": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:31677247f7c57dbb4ebb092c6047492189b3f1a4850fd72982f2df46b5b56b0d"
+      "digest": "sha256:2fdfb43e4d59f6fa5c9cc710f297905d65c55981ccccb68455f899decc534351"
     },
     "catalog.light-app-list": {
       "stability": "release-coupled",
@@ -572,12 +572,12 @@
     "kernel.apps.get": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1e839fe2f0025bf9116978790c263a709ae13643a817fbe6c7ddce8d06db1bc5"
+      "digest": "sha256:6c922a50d8bb076f592e91bdde46a359befca254df2502680f1b855335227095"
     },
     "kernel.apps.instantiate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d66dd40a6052c23a1dc8129541ef7c46bee1028acb35af410cfee89f3b4586e6"
+      "digest": "sha256:ee43e060ca89d1d7a37f3d7f7663f91d8b03d0c81e71d8ba47b6d78e8aa1cb8f"
     },
     "kernel.apps.list": {
       "stability": "release-coupled",
@@ -614,7 +614,7 @@
     "kernel.schema.activate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:4896be91fca40f4968fadaefbf8c1a2ddd05764f94ce2204a1eeebb1e3ce5051"
+      "digest": "sha256:89f7ac1b7d6eb757a84305aec23a19a705f27f97d66513ef9348b2352c1e89ae"
     },
     "kernel.schema.update": {
       "stability": "release-coupled",

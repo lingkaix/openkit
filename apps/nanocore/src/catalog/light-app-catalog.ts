@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import { type LightAppSchemaInput, LightAppSchemaInputSchema } from '@openkit/app-api-schemas';
+import {
+  LightAppAdmittedDefinitionSchema,
+  type LightAppSchemaInput,
+  LightAppSchemaInputSchema,
+} from '@openkit/app-api-schemas';
 import {
   type CatalogProducer,
   type LightAppDefinitionEntryRecord,
@@ -346,7 +350,7 @@ export function resolveWorkspaceLightAppDefinition(
   const { version } = requireVersion(catalog, input.entryId, digest);
   return {
     version,
-    definition: LightAppSchemaInputSchema.parse(JSON.parse(version.definitionJson)),
+    definition: LightAppAdmittedDefinitionSchema.parse(JSON.parse(version.definitionJson)),
     selectionSource: input.digest !== undefined ? 'explicit' : pin ? 'pin' : 'default',
   };
 }

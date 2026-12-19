@@ -306,12 +306,28 @@ export function applyControlApp(
         return projectApp(appDb);
       }
       case 'record-create': {
-        const { collectionSelector, schemaRevision, data } = change;
+        const { collectionSelector, schemaRevision, data, action } = change;
         const recordId = allocateRecordId(appId, input.requestId, 0, 'create');
         const metadata = readMetadata(appDb);
         assertWritable(metadata);
         const schema = requireCurrentSchema(metadata, schemaRevision);
         const collection = resolveCollection(schema, collectionSelector);
+        if (action) {
+          const member = schema.exports?.find((entry) => entry.id === action.id);
+          if (
+            metadata.schemaDigest !== action.definitionVersion ||
+            member?.command !== 'kernel.records.create' ||
+            member.collection !== collection.id
+          ) {
+            throw new KernelCommandError('schema_stale', 'Light App export is no longer current.');
+          }
+          const selected = new Set(member.fields.map(({ field }) => field));
+          for (const name of Object.keys(data)) {
+            if (!collection.fields.some((field) => field.name === name && selected.has(field.id))) {
+              throw new KernelCommandError('validation_failed', 'Invalid Light App export input.');
+            }
+          }
+        }
         assertRecordCeiling(appDb, schema, 1);
         insertRecordRow(
           appDb,
@@ -329,7 +345,11 @@ export function applyControlApp(
           'kernel.records.create',
           `light-app:${appId}:record:${recordId}`,
           1,
-          { schemaRevision: schema.schemaRevision, records: [record] }
+          {
+            schemaRevision: schema.schemaRevision,
+            records: [record],
+            ...(action && { exportId: action.id }),
+          }
         );
         return record;
       }
@@ -922,6 +942,7 @@ function recordKernelAudit(
   evidence: {
     schemaRevision: number;
     collectionIds?: readonly string[];
+    exportId?: string;
     records?: readonly Pick<LightAppRecord, 'id' | 'collectionId' | 'revision'>[];
   },
   itemId?: string
@@ -929,6 +950,7 @@ function recordKernelAudit(
   // Human evidence uses the existing summary, not a new retained payload format.
   // Existing admission bounds collections to 16 and affected batch records to 50.
   const facts = [`Schema revision ${evidence.schemaRevision}`];
+  if (evidence.exportId) facts.push(`Action ${evidence.exportId}`);
   if (evidence.collectionIds?.length)
     facts.push(`collections ${evidence.collectionIds.join(', ')}`);
   for (const record of evidence.records ?? []) {
@@ -997,6 +1019,7 @@ function appCommandFacts(
           collectionSelector: change.collectionSelector,
           schemaRevision: change.schemaRevision,
           data: change.data,
+          ...(change.action && { action: change.action }),
         },
       ];
     case 'record-update':

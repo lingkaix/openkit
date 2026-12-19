@@ -3,7 +3,9 @@ import { responsibleUserIdForActor } from '@openkit/protocol';
 import {
   assertKernelMutationRequestSize,
   boundedKernelResponse,
+  executeLightAppAction,
   getLightAppForRead,
+  type LightAppAction,
   lightAppsPort,
 } from './generative-kernel/commands.js';
 import { KernelCommandError } from './generative-kernel/errors.js';
@@ -12,10 +14,59 @@ import { kernelExecutionLineage, kernelOperationFailure } from './generative-ope
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { FamilyImplementations } from './operation-contract.js';
 import type { KnowledgeRetrievalAccess } from './retrieval-knowledge-adapter.js';
-/** Joins only executable behavior to the definition's exact operation keys. */
-export function createKernelOperationImplementations(
-  dependencies: Pick<OperationInvocationDependencies, 'store' | 'inflightCommands' | 'coreDb'>
+
+type KernelFamily = FamilyImplementations<typeof KERNEL_OPERATION_DEFINITIONS>;
+type RecordCreateContext = Parameters<KernelFamily['kernel.records.create']>[1];
+type KernelDependencies = Pick<
+  OperationInvocationDependencies,
+  'store' | 'inflightCommands' | 'coreDb'
+>;
+
+/** Bind the same trusted execution identity for direct and exported record creates. */
+function recordContext(
+  dependencies: KernelDependencies,
+  context: RecordCreateContext,
+  workspaceId: string,
+  requestId: string
 ) {
+  return {
+    store: dependencies.store!,
+    inflightCommands: dependencies.inflightCommands!,
+    dataRoot: kernelDataRoot(dependencies),
+    workspaceId,
+    requestId,
+    actor: context.actorRef,
+    ...kernelExecutionLineage(dependencies.store!, workspaceId, context),
+  };
+}
+
+/** Called only by the admitted Action operation, never as a dynamically registered Core key. */
+export async function executeLightAppActionOperation(
+  dependencies: KernelDependencies,
+  context: RecordCreateContext,
+  action: LightAppAction,
+  requestId: string,
+  data: Record<string, unknown>
+): Promise<{ id: string }> {
+  try {
+    if (context.scope.kind !== 'workspace' || context.scope.workspaceId !== action.workspaceId) {
+      throw new KernelCommandError('access_denied', 'Workspace access denied.');
+    }
+    return await executeLightAppAction(
+      {
+        ...recordContext(dependencies, context, context.scope.workspaceId, requestId),
+        recheckAdmission: context.recheckAdmission,
+      },
+      action,
+      data
+    );
+  } catch (error) {
+    kernelOperationFailure(error);
+  }
+}
+
+/** Joins only executable behavior to the definition's exact operation keys. */
+export function createKernelOperationImplementations(dependencies: KernelDependencies) {
   return {
     'kernel.apps.get': async (input, context) => {
       try {
@@ -72,17 +123,8 @@ export function createKernelOperationImplementations(
     'kernel.records.create': async (input, context) => {
       try {
         assertKernelMutationRequestSize(input);
-        const actor = context.actorRef;
         return await lightAppsPort.createRecord(
-          {
-            store: dependencies.store!,
-            inflightCommands: dependencies.inflightCommands!,
-            dataRoot: kernelDataRoot(dependencies),
-            workspaceId: input.workspaceId,
-            requestId: input.requestId,
-            actor,
-            ...kernelExecutionLineage(dependencies.store!, input.workspaceId, context),
-          },
+          recordContext(dependencies, context, input.workspaceId, input.requestId),
           input.appId,
           input.collection,
           input.schemaRevision,
@@ -92,7 +134,7 @@ export function createKernelOperationImplementations(
         kernelOperationFailure(error);
       }
     },
-  } satisfies FamilyImplementations<typeof KERNEL_OPERATION_DEFINITIONS>;
+  } satisfies KernelFamily;
 }
 
 /** Requires the existing Kernel storage owner without creating substitute state. */

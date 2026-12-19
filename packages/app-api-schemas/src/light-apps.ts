@@ -253,6 +253,28 @@ const meaningReferenceSchema = ReferenceUriSchema.refine(
   { message: 'Light App references require exact pinned Knowledge or Skill targets.' }
 );
 
+/** Only the Kernel supplies the effect, result and executable command implementation. */
+const actionLabel = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$/);
+const exportField = z.strictObject({
+  field: z.union([LightAppNameSchema, FieldIdSchema]),
+  dataClass: actionLabel,
+});
+const actionExport = z.strictObject({
+  id: LightAppNameSchema,
+  purpose: z.string().min(1).regex(/\S/),
+  objectType: actionLabel,
+  command: z.literal('kernel.records.create'),
+  collection: z.union([LightAppNameSchema, CollectionIdSchema]),
+  fields: z.array(exportField).min(1).max(LIGHT_APP_CAPABILITIES.maxFields),
+});
+const admittedExport = actionExport.extend({
+  collection: CollectionIdSchema,
+  fields: z
+    .array(exportField.extend({ field: FieldIdSchema }))
+    .min(1)
+    .max(LIGHT_APP_CAPABILITIES.maxFields),
+});
+
 /** File-authored Light App schema proposal. */
 export const LightAppSchemaInputSchema = z
   .object({
@@ -262,6 +284,7 @@ export const LightAppSchemaInputSchema = z
     purpose: z.string(),
     /** Exact reusable meaning targets; omission is normalized only by definition admission. */
     references: z.array(meaningReferenceSchema).optional(),
+    exports: z.array(actionExport).optional(),
     collections: z
       .array(LightAppCollectionInputSchema)
       .min(1)
@@ -322,6 +345,47 @@ export const LightAppAdmittedCollectionSchema = z
   })
   .strict();
 
+/** Reusable definitions and live schemas must bind each input to one admitted field. */
+function checkExports(
+  schema: {
+    collections: z.infer<typeof LightAppAdmittedCollectionSchema>[];
+    exports?: z.infer<typeof admittedExport>[] | undefined;
+  },
+  context: z.RefinementCtx
+): void {
+  const ids = new Set<string>();
+  for (const [index, action] of (schema.exports ?? []).entries()) {
+    const collections = schema.collections.filter((item) => item.id === action.collection);
+    const fields = collections[0]?.fields ?? [];
+    const selected = new Set(action.fields.map(({ field }) => field));
+    if (
+      ids.has(action.id) ||
+      collections.length !== 1 ||
+      selected.size !== action.fields.length ||
+      action.fields.some(({ field }) => fields.filter((item) => item.id === field).length !== 1) ||
+      fields.some((field) => field.required && !selected.has(field.id))
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'An export requires a unique ID, distinct collection fields and all required fields.',
+        path: ['exports', index],
+      });
+    }
+    ids.add(action.id);
+  }
+}
+
+/** Immutable catalog content has no instance identity and accepts only resolved selectors. */
+export const LightAppAdmittedDefinitionSchema = LightAppSchemaInputSchema.safeExtend({
+  references: z.array(meaningReferenceSchema),
+  exports: z.array(admittedExport).optional(),
+  collections: z
+    .array(LightAppAdmittedCollectionSchema)
+    .min(1)
+    .max(LIGHT_APP_CAPABILITIES.maxCollections),
+}).superRefine(checkExports);
+
 /** Immutable admitted schema document retained as definition bytes. */
 export const LightAppAdmittedSchemaSchema = z
   .object({
@@ -331,14 +395,12 @@ export const LightAppAdmittedSchemaSchema = z
     schemaRevision: z.number().int().positive(),
     title: z.string().min(1),
     purpose: z.string(),
-    /** Explicit exact reusable meaning targets retained in the immutable definition. */
-    references: z.array(meaningReferenceSchema),
-    collections: z
-      .array(LightAppAdmittedCollectionSchema)
-      .min(1)
-      .max(LIGHT_APP_CAPABILITIES.maxCollections),
+    references: LightAppAdmittedDefinitionSchema.shape.references,
+    exports: LightAppAdmittedDefinitionSchema.shape.exports,
+    collections: LightAppAdmittedDefinitionSchema.shape.collections,
   })
-  .strict();
+  .strict()
+  .superRefine(checkExports);
 
 /** Discoverable Kernel type, operator, operation and fixed limit vocabulary. */
 export const LightAppCapabilitiesSchema = z

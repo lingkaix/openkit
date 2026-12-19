@@ -11,6 +11,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import {
   asObject,
+  assertKernelMutationRequestSize,
   boundedKernelResponse,
   catalogItemFromMetadata,
   columnFor,
@@ -36,7 +37,9 @@ export { assertKernelMutationRequestSize, boundedKernelResponse } from './app-mo
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
+  CreateLightAppRecordRequestSchema,
   type CreateLightAppResponse,
   type GetLightAppResponse,
   LIGHT_APP_CAPABILITIES,
@@ -271,6 +274,66 @@ export async function getLightAppForRead(
       capabilities: LIGHT_APP_CAPABILITIES,
     });
   }
+}
+
+/** Read only the active instance, never the current catalog default or pin. */
+export async function resolveLightAppActions(
+  context: Pick<KernelCommandContext, 'dataRoot' | 'workspaceId' | 'recheckAdmission'>,
+  appId: string
+) {
+  const app = await getLightAppForRead(context, appId);
+  const { schema, definitionVersion } = app;
+  if (app.lifecycle !== 'active' || !schema || !definitionVersion) return [];
+  return (schema.exports ?? []).map(({ fields, ...action }) => {
+    const collection = schema.collections.find((item) => item.id === action.collection)!;
+    return {
+      ...action,
+      origin: 'light-app' as const,
+      workspaceId: context.workspaceId,
+      appId,
+      definitionVersion,
+      schemaRevision: schema.schemaRevision,
+      effect: 'write' as const,
+      fields: fields.map(({ field, dataClass }) => ({
+        ...collection.fields.find((item) => item.id === field)!,
+        dataClass,
+      })),
+    };
+  });
+}
+
+/** The operation engine pins this member before Policy admission. */
+export type LightAppAction = Awaited<ReturnType<typeof resolveLightAppActions>>[number];
+
+/** Recheck eligibility without substituting a new plan. The native write checks revision again. */
+export async function executeLightAppAction(
+  context: KernelCommandContext,
+  action: LightAppAction,
+  data: Record<string, unknown>
+): Promise<{ id: string }> {
+  if (context.workspaceId !== action.workspaceId) {
+    throw new KernelCommandError('access_denied', 'Workspace access denied.');
+  }
+  const actions = await resolveLightAppActions(context, action.appId);
+  const live = actions.find((item) => item.id === action.id);
+  if (!live || !isDeepStrictEqual(live, action)) {
+    throw new KernelCommandError('schema_stale', 'Light App export is no longer current.');
+  }
+  assertKernelMutationRequestSize(data);
+  const allowed = new Set(live.fields.map((field) => field.name));
+  const input = CreateLightAppRecordRequestSchema.shape.data.safeParse(data);
+  if (!input.success || Object.keys(data).some((name) => !allowed.has(name))) {
+    throw new KernelCommandError('validation_failed', 'Invalid Light App export input.');
+  }
+  const record = await createRecord(
+    context,
+    live.appId,
+    live.collection,
+    live.schemaRevision,
+    input.data,
+    { id: live.id, definitionVersion: live.definitionVersion }
+  );
+  return { id: record.id };
 }
 
 /**
@@ -515,6 +578,7 @@ export function getRecord(
  * @param collectionSelector Collection id or name.
  * @param schemaRevision Inspected schema revision.
  * @param data Field values.
+ * @param action Exact export identity when dispatched by the Action operation.
  * @returns Created record.
  */
 export async function createRecord(
@@ -522,14 +586,16 @@ export async function createRecord(
   appId: string,
   collectionSelector: string,
   schemaRevision: number,
-  data: Record<string, unknown>
+  data: Record<string, unknown>,
+  action?: Pick<LightAppAction, 'id' | 'definitionVersion'>
 ): Promise<LightAppRecord> {
   const recordId = allocateRecordId(appId, context.requestId, 0, 'create');
+  const input = { collectionSelector, schemaRevision, data, ...(action && { action }) };
   return runNativeAppCommand(context, appId, {
     command: 'kernel.records.create',
     responseKind: 'light_app_record',
-    input: { collectionSelector, schemaRevision, data },
-    change: { kind: 'record-create', collectionSelector, schemaRevision, data },
+    input,
+    change: { kind: 'record-create', ...input },
     replay: (db) => replayNamedRecord(db, recordId),
     responseId: (result) => result.id,
   });
