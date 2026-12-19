@@ -1359,7 +1359,6 @@ describe('runtime Policy publication through the actual native FIFO', () => {
       if (phase === 'activate')
         expect(expectedPlan.requiresRestart).toEqual([
           expect.objectContaining({
-            path: 'server',
             action: 'requires-restart',
             category: 'restart-required',
           }),

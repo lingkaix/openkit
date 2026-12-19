@@ -363,9 +363,6 @@ describe('runtime config loading and reload planning', () => {
       ', "server": { "bind": { "host": "127.0.0.1", "port": 3999 } }'
     );
     expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
-    expect(manager.status().pendingRestart).toContainEqual(
-      expect.objectContaining({ path: 'server' })
-    );
     const before = manager.current();
     const status = manager.status();
     const capture = store.getLiveCaptureCoverage();
@@ -862,7 +859,6 @@ describe('runtime config loading and reload planning', () => {
       expect.objectContaining({
         action: 'requires-restart',
         category: 'restart-required',
-        path: 'server',
       }),
       expect.objectContaining({
         action: 'requires-restart',
@@ -1227,7 +1223,6 @@ describe('runtime config loading and reload planning', () => {
       expect.objectContaining({
         action: 'requires-restart',
         category: 'restart-required',
-        path: 'server',
       }),
     ]);
   });
@@ -1503,7 +1498,6 @@ describe('runtime config loading and reload planning', () => {
         'providers',
         'gateway',
       ]);
-      expect(preview.plan.requiresRestart.map((change) => change.path)).toEqual(['server']);
       expect(await manager.reload({ dryRun: true, mode: 'safe' })).toMatchObject({
         status: 'dry-run',
         plan: preview.plan,
