@@ -68,24 +68,6 @@ export function MyAdminAccessScreen() {
           {setDefault.isError ? (
             <InlineAlert message="Couldn't change the default server-admin token." />
           ) : null}
-          <RadioGroup
-            aria-label="Effective default server-admin token"
-            value={listed.data?.defaultTokenId ?? undefined}
-            isDisabled={setDefault.isPending}
-            onChange={(tokenId) => setDefault.mutate(tokenId)}
-            items={(listed.data?.items ?? []).map((item) => ({
-              id: item.tokenId,
-              label: `${item.tokenId} (${item.status})`,
-              content: (
-                <div className="flex flex-col gap-0.5">
-                  <p className="text-sm font-bold text-fg-strong">{item.tokenId}</p>
-                  <p className="text-xs text-fg-muted">
-                    {item.status} · expires {item.expiresAt}
-                  </p>
-                </div>
-              ),
-            }))}
-          />
         </div>
       )}
     </Page>

@@ -95,36 +95,6 @@ export function DisableUserScreen() {
               }}
             />
           ) : null}
-          <Card className="flex flex-col gap-4">
-            <TextField
-              label="User ID"
-              value={userInput}
-              onChange={(value) => {
-                setUserInput(value);
-                setConfirmation('');
-                disable.reset();
-              }}
-              isDisabled={busy}
-            />
-            <TextField
-              label="Confirm user ID"
-              description="This user will lose access. Type the exact user ID to confirm disabling them."
-              value={confirmation}
-              onChange={setConfirmation}
-              isDisabled={!userId || busy}
-            />
-            <Button
-              variant="secondary"
-              isDisabled={!canDisable}
-              onPress={() => {
-                if (!canDisable) return;
-                setConfirmation('');
-                disable.mutate(userId);
-              }}
-            >
-              Disable user
-            </Button>
-          </Card>
           {disable.isPending ? (
             <p role="status" className="text-sm text-fg-muted">
               Disabling user…
@@ -134,8 +104,6 @@ export function DisableUserScreen() {
             <Card className="flex flex-col gap-3">
               <h2 className="text-sm font-bold text-fg-strong">User disabled</h2>
               <dl className="grid grid-cols-2 gap-2 text-sm text-fg">
-                <dt>User ID</dt>
-                <dd>{summary.userId}</dd>
                 <dt>Status</dt>
                 <dd>{summary.status}</dd>
                 <dt>Disabled at</dt>

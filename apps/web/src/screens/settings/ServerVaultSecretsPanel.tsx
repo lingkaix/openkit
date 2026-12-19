@@ -258,17 +258,6 @@ export function ServerVaultSecretsPanel() {
             onChange={setMaterial}
             isDisabled={disabled}
           />
-          {rotating ? <p>Replacing {rotating}</p> : null}
-          <Button
-            isDisabled={disabled || !material}
-            onPress={() => {
-              hold.current = material;
-              setMaterial('');
-              mutation.mutate({ action: 'save', ...(rotating ? { id: rotating } : {}) });
-            }}
-          >
-            {rotating ? 'Save shared MCP replacement' : 'Add shared MCP secret'}
-          </Button>
           {rotating ? (
             <Button
               variant="secondary"
@@ -282,12 +271,6 @@ export function ServerVaultSecretsPanel() {
               Cancel shared MCP replacement
             </Button>
           ) : null}
-          <TextField
-            label="Shared grant Agent"
-            value={agentId}
-            onChange={setAgentId}
-            isDisabled={disabled}
-          />
           <Picker
             label="Shared grant capability"
             selectedKey={capabilityId || 'unrestricted'}
@@ -311,80 +294,6 @@ export function ServerVaultSecretsPanel() {
             Blank restrictions are unconstrained at issue and preserve existing restrictions when
             narrowing. Narrowing must reduce authority.
           </p>
-          {inventory.data?.references.length === 0 ? <p>No shared MCP secrets.</p> : null}
-          {inventory.data?.references.map((reference) => (
-            <div key={reference.referenceId} className="flex flex-col gap-2">
-              <p>
-                {reference.referenceId} · version {reference.currentVersion} · {reference.status}
-              </p>
-              {reference.status === 'active' ? (
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant="secondary"
-                    isDisabled={disabled}
-                    onPress={() => {
-                      setMaterial('');
-                      setRotating(reference.referenceId);
-                    }}
-                  >
-                    Rotate shared secret {reference.referenceId}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    isDisabled={disabled}
-                    onPress={() => changeGrant('grant', reference.referenceId)}
-                  >
-                    Create shared gateway grant {reference.referenceId}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    isDisabled={disabled}
-                    onPress={() => mutation.mutate({ action: 'revoke', id: reference.referenceId })}
-                  >
-                    Revoke shared secret {reference.referenceId}
-                  </Button>
-                </div>
-              ) : null}
-            </div>
-          ))}
-          <h3 className="font-bold text-fg">Shared MCP grants</h3>
-          {inventory.data?.grants.length === 0 ? <p>No shared MCP grants.</p> : null}
-          {inventory.data?.grants.map((grant) => (
-            <div key={grant.grantId} className="flex flex-col gap-2">
-              <p>{grant.grantId}</p>
-              <p>
-                {grant.vaultReferenceId} · {grant.status} · gateway-only · server
-              </p>
-              <p>Agent: {grant.targetAgentId ?? 'Unrestricted'}</p>
-              <p>Session constraint: {grant.targetLaunchId === null ? 'None' : 'Restricted'}</p>
-              <p>
-                Capability: {grant.targetCapabilityId ?? 'Unrestricted'} · expiry:{' '}
-                {grant.expiresAt ?? 'No time bound'}
-              </p>
-              <p>
-                Approval: {grant.approvalId ?? 'None'} · Policy decision:{' '}
-                {grant.policyDecisionId ?? 'None'}
-              </p>
-              {grant.status === 'active' ? (
-                <>
-                  <Button
-                    variant="secondary"
-                    isDisabled={disabled || Object.keys(constraints).length === 0}
-                    onPress={() => changeGrant('narrow', grant.grantId)}
-                  >
-                    Narrow shared grant {grant.grantId}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    isDisabled={disabled}
-                    onPress={() => mutation.mutate({ action: 'revoke-grant', id: grant.grantId })}
-                  >
-                    Revoke shared grant {grant.grantId}
-                  </Button>
-                </>
-              ) : null}
-            </div>
-          ))}
           <h3 className="font-bold text-fg">Shared MCP delivery evidence</h3>
           <p>
             A plan describes intended delivery. A successful use records backend resolution. A

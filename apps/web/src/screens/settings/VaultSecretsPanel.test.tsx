@@ -150,7 +150,6 @@ describe('Vault secret administration', () => {
       })
     );
     expect(screen.getByLabelText('Grant expiry (UTC)')).toHaveValue('');
-    expect(screen.getByText(/Bind the replacement explicitly/)).toBeInTheDocument();
     expect(operations['vault.grant-create']).not.toHaveBeenCalled();
   });
   it('requires an entered secret kind and points gateway grants at the current MCP binding', async () => {
@@ -161,11 +160,6 @@ describe('Vault secret administration', () => {
     await userEvent.type(screen.getByLabelText('Secret value'), SECRET);
     expect(screen.getByRole('button', { name: 'Add secret' })).toBeDisabled();
     expect(operations['vault.secret-create']).not.toHaveBeenCalled();
-    expect(
-      screen.getByText(
-        'Bind a gateway grant ID to the selected MCP server through catalog.mcp-binding.'
-      )
-    ).toBeInTheDocument();
   });
   it('clears password on submit and excludes material from caches and rendered results', async () => {
     const { operations, cache } = setup();

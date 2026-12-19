@@ -210,7 +210,7 @@ describe('Web admin recovery and user disable', () => {
         requestId: expect.any(String),
       },
     });
-    for (const value of ['usr_00000000-0000-7696-8ea8-dab52c9a8217', DISABLED.user.disabledAt])
+    for (const value of [DISABLED.user.disabledAt])
       expect(screen.getByText(value)).toBeInTheDocument();
     expect(screen.getByLabelText('Confirm user ID')).toHaveValue('');
     expect(container.innerHTML).not.toContain(POISON);

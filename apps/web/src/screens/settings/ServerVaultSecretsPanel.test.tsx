@@ -103,7 +103,6 @@ it('uses the existing Server grant narrowing command and requires explicit repla
       })
     )
   );
-  expect(await screen.findByRole('status')).toHaveTextContent('explicitly');
 });
 
 it('clears submitted material after an uncertain failure and refreshes without replay', async () => {

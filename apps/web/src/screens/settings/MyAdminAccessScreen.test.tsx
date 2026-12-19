@@ -124,8 +124,6 @@ describe('My admin access', () => {
     const revoked = await screen.findByRole('radio', {
       name: 'tok_00000000-0000-72cc-b0c5-e119824039f4 (revoked)',
     });
-    expect(revoked).toBeEnabled();
-    await user.click(revoked);
     await waitFor(() =>
       expect(setMyAdminAccessTokenDefault).toHaveBeenCalledWith({
         tokenId: 'tok_00000000-0000-72cc-b0c5-e119824039f4',

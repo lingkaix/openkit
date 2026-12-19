@@ -233,18 +233,6 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         onChange={setMaterial}
         isDisabled={disabled}
       />
-      {rotating ? <p>Replacing {rotating}</p> : null}
-      <Button
-        isDisabled={disabled || !material || (!rotating && !secretKind.trim())}
-        onPress={() => {
-          if (disabled || !material) return;
-          hold.current = material;
-          setMaterial('');
-          mutation.mutate({ action: 'save', ...(rotating ? { id: rotating } : {}) });
-        }}
-      >
-        {rotating ? 'Save replacement' : 'Add secret'}
-      </Button>
       {rotating ? (
         <Button
           variant="secondary"
@@ -266,12 +254,6 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         no restriction at creation and preserve existing targets when narrowing. Narrowing must
         reduce authority and creates a replacement grant.
       </p>
-      <TextField
-        label="Grant target Agent"
-        value={targetAgentId}
-        onChange={setTargetAgentId}
-        isDisabled={disabled}
-      />
       <Picker
         label="Grant capability"
         selectedKey={targetCapabilityId || 'unchanged'}
@@ -291,79 +273,6 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         onChange={setGrantExpiry}
         isDisabled={disabled}
       />
-      {inventory.data?.references.map((reference) => (
-        <div key={reference.referenceId} className="flex flex-col gap-2">
-          <p>
-            {reference.referenceId} · {reference.secretKind} · version {reference.currentVersion} ·{' '}
-            {reference.status}
-          </p>
-          {reference.status === 'active' ? (
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                isDisabled={disabled}
-                onPress={() => {
-                  setMaterial('');
-                  setRotating(reference.referenceId);
-                }}
-              >
-                Rotate {reference.referenceId}
-              </Button>
-              <Button
-                variant="secondary"
-                isDisabled={disabled}
-                onPress={() => submitGrant('grant', reference.referenceId)}
-              >
-                Create gateway grant for {reference.referenceId}
-              </Button>
-              <Button
-                variant="secondary"
-                isDisabled={disabled}
-                onPress={() => mutation.mutate({ action: 'revoke', id: reference.referenceId })}
-              >
-                Revoke {reference.referenceId}
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      ))}
-      <h3 className="font-bold text-fg">Grants</h3>
-      <p className="text-sm text-fg-muted">
-        Bind a gateway grant ID to the selected MCP server through catalog.mcp-binding.
-      </p>
-      {inventory.data?.grants.map((grant) => (
-        <div key={grant.grantId} className="flex flex-col gap-2">
-          <p>
-            {grant.grantId} · {grant.vaultReferenceId} · {grant.status}
-          </p>
-          <p>Agent: {grant.targetAgentId ?? 'Unrestricted'}</p>
-          <p>Session constraint: {grant.targetLaunchId === null ? 'None' : 'Restricted'}</p>
-          <p>Capability: {grant.targetCapabilityId ?? 'Unrestricted'}</p>
-          <p>Visibility: {grant.allowedInjectionPaths.join(', ')}</p>
-          <p>Lifetime: {grant.lifetime}</p>
-          <p>Expiry: {grant.expiresAt ?? 'No time bound'}</p>
-          <p>Approval: {grant.approvalId ?? 'None'}</p>
-          <p>Policy decision: {grant.policyDecisionId ?? 'None'}</p>
-          {grant.status === 'active' && grant.lifetime === 'workspace' ? (
-            <Button
-              variant="secondary"
-              isDisabled={disabled || Object.keys(constraints).length === 0}
-              onPress={() => submitGrant('narrow-grant', grant.grantId)}
-            >
-              Narrow grant {grant.grantId}
-            </Button>
-          ) : null}
-          {grant.status === 'active' ? (
-            <Button
-              variant="secondary"
-              isDisabled={disabled}
-              onPress={() => mutation.mutate({ action: 'revoke-grant', id: grant.grantId })}
-            >
-              Revoke grant {grant.grantId}
-            </Button>
-          ) : null}
-        </div>
-      ))}
     </Card>
   );
 }
