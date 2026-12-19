@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ActionField, ConnectorAction } from '@openkit/config-schema/action-declaration';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 
 type Path = ConnectorAction['action']['http']['path'];
 
@@ -115,6 +116,21 @@ function project(field: ActionField, value: unknown, input: boolean): unknown {
       break;
   }
   return value;
+}
+
+/** The trace links the safe result to operator evidence. Never retain the raw request on the thrown error. */
+class ConnectorReadFailure extends Error {
+  constructor(
+    readonly traceId: string,
+    { cause }: ErrorOptions
+  ) {
+    super(`Connector read failed (${traceId}).`);
+    try {
+      logRedactedErrorCause('gateway.connector.read-failed', cause, { traceId });
+    } catch {
+      // A diagnostic sink failure cannot change the refusal.
+    }
+  }
 }
 
 interface GatewaySink {
@@ -271,9 +287,8 @@ export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
         const result = object(project(action.output, data, false));
         recheck();
         return { traceId, result };
-      } catch {
-        // Transport failures can contain a complete request, including its authentication.
-        throw new Error(`Connector read failed (${traceId}).`);
+      } catch (cause) {
+        throw new ConnectorReadFailure(traceId, { cause });
       }
     },
   };

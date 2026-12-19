@@ -319,3 +319,26 @@ it('does not release a report row for an unrequested shop even if the output pro
     'Connector read failed'
   );
 });
+
+it('correlates an operator diagnostic without retaining the request or upstream message', async () => {
+  const sink = fixture();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    sink.exchange.mockRejectedValueOnce(
+      new Error(sink.secretKey, { cause: new Error(sink.appKey) })
+    );
+    const attempt = prepareConnectorRead(pin('shops'), {}).dispatch(sink);
+    await expect(attempt).rejects.toThrow('Connector read failed');
+    await attempt.catch((failure) => {
+      expect(failure.cause === undefined).toBe(true);
+      expect(log).toHaveBeenCalledWith(
+        'gateway.connector.read-failed',
+        expect.objectContaining({ traceId: failure.traceId })
+      );
+      const recorded = JSON.stringify([log.mock.calls, failure]);
+      expect(recorded.includes(sink.appKey) || recorded.includes(sink.secretKey)).toBe(false);
+    });
+  } finally {
+    log.mockRestore();
+  }
+});
