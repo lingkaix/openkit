@@ -16,7 +16,7 @@ const TOKENS = {
       scope: 'server-admin' as const,
       workspaceIds: [],
       status: 'active' as const,
-      issuedAt: TIMESTAMP,
+      issuedAt: '2026-08-28T00:00:00.000Z',
       expiresAt: '2027-08-30T00:00:00.000Z',
       revokedAt: null,
       predecessorTokenId: null,
@@ -45,6 +45,7 @@ const TOKENS = {
 
 function makeClient(app: Partial<CoreClient['operations']> = {}): CoreClient {
   return {
+    core: { meta: async () => ({}) },
     operations: {
       'token.my-admin-list': vi.fn().mockResolvedValue(TOKENS),
       'token.my-admin-default': vi.fn().mockResolvedValue({
@@ -73,11 +74,11 @@ describe('My admin access', () => {
     const client = makeClient();
     renderScreen(client);
 
-    expect(await screen.findByText('tok_00000000-0000-7fcf-93d8-22b95fc6c2e6')).toBeInTheDocument();
-    expect(screen.getByText('tok_00000000-0000-7358-9dd3-3d116e8695d2')).toBeInTheDocument();
-    await user.click(
-      screen.getByRole('radio', { name: 'tok_00000000-0000-7358-9dd3-3d116e8695d2 (active)' })
-    );
+    const listed = await screen.findAllByRole('heading', { name: /^Issued / });
+    expect(listed).toHaveLength(2);
+    expect(listed[0]?.textContent).not.toEqual(listed[1]?.textContent);
+    expect(screen.getByText('Current default')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Use as default' }));
     await waitFor(() =>
       expect(client.operations['token.my-admin-default']).toHaveBeenCalledWith({
         tokenId: 'tok_00000000-0000-7358-9dd3-3d116e8695d2',
@@ -108,10 +109,14 @@ describe('My admin access', () => {
         'token.my-admin-list': vi.fn().mockResolvedValue({
           ...TOKENS,
           items: [
-            ...TOKENS.items,
+            TOKENS.items[0],
             {
               ...TOKENS.items[1],
               tokenId: 'tok_00000000-0000-72cc-b0c5-e119824039f4',
+            },
+            {
+              ...TOKENS.items[1],
+              issuedAt: '2026-08-29T00:00:00.000Z',
               status: 'revoked',
               revokedAt: TIMESTAMP,
             },
@@ -121,9 +126,9 @@ describe('My admin access', () => {
       })
     );
 
-    const revoked = await screen.findByRole('radio', {
-      name: 'tok_00000000-0000-72cc-b0c5-e119824039f4 (revoked)',
-    });
+    expect(await screen.findByText(/revoked/)).toBeVisible();
+    expect(screen.getAllByRole('button', { name: 'Use as default' })).toHaveLength(1);
+    await user.click(screen.getByRole('button', { name: 'Use as default' }));
     await waitFor(() =>
       expect(setMyAdminAccessTokenDefault).toHaveBeenCalledWith({
         tokenId: 'tok_00000000-0000-72cc-b0c5-e119824039f4',

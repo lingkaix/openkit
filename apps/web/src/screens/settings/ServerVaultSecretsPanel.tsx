@@ -8,6 +8,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, Picker, Skeleton, TextField } from '../../primitives';
 import { redactSecretShapedText } from './secret-safe';
+import {
+  referenceChoices,
+  useVaultAgents,
+  VaultAction,
+  VaultAgent,
+  VaultInventory,
+} from './vault-choices';
 
 /** Preserve only the HTTP status and fixed safe diagnostic, never backend or submitted material. */
 function safeFailure(error: unknown) {
@@ -34,6 +41,7 @@ export function ServerVaultSecretsPanel() {
     ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
   };
   const inventory = useQuery({
+    staleTime: 0,
     queryKey: ['settings', 'server-mcp-vault'],
     retry: false,
     queryFn: async () => {
@@ -204,8 +212,23 @@ export function ServerVaultSecretsPanel() {
     },
     []
   );
+  const agents = useVaultAgents();
+  const chosenAgent = agents.choices.find((item) => item.id === agentId);
+  const grantBlocked = !!agentId && !chosenAgent;
+  const restrictions = [
+    chosenAgent?.label || 'No new agent restriction',
+    capabilityId || 'No new capability restriction',
+    redactSecretShapedText(expiresAt) || 'No new expiry',
+  ].join(' · ');
+  const choices = referenceChoices(inventory.data?.references ?? []);
+  const current = choices.find((choice) => choice.id === rotating);
+  const count =
+    inventory.data?.grants.filter(
+      (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating
+    ).length ?? 0;
   const busy = inventory.isFetching || mutation.isPending;
-  const disabled = busy || disconnected || inventory.isError || mutation.isError;
+  const disabled =
+    !inventory.isFetchedAfterMount || busy || disconnected || inventory.isError || mutation.isError;
   /** Refresh never repeats a material or grant mutation. */
   function refresh() {
     hold.current = null;
@@ -217,6 +240,7 @@ export function ServerVaultSecretsPanel() {
   }
   /** Apply the existing target schema before retaining grant restrictions in a mutation. */
   function changeGrant(action: 'grant' | 'narrow', id: string) {
+    if (disabled || grantBlocked) return;
     const parsed = NarrowWorkspaceVaultGrantRequestSchema.shape.constraints.safeParse(constraints);
     if (!parsed.success) {
       hold.current = null;
@@ -233,7 +257,7 @@ export function ServerVaultSecretsPanel() {
       <h2 className="text-lg font-heading text-fg">Shared MCP secrets</h2>
       <p className="text-sm text-fg-muted">
         Server-owned MCP credentials use Gateway-only visibility and Server lifetime. Grant issue
-        does not create a catalog binding.
+        does not configure delivery.
       </p>
       {inventory.isLoading ? <Skeleton lines={3} /> : null}
       {inventory.isError || mutation.isError ? (
@@ -258,6 +282,28 @@ export function ServerVaultSecretsPanel() {
             onChange={setMaterial}
             isDisabled={disabled}
           />
+          {rotating ? <p>Replacing {current?.label ?? 'an unavailable credential'}</p> : null}
+          <VaultAction
+            key={JSON.stringify([rotating, current?.label, inventory.dataUpdatedAt])}
+            label={rotating ? 'Save replacement' : 'Add shared MCP secret'}
+            disabled={
+              disabled || !material || material.length > 65536 || (rotating !== null && !current)
+            }
+            onConfirm={() => {
+              if (disabled || !material || (rotating && !current)) return;
+              hold.current = material;
+              setMaterial('');
+              mutation.mutate({ action: 'save', ...(rotating ? { id: rotating } : {}) });
+            }}
+          >
+            {rotating ? (
+              <p>
+                {current?.label} will be replaced. {count} active grants refer to this credential.
+              </p>
+            ) : (
+              <p>Store the new credential in the Server Vault. This does not grant access.</p>
+            )}
+          </VaultAction>
           {rotating ? (
             <Button
               variant="secondary"
@@ -271,6 +317,13 @@ export function ServerVaultSecretsPanel() {
               Cancel shared MCP replacement
             </Button>
           ) : null}
+          <VaultAgent
+            label="Shared grant Agent"
+            agents={agents}
+            value={agentId}
+            onChange={setAgentId}
+            disabled={disabled}
+          />
           <Picker
             label="Shared grant capability"
             selectedKey={capabilityId || 'unrestricted'}
@@ -294,6 +347,27 @@ export function ServerVaultSecretsPanel() {
             Blank restrictions are unconstrained at issue and preserve existing restrictions when
             narrowing. Narrowing must reduce authority.
           </p>
+          {inventory.data && !inventory.isError ? (
+            <VaultInventory
+              key={JSON.stringify([inventory.dataUpdatedAt, chosenAgent?.label])}
+              server
+              references={inventory.data.references}
+              grants={inventory.data.grants}
+              agents={agents}
+              disabled={disabled}
+              grantBlocked={grantBlocked}
+              restrictions={restrictions}
+              restricting={Object.keys(constraints).length > 0}
+              onRotate={(id) => {
+                setMaterial('');
+                setRotating(id);
+              }}
+              onRevoke={(id) => mutation.mutate({ action: 'revoke', id })}
+              onGrant={(id) => changeGrant('grant', id)}
+              onNarrow={(id) => changeGrant('narrow', id)}
+              onRevokeGrant={(id) => mutation.mutate({ action: 'revoke-grant', id })}
+            />
+          ) : null}
           <h3 className="font-bold text-fg">Shared MCP delivery evidence</h3>
           <p>
             A plan describes intended delivery. A successful use records backend resolution. A

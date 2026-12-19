@@ -31,6 +31,7 @@ const DISABLED = {
 /** The authorized Workspace selector and the three scoped operations share one session. */
 function makeClient(): CoreClient {
   return {
+    core: { meta: async () => ({}) },
     operations: {
       'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
       'workspace.list': vi.fn().mockResolvedValue({
@@ -50,6 +51,11 @@ function makeClient(): CoreClient {
           administratorMembershipStatus: 'active',
           registryRevision: 8,
         },
+      }),
+      'user.lookup': vi.fn().mockResolvedValue({
+        userId: DISABLED.user.userId,
+        displayName: 'Robin',
+        status: 'active',
       }),
       'user.disable': vi.fn().mockResolvedValue(DISABLED),
     },
@@ -87,20 +93,17 @@ async function confirmMembership() {
 }
 
 async function waitForTarget(id: string) {
-  if (id === 'disable-user' || id === 'user.disable') await screen.findByLabelText('User ID');
+  if (id === 'disable-user' || id === 'user.disable')
+    await screen.findByLabelText('Exact display name');
   else await screen.findByRole('button', { name: /Workspace/ });
 }
 
 /** Confirm one fixture user explicitly; production identities never enter these tests. */
 async function confirmDisable() {
-  await userEvent.type(
-    await screen.findByLabelText('User ID'),
-    'usr_00000000-0000-7696-8ea8-dab52c9a8217'
-  );
-  await userEvent.type(
-    screen.getByLabelText('Confirm user ID'),
-    'usr_00000000-0000-7696-8ea8-dab52c9a8217'
-  );
+  await userEvent.type(await screen.findByLabelText('Exact display name'), 'Robin');
+  await userEvent.click(screen.getByRole('button', { name: 'Find account' }));
+  await screen.findByText(/Verified account/);
+  await userEvent.type(screen.getByLabelText('Confirm display name'), 'Robin');
   await userEvent.click(screen.getByRole('button', { name: 'Disable user' }));
 }
 
@@ -189,18 +192,17 @@ describe('Web admin recovery and user disable', () => {
   it('starts disable dry, requires matching confirmation, and projects only lifecycle fields', async () => {
     const client = makeClient();
     const { container, queryClient } = renderScreen(client, 'disable-user');
-    const input = await screen.findByLabelText('User ID');
+    const input = await screen.findByLabelText('Exact display name');
     expect(input).toHaveValue('');
     expect(screen.getByRole('button', { name: 'Disable user' })).toBeDisabled();
-    await userEvent.type(input, 'usr_00000000-0000-7696-8ea8-dab52c9a8217');
+    await userEvent.type(input, 'Robin');
+    await userEvent.click(screen.getByRole('button', { name: 'Find account' }));
+    await screen.findByText(/Verified account/);
     expect(screen.getByRole('button', { name: 'Disable user' })).toBeDisabled();
-    await userEvent.type(screen.getByLabelText('Confirm user ID'), 'wrong');
+    await userEvent.type(screen.getByLabelText('Confirm display name'), 'wrong');
     expect(screen.getByRole('button', { name: 'Disable user' })).toBeDisabled();
-    await userEvent.clear(screen.getByLabelText('Confirm user ID'));
-    await userEvent.type(
-      screen.getByLabelText('Confirm user ID'),
-      'usr_00000000-0000-7696-8ea8-dab52c9a8217'
-    );
+    await userEvent.clear(screen.getByLabelText('Confirm display name'));
+    await userEvent.type(screen.getByLabelText('Confirm display name'), 'Robin');
     expect(client.operations['user.disable']).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: 'Disable user' }));
     await screen.findByText('disabled');
@@ -210,9 +212,10 @@ describe('Web admin recovery and user disable', () => {
         requestId: expect.any(String),
       },
     });
+    expect(screen.getByText('Robin')).toBeVisible();
     for (const value of [DISABLED.user.disabledAt])
       expect(screen.getByText(value)).toBeInTheDocument();
-    expect(screen.getByLabelText('Confirm user ID')).toHaveValue('');
+    expect(screen.getByLabelText('Confirm display name')).toHaveValue('');
     expect(container.innerHTML).not.toContain(POISON);
     expect(
       JSON.stringify(

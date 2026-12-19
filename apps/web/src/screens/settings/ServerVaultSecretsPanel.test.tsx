@@ -34,6 +34,9 @@ function setup() {
     material: CANARY,
   };
   const operations = {
+    'agent.list': vi
+      .fn()
+      .mockResolvedValue({ items: [{ id: 'agent_review', name: 'Reviewer', status: 'enabled' }] }),
     'vault.server-mcp-injection-plan-list': vi.fn().mockResolvedValue({ items: [] }),
     'vault.server-mcp-injection-receipt-list': vi.fn().mockResolvedValue({ items: [] }),
     'vault.server-use-list': vi.fn().mockResolvedValue({ vaultUseRecords: [] }),
@@ -70,6 +73,7 @@ it('creates Server material only through transient input and excludes it from ca
   await waitFor(() => expect(material).toBeEnabled());
   await userEvent.type(material, CANARY);
   await userEvent.click(screen.getByRole('button', { name: 'Add shared MCP secret' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() =>
     expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledWith(
       expect.objectContaining({ material: CANARY })
@@ -92,9 +96,11 @@ it('creates Server material only through transient input and excludes it from ca
 
 it('uses the existing Server grant narrowing command and requires explicit replacement binding', async () => {
   const { operations } = setup();
-  await screen.findByText(GRANT_ID);
-  await userEvent.type(screen.getByLabelText('Shared grant Agent'), 'agent_review');
-  await userEvent.click(screen.getByRole('button', { name: `Narrow shared grant ${GRANT_ID}` }));
+  await screen.findByRole('button', { name: 'Narrow grant' });
+  await userEvent.click(screen.getByRole('button', { name: /Shared grant Agent/ }));
+  await userEvent.click(await screen.findByRole('option', { name: 'Reviewer' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Narrow grant' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() =>
     expect(operations['vault.server-mcp-grant-narrow']).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -112,6 +118,7 @@ it('clears submitted material after an uncertain failure and refreshes without r
   operations['vault.server-mcp-secret-create'].mockRejectedValueOnce(new Error(CANARY));
   await userEvent.type(material, CANARY);
   await userEvent.click(screen.getByRole('button', { name: 'Add shared MCP secret' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() =>
     expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1)
   );
@@ -155,38 +162,40 @@ it('clears transient material and removes mutation controls after current author
   expect(operations['vault.server-mcp-secret-create']).not.toHaveBeenCalled();
 });
 
-it.each([`Create shared gateway grant ${REFERENCE_ID}`, `Narrow shared grant ${GRANT_ID}`])(
+it.each(['Create grant', 'Narrow grant'])(
   'rejects secret-shaped restrictions before %s enters mutation retention',
   async (name) => {
     const { operations, cache } = setup();
-    await screen.findByText(GRANT_ID);
+    await screen.findByRole('button', { name: 'Narrow grant' });
     const canary = 'ghp_FAKE_2b92';
-    await userEvent.type(screen.getByLabelText('Shared grant Agent'), canary);
+    await userEvent.type(screen.getByLabelText('Shared grant expiry (UTC)'), canary);
     await userEvent.click(screen.getByRole('button', { name }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     expect(await screen.findByRole('status')).toHaveTextContent(
       'Grant restriction fields are invalid.'
     );
     expect(operations['vault.server-mcp-grant-create']).not.toHaveBeenCalled();
     expect(operations['vault.server-mcp-grant-narrow']).not.toHaveBeenCalled();
     expect(cache.getMutationCache().getAll()).toHaveLength(0);
-    expect(screen.getByLabelText('Shared grant Agent')).toHaveValue('');
+    expect(screen.getByLabelText('Shared grant expiry (UTC)')).toHaveValue('');
     expect(document.body.textContent).not.toContain(canary);
   }
 );
 
 it('does not expose AgentSession input and sends no session value on grant create or narrow', async () => {
   const { operations } = setup();
-  await screen.findByText(GRANT_ID);
+  await screen.findByRole('button', { name: 'Narrow grant' });
   expect(screen.queryByLabelText('Shared grant AgentSession')).not.toBeInTheDocument();
-  await userEvent.type(screen.getByLabelText('Shared grant Agent'), 'agent_review');
-  await userEvent.click(
-    screen.getByRole('button', { name: `Create shared gateway grant ${REFERENCE_ID}` })
-  );
+  await userEvent.click(screen.getByRole('button', { name: /Shared grant Agent/ }));
+  await userEvent.click(await screen.findByRole('option', { name: 'Reviewer' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(operations['vault.server-mcp-grant-create']).toHaveBeenCalled());
   expect(operations['vault.server-mcp-grant-create'].mock.calls[0][0]).not.toHaveProperty(
     'targetLaunchId'
   );
-  await userEvent.click(screen.getByRole('button', { name: `Narrow shared grant ${GRANT_ID}` }));
+  await userEvent.click(screen.getByRole('button', { name: 'Narrow grant' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(operations['vault.server-mcp-grant-narrow']).toHaveBeenCalled());
   expect(
     operations['vault.server-mcp-grant-narrow'].mock.calls[0][0].constraints

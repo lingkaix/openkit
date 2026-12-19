@@ -328,6 +328,7 @@ it('blocks Vault lock during a pending shared-MCP material write', async () => {
   await waitFor(() => expect(material).toBeEnabled());
   await userEvent.type(material, POISON);
   await userEvent.click(screen.getByRole('button', { name: 'Add shared MCP secret' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() =>
     expect(client.operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1)
   );

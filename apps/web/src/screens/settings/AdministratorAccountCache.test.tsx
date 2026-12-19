@@ -49,6 +49,7 @@ function accountHarness(
   });
   const client = {
     auth: { email: auth },
+    core: { meta: async () => ({}) },
     operations: { 'workspace.list': admission, ...operations },
   } as unknown as CoreClient;
   const hooks = renderHook(
@@ -78,13 +79,15 @@ function accountHarness(
 function adminRows(ownerUserId: string, tokenIds: string[]) {
   return {
     defaultTokenId: tokenIds[0],
-    items: tokenIds.map((tokenId) => ({
+    items: tokenIds.map((tokenId, index) => ({
       tokenId,
       ownerUserId,
       scope: 'server-admin' as const,
       workspaceIds: [],
       status: 'active' as const,
-      issuedAt: '2026-08-30T00:00:00.000Z',
+      issuedAt: new Date(
+        Date.UTC(2026, 7, ownerUserId === 'current-user' ? 31 : 28 + index)
+      ).toISOString(),
       expiresAt: '2027-08-30T00:00:00.000Z',
       revokedAt: null,
       predecessorTokenId: null,
@@ -116,9 +119,15 @@ describe('administrator read cache at account transitions', () => {
           </CoreClientProvider>
         </QueryClientProvider>
       );
+    const issuedLabel = (at: string) =>
+      'Issued ' +
+      new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
+    const previousDefault = issuedLabel(oldRows.items[0]!.issuedAt);
+    const previousSelection = issuedLabel(oldRows.items[1]!.issuedAt);
+    const currentDefault = issuedLabel(currentRows.items[0]!.issuedAt);
     const previousView = mountSettings();
-    await screen.findByText('previous-selection');
-    await userEvent.click(screen.getByRole('radio', { name: 'previous-selection (active)' }));
+    await screen.findByText(previousSelection);
+    await userEvent.click(screen.getByRole('button', { name: 'Use as default' }));
     await waitFor(() => expect(select).toHaveBeenCalledTimes(1));
     const mutation = queryClient
       .getMutationCache()
@@ -132,7 +141,7 @@ describe('administrator read cache at account transitions', () => {
     expect(queryClient.getMutationCache().getAll()).toContain(mutation);
     expect(mutation?.state).toBe(pendingState);
     mountSettings();
-    await screen.findByText('current-default');
+    await screen.findByText(currentDefault);
     expect(queryClient.getQueryData(ADMIN_KEY)).toEqual(currentRows);
 
     await act(async () => {
@@ -142,9 +151,9 @@ describe('administrator read cache at account transitions', () => {
     await waitFor(() => expect(mutation?.state.status).toBe('success'));
     expect(queryClient.getMutationCache().getAll()).toContain(mutation);
     expect(queryClient.getQueryData(ADMIN_KEY)).toEqual(currentRows);
-    expect(screen.getByText('current-default')).toBeInTheDocument();
-    expect(screen.queryByText('previous-default')).not.toBeInTheDocument();
-    expect(screen.queryByText('previous-selection')).not.toBeInTheDocument();
+    expect(screen.getByText(currentDefault)).toBeInTheDocument();
+    expect(screen.queryByText(previousDefault)).not.toBeInTheDocument();
+    expect(screen.queryByText(previousSelection)).not.toBeInTheDocument();
   });
 
   describe.each([

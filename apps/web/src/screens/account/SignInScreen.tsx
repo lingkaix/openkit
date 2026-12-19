@@ -519,6 +519,11 @@ export function AccountScreen({
           <MembersScreen />
         </AccountSection>
         <AccountSection title="Vault" summary={workspace?.name} {...disclosure('vault')}>
+          {credentials?.canManageServerCredentials ? (
+            <Button variant="secondary" onPress={() => setSection('vault-admin')}>
+              Manage credentials and grants
+            </Button>
+          ) : null}
           {vault}
         </AccountSection>
       </div>

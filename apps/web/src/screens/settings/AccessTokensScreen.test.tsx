@@ -4,6 +4,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { accountAdmissionKey } from '../account/session';
 import { AccessTokensScreen } from './AccessTokensScreen';
 
 const TIMESTAMP = '2026-08-30T00:00:00.000Z';
@@ -44,7 +45,12 @@ const NANOHOST_TOKEN = {
 
 function makeClient(app: Partial<CoreClient['operations']> = {}): CoreClient {
   return {
+    core: { meta: async () => ({}) },
     operations: {
+      'caller.read': async () => ({ userId: RECORD.ownerUserId, credential: { kind: 'local' } }),
+      'user.lookup': vi
+        .fn()
+        .mockResolvedValue({ displayName: 'Robin', userId: RECORD.ownerUserId, status: 'active' }),
       'credential.list': vi.fn().mockResolvedValue({
         canManageServerCredentials: true,
         items: [{ kind: 'access-token', id: RECORD.tokenId, record: RECORD, integrationId: null }],
@@ -63,6 +69,7 @@ function makeClient(app: Partial<CoreClient['operations']> = {}): CoreClient {
 
 function renderScreen(client: CoreClient) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(accountAdmissionKey, { items: [] });
   const rendered = render(
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
@@ -79,9 +86,17 @@ describe('Access tokens administration', () => {
     const client = makeClient();
     const { queryClient } = renderScreen(client);
 
-    await user.click(await screen.findByRole('button', { name: 'Records' }));
-    expect(screen.getByText('tok_00000000-0000-71d2-a336-a862021357ff')).toBeInTheDocument();
-
+    expect(
+      await screen.findByRole('heading', { name: /Client .*Server administration/ })
+    ).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    await user.click(screen.getByRole('switch', { name: 'Choose another owner' }));
+    await user.type(screen.getByLabelText('Exact display name'), 'Robin');
+    await user.click(screen.getByRole('button', { name: 'Find account' }));
+    await screen.findByText(/Verified account/);
+    await user.click(screen.getByRole('radio', { name: 'Server administrator' }));
+    await user.click(screen.getByRole('button', { name: 'Review access' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm creation' }));
     await waitFor(() =>
       expect(client.operations['token.create']).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -90,6 +105,7 @@ describe('Access tokens administration', () => {
         })
       )
     );
+    await user.click(await screen.findByRole('switch', { name: 'Reveal token' }));
     expect(await screen.findByLabelText('Issued token')).toHaveValue(RAW_TOKEN);
     expect(
       JSON.stringify(
@@ -100,7 +116,7 @@ describe('Access tokens administration', () => {
       )
     ).not.toContain(RAW_TOKEN);
 
-    await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+    await user.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByLabelText('Issued token')).not.toBeInTheDocument();
     await waitFor(() =>
       expect(
@@ -117,11 +133,12 @@ describe('Access tokens administration', () => {
   it('revokes and rotates listed tokens', async () => {
     const user = userEvent.setup();
     const client = makeClient();
-    const { queryClient } = renderScreen(client);
-
-    await user.click(await screen.findByRole('button', { name: 'Records' }));
-    expect(screen.getByText('tok_00000000-0000-71d2-a336-a862021357ff')).toBeInTheDocument();
+    const original = renderScreen(client);
+    expect(
+      await screen.findByRole('heading', { name: /Client .*Server administration/ })
+    ).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Revoke' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm revocation' }));
     await waitFor(() =>
       expect(client.operations['credential.revoke']).toHaveBeenCalledWith({
         kind: 'access-token',
@@ -129,15 +146,22 @@ describe('Access tokens administration', () => {
       })
     );
 
-    await user.click(screen.getByRole('button', { name: 'Rotate' }));
+    await screen.findByText('Token revoked.');
+    original.unmount();
+    const current = makeClient();
+    const { queryClient } = renderScreen(current);
+    await user.click(await screen.findByRole('button', { name: 'Rotate' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm rotation' }));
     await waitFor(() =>
-      expect(client.operations['token.rotate']).toHaveBeenCalledWith({
+      expect(current.operations['token.rotate']).toHaveBeenCalledWith({
+        graceSeconds: 0,
         tokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
       })
     );
+    await user.click(await screen.findByRole('switch', { name: 'Reveal token' }));
     expect(await screen.findByLabelText('Issued token')).toHaveValue(RAW_TOKEN);
 
-    await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+    await user.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByLabelText('Issued token')).not.toBeInTheDocument();
     await waitFor(() =>
       expect(
@@ -159,7 +183,7 @@ describe('Access tokens administration', () => {
     renderScreen(makeClient({ 'credential.list': listOpenKitAccessTokens }));
 
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Issue token' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Server admin token')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(listOpenKitAccessTokens).toHaveBeenCalledTimes(2));
@@ -188,7 +212,7 @@ describe('Access tokens administration', () => {
     await user.click(await screen.findByRole('button', { name: 'Records' }));
     expect(screen.getByText('Discord pairing')).toBeInTheDocument();
     expect(screen.getByText('Worker run')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Issue token' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'End run' }));
     await waitFor(() =>
       expect(client.operations['credential.revoke']).toHaveBeenCalledWith({

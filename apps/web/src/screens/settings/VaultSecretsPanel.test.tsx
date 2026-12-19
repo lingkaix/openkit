@@ -34,6 +34,12 @@ const grant = {
 /** Render the production secret form with observable network and cache boundaries. */
 function setup() {
   const operations = {
+    'workspace.resources': vi.fn().mockResolvedValue({
+      agents: [
+        { id: 'agent_review', name: 'Reviewer', status: 'enabled' },
+        { id: 'agent_selected', name: 'Selected reviewer', status: 'enabled' },
+      ],
+    }),
     'vault.reference-list': vi.fn().mockResolvedValue({ items: [reference] }),
     'vault.grant-list': vi.fn().mockResolvedValue({
       items: [grant],
@@ -50,7 +56,9 @@ function setup() {
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
     <QueryClientProvider client={cache}>
-      <CoreClientProvider client={{ operations } as unknown as CoreClient}>
+      <CoreClientProvider
+        client={{ core: { meta: async () => ({}) }, operations } as unknown as CoreClient}
+      >
         <VaultSecretsPanel workspaceId="ws_00000000-0000-7000-8000-000000000001" />
       </CoreClientProvider>
     </QueryClientProvider>
@@ -79,15 +87,17 @@ function cacheBytes(cache: QueryClient) {
 describe('Vault secret administration', () => {
   it('issues exact entered restrictions instead of first creating a broad grant', async () => {
     const { operations } = setup();
-    const agent = await screen.findByLabelText('Grant target Agent');
+    const agent = await screen.findByRole('button', { name: /Grant target Agent/ });
     await waitFor(() => expect(agent).toBeEnabled());
-    await userEvent.type(agent, 'agent_selected');
+    await userEvent.click(agent);
+    await userEvent.click(await screen.findByRole('option', { name: 'Selected reviewer' }));
     await userEvent.type(screen.getByLabelText('Grant expiry (UTC)'), '2098-01-01T00:00:00.000Z');
     await userEvent.click(
       screen.getByRole('button', {
-        name: 'Create gateway grant for vault_00000000-0000-7665-b682-3d8ade3ac72a',
+        name: 'Create grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.grant-create']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -107,22 +117,23 @@ describe('Vault secret administration', () => {
     await userEvent.type(expiry, '2098-01-01T00:00:00.000Z');
     await userEvent.click(
       screen.getByRole('button', {
-        name: 'Narrow grant grant_00000000-0000-7304-a220-7c8803035355',
+        name: 'Narrow grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await screen.findByText(/Vault request failed/);
     expect(cacheBytes(cache)).not.toContain(SECRET);
     expect(document.body.textContent).not.toContain(SECRET);
     expect(
       screen.getByRole('button', {
-        name: 'Narrow grant grant_00000000-0000-7304-a220-7c8803035355',
+        name: 'Narrow grant',
       })
     ).toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
     await waitFor(() =>
       expect(
         screen.getByRole('button', {
-          name: 'Narrow grant grant_00000000-0000-7304-a220-7c8803035355',
+          name: 'Narrow grant',
         })
       ).toBeEnabled()
     );
@@ -131,17 +142,20 @@ describe('Vault secret administration', () => {
   });
   it('shows retained constraints and narrows only through an explicit replacement action', async () => {
     const { operations } = setup();
-    expect(await screen.findByText('Agent: agent_review')).toBeInTheDocument();
-    expect(screen.getByText('Session constraint: None')).toBeInTheDocument();
-    expect(screen.getByText('Visibility: gateway-only')).toBeInTheDocument();
-    expect(screen.getByText('Lifetime: workspace')).toBeInTheDocument();
-    expect(screen.getByText('Expiry: 2099-01-01T00:00:00.000Z')).toBeInTheDocument();
+    expect(await screen.findByText(/Reviewer · Any launch/)).toBeInTheDocument();
+    expect(screen.getByText(/Any launch/)).toBeInTheDocument();
+    expect(screen.getByText(/gateway-only/)).toBeInTheDocument();
+    expect(screen.getByText(/active · workspace/)).toBeInTheDocument();
+    expect(
+      screen.getByText((text) => text.includes(new Date(grant.expiresAt).toLocaleString()))
+    ).toBeInTheDocument();
     const narrow = screen.getByRole('button', {
-      name: 'Narrow grant grant_00000000-0000-7304-a220-7c8803035355',
+      name: 'Narrow grant',
     });
     expect(narrow).toBeDisabled();
     await userEvent.type(screen.getByLabelText('Grant expiry (UTC)'), '2098-01-01T00:00:00.000Z');
     await userEvent.click(narrow);
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.grant-narrow']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -152,7 +166,7 @@ describe('Vault secret administration', () => {
     expect(screen.getByLabelText('Grant expiry (UTC)')).toHaveValue('');
     expect(operations['vault.grant-create']).not.toHaveBeenCalled();
   });
-  it('requires an entered secret kind and points gateway grants at the current MCP binding', async () => {
+  it('requires an entered secret kind before creating a credential', async () => {
     const { operations } = setup();
     const kind = await screen.findByLabelText('Secret kind');
     await waitFor(() => expect(kind).toBeEnabled());
@@ -169,6 +183,7 @@ describe('Vault secret administration', () => {
     await userEvent.type(screen.getByLabelText('Secret kind'), 'github-token');
     await userEvent.type(field, SECRET);
     await userEvent.click(screen.getByRole('button', { name: 'Add secret' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.secret-create']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -184,11 +199,12 @@ describe('Vault secret administration', () => {
     const { operations, cache } = setup();
     await userEvent.click(
       await screen.findByRole('button', {
-        name: 'Rotate vault_00000000-0000-7665-b682-3d8ade3ac72a',
+        name: 'Rotate',
       })
     );
     await userEvent.type(screen.getByLabelText('Secret value'), SECRET);
     await userEvent.click(screen.getByRole('button', { name: 'Save replacement' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.secret-rotate']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -198,18 +214,18 @@ describe('Vault secret administration', () => {
     );
     await userEvent.click(
       await screen.findByRole('button', {
-        name: 'Create gateway grant for vault_00000000-0000-7665-b682-3d8ade3ac72a',
+        name: 'Create grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.grant-create']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
       })
     );
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Revoke vault_00000000-0000-7665-b682-3d8ade3ac72a' })
-    );
+    await userEvent.click(screen.getByRole('button', { name: 'Revoke credential' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.secret-revoke']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -218,9 +234,10 @@ describe('Vault secret administration', () => {
     );
     await userEvent.click(
       await screen.findByRole('button', {
-        name: 'Revoke grant grant_00000000-0000-7304-a220-7c8803035355',
+        name: 'Revoke grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(operations['vault.grant-revoke']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -237,6 +254,7 @@ describe('Vault secret administration', () => {
     await userEvent.type(screen.getByLabelText('Secret kind'), 'github-token');
     await userEvent.type(field, SECRET);
     await userEvent.click(screen.getByRole('button', { name: 'Add secret' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await screen.findByText(/Vault request failed/);
     expect(cacheBytes(cache)).not.toContain(SECRET);
     expect(screen.getByLabelText('Secret value')).toHaveValue('');
@@ -245,22 +263,25 @@ describe('Vault secret administration', () => {
   });
   it('does not expose AgentSession input and sends no session value on grant create or narrow', async () => {
     const { operations } = setup();
-    await screen.findByText('Agent: agent_review');
+    await screen.findByText(/Reviewer · Any launch/);
     expect(screen.queryByLabelText('Grant target AgentSession')).not.toBeInTheDocument();
-    await userEvent.type(screen.getByLabelText('Grant target Agent'), 'agent_selected');
+    await userEvent.click(screen.getByRole('button', { name: /Grant target Agent/ }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Selected reviewer' }));
     await userEvent.click(
       screen.getByRole('button', {
-        name: 'Create gateway grant for vault_00000000-0000-7665-b682-3d8ade3ac72a',
+        name: 'Create grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() => expect(operations['vault.grant-create']).toHaveBeenCalled());
     expect(operations['vault.grant-create'].mock.calls[0][0]).not.toHaveProperty('targetLaunchId');
     await userEvent.type(screen.getByLabelText('Grant expiry (UTC)'), '2098-01-01T00:00:00.000Z');
     await userEvent.click(
       screen.getByRole('button', {
-        name: 'Narrow grant grant_00000000-0000-7304-a220-7c8803035355',
+        name: 'Narrow grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() => expect(operations['vault.grant-narrow']).toHaveBeenCalled());
     expect(operations['vault.grant-narrow'].mock.calls[0][0].constraints).not.toHaveProperty(
       'targetLaunchId'
@@ -269,8 +290,8 @@ describe('Vault secret administration', () => {
 });
 
 it.each([
-  ['create', 'Grant target Agent', 'targetAgentId'],
-  ['narrow', 'Grant target Agent', 'targetAgentId'],
+  ['create', 'Grant expiry (UTC)', 'targetAgentId'],
+  ['narrow', 'Grant expiry (UTC)', 'targetAgentId'],
 ] as const)(
   'rejects a pasted credential in %s %s before transport or mutation retention',
   async (action, label, field) => {
@@ -307,12 +328,10 @@ it.each([
     await userEvent.type(input, SECRET);
     await userEvent.click(
       screen.getByRole('button', {
-        name:
-          action === 'create'
-            ? `Create gateway grant for ${reference.referenceId}`
-            : `Narrow grant ${grant.grantId}`,
+        name: action === 'create' ? 'Create grant' : 'Narrow grant',
       })
     );
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     expect(await screen.findByRole('status')).toHaveTextContent(
       'Grant restriction fields are invalid. Enter exact supported bounds only.'
     );
@@ -321,7 +340,7 @@ it.each([
     expect(operations['vault.grant-narrow']).not.toHaveBeenCalled();
     expect(cache.getMutationCache().getAll()).toHaveLength(0);
     expect(cacheBytes(cache)).not.toContain(SECRET);
-    expect(screen.getByLabelText('Grant target Agent')).toHaveValue('');
+    expect(screen.getByLabelText('Grant expiry (UTC)')).toHaveValue('');
     expect(screen.getByLabelText('Secret value')).toHaveValue('');
     expect(document.body.textContent).not.toContain(SECRET);
   }

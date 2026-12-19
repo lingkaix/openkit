@@ -118,7 +118,11 @@ export function VaultScreen() {
         actions={disconnected ? <StatusLight tone="notice">Status may be stale</StatusLight> : null}
       />
 
-      <VaultGrantRequestsPanel key={workspaceId} workspaceId={workspaceId} />
+      <VaultGrantRequestsPanel
+        key={workspaceId}
+        workspaceId={workspaceId}
+        references={vault.isSuccess && !vault.isFetching ? vault.data.references : []}
+      />
       {vault.isError ? (
         <InlineAlert message="Couldn't load Vault records." onRetry={() => void vault.refetch()} />
       ) : vault.data ? (

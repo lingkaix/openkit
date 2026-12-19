@@ -16,26 +16,49 @@ import {
   Skeleton,
   TextField,
 } from '../../primitives';
+import { availableApprovalEffect } from '../chat/approval-effect';
+import { useDecisionItem, usePendingRequestDecision, useThreadDashboard } from '../chat/data';
+import { ApprovalActions } from '../chat/timeline/decision-sheet';
+import { useHumanAttention, workspaceKeys } from '../workspace/data';
+import type { VaultReferenceRow } from './data';
+import { redactSecretShapedText } from './secret-safe';
+import {
+  namedChoices,
+  referenceChoices,
+  useVaultAgents,
+  VaultAction,
+  VaultAgent,
+} from './vault-choices';
 
 /** Keep only fixed safe error text while preserving the status for access-denied presentation. */
 function safeFailure(error: unknown): ApiCallError {
   return new ApiCallError(
     error instanceof ApiCallError ? error.status : 0,
-    'Credential request failed. Refresh requests and grant inventory before another action.'
+    'Couldn’t verify the credential request.'
   );
 }
 
 /** Request and review supported grant intent while keeping approval, issue and actual use visibly distinct. */
-export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId: string }) {
+export function VaultGrantRequestsPanel({
+  workspaceId,
+  references = [],
+}: {
+  readonly workspaceId: string;
+  references?: readonly VaultReferenceRow[];
+}) {
+  const choices = referenceChoices(references);
+  const agents = useVaultAgents(workspaceId);
   const client = useCoreClient();
   const cache = useQueryClient();
   const { failed: disconnected } = useConnection();
   const [selectedThreadId, setSelectedThreadId] = useState('');
   const [referenceId, setReferenceId] = useState('');
-  const [scope, setScope] = useState<'workspace' | 'server'>('workspace');
-  const [visibility, setVisibility] = useState<'gateway-only' | 'runtime-env'>('gateway-only');
+
+  const [visibility, setVisibility] = useState<'gateway-only' | 'runtime-env' | 'runtime-file'>(
+    'gateway-only'
+  );
   const [agentId, setAgentId] = useState('');
-  const [sessionId, setSessionId] = useState('');
+
   const [capabilityId, setCapabilityId] = useState<'' | 'mcp.list-tools' | 'mcp.call-tool'>('');
   const [expiresAt, setExpiresAt] = useState('');
   const [reviewedId, setReviewedId] = useState<string | null>(null);
@@ -46,9 +69,11 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
       try {
         const result = await client.operations['thread.list']({ workspaceId });
         signal.throwIfAborted();
-        return result.items
-          .filter((row) => row.status !== 'archived')
-          .map(({ id, name }) => ({ id, label: name ?? id }));
+        return namedChoices(
+          result.items
+            .filter((row) => row.status !== 'archived')
+            .map(({ id, name }) => ({ id, label: name ?? '' }))
+        );
       } catch (error) {
         signal.throwIfAborted();
         throw safeFailure(error);
@@ -60,8 +85,9 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
   const threadsCurrent =
     threads.isFetchedAfterMount && threads.isSuccess && threads.fetchStatus === 'idle';
   const threadItems = threadsCurrent ? threads.data : [];
-  const threadId =
-    threadItems.find(({ id }) => id === selectedThreadId)?.id || threadItems[0]?.id || '';
+  const threadId = selectedThreadId
+    ? (threadItems.find(({ id }) => id === selectedThreadId)?.id ?? '')
+    : (threadItems[0]?.id ?? '');
   const requestsKey = ['settings', 'vault-grant-requests', workspaceId, threadId];
   const requests = useQuery({
     queryKey: requestsKey,
@@ -87,14 +113,25 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
     requests.isFetchedAfterMount &&
     requests.isSuccess &&
     requests.fetchStatus === 'idle';
-  const requestItems = requestsCurrent ? requests.data.items : [];
+  const requestItems = requestsCurrent
+    ? requests.data.items.filter(
+        (row) => row.workspaceId === workspaceId && row.threadId === threadId
+      )
+    : [];
+  const chosen = choices.find((item) => item.id === referenceId);
+  const agent = agents.choices.find((item) => item.id === agentId);
+  const supportsEnv = references.some(
+    (item) => item.referenceId === referenceId && item.secretKind === 'github-token'
+  );
+  const permittedTerms =
+    !!chosen && (!agentId || !!agent) && (visibility !== 'runtime-env' || supportsEnv);
   const action = useMutation({
     mutationKey: ['vault-grant-request-action', workspaceId, threadId],
     retry: false,
     mutationFn: async (
       input:
         | { kind: 'request'; terms: VaultGrantRequestTerms }
-        | { kind: 'approve' | 'deny' | 'withdraw' | 'issue'; record: VaultGrantRequestView }
+        | { kind: 'issue'; record: VaultGrantRequestView }
     ) => {
       try {
         if (input.kind === 'request')
@@ -104,27 +141,11 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
             requestId: crypto.randomUUID(),
             terms: input.terms,
           });
-        else if (input.kind === 'withdraw')
-          await client.operations['pending-request.withdraw']({
-            workspaceId,
-            threadId,
-            pendingRequestId: input.record.approvalRequestId,
-            requestId: crypto.randomUUID(),
-          });
-        else if (input.kind === 'issue')
+        else
           await client.operations['vault.grant-issue']({
             workspaceId,
             threadId,
             approvalRequestId: input.record.approvalRequestId,
-          });
-        else
-          await client.operations['approval.respond']({
-            workspaceId,
-            threadId,
-            turnId: input.record.raisingTurnId,
-            approvalRequestId: input.record.approvalRequestId,
-            decision: input.kind === 'approve' ? 'granted' : 'denied',
-            requestId: crypto.randomUUID(),
           });
       } catch (error) {
         throw safeFailure(error);
@@ -141,15 +162,14 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
       setReviewedId(null);
       setNotice(
         input.kind === 'issue'
-          ? 'Grant issue completed. Inspect the actual grant and bind its ID explicitly before use.'
-          : input.kind === 'approve'
-            ? 'Request approved. A currently authorized administrator must issue the grant separately.'
-            : 'Credential request updated.'
+          ? 'Grant issue completed. Inspect the actual grant before use.'
+          : 'Credential request updated.'
       );
       await requests.refetch();
       if (cache.getQueryCache().find({ queryKey: requestsKey, exact: true }) !== sourceQuery)
         return;
       await Promise.all([
+        cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) }),
         cache.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] }),
         cache.invalidateQueries({ queryKey: ['settings', 'vault-secrets', workspaceId] }),
       ]);
@@ -171,24 +191,22 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
   }
   /** Validate before mutation retention; rejected input never enters a request or server-state cache. */
   function requestGrant() {
+    if (disabled || !permittedTerms) return;
     const parsed = VaultGrantRequestTermsSchema.safeParse({
       referenceId: referenceId.trim(),
-      ownerScope: scope,
-      lifetime: scope,
+      ownerScope: 'workspace',
+      lifetime: 'workspace',
       injectionPath: visibility,
       ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
-      ...(sessionId.trim() ? { targetLaunchId: sessionId.trim() } : {}),
       ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
       ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
     });
     if (!parsed.success) {
       setReferenceId('');
       setAgentId('');
-      setSessionId('');
+
       setExpiresAt('');
-      setNotice(
-        'Credential request fields are invalid. Enter reference IDs and supported bounds only.'
-      );
+      setNotice('Credential request fields are invalid. Check your selection and expiry.');
       return;
     }
     setNotice(null);
@@ -199,14 +217,21 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
       <h2 className="text-lg font-heading text-fg">Credential-use requests</h2>
       <p className="text-sm text-fg-muted">
         Request exact credential-use bounds. Approval, grant issue, secret delivery and completed
-        work are separate facts. Enter reference IDs only.
+        work are separate steps. Choose a credential by name and version.
       </p>
       {threads.isLoading ? <Skeleton lines={3} /> : null}
       {denied ? (
-        <p>Access denied. Current request or administrator authority is required.</p>
-      ) : null}
-      {threads.isError || requests.isError || action.isError ? (
-        <InlineAlert message="Credential request failed. Refresh requests and grant inventory before another action." />
+        <InlineAlert message="Access denied. Current request or administrator authority is required." />
+      ) : action.isError ? (
+        <InlineAlert
+          message={
+            action.variables.kind === 'issue'
+              ? 'Couldn’t confirm whether the grant was issued. Refresh requests and check the grant inventory before another action.'
+              : 'Couldn’t confirm whether the request was submitted. Refresh requests before another action.'
+          }
+        />
+      ) : threads.isError || requests.isError ? (
+        <InlineAlert message="Couldn’t load credential requests. Refresh to try again." />
       ) : null}
       {disconnected ? (
         <p>Connection unavailable. Requests may be stale; actions are disabled.</p>
@@ -235,12 +260,292 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
               hint="Create a conversation Thread, then refresh to request credential use."
             />
           ) : null}
+          <Picker
+            label="Requested credential"
+            items={choices}
+            selectedKey={chosen?.id ?? null}
+            isDisabled={disabled || !choices.length}
+            onSelectionChange={(key) => {
+              setReferenceId(String(key));
+              setVisibility('gateway-only');
+            }}
+          />
+          {!choices.length ? (
+            <p>No active credentials with distinct names are available for this Workspace.</p>
+          ) : null}
+          <Picker
+            label="Requested visibility"
+            selectedKey={visibility}
+            items={[
+              { id: 'gateway-only', label: 'Gateway only' },
+              { id: 'runtime-file', label: 'Worker file' },
+              ...(supportsEnv ? [{ id: 'runtime-env', label: 'Sandbox (GitHub token only)' }] : []),
+            ]}
+            isDisabled={disabled}
+            onSelectionChange={(key) => {
+              setVisibility(key === 'runtime-env' || key === 'runtime-file' ? key : 'gateway-only');
+              if (key !== 'gateway-only') setCapabilityId('');
+            }}
+          />
+          {visibility !== 'gateway-only' ? (
+            <p>
+              Worker processes can read this material. Existing runtime revocation may require
+              stopping or recycling the environment.
+            </p>
+          ) : null}
+          <VaultAgent
+            label="Requested Agent"
+            agents={agents}
+            value={agentId}
+            onChange={setAgentId}
+            disabled={disabled}
+          />
+          <Picker
+            label="Requested capability"
+            selectedKey={capabilityId || 'unrestricted'}
+            items={[
+              { id: 'unrestricted', label: 'No capability restriction' },
+              { id: 'mcp.list-tools', label: 'MCP tool discovery' },
+              { id: 'mcp.call-tool', label: 'MCP tool call' },
+            ]}
+            isDisabled={disabled || visibility !== 'gateway-only'}
+            onSelectionChange={(key) =>
+              setCapabilityId(key === 'mcp.list-tools' || key === 'mcp.call-tool' ? key : '')
+            }
+          />
+          <TextField
+            label="Requested expiry (UTC)"
+            value={expiresAt}
+            onChange={setExpiresAt}
+            isDisabled={disabled}
+          />
+          <VaultAction
+            key={JSON.stringify([threadId, referenceId, chosen?.label, agent?.label, agentId])}
+            label="Request credential-use grant"
+            disabled={disabled || !permittedTerms}
+            onConfirm={requestGrant}
+          >
+            <p>
+              {threadItems.find((t) => t.id === threadId)?.label} · {chosen?.label}
+            </p>
+            <p>
+              Workspace · {visibility} · {agent?.label || 'Any agent'} · Any launch ·{' '}
+              {capabilityId || 'Any capability'} ·{' '}
+              {redactSecretShapedText(expiresAt) || 'No expiry'}
+            </p>
+            <p>This submits a request for approval. No grant is issued yet.</p>
+          </VaultAction>
           {requests.isLoading ? <Skeleton lines={3} /> : null}
           {requestsCurrent && requestItems.length === 0 ? (
             <p>No credential-use requests on this Thread.</p>
           ) : null}
+          {requestItems.map((record) => {
+            const title = choices.find((choice) => choice.id === record.terms.referenceId)?.label;
+            const recipient = record.terms.targetAgentId
+              ? agents.choices.find((choice) => choice.id === record.terms.targetAgentId)?.label
+              : 'Any agent';
+            const known =
+              !!title &&
+              !!recipient &&
+              !record.terms.targetLaunchId &&
+              !record.terms.mcpSource &&
+              ['gateway-only', 'runtime-env', 'runtime-file'].includes(
+                record.terms.injectionPath
+              ) &&
+              record.terms.ownerScope === 'workspace';
+            const awaiting =
+              record.resolution === 'granted' &&
+              record.claim === 'unclaimed' &&
+              !record.disposition &&
+              !record.grantId;
+            const exact = availableApprovalEffect(record.effect).effect;
+            const terms = (
+              <>
+                <p>
+                  {title || 'Credential name unavailable'} · {record.terms.ownerScope} ·{' '}
+                  {record.terms.lifetime} · {record.terms.injectionPath}
+                </p>
+                <p>
+                  {recipient || 'Agent unavailable'} ·{' '}
+                  {record.terms.targetLaunchId ? 'Restricted launch' : 'Any launch'} ·{' '}
+                  {record.terms.targetCapabilityId || 'Any capability'} ·{' '}
+                  {record.terms.expiresAt ?? 'No expiry'}
+                </p>
+              </>
+            );
+            return (
+              <div
+                key={JSON.stringify([
+                  record.approvalRequestId,
+                  record.terms,
+                  record.state,
+                  record.effect,
+                  record.canIssue,
+                ])}
+                className="flex min-w-0 flex-col gap-2 border-t border-separator pt-3 [overflow-wrap:anywhere]"
+              >
+                <h3 className="font-bold text-fg">
+                  Requested {new Date(record.createdAt).toLocaleString()}
+                </h3>
+                {terms}
+                <p>
+                  {awaiting
+                    ? 'Approved, awaiting issue'
+                    : (record.resolution ?? record.ending ?? record.state)}
+                </p>
+                <p>
+                  Grant {record.grantId ? 'issued' : 'not confirmed'} ·{' '}
+                  {record.disposition ?? record.claim} · delivery {record.delivery}
+                </p>
+                {!known ? (
+                  <p>
+                    The exact target cannot be identified here. Check the request in its
+                    conversation.
+                  </p>
+                ) : null}
+                {record.state === 'pending' ? (
+                  <>
+                    <Button
+                      variant="secondary"
+                      onPress={() =>
+                        setReviewedId(
+                          reviewedId === record.approvalRequestId ? null : record.approvalRequestId
+                        )
+                      }
+                    >
+                      {reviewedId === record.approvalRequestId
+                        ? 'Close review'
+                        : 'Review exact effect'}
+                    </Button>
+                    {reviewedId === record.approvalRequestId ? (
+                      <GrantReview record={record} disabled={disabled} known={known} />
+                    ) : null}
+                  </>
+                ) : null}
+                {awaiting && record.canIssue ? (
+                  <VaultAction
+                    label="Issue approved grant"
+                    disabled={!known || disabled || !exact}
+                    onConfirm={() => action.mutate({ kind: 'issue', record })}
+                  >
+                    {terms}
+                    <p>Issue only the approved terms. Delivery is separate.</p>
+                    <p className="whitespace-pre-wrap break-all">{exact?.text}</p>
+                  </VaultAction>
+                ) : null}
+                {record.disposition === 'outcome-unknown' ||
+                record.claim === 'claimed' ||
+                record.delivery === 'delivery-unknown' ? (
+                  <p>
+                    Outcome unknown. Inspect request, grant inventory and Audit. Do not repeat the
+                    effect.
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
         </>
       ) : null}
     </Card>
+  );
+}
+
+/** A grant approval uses the same verified request, command identity and controls as its Thread. */
+function GrantReview({
+  record,
+  disabled,
+  known,
+}: {
+  record: VaultGrantRequestView;
+  disabled: boolean;
+  known: boolean;
+}) {
+  const { workspaceId, threadId, approvalRequestId, raisingTurnId } = record;
+  const attention = useHumanAttention(workspaceId);
+  const row = attention.isSuccess
+    ? attention.data.find(
+        (candidate) =>
+          candidate.source.type === 'approval' &&
+          candidate.source.approvalRequestId === approvalRequestId &&
+          candidate.source.threadId === threadId &&
+          candidate.source.turnId === raisingTurnId
+      )
+    : undefined;
+  const dashboard = useThreadDashboard(workspaceId, threadId, true, true);
+  const selected = useDecisionItem(workspaceId, threadId, row, null, !!row);
+  const { controls } = usePendingRequestDecision(workspaceId, threadId, {
+    dashboard: dashboard.data,
+    statusFailed: dashboard.isError,
+    holdReason:
+      disabled ||
+      dashboard.isError ||
+      attention.isError ||
+      (!dashboard.isFetchedAfterMount && dashboard.isFetching) ||
+      (!attention.isFetchedAfterMount && attention.isFetching)
+        ? 'Check the current request before continuing.'
+        : undefined,
+  });
+  const control =
+    row && selected.item?.type === 'approval-request' ? controls(selected.item, row) : undefined;
+  const effect = availableApprovalEffect(record.effect).effect;
+  const verified =
+    !!effect &&
+    record.effect.status === 'available' &&
+    control?.effect?.status === 'available' &&
+    control.effect.detail === record.effect.detail &&
+    control.effect.summary === record.effect.summary;
+  const canApprove = record.canApprove && known && verified;
+  function refresh() {
+    void attention.refetch();
+    void dashboard.refetch();
+    void selected.retry?.();
+  }
+  return (
+    <>
+      {effect ? (
+        <section aria-label="Complete exact effect">
+          <p className="whitespace-pre-wrap break-all">{effect.text}</p>
+        </section>
+      ) : (
+        <p>Exact effect unavailable. Approval is disabled.</p>
+      )}
+      {!record.canApprove ? (
+        <p>Current administrator authority is required to approve grant issue.</p>
+      ) : null}
+      {attention.isPending || selected.loading ? (
+        <Skeleton lines={3} />
+      ) : !control || control.unavailable ? (
+        <InlineAlert
+          message={control?.unavailable ?? 'Request status is unavailable.'}
+          onRetry={refresh}
+        />
+      ) : (
+        <ApprovalActions
+          sheet
+          key={effect?.text}
+          effectName={
+            record.effect.status === 'available' ? record.effect.summary : 'Credential access'
+          }
+          canApprove={canApprove}
+          pending={control.pending}
+          pendingDecision={control.action}
+          holdReason={control.hold}
+          onApprove={control.approve}
+          onDeny={control.deny}
+          onWithdraw={control.onWithdraw}
+        />
+      )}
+      {control?.failed ? (
+        <InlineAlert
+          message="Couldn’t confirm the decision. Check the request before trying again."
+          onRetry={refresh}
+        />
+      ) : null}
+      {control?.retry && (control.action !== 'granted' || canApprove) ? (
+        <Button variant="secondary" onPress={control.retry}>
+          Retry
+        </Button>
+      ) : null}
+    </>
   );
 }
