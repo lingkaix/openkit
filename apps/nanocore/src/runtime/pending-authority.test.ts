@@ -472,7 +472,7 @@ async function capturedFixture() {
         lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking',
         timeoutMs: 2000,
-        transport: { kind: 'stdio', command: process.execPath, args: [], environment: {} },
+        transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
       },
     ],
   };

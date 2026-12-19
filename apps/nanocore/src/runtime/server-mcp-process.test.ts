@@ -1,23 +1,20 @@
-// openkit-test-platform: posix
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { expect, it } from 'vitest';
 import {
   composeWorkspaceMcpCatalog,
   createMcpConfig,
-  loadResourceCatalog,
   updateMcpBinding,
 } from '../catalog/resource-catalog.js';
 import { openCoreDb } from '../storage/db.js';
-import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
 import { createDefaultWorkerMcpGateway } from './worker-mcp-gateway.js';
 
-it('partitions shared stdio sessions and mutable data by consuming Workspace and preserves local same-id sessions on shared cleanup', async () => {
+it('partitions shared HTTP sessions by consuming Workspace and preserves local same-id sessions on shared cleanup', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-shared-mcp-process-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
@@ -28,16 +25,9 @@ it('partitions shared stdio sessions and mutable data by consuming Workspace and
     await store.createWorkspace('Local collision'),
   ];
   const gateway = createDefaultWorkerMcpGateway(coreDb);
+  const upstream = await createMcpHttpStub();
   try {
-    const declaration = {
-      kind: 'stdio',
-      command: process.execPath,
-      args: [
-        fileURLToPath(new URL('../test-support/mcp-stdio-stub.mjs', import.meta.url)),
-        // biome-ignore lint/suspicious/noTemplateCurlyInString: The Gateway owns this literal placeholder.
-        '${PLUGIN_DATA}/calls.log',
-      ],
-    };
+    const declaration = { kind: 'http', endpoint: upstream.url };
     const created = createMcpConfig({
       dataRoot,
       owner: { kind: 'server' },
@@ -83,38 +73,27 @@ it('partitions shared stdio sessions and mutable data by consuming Workspace and
         serverId: 'echo',
       }),
     }));
-    const call = (index: number, message: string) =>
-      gateway.callTool({ ...inputs[index]!, arguments: { message }, toolName: 'echo' });
+    const call = async (index: number, message: string) => {
+      await gateway.callTool({ ...inputs[index]!, arguments: { message }, toolName: 'echo' });
+      const session = upstream.observedHeaders.at(-1)?.get('mcp-session-id');
+      expect(session).toBeTruthy();
+      return session;
+    };
     const first = await call(0, 'first');
     const second = await call(1, 'second');
     const localResult = await call(2, 'local');
-    const pid = (value: Awaited<ReturnType<typeof call>>) =>
-      (value.structuredContent as { pid: number }).pid;
-    expect(new Set([pid(first), pid(second), pid(localResult)]).size).toBe(3);
-    for (const [index, message] of ['first', 'second', 'local'].entries()) {
-      const owner =
-        index === 2
-          ? { kind: 'workspace' as const, workspaceId: consumers[index]!.id }
-          : { kind: 'server' as const };
-      const key = loadResourceCatalog(dataRoot, owner).mcp.bindings[0]!.packageDataKey;
-      const path = join(
-        ensureWorkspaceLayout(dataRoot, consumers[index]!.id).catalogMcpData,
-        key,
-        'calls.log'
-      );
-      expect(readFileSync(path, 'utf8')).toBe(`${message}\n`);
-    }
-    expect(existsSync(join(dataRoot, 'server/catalog/mcp-data'))).toBe(false);
+    expect(new Set([first, second, localResult]).size).toBe(3);
     await gateway.closeServerIfIdle({
       server: inputs[0]!.server,
       workspaceId: inputs[2]!.workspaceId,
     });
-    expect(pid(await call(2, 'local-after-stale-shared-cleanup'))).toBe(pid(localResult));
+    expect(await call(2, 'local-after-stale-shared-cleanup')).toBe(localResult);
     await gateway.closeServerScope?.();
-    expect(pid(await call(2, 'local-after-shared-cleanup'))).toBe(pid(localResult));
-    expect(pid(await call(0, 'fresh-shared-session'))).not.toBe(pid(first));
+    expect(await call(2, 'local-after-shared-cleanup')).toBe(localResult);
+    expect(await call(0, 'fresh-shared-session')).not.toBe(first);
   } finally {
     await gateway.close();
+    await upstream.close();
     coreDb.sqlite.close();
     await disposeTestStore(dataRoot);
   }

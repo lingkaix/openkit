@@ -1,10 +1,8 @@
 // openkit-test-platform: posix
-// The real stdio fixture and process-death oracle require POSIX process-group and ESRCH semantics.
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import type { OperationId } from '@openkit/app-api-schemas';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
@@ -57,28 +55,9 @@ const instrument = vi.hoisted(() => ({
   gate: new SharedArrayBuffer(6 * Int32Array.BYTES_PER_ELEMENT),
   target: new SharedArrayBuffer(4096),
   workers: [] as NativeWorker[],
-  contacts: [] as number[],
   sent: [] as Array<{ worker: number; value: unknown; input: unknown }>,
   received: [] as Array<{ worker: number; value: unknown }>,
 }));
-
-vi.mock('node:child_process', async (load) => {
-  const actual = await load<typeof import('node:child_process')>();
-  return {
-    ...actual,
-    spawn: new Proxy(actual.spawn, {
-      apply(target, receiver, args: unknown[]) {
-        const child = Reflect.apply(target, receiver, args);
-        if (
-          Array.isArray(args[1]) &&
-          args[1].some((arg) => typeof arg === 'string' && arg.endsWith('/mcp-stdio-stub.mjs'))
-        )
-          instrument.contacts.push(child.pid ?? 0);
-        return child;
-      },
-    }),
-  };
-});
 
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
@@ -186,7 +165,6 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 
-const STDIO = fileURLToPath(new URL('../test-support/mcp-stdio-stub.mjs', import.meta.url));
 type State = 'starting' | 'ready' | 'inactive' | 'failed' | 'degraded';
 type Outcome<T> = { value: T } | { error: unknown };
 
@@ -241,7 +219,6 @@ async function held<T>(pending: Promise<Outcome<T>>, mode: 1 | 2 = 1) {
       'MCP_AUTHOR_EARLY_BOUNDARY',
       JSON.stringify({
         nativeBoundary: Atomics.load(gate, 0),
-        spawnAttempts: instrument.contacts.length,
         outcome: 'value' in result ? 'result' : 'refusal',
         status,
         code,
@@ -296,7 +273,6 @@ function nativeFor(eventId: string) {
 /** Composes real canonical identity, optional Workspace and the actual public operation boundary. */
 async function fixture(workspace = false) {
   release();
-  instrument.contacts.length = 0;
   const root = mkdtempSync(join(tmpdir(), 'mcp-lifecycle-native-'));
   const coreDb = createTestCoreDb(root);
   const userId = ensureLocalUser(coreDb);
@@ -316,10 +292,18 @@ async function fixture(workspace = false) {
     vaultUnlockState: vault,
   });
   const id = `lifecycle-${randomUUID()}`;
-  const pidFile = join(root, 'server.pid');
-  const callsFile = join(root, 'calls.log');
   const pending: Promise<unknown>[] = [];
   const closures: Array<() => Promise<void>> = [];
+  let failInitialization = false;
+  const calls: string[] = [];
+  const http = await createMcpHttpStub({
+    echoStructured: true,
+    callFaults: true,
+    onCall: (message) => calls.push(message),
+    failInitialization: () => failInitialization,
+  });
+  closures.push(() => http.close());
+  const contacts = () => http.observed;
   /** Retains finite work until its real terminal outcome and cleanup. */
   function track<T>(promise: Promise<T>): Promise<T> {
     const observed = promise.finally(() => {
@@ -328,7 +312,6 @@ async function fixture(workspace = false) {
         'MCP_AUTHOR_TERMINAL',
         JSON.stringify({
           actions: rows().map((event) => event.action),
-          spawnAttempts: instrument.contacts.length,
           nativeBoundary: Atomics.load(new Int32Array(instrument.gate), 0),
         })
       );
@@ -351,8 +334,6 @@ async function fixture(workspace = false) {
     recordWorkspaceOwnerMembership({ coreDb, workspaceId: ws.id, ownerUserId: userId });
     workspaceDb = createTestWorkspaceDb(root, ws.id);
   }
-  const contactStart = instrument.contacts.length;
-  const contacts = () => instrument.contacts.slice(contactStart);
   const send = (operation: OperationId, input: object) =>
     track(
       Promise.resolve(
@@ -375,7 +356,7 @@ async function fixture(workspace = false) {
     closures.push(() => result.close());
     return result;
   };
-  const server = (environment: Record<string, string> = {}) =>
+  const server = () =>
     resolveWorkspaceMcpServer({
       catalog: {
         schemaVersion: 1,
@@ -392,51 +373,33 @@ async function fixture(workspace = false) {
             lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking',
             timeoutMs: 2000,
-            transport: {
-              kind: 'stdio',
-              command: process.execPath,
-              args: [STDIO, callsFile],
-              cwd: null,
-              environment: {},
-              environmentValues: { OPENKIT_MCP_SERVER_PID_FILE: pidFile, ...environment },
-            },
+            transport: { kind: 'http', endpoint: http.url, headers: {} },
           },
         ],
       },
       serverId: id,
     });
-  const input = (environment: Record<string, string> = {}): WorkerMcpGatewayServerInput => {
+  const input = (fail = false): WorkerMcpGatewayServerInput => {
+    failInitialization = fail;
     if (!ws) throw new Error('This invocation requires a real Workspace.');
-    return { workspaceId: ws.id, server: server(environment) };
+    return { workspaceId: ws.id, server: server() };
   };
   const preview = async (
     options: { exit?: boolean; credentials?: boolean; endpoint?: string } = {}
   ) => {
+    failInitialization = options.exit === true;
     const created = await ok('administration.server-mcp-create', {
       requestId: randomUUID(),
       id,
       displayName: 'Lifecycle fixture',
       allowedTools: [],
       expectedRevision: 0,
-      declaration: options.endpoint
-        ? { kind: 'http', endpoint: options.endpoint }
-        : {
-            kind: 'stdio',
-            command: process.execPath,
-            args: [STDIO, callsFile],
-            environment: {
-              OPENKIT_MCP_SERVER_PID_FILE: pidFile,
-              ...(options.exit ? { OPENKIT_MCP_INIT_EXIT: '1' } : {}),
-            },
-            environmentSlots: options.credentials
-              ? { LIFECYCLE_PRIVATE_SECRET: { credentialSlot: 'private' } }
-              : {},
-          },
+      declaration: { kind: 'http', endpoint: options.endpoint ?? http.url },
     });
     const bindings: Array<{
       slot: string;
       vaultGrantId: string;
-      sink: { kind: 'env'; name: string };
+      sink: { kind: 'header'; name: string };
     }> = [];
     let referenceId: string | undefined;
     if (options.credentials) {
@@ -452,7 +415,7 @@ async function fixture(workspace = false) {
       bindings.push({
         slot: 'private',
         vaultGrantId: grant.grantId,
-        sink: { kind: 'env', name: 'LIFECYCLE_PRIVATE_SECRET' },
+        sink: { kind: 'header', name: 'LIFECYCLE_PRIVATE_SECRET' },
       });
     }
     const body = {
@@ -477,8 +440,8 @@ async function fixture(workspace = false) {
     ws,
     workspaceDb,
     id,
-    pidFile,
-    callsFile,
+    http,
+    calls,
     vault,
     send,
     ok,
@@ -518,10 +481,7 @@ function original(f: Fixture, state: State, preview: boolean, credentials = fals
   expect(events).toHaveLength(1);
   const event = events[0]!;
   const failed = state === 'failed' || state === 'degraded';
-  if (state === 'starting')
-    expect(f.contacts(), 'Actual spawn, not only its later PID witness, must await Audit.').toEqual(
-      []
-    );
+  if (state === 'starting') expect(f.contacts(), 'HTTP contact must await Audit.').toEqual([]);
   expect(event).toMatchObject({
     workspaceId: preview ? null : f.ws!.id,
     actor: preview ? { kind: 'user', id: f.userId } : null,
@@ -543,7 +503,7 @@ function original(f: Fixture, state: State, preview: boolean, credentials = fals
     expect(event[key]).toBeNull();
   const serialized = JSON.stringify(event);
   expect(serialized).not.toContain(f.root);
-  expect(serialized).not.toContain(STDIO);
+  expect(serialized).not.toContain(f.http.url);
   expect(serialized).not.toContain('LIFECYCLE_PRIVATE_SECRET');
   return event;
 }
@@ -733,8 +693,7 @@ it('keeps real Workspace starting FULL-acknowledged before contact and original 
   const result = f.track(outcome(gateway.listTools(input)));
   await held(result);
   const native = beforeAck(original(f, 'starting', false).id);
-  expect(existsSync(f.pidFile)).toBe(false);
-  expect(existsSync(f.callsFile)).toBe(false);
+  expect(f.calls).toEqual([]);
   release();
   expect(await result).toMatchObject({ value: { tools: [{ name: 'echo' }] } });
   acknowledged(native);
@@ -752,7 +711,6 @@ it('preserves actual Core preview actor/request and no synthetic Workspace throu
   const result = preview.start();
   await held(result);
   const native = beforeAck(original(f, 'starting', true).id);
-  expect(existsSync(f.pidFile)).toBe(false);
   release();
   const done = await result;
   if (!('value' in done)) throw done.error;
@@ -762,7 +720,7 @@ it('preserves actual Core preview actor/request and no synthetic Workspace throu
   original(f, 'inactive', true);
   expect(await f.store.listWorkspaces()).toEqual([]);
   expect(loadResourceCatalog(f.root, { kind: 'server' })).toEqual(before);
-  expect(existsSync(f.callsFile)).toBe(false);
+  expect(f.calls).toEqual([]);
 });
 
 it.each(['failed', 'degraded'] as const)(
@@ -770,7 +728,7 @@ it.each(['failed', 'degraded'] as const)(
   async (state) => {
     const f = await fixture(true);
     const gateway = f.gateway();
-    const input = f.input(state === 'failed' ? { OPENKIT_MCP_INIT_EXIT: '1' } : {});
+    const input = f.input(state === 'failed');
     if (state === 'degraded') await gateway.listTools(input);
     arm(`mcp.server.lifecycle.${state}`, `mcp-server:${f.id}`, 'failed');
     const result = f.track<Outcome<unknown>>(
@@ -780,8 +738,8 @@ it.each(['failed', 'degraded'] as const)(
     );
     await held(result);
     const native = beforeAck(original(f, state, false).id);
-    expect(existsSync(f.pidFile)).toBe(true);
-    if (state === 'degraded') expect(readFileSync(f.callsFile, 'utf8')).toContain('crash');
+    expect(f.contacts().length).toBeGreaterThan(0);
+    if (state === 'degraded') expect(f.calls).toContain('crash');
     release();
     expect(await result).toMatchObject({
       error:
@@ -815,7 +773,7 @@ it.each(['failed', 'degraded'] as const)(
     const native = beforeAck(original(f, state, true).id);
     if (upstream)
       expect(upstream.observed.some((request) => request.endsWith('|tools/list'))).toBe(true);
-    else expect(existsSync(f.pidFile)).toBe(true);
+    else expect(f.contacts().length).toBeGreaterThan(0);
     release();
     const done = await result;
     if (!('value' in done)) throw done.error;
@@ -848,8 +806,7 @@ it.each(['rollback', 'lost-ack'] as const)(
     if (!('value' in done)) throw done.error;
     expect(done.value.status).toBe(503);
     expect(f.contacts()).toEqual([]);
-    expect(existsSync(f.pidFile)).toBe(false);
-    expect(existsSync(f.callsFile)).toBe(false);
+    expect(f.calls).toEqual([]);
     const retained = await cold(f);
     expect(
       retained.filter((event) => event.action === 'mcp.server.lifecycle.starting')
@@ -864,7 +821,6 @@ it('refuses material withdrawn during the held starting Audit before any credent
   const result = preview.start();
   await held(result);
   const native = beforeAck(original(f, 'starting', true, true).id);
-  expect(existsSync(f.pidFile)).toBe(false);
   if (!preview.referenceId) throw new Error('Real credential reference was not created.');
   const revoked = f.vault.backend().revoke({ referenceId: preview.referenceId });
   expect(revoked.revoked).toBe(true);
@@ -874,8 +830,7 @@ it('refuses material withdrawn during the held starting Audit before any credent
   expect(done.value.status).toBe(403);
   acknowledged(native);
   expect(f.contacts()).toEqual([]);
-  expect(existsSync(f.pidFile)).toBe(false);
-  expect(existsSync(f.callsFile)).toBe(false);
+  expect(f.calls).toEqual([]);
 });
 
 it('preserves a contacted Tool result and cold committed ready prefix after loss of its Audit ACK', async () => {
@@ -891,7 +846,7 @@ it('preserves a contacted Tool result and cold committed ready prefix after loss
   const worker = await held(result);
   const event = original(f, 'ready', false);
   beforeAck(event.id);
-  expect(readFileSync(f.callsFile, 'utf8')).toContain('actual-effect');
+  expect(f.calls).toContain('actual-effect');
   await worker.terminate();
   expect(await result).toMatchObject({
     value: { structuredContent: { message: 'actual-effect' } },
@@ -902,7 +857,7 @@ it('preserves a contacted Tool result and cold committed ready prefix after loss
   expect(retained.some((row) => row.action === 'mcp.server.lifecycle.starting')).toBe(true);
 });
 
-it('joins Workspace closure across a held start and never accepts its late child or ready result', async () => {
+it('joins Workspace closure across a held start and never accepts its late connection or ready result', async () => {
   const f = await fixture(true);
   const gateway = f.gateway();
   const input = f.input();
@@ -922,23 +877,20 @@ it('joins Workspace closure across a held start and never accepts its late child
   );
   await new Promise<void>((resolve) => setImmediate(resolve));
   expect(closed).toBe(false);
-  expect(existsSync(f.pidFile)).toBe(false);
   release();
   await closing;
   expect(await result).toMatchObject({ error: { code: 'mcp-server-unavailable', status: 503 } });
   expect(f.contacts()).toEqual([]);
-  expect(existsSync(f.pidFile)).toBe(false);
   expect(f.rows().some((event) => event.action === 'mcp.server.lifecycle.ready')).toBe(false);
 });
 
-it('joins the original idle timer inactive publication after actual physical child closure', async () => {
+it('joins the original idle timer inactive publication after HTTP session termination', async () => {
   const f = await fixture(true);
   const clock = vi.spyOn(globalThis, 'setTimeout');
   onTestFinished(() => clock.mockRestore());
   const gateway = f.gateway();
   const input = f.input();
   await gateway.listTools(input);
-  const pid = Number(readFileSync(f.pidFile, 'utf8'));
   const index = clock.mock.calls.findIndex((call) => call[1] === 60_000);
   expect(index, 'The existing owner must register its original idle bound.').toBeGreaterThanOrEqual(
     0
@@ -957,7 +909,7 @@ it('joins the original idle timer inactive publication after actual physical chi
   const closing = f.track(outcome(gateway.close()));
   await held(closing);
   beforeAck(original(f, 'inactive', false).id);
-  expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+  expect(f.contacts().some((value) => value.includes('|DELETE|'))).toBe(true);
   release();
   expect(await closing).toHaveProperty('value');
   expect(gateway.getServerHealth(input)).toBe('inactive');
@@ -970,16 +922,14 @@ it('retains distinct no-Core truth without granting a credential-bearing start',
   expect(await gateway.listTools(input)).toMatchObject({ tools: [{ name: 'echo' }] });
   await gateway.closeServer(input);
   expect(f.rows()).toEqual([]);
-  rmSync(f.pidFile, { force: true });
   const contacts = f.contacts().length;
   await expect(
     gateway.listTools({
       ...input,
-      credentials: { environment: { LIFECYCLE_PRIVATE_SECRET: randomUUID() } },
+      credentials: { headers: { LIFECYCLE_PRIVATE_SECRET: randomUUID() } },
     })
   ).rejects.toMatchObject({ code: 'mcp-server-unavailable', status: 503 });
   expect(f.contacts()).toHaveLength(contacts);
-  expect(existsSync(f.pidFile)).toBe(false);
   expect(f.rows()).toEqual([]);
 });
 
@@ -1066,21 +1016,12 @@ it('covers two distinct credential session keys with the original starting ACK b
     displayName: 'Concurrent lifecycle fixture',
     allowedTools: [],
     expectedRevision: 0,
-    declaration: {
-      kind: 'stdio',
-      command: process.execPath,
-      args: [STDIO, f.callsFile],
-      environment: { OPENKIT_MCP_SERVER_PID_FILE: f.pidFile },
-      environmentSlots: {
-        LIFECYCLE_FIRST_SECRET: { credentialSlot: 'first' },
-        LIFECYCLE_SECOND_SECRET: { credentialSlot: 'second' },
-      },
-    },
+    declaration: { kind: 'http', endpoint: f.http.url },
   });
   const bindings: Array<{
     slot: string;
     vaultGrantId: string;
-    sink: { kind: 'env'; name: string };
+    sink: { kind: 'header'; name: string };
   }> = [];
   for (const slot of ['first', 'second']) {
     const reference = await f.ok('vault.server-mcp-secret-create', {
@@ -1094,7 +1035,7 @@ it('covers two distinct credential session keys with the original starting ACK b
     bindings.push({
       slot,
       vaultGrantId: grant.grantId,
-      sink: { kind: 'env', name: `LIFECYCLE_${slot.toUpperCase()}_SECRET` },
+      sink: { kind: 'header', name: `LIFECYCLE_${slot.toUpperCase()}_SECRET` },
     });
   }
   const module = await import('../runtime/worker-mcp-gateway.js');
@@ -1140,14 +1081,14 @@ it('covers two distinct credential session keys with the original starting ACK b
   const selection = await Promise.race([observed, first.then(() => null)]);
   if (!selection) throw new Error('The admitted original preview did not reach its real Gateway.');
   const { gateway, input, before } = selection;
-  const environment = input.credentials?.environment;
-  if (!environment) throw new Error('The actual authorized environment material was not resolved.');
-  expect(Object.keys(environment)).toHaveLength(2);
+  const headers = input.credentials?.headers;
+  if (!headers) throw new Error('The actual authorized headers material was not resolved.');
+  expect(Object.keys(headers)).toHaveLength(2);
   const secondInput: WorkerMcpGatewayServerInput = {
     ...input,
     credentials: {
       ...input.credentials,
-      environment: Object.fromEntries(Object.entries(environment).reverse()),
+      headers: Object.fromEntries(Object.entries(headers).reverse()),
     },
   };
   // The published key hashes private JSON; order alone separates these two keys without changing
@@ -1169,7 +1110,7 @@ it('covers two distinct credential session keys with the original starting ACK b
   await new Promise<void>((resolve) => setImmediate(resolve));
   expect(secondSettled).toBe(false);
   expect(gateway.getServerHealth(secondInput)).toBe(before);
-  // The existing observer records actual spawn synchronously, without private environment data.
+  // The HTTP server records requests at its boundary.
   expect(f.contacts().length).toBe(0);
   await worker.terminate();
   expect(native.replies()).toEqual([]);
@@ -1570,233 +1511,49 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   };
 });
 
-// F2 observes actual initialization publication and the original physical cleanup owner.
-// No Tool entry can prove that already materialized credentials left that owned process.
-it('retains the original credential teardown fence when an initialized call resumes before Tool entry', async () => {
+it('fences a connected credential session when local close fails before Tool entry', async () => {
   const { Client } = await import('@modelcontextprotocol/client');
-  const { createHash } = await import('node:crypto');
   const f = await fixture(true);
-  if (!f.ws) throw new Error('The F2 consumer requires its real Workspace.');
   const gateway = f.gateway();
-  const descendantFile = join(f.root, 'f2-descendant.json');
-  const credential = 'f2-owned-process-fixture-canary';
-  const input = {
-    ...f.input(),
-    credentials: {
-      environment: {
-        OPENKIT_MCP_DESCENDANT_PID_FILE: descendantFile,
-        OPENKIT_MCP_DESCENDANT_SECRET: credential,
-      },
-    },
-  };
+  const input = { ...f.input(), credentials: { headers: { 'X-Test': randomUUID() } } };
   const initialized = Promise.withResolvers<void>();
   const publication = Promise.withResolvers<void>();
-  const actualConnect = Client.prototype.connect;
-  let initializationFulfilled = false;
-  let activeSettled = false;
-  let connectCount = 0;
-  let sdkCallMethodEntries = 0;
-  const connected = vi.spyOn(Client.prototype, 'connect').mockImplementation(async function (
-    this: import('@modelcontextprotocol/client').Client,
+  const connect = Client.prototype.connect;
+  const connected = vi.spyOn(Client.prototype, 'connect').mockImplementationOnce(async function (
+    this: InstanceType<typeof Client>,
     ...args
   ) {
-    connectCount++;
-    const result = await actualConnect.apply(this, args);
-    // This is a real SDK fulfillment, not a fabricated response or readiness setter.
-    expect(this.getServerVersion()?.name).toBe('openkit-stdio-stub');
-    initializationFulfilled = true;
+    await connect.apply(this, args);
     initialized.resolve();
     await publication.promise;
-    return result;
   });
-  const actualCall = Client.prototype.callTool;
-  const sdkCalls = vi.spyOn(Client.prototype, 'callTool').mockImplementation(
-    new Proxy(actualCall, {
-      apply(target, receiver, args: unknown[]) {
-        sdkCallMethodEntries++;
-        return Reflect.apply(target, receiver, args);
-      },
-    })
-  );
-  const kill = process.kill.bind(process);
-  let groupId = 0;
-  let serverPid = 0;
-  let descendantPid = 0;
-  let refuse = true;
-  let phase: 'refusal' | 'retry' = 'refusal';
-  const deliveries: Array<{ pid: number; signal: unknown; phase: string; refused: boolean }> = [];
-  const signals = vi.spyOn(process, 'kill').mockImplementation(
-    new Proxy(kill, {
-      apply(target, receiver, args: unknown[]) {
-        const pid = Number(args[0]);
-        const signal = args[1];
-        const selected =
-          groupId > 0 &&
-          ((pid === -groupId && (signal === 'SIGTERM' || signal === 'SIGKILL')) ||
-            (pid === groupId && signal === 'SIGTERM'));
-        if (selected) {
-          deliveries.push({ pid, signal, phase, refused: refuse });
-          if (refuse) throw Object.assign(new Error('owned F2 signal refused'), { code: 'EPERM' });
-        }
-        // Every presence probe and unrelated process operation remains genuine.
-        return Reflect.apply(target, receiver, args);
-      },
-    })
-  );
-  const calls = () => (existsSync(f.callsFile) ? readFileSync(f.callsFile, 'utf8') : '');
   const active = outcome(
-    gateway.callTool({
-      ...input,
-      arguments: { message: 'f2-pre-tool-teardown' },
-      toolName: 'echo',
-    })
-  ).then((result) => {
-    activeSettled = true;
-    return result;
-  });
-  let teardown: Outcome<void> | undefined;
-  let activeResult: Outcome<unknown> | undefined;
-  let fenceBefore: Outcome<unknown> | undefined;
-  let fenceAfter: Outcome<unknown> | undefined;
-  let originalRetryProved = false;
+    gateway.callTool({ ...input, arguments: { message: 'held' }, toolName: 'echo' })
+  );
   try {
     await Promise.race([
       initialized.promise,
       active.then(() => {
-        throw new Error('F2 initialization publication was not reached.');
+        throw new Error('Initialization failed');
       }),
     ]);
-    expect(initializationFulfilled).toBe(true);
-    expect(activeSettled).toBe(false);
-    expect(calls()).toBe('');
-    const receipt: unknown = JSON.parse(readFileSync(descendantFile, 'utf8'));
-    if (
-      !record(receipt) ||
-      typeof receipt.pid !== 'number' ||
-      typeof receipt.supervisorPid !== 'number'
-    ) {
-      throw new Error('The real original descendant receipt is unavailable.');
-    }
-    descendantPid = receipt.pid;
-    groupId = receipt.supervisorPid;
-    serverPid = Number(readFileSync(f.pidFile, 'utf8'));
-    expect(receipt.credentialDigest).toBe(createHash('sha256').update(credential).digest('hex'));
-    expect(Number.isSafeInteger(groupId) && groupId > 0).toBe(true);
-    expect(f.contacts()).toEqual([groupId]);
-    expect(kill(-groupId, 0)).toBe(true);
-    expect(kill(descendantPid, 0)).toBe(true);
-    expect(kill(serverPid, 0)).toBe(true);
-
-    teardown = await outcome(gateway.closeWorkspace(f.ws.id));
-    expect(teardown).toMatchObject({
-      error: expect.objectContaining({
-        message: 'MCP stdio process group remained addressable after SIGKILL.',
-      }),
-    });
-    expect(
-      deliveries.some(
-        (entry) => entry.refused && entry.pid === -groupId && entry.signal === 'SIGTERM'
-      )
-    ).toBe(true);
-    expect(
-      deliveries.some(
-        (entry) => entry.refused && entry.pid === -groupId && entry.signal === 'SIGKILL'
-      )
-    ).toBe(true);
-    expect(kill(-groupId, 0)).toBe(true);
-    expect(kill(descendantPid, 0)).toBe(true);
-    expect(activeSettled).toBe(false);
-    fenceBefore = await outcome(gateway.listTools(input));
-    expect(fenceBefore).toMatchObject({
-      error: { code: 'recovery_required', status: 409, credentialsMaterialized: true },
-    });
-    expect(connectCount).toBe(1);
-    expect(f.rows().some((event) => event.action === 'mcp.server.lifecycle.inactive')).toBe(false);
-
-    // Resume the original real fulfillment only after its actual cleanup has rejected.
-    publication.resolve();
-    activeResult = await active;
-    expect.soft(activeResult).toMatchObject({
-      error: {
-        code: 'recovery_required',
-        status: 409,
-        credentialsMaterialized: true,
-      },
-    });
-    expect.soft(calls()).toBe('');
-    fenceAfter = await outcome(gateway.listTools(input));
-    expect.soft(fenceAfter).toMatchObject({
-      error: { code: 'recovery_required', status: 409, credentialsMaterialized: true },
-    });
-    expect.soft(connectCount).toBe(1);
-    expect.soft(f.contacts()).toEqual([groupId]);
-    expect(kill(-groupId, 0)).toBe(true);
-    expect(kill(descendantPid, 0)).toBe(true);
-    expect
-      .soft(f.rows().some((event) => event.action === 'mcp.server.lifecycle.inactive'))
-      .toBe(false);
-    expect.soft(JSON.stringify(f.rows())).not.toContain(credential);
-
-    refuse = false;
-    phase = 'retry';
-    await gateway.closeWorkspace(f.ws.id);
-    expect(
-      deliveries.some(
-        (entry) => entry.phase === 'retry' && !entry.refused && entry.pid === -groupId
-      )
-    ).toBe(true);
-    for (const pid of [serverPid, descendantPid, -groupId]) {
-      expect(() => kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
-    }
-    expect(gateway.getServerHealth(input)).toBe('inactive');
-    expect(f.rows().some((event) => event.action === 'mcp.server.lifecycle.inactive')).toBe(true);
-    expect(connectCount).toBe(1);
-    expect(f.contacts()).toEqual([groupId]);
-    originalRetryProved = true;
-  } finally {
-    refuse = false;
-    phase = 'retry';
-    publication.resolve();
-    // Keep every real result observed and release only the original owner's processes.
-    await active;
+    const close = vi
+      .spyOn(Client.prototype, 'close')
+      .mockRejectedValueOnce(new Error('Local close failed'));
     try {
-      await gateway.closeWorkspace(f.ws.id);
-      await gateway.close();
+      await expect(gateway.closeWorkspace(input.workspaceId)).rejects.toThrow('Local close failed');
+      await expect(gateway.listTools(input)).rejects.toMatchObject({ code: 'recovery_required' });
+      publication.resolve();
+      expect(await active).toMatchObject({ error: { code: 'recovery_required' } });
+      expect(f.calls).toEqual([]);
+      expect(f.contacts().filter((value) => value.endsWith('|initialize'))).toHaveLength(1);
     } finally {
-      signals.mockRestore();
-      connected.mockRestore();
-      sdkCalls.mockRestore();
+      close.mockRestore();
     }
-    console.info(
-      'F2_OWNER_WITNESS',
-      JSON.stringify({
-        initializationFulfilled,
-        teardown:
-          teardown === undefined ? 'missing' : 'error' in teardown ? 'rejected' : 'fulfilled',
-        activeError:
-          activeResult && 'error' in activeResult && record(activeResult.error)
-            ? {
-                code: activeResult.error.code,
-                status: activeResult.error.status,
-                credentialsMaterialized: activeResult.error.credentialsMaterialized,
-                upstreamEffect: activeResult.error.upstreamEffect,
-              }
-            : null,
-        fenceBefore:
-          fenceBefore && 'error' in fenceBefore && record(fenceBefore.error)
-            ? fenceBefore.error.code
-            : null,
-        fenceAfter:
-          fenceAfter && 'error' in fenceAfter && record(fenceAfter.error)
-            ? fenceAfter.error.code
-            : null,
-        refusedOriginalSignals: deliveries.filter((entry) => entry.refused).length,
-        retryOriginalSignals: deliveries.filter((entry) => !entry.refused).length,
-        connectCount,
-        sdkCallMethodEntries,
-        actualChildToolRequests: calls() === '' ? 0 : calls().trim().split('\n').length,
-        originalRetryProved,
-      })
-    );
+  } finally {
+    publication.resolve();
+    connected.mockRestore();
+    await active;
+    await gateway.closeWorkspace(input.workspaceId);
   }
 });

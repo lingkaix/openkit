@@ -6,7 +6,6 @@ import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
 import { restoreWorkspaceRecoveryAdmission } from './bootstrap/workspace-recovery.js';
-import { enterMcpCaptureCall } from './runtime/worker-mcp-capture.js';
 import {
   type ControlRecoveryNativeBinding,
   getControlStoreWorkerClient,
@@ -461,10 +460,9 @@ describe('Workspace freeze public contract', () => {
   });
 });
 
-// ORACLE-STORE S7 K2: preparation admits only original Worker closeout, while
-// the real MCP capture participant and ordinary publishers share the same exclusion.
+// ORACLE-STORE S7 K2 permits only the original Worker closeout during preparation.
 describe('ORACLE S7 preparation cut and unknown exclusion', () => {
-  it('drains admitted Worker closeout before the cut while refusing actual MCP publication', async () => {
+  it('drains admitted Worker closeout before the cut while refusing ordinary mutations', async () => {
     const root = mkdtempSync(join(tmpdir(), 'oracle-s7-publishers-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const entered = Promise.withResolvers<void>();
@@ -483,7 +481,6 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
           expect(
             getControlStoreWorkerClient().enterWorkspaceMutation(root, workspaceId)
           ).toBeNull();
-          expect(enterMcpCaptureCall(root, workspaceId)).toBeNull();
           const closeout = getControlStoreWorkerClient().enterWorkspaceLatePublisher(
             root,
             workspaceId,
@@ -503,7 +500,7 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
         return result;
       });
     await entered.promise;
-    const sibling = enterMcpCaptureCall(root, siblingId);
+    const sibling = getControlStoreWorkerClient().enterWorkspaceMutation(root, siblingId);
     expect(sibling).toBeTypeOf('function');
     sibling?.();
     mayFinish.resolve();
@@ -515,7 +512,6 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     expect(frozen.status).toBe('frozen');
     expect(inspect).toHaveBeenCalledOnce();
     expect(getControlStoreWorkerClient().enterWorkspaceMutation(root, workspaceId)).toBeNull();
-    expect(enterMcpCaptureCall(root, workspaceId)).toBeNull();
     expect(
       getControlStoreWorkerClient().enterWorkspaceLatePublisher(
         root,
@@ -524,7 +520,7 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
       )
     ).toBeNull();
     if (frozen.status === 'frozen') frozen.release();
-    const admitted = enterMcpCaptureCall(root, workspaceId);
+    const admitted = getControlStoreWorkerClient().enterWorkspaceMutation(root, workspaceId);
     expect(admitted).toBeTypeOf('function');
     admitted?.();
   });
@@ -555,7 +551,6 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     expect(
       client.enterWorkspaceLatePublisher(root, workspaceId, 'worker-turn-closeout')
     ).toBeNull();
-    expect(client.enterWorkspaceLatePublisher(root, workspaceId, 'mcp-workspace-data')).toBeNull();
     expect(
       await client.tryResumeWorkspaceRecovery(root, workspaceId, { captureId: 'guessed' }, inspect)
     ).toEqual({

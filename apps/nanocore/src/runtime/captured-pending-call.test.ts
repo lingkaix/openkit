@@ -145,7 +145,7 @@ async function fixture(
         credentialBindings: credentialRequired
           ? [
               {
-                sink: { kind: 'env', name: 'ECHO_AUTH' },
+                sink: { kind: 'header', name: 'ECHO_AUTH' },
                 slot: 'auth',
                 vaultGrantId: 'grant_00000000-0000-7278-b714-46e2d53cb316',
               },
@@ -157,7 +157,7 @@ async function fixture(
         lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy,
         timeoutMs: 2000,
-        transport: { kind: 'stdio', command: process.execPath, args: [], environment: {} },
+        transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
       },
     ],
   };
@@ -1005,7 +1005,7 @@ describe('captured pending MCP schema identity at grant', () => {
     expect(f.callTool).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         credentialGrantIds: [issuedGrant!.grantId],
-        credentials: { environment: { ECHO_AUTH: expect.any(String) } },
+        credentials: { headers: { ECHO_AUTH: expect.any(String) } },
         toolName: 'echo',
         arguments: { message: 'approved' },
       })

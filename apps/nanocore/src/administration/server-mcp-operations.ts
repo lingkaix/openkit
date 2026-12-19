@@ -1,5 +1,5 @@
 import type { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { digestMcpConfig, McpValidatedDeclarationSchema } from '@openkit/config-schema';
+import { digestMcpConfig, McpHttpDeclarationSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 import {
@@ -331,10 +331,7 @@ export function createServerMcpOperationImplementations(
         };
       },
       (id) => {
-        const digest = digestMcpConfig(
-          McpValidatedDeclarationSchema.parse(input.declaration),
-          null
-        );
+        const digest = digestMcpConfig(McpHttpDeclarationSchema.parse(input.declaration), null);
         if (
           !server().mcp.versions.some(
             (version) => version.entryId === id && version.digest === digest
@@ -405,12 +402,10 @@ export function createServerMcpOperationImplementations(
         'catalog_mcp',
         async () => {
           const catalog = server();
-          if (
-            !catalog.mcp.entries.some(
-              (item) => item.id === input.mcpId && item.availability === 'available'
-            )
-          )
+          const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
+          if (selected?.availability !== 'available')
             throw new CatalogNotFoundError('Server MCP entry not found.');
+          if (selected.inactive) throw new CatalogForbiddenError(selected.inactive.instruction);
           const previous = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
           const credentials = input.credentialBindings ?? previous?.credentialBindings ?? [];
           for (const binding of credentials) {

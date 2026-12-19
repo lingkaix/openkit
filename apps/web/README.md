@@ -199,8 +199,6 @@ The Goal screen shows the responsible person and actual decision actor. A grante
 
 `legacy:docs/specs/20260711-skill_catalog_versioning_pinning.md` (Current Implementation Projection) owns catalog import, pin, and selection, and the choice not to advertise native plugin loading.
 
-`legacy:docs/specs/20260907-mcp_catalog_management.md` (Current Implementation Projection) owns stdio MCP enablement authority.
-
 `legacy:docs/specs/20260910-app_update_delivery.md` owns the administrator App update screen.
 
 `legacy:docs/specs/20260715-multi_user_workspace_system.md#personal-workspace` owns personal Workspace sharing rejection.
@@ -507,7 +505,7 @@ Vitest uses the shared [per-run temporary-directory setup](../../tests/support/v
 
 ### Shared MCP configuration
 
-Settings **Shared MCP** projects the current administrator-only Server catalog through typed operations. New HTTP or stdio configurations start disabled. Immutable version staging and selection, explicit tool/schema policy, exact Vault grant binding replacement and retained-history removal use the catalog and binding revisions from the current read. Configuration editing makes no upstream connection; material entry and grant administration remain in Vault. A conflict keeps the draft, unknown outcomes require explicit current-state reload, and current denial hides cached configuration. Workspace Catalog has a separate redacted shared-supply panel; its disable/restore affects only that Workspace and explains retained same-id local collisions. The panel never edits Server configuration. Focused checks are `src/screens/settings/SharedMcpScreen.test.tsx` and `src/screens/workspace/SharedMcpPanel.test.tsx` through the installed Vitest command with one worker.
+Settings **Shared MCP** projects the current administrator-only Server catalog through typed operations. New HTTP configurations start disabled. Immutable version staging and selection, explicit tool/schema policy, exact Vault grant binding replacement and retained-history removal use the catalog and binding revisions from the current read. Configuration editing makes no upstream connection; material entry and grant administration remain in Vault. A conflict keeps the draft, unknown outcomes require explicit current-state reload, and current denial hides cached configuration. Workspace Catalog has a separate redacted shared-supply panel; its disable/restore affects only that Workspace and explains retained same-id local collisions. The panel never edits Server configuration. Focused checks are `src/screens/settings/SharedMcpScreen.test.tsx` and `src/screens/workspace/SharedMcpPanel.test.tsx` through the installed Vitest command with one worker.
 
 The Shared MCP settings preview invokes `administration.mcp-discovery-preview` only after an explicit click, for an exact retained version and current catalog/binding revisions. An empty allowlist can create inactive configuration without a binding. Temporary grants are entered as existing IDs, slots and sinks, validated before mutation admission, and never saved by discovery. The observation shows a timestamp and tool metadata; it does not enable supply or permit a later call. Changing context or account discards it. Failures require inspection before another invocation; a configuration reread does not prove cleanup. Any new request is deliberate, and discovery is never automatically retried. Focused checks are `src/screens/settings/McpDiscoveryPreview.test.tsx` and `SharedMcpScreen.test.tsx`.
 

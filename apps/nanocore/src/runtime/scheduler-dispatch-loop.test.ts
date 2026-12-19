@@ -4602,7 +4602,11 @@ function mcpCatalog(tool: string) {
         lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking' as const,
         timeoutMs: 60_000,
-        transport: { args: [], command: 'node', environment: {}, kind: 'stdio' as const },
+        transport: {
+          kind: 'http' as const,
+          endpoint: 'https://echo.example.test/mcp',
+          headers: {},
+        },
       },
     ],
   };

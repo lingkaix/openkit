@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, posix } from 'node:path';
+import { dirname, join } from 'node:path';
 import { LightAppSchemaInputSchema } from '@openkit/app-api-schemas';
 import {
   type CatalogProducer,
@@ -11,8 +11,8 @@ import {
   type LightAppDefinitionVersionRecord,
   type McpBindingRecord,
   type McpConfigVersionRecord,
+  McpHttpDeclarationSchema,
   type McpValidatedDeclaration,
-  McpValidatedDeclarationSchema,
   type OpenKitTreeEntry,
   type PluginInstallationRecord,
   type PluginVersionRecord,
@@ -834,6 +834,21 @@ export async function purgeWorkspaceSkillVersion(input: {
   }
 }
 
+// A replacement gets a fresh identity so an enabled binding and its grants cannot move with it.
+function requireHttpSelection(
+  catalog: ResourceCatalogDocument,
+  id: string,
+  currentDigest: string | null | undefined
+) {
+  if (
+    catalog.mcp.versions.some(
+      (item) =>
+        item.entryId === id && item.digest === currentDigest && item.declaration.kind !== 'http'
+    )
+  )
+    throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
+}
+
 /** Creates an inactive MCP configuration version and optional binding. */
 export function createMcpConfig(input: {
   readonly allowedTools?: readonly string[];
@@ -851,7 +866,7 @@ export function createMcpConfig(input: {
   readonly selectCurrent?: boolean;
   readonly owner: ResourceCatalogOwner;
 }): { catalog: ResourceCatalogDocument; version: McpConfigVersionRecord } {
-  const declaration = McpValidatedDeclarationSchema.parse(input.declaration);
+  const declaration = McpHttpDeclarationSchema.parse(input.declaration);
   const packageRootDigest = input.packageRootDigest ?? null;
   const digest = digestMcpConfig(declaration, packageRootDigest);
   const id = input.id ?? skillIdFromDisplayName(input.displayName);
@@ -862,6 +877,7 @@ export function createMcpConfig(input: {
   const existingBinding = current.mcp.bindings.find((item) => item.entryId === id);
   const entry = current.mcp.entries.find((item) => item.id === id);
   if (entry?.availability === 'removed') throw new CatalogNotFoundError('MCP entry was removed.');
+  if (input.selectCurrent) requireHttpSelection(current, id, entry?.currentVersionDigest);
   const version: McpConfigVersionRecord = {
     createdAt: input.createdAt,
     declaration,
@@ -900,6 +916,7 @@ export function createMcpConfig(input: {
   const bindings = [...current.mcp.bindings];
   if (!existingBinding && allowedTools.length > 0) {
     const packageDataKey = mcpDataKey(current, input.owner, id);
+    prepareMcpData(input.dataRoot, input.owner, packageDataKey);
     bindings.push({
       allowedTools,
       credentialBindings: [],
@@ -964,12 +981,15 @@ export function updateMcpBinding(input: {
   const version = current.mcp.versions.find(
     (candidate) => candidate.entryId === input.entryId && candidate.digest === currentDigest
   );
+  if (nextBinding.credentialBindings.some((binding) => binding.sink.kind === 'env'))
+    throw new CatalogInputError('MCP requires HTTP credential bindings.');
   if (version) {
     const parsed = WorkspaceMcpServerSchema.safeParse(effectiveMcpServer(nextBinding, version));
     if (!parsed.success) {
       throw new McpBindingValidationError(parsed.error);
     }
   }
+  prepareMcpData(input.dataRoot, input.owner, packageDataKey);
   return publishResourceCatalog({
     catalog: {
       ...current,
@@ -1011,6 +1031,9 @@ export function selectMcpVersion(input: {
   if (!version) {
     throw new CatalogNotFoundError(`MCP configuration version not found: ${input.digest}`);
   }
+  requireHttpSelection(current, entry.id, entry.currentVersionDigest);
+  if (version.declaration.kind !== 'http')
+    throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
   return publishResourceCatalog({
     catalog: {
       ...current,
@@ -1270,7 +1293,12 @@ export function projectEffectiveWorkspaceMcpCatalog(
     const version = catalog.mcp.versions.find(
       (item) => item.entryId === binding.entryId && item.digest === entry?.currentVersionDigest
     );
-    if (!entry || entry.availability !== 'available' || !version) {
+    if (
+      !entry ||
+      entry.availability !== 'available' ||
+      !version ||
+      version.declaration.kind !== 'http'
+    ) {
       continue;
     }
     servers.push({
@@ -1347,6 +1375,16 @@ function mcpDataKey(
   return keys.values().next().value ?? `plugin_${owner.workspaceId}_${installation.pluginId}`;
 }
 
+// Workspace data keys and their durable directory ownership survive transport retirement.
+function prepareMcpData(dataRoot: string, owner: ResourceCatalogOwner, key: string): void {
+  if (owner.kind === 'workspace') {
+    ensureCanonicalDirectory(
+      join(ensureWorkspaceLayout(dataRoot, owner.workspaceId).catalogMcpData, key),
+      0o777
+    );
+  }
+}
+
 /** Joins current shared supply without copying Server declarations into Workspace authority. */
 export function composeWorkspaceMcpCatalog(input: {
   readonly dataRoot: string;
@@ -1360,7 +1398,9 @@ export function composeWorkspaceMcpCatalog(input: {
   ) {
     return {
       schemaVersion: 1,
-      servers: input.workspaceCatalog.servers.filter((entry) => entry.scope !== 'server'),
+      servers: input.workspaceCatalog.servers.filter(
+        (entry) => entry.scope !== 'server' && entry.transport.kind === 'http'
+      ),
     };
   }
   const local = loadResourceCatalog(input.dataRoot, {
@@ -1371,12 +1411,15 @@ export function composeWorkspaceMcpCatalog(input: {
   const shadowed = new Set([
     ...local.mcp.entries.map((entry) => entry.id),
     ...local.mcp.disabledServerIds,
+    ...(input.workspaceCatalog?.servers
+      .filter((entry) => entry.scope !== 'server')
+      .map((entry) => entry.id) ?? []),
   ]);
   return {
     schemaVersion: 1,
     servers: [
       ...(input.workspaceCatalog ?? projectEffectiveWorkspaceMcpCatalog(local)).servers.filter(
-        (entry) => entry.scope !== 'server'
+        (entry) => entry.scope !== 'server' && entry.transport.kind === 'http'
       ),
       ...projectEffectiveWorkspaceMcpCatalog(server).servers.filter(
         (entry) => !shadowed.has(entry.id)
@@ -1466,24 +1509,24 @@ export function replaceWorkspaceEffectiveMcpCatalog(input: {
     if (server.id === 'openkit-generative') {
       throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
     }
-    const declaration: McpValidatedDeclaration =
-      server.transport.kind === 'stdio'
-        ? {
-            args: [...server.transport.args],
-            command: server.transport.command,
-            cwd: server.transport.cwd,
-            environment: { ...server.transport.environmentValues },
-            environmentSlots: { ...server.transport.environment },
-            kind: 'stdio',
-          }
-        : {
-            endpoint: server.transport.endpoint,
-            headers: { ...server.transport.headers },
-            kind: 'http',
-          };
+    if (
+      server.transport.kind !== 'http' ||
+      server.credentialBindings.some((binding) => binding.sink.kind === 'env')
+    )
+      throw new CatalogInputError('MCP requires HTTP.');
+    const declaration: McpValidatedDeclaration = {
+      endpoint: server.transport.endpoint,
+      headers: { ...server.transport.headers },
+      kind: 'http',
+    };
     const packageRootDigest = server.packageRootDigest ?? null;
     const digest = digestMcpConfig(declaration, packageRootDigest);
     const packageDataKey = `mcp_${server.id}`;
+    prepareMcpData(
+      input.dataRoot,
+      { kind: 'workspace', workspaceId: input.workspaceId },
+      packageDataKey
+    );
     entries.push({
       availability: 'available',
       currentVersionDigest: digest,
@@ -1529,23 +1572,14 @@ export function replaceWorkspaceEffectiveMcpCatalog(input: {
 }
 
 /** Project one canonical declaration at the shared Gateway connection seam without asserting Worker admission. */
-export function mcpTransportFromDeclaration(
-  declaration: McpValidatedDeclaration
-): WorkspaceMcpServer['transport'] {
-  return declaration.kind === 'stdio'
-    ? {
-        args: [...declaration.args],
-        command: declaration.command,
-        cwd: declaration.cwd,
-        environment: { ...declaration.environmentSlots },
-        environmentValues: { ...declaration.environment },
-        kind: 'stdio' as const,
-      }
-    : {
-        endpoint: declaration.endpoint,
-        headers: { ...declaration.headers },
-        kind: 'http' as const,
-      };
+export function mcpTransportFromDeclaration(declaration: McpValidatedDeclaration) {
+  if (declaration.kind !== 'http')
+    throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
+  return {
+    endpoint: declaration.endpoint,
+    headers: { ...declaration.headers },
+    kind: 'http' as const,
+  };
 }
 
 /**
@@ -1733,21 +1767,16 @@ function pluginMcpDeclaration(server: Record<string, unknown>): McpValidatedDecl
   }
   if (Object.hasOwn(server, 'query'))
     throw new CatalogInputError('MCP HTTP query options are unsupported.');
-  if (server.type !== 'stdio' && server.type !== 'streamable-http')
-    throw new CatalogInputError('Unsupported Agent Plugin MCP transport.');
-  const allowed =
-    server.type === 'stdio'
-      ? ['type', 'command', 'args', 'env', 'cwd']
-      : ['type', 'url', 'headers'];
+  if (server.type !== 'streamable-http')
+    throw new CatalogInputError('Unsupported Agent Plugin MCP transport. Use Streamable HTTP.');
+  const allowed = ['type', 'url', 'headers'];
   if (Object.keys(server).some((key) => !allowed.includes(key)))
     throw new CatalogInputError('Unsupported Agent Plugin MCP declaration field.');
-  if (server.type === 'streamable-http') {
-    return McpValidatedDeclarationSchema.parse({
-      endpoint: server.url,
-      headers: server.headers,
-      kind: 'http',
-    });
-  }
+  return McpHttpDeclarationSchema.parse({
+    endpoint: server.url,
+    headers: server.headers,
+    kind: 'http',
+  });
 }
 
 /** Validates authored Skill metadata without changing payload bytes or granting tool authority. */

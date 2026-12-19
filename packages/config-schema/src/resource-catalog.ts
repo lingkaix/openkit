@@ -153,7 +153,7 @@ export const SkillCandidateRecordSchema = z
   })
   .strict();
 
-/** Non-secret stdio declaration stored on an MCP configuration version. */
+/** Retained stdio configuration for version history and digest verification. */
 export const McpStdioDeclarationSchema = z
   .object({
     args: z.array(z.string()).default([]),
@@ -207,7 +207,7 @@ export const McpHttpDeclarationSchema = z
     }
   });
 
-/** Validated non-secret MCP transport declaration. */
+/** Stored MCP declaration. New Gateway versions use McpHttpDeclarationSchema. */
 export const McpValidatedDeclarationSchema = z.discriminatedUnion('kind', [
   McpStdioDeclarationSchema,
   McpHttpDeclarationSchema,

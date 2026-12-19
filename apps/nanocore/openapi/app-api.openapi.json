@@ -134609,6 +134609,24 @@
                     }
                   ]
                 },
+                "inactive": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "stdio-inactive"
+                    },
+                    "instruction": {
+                      "type": "string",
+                      "const": "Create a new HTTP entry."
+                    }
+                  },
+                  "required": [
+                    "reason",
+                    "instruction"
+                  ],
+                  "additionalProperties": false
+                },
                 "versions": {
                   "type": "array",
                   "items": {
@@ -134635,6 +134653,24 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "inactive": {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "const": "stdio-inactive"
+                          },
+                          "instruction": {
+                            "type": "string",
+                            "const": "Create a new HTTP entry."
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "instruction"
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
@@ -136734,6 +136770,24 @@
                     }
                   ]
                 },
+                "inactive": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "stdio-inactive"
+                    },
+                    "instruction": {
+                      "type": "string",
+                      "const": "Create a new HTTP entry."
+                    }
+                  },
+                  "required": [
+                    "reason",
+                    "instruction"
+                  ],
+                  "additionalProperties": false
+                },
                 "versions": {
                   "type": "array",
                   "items": {
@@ -136760,6 +136814,24 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "inactive": {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "const": "stdio-inactive"
+                          },
+                          "instruction": {
+                            "type": "string",
+                            "const": "Create a new HTTP entry."
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "instruction"
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
@@ -136805,7 +136877,33 @@
               "maxLength": 256
             }
           },
-          "declaration": {},
+          "declaration": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "http"
+              },
+              "endpoint": {
+                "type": "string",
+                "format": "uri"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "endpoint"
+            ],
+            "additionalProperties": false
+          },
           "displayName": {
             "type": "string",
             "minLength": 1
@@ -136922,6 +137020,24 @@
                   }
                 ]
               },
+              "inactive": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "const": "stdio-inactive"
+                  },
+                  "instruction": {
+                    "type": "string",
+                    "const": "Create a new HTTP entry."
+                  }
+                },
+                "required": [
+                  "reason",
+                  "instruction"
+                ],
+                "additionalProperties": false
+              },
               "versions": {
                 "type": "array",
                 "items": {
@@ -136948,6 +137064,24 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "inactive": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "const": "stdio-inactive"
+                        },
+                        "instruction": {
+                          "type": "string",
+                          "const": "Create a new HTTP entry."
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "instruction"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -137003,7 +137137,33 @@
               "maxLength": 256
             }
           },
-          "declaration": {},
+          "declaration": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "http"
+              },
+              "endpoint": {
+                "type": "string",
+                "format": "uri"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "endpoint"
+            ],
+            "additionalProperties": false
+          },
           "displayName": {
             "type": "string",
             "minLength": 1
@@ -137121,6 +137281,24 @@
                   }
                 ]
               },
+              "inactive": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "const": "stdio-inactive"
+                  },
+                  "instruction": {
+                    "type": "string",
+                    "const": "Create a new HTTP entry."
+                  }
+                },
+                "required": [
+                  "reason",
+                  "instruction"
+                ],
+                "additionalProperties": false
+              },
               "versions": {
                 "type": "array",
                 "items": {
@@ -137147,6 +137325,24 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "inactive": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "const": "stdio-inactive"
+                        },
+                        "instruction": {
+                          "type": "string",
+                          "const": "Create a new HTTP entry."
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "instruction"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -137320,24 +137516,6 @@
                 },
                 "sink": {
                   "oneOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "kind": {
-                          "type": "string",
-                          "const": "env"
-                        },
-                        "name": {
-                          "type": "string",
-                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-                        }
-                      },
-                      "required": [
-                        "kind",
-                        "name"
-                      ],
-                      "additionalProperties": false
-                    },
                     {
                       "type": "object",
                       "properties": {
@@ -137787,24 +137965,6 @@
                       "properties": {
                         "kind": {
                           "type": "string",
-                          "const": "env"
-                        },
-                        "name": {
-                          "type": "string",
-                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-                        }
-                      },
-                      "required": [
-                        "kind",
-                        "name"
-                      ],
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "kind": {
-                          "type": "string",
                           "const": "header"
                         },
                         "name": {
@@ -138030,6 +138190,24 @@
                     }
                   ]
                 },
+                "inactive": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "stdio-inactive"
+                    },
+                    "instruction": {
+                      "type": "string",
+                      "const": "Create a new HTTP entry."
+                    }
+                  },
+                  "required": [
+                    "reason",
+                    "instruction"
+                  ],
+                  "additionalProperties": false
+                },
                 "versions": {
                   "type": "array",
                   "items": {
@@ -138056,6 +138234,24 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "inactive": {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "const": "stdio-inactive"
+                          },
+                          "instruction": {
+                            "type": "string",
+                            "const": "Create a new HTTP entry."
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "instruction"
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
@@ -138198,6 +138394,24 @@
                   }
                 ]
               },
+              "inactive": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "const": "stdio-inactive"
+                  },
+                  "instruction": {
+                    "type": "string",
+                    "const": "Create a new HTTP entry."
+                  }
+                },
+                "required": [
+                  "reason",
+                  "instruction"
+                ],
+                "additionalProperties": false
+              },
               "versions": {
                 "type": "array",
                 "items": {
@@ -138224,6 +138438,24 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "inactive": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "const": "stdio-inactive"
+                        },
+                        "instruction": {
+                          "type": "string",
+                          "const": "Create a new HTTP entry."
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "instruction"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -138499,7 +138731,33 @@
               "maxLength": 256
             }
           },
-          "declaration": {},
+          "declaration": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "http"
+              },
+              "endpoint": {
+                "type": "string",
+                "format": "uri"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "endpoint"
+            ],
+            "additionalProperties": false
+          },
           "displayName": {
             "type": "string",
             "minLength": 1
@@ -138611,6 +138869,24 @@
                   }
                 ]
               },
+              "inactive": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "const": "stdio-inactive"
+                  },
+                  "instruction": {
+                    "type": "string",
+                    "const": "Create a new HTTP entry."
+                  }
+                },
+                "required": [
+                  "reason",
+                  "instruction"
+                ],
+                "additionalProperties": false
+              },
               "versions": {
                 "type": "array",
                 "items": {
@@ -138637,6 +138913,24 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "inactive": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "const": "stdio-inactive"
+                        },
+                        "instruction": {
+                          "type": "string",
+                          "const": "Create a new HTTP entry."
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "instruction"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -138692,7 +138986,33 @@
               "maxLength": 256
             }
           },
-          "declaration": {},
+          "declaration": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "http"
+              },
+              "endpoint": {
+                "type": "string",
+                "format": "uri"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "endpoint"
+            ],
+            "additionalProperties": false
+          },
           "displayName": {
             "type": "string",
             "minLength": 1
@@ -138809,6 +139129,24 @@
                   }
                 ]
               },
+              "inactive": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "const": "stdio-inactive"
+                  },
+                  "instruction": {
+                    "type": "string",
+                    "const": "Create a new HTTP entry."
+                  }
+                },
+                "required": [
+                  "reason",
+                  "instruction"
+                ],
+                "additionalProperties": false
+              },
               "versions": {
                 "type": "array",
                 "items": {
@@ -138835,6 +139173,24 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "inactive": {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "const": "stdio-inactive"
+                        },
+                        "instruction": {
+                          "type": "string",
+                          "const": "Create a new HTTP entry."
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "instruction"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -138951,24 +139307,6 @@
                 },
                 "sink": {
                   "oneOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "kind": {
-                          "type": "string",
-                          "const": "env"
-                        },
-                        "name": {
-                          "type": "string",
-                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-                        }
-                      },
-                      "required": [
-                        "kind",
-                        "name"
-                      ],
-                      "additionalProperties": false
-                    },
                     {
                       "type": "object",
                       "properties": {
@@ -140395,6 +140733,24 @@
                     }
                   ]
                 },
+                "inactive": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "stdio-inactive"
+                    },
+                    "instruction": {
+                      "type": "string",
+                      "const": "Create a new HTTP entry."
+                    }
+                  },
+                  "required": [
+                    "reason",
+                    "instruction"
+                  ],
+                  "additionalProperties": false
+                },
                 "versions": {
                   "type": "array",
                   "items": {
@@ -140421,6 +140777,24 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "inactive": {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "const": "stdio-inactive"
+                          },
+                          "instruction": {
+                            "type": "string",
+                            "const": "Create a new HTTP entry."
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "instruction"
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
@@ -186620,5 +186994,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:4466e746f67fb6668b2b4518c7ffe553bc09a60f338fdf6957ed4017bcd96835"
+  "x-openkit-source-digest": "sha256:4e089d6a3e1c4cf064732f548d2d2d9bb6f836e3fc3c27f32f076d676a18f9c7"
 }

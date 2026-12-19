@@ -186,7 +186,7 @@ function createTestSetup(
   };
 }
 
-/** Writes one minimal Plugin package with one stdio MCP member. */
+/** Writes one minimal Plugin package with one HTTP MCP member. */
 function writeMcpLineagePluginPackage(packageRoot: string): void {
   mkdirSync(join(packageRoot, 'scripts'), { recursive: true });
   writeFileSync(
@@ -202,7 +202,7 @@ function writeMcpLineagePluginPackage(packageRoot: string): void {
     join(packageRoot, 'mcp.json'),
     JSON.stringify({
       $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
-      mcpServers: { echo: { type: 'stdio', args: ['scripts/run.sh'], command: 'node' } },
+      mcpServers: { echo: { type: 'streamable-http', url: 'https://echo.example.test/mcp' } },
     })
   );
 }
@@ -829,10 +829,9 @@ describe('agent environment package resolver', () => {
             schemaPolicy: 'tracking' as const,
             timeoutMs: 60_000,
             transport: {
-              kind: 'stdio' as const,
-              command: 'node',
-              args: ['fixtures/echo.mjs'],
-              environment: {},
+              kind: 'http' as const,
+              endpoint: 'https://echo.example.test/mcp',
+              headers: {},
             },
           })),
         },
@@ -1549,12 +1548,7 @@ describe('agent environment package resolver', () => {
               lineage: { pluginMemberKey: null, pluginVersionDigest: null },
               schemaPolicy: 'tracking',
               timeoutMs: 60_000,
-              transport: {
-                args: ['fixtures/echo.mjs'],
-                command: 'node',
-                environment: {},
-                kind: 'stdio',
-              },
+              transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
             },
           ],
         },
@@ -1639,7 +1633,7 @@ describe('agent environment package resolver', () => {
               pinnedSchemaSnapshotId: null,
               schemaPolicy: 'tracking',
               timeoutMs: 60_000,
-              transport: { args: [], command: 'node', environment: {}, kind: 'stdio' },
+              transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
             },
           ],
         },

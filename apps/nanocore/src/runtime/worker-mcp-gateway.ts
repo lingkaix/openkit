@@ -17,7 +17,7 @@ import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { StartedCapabilityCall } from '../capability/usage-ledger.js';
-import { composeWorkspaceMcpCatalog, loadResourceCatalog } from '../catalog/resource-catalog.js';
+import { composeWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
@@ -127,7 +127,7 @@ export interface WorkerMcpGateway {
       readonly toolName: string;
     }
   ): Promise<Awaited<ReturnType<Client['callTool']>>>;
-  /** Stops every gateway-owned MCP client and child process. */
+  /** Stops every gateway-owned MCP HTTP client. */
   close(): Promise<void>;
   /** Stops the cached client for one resolved server. */
   closeServer(input: WorkerMcpGatewayServerInput): Promise<void>;
@@ -175,7 +175,18 @@ export interface McpPreviewAuditContext {
   readonly requestId: string;
 }
 
-/** Creates the existing MCP SDK supervisor, optionally attributing one isolated administrator preview. */
+function requireHttp(input: WorkerMcpGatewayServerInput): void {
+  if (input.server.transport.kind !== 'http') {
+    throw new WorkerMcpGatewayCallError(
+      'mcp-server-unavailable',
+      'MCP requires HTTP.',
+      503,
+      'not-contacted'
+    );
+  }
+}
+
+/** Creates the HTTP Gateway for Worker calls or an isolated administrator preview. */
 export function createDefaultWorkerMcpGateway(
   coreDb?: CoreDb,
   previewAudit?: McpPreviewAuditContext
@@ -225,7 +236,8 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     private readonly previewAudit?: McpPreviewAuditContext
   ) {}
   /** Lists live tools, following pagination up to the page cap and the result byte bound. */
-  private async listToolsAdmitted(input: WorkerMcpGatewayServerInput): Promise<WorkerMcpLiveTools> {
+  public async listTools(input: WorkerMcpGatewayServerInput): Promise<WorkerMcpLiveTools> {
+    requireHttp(input);
     if (input.signal?.aborted) {
       throw new WorkerMcpGatewayCallError(
         'mcp-server-unavailable',
@@ -359,12 +371,13 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
   }
 
   /** Calls one MCP tool and rejects oversized results without truncation. */
-  private async callToolAdmitted(
+  public async callTool(
     input: WorkerMcpGatewayServerInput & {
       readonly arguments: Record<string, unknown>;
       readonly toolName: string;
     }
   ): Promise<Awaited<ReturnType<Client['callTool']>>> {
+    requireHttp(input);
     if (input.signal?.aborted) {
       throw new WorkerMcpGatewayCallError(
         'mcp-call-failed',
@@ -390,7 +403,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         await this.discard(key, undefined, pending);
       }
       try {
-        await this.release(key, pending, true);
+        await this.release(key, pending);
       } finally {
         input.signal?.removeEventListener('abort', forwardCancellation);
       }
@@ -419,7 +432,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           cancellation.signal.aborted,
           hasCredentials(input)
         );
-        // No Tool request was entered, but the original process group can still require recovery.
+        // No Tool request was entered, but the original HTTP session can still require recovery.
         if (this.sessions.get(key) === pending && this.teardownRequired.has(key)) {
           const teardown = this.teardowns.get(key);
           if (!teardown) throw cleanupRecoveryError(refused, 'not-contacted', input);
@@ -523,7 +536,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     } finally {
       this.requests.delete(cancellation.signal);
       try {
-        await this.release(key, pending, true);
+        await this.release(key, pending);
       } finally {
         input.signal?.removeEventListener('abort', forwardCancellation);
       }
@@ -697,7 +710,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     // Transport callbacks outlive this invocation; retain no caller admission closure in them.
     const input = { ...operationInput };
     delete input.recheckAdmission;
-    const headers = input.server.transport.kind === 'http' ? httpHeaders(input) : undefined;
+    const headers = httpHeaders(input);
     const key = workerMcpSessionKey(input);
     await this.transition(input, 'starting');
     const admission = operationInput.recheckAdmission?.();
@@ -735,14 +748,14 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         () => undefined
       );
     };
-    transport = new StreamableHTTPClientTransport(httpEndpoint(input), {
+    const transport = new StreamableHTTPClientTransport(httpEndpoint(input), {
       fetch: boundedMcpFetch(input.server.timeoutMs, hasCredentials(input)),
       ...(input.credentials?.bearer !== undefined
         ? { authProvider: { token: async () => input.credentials!.bearer } }
         : {}),
       onInsufficientScope: 'throw',
       requestInit: {
-        headers: headers!,
+        headers,
       },
     });
     // The SDK's optional sessionId declaration conflicts with exactOptionalPropertyTypes.
@@ -751,7 +764,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       requestOptions(input.server.timeoutMs, input.signal)
     );
     this.sessionTeardowns.set(key, () =>
-      closeMcpSession(client, transport, processGroupId, this.previewAudit !== undefined)
+      closeMcpSession(client, transport, this.previewAudit !== undefined)
     );
     try {
       await connection;
@@ -762,17 +775,14 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           'mcp-server-unavailable',
           'MCP server is unavailable.',
           503,
-          processGroupId === null ? 'unknown' : 'not-contacted',
+          'unknown',
           true,
-          hasCredentials(input) && processGroupId !== null,
+          false,
           {},
           { cause: error }
         );
       }
-      if (
-        hasCredentials(input) &&
-        (processGroupId !== null || error instanceof SdkError || mcpUpstreamWasContacted(error))
-      ) {
+      if (hasCredentials(input) && (error instanceof SdkError || mcpUpstreamWasContacted(error))) {
         const normalized = normalizeMcpListError(error);
         const cancelled = input.signal?.aborted && input.signal.reason === error;
         throw new WorkerMcpGatewayCallError(
@@ -782,7 +792,8 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           mcpUpstreamWasContacted(error) ? 'contacted' : 'unknown',
           cancelled,
           true,
-          normalized instanceof WorkerMcpGatewayCallError ? normalized : {}
+          normalized instanceof WorkerMcpGatewayCallError ? normalized : {},
+          { cause: error }
         );
       }
       throw error;
@@ -809,7 +820,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     // The cached promise retains cleanup ownership, but late results must not restore its authority or health.
     this.teardownRequired.add(key);
     const teardown = Promise.resolve().then(async () => {
-      // Close the registered transport first: initialization may be waiting on that same child.
+      // Close the registered transport first: initialization may be waiting on that same connection.
       await this.sessionTeardowns.get(key)?.();
       await pending?.catch(() => null);
       // Retain the existing input and teardown fence until the original close publication settles.
@@ -888,16 +899,11 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     this.activeUses.delete(key);
     if (this.teardownRequired.has(key)) return;
     const input = this.sessionInputs.get(key);
-    const timer = setTimeout(
-      () => {
-        void this.discard(key, 'inactive', pending).catch(async () => {
-          if (input) await this.transition(input, 'failed');
-        });
-      },
-      input && hasCredentials(input) && input.server.transport.kind === 'stdio'
-        ? 0
-        : MCP_SESSION_IDLE_MS
-    );
+    const timer = setTimeout(() => {
+      void this.discard(key, 'inactive', pending).catch(async () => {
+        if (input) await this.transition(input, 'failed');
+      });
+    }, MCP_SESSION_IDLE_MS);
     timer.unref();
     this.idleTimers.set(key, timer);
   }
@@ -997,7 +1003,7 @@ interface WorkerMcpSession {
 /** Proves one initialized or initializing SDK transport closed before ownership is released. */
 async function closeMcpSession(
   client: Client,
-  transport: StdioServerTransport | StreamableHTTPClientTransport,
+  transport: StreamableHTTPClientTransport,
   temporaryPreview: boolean
 ): Promise<void> {
   try {
@@ -1440,6 +1446,12 @@ export async function resolveWorkerMcpCredentials(input: {
   credentials?: WorkerMcpGatewayCredentials;
   injections: PendingMcpVaultInjection[];
 }> {
+  if (
+    input.resolved.transport.kind !== 'http' ||
+    input.resolved.credentialBindings.some((binding) => binding.sink.kind === 'env')
+  ) {
+    throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
+  }
   assertCurrentSharedMcpBinding(input);
   if (input.resolved.credentialBindings.length === 0) return { injections: [] };
   if (

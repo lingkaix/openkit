@@ -29,6 +29,7 @@ import {
   listSchedulerExecutionAttemptsForTurn,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
+import { kernelSchedulerScopeIsHeld } from '../runtime/execution-journal.js';
 import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
 import {
   readImageEnvironment,
@@ -1295,9 +1296,6 @@ describe('Worker environment App composition', () => {
     let native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> | undefined;
     let restoreCollection: (() => void) | undefined;
     let responseSettled = false;
-    let successorDispatch:
-      | ReturnType<typeof schedulerDispatch.runSchedulerDispatchLoop>
-      | undefined;
 
     try {
       applyMigrations(coreDb);
@@ -1577,24 +1575,33 @@ describe('Worker environment App composition', () => {
       }).find((candidate) => candidate.turnId === successor.id);
       if (!entry) throw new Error('Same-storage successor admission is absent.');
       const original = await vi.waitFor(() => {
-        const call = dispatchObservation.mock.calls.find(
+        const index = dispatchObservation.mock.calls.findIndex(
           ([input]) => input.coreDb === coreDb && input.callerQueueEntryId === entry.queueEntryId
-        )?.[0];
-        if (!call) throw new Error('Original successor dispatch has not entered.');
-        return call;
+        );
+        const input = dispatchObservation.mock.calls[index]?.[0];
+        const result = dispatchObservation.mock.results[index];
+        if (!input || result?.type !== 'return')
+          throw new Error('Original successor dispatch has not entered.');
+        return { input, execution: result.value };
       });
-      // App acknowledgment precedes dispatch; run the server's ordinary queued-work pass.
-      successorDispatch = schedulerDispatch.runSchedulerDispatchLoop(original);
-      const launched = native.executionFor(successor.id).launched.promise;
-      await Promise.race([
-        launched,
-        successorDispatch.then((result) => {
-          expect(result.startedTurns.map((start) => start.dispatch.entry.turnId)).toContain(
-            successor.id
-          );
-          return launched;
-        }),
+      let dispatched = await original.execution;
+      if (!dispatched.startedTurns.length) {
+        expect(dispatched.terminalResult.status).toBe('queued');
+        // A closed attempt can still hold the Workspace and Thread until the writer releases them.
+        const scopes = [
+          `workspace:${productWorkspace.id}`,
+          `thread:${productThread.id}`,
+          attached.storageRef,
+        ];
+        await vi.waitFor(() => expect(kernelSchedulerScopeIsHeld(coreDb, scopes)).toBe(false), {
+          timeout: 5000,
+        });
+        dispatched = await schedulerDispatch.runSchedulerDispatchLoop(original.input);
+      }
+      expect(dispatched.startedTurns.map((start) => start.dispatch.entry.turnId)).toEqual([
+        successor.id,
       ]);
+      await native.executionFor(successor.id).launched.promise;
       await vi.waitFor(() => expect(executor.launches).toBe(2));
 
       expect(beforeTerminalTurnIds).toEqual([predecessor.id]);
@@ -1676,7 +1683,6 @@ describe('Worker environment App composition', () => {
       releaseCollection.resolve();
       for (const entry of entered) native?.executionFor(entry.turnId).completion.resolve();
       await Promise.allSettled(entered.map((entry) => entry.execution));
-      await successorDispatch?.catch(() => undefined);
       restoreCollection?.();
       await native?.restore();
       if (!responseSettled) {

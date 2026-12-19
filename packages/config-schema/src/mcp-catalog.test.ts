@@ -182,7 +182,7 @@ describe('workspace MCP server catalog', () => {
     expect(() => WorkspaceMcpServerCatalogSchema.parse(input(2_147_483_648))).toThrow();
   });
 
-  it('resolves strict credential-free stdio entries with a stable digest', () => {
+  it('resolves strict credential-free HTTP entries with a stable digest', () => {
     const input = {
       schemaVersion: 1,
       servers: [
@@ -194,12 +194,7 @@ describe('workspace MCP server catalog', () => {
           pinnedSchemaSnapshotId: null,
           schemaPolicy: 'tracking',
           timeoutMs: 60_000,
-          transport: {
-            args: ['fixtures/echo.mjs'],
-            command: 'node',
-            environment: {},
-            kind: 'stdio',
-          },
+          transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         },
       ],
     } as const;
@@ -215,7 +210,7 @@ describe('workspace MCP server catalog', () => {
       catalogDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
       id: 'echo',
       schemaPolicy: 'tracking',
-      transport: { kind: 'stdio' },
+      transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
     });
     expect(resolveWorkspaceMcpServer({ catalog: reordered, serverId: 'echo' }).catalogDigest).toBe(
       resolved.catalogDigest
@@ -498,14 +493,7 @@ describe('workspace MCP server catalog', () => {
       pinnedSchemaSnapshotId: null,
       schemaPolicy: 'tracking' as const,
       timeoutMs: 60_000,
-      transport: {
-        args: [],
-        command: 'node',
-        cwd: null,
-        environment: {},
-        environmentValues: {},
-        kind: 'stdio' as const,
-      },
+      transport: { kind: 'http' as const, endpoint: 'https://echo.example.test/mcp', headers: {} },
     };
     const digestA = `sha256:${'a'.repeat(64)}`;
     const digestB = `sha256:${'b'.repeat(64)}`;
@@ -639,7 +627,7 @@ describe('workspace MCP server catalog', () => {
           enabled: false,
           id: 'echo',
           schemaPolicy: 'tracking',
-          transport: { command: 'node', kind: 'stdio' },
+          transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         },
       ],
     });

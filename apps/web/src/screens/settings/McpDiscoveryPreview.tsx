@@ -206,7 +206,9 @@ function Preview({ data, blocked, onFailure, onBusyChange }: Props) {
           setSinkName('');
           setValidationError(false);
         }}
-        items={data.versions.map((retained) => ({ id: retained.digest, label: retained.digest }))}
+        items={data.versions
+          .filter((retained) => retained.declaration.kind === 'http')
+          .map((retained) => ({ id: retained.digest, label: retained.digest }))}
         isDisabled={unavailable}
       />
       <TextField
@@ -270,7 +272,6 @@ function Preview({ data, blocked, onFailure, onBusyChange }: Props) {
         items={[
           { id: 'header', label: 'HTTP header' },
           { id: 'query', label: 'HTTP query parameter' },
-          { id: 'env', label: 'Stdio environment' },
         ]}
         isDisabled={unavailable}
       />

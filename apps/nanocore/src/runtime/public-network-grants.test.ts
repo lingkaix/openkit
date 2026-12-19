@@ -389,7 +389,7 @@ describe('public network route distinctions', () => {
     ).not.toThrow();
   });
 
-  it('does not infer a remote destination for a managed stdio selection', () => {
+  it('refuses a retained stdio selection as unavailable', () => {
     const mcpCatalog = WorkspaceMcpServerCatalogSchema.parse({
       schemaVersion: 1,
       servers: [
@@ -410,7 +410,7 @@ describe('public network route distinctions', () => {
         { ...manifest(), mcp: [{ id: 'local-index' }] },
         { ...facts(), mcpCatalog }
       )
-    ).not.toThrow();
+    ).toThrow(/metadata/i);
     mcpCatalog.servers[0]!.enabled = false;
     expect(() =>
       assertPublicNetworkGrants(

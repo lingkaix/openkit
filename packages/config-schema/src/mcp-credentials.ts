@@ -44,9 +44,8 @@ export const McpHttpEndpointSchema = z.url().refine((value) => {
   );
 }, 'MCP endpoints must be credential-free HTTP URLs without hash.');
 
-/** Vault credential sink owned by an MCP transport. */
-export const WorkspaceMcpCredentialSinkSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('env'), name: z.string().regex(ENVIRONMENT_NAME) }).strict(),
+/** Credential destinations for Gateway connections. */
+export const WorkspaceMcpHttpCredentialSinkSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('header'),
@@ -60,6 +59,12 @@ export const WorkspaceMcpCredentialSinkSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
   z.object({ kind: z.literal('query'), name: z.string().min(1).max(128) }).strict(),
+]);
+
+/** Retained bindings also describe the original stdio environment slots. */
+export const WorkspaceMcpCredentialSinkSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('env'), name: z.string().regex(ENVIRONMENT_NAME) }).strict(),
+  ...WorkspaceMcpHttpCredentialSinkSchema.options,
 ]);
 
 /** One logical Vault grant binding for an MCP transport sink. */

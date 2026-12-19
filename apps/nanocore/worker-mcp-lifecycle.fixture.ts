@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import {
   ListHumanAttentionResponseSchema,
@@ -61,6 +60,7 @@ import {
 import { createDemoStore } from './src/test-support/demo-store.js';
 import { testEntityId } from './src/test-support/entity-ids.js';
 import { ensureLocalUser } from './src/test-support/local-user.js';
+import { createMcpHttpStub } from './src/test-support/mcp-http-stub.js';
 import { admitTestMcpApproval } from './src/test-support/mcp-tool-policy.js';
 import {
   admitTestNativeEnvironmentForRoot,
@@ -128,7 +128,11 @@ export async function assertCapturedOutcome(
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-mcp-lifecycle-'));
   const exportRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-mcp-lifecycle-export-'));
-  const callFile = join(dataRoot, 'mcp-calls.txt');
+  const calls: string[] = [];
+  const upstream = await createMcpHttpStub({
+    echoStructured: true,
+    onCall: (message) => calls.push(message),
+  });
   const coreDb = openCoreDb(dataRoot);
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 1_000_000n);
   applyMigrations(coreDb);
@@ -176,14 +180,7 @@ export async function assertCapturedOutcome(
         lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking',
         timeoutMs: 2_000,
-        transport: {
-          args: [
-            fileURLToPath(new URL('./src/test-support/mcp-stdio-stub.mjs', import.meta.url)),
-            callFile,
-          ],
-          command: process.execPath,
-          kind: 'stdio',
-        },
+        transport: { kind: 'http', endpoint: upstream.url },
       },
     ],
   });
@@ -702,7 +699,7 @@ export async function assertCapturedOutcome(
       });
       repositoryApprovalId = String(result.structuredContent!.requestId);
       toolCall = result;
-      expect(existsSync(callFile)).toBe(false);
+      expect(calls).toEqual([]);
     } else {
       const deliveryDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       try {
@@ -1020,7 +1017,7 @@ export async function assertCapturedOutcome(
           (usage) => usage.capabilityCallId === refused.executionCallId
         )
       ).toEqual([]);
-      expect(existsSync(callFile)).toBe(false);
+      expect(calls).toEqual([]);
       const publication = store.getTurnById(refused.publicationTurnId!);
       expect(publication.status).toBe('failed');
       expect(publication.items).toContainEqual(
@@ -1156,14 +1153,14 @@ export async function assertCapturedOutcome(
     } finally {
       workspaceDb.sqlite.close();
     }
-    if (!refuseFirst)
-      expect(readFileSync(callFile, 'utf8').trim().split('\n')).toEqual(['public-task']);
-    else expect(existsSync(callFile)).toBe(false);
+    if (!refuseFirst) expect(calls).toEqual(['public-task']);
+    else expect(calls).toEqual([]);
   } finally {
     resultPublication.mockRestore();
     startup.restore();
     execution.mockRestore();
     await workerMcpGateway.close();
+    await upstream.close();
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
     rmSync(exportRoot, { force: true, recursive: true });

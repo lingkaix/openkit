@@ -2,7 +2,6 @@ import { type OperationInput, SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
-import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   Button,
@@ -23,6 +22,9 @@ type Definitions = typeof SERVER_MCP_OPERATION_DEFINITIONS;
 type MutationId = Extract<keyof Definitions, `administration.server-mcp-${string}`>;
 type Mutation = { [K in MutationId]: { operation: K; input: OperationInput<K> } }[MutationId];
 type Run = <K extends MutationId>(operation: K, input: OperationInput<K>) => void;
+type HttpBinding = NonNullable<
+  OperationInput<'administration.server-mcp-update-binding'>['credentialBindings']
+>[number];
 type Detail = Awaited<ReturnType<CoreClient['operations']['administration.server-mcp-read']>>;
 /** Parse explicit comma-separated tool names without inventing an allowlist. */
 function tools(value: string) {
@@ -54,10 +56,7 @@ export function SharedMcpScreen() {
   const [newId, setNewId] = useState('');
   const [newName, setNewName] = useState('');
   const [newEndpoint, setNewEndpoint] = useState('');
-  const [newCommand, setNewCommand] = useState('');
-  const [newArgs, setNewArgs] = useState('');
   const [newTools, setNewTools] = useState('');
-  const [kind, setKind] = useState('http');
   const [validationError, setValidationError] = useState(false);
   const [previewPending, setPreviewPending] = useState(false);
   const [previewFailure, setPreviewFailure] = useState<number | null>(null);
@@ -201,6 +200,9 @@ export function SharedMcpScreen() {
                           ? 'enabled for selection'
                           : 'inactive'}
                     </p>
+                    {entry.inactive ? (
+                      <p className="text-xs text-fg-muted">{entry.inactive.instruction}</p>
+                    ) : null}
                   </div>
                   <Button
                     size="sm"
@@ -226,7 +228,7 @@ export function SharedMcpScreen() {
           {selected && detail.isError ? (
             <InlineAlert message="Couldn't read the selected configuration. Reload before changing it." />
           ) : null}
-          {selected && detail.data && !detail.isError ? (
+          {selected && detail.data && !detail.data.entry.inactive && !detail.isError ? (
             <McpDiscoveryPreview
               key={`preview:${selected}:${detail.dataUpdatedAt}`}
               data={detail.data}
@@ -252,40 +254,12 @@ export function SharedMcpScreen() {
               onChange={setNewName}
               isDisabled={blocked}
             />
-            <Picker
-              label="New transport"
-              selectedKey={kind}
-              onSelectionChange={(key) => setKind(String(key))}
-              items={[
-                { id: 'http', label: 'HTTP' },
-                { id: 'stdio', label: 'Local stdio' },
-              ]}
+            <TextField
+              label="New HTTP endpoint"
+              value={newEndpoint}
+              onChange={setNewEndpoint}
               isDisabled={blocked}
             />
-            {kind === 'http' ? (
-              <TextField
-                label="New HTTP endpoint"
-                value={newEndpoint}
-                onChange={setNewEndpoint}
-                isDisabled={blocked}
-              />
-            ) : (
-              <>
-                <TextField
-                  label="New stdio command"
-                  value={newCommand}
-                  onChange={setNewCommand}
-                  isDisabled={blocked}
-                />
-                <ArgumentsField
-                  label="New stdio arguments"
-                  description="One argument per line. No credential material."
-                  value={newArgs}
-                  onChange={setNewArgs}
-                  isDisabled={blocked}
-                />
-              </>
-            )}
             <TextField
               label="New allowed tools"
               description="Comma-separated exact tool names, or leave empty for inactive discovery with no binding. Configuration does not discover or call tools."
@@ -294,12 +268,7 @@ export function SharedMcpScreen() {
               isDisabled={blocked}
             />
             <Button
-              isDisabled={
-                blocked ||
-                !newId.trim() ||
-                !newName.trim() ||
-                !(kind === 'http' ? newEndpoint : newCommand).trim()
-              }
+              isDisabled={blocked || !newId.trim() || !newName.trim() || !newEndpoint.trim()}
               onPress={() =>
                 run('administration.server-mcp-create', {
                   id: newId.trim(),
@@ -307,14 +276,7 @@ export function SharedMcpScreen() {
                   allowedTools: tools(newTools),
                   expectedRevision: supply.data?.revision ?? 0,
                   requestId: createRequestId(),
-                  declaration:
-                    kind === 'http'
-                      ? { kind: 'http', endpoint: newEndpoint.trim() }
-                      : {
-                          kind: 'stdio',
-                          command: newCommand.trim(),
-                          args: newArgs.split('\n').filter(Boolean),
-                        },
+                  declaration: { kind: 'http', endpoint: newEndpoint.trim() },
                 })
               }
             >
@@ -333,20 +295,14 @@ export function SharedMcpScreen() {
 /** Keep an exact read's editable draft until a deliberate reread or completed mutation. */
 function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run: Run }) {
   const { entry } = data;
-  const selected = data.versions.find((version) => version.digest === entry.currentVersionDigest);
+  const selected = data.versions.find(
+    (version) => version.digest === entry.currentVersionDigest
+  )?.declaration;
   const [allowed, setAllowed] = useState(entry.allowedTools.join(', '));
   const [schemaPolicy, setSchemaPolicy] = useState(entry.schemaPolicy ?? 'tracking');
   const [pin, setPin] = useState(data.pinnedSchemaSnapshotId ?? '');
   const [timeout, setTimeout] = useState(String(entry.timeoutMs ?? 60000));
-  const [endpoint, setEndpoint] = useState(
-    selected?.declaration.kind === 'http' ? selected.declaration.endpoint : ''
-  );
-  const [command, setCommand] = useState(
-    selected?.declaration.kind === 'stdio' ? selected.declaration.command : ''
-  );
-  const [args, setArgs] = useState(
-    selected?.declaration.kind === 'stdio' ? selected.declaration.args.join('\n') : ''
-  );
+  const [endpoint, setEndpoint] = useState(selected?.kind === 'http' ? selected.endpoint : '');
   const [bindings, setBindings] = useState(data.credentialBindings);
   const [bindingsChanged, setBindingsChanged] = useState(false);
   const [slot, setSlot] = useState('');
@@ -355,13 +311,17 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
   const [sinkKind, setSinkKind] = useState('header');
   const [presentation, setPresentation] = useState('raw');
   const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const httpBindings = bindings.every(
+    (binding): binding is HttpBinding => binding.sink.kind !== 'env'
+  );
   const invalid =
+    (bindingsChanged && !httpBindings) ||
     !tools(allowed).length ||
     !Number.isInteger(Number(timeout)) ||
     Number(timeout) <= 0 ||
     Number(timeout) > 2147483647 ||
     (schemaPolicy === 'pinned' && !pin.trim());
-  const unavailable = blocked || entry.availability === 'removed';
+  const unavailable = blocked || !!entry.inactive || entry.availability === 'removed';
   /** Preserve omitted credential bindings unless the user explicitly edits their full list. */
   function save(enabled: boolean) {
     run('administration.server-mcp-update-binding', {
@@ -374,7 +334,7 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
       schemaPolicy: schemaPolicy as 'tracking' | 'pinned',
       timeoutMs: Number(timeout),
       ...(schemaPolicy === 'pinned' ? { pinnedSchemaSnapshotId: pin.trim() } : {}),
-      ...(bindingsChanged ? { credentialBindings: bindings } : {}),
+      ...(bindingsChanged && httpBindings ? { credentialBindings: bindings } : {}),
     });
   }
   return (
@@ -450,7 +410,6 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
         items={[
           { id: 'header', label: 'HTTP header' },
           { id: 'query', label: 'HTTP query parameter' },
-          { id: 'env', label: 'Stdio environment' },
         ]}
         isDisabled={unavailable}
       />
@@ -484,7 +443,7 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
             {
               slot: slot.trim(),
               vaultGrantId: grant.trim(),
-              sink: { kind: sinkKind as 'header' | 'query' | 'env', name: sinkName.trim() },
+              sink: { kind: sinkKind as 'header' | 'query', name: sinkName.trim() },
               presentation: presentation as 'raw' | 'bearer',
             },
           ]);
@@ -507,13 +466,33 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
       <h3 className="text-sm font-bold text-fg">Immutable versions</h3>
       {data.versions.map((version) => (
         <ListRow key={version.digest} className="flex-wrap">
-          <p className="min-w-0 flex-1 break-all text-xs text-fg-muted">
-            {version.digest} · {version.createdAt}
-            {version.digest === entry.currentVersionDigest ? ' · current' : ''}
-          </p>
+          <div className="min-w-0 flex-1 break-all text-xs text-fg-muted">
+            <p>
+              {version.digest} · {version.createdAt}
+              {version.digest === entry.currentVersionDigest ? ' · current' : ''}
+            </p>
+            {version.declaration.kind === 'stdio' ? (
+              <dl>
+                <dt>Retained stdio command</dt>
+                <dd className="whitespace-pre-wrap">
+                  <code>{redactSecretShapedText(version.declaration.command)}</code>
+                </dd>
+                <dt>Arguments</dt>
+                <dd>
+                  <code>
+                    {JSON.stringify(version.declaration.args.map(redactSecretShapedText))}
+                  </code>
+                </dd>
+              </dl>
+            ) : null}
+          </div>
           <Button
             size="sm"
-            isDisabled={unavailable || version.digest === entry.currentVersionDigest}
+            isDisabled={
+              unavailable ||
+              version.declaration.kind !== 'http' ||
+              version.digest === entry.currentVersionDigest
+            }
             onPress={() =>
               run('administration.server-mcp-select-version', {
                 mcpId: entry.id,
@@ -527,37 +506,16 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
           </Button>
         </ListRow>
       ))}
-      {selected ? (
+      {selected?.kind === 'http' ? (
         <>
-          {selected.declaration.kind === 'http' ? (
-            <TextField
-              label="Version HTTP endpoint"
-              value={endpoint}
-              onChange={setEndpoint}
-              isDisabled={unavailable}
-            />
-          ) : (
-            <>
-              <TextField
-                label="Version stdio command"
-                value={command}
-                onChange={setCommand}
-                isDisabled={unavailable}
-              />
-              <ArgumentsField
-                label="Version stdio arguments"
-                value={args}
-                onChange={setArgs}
-                isDisabled={unavailable}
-              />
-            </>
-          )}
+          <TextField
+            label="Version HTTP endpoint"
+            value={endpoint}
+            onChange={setEndpoint}
+            isDisabled={unavailable}
+          />
           <Button
-            isDisabled={
-              unavailable ||
-              invalid ||
-              !(selected.declaration.kind === 'http' ? endpoint : command).trim()
-            }
+            isDisabled={unavailable || invalid || !endpoint.trim()}
             onPress={() =>
               run('administration.server-mcp-stage-version', {
                 mcpId: entry.id,
@@ -566,14 +524,7 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
                 allowedTools: tools(allowed),
                 expectedRevision: data.revision,
                 requestId: createRequestId(),
-                declaration:
-                  selected.declaration.kind === 'http'
-                    ? { ...selected.declaration, endpoint: endpoint.trim() }
-                    : {
-                        ...selected.declaration,
-                        command: command.trim(),
-                        args: args.split('\n').filter(Boolean),
-                      },
+                declaration: { ...selected, endpoint: endpoint.trim() },
               })
             }
           >
@@ -607,30 +558,5 @@ function McpEditor({ data, blocked, run }: { data: Detail; blocked: boolean; run
         </Button>
       ) : null}
     </Card>
-  );
-}
-/** Keep argument boundaries explicit through the existing React Aria text-area behavior. */
-function ArgumentsField({
-  label,
-  value,
-  onChange,
-  isDisabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  isDisabled: boolean;
-  description?: string;
-}) {
-  return (
-    <AriaTextField
-      value={value}
-      onChange={onChange}
-      isDisabled={isDisabled}
-      className="flex flex-col gap-1"
-    >
-      <Label className="ok-field-label text-fg-muted">{label}</Label>
-      <TextArea className="min-h-20 rounded-ok border border-border bg-card p-3 text-sm text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg" />
-    </AriaTextField>
   );
 }

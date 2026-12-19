@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { describe, expect, it, vi } from 'vitest';
 import { reconstructImportedWorkspaceCatalog } from '../test-support/catalog-portability-fixture.js';
@@ -57,7 +57,7 @@ function skillTree(body = '# Hello\n'): Array<{
   ];
 }
 
-function writeStdioPluginPackage(packageRoot: string, scriptBody: string): void {
+function writeHttpPluginPackage(packageRoot: string, scriptBody: string): void {
   mkdirSync(join(packageRoot, 'skills', 'alpha'), { recursive: true });
   mkdirSync(join(packageRoot, 'scripts'), { recursive: true });
   writeFileSync(
@@ -77,7 +77,7 @@ function writeStdioPluginPackage(packageRoot: string, scriptBody: string): void 
     join(packageRoot, 'mcp.json'),
     JSON.stringify({
       $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
-      mcpServers: { echo: { type: 'stdio', args: ['scripts/run.sh'], command: 'node' } },
+      mcpServers: { echo: { type: 'streamable-http', url: 'https://echo.example.test/mcp' } },
     })
   );
 }
@@ -231,7 +231,7 @@ describe('workspace resource catalog', () => {
       });
     };
     try {
-      writeStdioPluginPackage(treeRoot, 'console.log("echo");');
+      writeHttpPluginPackage(treeRoot, 'console.log("echo");');
       const original = bindMember(importPackage(), 'echo');
       // The prior writer allocated this entry-based key. Publish that valid retained
       // binding shape over genuine admitted records; the fixture grants no authority.
@@ -468,7 +468,7 @@ describe('workspace resource catalog', () => {
       const treeRoot = join(dataRoot, 'source');
       const workspaceId = testEntityId('ws', 'format-refusal');
       try {
-        writeStdioPluginPackage(treeRoot, 'console.log("echo");');
+        writeHttpPluginPackage(treeRoot, 'console.log("echo");');
         writeFileSync(
           join(treeRoot, 'plugin.json'),
           JSON.stringify({ $schema: schema, name: 'demo-pack' })
@@ -502,7 +502,7 @@ describe('workspace resource catalog', () => {
       const treeRoot = join(dataRoot, 'source');
       const workspaceId = testEntityId('ws', 'manifest-refusal');
       try {
-        writeStdioPluginPackage(treeRoot, 'console.log("echo");');
+        writeHttpPluginPackage(treeRoot, 'console.log("echo");');
         writeFileSync(
           join(treeRoot, 'plugin.json'),
           JSON.stringify({
@@ -530,6 +530,10 @@ describe('workspace resource catalog', () => {
   );
 
   it.each([
+    {
+      label: 'retired stdio',
+      server: { type: 'stdio', command: 'node', args: ['scripts/run.sh'] },
+    },
     { label: 'null arguments', server: { type: 'stdio', command: 'node', args: null } },
     { label: 'null environment', server: { type: 'stdio', command: 'node', env: null } },
     {
@@ -547,7 +551,7 @@ describe('workspace resource catalog', () => {
     const treeRoot = join(dataRoot, 'source');
     const workspaceId = testEntityId('ws', 'component-refusal');
     try {
-      writeStdioPluginPackage(treeRoot, 'console.log("echo");');
+      writeHttpPluginPackage(treeRoot, 'console.log("echo");');
       writeFileSync(
         join(treeRoot, 'mcp.json'),
         JSON.stringify({
@@ -598,7 +602,7 @@ describe('workspace resource catalog', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-mcp-format-'));
     const treeRoot = join(dataRoot, 'source');
     try {
-      writeStdioPluginPackage(treeRoot, 'console.log("echo");');
+      writeHttpPluginPackage(treeRoot, 'console.log("echo");');
       writeFileSync(
         join(treeRoot, 'mcp.json'),
         JSON.stringify({
@@ -622,93 +626,6 @@ describe('workspace resource catalog', () => {
       rmSync(dataRoot, { force: true, recursive: true });
     }
   });
-
-  it.each([
-    '/tmp/outside-plugin',
-    'scripts',
-    '../outside',
-    './scripts/../../outside',
-    `\${PLUGIN_ROOT}/../outside`,
-    `\${PLUGIN_DATA}/../outside`,
-    `\${PLUGIN_ROOT}/scripts/../../../outside`,
-    `\${HOME}/scripts`,
-  ])('refuses imported stdio cwd %s before explicitly requested publication', (cwd) => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-cwd-invalid-'));
-    const treeRoot = join(dataRoot, 'source');
-    const workspaceId = testEntityId('ws', 'cwd-invalid');
-    try {
-      writeStdioPluginPackage(treeRoot, 'console.log("echo");');
-      writeFileSync(
-        join(treeRoot, 'mcp.json'),
-        JSON.stringify({
-          $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
-          mcpServers: { echo: { type: 'stdio', command: 'node', cwd } },
-        })
-      );
-      expect(() =>
-        importWorkspacePlugin({
-          createdAt: '2026-10-30T00:00:00.000Z',
-          dataRoot,
-          expectedRevision: 0,
-          install: true,
-          selectedPackageKeys: ['mcp/echo'],
-          producer: { id: testEntityId('usr', 'cwd-invalid'), kind: 'user' },
-          treeRoot,
-          workspaceId,
-        })
-      ).toThrow(/mcp\/echo/);
-      expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(0);
-    } finally {
-      rmSync(dataRoot, { force: true, recursive: true });
-    }
-  });
-
-  it.each([
-    { cwd: undefined, expectedDirectory: '/verified-plugin' },
-    { cwd: './', expectedDirectory: '/verified-plugin' },
-    { cwd: './scripts', expectedDirectory: '/verified-plugin/scripts' },
-    { cwd: `./literal-\${UNKNOWN}`, expectedDirectory: `/verified-plugin/literal-\${UNKNOWN}` },
-    { cwd: `\${PLUGIN_ROOT}`, expectedDirectory: '/verified-plugin' },
-    { cwd: `\${PLUGIN_ROOT}/scripts`, expectedDirectory: '/verified-plugin/scripts' },
-    { cwd: `\${PLUGIN_DATA}`, expectedDirectory: '/binding-data' },
-    { cwd: `\${PLUGIN_DATA}/state/../cache`, expectedDirectory: '/binding-data/cache' },
-  ])(
-    'keeps valid imported stdio cwd $cwd rooted at its declared directory',
-    ({ cwd, expectedDirectory }) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-cwd-valid-'));
-      const treeRoot = join(dataRoot, 'source');
-      try {
-        writeStdioPluginPackage(treeRoot, 'console.log("echo");');
-        writeFileSync(
-          join(treeRoot, 'mcp.json'),
-          JSON.stringify({
-            $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
-            mcpServers: { echo: { type: 'stdio', command: 'node', cwd } },
-          })
-        );
-        const imported = importWorkspacePlugin({
-          createdAt: '2026-10-30T00:00:00.000Z',
-          dataRoot,
-          expectedRevision: 0,
-          install: true,
-          producer: { id: testEntityId('usr', 'cwd-valid'), kind: 'user' },
-          treeRoot,
-          workspaceId: testEntityId('ws', 'cwd-valid'),
-        });
-        const declaration = imported.catalog.mcp.versions[0]!.declaration;
-        expect(declaration).toMatchObject({ command: 'node', kind: 'stdio' });
-        if (declaration.kind !== 'stdio') throw new Error('Expected the declared stdio transport.');
-        // The Gateway expands these two placeholders before process spawn. Equivalent
-        // declaration encodings are valid only when they retain the declared root.
-        const effectiveDirectory = (declaration.cwd ?? '/verified-plugin')
-          .replaceAll(`\${PLUGIN_ROOT}`, '/verified-plugin')
-          .replaceAll(`\${PLUGIN_DATA}`, '/binding-data');
-        expect(resolve(effectiveDirectory)).toBe(expectedDirectory);
-      } finally {
-        rmSync(dataRoot, { force: true, recursive: true });
-      }
-    }
-  );
 
   it('refuses candidate entropy failure before changing catalog or payload bytes', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-candidate-entropy-'));
@@ -768,7 +685,7 @@ describe('workspace resource catalog', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-extensions-'));
     const packageRoot = join(dataRoot, 'plugin-source');
     try {
-      writeStdioPluginPackage(packageRoot, 'console.log("echo");');
+      writeHttpPluginPackage(packageRoot, 'console.log("echo");');
       const imported = importWorkspacePlugin({
         createdAt: '2026-09-08T00:00:00.000Z',
         dataRoot,
@@ -806,7 +723,6 @@ describe('workspace resource catalog', () => {
         entryId: mcp.entryId,
         digest: mcp.digest,
         expectedRevision: candidate.catalog.revision,
-        stdioHostAuthorized: true,
       });
       const bound = updateMcpBinding({
         dataRoot,
@@ -900,8 +816,8 @@ describe('workspace resource catalog', () => {
       ).toThrow();
       const corrupt = structuredClone(extended) as typeof bound;
       const declaration = corrupt.mcp.versions[0]!.declaration;
-      if (declaration.kind !== 'stdio') throw new Error('Expected a produced stdio declaration');
-      declaration.command = 'different-command';
+      if (declaration.kind !== 'http') throw new Error('Expected a produced HTTP declaration');
+      declaration.endpoint = 'https://different.example.test/';
       writeFileSync(path, JSON.stringify(corrupt));
       expect(() =>
         loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
@@ -951,7 +867,7 @@ describe('workspace resource catalog', () => {
         workspaceId,
       };
       try {
-        writeStdioPluginPackage(treeRoot, 'console.log("first");');
+        writeHttpPluginPackage(treeRoot, 'console.log("first");');
         if (kind === 'skill') rmSync(join(treeRoot, 'mcp.json'));
         else rmSync(join(treeRoot, 'skills'), { recursive: true });
         const first = importWorkspacePlugin({ ...request, expectedRevision: 0 });
@@ -1049,7 +965,7 @@ describe('workspace resource catalog', () => {
         workspaceId,
       };
       try {
-        writeStdioPluginPackage(treeRoot, 'console.log("first");');
+        writeHttpPluginPackage(treeRoot, 'console.log("first");');
         rmSync(join(treeRoot, 'mcp.json'));
         const first = importWorkspacePlugin({ ...request, expectedRevision: 0 });
         const sourceMember = first.version.members[0]!;
@@ -1129,7 +1045,7 @@ describe('workspace resource catalog', () => {
         workspaceId,
       };
       try {
-        writeStdioPluginPackage(treeRoot, 'console.log("first");');
+        writeHttpPluginPackage(treeRoot, 'console.log("first");');
         if (kind === 'skill') rmSync(join(treeRoot, 'mcp.json'));
         else rmSync(join(treeRoot, 'skills'), { recursive: true });
         const first = importWorkspacePlugin({ ...request, expectedRevision: 0 });
@@ -1516,7 +1432,7 @@ describe('workspace resource catalog', () => {
         createMcpConfig({
           createdAt: '2026-09-08T00:00:00.000Z',
           dataRoot,
-          declaration: { args: ['fixtures/echo.mjs'], command: 'node', kind: 'stdio' },
+          declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           displayName: 'Generative',
           expectedRevision: 0,
           id,
@@ -1541,14 +1457,7 @@ describe('workspace resource catalog', () => {
                 lineage: { pluginMemberKey: null, pluginVersionDigest: null },
                 schemaPolicy: 'tracking',
                 timeoutMs: 1000,
-                transport: {
-                  kind: 'stdio',
-                  command: 'node',
-                  args: [],
-                  cwd: null,
-                  environment: {},
-                  environmentValues: {},
-                },
+                transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
               },
             ],
           },
@@ -1772,7 +1681,7 @@ describe('workspace resource catalog', () => {
       const created = createMcpConfig({
         createdAt: '2026-09-08T00:00:00.000Z',
         dataRoot,
-        declaration: { args: ['fixtures/echo.mjs'], command: 'node', kind: 'stdio' },
+        declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         displayName: 'Echo',
         expectedRevision: 0,
         owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
@@ -1804,7 +1713,7 @@ describe('workspace resource catalog', () => {
       expect(projected.servers[0]).toMatchObject({
         enabled: true,
         id: 'echo',
-        transport: { command: 'node', kind: 'stdio' },
+        transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
       });
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
@@ -1837,7 +1746,7 @@ describe('workspace resource catalog', () => {
         join(packageRoot, 'mcp.json'),
         JSON.stringify({
           $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
-          mcpServers: { echo: { type: 'stdio', args: ['fixtures/echo.mjs'], command: 'node' } },
+          mcpServers: { echo: { type: 'streamable-http', url: 'https://echo.example.test/mcp' } },
         })
       );
       const imported = importWorkspacePlugin({
@@ -1964,7 +1873,11 @@ describe('workspace resource catalog', () => {
   it('keeps MCP version identity scoped to the owning entry', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-mcp-scope-'));
     try {
-      const declaration = { args: ['fixtures/echo.mjs'], command: 'node', kind: 'stdio' as const };
+      const declaration = {
+        kind: 'http' as const,
+        endpoint: 'https://echo.example.test/mcp',
+        headers: {},
+      };
       const first = createMcpConfig({
         createdAt: '2026-09-08T00:00:00.000Z',
         dataRoot,
@@ -1986,59 +1899,6 @@ describe('workspace resource catalog', () => {
         'echo',
         'echo-two',
       ]);
-    } finally {
-      rmSync(dataRoot, { force: true, recursive: true });
-    }
-  });
-
-  it('requires deployment-admin authority to select a new stdio version while enabled', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-stdio-admin-'));
-    try {
-      const created = createMcpConfig({
-        allowedTools: ['echo'],
-        createdAt: '2026-09-08T00:00:00.000Z',
-        dataRoot,
-        declaration: { args: ['fixtures/echo.mjs'], command: 'node', kind: 'stdio' },
-        displayName: 'Echo',
-        expectedRevision: 0,
-        selectCurrent: true,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-      });
-      updateMcpBinding({
-        binding: {
-          allowedTools: ['echo'],
-          credentialBindings: [],
-          enabled: true,
-          pinnedSchemaSnapshotId: null,
-          revision: 1,
-          schemaPolicy: 'tracking',
-          timeoutMs: 60_000,
-        },
-        dataRoot,
-        entryId: 'echo',
-        expectedRevision: created.catalog.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-      });
-      const next = createMcpConfig({
-        createdAt: '2026-09-08T00:01:00.000Z',
-        dataRoot,
-        declaration: { args: ['fixtures/other.mjs'], command: 'node', kind: 'stdio' },
-        displayName: 'Echo',
-        expectedRevision: created.catalog.revision + 1,
-        id: 'echo',
-        persist: true,
-        selectCurrent: false,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-      });
-      expect(() =>
-        selectMcpVersion({
-          dataRoot,
-          digest: next.version.digest,
-          entryId: 'echo',
-          expectedRevision: next.catalog.revision,
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-        })
-      ).toThrow(CatalogForbiddenError);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
@@ -2096,11 +1956,11 @@ describe('workspace resource catalog', () => {
     }
   });
 
-  it('changes catalogDigest when plugin scripts change but MCP command arguments stay the same', () => {
+  it('changes catalogDigest when plugin scripts change but the MCP endpoint stays the same', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-plugin-digest-'));
     const packageRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-digest-'));
     try {
-      writeStdioPluginPackage(packageRoot, 'echo v1\n');
+      writeHttpPluginPackage(packageRoot, 'echo v1\n');
       const first = importWorkspacePlugin({
         createdAt: '2026-09-08T00:00:00.000Z',
         dataRoot,
@@ -2163,14 +2023,13 @@ describe('workspace resource catalog', () => {
         digest: secondVersion.digest,
         entryId: 'echo',
         expectedRevision: second.catalog.revision,
-        stdioHostAuthorized: true,
         owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
       });
       const projected = projectEffectiveWorkspaceMcpCatalog(reselected);
       expect(projected.servers[0]?.packageRootDigest).toBe(second.version.digest);
       expect(projected.servers[0]?.transport).toMatchObject({
-        args: ['scripts/run.sh'],
-        command: 'node',
+        kind: 'http',
+        endpoint: 'https://echo.example.test/mcp',
       });
       expect(
         resolveWorkspaceMcpServer({ catalog: projected, serverId: 'echo' }).catalogDigest
