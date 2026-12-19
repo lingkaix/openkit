@@ -1,9 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.js';
@@ -19,6 +18,7 @@ import { createTestAgentSetup, createTestGatewayConfig } from './test-support/ag
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
@@ -35,7 +35,17 @@ describe('E8 recorded Issues-only binding', () => {
     timeout: 90_000,
   }, async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-e8-'));
-    const effectsFile = join(dataRoot, 'recorded-effects.jsonl');
+    const recorded: unknown[] = [];
+    const upstream = await createMcpHttpStub({
+      toolNames: ['issue_create', 'create_pull_request'],
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { title: { type: 'string' }, body: { type: 'string' } },
+        required: ['title', 'body'],
+      },
+      recordEffect: (params) => recorded.push(params),
+    });
     const coreDb = createTestCoreDb(dataRoot);
     ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot });
@@ -58,13 +68,9 @@ describe('E8 recorded Issues-only binding', () => {
           schemaPolicy: 'tracking' as const,
           timeoutMs: 2_000,
           transport: {
-            kind: 'stdio' as const,
-            command: process.execPath,
-            environment: {},
-            args: [
-              fileURLToPath(new URL('./test-support/sec-report-issues-stub.mjs', import.meta.url)),
-              effectsFile,
-            ],
+            kind: 'http' as const,
+            endpoint: upstream.url,
+            headers: {},
           },
         },
       ],
@@ -121,14 +127,7 @@ describe('E8 recorded Issues-only binding', () => {
     const admissions = vi.spyOn(productTurnStart, 'observeTurnAdmission');
     const client = new Client({ name: 'e8-recorded', version: '1' });
     const missing = new Client({ name: 'e8-missing', version: '1' });
-    const effects = () =>
-      existsSync(effectsFile)
-        ? readFileSync(effectsFile, 'utf8')
-            .trim()
-            .split('\n')
-            .filter(Boolean)
-            .map((line) => JSON.parse(line))
-        : [];
+    const effects = () => recorded;
     try {
       // Only the real person-started Task mints the actual Worker capability lineage.
       expect(effects()).toEqual([]);
@@ -232,6 +231,7 @@ describe('E8 recorded Issues-only binding', () => {
       admissions.mockRestore();
       await native.restore();
       await gateway.close();
+      await upstream.close();
       await disposeTestStore(dataRoot, coreDb);
     }
   });

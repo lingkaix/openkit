@@ -12,8 +12,7 @@ import {
 } from 'node:http2';
 import { connect as connectTcp, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type {
   AdministratorCleanupReadResponse,
@@ -56,6 +55,7 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../dist/test-support/stock-nanohost-peer.js';
+import { createMcpHttpStub, type McpHttpStub } from '../src/test-support/mcp-http-stub.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -63,7 +63,6 @@ import {
   startNanoCoreHarness,
 } from './_lib/harness.js';
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const smokeRequestId = '0190f4c8-0000-7000-8000-000000000601';
 const integrationHeader = 'x-openkit-integration-binding';
 const artifactBytes = Buffer.from('L3 native artifact bytes');
@@ -133,7 +132,7 @@ interface LifecycleCaseResources {
   h2?: ClientHttp2Session;
   harness?: NanoCoreHarness;
   provider?: Awaited<ReturnType<typeof startInferenceProvider>>;
-  mcpServerPids: Set<number>;
+  upstream?: McpHttpStub;
   cleaned: boolean;
   bodySettled: boolean;
 }
@@ -149,12 +148,7 @@ async function cleanupLifecycleCaseResources(
   if (resources.harness)
     await (force ? resources.harness.kill() : resources.harness.stop()).catch(() => {});
   await resources.provider?.close().catch(() => {});
-  for (const pid of resources.mcpServerPids) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {}
-  }
-  resources.mcpServerPids.clear();
+  await resources.upstream?.close();
   if (resources.fixtureRoot)
     await rm(resources.fixtureRoot, { force: true, recursive: true }).catch(() => {});
   if (resources.dataRoot)
@@ -227,7 +221,6 @@ async function runPublicWorkerMcpLifecycle() {
   const resources: LifecycleCaseResources = {
     bodySettled: false,
     cleaned: false,
-    mcpServerPids: new Set(),
   };
   activeLifecycleStageLog = stages;
   onTestFailed(({ task }) => {
@@ -256,12 +249,16 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
   resources.dataRoot = dataRoot;
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'openkit-public-worker-mcp-fixture-'));
   resources.fixtureRoot = fixtureRoot;
-  const callFile = join(fixtureRoot, 'mcp-calls.txt');
+  const callLog: string[] = [];
   let harness: NanoCoreHarness | undefined;
   let provider: Awaited<ReturnType<typeof startInferenceProvider>> | undefined;
   let h2: ClientHttp2Session | undefined;
-  const mcpServerPids = resources.mcpServerPids;
   try {
+    const upstream = await createMcpHttpStub({
+      echoStructured: true,
+      onCall: (message) => callLog.push(message),
+    });
+    resources.upstream = upstream;
     // The existing administration owner creates its private Thread before any model is configured.
     harness = resources.harness = await startNanoCoreHarness({
       coreMode: 'server',
@@ -322,7 +319,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     );
     const { workspaceId, threadId } = await createPublicWorkerThread(
       app,
-      callFile,
+      upstream.url,
       'Public Worker MCP lifecycle'
     );
     await publicOperation(
@@ -348,9 +345,6 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       {}
     ));
     await prepareAndActivateEnvironment(app, h2, administrationThreadId);
-    const setMcpServerPid = (pid: number) => {
-      mcpServerPids.add(pid);
-    };
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
@@ -358,24 +352,23 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       workspaceId,
       threadId,
       requestId: smokeRequestId,
-      callFile,
+      callLog,
       expectedMcpCalls: 1,
       delayedAck: {
         beforeToolOutput: provider.beforeToolOutput,
         wait: (sequence) => waitForHeldWorkerAcknowledgement(fixtureRoot, sequence),
       },
       reusableHandle: true,
-      setMcpServerPid,
     });
     assert.ok(firstTurn.artifactId, 'The first Turn must submit a Work Artifact.');
-    const sibling = await createPublicWorkerThread(app, callFile, 'Public Worker MCP sibling');
+    const sibling = await createPublicWorkerThread(app, upstream.url, 'Public Worker MCP sibling');
     const siblingTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
       physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       ...sibling,
       requestId: randomUUID(),
-      callFile,
+      callLog,
       expectedMcpCalls: 2,
       retiringSandbox: {
         sandboxId: firstTurn.sandboxId,
@@ -383,7 +376,6 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
         integrationBindingRef: firstTurn.integrationBindingRef,
       },
       reusableHandle: true,
-      setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, siblingTurn.turnId);
     assert.equal(existsSync(dataRoot), true);
@@ -392,9 +384,10 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     );
     assert.equal(previousTarget.ready, true);
     await stopWorkerPeer(harness, firstPeer.closed);
-    assert.ok(mcpServerPids.size > 0);
-    await Promise.all([...mcpServerPids].map(waitForProcessExit));
-    mcpServerPids.clear();
+    assert.equal(
+      upstream.observed.filter((value) => value.includes('|DELETE|')).length,
+      upstream.observed.filter((value) => value.endsWith('|initialize')).length
+    );
     await assertPortClosed(nanoHostPort);
 
     harness = resources.harness = await startNanoCoreHarness({
@@ -453,21 +446,21 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       workspaceId,
       threadId,
       requestId: randomUUID(),
-      callFile,
+      callLog,
       expectedMcpCalls: 3,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
       startupPredecessor: {
         incarnationId: siblingTurn.incarnationId,
         storage: siblingTurn.storage,
       },
-      setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, secondTurn.turnId);
     assert.deepEqual(provider.calls, ['tool', 'answer', 'tool', 'answer', 'tool', 'answer']);
     await stopWorkerPeer(harness, secondPeer.closed);
-    assert.ok(mcpServerPids.size > 0);
-    await Promise.all([...mcpServerPids].map(waitForProcessExit));
-    mcpServerPids.clear();
+    assert.equal(
+      upstream.observed.filter((value) => value.includes('|DELETE|')).length,
+      upstream.observed.filter((value) => value.endsWith('|initialize')).length
+    );
     await assertPortClosed(nanoHostPort);
   } finally {
     await cleanupLifecycleCaseResources(resources);
@@ -476,7 +469,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
 }
 
 /** Creates one public Workspace, Thread and governed MCP declaration. */
-async function createPublicWorkerThread(app: PublicApp, callFile: string, name: string) {
+async function createPublicWorkerThread(app: PublicApp, endpoint: string, name: string) {
   const workspace = await publicOperation<{ id: string }>(
     app,
     'workspace.create',
@@ -505,14 +498,7 @@ async function createPublicWorkerThread(app: PublicApp, callFile: string, name: 
       id: 'echo',
       displayName: 'Echo fixture',
       allowedTools: ['echo'],
-      declaration: {
-        kind: 'stdio',
-        command: process.execPath,
-        args: [join(repoRoot, 'apps/nanocore/src/test-support/mcp-stdio-stub.mjs'), callFile],
-        cwd: null,
-        environment: {},
-        environmentSlots: {},
-      },
+      declaration: { kind: 'http', endpoint },
       expectedRevision: catalog.revision,
       requestId: randomUUID(),
     },
@@ -616,7 +602,7 @@ async function runPublicWorkerMcpTurn(input: {
   workspaceId: string;
   threadId: string;
   requestId: string;
-  callFile: string;
+  callLog: string[];
   expectedMcpCalls: number;
   delayedAck?: {
     beforeToolOutput(callback: () => Promise<void>): void;
@@ -630,10 +616,8 @@ async function runPublicWorkerMcpTurn(input: {
   };
   reusableHandle?: boolean;
   startupPredecessor?: { incarnationId: string; storage: EffectCommand['storage'] };
-  setMcpServerPid: (pid: number) => void;
 }) {
-  const { app, h2, workspaceId, threadId, requestId, callFile, expectedMcpCalls, setMcpServerPid } =
-    input;
+  const { app, h2, workspaceId, threadId, requestId, callLog, expectedMcpCalls } = input;
   let taskFailure: unknown = null;
   const taskInput = {
     workspaceId,
@@ -1058,14 +1042,10 @@ async function runPublicWorkerMcpTurn(input: {
     );
     const details = structured as Record<string, unknown>;
     assert.equal(details.message, 'l3-public');
-    const mcpServerPid = Number(details.pid);
-    assert.ok(Number.isSafeInteger(mcpServerPid) && mcpServerPid > 0, 'MCP stub pid is invalid.');
-    setMcpServerPid(mcpServerPid);
   } finally {
     await mcpClient.close();
   }
   await assertWorkerInferenceAnswer(h2, inferenceToken, environmentPackage, toolCall, toolResult);
-  const callLog = (await readFile(callFile, 'utf8')).trim().split('\n');
   assert.deepEqual(
     callLog,
     Array.from({ length: expectedMcpCalls }, () => 'l3-public')
@@ -2540,21 +2520,6 @@ async function waitForH2Connect(client: ClientHttp2Session) {
       throw new Error('Timed out connecting to the NanoHost HTTP/2 listener.');
     }),
   ]);
-}
-
-/** Waits until the gateway-owned MCP stub no longer exists. */
-async function waitForProcessExit(pid: number) {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return;
-      throw error;
-    }
-    await sleep(25);
-  }
-  throw new Error(`Gateway-owned MCP process ${pid} survived NanoCore shutdown.`);
 }
 
 /** Proves the disposable native listener no longer accepts TCP connections. */

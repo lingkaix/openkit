@@ -11355,7 +11355,7 @@ describe('nanocore server', () => {
           bindingRevision: 1,
           lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           schemaPolicy: 'tracking',
-          transport: { command: 'node', kind: 'stdio' },
+          transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         },
       ],
     });

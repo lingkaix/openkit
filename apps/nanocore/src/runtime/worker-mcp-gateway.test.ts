@@ -1,16 +1,13 @@
-// openkit-test-platform: posix
-import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { describe, expect, it, vi } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { applyMigrations } from '../storage/migrate.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { mcpToolSchemaContentDigest } from './mcp-tool-schema-snapshots.js';
@@ -824,32 +821,8 @@ describe('worker MCP gateway', () => {
 
   it('classifies bounded result, crash, and tool-error effects', async () => {
     const gateway = createDefaultWorkerMcpGateway();
-    const server = resolveWorkspaceMcpServer({
-      catalog: {
-        schemaVersion: 1,
-        servers: [
-          {
-            allowedTools: ['echo'],
-            credentialBindings: [],
-            enabled: true,
-            id: 'echo',
-            pinnedSchemaSnapshotId: null,
-            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
-            bindingRevision: 1,
-            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-            schemaPolicy: 'tracking',
-            timeoutMs: 5_000,
-            transport: {
-              args: [fileURLToPath(new URL('../test-support/mcp-stdio-stub.mjs', import.meta.url))],
-              command: process.execPath,
-              environment: {},
-              kind: 'stdio',
-            },
-          },
-        ],
-      },
-      serverId: 'echo',
-    });
+    const upstream = await createMcpHttpStub({ callFaults: true });
+    const server = httpTestServer(upstream.url, 5000);
 
     try {
       await expect(
@@ -884,12 +857,14 @@ describe('worker MCP gateway', () => {
       ).rejects.toMatchObject({ code: 'mcp-call-failed', upstreamEffect: 'contacted' });
     } finally {
       await gateway.close();
+      await upstream.close();
     }
   });
 
   it('classifies a tool-call timeout after successful initialization', async () => {
     const gateway = createDefaultWorkerMcpGateway();
-    const server = stdioTestServer(5_000);
+    const upstream = await createMcpHttpStub({ delayMs: 1500 });
+    const server = httpTestServer(upstream.url, 750);
 
     try {
       await expect(
@@ -899,7 +874,7 @@ describe('worker MCP gateway', () => {
       });
       await expect(
         gateway.callTool({
-          arguments: { message: 'timeout' },
+          arguments: { message: 'delayed' },
           server,
           toolName: 'echo',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -910,6 +885,7 @@ describe('worker MCP gateway', () => {
       ).toBe('degraded');
     } finally {
       await gateway.close();
+      await upstream.close();
     }
   });
 
@@ -995,16 +971,16 @@ describe('worker MCP gateway', () => {
     }
   });
 
-  it('cancels an in-flight stdio call and fences its session', async () => {
+  it('cancels an in-flight HTTP call and fences its session', async () => {
     const gateway = createDefaultWorkerMcpGateway();
-    const callLog = join(mkdtempSync(join(tmpdir(), 'mcp-inflight-')), 'calls.log');
-    const server = stdioTestServer(2_000, callLog);
+    const upstream = await createMcpHttpStub({ delayMs: 1500 });
+    const server = httpTestServer(upstream.url, 2000);
     const cancellation = new AbortController();
 
     try {
       await gateway.listTools({ server, workspaceId: 'ws_00000000-0000-7000-8000-000000000001' });
       const call = gateway.callTool({
-        arguments: { message: 'timeout' },
+        arguments: { message: 'delayed' },
         server,
         signal: cancellation.signal,
         toolName: 'echo',
@@ -1012,7 +988,7 @@ describe('worker MCP gateway', () => {
       });
       await vi.waitFor(
         () => {
-          expect(readFileSync(callLog, 'utf8')).toContain('timeout');
+          expect(upstream.observed.some((value) => value.endsWith('|tools/call'))).toBe(true);
         },
         { timeout: 5_000 }
       );
@@ -1027,12 +1003,14 @@ describe('worker MCP gateway', () => {
       ).toBe('degraded');
     } finally {
       await gateway.close();
+      await upstream.close();
     }
   });
 
   it('does not dispatch a pre-cancelled call or misclassify a provider race', async () => {
     const gateway = createDefaultWorkerMcpGateway();
-    const server = stdioTestServer(2_000);
+    const upstream = await createMcpHttpStub({ echoStructured: true });
+    const server = httpTestServer(upstream.url, 2000);
     const preCancelled = new AbortController();
     preCancelled.abort();
 
@@ -1086,6 +1064,7 @@ describe('worker MCP gateway', () => {
       }
     } finally {
       await gateway.close();
+      await upstream.close();
     }
   });
 
@@ -1103,7 +1082,7 @@ describe('worker MCP gateway', () => {
 
     try {
       const listing = gateway.listTools({
-        server: stdioTestServer(2_000),
+        server: httpTestServer('https://echo.example.test/mcp', 2000),
         signal: cancellation.signal,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });

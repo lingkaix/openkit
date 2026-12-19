@@ -180,6 +180,8 @@ The unified gateway is the target implementation projection for agent capabiliti
 
 The gateway provides stable local or protocol-level endpoints for LLM, MCP, tool, network, context, and credential-mediated calls while Core retains routing, policy, metering, audit, and rate-limit control.
 
+The MCP Gateway contacts catalog servers over Streamable HTTP only. It never starts a stdio child, including for administrator discovery or a previously prepared call. Retained grants and history confer no authority to redirect a binding to a replacement endpoint.
+
 In local deployments, the gateway may be a Core-local service, loopback endpoint, adapter hook, or in-process provider dispatcher.
 
 In container or remote deployments, the gateway may be projected into the agent environment through a network proxy, runtime adapter, or managed service.

@@ -405,7 +405,7 @@ describe('runtime config loading and reload planning', () => {
             lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking',
             timeoutMs: 30_000,
-            transport: { kind: 'stdio', command: 'node', args: ['fixtures/echo.mjs'] },
+            transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           },
         ],
       })
@@ -738,7 +738,7 @@ describe('runtime config loading and reload planning', () => {
             lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking',
             timeoutMs,
-            transport: { args: ['fixtures/echo.mjs'], command: 'node', kind: 'stdio' },
+            transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           },
         ],
       });

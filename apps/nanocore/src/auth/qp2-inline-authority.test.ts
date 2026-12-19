@@ -272,9 +272,26 @@ describe('QP-2c remaining inline authority', () => {
     }
   });
 
-  it('requires Server workspace.configure for stdio activation while Workspace configuration remains allowed', async () => {
+  it('permits Workspace HTTP configuration and refuses stdio even for an administrator', async () => {
     const f = await fixture();
     const app = f.session(FIXTURE_LOCAL_USER_ID);
+    const id = randomUUID();
+    const rejected = await app.request(
+      ...operationRequest(
+        'catalog.mcp-create',
+        {
+          workspaceId: f.workspace.id,
+          id: 'host',
+          displayName: 'Host',
+          allowedTools: ['echo'],
+          declaration: { kind: 'stdio', command: 'node', args: [] },
+          expectedRevision: 0,
+          requestId: id,
+        },
+        { headers: { 'x-openkit-request-id': id } }
+      )
+    );
+    expect(rejected.status).toBe(400);
     const createRequestId = randomUUID();
     const created = await app.request(
       ...operationRequest(
@@ -284,7 +301,7 @@ describe('QP-2c remaining inline authority', () => {
           id: 'host',
           displayName: 'Host',
           allowedTools: ['echo'],
-          declaration: { kind: 'stdio', command: '/usr/bin/true', args: [] },
+          declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           expectedRevision: 0,
           requestId: createRequestId,
         },
@@ -316,10 +333,6 @@ describe('QP-2c remaining inline authority', () => {
     removeOperationGrants('workspace.configure', true);
     // Ordinary Workspace mutation remains eligible; disabling does not activate host code.
     expect((await binding(false)).status).toBe(200);
-    const before = loadWorkspaceResourceCatalog(f.root, f.workspace.id);
-    const denied = await binding(true);
-    // Core Policy Technical Administration: Workspace configuration cannot grant Server host-code activation.
-    expect(denied.status).toBe(403);
-    expect(loadWorkspaceResourceCatalog(f.root, f.workspace.id)).toEqual(before);
+    expect((await binding(true)).status).toBe(200);
   });
 });

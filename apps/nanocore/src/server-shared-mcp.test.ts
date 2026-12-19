@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { Server as HttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { serve } from '@hono/node-server';
 import {
@@ -434,12 +433,11 @@ async function sharedSetup(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 /** Builds actual Workspace-owned stdio supply through the existing Vault and catalog operations. */
-async function workspaceStdioFixture(initializing = false) {
+async function workspaceHttpFixture() {
   const f = await fixture();
   const workspaceId = f.workspaces[0]!.id;
-  const pidFile = join(f.dataRoot, 'resident.pid');
-  const descendantFile = join(f.dataRoot, 'resident-descendant.json');
-  const requestFile = join(f.dataRoot, 'resident-calls');
+  const upstream = await createMcpHttpStub();
+  cleanups.push(() => upstream.close());
   const reference = await f.call('vault.secret-create', {
     workspaceId,
     secretKind: 'github-token',
@@ -455,20 +453,7 @@ async function workspaceStdioFixture(initializing = false) {
     displayName: 'Resident Workspace MCP',
     expectedRevision: 0,
     allowedTools: ['echo'],
-    declaration: {
-      kind: 'stdio',
-      command: process.execPath,
-      args: [
-        fileURLToPath(new URL('./test-support/mcp-stdio-stub.mjs', import.meta.url)),
-        requestFile,
-      ],
-      environment: {
-        OPENKIT_MCP_SERVER_PID_FILE: pidFile,
-        OPENKIT_MCP_DESCENDANT_PID_FILE: descendantFile,
-        ...(initializing ? { OPENKIT_MCP_INIT_HANG: '1' } : {}),
-      },
-      environmentSlots: { OPENKIT_MCP_DESCENDANT_SECRET: { credentialSlot: 'auth' } },
-    },
+    declaration: { kind: 'http', endpoint: upstream.url },
   });
   const owner = { kind: 'workspace' as const, workspaceId };
   const catalog = loadResourceCatalog(f.dataRoot, owner);
@@ -487,7 +472,7 @@ async function workspaceStdioFixture(initializing = false) {
         slot: 'auth',
         vaultGrantId: grant.grantId,
         presentation: 'raw',
-        sink: { kind: 'env', name: 'OPENKIT_MCP_DESCENDANT_SECRET' },
+        sink: { kind: 'header', name: 'X-Test' },
       },
     ],
   });
@@ -499,61 +484,10 @@ async function workspaceStdioFixture(initializing = false) {
     workspaceId,
     reference,
     grant,
-    pidFile,
-    descendantFile,
-    requestFile,
+    upstream,
   };
 }
 
-/**
- * One failure bound shared by all of a case's marker waits, counted from the first wait, for
- * markers whose producing call is still pending: half of the 30 s test budget, leaving room for
- * the revocation and cleanup. The write event ends a passing wait.
- */
-const MARKER_FAILURE_MS = 15_000;
-
-/**
- * Waits for a fixture child's marker file event. The marker is the ordering signal; the call that
- * should produce it settling first is an immediate failure, never a reason to keep waiting, and a
- * still-pending call fails at the case's shared deadline so the test body reaches its cleanup.
- */
-async function waitForMarker(
-  path: string,
-  ready: () => boolean,
-  settled: Promise<unknown>,
-  deadlineAt: number
-) {
-  let changed = Promise.withResolvers<'changed'>();
-  const watcher = watch(dirname(path), (_event, name) => {
-    if (name === basename(path)) changed.resolve('changed');
-  });
-  const ended = settled.then(
-    () => 'settled' as const,
-    () => 'settled' as const
-  );
-  let expiry: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<'expired'>((resolve) => {
-    expiry = setTimeout(() => resolve('expired'), Math.max(0, deadlineAt - Date.now()));
-  });
-  try {
-    while (!ready()) {
-      const outcome = await Promise.race([changed.promise, ended, expired]);
-      changed = Promise.withResolvers<'changed'>();
-      if (ready()) break;
-      if (outcome === 'settled')
-        throw new Error(`${basename(path)} was not written before its call settled.`);
-      if (outcome === 'expired')
-        throw new Error(
-          `${basename(path)} was not written within ${MARKER_FAILURE_MS} ms of the first marker wait while its call was pending.`
-        );
-    }
-  } finally {
-    clearTimeout(expiry);
-    watcher.close();
-  }
-}
-
-/** Checks the normalized refusal while excluding broken authentication or test routing. */
 function expectRefusal(result: { status: number; body: unknown }) {
   expect(result.body).toMatchObject({
     error: {
@@ -1319,355 +1253,206 @@ describe('Server-shared MCP through governed Worker routes', () => {
   );
 });
 
-describe.skipIf(process.platform === 'win32')(
-  'Workspace Vault revocation of resident Gateway stdio',
-  () => {
-    it.each([
-      ['grant', 'resident', 'removed-binding'],
-      ['reference', 'resident', 'current-binding'],
-      ['narrow', 'resident', 'current-binding'],
-      ['grant', 'initializing', 'current-binding'],
-      ['grant', 'in-flight', 'current-binding'],
-      ['grant', 'resident', 'signal-refused'],
-    ] as const)(
-      'joins %s revocation to %s physical closure (%s)',
-      async (target, phase, condition) => {
-        const f = await workspaceStdioFixture(phase === 'initializing');
-        let childPid = 0;
-        let activity: Promise<unknown> | undefined;
-        let gatewayOutcome: Promise<unknown> | undefined;
-        let discovered: Promise<unknown> | undefined;
-        let mutation: Promise<unknown> | undefined;
-        let deadline: ReturnType<typeof setTimeout> | undefined;
-        let refusedSignal: ReturnType<typeof vi.spyOn> | undefined;
-        const kill = process.kill.bind(process);
-        try {
-          let pending: ReturnType<typeof f.worker.call> | undefined;
-          if (phase !== 'initializing') {
-            // Reuse exactly the input admitted by successful real Worker discovery. The Gateway
-            // owns this retained session and tool call without an unrelated native Worker ledger.
-            const discovery = vi.spyOn(f.workerMcpGateway, 'listTools');
-            expect((await f.worker.list()).status).toBe(200);
-            const admitted = discovery.mock.calls[0]![0];
-            discovery.mockRestore();
-            // Discovery closed its prior child. Both paths need fresh physical-session evidence.
-            for (const marker of [f.pidFile, f.descendantFile, f.requestFile])
-              rmSync(marker, { force: true });
-            if (phase === 'in-flight') {
-              gatewayOutcome = f.workerMcpGateway
-                .callTool({
-                  ...admitted,
-                  signal: undefined,
-                  toolName: 'echo',
-                  arguments: { message: 'timeout' },
-                })
-                .then(
-                  () => null,
-                  (error: unknown) => error
-                );
-              activity = gatewayOutcome.then(() => undefined);
-            } else {
-              // Discovery returns after the fresh child is up: its marker must already exist.
-              discovered = f.workerMcpGateway.listTools({ ...admitted, signal: undefined });
-              await discovered;
-            }
-          } else {
-            pending = f.worker.call('resident');
-            activity = pending.then(
-              () => undefined,
-              () => undefined
-            );
+describe('Workspace Vault revocation of Gateway HTTP sessions', () => {
+  it.each(['grant', 'reference', 'narrow'] as const)(
+    'closes the resident HTTP session on %s revocation',
+    async (target) => {
+      const f = await workspaceHttpFixture();
+      expect((await f.worker.list()).status).toBe(200);
+      const operation =
+        target === 'reference'
+          ? 'vault.secret-revoke'
+          : target === 'narrow'
+            ? 'vault.grant-narrow'
+            : 'vault.grant-revoke';
+      const response = await f.send(operation, {
+        workspaceId: f.workspaceId,
+        ...(target === 'reference'
+          ? { referenceId: f.reference.referenceId }
+          : { grantId: f.grant.grantId }),
+        ...(target === 'narrow' ? { constraints: { targetCapabilityId: 'mcp.call-tool' } } : {}),
+      });
+      expect(response.status).toBe(200);
+      expect(getVaultGrant(f.coreDb, f.grant.grantId)?.status).toBe('revoked');
+      expect(f.upstream.observed.some((value) => value.includes('|DELETE|'))).toBe(true);
+      const before = f.upstream.observed.length;
+      expectRefusal(await f.worker.call('blocked'));
+      expect(f.upstream.observed).toHaveLength(before);
+    }
+  );
+
+  it('links Workspace MCP resolution outcomes to the admitted actor without duplicate use records', async () => {
+    for (const outcome of ['succeeded', 'failed'] as const) {
+      // Each package starts without a cached schema, so discovery must resolve its credential.
+      const f = await workspaceHttpFixture();
+      const db = f.workspaceDbs[0]!;
+      const observedUseIds = new Set(listVaultUseRecords(db).map((use) => use.useId));
+      if (outcome === 'failed')
+        f.materialResolution.mockImplementationOnce(() => {
+          throw new VaultBackendError('reference-not-found', 'Synthetic resolution failure.');
+        });
+      const initialResolutions = f.materialResolution.mock.calls.length;
+      const result = await f.worker.list();
+      expect(f.materialResolution).toHaveBeenCalledTimes(initialResolutions + 1);
+      if (outcome === 'succeeded')
+        expect(result.body).toMatchObject({ result: { tools: expect.any(Array) } });
+      else expectRefusal(result);
+      const added = listVaultUseRecords(db).filter((use) => !observedUseIds.has(use.useId));
+      // Vault's Plan-before-Use-before-Receipt rule requires one resolution record, not a second producer.
+      expect(added).toHaveLength(1);
+      const use = added[0]!;
+      observedUseIds.add(use.useId);
+      expect(use).toMatchObject({
+        vaultReferenceId: f.reference.referenceId,
+        grantId: f.grant.grantId,
+        ownerScope: 'workspace',
+        workspaceId: f.workspaceId,
+        launchId: f.worker.pkg.scope.launchId,
+        planId: expect.any(String),
+        capabilityCallId: expect.any(String),
+        auditEventId: expect.any(String),
+        outcome,
+        failureCode: outcome === 'failed' ? 'reference-not-found' : null,
+      });
+      const audit = listWorkspaceAuditEvents(db, f.workspaceId).find(
+        (event) => event.id === use.auditEventId
+      );
+      // Core Vault requires reference, scope, actor context and injection-path auditability.
+      expect(audit).toMatchObject({
+        action: 'vault.resolve',
+        actor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+        workspaceId: f.workspaceId,
+        launchId: use.launchId,
+        capabilityCallId: use.capabilityCallId,
+        vaultGrantId: use.grantId,
+        resource: `vault:${use.vaultReferenceId}`,
+        outcome,
+      });
+      expect(JSON.stringify({ use, audit })).not.toContain(JSON.stringify(canary).slice(1, -1));
+      await revokeVaultGrant(f.coreDb, { grantId: f.grant.grantId });
+      const resolutions = f.materialResolution.mock.calls.length;
+      expectRefusal(await f.worker.call('must-not-resolve'));
+      expect(f.materialResolution).toHaveBeenCalledTimes(resolutions);
+      expect(
+        listVaultUseRecords(db)
+          .map((use) => use.useId)
+          .sort()
+      ).toEqual([...observedUseIds].sort());
+    }
+  });
+
+  it('rechecks a grant revoked after material resolution before HTTP contact', async () => {
+    const f = await workspaceHttpFixture();
+    expect(f.upstream.observed).toEqual([]);
+
+    const resolutions = f.materialResolution.mock.calls.length;
+    const emit = Worker.prototype.emit;
+    const reached = Promise.withResolvers<void>();
+    let deliver: (() => void) | undefined;
+    let heldUseId: string | undefined;
+    let enabled = true;
+    let settled = false;
+    const hold = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
+      this: Worker,
+      event: string | symbol,
+      ...args: unknown[]
+    ) {
+      const reply = controlWorkerReply(args[0]) as
+        | {
+            operation?: string;
+            status?: string;
+            result?: {
+              kind?: string;
+              value?: {
+                useId?: string;
+                ownerScope?: string;
+                workspaceId?: string;
+                vaultReferenceId?: string;
+                grantId?: string;
+                outcome?: string;
+              };
+            };
           }
-          const markerDeadline = Date.now() + MARKER_FAILURE_MS;
-          // The child writes its PID after process start and SDK import: wait for that write, not a fixed window.
-          await waitForMarker(
-            f.pidFile,
-            () => existsSync(f.pidFile) && readFileSync(f.pidFile, 'utf8') !== '',
-            (pending ?? gatewayOutcome ?? discovered)!,
-            markerDeadline
-          );
-          childPid = Number(readFileSync(f.pidFile, 'utf8'));
-          expect(Number.isInteger(childPid) && childPid > 1).toBe(true);
-          expect(kill(childPid, 0)).toBe(true);
-          if (phase === 'in-flight') {
-            await waitForMarker(
-              f.requestFile,
-              () =>
-                existsSync(f.requestFile) &&
-                readFileSync(f.requestFile, 'utf8').includes('timeout'),
-              gatewayOutcome,
-              markerDeadline
-            );
-          }
-          const descendant =
-            phase === 'initializing'
-              ? undefined
-              : (JSON.parse(readFileSync(f.descendantFile, 'utf8')) as {
-                  pid: number;
-                  supervisorPid: number;
-                });
-          if (condition === 'removed-binding') {
-            const current = loadResourceCatalog(f.dataRoot, f.owner);
-            removeMcpEntry({
-              dataRoot: f.dataRoot,
-              owner: f.owner,
-              mcpId: serverId,
-              expectedRevision: current.revision,
-            });
-            expect(kill(childPid, 0)).toBe(true);
-          }
-          if (condition === 'signal-refused') {
-            const groupId = descendant!.supervisorPid;
-            refusedSignal = vi.spyOn(process, 'kill').mockImplementation(((
-              pid: number,
-              signal?: NodeJS.Signals | number
-            ) => {
-              if (pid === -groupId || pid === groupId) {
-                throw Object.assign(new Error('Fixture-owned group signal refused.'), {
-                  code: 'EPERM',
-                });
-              }
-              return kill(pid, signal);
-            }) as typeof process.kill);
-          }
-          const operation =
-            target === 'reference'
-              ? 'vault.secret-revoke'
-              : target === 'narrow'
-                ? 'vault.grant-narrow'
-                : 'vault.grant-revoke';
-          const input = {
-            workspaceId: f.workspaceId,
-            ...(target === 'reference'
-              ? { referenceId: f.reference.referenceId }
-              : { grantId: f.grant.grantId }),
-            ...(target === 'narrow'
-              ? { constraints: { targetCapabilityId: 'mcp.call-tool' } }
-              : {}),
-          };
-          const revoking = f.send(operation, input);
-          mutation = revoking.then(
-            () => undefined,
-            () => undefined
-          );
-          const response = await Promise.race([
-            revoking,
-            new Promise<never>((_, reject) => {
-              deadline = setTimeout(
-                () => reject(new Error('Revocation waited for the normal MCP request timeout.')),
-                4_000
-              );
-            }),
-          ]);
-          expect(getVaultGrant(f.coreDb, f.grant.grantId)?.status).toBe('revoked');
-          if (condition === 'signal-refused') {
-            expect(response.status).toBe(409);
-            await expect(response.json()).resolves.toMatchObject({ code: 'recovery_required' });
-            expect(kill(childPid, 0)).toBe(true);
-            expect(kill(descendant!.pid, 0)).toBe(true);
-          } else {
-            expect(response.status).toBe(200);
-            expect(() => kill(childPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
-            if (descendant)
-              expect(() => kill(descendant.pid, 0)).toThrow(
-                expect.objectContaining({ code: 'ESRCH' })
-              );
-            if (pending) expectRefusal(await pending);
-            if (gatewayOutcome)
-              await expect(gatewayOutcome).resolves.toMatchObject({ code: 'mcp-call-failed' });
-          }
-        } finally {
-          if (deadline) clearTimeout(deadline);
-          refusedSignal?.mockRestore();
-          // Release an unadmitted initializer before asking the real owner to reap the whole group.
-          if (phase === 'initializing' && (childPid || existsSync(f.pidFile))) {
-            const pid = childPid || Number(readFileSync(f.pidFile, 'utf8'));
-            try {
-              kill(pid, 'SIGTERM');
-            } catch (error) {
-              expect(error).toHaveProperty('code', 'ESRCH');
-            }
-          }
-          await f.workerMcpGateway.closeWorkspace(f.workspaceId);
-          await activity;
-          await mutation;
-        }
+        | undefined;
+      const use = reply?.result?.value;
+      if (
+        enabled &&
+        !heldUseId &&
+        event === 'message' &&
+        reply?.operation === 'vault' &&
+        reply.status === 'ok' &&
+        reply.result?.kind === 'use-create' &&
+        use?.useId &&
+        use.ownerScope === 'workspace' &&
+        use.workspaceId === f.workspaceId &&
+        use.vaultReferenceId === f.reference.referenceId &&
+        use.grantId === f.grant.grantId &&
+        use.outcome === 'succeeded'
+      ) {
+        heldUseId = use.useId;
+        // Hold the genuine Workspace acknowledgement after material resolution and commit.
+        deliver = () => emit.call(this, event, ...args);
+        reached.resolve();
+        return true;
+      }
+      return emit.call(this, event, ...args);
+    });
+    const release = () => {
+      enabled = false;
+      const pending = deliver;
+      deliver = undefined;
+      pending?.();
+    };
+    const outcome = f.worker.call('must-not-start').then(
+      (value) => {
+        settled = true;
+        return { ok: true as const, value };
+      },
+      () => {
+        settled = true;
+        return { ok: false as const };
       }
     );
-
-    it('links Workspace MCP resolution outcomes to the admitted actor without duplicate use records', async () => {
-      for (const outcome of ['succeeded', 'failed'] as const) {
-        // Each package starts without a cached schema, so discovery must resolve its credential.
-        const f = await workspaceStdioFixture();
-        const db = f.workspaceDbs[0]!;
-        const observedUseIds = new Set(listVaultUseRecords(db).map((use) => use.useId));
-        if (outcome === 'failed')
-          f.materialResolution.mockImplementationOnce(() => {
-            throw new VaultBackendError('reference-not-found', 'Synthetic resolution failure.');
-          });
-        const initialResolutions = f.materialResolution.mock.calls.length;
-        const result = await f.worker.list();
-        expect(f.materialResolution).toHaveBeenCalledTimes(initialResolutions + 1);
-        if (outcome === 'succeeded')
-          expect(result.body).toMatchObject({ result: { tools: expect.any(Array) } });
-        else expectRefusal(result);
-        const added = listVaultUseRecords(db).filter((use) => !observedUseIds.has(use.useId));
-        // Vault's Plan-before-Use-before-Receipt rule requires one resolution record, not a second producer.
-        expect(added).toHaveLength(1);
-        const use = added[0]!;
-        observedUseIds.add(use.useId);
-        expect(use).toMatchObject({
-          vaultReferenceId: f.reference.referenceId,
-          grantId: f.grant.grantId,
-          ownerScope: 'workspace',
-          workspaceId: f.workspaceId,
-          launchId: f.worker.pkg.scope.launchId,
-          planId: expect.any(String),
-          capabilityCallId: expect.any(String),
-          auditEventId: expect.any(String),
-          outcome,
-          failureCode: outcome === 'failed' ? 'reference-not-found' : null,
-        });
-        const audit = listWorkspaceAuditEvents(db, f.workspaceId).find(
-          (event) => event.id === use.auditEventId
-        );
-        // Core Vault requires reference, scope, actor context and injection-path auditability.
-        expect(audit).toMatchObject({
-          action: 'vault.resolve',
-          actor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
-          workspaceId: f.workspaceId,
-          launchId: use.launchId,
-          capabilityCallId: use.capabilityCallId,
-          vaultGrantId: use.grantId,
-          resource: `vault:${use.vaultReferenceId}`,
-          outcome,
-        });
-        expect(JSON.stringify({ use, audit })).not.toContain(JSON.stringify(canary).slice(1, -1));
-        await revokeVaultGrant(f.coreDb, { grantId: f.grant.grantId });
-        const resolutions = f.materialResolution.mock.calls.length;
-        expectRefusal(await f.worker.call('must-not-resolve'));
-        expect(f.materialResolution).toHaveBeenCalledTimes(resolutions);
-        expect(
-          listVaultUseRecords(db)
-            .map((use) => use.useId)
-            .sort()
-        ).toEqual([...observedUseIds].sort());
-      }
-    });
-
-    it('rechecks a grant revoked after material resolution before registering a new child', async () => {
-      const f = await workspaceStdioFixture();
-      expect(existsSync(f.pidFile)).toBe(false);
-      expect(existsSync(f.descendantFile)).toBe(false);
-      const resolutions = f.materialResolution.mock.calls.length;
-      const emit = Worker.prototype.emit;
-      const reached = Promise.withResolvers<void>();
-      let deliver: (() => void) | undefined;
-      let heldUseId: string | undefined;
-      let enabled = true;
-      let settled = false;
-      const hold = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
-        this: Worker,
-        event: string | symbol,
-        ...args: unknown[]
-      ) {
-        const reply = controlWorkerReply(args[0]) as
-          | {
-              operation?: string;
-              status?: string;
-              result?: {
-                kind?: string;
-                value?: {
-                  useId?: string;
-                  ownerScope?: string;
-                  workspaceId?: string;
-                  vaultReferenceId?: string;
-                  grantId?: string;
-                  outcome?: string;
-                };
-              };
-            }
-          | undefined;
-        const use = reply?.result?.value;
-        if (
-          enabled &&
-          !heldUseId &&
-          event === 'message' &&
-          reply?.operation === 'vault' &&
-          reply.status === 'ok' &&
-          reply.result?.kind === 'use-create' &&
-          use?.useId &&
-          use.ownerScope === 'workspace' &&
-          use.workspaceId === f.workspaceId &&
-          use.vaultReferenceId === f.reference.referenceId &&
-          use.grantId === f.grant.grantId &&
-          use.outcome === 'succeeded'
-        ) {
-          heldUseId = use.useId;
-          // Hold the genuine Workspace acknowledgement after material resolution and commit.
-          deliver = () => emit.call(this, event, ...args);
-          reached.resolve();
-          return true;
-        }
-        return emit.call(this, event, ...args);
-      });
-      const release = () => {
-        enabled = false;
-        const pending = deliver;
-        deliver = undefined;
-        pending?.();
-      };
-      const outcome = f.worker.call('must-not-start').then(
-        (value) => {
-          settled = true;
-          return { ok: true as const, value };
-        },
-        () => {
-          settled = true;
-          return { ok: false as const };
-        }
-      );
-      try {
-        await Promise.race([
-          reached.promise,
-          outcome.then(() => {
-            throw new Error('Worker request settled before the real Workspace Use reply.');
+    try {
+      await Promise.race([
+        reached.promise,
+        outcome.then(() => {
+          throw new Error('Worker request settled before the real Workspace Use reply.');
+        }),
+      ]);
+      expect(settled).toBe(false);
+      expect(f.materialResolution).toHaveBeenCalledTimes(resolutions + 1);
+      expect(listVaultUseRecords(f.workspaceDbs[0]!)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            useId: heldUseId,
+            vaultReferenceId: f.reference.referenceId,
+            grantId: f.grant.grantId,
+            outcome: 'succeeded',
           }),
-        ]);
-        expect(settled).toBe(false);
-        expect(f.materialResolution).toHaveBeenCalledTimes(resolutions + 1);
-        expect(listVaultUseRecords(f.workspaceDbs[0]!)).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              useId: heldUseId,
-              vaultReferenceId: f.reference.referenceId,
-              grantId: f.grant.grantId,
-              outcome: 'succeeded',
-            }),
-          ])
-        );
-        expect(existsSync(f.pidFile)).toBe(false);
-        expect(existsSync(f.descendantFile)).toBe(false);
-        // Core and Workspace writers are independent: await the actual Core fence while held.
-        expect((await revokeVaultGrant(f.coreDb, { grantId: f.grant.grantId })).status).toBe(
-          'revoked'
-        );
-        expect(getVaultGrant(f.coreDb, f.grant.grantId)?.status).toBe('revoked');
-        expect(settled).toBe(false);
-        release();
-        const completed = await outcome;
-        expect(completed.ok).toBe(true);
-        if (!completed.ok) throw new Error('Worker request did not return a normalized refusal.');
-        const result = completed.value;
-        expect(getVaultGrant(f.coreDb, f.grant.grantId)?.status).toBe('revoked');
-        expect(existsSync(f.pidFile)).toBe(false);
-        expect(existsSync(f.descendantFile)).toBe(false);
-        expectRefusal(result);
-      } finally {
-        release();
-        await outcome;
-        hold.mockRestore();
-      }
-    });
-  }
-);
+        ])
+      );
+      expect(f.upstream.observed).toEqual([]);
+
+      // Core and Workspace writers are independent: await the actual Core fence while held.
+      expect((await revokeVaultGrant(f.coreDb, { grantId: f.grant.grantId })).status).toBe(
+        'revoked'
+      );
+      expect(getVaultGrant(f.coreDb, f.grant.grantId)?.status).toBe('revoked');
+      expect(settled).toBe(false);
+      release();
+      const completed = await outcome;
+      expect(completed.ok).toBe(true);
+      if (!completed.ok) throw new Error('Worker request did not return a normalized refusal.');
+      const result = completed.value;
+      expect(getVaultGrant(f.coreDb, f.grant.grantId)?.status).toBe('revoked');
+      expect(f.upstream.observed).toEqual([]);
+
+      expectRefusal(result);
+    } finally {
+      release();
+      await outcome;
+      hold.mockRestore();
+    }
+  });
+});

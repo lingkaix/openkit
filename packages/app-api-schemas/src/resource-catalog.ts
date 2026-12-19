@@ -1,6 +1,7 @@
 import {
   McpHttpEndpointSchema,
   WorkspaceMcpCredentialBindingSchema,
+  WorkspaceMcpHttpCredentialSinkSchema,
   WorkspaceMcpToolNameSchema,
 } from '@openkit/config-schema/mcp-credentials';
 import { AuditEventIdSchema, RequestIdSchema, ResourceCandidateIdSchema } from '@openkit/protocol';
@@ -112,6 +113,14 @@ export const SkillCatalogCandidateSchema = z
   })
   .strict();
 
+const inactiveStdio = z
+  .object({
+    reason: z.literal('stdio-inactive'),
+    instruction: z.literal('Create a new HTTP entry.'),
+  })
+  .strict()
+  .optional();
+
 /** Redacted MCP entry. */
 export const McpCatalogEntrySchema = z
   .object({
@@ -125,12 +134,14 @@ export const McpCatalogEntrySchema = z
     schemaPolicy: z.enum(['pinned', 'tracking']).nullable(),
     timeoutMs: z.number().int().positive().nullable(),
     transportKind: z.enum(['stdio', 'http']).nullable(),
+    inactive: inactiveStdio,
     versions: z.array(
       z
         .object({
           createdAt: z.string().min(1),
           digest: z.string().regex(SHA256),
           transportKind: z.enum(['stdio', 'http']).nullable(),
+          inactive: inactiveStdio,
         })
         .strict()
     ),
@@ -315,21 +326,13 @@ export const CatalogMutationResponseSchema = z
 export const CreateMcpConfigRequestSchema = z
   .object({
     allowedTools: z.array(WorkspaceMcpToolNameSchema),
-    declaration: z.unknown().superRefine((value, context) => {
-      if (
-        value &&
-        typeof value === 'object' &&
-        'kind' in value &&
-        value.kind === 'http' &&
-        (!('endpoint' in value) || !McpHttpEndpointSchema.safeParse(value.endpoint).success)
-      ) {
-        context.addIssue({
-          code: 'custom',
-          message: 'MCP HTTP endpoints must be credential-free HTTP URLs.',
-          path: ['endpoint'],
-        });
-      }
-    }),
+    declaration: z
+      .object({
+        kind: z.literal('http'),
+        endpoint: McpHttpEndpointSchema,
+        headers: z.record(z.string(), z.string()).optional(),
+      })
+      .strict(),
     displayName: z.string().min(1),
     expectedRevision: z.number().int().nonnegative(),
     id: z.string().regex(CATALOG_ID).optional(),
@@ -361,7 +364,13 @@ export const UpdateMcpBindingRequestSchema = z
   .object({
     allowedTools: z.array(WorkspaceMcpToolNameSchema).min(1),
     bindingRevision: z.number().int().nonnegative(),
-    credentialBindings: z.array(WorkspaceMcpCredentialBindingSchema).optional(),
+    credentialBindings: z
+      .array(
+        WorkspaceMcpCredentialBindingSchema.safeExtend({
+          sink: WorkspaceMcpHttpCredentialSinkSchema,
+        })
+      )
+      .optional(),
     enabled: z.boolean(),
     expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,

@@ -86,6 +86,12 @@ export async function previewMcpDiscovery(
         );
       if (!entry || entry.availability === 'removed' || !version)
         throw new OperationError('not_found', 'MCP preview configuration is unavailable.', 404);
+      if (version.declaration.kind !== 'http')
+        throw new OperationError(
+          'forbidden',
+          'Retained stdio is inactive. Create a new HTTP entry.',
+          403
+        );
       return { catalog, version };
     };
     const source = current();
@@ -188,14 +194,9 @@ export async function previewMcpDiscovery(
       if (
         slots.has(binding.slot) ||
         sinks.has(sinkKey) ||
-        (transport.kind === 'stdio' ? binding.sink.kind !== 'env' : binding.sink.kind === 'env') ||
-        ['PLUGIN_DATA', 'PLUGIN_ROOT'].includes(binding.sink.name) ||
-        (transport.kind === 'http' &&
-          new URL(transport.endpoint).protocol !== 'https:' &&
-          !['localhost', '127.0.0.1', '[::1]'].includes(new URL(transport.endpoint).hostname)) ||
-        (transport.kind === 'stdio' &&
-          binding.sink.kind === 'env' &&
-          transport.environment[binding.sink.name]?.credentialSlot !== binding.slot)
+        !['header', 'query'].includes(binding.sink.kind) ||
+        (new URL(transport.endpoint).protocol !== 'https:' &&
+          !['localhost', '127.0.0.1', '[::1]'].includes(new URL(transport.endpoint).hostname))
       )
         throw new OperationError(
           'forbidden',
@@ -206,14 +207,13 @@ export async function previewMcpDiscovery(
       sinks.add(sinkKey);
       authority(binding.vaultGrantId);
     }
-    let packageRoot: string | undefined;
     if (source.version.packageRootDigest) {
       const plugin = source.catalog.plugins.versions.find(
         (candidate) => candidate.digest === source.version.packageRootDigest
       );
       if (!workspaceId || !plugin)
         throw new OperationError('not_found', 'MCP preview package is unavailable.', 404);
-      packageRoot = resolveDataRootPath(
+      const packageRoot = resolveDataRootPath(
         dataRoot,
         'workspaces',
         workspaceId,

@@ -172,3 +172,5 @@ Credential file targets in both authored requirements and resolved declarations 
 `@openkit/config-schema/worker-credentials` exposes only the canonical placement-neutral file binding, protection and receipt validators through a browser-safe entry. The Agent Environment owner imports and reexports these same schema objects; App API contracts use the narrow entry without importing Node-only resolution or configuration code.
 
 The NanoHost deployment schema accepts an optional `deploymentId` assertion. NanoCore uses its Data Root marker for enrollment and checks any asserted value before delivery. The NanoHost service still takes the canonical ID as a startup input.
+
+MCP readers preserve stdio declarations, authored settings and version digests. Gateway admission uses `McpHttpDeclarationSchema`. `resolveWorkspaceMcpServer` rejects retained stdio even when its stored binding is enabled.

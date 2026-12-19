@@ -1,11 +1,13 @@
-// openkit-test-platform: posix
-// The stdio termination oracle requires POSIX process-probe ESRCH semantics.
-
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  digestMcpConfig,
+  McpStdioDeclarationSchema,
+  parseWorkspaceMcpServerCatalog,
+  resolveWorkspaceMcpServer,
+} from '@openkit/config-schema';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as auditEvents from '../audit-events.js';
 import {
@@ -13,10 +15,16 @@ import {
   revokeOpenKitAccessTokenRecord,
 } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
-import { loadResourceCatalog } from '../catalog/resource-catalog.js';
+import {
+  composeWorkspaceMcpCatalog,
+  createMcpConfig,
+  loadResourceCatalog,
+  resourceCatalogDocumentPath,
+} from '../catalog/resource-catalog.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import { createOperationInvocation } from '../operation-composition.js';
+import { createDefaultWorkerMcpGateway } from '../runtime/worker-mcp-gateway.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
@@ -180,6 +188,182 @@ async function seed(f: ReturnType<typeof fixture>, endpoint: string) {
 }
 
 describe('explicit administrator MCP discovery preview', () => {
+  // Agent supply and mediation. Retained bytes have no Gateway execution authority.
+  it('refuses Server stdio create and stage and keeps retained declarations, grants and versions inactive', async () => {
+    const f = fixture();
+    const marker = join(f.dataRoot, 'unexpected-execution');
+    const declaration = McpStdioDeclarationSchema.parse({
+      kind: 'stdio',
+      command: process.execPath,
+      args: ['-e', "require('node:fs').writeFileSync(process.argv[1],'ran')", marker],
+      environmentSlots: { OLD_AUTH: { credentialSlot: 'auth' } },
+    });
+    const create = {
+      declaration,
+      displayName: 'Preview example',
+      allowedTools: ['echo'],
+      expectedRevision: 0,
+      requestId: randomUUID(),
+    };
+    await expect(
+      f.call('administration.server-mcp-create', { ...create, id: 'preview-example' })
+    ).rejects.toMatchObject({ status: 400 });
+    const input = await seed(f, 'https://echo.example.test/mcp');
+    const mcpId = input.mcpId;
+    await expect(
+      f.call('administration.server-mcp-stage-version', {
+        ...create,
+        mcpId,
+        expectedRevision: 1,
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    const reference = await f.call('vault.server-mcp-secret-create', {
+      requestId: randomUUID(),
+      material: randomUUID(),
+    });
+    const grant = await f.call('vault.server-mcp-grant-create', {
+      requestId: randomUUID(),
+      referenceId: reference.referenceId,
+    });
+    const owner = { kind: 'server' } as const;
+    const catalog = loadResourceCatalog(f.dataRoot, owner);
+    const digest = digestMcpConfig(declaration, null);
+    catalog.mcp.versions.push({ ...catalog.mcp.versions[0]!, digest, declaration });
+    catalog.mcp.entries[0]!.currentVersionDigest = digest;
+    const credentialBindings = [
+      {
+        slot: 'auth',
+        sink: { kind: 'env' as const, name: 'OLD_AUTH' },
+        vaultGrantId: String(grant.grantId),
+      },
+    ];
+    catalog.mcp.bindings.push({
+      entryId: mcpId,
+      allowedTools: ['echo'],
+      revision: 1,
+      enabled: true,
+      credentialBindings,
+      packageDataKey: 'mcp_preview',
+      schemaPolicy: 'tracking',
+      timeoutMs: 2000,
+      pinnedSchemaSnapshotId: null,
+    });
+    const path = resourceCatalogDocumentPath(f.dataRoot, owner);
+    const retained = JSON.stringify(catalog);
+    writeFileSync(path, retained);
+    const inactive = { reason: 'stdio-inactive', instruction: 'Create a new HTTP entry.' };
+    const read = await f.call('administration.server-mcp-read', { mcpId });
+    expect(read).toMatchObject({
+      entry: {
+        enabled: false,
+        inactive,
+        versions: [{ transportKind: 'http' }, { transportKind: 'stdio', inactive }],
+      },
+      credentialBindings,
+      versions: [{ digest: input.versionDigest }, { digest, declaration }],
+    });
+    expect(getVaultGrant(f.coreDb, String(grant.grantId))?.status).toBe('active');
+    const resolve = vi.spyOn(f.vaultUnlockState.backend(), 'resolve');
+    await expect(
+      f.call('administration.mcp-discovery-preview', {
+        ...input,
+        expectedBindingRevision: 1,
+        versionDigest: digest,
+      })
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      f.call('administration.server-mcp-select-version', {
+        requestId: randomUUID(),
+        mcpId,
+        digest,
+        expectedRevision: 1,
+      })
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      f.call('administration.server-mcp-update-binding', {
+        requestId: randomUUID(),
+        mcpId,
+        enabled: true,
+        bindingRevision: 1,
+        expectedRevision: 1,
+        allowedTools: ['echo'],
+        schemaPolicy: 'tracking',
+      })
+    ).rejects.toMatchObject({ status: 403 });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(
+      composeWorkspaceMcpCatalog({ dataRoot: f.dataRoot, workspaceId: 'consumer' }).servers
+    ).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe(retained);
+    expect(existsSync(marker)).toBe(false);
+  });
+  it('starts with retained Workspace stdio shadowing shared HTTP and refuses prepared calls', async () => {
+    const f = fixture();
+    const workspaceId = (await f.store.createWorkspace('Retained')).id;
+    const owner = { kind: 'workspace', workspaceId } as const;
+    const args = {
+      id: 'echo',
+      displayName: 'Echo',
+      declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp' },
+      allowedTools: ['echo'],
+      createdAt: new Date().toISOString(),
+      expectedRevision: 0,
+      selectCurrent: true,
+      dataRoot: f.dataRoot,
+    };
+    createMcpConfig({ ...args, owner: { kind: 'server' } });
+    const { catalog } = createMcpConfig({ ...args, owner });
+    const marker = join(f.dataRoot, 'unexpected-execution');
+    const declaration = McpStdioDeclarationSchema.parse({
+      kind: 'stdio',
+      command: process.execPath,
+      args: ['-e', "require('node:fs').writeFileSync(process.argv[1],'ran')", marker],
+    });
+    const digest = digestMcpConfig(declaration, null);
+    catalog.mcp.versions[0] = { ...catalog.mcp.versions[0]!, declaration, digest };
+    catalog.mcp.entries[0]!.currentVersionDigest = digest;
+    catalog.mcp.bindings[0]!.enabled = true;
+    const path = resourceCatalogDocumentPath(f.dataRoot, owner);
+    writeFileSync(path, JSON.stringify(catalog));
+    const view = createRuntimeConfigManager({ dataRoot: f.dataRoot })
+      .current()
+      .workspaceMcpServerCatalogs.find((item) => item.workspaceId === workspaceId)!;
+    expect(view.catalog.servers).toEqual([]);
+    expect(
+      composeWorkspaceMcpCatalog({
+        dataRoot: f.dataRoot,
+        workspaceId,
+        workspaceCatalog: view.catalog,
+      }).servers
+    ).toEqual([]);
+    const retained = parseWorkspaceMcpServerCatalog({
+      schemaVersion: 1,
+      servers: [
+        {
+          id: 'echo',
+          enabled: true,
+          allowedTools: ['echo'],
+          schemaPolicy: 'tracking',
+          transport: { kind: 'stdio', command: declaration.command, args: declaration.args },
+        },
+      ],
+    });
+    expect(() => resolveWorkspaceMcpServer({ catalog: retained, serverId: 'echo' })).toThrow(
+      /inactive/i
+    );
+    const gateway = createDefaultWorkerMcpGateway(f.coreDb);
+    cleanup.push(() => gateway.close());
+    const prepared = { workspaceId, server: { ...retained.servers[0]!, catalogDigest: digest } };
+    await expect(gateway.listTools(prepared)).rejects.toMatchObject({
+      upstreamEffect: 'not-contacted',
+    });
+    await expect(
+      gateway.callTool({ ...prepared, toolName: 'echo', arguments: {} })
+    ).rejects.toMatchObject({ upstreamEffect: 'not-contacted' });
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(path, 'utf8')).toBe(JSON.stringify(catalog));
+  });
   it('refuses imported grant provenance in the second binding before resolving any material', async () => {
     const f = fixture();
     const upstream = await createMcpHttpStub();

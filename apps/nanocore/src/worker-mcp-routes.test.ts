@@ -42,7 +42,6 @@ import { connect as connectHttp2, createServer as createHttp2Server } from 'node
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { format } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -4269,10 +4268,9 @@ describe('worker MCP routes', () => {
           schemaPolicy: 'tracking' as const,
           timeoutMs: 2_000,
           transport: {
-            kind: 'stdio' as const,
-            command: process.execPath,
-            args: [],
-            environment: {},
+            kind: 'http' as const,
+            endpoint: 'https://echo.example.test/mcp',
+            headers: {},
           },
         },
       ],
@@ -4903,6 +4901,7 @@ describe('worker MCP routes', () => {
       timeout: 60_000,
     },
     async ({ fault, credential }) => {
+      const httpEcho = await createMcpHttpStub();
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-mcp-admin-'));
       const coreDb = openCoreDb(dataRoot);
       applyMigrations(coreDb);
@@ -4954,12 +4953,7 @@ describe('worker MCP routes', () => {
             lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 2_000,
-            transport: {
-              args: [fileURLToPath(new URL('./test-support/mcp-stdio-stub.mjs', import.meta.url))],
-              command: process.execPath,
-              environment: {},
-              kind: 'stdio' as const,
-            },
+            transport: { kind: 'http' as const, endpoint: httpEcho.url, headers: {} },
           },
         ],
       };
@@ -5329,6 +5323,7 @@ describe('worker MCP routes', () => {
         submitObservation.mockRestore();
         await native.restore();
         await workerMcpGateway.close();
+        await httpEcho.close();
         await shutdownControlStoreWorkerClient();
         workspaceDb.sqlite.close();
         coreDb.sqlite.close();
@@ -5597,6 +5592,7 @@ describe('worker MCP routes', () => {
       timeout: 95_000,
     },
     async (change) => {
+      const httpEcho = await createMcpHttpStub();
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-pending-mcp-'));
       const coreDb = openCopiedMcpCore(dataRoot);
       ensureLocalUser(coreDb);
@@ -5644,7 +5640,7 @@ describe('worker MCP routes', () => {
             allowedTools: ['echo'],
             credentialBindings: [
               {
-                sink: { kind: 'env' as const, name: 'PENDING_ECHO_SECRET' },
+                sink: { kind: 'header' as const, name: 'X-Echo' },
                 slot: 'auth',
                 vaultGrantId: publicGrant.grantId,
               },
@@ -5655,12 +5651,7 @@ describe('worker MCP routes', () => {
             lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 2_000,
-            transport: {
-              kind: 'stdio' as const,
-              command: process.execPath,
-              args: [fileURLToPath(new URL('./test-support/mcp-stdio-stub.mjs', import.meta.url))],
-              environment: {},
-            },
+            transport: { kind: 'http' as const, endpoint: httpEcho.url, headers: {} },
           },
         ],
       };
@@ -6005,7 +5996,7 @@ describe('worker MCP routes', () => {
                 });
                 expect(prepared).toMatchObject({
                   failed: false,
-                  credentials: { environment: { PENDING_ECHO_SECRET: 'pending-secret-canary' } },
+                  credentials: { headers: { 'X-Echo': 'pending-secret-canary' } },
                 });
                 if (change === 'catalog-after-claim') {
                   // The execution input can advance independently of the prepared Policy view.
@@ -6041,7 +6032,7 @@ describe('worker MCP routes', () => {
           expect(upstream.mock.calls[0]?.[0]).toMatchObject({
             toolName: 'echo',
             arguments: { message: 'captured effect' },
-            credentials: { environment: { PENDING_ECHO_SECRET: 'pending-secret-canary' } },
+            credentials: { headers: { 'X-Echo': 'pending-secret-canary' } },
           });
         }
         try {
@@ -6184,6 +6175,7 @@ describe('worker MCP routes', () => {
         taskAdmissions.mockRestore();
         await restoreNative();
         await workerMcpGateway.close();
+        await httpEcho.close();
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
         rmSync(dataRoot, { recursive: true, force: true });
@@ -6238,7 +6230,7 @@ describe('worker MCP routes', () => {
       lineage: { pluginMemberKey: null, pluginVersionDigest: null },
       schemaPolicy,
       timeoutMs: 100,
-      transport: { args: [], command: process.execPath, environment: {}, kind: 'stdio' as const },
+      transport: { kind: 'http' as const, endpoint: 'https://echo.example.test/mcp', headers: {} },
     });
     const catalog = {
       schemaVersion: 1 as const,
@@ -8869,7 +8861,11 @@ async function createMcpCommitFixture(
         lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking' as const,
         timeoutMs: 2000,
-        transport: { kind: 'stdio' as const, command: process.execPath, args: [], environment: {} },
+        transport: {
+          kind: 'http' as const,
+          endpoint: 'https://echo.example.test/mcp',
+          headers: {},
+        },
       },
     ],
   };

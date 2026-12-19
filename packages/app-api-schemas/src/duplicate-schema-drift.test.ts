@@ -103,7 +103,7 @@ describe('GB-DUP2-04 catalog tool names and skill bounds', () => {
       expect(
         CreateMcpConfigRequestSchema.safeParse({
           allowedTools: [name],
-          declaration: { kind: 'stdio', command: 'echo' },
+          declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           displayName: 'Example',
           expectedRevision: 0,
           requestId,
@@ -140,7 +140,7 @@ describe('GB-DUP2-04 catalog tool names and skill bounds', () => {
     expect(
       CreateMcpConfigRequestSchema.safeParse({
         allowedTools: ['search'],
-        declaration: { kind: 'stdio', command: 'echo' },
+        declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         displayName: 'Example',
         expectedRevision: 0,
         requestId,

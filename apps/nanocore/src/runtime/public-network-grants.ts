@@ -66,9 +66,8 @@ export function assertPublicNetworkGrants(
       selection.id === createSecurityCanaryMcpSupply().id
     )
       return [];
-    if (!server || !server.enabled)
+    if (!server || !server.enabled || server.transport.kind !== 'http')
       throw new Error('Public network managed destination metadata is unavailable.');
-    if (server.transport.kind !== 'http') return [];
     const url = new URL(server.transport.endpoint);
     return [
       {

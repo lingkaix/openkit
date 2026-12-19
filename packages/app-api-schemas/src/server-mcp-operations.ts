@@ -1,6 +1,7 @@
 import {
   McpDiscoveryToolsSchema,
   McpHttpEndpointSchema,
+  WorkspaceMcpCredentialBindingSchema,
 } from '@openkit/config-schema/mcp-credentials';
 import {
   RequestIdSchema,
@@ -153,7 +154,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       .object({
         entry: McpCatalogEntrySchema,
         revision: z.number().int().nonnegative(),
-        credentialBindings: UpdateMcpBindingRequestSchema.shape.credentialBindings.unwrap(),
+        credentialBindings: z.array(WorkspaceMcpCredentialBindingSchema),
         pinnedSchemaSnapshotId,
         versions: z.array(
           z

@@ -483,7 +483,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                             name
                           ).some((rule) => rule.effect === 'prohibit')
                       ),
-                      transport: 'stdio' as const,
+                      transport: 'builtin' as const,
                     };
                   }
                   if (!catalog) throw unavailableServer();

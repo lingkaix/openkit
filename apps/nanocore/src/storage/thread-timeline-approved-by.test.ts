@@ -74,7 +74,11 @@ it('keeps a genuine granted MCP execution without an Item out of timeline approv
         lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking' as const,
         timeoutMs: 2000,
-        transport: { kind: 'stdio' as const, command: process.execPath, args: [], environment: {} },
+        transport: {
+          kind: 'http' as const,
+          endpoint: 'https://echo.example.test/mcp',
+          headers: {},
+        },
       },
     ],
   };

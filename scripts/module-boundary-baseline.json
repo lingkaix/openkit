@@ -92,7 +92,6 @@
       "apps/nanocore/src/audit-events.ts|prepareAuditEvent": 1,
       "apps/nanocore/src/audit-events.ts|prepareServerAuditEvent": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|authorizeWorkspace": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|requireAdministratorOperation": 1,
       "apps/nanocore/src/catalog/catalog-operations.ts|mcpEntries": 1,
       "apps/nanocore/src/catalog/resource-catalog.ts|CatalogConflictError": 1,
@@ -682,7 +681,6 @@
       "apps/nanocore/src/api-errors.ts|publishedErrorMessage": 1,
       "apps/nanocore/src/audit-events.ts|prepareWorkspaceAuditEvent": 1,
       "apps/nanocore/src/auth/audit-attribution.ts|auditAuthenticationFromActor": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 1,
       "apps/nanocore/src/operation-contract.ts|AdmittedOperationContext": 1,
       "apps/nanocore/src/operation-contract.ts|FamilyImplementations": 1,
@@ -3337,9 +3335,7 @@
     "apps/nanocore/src/runtime/worker-mcp-gateway.ts": {
       "apps/nanocore/src/audit-events.ts|prepareAuditEvent": 1,
       "apps/nanocore/src/catalog/resource-catalog.ts|composeWorkspaceMcpCatalog": 1,
-      "apps/nanocore/src/catalog/resource-catalog.ts|loadResourceCatalog": 1,
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|ensureWorkspaceLayout": 1,
       "apps/nanocore/src/storage/workspace-import-authority.ts|isTargetIssuedEffectAuthority": 1,
       "apps/nanocore/src/vault-injection-plans.ts|createVaultInjectionPlan": 1,
       "apps/nanocore/src/vault/server-mcp-authority.ts|isCurrentServerMcpMaterial": 1,
@@ -5132,8 +5128,6 @@
       "apps/nanocore/src/operation-error.ts|projectOperationError": 1,
       "apps/nanocore/src/runtime/pending-requests.ts|readPendingRequest": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSession": 1,
-      "apps/nanocore/src/runtime/worker-mcp-capture.ts|hasWorkspaceMcpData": 1,
-      "apps/nanocore/src/runtime/worker-mcp-capture.ts|quiesceWorkspaceMcpData": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|getWorkerStorageBinding": 1,
       "apps/nanocore/src/runtime/workspace-apply-plans.ts|StoredWorkspaceApplyPlanV1Schema": 1,
       "apps/nanocore/src/runtime/workspace-apply-plans.ts|listWorkspaceApplyPlans": 1,
@@ -6036,8 +6030,7 @@
       "apps/nanocore/src/operation-composition.ts": 1,
       "apps/nanocore/src/operation-contract.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/workspace-import-authority.ts": 1,
-      "packages/storage/src/index.ts": 1
+      "apps/nanocore/src/storage/workspace-import-authority.ts": 1
     },
     "apps/nanocore/src/administration/nanohost-runtime-target-tool.ts": {
       "apps/nanocore/src/config/mode.ts": 1,
@@ -8652,7 +8645,6 @@
       "apps/nanocore/src/operation-contract.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
       "apps/nanocore/src/runtime/pending-requests.ts": 1,
-      "apps/nanocore/src/runtime/worker-mcp-capture.ts": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-baseline-native.ts": {

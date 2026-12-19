@@ -1048,10 +1048,17 @@ function summarizeCatalog(catalog: ReturnType<typeof loadWorkspaceResourceCatalo
   };
 }
 
+const inactiveStdio = {
+  reason: 'stdio-inactive',
+  instruction: 'Create a new HTTP entry.',
+} as const;
+
 /** Projects redacted MCP entries. */
 export function mcpEntries(catalog: ReturnType<typeof loadWorkspaceResourceCatalog>) {
   return catalog.mcp.entries.map((entry) => {
-    const version = catalog.mcp.versions.find((item) => item.digest === entry.currentVersionDigest);
+    const version = catalog.mcp.versions.find(
+      (item) => item.entryId === entry.id && item.digest === entry.currentVersionDigest
+    );
     const binding = catalog.mcp.bindings.find((item) => item.entryId === entry.id);
     return {
       availability: entry.availability,
@@ -1059,7 +1066,8 @@ export function mcpEntries(catalog: ReturnType<typeof loadWorkspaceResourceCatal
       bindingRevision: binding?.revision ?? 0,
       currentVersionDigest: entry.currentVersionDigest,
       displayName: entry.displayName,
-      enabled: binding?.enabled === true,
+      enabled: version?.declaration.kind === 'http' && binding?.enabled === true,
+      ...(version?.declaration.kind === 'stdio' ? { inactive: inactiveStdio } : {}),
       id: entry.id,
       schemaPolicy: binding?.schemaPolicy ?? null,
       timeoutMs: binding?.timeoutMs ?? null,
@@ -1070,6 +1078,7 @@ export function mcpEntries(catalog: ReturnType<typeof loadWorkspaceResourceCatal
           createdAt: item.createdAt,
           digest: item.digest,
           transportKind: item.declaration.kind,
+          ...(item.declaration.kind === 'stdio' ? { inactive: inactiveStdio } : {}),
         })),
     };
   });

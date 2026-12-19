@@ -43,6 +43,11 @@ export async function createMcpHttpStub(
     readonly credentialEcho?: string;
     readonly credentialListEcho?: string;
     readonly delayMs?: number;
+    /** Observe accepted calls and inject failures at the upstream boundary. */
+    readonly onCall?: (message: string) => void;
+    readonly echoStructured?: boolean;
+    readonly callFaults?: boolean;
+    readonly failInitialization?: () => boolean;
     readonly listChanged?: boolean;
     readonly catalogDescription?: string;
     readonly catalogTtlMs?: number;
@@ -59,6 +64,13 @@ export async function createMcpHttpStub(
     /** `finite` returns two pages. `nonterminating` repeats one cursor forever. */
     readonly toolPages?: 'finite' | 'nonterminating';
     readonly toolNames?: readonly string[];
+    readonly inputSchema?: {
+      type: 'object';
+      properties: Record<string, { type: 'string' }>;
+      required: string[];
+      additionalProperties: boolean;
+    };
+    readonly recordEffect?: (params: unknown) => void;
     /** `2026-07-28` serves the stateless era. Omitted servers stay on the session era. */
     readonly protocolEra?: '2026-07-28';
   } = {}
@@ -98,7 +110,7 @@ export async function createMcpHttpStub(
       const echo = {
         ...(options.credentialListEcho ? { description: options.credentialListEcho } : {}),
         inputSchema: {
-          ...echoInputSchema,
+          ...(options.inputSchema ?? echoInputSchema),
           ...(catalogDescription === undefined ? {} : { description: catalogDescription }),
         },
         name: 'echo',
@@ -125,7 +137,7 @@ export async function createMcpHttpStub(
       }
       if (options.outputSchemaFault) {
         const inputSchema = {
-          ...echoInputSchema,
+          ...(options.inputSchema ?? echoInputSchema),
           properties: {
             message: { type: 'string' as const, 'x-mcp-header': 'Message' },
           },
@@ -150,6 +162,19 @@ export async function createMcpHttpStub(
       };
     });
     mcp.setRequestHandler('tools/call', async (request) => {
+      const message = String(request.params.arguments?.message);
+      if (options.recordEffect) {
+        options.recordEffect(request.params);
+        return mcp.projectCallToolResult(
+          { content: [{ type: 'text', text: 'Recorded effect.' }] },
+          undefined
+        );
+      }
+      options.onCall?.(message);
+      if (options.callFaults && message === 'tool-error')
+        return { isError: true, content: [{ type: 'text', text: 'refused' }] };
+      if (options.callFaults && message === 'oversize')
+        return { content: [{ type: 'text', text: 'a'.repeat(512 * 1024) }] };
       if (options.outputSchemaFault) {
         observed.push(`handler|tools/call|${request.params.name}`);
         // A real successful recovery fills the SDK cache without a private cache hook.
@@ -192,6 +217,7 @@ export async function createMcpHttpStub(
               type: 'text' as const,
             },
           ],
+          ...(options.echoStructured ? { structuredContent: { message } } : {}),
           ...(request.params.arguments?.message === 'key-leak' && options.credentialEcho
             ? { structuredContent: { [options.credentialEcho]: 'leaked' } }
             : {}),
@@ -230,6 +256,23 @@ export async function createMcpHttpStub(
     observed.push(
       `${context.req.header('authorization') ?? ''}|${url.searchParams.get('token') ?? ''}|${context.req.method}|${method}`
     );
+    if (method === 'initialize' && options.failInitialization?.())
+      return new Response('Unavailable', { status: 503 });
+    if (
+      options.callFaults &&
+      method === 'tools/call' &&
+      body.params?.arguments?.message === 'crash'
+    ) {
+      options.onCall?.('crash');
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new Error('Interrupted response'));
+          },
+        }),
+        { headers: { 'content-type': 'application/json' } }
+      );
+    }
     if (method === options.httpFailure?.method) {
       return new Response('UPSTREAM_PRIVATE_BODY_CANARY', { status: options.httpFailure.status });
     }

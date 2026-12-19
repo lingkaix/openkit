@@ -469,7 +469,11 @@ describe('runtime config file API', () => {
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               ...{
                 allowedTools: ['echo'],
-                declaration: { args: [], command: 'node', kind: 'stdio' },
+                declaration: {
+                  kind: 'http',
+                  endpoint: 'https://echo.example.test/mcp',
+                  headers: {},
+                },
                 displayName: 'Echo',
                 expectedRevision: 0,
                 id: 'echo',

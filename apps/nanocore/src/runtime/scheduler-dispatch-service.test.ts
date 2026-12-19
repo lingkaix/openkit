@@ -355,10 +355,9 @@ describe('scheduler dispatch service', () => {
                   schemaPolicy: 'tracking',
                   timeoutMs: 60_000,
                   transport: {
-                    args: [],
-                    command: 'node',
-                    environment: {},
-                    kind: 'stdio',
+                    kind: 'http',
+                    endpoint: 'https://echo.example.test/mcp',
+                    headers: {},
                   },
                 },
               ],

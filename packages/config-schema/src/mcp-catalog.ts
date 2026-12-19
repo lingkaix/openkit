@@ -25,7 +25,7 @@ const RAW_SECRET =
 /** Canonical Workspace MCP server id. */
 export const WorkspaceMcpServerIdSchema = z.string().regex(MCP_SERVER_ID);
 
-/** NanoCore-spawned stdio MCP transport. */
+/** Retained stdio configuration, excluded from Gateway resolution. */
 export const WorkspaceMcpStdioTransportSchema = z
   .object({
     kind: z.literal('stdio'),
@@ -216,6 +216,11 @@ export function resolveWorkspaceMcpServer(input: {
 }): ResolvedWorkspaceMcpServer {
   const server = input.catalog.servers.find((candidate) => candidate.id === input.serverId);
   if (!server) throw new Error(`Workspace MCP server not found: ${input.serverId}`);
+  if (
+    server.transport.kind !== 'http' ||
+    server.credentialBindings.some((binding) => binding.sink.kind === 'env')
+  )
+    throw new Error('Inactive MCP configuration. Create a new HTTP entry.');
   if (!server.enabled) throw new Error(`Workspace MCP server disabled: ${input.serverId}`);
   const effective = { ...server };
   delete effective.componentVersionDigest;

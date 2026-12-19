@@ -2014,10 +2014,7 @@ async function runWorkspaceCapture(
                     admission = blockers.length
                       ? { status: 'blocked', blockers }
                       : live.freezeOwner;
-                  } else if (
-                    producerDrain ||
-                    hasWorkspaceMcpData(live.dataRoot, targetWorkspaceId)
-                  ) {
+                  } else if (producerDrain) {
                     admission = await getControlStoreWorkerClient().tryFreezeWorkspaceAfterDrain(
                       live.dataRoot,
                       targetWorkspaceId,

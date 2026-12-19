@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -7,6 +7,7 @@ import {
   CATALOG_OPERATION_DEFINITIONS,
   type OperationId,
 } from '@openkit/app-api-schemas';
+import { digestMcpConfig, McpStdioDeclarationSchema } from '@openkit/config-schema';
 import { describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { computeBootReadinessSnapshot } from '../bootstrap/readiness.js';
@@ -883,13 +884,26 @@ it('keeps real catalog conflict, missing-version and host-execution refusals exa
         id: 'host',
         displayName: 'Host',
         allowedTools: ['echo'],
-        declaration: { kind: 'stdio', command: '/usr/bin/true', args: [] },
+        declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         expectedRevision: 1,
         requestId: crypto.randomUUID(),
       },
       token.secret
     );
     expect(host.status).toBe(201);
+    const retained = loadWorkspaceResourceCatalog(f.dataRoot, f.workspace.id);
+    const declaration = McpStdioDeclarationSchema.parse({
+      kind: 'stdio',
+      command: 'node',
+      args: [],
+    });
+    const digest = digestMcpConfig(declaration, null);
+    retained.mcp.versions.push({ ...retained.mcp.versions[0]!, declaration, digest });
+    retained.mcp.entries[0]!.currentVersionDigest = digest;
+    writeFileSync(
+      catalogOwner.catalogDocumentPath(f.dataRoot, f.workspace.id),
+      JSON.stringify(retained)
+    );
     const before = loadWorkspaceResourceCatalog(f.dataRoot, f.workspace.id);
     const receiptsBefore = f.store.listCommandRequests();
     for (const [operation, input, expected] of [
@@ -919,6 +933,18 @@ it('keeps real catalog conflict, missing-version and host-execution refusals exa
         { status: 404, code: 'skill_select_failed' },
       ],
       [
+        'catalog.mcp-select',
+        {
+          workspaceId: f.workspace.id,
+          mcpId: 'host',
+          digest,
+          expectedCurrentDigest: digest,
+          expectedRevision: 2,
+          requestId: crypto.randomUUID(),
+        },
+        { status: 403, code: 'catalog_forbidden' },
+      ],
+      [
         'catalog.mcp-binding',
         {
           workspaceId: f.workspace.id,
@@ -930,7 +956,7 @@ it('keeps real catalog conflict, missing-version and host-execution refusals exa
           expectedRevision: 2,
           requestId: crypto.randomUUID(),
         },
-        { status: 403, code: 'mcp_binding_failed' },
+        { status: 403, code: 'catalog_forbidden' },
       ],
     ] as const) {
       const http = await call(f, operation, input, token.secret);

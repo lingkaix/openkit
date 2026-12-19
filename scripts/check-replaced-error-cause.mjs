@@ -282,10 +282,9 @@ runtime/worker-governance-turn-executor.ts 5cc5f8ff32610415 | Preserve the selec
 runtime/worker-governance-turn-executor.ts 857fdc1c10fc985f | Preserve the Worker final closeout hold when acceptance has already occurred.
 runtime/worker-image-settlements-records.ts 08b958f41a8acef3 | The settlement reader signals a conflict for inconsistent image evidence.
 runtime/worker-mcp-gateway.ts 53f56af58c0ada8d fbb50e034db84164 | MCP normalization retains upstream delivery and cancellation state.
-runtime/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0 d05af2ef2ef4e711 bca998b68170da5e | MCP cleanup attaches upstream effect state to its recovery error.
+runtime/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0 d05af2ef2ef4e711 | MCP cleanup attaches upstream effect state to its recovery error.
 runtime/worker-mcp-gateway.ts 81d955ccde83bb99 | The gateway maps discovery failures into MCP list errors.
 runtime/worker-mcp-gateway.ts 9b3fc257c3c25390 9b3fc257c3c25390 | MCP normalization preserves the known upstream effect and cancellation classification.
-runtime/worker-mcp-gateway.ts 3d0142071bcc69c9 | The MCP gateway builds its call failure from normalized protocol data.
 runtime/worker-mcp-gateway.ts c1765f194f5e6c66 | MCP cleanup combines authorization and cleanup failures in one aggregate cause.
 runtime/worker-raw-output.ts cd6c1753e3c39aca cd6c1753e3c39aca | The gateway preserves separate raw output authority, budget and cancellation signals.
 runtime/worker-recovery.ts 602ecca5c605c278 e27230f3fb49ae4b 7ea52497266b0be3 | Worker recovery delegates missing checkpoint evidence to the proof refusal factory.
