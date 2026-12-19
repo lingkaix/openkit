@@ -1,5 +1,9 @@
 import { composeOperationTables } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
+import type {
+  ConnectorAction,
+  ConnectorSelection,
+} from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
 import { createAdministrationOperationImplementations } from './administration/administration-operations.js';
 import { createServerMcpOperationImplementations } from './administration/server-mcp-operations.js';
@@ -57,6 +61,7 @@ import { createMaterialOperationImplementations } from './material-operation-imp
 import { createMemoryOperationImplementations } from './memory-operations.js';
 import type { createConversationService, createTaskStartOperation } from './mode-entry-routes.js';
 import type {
+  AdmittedOperationContext,
   AssistantOperationInvocationContext,
   OperationImplementations,
 } from './operation-contract.js';
@@ -107,6 +112,15 @@ export type CommunicationCredentialBinding = Pick<
 
 /** Existing process and record owners used by native invocation. */
 export interface OperationInvocationDependencies {
+  /** Absent until the administrator and exact grant owners admit this selection. */
+  readonly authorizeConnectorSelection?: (
+    selection: ConnectorSelection,
+    context: AdmittedOperationContext
+  ) => boolean;
+  readonly discoverConnectorAction?: (
+    descriptor: ConnectorAction,
+    context: AdmittedOperationContext
+  ) => boolean;
   /** The App-selected reader used by the Administrator cleanup operation. */
   readonly nanoHostCleanupOwner?: NonNullable<
     import('./runtime/administrator-cleanup-view.js').ReadRuntimeCleanupViewInput['nanoHostCleanupOwner']

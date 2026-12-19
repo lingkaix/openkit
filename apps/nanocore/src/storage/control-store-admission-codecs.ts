@@ -30,7 +30,7 @@ import {
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { CommandRequestName, CommandRequestResponse } from './command-request-codecs.js';
-import { SchedulerCredentialRefSchema } from './command-request-codecs.js';
+import { CONNECTOR_COMMANDS, SchedulerCredentialRefSchema } from './command-request-codecs.js';
 import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import {
   ControlProductEntrySchema,
@@ -580,6 +580,12 @@ const notebookReceipt = z.discriminatedUnion('command', [
 export const CommandReceiptSchema = z.union([
   createReceipt,
   updateReceipt,
+  z.strictObject({
+    ...receiptBase,
+    command: z.enum(CONNECTOR_COMMANDS),
+    scope: z.union([serverMcpReceipt.shape.scope, sharedMcpReceipt.shape.scope]),
+    response: z.strictObject({ kind: z.literal('catalog_connector'), id: z.string().min(1) }),
+  }),
   serverMcpReceipt,
   sharedMcpReceipt,
   configurationReceipt,

@@ -20,6 +20,7 @@ import {
   type ResourceCatalogDocument,
   ResourceCatalogDocumentViewSchema,
   ResourceCatalogIdSchema,
+  type SkillCandidateDecisionContext,
   type SkillCandidateRecord,
   SkillCandidateRecordSchema,
   SkillEntryRecordSchema,
@@ -29,6 +30,12 @@ import {
   type WorkspaceMcpServerCatalog,
   WorkspaceMcpServerSchema,
 } from '@openkit/config-schema';
+import {
+  type ConnectorConnection,
+  ConnectorConnectionSchema,
+  type ConnectorSelection,
+  type ResourceCatalogOwner,
+} from '@openkit/config-schema/action-declaration';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
@@ -40,8 +47,8 @@ import {
 } from '@openkit/storage';
 import { ZodError, z } from 'zod';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
-
 import { ensureWorkspaceLayout, resolveDataRootPath } from '../storage/fs-layout.js';
+import { actionRegistry } from './action-registry.js';
 
 import {
   CatalogInputError,
@@ -113,9 +120,6 @@ export class CatalogRetentionError extends Error {
     this.name = 'CatalogRetentionError';
   }
 }
-
-/** Authenticated decision lineage supplied by the existing Audit owner before publication. */
-export type SkillCandidateDecisionContext = NonNullable<SkillCandidateRecord['decision']>;
 
 /**
  * Checks every retained template and reference before reading or publishing the shared catalog.
@@ -194,10 +198,116 @@ export function validateLightAppDefinitionCatalog(catalog: ResourceCatalogDocume
   }
 }
 
-/** Trusted storage owner for the existing catalog format. */
-export type ResourceCatalogOwner =
-  | { readonly kind: 'server' }
-  | { readonly kind: 'workspace'; readonly workspaceId: string };
+type ConnectorCatalog = NonNullable<ResourceCatalogDocument['connectors']>;
+
+/** Validate every retained digest and the complete scoped selection before exposing any entry. */
+function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCatalogOwner) {
+  const group = catalog.connectors;
+  if (!group) return;
+  const entries = new Set(group.entries.map((entry) => entry.id));
+  const history = new Set<string>();
+  if (entries.size !== group.entries.length)
+    throw new CatalogIntegrityError('Duplicate connector entry.');
+  for (const version of group.versions) {
+    const key = `${version.entryId}/${version.digest}`;
+    if (
+      !entries.has(version.entryId) ||
+      history.has(key) ||
+      actionRegistry.compileConnector(version.declaration).digest !== version.digest
+    )
+      throw new CatalogIntegrityError('Invalid retained connector version.');
+    history.add(key);
+  }
+  for (const entry of group.entries) {
+    const { binding, currentDigest } = entry;
+    if (
+      (currentDigest === null) !== (binding === null) ||
+      (currentDigest !== null && !history.has(`${entry.id}/${currentDigest}`)) ||
+      (entry.removed && binding?.enabled) ||
+      (owner.kind === 'workspace' &&
+        binding?.connection.workspaceIds.some((id) => id !== owner.workspaceId))
+    )
+      throw new CatalogIntegrityError('Invalid scoped connector selection.');
+  }
+}
+
+/** Keep the reviewed source and Connection in the same publication. No network or Vault material is involved. */
+function publishConnector(
+  input: {
+    readonly dataRoot: string;
+    readonly owner: ResourceCatalogOwner;
+    readonly expectedRevision: number;
+    readonly entryId: string;
+  } & (
+    | { kind: 'stage'; declaration: unknown }
+    | {
+        kind: 'select';
+        versionDigest: string;
+        connection: ConnectorConnection;
+        authorize: (selection: ConnectorSelection) => boolean;
+      }
+    | { kind: 'disable' | 'remove' }
+  )
+) {
+  const { dataRoot, owner, expectedRevision, entryId } = input;
+  const catalog = readResourceCatalog(dataRoot, owner);
+  if (catalog.revision !== expectedRevision) throw new CatalogConflictError();
+  const connectors: ConnectorCatalog = catalog.connectors ?? { entries: [], versions: [] };
+  let entry = connectors.entries.find((item) => item.id === entryId);
+  if (entry?.removed) throw new CatalogForbiddenError('Removed connector.');
+  if (input.kind === 'stage') {
+    const version = actionRegistry.compileConnector(input.declaration);
+    if (!entry) {
+      entry = { id: entryId, removed: false, currentDigest: null, binding: null };
+      connectors.entries.push(entry);
+    }
+    if (!connectors.versions.some((v) => v.entryId === entryId && v.digest === version.digest))
+      connectors.versions.push({ ...version, entryId, createdAt: new Date().toISOString() });
+  } else {
+    if (!entry) throw new CatalogNotFoundError('Missing connector.');
+    if (input.kind === 'select') {
+      const source = connectors.versions.find(
+        (v) => v.entryId === entryId && v.digest === input.versionDigest
+      );
+      if (!source) throw new CatalogNotFoundError('Missing connector version.');
+      const version = actionRegistry.compileConnector(source.declaration);
+      const connection = ConnectorConnectionSchema.parse(input.connection);
+      if (
+        (owner.kind === 'workspace' &&
+          connection.workspaceIds.some((id) => id !== owner.workspaceId)) ||
+        input.authorize({
+          owner: { ...owner },
+          entryId,
+          version,
+          connection: structuredClone(connection),
+        }) !== true
+      )
+        throw new CatalogForbiddenError('Connector selection is not authorized.');
+      // A source-only switch must not invalidate a pending call's unchanged authority.
+      const previous = entry.binding;
+      if (
+        !previous?.enabled ||
+        canonicalJsonText(previous.connection) !== canonicalJsonText(connection)
+      )
+        entry.binding = { enabled: true, connection, revision: (previous?.revision ?? 0) + 1 };
+      entry.currentDigest = version.digest;
+    } else {
+      if (entry.binding?.enabled) {
+        entry.binding.enabled = false;
+        entry.binding.revision++;
+      }
+      if (input.kind === 'remove') entry.removed = true;
+    }
+  }
+  return publishResourceCatalog({
+    dataRoot,
+    owner,
+    expectedRevision,
+    catalog: { ...catalog, connectors },
+  });
+}
+
+export const connectorCatalog = { ...actionRegistry, publishConnector };
 
 /** Reads retained history at its trusted owner; scope never comes from a projected binding. */
 function readResourceCatalog(
@@ -209,6 +319,7 @@ function readResourceCatalog(
     const catalog = parseResourceCatalogDocument(JSON.parse(readFileSync(path, 'utf8')));
     assertCatalogScope(catalog, owner);
     validateLightAppDefinitionCatalog(catalog);
+    validateConnectors(catalog, owner);
     return catalog;
   }
   if (catalogHasPublishedResidue(dataRoot, owner)) {
@@ -262,6 +373,7 @@ function publishResourceCatalog(input: {
   });
   validateLightAppDefinitionCatalog(current);
   validateLightAppDefinitionCatalog(next);
+  validateConnectors(next, input.owner);
   ensureCanonicalDirectory(dirname(path), 0o777);
   writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
   return ResourceCatalogDocumentViewSchema.parse(next);

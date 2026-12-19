@@ -1,6 +1,9 @@
 import { tmpdir } from 'node:os';
 import { CATALOG_OPERATION_DEFINITIONS, type OperationInput } from '@openkit/app-api-schemas';
-import type { ResourceCatalogDocument } from '@openkit/config-schema';
+import type {
+  ResourceCatalogDocument,
+  SkillCandidateDecisionContext,
+} from '@openkit/config-schema';
 import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -44,7 +47,6 @@ import {
   McpBindingValidationError,
   materializeCatalogTree,
   removeMcpEntry,
-  type SkillCandidateDecisionContext,
   selectMcpVersion,
   submitWorkspaceSkillCandidate,
   updateMcpBinding,

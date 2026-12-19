@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./action-declaration": {
+      "types": "./dist/action-declaration.d.ts",
+      "default": "./dist/action-declaration.js"
+    },
     "./mcp-credentials": {
       "types": "./dist/mcp-credentials.d.ts",
       "default": "./dist/mcp-credentials.js"

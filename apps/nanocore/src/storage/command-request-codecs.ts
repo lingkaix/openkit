@@ -24,6 +24,13 @@ import {
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 
+export const CONNECTOR_COMMANDS = [
+  'administration.connector-stage',
+  'administration.connector-select',
+  'administration.connector-disable',
+  'administration.connector-remove',
+] as const;
+
 /** Stable command names tracked by the app-local idempotency ledger. */
 export type CommandRequestName =
   | 'task.steer'
@@ -31,6 +38,7 @@ export type CommandRequestName =
   | 'knowledge.maintain'
   | 'knowledge.server.maintain'
   | 'knowledge.server.tell'
+  | (typeof CONNECTOR_COMMANDS)[number]
   | 'administration.server-mcp-create'
   | 'administration.server-mcp-stage-version'
   | 'administration.server-mcp-select-version'
@@ -134,6 +142,7 @@ export type CommandRequestName =
 
 /** Resource kind returned by an idempotent command. */
 export type CommandRequestResponseKind =
+  | 'catalog_connector'
   | 'catalog_mcp'
   | 'vault_reference'
   | 'vault_grant'
@@ -336,6 +345,7 @@ const COMMAND_RESPONSE_ID_SCHEMAS: Record<CommandRequestResponseKind, z.ZodType<
   light_app_batch: null,
   generative_presentation: PresentationIdSchema,
   worker_environment: WorkerStorageTargetIdSchema,
+  catalog_connector: null,
   catalog_mcp: null,
   vault_reference: VaultReferenceIdSchema,
   vault_grant: VaultGrantIdSchema,

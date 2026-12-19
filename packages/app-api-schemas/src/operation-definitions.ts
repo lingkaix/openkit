@@ -6,6 +6,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { ACCESS_TOKEN_OPERATION_DEFINITIONS } from './access-token-operations.js';
+import { ACTION_OPERATION_DEFINITIONS } from './action-operations.js';
 import { ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS } from './administration-operations.js';
 import { ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS } from './administrator-cleanup-operations.js';
 import { AGENT_OPERATION_DEFINITIONS } from './agent-operations.js';
@@ -18,6 +19,7 @@ import { CALLER_OPERATION_DEFINITIONS } from './caller-operations.js';
 import { CATALOG_OPERATION_DEFINITIONS } from './catalog-operations.js';
 import { CHANNEL_OPERATION_DEFINITIONS } from './channels.js';
 import { COMPOSER_OPERATION_DEFINITIONS } from './composer-operations.js';
+import { CONNECTOR_OPERATION_DEFINITIONS } from './connector-operations.js';
 import {
   CONVERSATION_OPERATION_DEFINITIONS,
   TASK_OPERATION_DEFINITIONS,
@@ -183,6 +185,8 @@ export const PRODUCT_OPERATION_DEFINITIONS: typeof CALLER_OPERATION_DEFINITIONS 
   typeof PENDING_REQUEST_OPERATION_DEFINITIONS &
   typeof AGENT_OPERATION_DEFINITIONS &
   typeof CATALOG_OPERATION_DEFINITIONS &
+  typeof ACTION_OPERATION_DEFINITIONS &
+  typeof CONNECTOR_OPERATION_DEFINITIONS &
   typeof SERVER_MCP_OPERATION_DEFINITIONS &
   typeof SERVER_THREAD_OPERATION_DEFINITIONS &
   typeof LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS &
@@ -228,6 +232,8 @@ export const PRODUCT_OPERATION_DEFINITIONS: typeof CALLER_OPERATION_DEFINITIONS 
   PENDING_REQUEST_OPERATION_DEFINITIONS,
   AGENT_OPERATION_DEFINITIONS,
   CATALOG_OPERATION_DEFINITIONS,
+  ACTION_OPERATION_DEFINITIONS,
+  CONNECTOR_OPERATION_DEFINITIONS,
   SERVER_MCP_OPERATION_DEFINITIONS,
   SERVER_THREAD_OPERATION_DEFINITIONS,
   LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
@@ -426,6 +432,16 @@ export type OperationId = keyof typeof OPERATION_DEFINITIONS;
 export type JsonOperationId = {
   [K in OperationId]: (typeof OPERATION_DEFINITIONS)[K]['binding'] extends 'json' ? K : never;
 }[OperationId];
+/** Narrow keys exclusively from the code-owned JSON table. Runtime keys never enter that table. */
+export function isJsonOperationId(id: string): id is JsonOperationId {
+  const definitions: Readonly<Record<string, OperationDefinition>> = OPERATION_DEFINITIONS;
+  return Object.hasOwn(definitions, id) && definitions[id]?.binding === 'json';
+}
+
+export type OperationView<T> =
+  | { origin: 'core'; id: JsonOperationId; definition: OperationDefinition }
+  | { origin: 'connector'; descriptor: T };
+
 /** Complete logical input of an implemented operation. */
 export type OperationInput<K extends OperationId> = z.infer<
   (typeof OPERATION_DEFINITIONS)[K]['inputSchema']
@@ -484,3 +500,4 @@ export { ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS } from './administration-ope
 export { APP_UPDATE_OPERATION_DEFINITIONS } from './app-update-operations.js';
 export { CALLER_OPERATION_DEFINITIONS } from './caller-operations.js';
 export { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from './worker-environment-operations.js';
+export { ACTION_OPERATION_DEFINITIONS, CONNECTOR_OPERATION_DEFINITIONS };

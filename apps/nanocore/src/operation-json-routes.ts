@@ -1,5 +1,6 @@
 import {
   COMPOSER_TRANSCRIBE_MAX_BODY_BYTES,
+  isJsonOperationId,
   OPERATION_DEFINITIONS,
   type OperationDefinition,
   operationUsesBootstrapSecret,
@@ -58,6 +59,7 @@ export function registerOperationJsonRoutes(
 ): void {
   const { app, requestStore } = dependencies;
   for (const [id, declared] of Object.entries(OPERATION_DEFINITIONS)) {
+    if (!isJsonOperationId(id)) continue;
     const definition: OperationDefinition = declared;
     registerAppApiRoute(app, id, async (c) => {
       // Initialize response headers so returned Responses and the HTTP error handler inherit the same cache policy.

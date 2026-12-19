@@ -1,6 +1,22 @@
 {
   "schemaVersion": 1,
   "operations": {
+    "action.call": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "action.describe": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "action.read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "action.search": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "administration.attempt-abandon": {
       "stability": "release-coupled",
       "state": "active"
@@ -14,6 +30,26 @@
       "stability": "settled",
       "state": "active",
       "digest": "sha256:4f2c1830dd7ddc71db254f154ea18f3d5ad14cc028ec01767fbd92babb5a2348"
+    },
+    "administration.connector-disable": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "administration.connector-inspect": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "administration.connector-remove": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "administration.connector-select": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "administration.connector-stage": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "administration.conversation-submit": {
       "stability": "release-coupled",

@@ -510,6 +510,7 @@
           "id": "P74",
           "path": "apps/nanocore/src/storage/command-request-codecs.ts",
           "exports": [
+            "CONNECTOR_COMMANDS",
             "CommandRequestName",
             "CommandRequestRecord",
             "CommandRequestResponse",
@@ -1876,6 +1877,7 @@
       "pathGlobs": [
         "apps/nanocore/src/administration/mcp-discovery-preview.ts",
         "apps/nanocore/src/administration/server-mcp-operations.ts",
+        "apps/nanocore/src/catalog/action-registry.ts",
         "apps/nanocore/src/capability/**",
         "apps/nanocore/src/composer-transcribe-operations.ts",
         "apps/nanocore/src/config/model-catalog.ts",
@@ -1906,6 +1908,11 @@
         "packages/models-dev-catalog/**"
       ],
       "ports": [
+        {
+          "id": "P168",
+          "path": "apps/nanocore/src/catalog/action-registry.ts",
+          "exports": ["actionRegistry"]
+        },
         {
           "id": "P11",
           "path": "apps/nanocore/src/runtime/worker-mcp-gateway.ts",
@@ -2059,6 +2066,11 @@
             "AgentEnvironmentPackagePreview",
             "resolveAgentEnvironmentPackageMetadataAsync"
           ]
+        },
+        {
+          "id": "P169",
+          "path": "apps/nanocore/src/catalog/resource-catalog.ts",
+          "exports": ["connectorCatalog"]
         },
         {
           "id": "P13",

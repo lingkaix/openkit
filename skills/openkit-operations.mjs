@@ -568,6 +568,12 @@ export const operationCatalog = [
     .map(([id, definition]) => ({
       ...STANDARD,
       ...(definition.scope.kind === 'server' ? DEPLOYMENT_ADMIN_ACCESS : {}),
+      ...(Object.hasOwn(appSchemas.CONNECTOR_OPERATION_DEFINITIONS, id)
+        ? {
+            requiredAccess:
+              'Deployment administrator with current access to the selected catalog. Selection also requires reviewed grants.',
+          }
+        : {}),
       ...(Object.hasOwn(appSchemas.ADMINISTRATION_OPERATION_DEFINITIONS, id) &&
       definition.scope.kind !== 'server'
         ? {

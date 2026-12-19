@@ -174,3 +174,5 @@ Credential file targets in both authored requirements and resolved declarations 
 The NanoHost deployment schema accepts an optional `deploymentId` assertion. NanoCore uses its Data Root marker for enrollment and checks any asserted value before delivery. The NanoHost service still takes the canonical ID as a startup input.
 
 MCP readers preserve stdio declarations, authored settings and version digests. Gateway admission uses `McpHttpDeclarationSchema`. `resolveWorkspaceMcpServer` rejects retained stdio even when its stored binding is enabled.
+
+The browser-safe `@openkit/config-schema/action-declaration` entry defines bounded HTTP Action mappings and grant references. The optional `connectors` group in the scoped resource catalog keeps versions and entry bindings. Absence grants no capability. Descriptive entry and version additions survive owned rewrites. Executable declarations and Connection authority remain closed.

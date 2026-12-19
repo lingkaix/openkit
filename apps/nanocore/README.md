@@ -874,3 +874,5 @@ The stopped-server Workspace fault fixtures resolve the published generation wit
 Workspace History commits a referenced Artifact version with its producing Item. A cold Workspace admission finishes any accepted version's interrupted Files publication before opening the Store. Exact command replay returns the original version and rejects reuse with changed metadata.
 
 The MCP Gateway accepts Streamable HTTP servers only. A retained stdio entry reports `stdio-inactive` and stays readable. Create a new HTTP entry and explicitly configure its bindings. The old identity continues to shadow same-id shared supply.
+
+The [resource catalog](src/catalog/README.md) retains administrator-staged HTTP connectors. Use `administration.connector-stage` with the observed revision and `administration.connector-inspect` to review retained mappings. Activation requires explicit administrator and grant authority. Action execution remains unavailable pending Policy and Gateway admission.

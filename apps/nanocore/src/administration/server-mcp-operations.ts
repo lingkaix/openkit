@@ -1,5 +1,15 @@
-import type { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import type {
+  ACTION_OPERATION_DEFINITIONS,
+  CONNECTOR_OPERATION_DEFINITIONS,
+  OperationInput,
+  OperationOutput,
+  SERVER_MCP_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
 import { digestMcpConfig, McpHttpDeclarationSchema } from '@openkit/config-schema';
+import type {
+  ConnectorAction,
+  ResourceCatalogOwner,
+} from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 import {
@@ -18,6 +28,7 @@ import {
   CatalogForbiddenError,
   CatalogIntegrityError,
   CatalogNotFoundError,
+  connectorCatalog,
   createMcpConfig,
   loadResourceCatalog,
   McpBindingValidationError,
@@ -39,8 +50,11 @@ import {
   IdempotencyKeyConflictError,
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
+import { CONNECTOR_COMMANDS } from '../storage/command-request-codecs.js';
 import type { SERVER_MCP_CORE_COMMAND_RECEIPTS } from '../storage/control-store-admission-codecs.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
+import { enterWorkspaceMutationGate } from '../storage/server-owner-bindings.js';
 import { ControlStandaloneAuditInputSchema } from '../storage/standalone-audit-codecs.js';
 import {
   VAULT_SERVER_MCP_COMMANDS,
@@ -134,7 +148,10 @@ export function createServerMcpOperationImplementations(
   ): Promise<T> => {
     root();
     const actor = publicOperationActor(context);
-    if (!workspaceId) requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
+    const connector = CONNECTOR_COMMANDS.find((command) => command === name);
+    const subject = connector ? 'Connector' : 'Server MCP';
+    if (connector || !workspaceId)
+      requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
     const scope = {
       actorId: actor.userId,
       ...(workspaceId ? { workspaceId } : { coreId: 'server' }),
@@ -169,10 +186,12 @@ export function createServerMcpOperationImplementations(
               WORKSPACE_ACCESS_DENIED.message,
               WORKSPACE_ACCESS_DENIED.status
             );
+          if (connector)
+            requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
           if (listServerAuditEvents(coreDb!).some((event) => event.resource === marker))
             throw new OperationError(
               'recovery_required',
-              'A prior Server MCP effect requires inspection. Do not repeat it.',
+              `A prior ${subject} effect requires inspection. Do not repeat it.`,
               409
             );
           const started = {
@@ -183,8 +202,7 @@ export function createServerMcpOperationImplementations(
             action: name,
             resource: marker,
             outcome: 'unknown' as const,
-            summary:
-              'Server MCP command started; inspect the current resource if no receipt is available.',
+            summary: `${subject} command started; inspect the current resource if no receipt is available.`,
           };
           if (nativeVault) {
             await recordVaultAuditEvent(started);
@@ -233,7 +251,7 @@ export function createServerMcpOperationImplementations(
             resource: `${kind}:${responseId(result)}`,
             ...(kind === 'vault_grant' ? { vaultGrantId: responseId(result) } : {}),
             outcome: 'succeeded' as const,
-            summary: 'Server MCP command completed.',
+            summary: `${subject} command completed.`,
           };
           if (nativeVault) {
             await recordVaultAuditEvent(succeeded);
@@ -255,19 +273,28 @@ export function createServerMcpOperationImplementations(
             if (store!.getDataRoot() !== null) {
               const { responseKind, ...facts } = receipt;
               await store!.publishCommandReceipt(
-                name === 'catalog.shared-mcp-set-disabled'
+                connector
                   ? {
                       ...facts,
-                      command: name,
-                      scope: { actorId: actor.userId, workspaceId: workspaceId! },
-                      response: { kind: 'catalog_mcp', id: responseId(result) },
+                      command: connector,
+                      scope: workspaceId
+                        ? { actorId: actor.userId, workspaceId }
+                        : { actorId: actor.userId, coreId: 'server' },
+                      response: { kind: 'catalog_connector', id: responseId(result) },
                     }
-                  : {
-                      ...facts,
-                      command: name as (typeof SERVER_MCP_CORE_COMMAND_RECEIPTS)[number],
-                      scope: { actorId: actor.userId, coreId: 'server' },
-                      response: { kind: 'catalog_mcp', id: responseId(result) },
-                    }
+                  : name === 'catalog.shared-mcp-set-disabled'
+                    ? {
+                        ...facts,
+                        command: name,
+                        scope: { actorId: actor.userId, workspaceId: workspaceId! },
+                        response: { kind: 'catalog_mcp', id: responseId(result) },
+                      }
+                    : {
+                        ...facts,
+                        command: name as (typeof SERVER_MCP_CORE_COMMAND_RECEIPTS)[number],
+                        scope: { actorId: actor.userId, coreId: 'server' },
+                        response: { kind: 'catalog_mcp', id: responseId(result) },
+                      }
               );
             }
           }
@@ -343,7 +370,128 @@ export function createServerMcpOperationImplementations(
       (result) => result.entry.id
     );
 
+  type Target = OperationInput<'administration.connector-inspect'>;
+  function checkConnector(
+    { catalogScope: owner }: Target,
+    context: AdmittedOperationContext,
+    mutating: boolean
+  ) {
+    const dataRoot = root();
+    const actor = publicOperationActor(context);
+    requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
+    if (
+      owner.kind === 'workspace' &&
+      (!isActiveWorkspaceGeneration(dataRoot, owner.workspaceId) ||
+        !store!.getWorkspace(owner.workspaceId) ||
+        !authorizeWorkspace(coreDb!, actor, owner.workspaceId, {
+          mutating,
+          policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
+        }))
+    )
+      throw new OperationError('not_found', 'Connector Workspace is unavailable.', 404);
+    return dataRoot;
+  }
+
+  function inspect(input: Target, context: AdmittedOperationContext) {
+    const catalog = loadResourceCatalog(checkConnector(input, context, false), input.catalogScope);
+    const entry = catalog.connectors?.entries.find((item) => item.id === input.entryId);
+    if (!entry) throw new OperationError('not_found', 'Connector not found.', 404);
+    return {
+      revision: catalog.revision,
+      entry,
+      versions: catalog.connectors!.versions.filter((v) => v.entryId === entry.id),
+    };
+  }
+
+  async function mutateConnector(
+    name: (typeof CONNECTOR_COMMANDS)[number],
+    input: OperationInput<(typeof CONNECTOR_COMMANDS)[number]>,
+    context: AdmittedOperationContext
+  ) {
+    const { catalogScope: owner, entryId, expectedRevision } = input;
+    const dataRoot = checkConnector(input, context, true);
+    const workspaceId = owner.kind === 'workspace' ? owner.workspaceId : undefined;
+    const release = workspaceId
+      ? enterWorkspaceMutationGate(getControlStoreWorkerClient(), dataRoot, workspaceId)
+      : undefined;
+    if (release === null)
+      throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
+    try {
+      return await command(
+        input,
+        context,
+        name,
+        'catalog_connector',
+        () => {
+          checkConnector(input, context, true);
+          const base = { dataRoot, owner, entryId, expectedRevision };
+          const result = connectorCatalog.publishConnector(
+            'declaration' in input
+              ? { ...base, kind: 'stage', declaration: input.declaration }
+              : 'connection' in input
+                ? {
+                    ...base,
+                    kind: 'select',
+                    connection: input.connection,
+                    versionDigest: input.versionDigest,
+                    // Activation needs both current administrator admission and exact connector grants.
+                    authorize: (selection) =>
+                      dependencies.authorizeConnectorSelection?.(selection, context) === true,
+                  }
+                : {
+                    ...base,
+                    kind: name === 'administration.connector-disable' ? 'disable' : 'remove',
+                  }
+          );
+          return { revision: result.revision };
+        },
+        (id) => {
+          const state = inspect(input, context);
+          if (
+            id !== entryId ||
+            ('declaration' in input &&
+              !state.versions.some(
+                (v) => v.digest === connectorCatalog.compileConnector(input.declaration).digest
+              ))
+          )
+            throw new CatalogIntegrityError('Connector receipt target is missing.');
+          return { revision: state.revision };
+        },
+        () => entryId,
+        workspaceId
+      );
+    } finally {
+      release?.();
+    }
+  }
+
   return {
+    ...createActionOperations(
+      (scope) => loadResourceCatalog(root(), scope),
+      dependencies.discoverConnectorAction
+    ),
+    'administration.connector-inspect': inspect,
+    'administration.connector-stage': async (input, context) => {
+      let versionDigest: string;
+      try {
+        versionDigest = connectorCatalog.compileConnector(input.declaration).digest;
+      } catch (error) {
+        throw new OperationError('invalid_request', 'Invalid connector declaration.', 400, {
+          cause: error,
+        });
+      }
+      return {
+        ...(await mutateConnector('administration.connector-stage', input, context)),
+        versionDigest,
+      };
+    },
+    'administration.connector-disable': (input, context) =>
+      mutateConnector('administration.connector-disable', input, context),
+    'administration.connector-remove': (input, context) =>
+      mutateConnector('administration.connector-remove', input, context),
+    'administration.connector-select': (input, context) =>
+      mutateConnector('administration.connector-select', input, context),
+
     'administration.mcp-discovery-preview': (input, context) =>
       previewMcpDiscovery(dependencies, input, context),
     'administration.server-mcp-list': () => ({
@@ -719,7 +867,74 @@ export function createServerMcpOperationImplementations(
         () => input.mcpId,
         input.workspaceId
       ),
-  } satisfies FamilyImplementations<typeof SERVER_MCP_OPERATION_DEFINITIONS>;
+  } satisfies FamilyImplementations<
+    typeof SERVER_MCP_OPERATION_DEFINITIONS &
+      typeof CONNECTOR_OPERATION_DEFINITIONS &
+      typeof ACTION_OPERATION_DEFINITIONS
+  >;
+}
+
+function summary({ key, version, bindingRevision, action }: ConnectorAction) {
+  return {
+    key,
+    version,
+    bindingRevision,
+    purpose: action.purpose,
+    effect: action.effect,
+    inputSummary: Object.keys(action.input.properties),
+  };
+}
+
+function concealed(): never {
+  throw new OperationError('not_found', 'Action not found.', 404);
+}
+
+/** Authority is supplied by the admission owner. Absence cannot expose mappings, accounts or counts. */
+function createActionOperations(
+  load: (scope: ResourceCatalogOwner) => ReturnType<typeof loadResourceCatalog>,
+  discover?: (descriptor: ConnectorAction, context: AdmittedOperationContext) => boolean
+): FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS> {
+  function* current(workspaceId: string) {
+    const scopes: ResourceCatalogOwner[] = [{ kind: 'workspace', workspaceId }, { kind: 'server' }];
+    for (const scope of scopes)
+      yield* connectorCatalog.connectorActions(load(scope), scope, workspaceId);
+  }
+  return {
+    'action.search': ({ workspaceId, query, limit }, context) => {
+      const items: OperationOutput<'action.search'>['items'] = [];
+      if (!discover) return { items };
+      const term = query.trim().toLowerCase();
+      for (const entry of connectorCatalog.operationView(
+        current(workspaceId),
+        (item) => item.origin === 'connector' && discover(item.descriptor, context)
+      )) {
+        if (entry.origin !== 'connector') continue;
+        const { descriptor } = entry;
+        if (
+          ![descriptor.key.actionId, descriptor.action.purpose].some((text) =>
+            text.toLowerCase().includes(term)
+          )
+        )
+          continue;
+        items.push(summary(descriptor));
+        if (items.length === limit) break;
+      }
+      return { items };
+    },
+    'action.describe': (input, context) => {
+      if (!discover) return concealed();
+      const descriptor = connectorCatalog.resolveConnectorAction(load, input);
+      if (!descriptor || !discover(descriptor, context)) return concealed();
+      return {
+        ...summary(descriptor),
+        input: descriptor.action.input,
+        output: descriptor.action.output,
+      };
+    },
+    // Discovery cannot authorize execution. Dispatch stays closed until Action mediation owns it.
+    'action.read': concealed,
+    'action.call': concealed,
+  };
 }
 
 /** Public results contain only MCP-specific reference metadata. */

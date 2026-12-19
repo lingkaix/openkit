@@ -1,0 +1,70 @@
+import {
+  CatalogScopeSchema,
+  ConnectorConnectionSchema,
+  ConnectorDeclarationSchema,
+  ConnectorDigestSchema,
+  ConnectorEntrySchema,
+  ConnectorIdSchema,
+  ConnectorVersionSchema,
+} from '@openkit/config-schema/action-declaration';
+import { RequestIdSchema } from '@openkit/protocol';
+import { z } from 'zod';
+import type { OperationDefinition } from './operation-contract.js';
+
+const revision = z.int().nonnegative();
+const target = z.strictObject({ catalogScope: CatalogScopeSchema, entryId: ConnectorIdSchema });
+const command = target.extend({ requestId: RequestIdSchema, expectedRevision: revision });
+const result = z.strictObject({ revision });
+const administration = {
+  binding: 'json',
+  stability: 'release-coupled',
+  returnsOneTimeSecret: false,
+  successStatus: 200,
+  credentials: ['local-user', 'deployment-administrator'],
+  scope: { kind: 'server' },
+  target: { kind: 'server', family: 'mcp' },
+  policyOperation: 'api.call',
+  mutating: true,
+} as const;
+
+export const CONNECTOR_OPERATION_DEFINITIONS = {
+  'administration.connector-stage': {
+    ...administration,
+    description: 'Validate and retain an HTTP connector without changing the active version.',
+    inputSchema: command.extend({ declaration: ConnectorDeclarationSchema }),
+    outputSchema: result.extend({ versionDigest: ConnectorDigestSchema }),
+  },
+  'administration.connector-inspect': {
+    ...administration,
+    description:
+      'Inspect selected and staged connector mappings, including retained versions after removal.',
+    mutating: false,
+    inputSchema: target,
+    outputSchema: result.extend({
+      entry: ConnectorEntrySchema,
+      versions: z.array(ConnectorVersionSchema),
+    }),
+  },
+  'administration.connector-select': {
+    ...administration,
+    description:
+      'Select a reviewed version and its authorized Connection together. Requires current grant authority.',
+    inputSchema: command.extend({
+      versionDigest: ConnectorDigestSchema,
+      connection: ConnectorConnectionSchema,
+    }),
+    outputSchema: result,
+  },
+  'administration.connector-disable': {
+    ...administration,
+    description: 'Disable an installed connector without discarding its binding.',
+    inputSchema: command,
+    outputSchema: result,
+  },
+  'administration.connector-remove': {
+    ...administration,
+    description: 'Withdraw a connector and retain its history.',
+    inputSchema: command,
+    outputSchema: result,
+  },
+} as const satisfies Record<string, OperationDefinition>;

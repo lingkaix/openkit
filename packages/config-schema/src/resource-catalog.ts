@@ -1,6 +1,11 @@
 import { AuditEventIdSchema, ResourceCandidateIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
+  ConnectorCatalogSchema,
+  ConnectorEntrySchema,
+  ConnectorVersionSchema,
+} from './action-declaration.js';
+import {
   digestMcpConfig,
   mcpCatalogContainsRawSecret,
   WorkspaceMcpCredentialBindingSchema,
@@ -310,6 +315,7 @@ export const PluginInstallationRecordSchema = z
 /** One owner-scope catalog document. */
 export const ResourceCatalogDocumentSchema = z
   .object({
+    connectors: ConnectorCatalogSchema.optional(),
     lightApps: LightAppDefinitionCatalogSchema.default({ entries: [], pins: [], versions: [] }),
     mcp: z
       .object({
@@ -373,6 +379,12 @@ const McpConfigVersionRecordReaderSchema = McpConfigVersionRecordSchema.safeExte
 
 /** Retained catalog reader preserving owned descriptive history while keeping effect declarations exact. */
 export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema.safeExtend({
+  connectors: ConnectorCatalogSchema.safeExtend({
+    entries: z.array(ConnectorEntrySchema.passthrough()),
+    versions: z.array(ConnectorVersionSchema.passthrough()),
+  })
+    .passthrough()
+    .optional(),
   lightApps: LightAppDefinitionCatalogSchema.safeExtend({
     entries: z.array(LightAppDefinitionEntryRecordSchema.passthrough()).default([]),
     pins: z.array(LightAppDefinitionPinRecordSchema.passthrough()).default([]),
@@ -444,6 +456,12 @@ export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema
 
 /** Known catalog projection for public and effect consumers; retained annotations stay at the owner. */
 export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.safeExtend({
+  connectors: ConnectorCatalogSchema.safeExtend({
+    entries: z.array(ConnectorEntrySchema.strip()),
+    versions: z.array(ConnectorVersionSchema.strip()),
+  })
+    .strip()
+    .optional(),
   lightApps: LightAppDefinitionCatalogSchema.safeExtend({
     entries: z.array(LightAppDefinitionEntryRecordSchema.strip()).default([]),
     pins: z.array(LightAppDefinitionPinRecordSchema.strip()).default([]),
@@ -640,6 +658,8 @@ export type SkillEntryRecord = z.infer<typeof SkillEntryRecordSchema>;
 export type SkillVersionRecord = z.infer<typeof SkillVersionRecordSchema>;
 /** Parsed Skill candidate. */
 export type SkillCandidateRecord = z.infer<typeof SkillCandidateRecordSchema>;
+/** Authenticated decision lineage supplied before publication. */
+export type SkillCandidateDecisionContext = NonNullable<SkillCandidateRecord['decision']>;
 /** Parsed catalog producer. */
 export type CatalogProducer = z.infer<typeof CatalogProducerSchema>;
 /** Parsed MCP transport declaration. */

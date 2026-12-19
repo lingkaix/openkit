@@ -9,6 +9,7 @@ import {
 import { WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { createSecurityCanaryMcpSupply, SECURITY_CANARY_TOOLS } from '../security/canaries.js';
+import { CONNECTOR_COMMANDS } from './command-request-codecs.js';
 
 /** One source-fixed inert observation; no caller payload or authority is represented here. */
 export const SECURITY_CANARY_AUDIT_FACT = Object.freeze({
@@ -46,6 +47,7 @@ export const STANDALONE_AUDIT_STAGES = [
   'workspace.credential-binding.update',
   'app.update.start',
   'app.update.start.handoff',
+  ...CONNECTOR_COMMANDS,
   'administration.server-mcp-create',
   'administration.server-mcp-stage-version',
   'administration.server-mcp-select-version',
@@ -394,7 +396,9 @@ export const ControlStandaloneAuditInputSchema = z
             event.resource.length > 'agent:'.length))
       );
     }
+    const connector = CONNECTOR_COMMANDS.some((name) => name === stage);
     if (
+      connector ||
       stage === 'administration.server-mcp-create' ||
       stage === 'administration.server-mcp-stage-version' ||
       stage === 'administration.server-mcp-select-version' ||
@@ -404,7 +408,7 @@ export const ControlStandaloneAuditInputSchema = z
     )
       return (
         workspaceId === undefined &&
-        (stage === 'catalog.shared-mcp-set-disabled'
+        (stage === 'catalog.shared-mcp-set-disabled' || (connector && event.workspaceId !== null)
           ? WorkspaceIdSchema.safeParse(event.workspaceId).success
           : event.workspaceId === null) &&
         event.category === 'system' &&
@@ -412,7 +416,8 @@ export const ControlStandaloneAuditInputSchema = z
         typeof event.requestId === 'string' &&
         (event.outcome === 'unknown'
           ? /^mcp-command:sha256:[0-9a-f]{64}$/.test(event.resource ?? '')
-          : event.outcome === 'succeeded' && event.resource?.startsWith('catalog_mcp:') === true)
+          : event.outcome === 'succeeded' &&
+            event.resource?.startsWith(connector ? 'catalog_connector:' : 'catalog_mcp:') === true)
       );
     if (
       stage === 'catalog.mcp-create' ||
