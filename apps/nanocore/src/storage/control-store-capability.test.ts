@@ -21,6 +21,8 @@ import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ControlCapabilityCommandInputSchema } from './control-store-capability.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { getCoreWriteTestSeams } from './core-write-test-seams.js';
+import { within } from './core-write-witness-journal.fixture.js';
 import { openWorkspaceDb, type WorkspaceDb } from './db.js';
 import { applyScopedMigrations } from './migrate.js';
 
@@ -287,7 +289,13 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
     await other.open();
 
     // DX savepoints and accepted plan item 26 require local rollback and Turn-scoped failure isolation.
-    const results = await Promise.allSettled([
+    // Hold the first write until the same database acknowledges the independent Turn
+    // posted behind the successor. Concurrent calls alone do not prove worker admission.
+    const pause = getCoreWriteTestSeams().pauseWorkerAt('before-dequeue', {
+      databaseKey: f.database,
+      operation: 'capability',
+    });
+    const writes = [
       writer.capability(f.database, {
         kind: 'raw-observe',
         ...failed.scope,
@@ -312,7 +320,14 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
         callId: otherInference.callId,
         positions: [position(otherInference, 'text', 0, 5)],
       }),
-    ]);
+    ] as const;
+    const batch = Promise.allSettled(writes);
+    try {
+      await within(Promise.all([pause.reached, writes[2]]), 10_000);
+    } finally {
+      pause.release();
+    }
+    const results = await batch;
 
     expect(results[0]).toMatchObject({
       status: 'rejected',
