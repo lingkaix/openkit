@@ -122,16 +122,6 @@ export function WorkspaceAccessRecoveryScreen() {
             />
           ) : null}
           <Card className="flex flex-col gap-4">
-            <TextField
-              label="Workspace ID"
-              value={workspaceInput}
-              onChange={(value) => {
-                setWorkspaceInput(value);
-                setConfirmation('');
-                recovery.reset();
-              }}
-              isDisabled={busy}
-            />
             <Button
               variant="secondary"
               isDisabled={!workspaceId || busy}
@@ -152,10 +142,6 @@ export function WorkspaceAccessRecoveryScreen() {
             <Card className="flex flex-col gap-3">
               <h2 className="text-sm font-bold text-fg-strong">Recovery state</h2>
               <dl className="grid grid-cols-2 gap-2 text-sm text-fg">
-                <dt>Workspace ID</dt>
-                <dd>{summary.workspaceId}</dd>
-                <dt>Owner user ID</dt>
-                <dd>{summary.ownerUserId}</dd>
                 <dt>Administrator role</dt>
                 <dd>{summary.administratorMembershipStatus ?? 'No active membership'}</dd>
                 <dt>Registry revision</dt>
@@ -163,25 +149,6 @@ export function WorkspaceAccessRecoveryScreen() {
               </dl>
             </Card>
           ) : null}
-          <Card className="flex flex-col gap-4">
-            <Button isDisabled={!canRecover} onPress={() => recover('add-self-as-member')}>
-              Add myself as member
-            </Button>
-            <TextField
-              label="Confirm workspace ID"
-              description="Transferring ownership replaces the current owner with your signed-in user. Type the workspace ID to confirm."
-              value={confirmation}
-              onChange={setConfirmation}
-              isDisabled={!canRecover}
-            />
-            <Button
-              variant="secondary"
-              isDisabled={!canRecover || confirmation !== workspaceId}
-              onPress={() => recover('transfer-ownership-to-self')}
-            >
-              Transfer ownership to myself
-            </Button>
-          </Card>
         </>
       )}
     </Page>

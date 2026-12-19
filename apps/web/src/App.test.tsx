@@ -186,7 +186,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
     await renderAt('/settings');
     expect(screen.queryByText('Concept demos')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Channels' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Models and providers' })).toBeInTheDocument();
   });
 
   it('opens the component gallery under Settings → Appearance → All components', async () => {
@@ -216,7 +215,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
   it('mounts the deployment configuration editor under Settings without a credential prompt', async () => {
     await renderAt('/settings/configuration');
     expect(screen.getByRole('navigation')).toHaveAccessibleName('Settings sections');
-    expect(screen.getByRole('button', { name: 'Configuration' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Configuration' })).toBeInTheDocument();
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
     expect(screen.queryByLabelText('Server admin token')).not.toBeInTheDocument();
@@ -226,7 +224,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
   it('mounts App update administration under Settings without a credential prompt', async () => {
     await renderAt('/settings/app-update');
     expect(screen.getByRole('navigation')).toHaveAccessibleName('Settings sections');
-    expect(screen.getByRole('button', { name: 'App update' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'App update' })).toBeInTheDocument();
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Prepare' })).not.toBeInTheDocument();
@@ -237,7 +234,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
   it('mounts the published Gateway under Settings without a credential prompt', async () => {
     await renderAt('/settings/ai-interface');
     expect(screen.getByRole('navigation')).toHaveAccessibleName('Settings sections');
-    expect(screen.getByRole('button', { name: 'Models and providers' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Models and providers' })).toBeInTheDocument();
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
     expect(screen.queryByLabelText('Server admin token')).not.toBeInTheDocument();
@@ -248,26 +244,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
   it('does not retain the old /components route', async () => {
     await renderAt('/components');
     expect(screen.getByText(/doesn't exist/i)).toBeInTheDocument();
-  });
-
-  it('groups Settings into Workspace, User, Server, and Administration', async () => {
-    await renderAt('/settings/account');
-    expect(screen.getByRole('navigation')).toHaveAccessibleName('Settings sections');
-    expect(await screen.findByText('Workspace')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'General' })).toBeInTheDocument();
-    expect(screen.getByText('User')).toBeInTheDocument();
-    expect(screen.getByText('Server')).toBeInTheDocument();
-    expect(screen.getAllByText('Administration')).toHaveLength(2);
-    expect(screen.getByRole('button', { name: 'Account' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Appearance' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'My admin access' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'New workspace' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Portability' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Configuration' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'App update' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Models and providers' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Administration' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Credentials' })).toBeInTheDocument();
   });
 
   it('lists Workspace places in the group menu and switches Workspaces in Settings', async () => {

@@ -388,13 +388,6 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
               />
             ) : null}
             <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
-            <NavSection group="settings-server" heading="Server" pathname={pathname} go={go} />
-            <NavSection
-              group="settings-admin"
-              heading="Administration"
-              pathname={pathname}
-              go={go}
-            />
           </>
         ) : (
           <>

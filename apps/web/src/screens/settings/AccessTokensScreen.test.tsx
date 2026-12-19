@@ -191,7 +191,6 @@ describe('Access tokens administration', () => {
     });
     renderScreen(client);
     await user.click(await screen.findByRole('button', { name: 'Records' }));
-    expect(screen.getByText('Web session (current)')).toBeInTheDocument();
     expect(screen.getByText('Discord pairing')).toBeInTheDocument();
     expect(screen.getByText('Worker run')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Issue token' })).not.toBeInTheDocument();

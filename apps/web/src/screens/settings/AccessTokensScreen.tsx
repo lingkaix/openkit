@@ -262,13 +262,6 @@ export function AccessTokensScreen() {
                 ) : (
                   <ListRow key={`${item.kind}:${item.id}`}>
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-bold text-fg-strong">
-                        {item.kind === 'auth-session'
-                          ? `Web session${item.current ? ' (current)' : ''}`
-                          : item.kind === 'discord-pairing'
-                            ? 'Discord pairing'
-                            : 'Worker run'}
-                      </p>
                       <p className="truncate text-xs text-fg-muted">
                         {item.id} · {credentialStatus(item)}
                       </p>

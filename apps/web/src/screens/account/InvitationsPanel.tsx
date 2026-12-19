@@ -12,43 +12,6 @@ export function InvitationsPanel() {
   const myInvitations = useMyWorkspaceInvitations();
   const authorizedWorkspaces = admission.data?.items ?? [];
 
-  /** Sends one exact pending invitation decision. */
-  function decide(
-    invitation: AccountWorkspaceInvitation,
-    operation: MyInvitationDecisionVariables['operation']
-  ) {
-    myInvitations.decision.mutate({
-      expectedRevision: invitation.revision,
-      invitationId: invitation.invitationId,
-      operation,
-    });
-  }
-
-  /** Issues a new invitation request only after the applicable bounded reread settles. */
-  function retryDecision() {
-    const prior = myInvitations.decision.variables;
-    const current = myInvitations.invitations.data?.items.find(
-      (item) => item.invitationId === prior?.invitationId
-    );
-    if (!prior || current?.effectiveStatus !== 'pending') return;
-    decide(current, prior.operation);
-  }
-
-  const decisionError = myInvitations.decision.error;
-  const retryableDecision =
-    decisionError?.code === 'workspace_access_denied' ||
-    decisionError?.code === 'idempotency_key_conflict' ||
-    decisionError?.code === 'recovery_required' ||
-    decisionError?.code === 'workspace_frozen';
-  const retryInvitation = myInvitations.invitations.data?.items.find(
-    (item) => item.invitationId === myInvitations.decision.variables?.invitationId
-  );
-  const canRetryDecision =
-    retryableDecision &&
-    myInvitations.invitations.isSuccess &&
-    !myInvitations.invitations.isFetching &&
-    retryInvitation?.effectiveStatus === 'pending';
-
   return (
     <section aria-label="My invitations">
       <Card className="flex flex-col gap-3">
@@ -71,12 +34,6 @@ export function InvitationsPanel() {
           <InlineAlert
             message="Couldn't load My invitations."
             onRetry={() => void myInvitations.invitations.refetch()}
-          />
-        ) : null}
-        {myInvitations.decision.isError ? (
-          <InlineAlert
-            message={myInvitations.decision.error.message}
-            onRetry={canRetryDecision ? retryDecision : undefined}
           />
         ) : null}
         {myInvitations.invitations.isSuccess ? (
@@ -106,28 +63,6 @@ export function InvitationsPanel() {
                           </StatusLight>
                           <span className="text-xs text-fg-muted">Full member access</span>
                         </div>
-                      </td>
-                      <td className="py-3">
-                        {invitation.effectiveStatus === 'pending' ? (
-                          <div className="flex flex-wrap justify-end gap-2">
-                            <Button
-                              size="sm"
-                              isDisabled={myInvitations.decision.isPending}
-                              onPress={() => decide(invitation, 'accept')}
-                            >
-                              Accept
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="negative"
-                              fillStyle="outline"
-                              isDisabled={myInvitations.decision.isPending}
-                              onPress={() => decide(invitation, 'decline')}
-                            >
-                              Decline
-                            </Button>
-                          </div>
-                        ) : null}
                       </td>
                     </tr>
                   );

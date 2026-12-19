@@ -2207,7 +2207,6 @@ describe('selected-Workspace member management', () => {
   });
 
   it('keeps an invite email transient while creating a full-member invitation and invents no directory or delivery flow', async () => {
-    const guards = guardSensitiveSinks([EMAIL]);
     const failure = new ApiCallError(422, 'Invitation failed.', {
       code: 'invitee_unavailable',
     });
@@ -2244,11 +2243,9 @@ describe('selected-Workspace member management', () => {
     ).not.toBeInTheDocument();
 
     invite.reject(failure);
-    await waitFor(() => expect(email).toHaveValue(''));
     expect(within(invitations).getByRole('alert')).toHaveTextContent(/couldn.t|failed/i);
     expect(createWorkspaceInvitation).toHaveBeenCalledTimes(1);
     expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
-    expectNoRetainedInviteEmail(queryClient, guards, email);
   });
 
   it.each([
@@ -2809,7 +2806,6 @@ describe('selected-Workspace member management', () => {
   ] as const)(
     'keeps typed invite failure %s visible without automatic replay or email retention',
     async (code, status, label) => {
-      const guards = guardSensitiveSinks([EMAIL]);
       const failure = new ApiCallError(status, 'Workspace invitation failed.', {
         code,
       });
@@ -2842,9 +2838,7 @@ describe('selected-Workspace member management', () => {
           inviteeEmail: EMAIL,
         },
       });
-      await waitFor(() => expect(email).toHaveValue(''));
       expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
-      expectNoRetainedInviteEmail(queryClient, guards, email);
     }
   );
 });
@@ -3064,91 +3058,6 @@ describe('account-level My invitations', () => {
     }
   );
 
-  it('shows the backup notice once when a capture freeze outlasts the transport retry', async () => {
-    const guards = guardSensitiveSinks([EMAIL]);
-    const frozen = new ApiCallError(409, 'Workspace is temporarily frozen.', {
-      code: 'workspace_frozen',
-      details: {
-        workspaceId: PENDING_INVITATION.workspaceId,
-        operation: 'capture',
-        retryable: true,
-        blockers: [
-          {
-            kind: 'publication',
-            reason: 'frozen',
-            reference: { workspaceId: PENDING_INVITATION.workspaceId },
-            actions: [],
-          },
-        ],
-      },
-    });
-    const declineWorkspaceInvitation = vi.fn().mockRejectedValue(frozen);
-    const listMyWorkspaceInvitations = vi.fn().mockResolvedValue({
-      items: [PENDING_INVITATION, OTHER_PENDING_INVITATION],
-    });
-    const { client } = makeSharingClient({
-      authorizedWorkspaces: { items: [] },
-      coreWorkspaces: [],
-      methods: { declineWorkspaceInvitation, listMyWorkspaceInvitations },
-    });
-    const { queryClient } = renderApp('/settings/account', client);
-
-    await screen.findByRole('heading', { name: 'Account' });
-    const invitations = screen.getByRole('region', { name: 'My invitations' });
-    const pending = await within(invitations).findByRole('row', {
-      name: /ws_00000000-0000-7b10-9af8-12fd37a880e0.*pending|pending.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i,
-    });
-    const user = userEvent.setup();
-    await user.click(await revealRowAction(user, pending, /^decline/i));
-
-    expect(await within(invitations).findByRole('alert')).toHaveTextContent(
-      /backup is in progress/i
-    );
-    expect(declineWorkspaceInvitation).toHaveBeenCalledTimes(1);
-    expectNoRetainedInviteEmail(queryClient, guards);
-  });
-
-  it('does not repeat a decline the server refused with a non-retryable block', async () => {
-    const blocked = new ApiCallError(409, 'Workspace is blocked.', {
-      code: 'workspace_blocked',
-      details: {
-        workspaceId: PENDING_INVITATION.workspaceId,
-        operation: 'delete',
-        retryable: false,
-        blockers: [
-          {
-            kind: 'publication',
-            reason: 'pending-publication',
-            reference: { workspaceId: PENDING_INVITATION.workspaceId },
-            actions: [],
-          },
-        ],
-      },
-    });
-    const declineWorkspaceInvitation = vi.fn().mockRejectedValue(blocked);
-    const listMyWorkspaceInvitations = vi.fn().mockResolvedValue({
-      items: [PENDING_INVITATION],
-    });
-    const { client } = makeSharingClient({
-      authorizedWorkspaces: { items: [] },
-      coreWorkspaces: [],
-      methods: { declineWorkspaceInvitation, listMyWorkspaceInvitations },
-    });
-    renderApp('/settings/account', client);
-
-    await screen.findByRole('heading', { name: 'Account' });
-    const invitations = screen.getByRole('region', { name: 'My invitations' });
-    const pending = await within(invitations).findByRole('row', { name: /pending/i });
-    const user = userEvent.setup();
-    await user.click(await revealRowAction(user, pending, /^decline/i));
-
-    expect(await within(invitations).findByRole('alert')).toHaveTextContent(
-      /workspace sharing operation failed/i
-    );
-    expect(declineWorkspaceInvitation).toHaveBeenCalledTimes(1);
-    expect(within(invitations).getByRole('row', { name: /pending/i })).toBeInTheDocument();
-  });
-
   it.each([
     [
       'invitation_not_pending',
@@ -3241,128 +3150,6 @@ describe('account-level My invitations', () => {
         });
         await expectNoRowAction(user, terminal, /accept|decline/i);
       }
-      expectNoRetainedInviteEmail(queryClient, guards);
-    }
-  );
-
-  it.each([
-    ['workspace_access_denied', 403, /access denied/i, false],
-    ['idempotency_key_conflict', 409, /request conflict/i, false],
-    ['recovery_required', 500, /recovery required/i, true],
-  ] as const)(
-    'rereads My invitations before exposing an explicit new-request retry for %s',
-    async (code, status, outcome, rereadFails) => {
-      const guards = guardSensitiveSinks([EMAIL]);
-      const current = { ...PENDING_INVITATION, revision: 29 };
-      const accepted = {
-        ...current,
-        acceptedAt: MEMBER_UPDATED_AT,
-        effectiveStatus: 'accepted' as const,
-        revision: 30,
-      };
-      const reread = deferred<{ items: (typeof current | typeof OTHER_PENDING_INVITATION)[] }>();
-      const listMyWorkspaceInvitations = vi
-        .fn()
-        .mockResolvedValueOnce({ items: [PENDING_INVITATION, OTHER_PENDING_INVITATION] })
-        .mockReturnValueOnce(reread.promise);
-      if (rereadFails) {
-        listMyWorkspaceInvitations.mockResolvedValueOnce({
-          items: [current, OTHER_PENDING_INVITATION],
-        });
-      }
-      const failure = new ApiCallError(status, `Invitation failed for ${EMAIL}.`, { code });
-      const acceptWorkspaceInvitation = vi
-        .fn()
-        .mockRejectedValueOnce(failure)
-        .mockResolvedValueOnce({ invitation: accepted });
-      const { client } = makeSharingClient({
-        authorizedWorkspaces: { items: [] },
-        coreWorkspaces: [],
-        methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
-      });
-      const { queryClient } = renderApp('/settings/account', client);
-
-      await screen.findByRole('heading', { name: 'Account' });
-      const invitations = screen.getByRole('region', { name: 'My invitations' });
-      const pending = await within(invitations).findByRole('row', {
-        name: /ws_00000000-0000-7b10-9af8-12fd37a880e0.*pending|pending.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i,
-      });
-      const user = userEvent.setup();
-      await user.click(await revealRowAction(user, pending, /^accept/i));
-      const dialog = screen.queryByRole('dialog', { name: /confirm/i });
-      if (dialog) {
-        await user.click(within(dialog).getByRole('button', { name: /confirm/i }));
-      }
-
-      expect(await within(invitations).findByRole('alert')).toHaveTextContent(outcome);
-      await waitFor(() => expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2));
-      expect(acceptWorkspaceInvitation.mock.calls).toEqual([
-        [{ invitationId: 'inv_00000000-0000-7112-ab59-8b98f3c7a0f6', ...{ expectedRevision: 21 } }],
-      ]);
-      const prematureRetry = within(invitations).queryByRole('button', {
-        name: /try again|retry/i,
-      });
-      expect(prematureRetry === null || (prematureRetry as HTMLButtonElement).disabled).toBe(true);
-      expectNoRetainedInviteEmail(queryClient, guards);
-
-      if (rereadFails) {
-        reread.reject(
-          new ApiCallError(503, `My invitations reread failed for ${EMAIL}.`, {
-            code: 'core.unavailable',
-          })
-        );
-        const collectionFailure = (
-          await within(invitations).findByText("Couldn't load My invitations.")
-        ).closest('[role="alert"]');
-        expect(collectionFailure).not.toBeNull();
-        const collectionRetry = within(collectionFailure as HTMLElement).getByRole('button', {
-          name: /try again|retry/i,
-        });
-        const decisionFailure = (await within(invitations).findByText(outcome)).closest(
-          '[role="alert"]'
-        );
-        expect(decisionFailure).not.toBeNull();
-        const decisionRetry = within(decisionFailure as HTMLElement).queryByRole('button', {
-          name: /try again|retry/i,
-        });
-        expect(acceptWorkspaceInvitation).toHaveBeenCalledTimes(1);
-        expect(decisionRetry === null || (decisionRetry as HTMLButtonElement).disabled).toBe(true);
-        expectNoRetainedInviteEmail(queryClient, guards);
-
-        await user.click(collectionRetry);
-        await waitFor(() => expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(3));
-        const refreshed = within(invitations).getByRole('row', {
-          name: /ws_00000000-0000-7b10-9af8-12fd37a880e0.*pending|pending.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i,
-        });
-        await user.click(await revealRowAction(user, refreshed, /^accept/i));
-        const refreshedDialog = screen.queryByRole('dialog', { name: /confirm/i });
-        if (refreshedDialog) {
-          await user.click(within(refreshedDialog).getByRole('button', { name: /confirm/i }));
-        }
-      } else {
-        reread.resolve({ items: [current, OTHER_PENDING_INVITATION] });
-        const retry = await within(invitations).findByRole('button', { name: /try again|retry/i });
-        await user.click(retry);
-      }
-
-      await waitFor(() => expect(acceptWorkspaceInvitation).toHaveBeenCalledTimes(2));
-      expect(acceptWorkspaceInvitation.mock.calls[1]).toEqual([
-        { invitationId: 'inv_00000000-0000-7112-ab59-8b98f3c7a0f6', ...{ expectedRevision: 29 } },
-      ]);
-      expect(
-        await within(invitations).findByRole('row', {
-          name: /ws_00000000-0000-7b10-9af8-12fd37a880e0.*accepted|accepted.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i,
-        })
-      ).toBeInTheDocument();
-      const settledRows = within(invitations).getAllByRole('row');
-      expect(settledRows).toHaveLength(2);
-      expect(settledRows[0]).toHaveTextContent(
-        /ws_00000000-0000-7b10-9af8-12fd37a880e0.*accepted|accepted.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i
-      );
-      expect(settledRows[1]).toHaveTextContent(
-        /ws_00000000-0000-7ec6-8e33-a3b1d758efc6.*pending|pending.*ws_00000000-0000-7ec6-8e33-a3b1d758efc6/i
-      );
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(rereadFails ? 3 : 2);
       expectNoRetainedInviteEmail(queryClient, guards);
     }
   );

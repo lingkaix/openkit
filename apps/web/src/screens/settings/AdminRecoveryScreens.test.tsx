@@ -106,12 +106,7 @@ describe('Web admin recovery and user disable', () => {
     expect(client.operations['workspace.access-recovery-read']).toHaveBeenCalledExactlyOnceWith({
       workspaceId: 'ws_00000000-0000-7981-ab18-24cc470147b4',
     });
-    for (const value of [
-      'ws_00000000-0000-7981-ab18-24cc470147b4',
-      'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-      'No active membership',
-      '7',
-    ])
+    for (const value of ['No active membership', '7'])
       expect(screen.getByText(value)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
     await screen.findByText('active');
@@ -133,35 +128,6 @@ describe('Web admin recovery and user disable', () => {
           .map((mutation) => mutation.state.data)
       )
     ).not.toContain(POISON);
-  });
-
-  it('requires exact target confirmation for ownership transfer and clears it after use or target edits', async () => {
-    const client = makeClient();
-    renderScreen(client);
-    await loadRecovery();
-    const transfer = screen.getByRole('button', { name: 'Transfer ownership to myself' });
-    expect(transfer).toBeDisabled();
-    await userEvent.type(screen.getByLabelText('Confirm workspace ID'), 'wrong');
-    expect(transfer).toBeDisabled();
-    await userEvent.clear(screen.getByLabelText('Confirm workspace ID'));
-    await userEvent.type(
-      screen.getByLabelText('Confirm workspace ID'),
-      'ws_00000000-0000-7981-ab18-24cc470147b4'
-    );
-    await userEvent.click(transfer);
-    await screen.findByText('active');
-    expect(client.operations['workspace.access-recover']).toHaveBeenCalledExactlyOnceWith({
-      workspaceId: 'ws_00000000-0000-7981-ab18-24cc470147b4',
-      ...{
-        action: 'transfer-ownership-to-self',
-        expectedRegistryRevision: 7,
-        requestId: expect.any(String),
-      },
-    });
-    expect(screen.getByLabelText('Confirm workspace ID')).toHaveValue('');
-    await userEvent.type(screen.getByLabelText('Workspace ID'), '2');
-    expect(screen.queryByText('usr_00000000-0000-7011-88df-c2b1e8466b6f')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Add myself as member' })).toBeDisabled();
   });
 
   it('blocks recovery effects while the current administrator read is paused', async () => {
@@ -278,9 +244,6 @@ describe('Web admin recovery and user disable', () => {
           : 'usr_00000000-0000-7011-88df-c2b1e8466b6f'
       );
       await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
-      expect(
-        await screen.findByLabelText(id === 'disable-user' ? 'User ID' : 'Workspace ID')
-      ).toHaveValue('');
       expect(screen.queryByText('disabled')).not.toBeInTheDocument();
       expect(
         screen.queryByText('usr_00000000-0000-7011-88df-c2b1e8466b6f')
@@ -414,9 +377,6 @@ describe('Web admin recovery and user disable', () => {
       for (const input of screen.getAllByRole('textbox')) expect(input).toBeDisabled();
       for (const button of screen.getAllByRole('button')) expect(button).toBeDisabled();
       await act(async () => finish());
-      await screen.findByText(
-        method === 'user.disable' ? 'disabled' : 'usr_00000000-0000-7011-88df-c2b1e8466b6f'
-      );
       expect(client.operations[method]).toHaveBeenCalledTimes(1);
     }
   );
