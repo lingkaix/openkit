@@ -50,7 +50,7 @@ import {
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
-import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
+import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
 import { loadProviderRegistryFromDataRoot } from '../providers/data-root.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
@@ -262,7 +262,7 @@ interface RuntimeConfigManagerOptions {
   /** Data root to reload from. */
   dataRoot: string | null;
   /** The listener owner's bounded check for a new valid public certificate generation. */
-  checkListenerTlsChange?: (() => Promise<boolean>) | undefined;
+  checkListenerTlsChange?: NativeTlsReloadCheck | undefined;
   /** Optional initial snapshot for tests or already-loaded startup state. */
   initialSnapshot?: RuntimeConfigSnapshot;
   /** Reports the current resident's exact comparable aggregate bound, when available. */
@@ -698,22 +698,37 @@ export function createRuntimeConfigManager(
     };
   }
 
-  /** Plans a replacement only when the validated public generation differs from boot. */
+  /** Keep the privileged installation callback out of public plans and validation responses. */
+  async function stageListenerTls() {
+    const candidate = await options.checkListenerTlsChange?.();
+    if (!candidate) return;
+    const install = typeof candidate === 'function' ? candidate : undefined;
+    const entry = install
+      ? change(
+          LISTENER_TLS_PLAN_PATH,
+          'hot-swappable',
+          'applied',
+          'TLS certificate changed for new connections.'
+        )
+      : change(
+          LISTENER_TLS_PLAN_PATH,
+          'restart-required',
+          'requires-restart',
+          'The configured TLS certificate generation requires a NanoCore restart.'
+        );
+    return { entry, install };
+  }
+
   async function checkListenerTlsCandidate(): Promise<RuntimeConfigChange | undefined> {
-    if (!(await options.checkListenerTlsChange?.())) return;
-    return change(
-      LISTENER_TLS_PLAN_PATH,
-      'restart-required',
-      'requires-restart',
-      'The configured TLS certificate generation requires a NanoCore restart.'
-    );
+    return (await stageListenerTls())?.entry;
   }
 
   /** One bounded handoff excludes competing installers; it does not queue configuration requests. */
   function installSnapshot(
     next: RuntimeConfigSnapshot,
     validate: () => void = () => {},
-    installed: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void = () => {}
+    installed: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void = () => {},
+    installTls?: () => void
   ) {
     if (installation) throw new Error('Runtime Policy publication is still pending.');
     const previous = current;
@@ -725,6 +740,7 @@ export function createRuntimeConfigManager(
     const install = () => {
       assertCurrent();
       if (next !== previous) {
+        installTls?.();
         current = next;
         installed(previous, next);
         applyCaptureCoverage(current);
@@ -966,19 +982,20 @@ export function createRuntimeConfigManager(
         return respond('failed', plan);
       };
 
-      const run = (tlsRestart?: RuntimeConfigChange) => {
+      const run = (tls?: Awaited<ReturnType<typeof stageListenerTls>>) => {
         nextVersion = current.version + 1;
         try {
           if (installation) throw new Error('Runtime Policy publication is still pending.');
           const previous = current;
-          const { snapshot, plan: authoredPlan } = prepareReloadCandidate(
+          const { snapshot, plan } = prepareReloadCandidate(
             requireDataRoot(options.dataRoot),
             input.mode
           );
           assertNoBlockingDiagnostics(snapshot);
-          const plan = tlsRestart
-            ? { ...authoredPlan, requiresRestart: [...authoredPlan.requiresRestart, tlsRestart] }
-            : authoredPlan;
+          if (tls) {
+            if (tls.install) plan.applied.push(tls.entry);
+            else plan.requiresRestart.push(tls.entry);
+          }
 
           if (input.mode === 'strict' && plan.requiresRestart.length > 0) {
             pendingRestart = plan.requiresRestart;
@@ -987,7 +1004,8 @@ export function createRuntimeConfigManager(
               input,
               current.version,
               current.version,
-              'rejected'
+              'rejected',
+              tls?.entry.path ?? null
             );
 
             return respond('rejected', {
@@ -1009,24 +1027,33 @@ export function createRuntimeConfigManager(
               input,
               current.version,
               current.version,
-              'dry-run'
+              'dry-run',
+              tls?.entry.path ?? null
             );
 
             return respond('dry-run', plan, { previous, next: snapshot });
           }
 
-          const ready = installSnapshot(snapshot, undefined, (replaced, active) => {
-            pendingRestart = plan.requiresRestart;
-            if (plan.deferred.some((entry) => entry.path === 'workspaceMcpServers'))
-              onWorkspaceMcpCatalogChange?.(replaced, active);
-          });
+          const ready = installSnapshot(
+            snapshot,
+            undefined,
+            (replaced, active) => {
+              pendingRestart = plan.requiresRestart;
+              if (plan.deferred.some((entry) => entry.path === 'workspaceMcpServers'))
+                onWorkspaceMcpCatalogChange?.(replaced, active);
+            },
+            tls?.install
+          );
           const complete = () => {
             lastReload = reloadSummary(
               startedAt,
               input,
               snapshot.version - 1,
               current.version,
-              'applied'
+              'applied',
+              tls?.install
+                ? `${LISTENER_TLS_PLAN_PATH}: installed the new certificate chain.`
+                : null
             );
             return respond('applied', plan, { previous, next: current });
           };
@@ -1035,7 +1062,7 @@ export function createRuntimeConfigManager(
           return failed(error);
         }
       };
-      return options.checkListenerTlsChange ? checkListenerTlsCandidate().then(run, failed) : run();
+      return options.checkListenerTlsChange ? stageListenerTls().then(run, failed) : run();
     },
     bindNanoHostTransportFence: (fence) => {
       fenceNanoHostTransport = fence;

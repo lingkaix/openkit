@@ -6,6 +6,7 @@ import {
 } from 'node:http2';
 import { createServer as createHttpsServer } from 'node:https';
 import { dirname, join } from 'node:path';
+import { Server as TlsServer } from 'node:tls';
 import { serve } from '@hono/node-server';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -81,6 +82,7 @@ import {
   createNativeTlsReloadCheck,
   loadNativeTlsMaterial,
   type NativeTlsListenOptions,
+  type NativeTlsReloadCheck,
   readNativeTlsSource,
 } from './native-listener-tls.js';
 import { OperationError } from './operation-error.js';
@@ -194,7 +196,7 @@ let mode: ReturnType<typeof resolveMode> | undefined;
 let bindHost: string | undefined;
 let bindPort: number | undefined;
 let appTlsListen: NativeTlsListenOptions | null | undefined;
-let checkListenerTlsChange: (() => Promise<boolean>) | undefined;
+let checkListenerTlsChange: NativeTlsReloadCheck | undefined;
 let nanoHostListener: NanoHostTransportListener | null | undefined;
 let nanoHostTlsListen: NativeTlsListenOptions | null | undefined;
 let nanoHostListenerCertificateNotAfter: string | null | undefined;
@@ -317,7 +319,22 @@ const bootResult = await runBootPhases({
           appTlsListen = appUsesTls ? listenOptions : null;
           nanoHostTlsListen = nanoHostListener?.secure ? listenOptions : null;
           nanoHostListenerCertificateNotAfter = nanoHostListener?.secure ? leafNotAfter : null;
-          checkListenerTlsChange = createNativeTlsReloadCheck(source, publicGeneration);
+          checkListenerTlsChange = createNativeTlsReloadCheck(source, publicGeneration, {
+            listenOptions,
+            listeners: () => {
+              const listeners = [];
+              if (appUsesTls) listeners.push(appServer);
+              if (nanoHostListener?.secure) listeners.push(nanoHostServer);
+              return listeners.map((server) => {
+                if (!(server instanceof TlsServer))
+                  throw new Error('server.tlsMaterial: the configured listener is unavailable.');
+                return server;
+              });
+            },
+            installed: (expiry) => {
+              if (nanoHostListener?.secure) nanoHostListenerCertificateNotAfter = expiry;
+            },
+          });
         } else {
           appTlsListen = null;
           nanoHostTlsListen = null;

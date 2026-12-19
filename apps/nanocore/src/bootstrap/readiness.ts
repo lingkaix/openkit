@@ -175,9 +175,9 @@ function withNanoHostListenerCertificateReadiness(
         : 'valid';
   const message =
     condition === 'expired'
-      ? `The active NanoHost listener peer leaf certificate expired at ${notAfter}; re-sign it and restart NanoCore.`
+      ? `The active NanoHost listener peer leaf certificate expired at ${notAfter}; renew it and reload the configuration.`
       : condition === 'warning'
-        ? `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}; re-sign it before expiry and restart NanoCore.`
+        ? `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}; renew it and reload the configuration before expiry.`
         : `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}.`;
   const config = snapshot.subsystems.config;
   return computeBootReadinessSnapshot({

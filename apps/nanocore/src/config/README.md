@@ -86,7 +86,7 @@ The typed `policy` administration target retains the shared collection under `se
 
 Server finite Git maintenance constraints now live in permission statements at policy.mediation. Workspace Thread restrictions use workspace.policy.mediation with explicit managed-boundary statements and the existing required feature. Reload publishes the complete current document; removing the final permission leaves its boundary active. The retired workerGitReadMaintenance, resourceAccess and workspaceApprovalModes configuration fields have no reader. Native projections recheck current authors and recipients before effects; a saved document alone is not credential admission.
 
-For TLS-enabled listeners, validation and reload probe the boot-selected pair off Main. A changed valid certificate chain reports `server.tlsMaterial` as restart-required. An invalid pair refuses the candidate. The current listeners continue using their boot TLS contexts.
+For TLS-enabled listeners, validation and reload probe the boot-selected pair off Main. `server.tlsMaterial` reports a change from the serving public certificate chain. The listener owner stages the validated pair outside the serializable snapshot. Only a real installation updates the secure contexts and certificate expiry. An invalid pair refuses the candidate. A check without a listener installation capability reports restart instead.
 
 Local-mode App binds must remain loopback even when TLS material is configured. Bind resolution refuses a non-loopback environment or authored host before listener creation.
 

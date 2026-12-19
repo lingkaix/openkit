@@ -86,12 +86,13 @@ export function createRuntimeConfigOperationImplementations(
       runConfigOperation(async () => {
         const service = owner();
         const tls = await service.manager.checkListenerTlsCandidate().then(
-          (restart) => ({ restart, invalid: false }) as const,
-          () => ({ restart: undefined, invalid: true }) as const
+          (entry) => ({ entry, invalid: false }) as const,
+          () => ({ entry: undefined, invalid: true }) as const
         );
         const draft = service.filesForActor(publicOperationActor(context)).validate(input);
-        if (tls.restart) {
-          draft.plan.requiresRestart.push(tls.restart);
+        if (tls.entry) {
+          if (tls.entry.action === 'applied') draft.plan.applied.push(tls.entry);
+          else draft.plan.requiresRestart.push(tls.entry);
         } else if (tls.invalid) {
           draft.valid = false;
           draft.diagnostics.push({

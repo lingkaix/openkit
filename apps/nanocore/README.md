@@ -228,6 +228,8 @@ Before creating a receiving Thread or Turn, selected-Worker submission validates
 
 ## Runtime
 
+To rotate a serving TLS certificate without interrupting connections, replace the matching pair at the launch-selected paths, validate, and run `runtime.reload`. On a successful reload the existing HTTPS and secure HTTP/2 listeners use the new pair for fresh handshakes. A preview does not switch contexts. Listener addresses, ports, TLS file selectors and transport topology remain launch settings.
+
 AEP snapshot preparation preserves complete ordinary Turn input, including large frozen captured-call outcomes and public credential-looking test literals. Structural credential fields, backend-private redaction, native-environment validation, integrity and lineage remain enforced. Construction and validation failures publish "The agent environment snapshot could not be prepared." with their causes kept private; established snapshot decoder reads publish "The retained record could not be read.", while unclassified decoders publish "The record could not be processed." Existing worker terminal codes remain unchanged. Remote MCP Workspace export projects malformed JSON or schema-invalid retained AEP snapshots as `isError: true` with `operation_failed` and "Operation failed. Inspect the owner outcome before retrying.", without decoder content.
 
 Queued Worker preparation remains exclusive through native submission, and a failed preparation releases its attempt only after canonical failed publication and proved handoff and cleanup. The [runtime recovery guide](src/runtime/README.md) describes the Native proof required to close a pre-effect attempt at boot.

@@ -18,7 +18,7 @@ export interface NativeTlsListenOptions {
 /** Existing-plan path for same-path TLS material. */
 export const LISTENER_TLS_PLAN_PATH = 'server.tlsMaterial';
 /** Diagnostics for unreadable material and invalid pairs exclude source paths and bytes. */
-export const INVALID_NATIVE_TLS_PAIR = 'The configured NanoCore TLS pair is unreadable or invalid.';
+export const INVALID_NATIVE_TLS_PAIR = `${LISTENER_TLS_PLAN_PATH}: the configured TLS pair is unreadable or invalid.`;
 
 /** Captures the launch selectors once when a listener requires TLS. */
 export function readNativeTlsSource(env: {
@@ -60,43 +60,83 @@ export async function loadNativeTlsMaterial(source: NativeTlsSource): Promise<{
   }
 }
 
-/** Checks same-path material off Main. Concurrent checks share the current read, never an earlier result. */
+/** A probe without installation authority reports only whether a restart is needed. */
+export type NativeTlsReloadCheck = () => Promise<boolean | (() => void)>;
+
+interface ServingTls {
+  listenOptions: NativeTlsListenOptions;
+  listeners(): readonly Pick<import('node:tls').Server, 'setSecureContext'>[];
+  installed(leafNotAfter: string): void;
+}
+
+type Material = Awaited<ReturnType<typeof loadNativeTlsMaterial>>;
+
+/** Check off Main and pin the exact validated bytes until synchronous snapshot installation. */
 export function createNativeTlsReloadCheck(
   source: NativeTlsSource,
-  bootGeneration: string
-): () => Promise<boolean> {
-  let pending: Promise<boolean> | undefined;
-  return () => {
-    pending ??= new Promise<string>((resolve, reject) => {
+  servingGeneration: string,
+  serving?: ServingTls
+): NativeTlsReloadCheck {
+  let pending: Promise<Material> | undefined;
+  return async () => {
+    pending ??= new Promise<Material>((resolve, reject) => {
       const fail = () => reject(new Error(INVALID_NATIVE_TLS_PAIR));
       const worker = new Worker(new URL(import.meta.url), {
         workerData: { nativeListenerTlsSource: source },
       });
-      worker.once('message', (generation: unknown) => {
-        if (typeof generation === 'string') resolve(generation);
+      worker.once('message', (pair: Material | null) => {
+        if (pair) resolve(pair);
         else fail();
       });
       worker.once('error', fail);
       worker.once('exit', fail);
-    })
-      .then(
-        (generation) => generation !== bootGeneration,
-        () => {
-          throw new Error(INVALID_NATIVE_TLS_PAIR);
+    }).finally(() => {
+      pending = undefined;
+    });
+    const pair = await pending;
+    if (pair.publicGeneration === servingGeneration) return false;
+    if (!serving) return true;
+    // Worker structured cloning turns Buffers into Uint8Arrays.
+    const options = {
+      cert: Buffer.from(pair.listenOptions.cert),
+      key: Buffer.from(pair.listenOptions.key),
+    };
+    return () => {
+      const listeners = serving.listeners();
+      if (!listeners.length) throw new Error(INVALID_NATIVE_TLS_PAIR);
+      // No event-loop turn between switches, or between a failed switch and restoration.
+      let switched = 0;
+      try {
+        for (const listener of listeners) {
+          listener.setSecureContext(options);
+          switched++;
         }
-      )
-      .finally(() => {
-        pending = undefined;
-      });
-    return pending;
+      } catch (cause) {
+        try {
+          for (const listener of listeners.slice(0, switched))
+            listener.setSecureContext(serving.listenOptions);
+        } catch (restoreError) {
+          throw new Error(
+            `${LISTENER_TLS_PLAN_PATH}: secure context restoration unconfirmed; inspect both listeners.`,
+            { cause: restoreError }
+          );
+        }
+        throw new Error(`${LISTENER_TLS_PLAN_PATH}: secure context installation failed.`, {
+          cause,
+        });
+      }
+      serving.listenOptions = options;
+      servingGeneration = pair.publicGeneration;
+      serving.installed(pair.leafNotAfter);
+    };
   };
 }
 
-// A probe returns only the public generation. Shared imports must initialize synchronously.
+// Shared imports must initialize synchronously. The pair never enters a plan or snapshot.
 if (!isMainThread && parentPort && workerData?.nativeListenerTlsSource) {
   const port = parentPort;
   void loadNativeTlsMaterial(workerData.nativeListenerTlsSource as NativeTlsSource).then(
-    ({ publicGeneration }) => port.postMessage(publicGeneration),
+    (pair) => port.postMessage(pair),
     () => port.postMessage(null)
   );
 }
