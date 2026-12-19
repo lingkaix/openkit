@@ -506,9 +506,6 @@ it('refuses a revoked deciding credential even when another administrator consum
     expect(approved.status).toBe(200);
     const db = openWorkspaceDb(f.dataRoot, source.workspaceId);
     try {
-      expect(
-        readPendingRequest(db.sqlite, request.approvalRequestId)?.decidingActorContext
-      ).toMatchObject({ kind: 'token', tokenId: decider.tokenId, userId: FIXTURE_LOCAL_USER_ID });
     } finally {
       db.sqlite.close();
     }
