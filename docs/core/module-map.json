@@ -2257,6 +2257,8 @@
         "packages/worker-shim/src/adapters/**",
         "packages/worker-shim/src/codex-runtime-capture.ts",
         "packages/worker-shim/src/codex-runtime-provenance.ts",
+        "packages/worker-shim/src/lifecycle-deadline.ts",
+        "packages/worker-shim/src/native-open-control.ts",
         "packages/worker-shim/src/native-startup.ts",
         "packages/worker-shim/src/process-supervisor.ts"
       ],
@@ -2265,6 +2267,27 @@
           "id": "P18",
           "path": "packages/worker-shim/src/adapter-registry.ts",
           "exports": ["WorkerResidentAdapter", "WORKER_ADAPTERS"]
+        },
+        {
+          "id": "P166",
+          "path": "packages/worker-shim/src/lifecycle-deadline.ts",
+          "exports": [
+            "WorkerClock",
+            "SYSTEM_WORKER_CLOCK",
+            "LIFECYCLE_DEFAULTS",
+            "createLifecycleDeadline",
+            "LifecycleDeadline"
+          ]
+        },
+        {
+          "id": "P167",
+          "path": "packages/worker-shim/src/native-open-control.ts",
+          "exports": [
+            "NativeOpenControl",
+            "createNativeOpenControl",
+            "raceNativeOpenWait",
+            "throwIfNativeOpenInterrupted"
+          ]
         }
       ]
     },
@@ -2284,7 +2307,6 @@
         "packages/worker-shim/src/harness.ts",
         "packages/worker-shim/src/index.ts",
         "packages/worker-shim/src/integration-client.ts",
-        "packages/worker-shim/src/lifecycle-deadline.ts",
         "packages/worker-shim/src/neutral-worker-identity.ts",
         "packages/worker-shim/src/neutral-worker-identity.txt",
         "packages/worker-shim/src/reasoning-effort.ts",

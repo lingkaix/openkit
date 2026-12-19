@@ -1160,8 +1160,8 @@
           "kind": "wire-schema",
           "symbol": "const WorkerShimObservationSchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 640,
-          "lineEnd": 640
+          "lineStart": 648,
+          "lineEnd": 648
         }
       ],
       "tests": [
@@ -1301,8 +1301,8 @@
           "kind": "wire-schema",
           "symbol": "export const HarnessCommandEnvelopeSchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 292,
-          "lineEnd": 292
+          "lineStart": 300,
+          "lineEnd": 300
         }
       ],
       "tests": [
@@ -1325,8 +1325,8 @@
           "kind": "wire-schema",
           "symbol": "export const HarnessResultEnvelopeSchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 448,
-          "lineEnd": 448
+          "lineStart": 456,
+          "lineEnd": 456
         }
       ],
       "tests": [
@@ -1349,8 +1349,8 @@
           "kind": "wire-schema",
           "symbol": "export const WorkerShimInventorySchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 662,
-          "lineEnd": 662
+          "lineStart": 670,
+          "lineEnd": 670
         }
       ],
       "tests": [

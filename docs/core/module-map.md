@@ -30,7 +30,7 @@ The perimeter is every file below `apps/nanocore/src`, `apps/nanohost` and `pack
 | Light Apps | Give agents and generated interfaces the same governed access to an app's declared data. | P15 `apps/nanocore/src/generative-kernel/commands.ts` (`lightAppsPort`) |
 | Environment provider | Keep a specified Sandbox incarnation present or absent on NanoHost. | P16 `apps/nanohost/src/epoch_runtime/environment_provider.rs` (`EnvironmentProvider`) |
 | NanoHost node link | Carry the NanoHost session, assignments and scoped observations to Core. | P17 `apps/nanohost/src/session/nanocore_session.rs` (`connect_verified_session_transport`) |
-| Harness adapter | Drive one selected native agent runtime under its declared intake and stop capabilities. | P18 `packages/worker-shim/src/adapter-registry.ts` (`WorkerResidentAdapter`, `WORKER_ADAPTERS`) |
+| Harness adapter | Drive one selected native agent runtime under its declared intake and stop capabilities. | P18 `packages/worker-shim/src/adapter-registry.ts` (`WorkerResidentAdapter`, `WORKER_ADAPTERS`); P166 `packages/worker-shim/src/lifecycle-deadline.ts` (`WorkerClock`, `SYSTEM_WORKER_CLOCK`, `LIFECYCLE_DEFAULTS`, `createLifecycleDeadline`, `LifecycleDeadline`); P167 `packages/worker-shim/src/native-open-control.ts` (`NativeOpenControl`, `createNativeOpenControl`, `raceNativeOpenWait`, `throwIfNativeOpenInterrupted`) |
 | Worker Shim | Keep the desired Worker inventory and its input and outcomes on one guest. | P19 `packages/worker-shim/src/worker-shim-port.ts` (`WorkerShimPort`) |
 | Entry | Expose the same governed operations to Web, CLI, channels and the single MCP endpoint. | P20 `apps/nanocore/src/operation-invocation.ts` (`EntryPort`) |
 

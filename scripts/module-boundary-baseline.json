@@ -5910,16 +5910,10 @@
       "apps/nanocore/src/operation-contract.ts|publicOperationActor": 1
     },
     "packages/worker-shim/src/adapter-registry.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LifecycleDeadline": 1,
       "packages/worker-shim/src/runtime-capture.ts|RuntimeCaptureInput": 1,
       "packages/worker-shim/src/turn-timeline.ts|TurnLifecycleRecorder": 1
     },
-    "packages/worker-shim/src/adapters/codex-app-server.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1
-    },
     "packages/worker-shim/src/adapters/codex.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|LifecycleDeadline": 1,
       "packages/worker-shim/src/neutral-worker-identity.ts|readNeutralWorkerIdentity": 1,
       "packages/worker-shim/src/reasoning-effort.ts|validateTurnReasoningEffort": 1,
       "packages/worker-shim/src/runtime-capture.ts|NativeRuntimeCapture": 1,
@@ -5927,8 +5921,6 @@
       "packages/worker-shim/src/turn-timeline.ts|containTurnLifecycleRecorder": 1
     },
     "packages/worker-shim/src/adapters/deepseek.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|LifecycleDeadline": 1,
       "packages/worker-shim/src/neutral-worker-identity.ts|readNeutralWorkerIdentity": 1,
       "packages/worker-shim/src/reasoning-effort.ts|validateTurnReasoningEffort": 1,
       "packages/worker-shim/src/runtime-capture.ts|NativeRuntimeCapture": 1,
@@ -5940,8 +5932,6 @@
     },
     "packages/worker-shim/src/adapters/opencode.ts": {
       "packages/worker-shim/src/control-client.ts|WorkerControlError": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|LifecycleDeadline": 1,
       "packages/worker-shim/src/neutral-worker-identity.ts|readNeutralWorkerIdentity": 1,
       "packages/worker-shim/src/reasoning-effort.ts|validateTurnReasoningEffort": 1,
       "packages/worker-shim/src/runtime-capture.ts|NativeRuntimeCapture": 1,
@@ -5966,11 +5956,6 @@
       "packages/worker-shim/src/runtime-capture.ts|runtimeToolName": 1
     },
     "packages/worker-shim/src/adapters/pi.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|LifecycleDeadline": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|SYSTEM_WORKER_CLOCK": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|WorkerClock": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|createLifecycleDeadline": 1,
       "packages/worker-shim/src/reasoning-effort.ts|validateTurnReasoningEffort": 1,
       "packages/worker-shim/src/runtime-capture.ts|nativeJsonMember": 1,
       "packages/worker-shim/src/turn-timeline.ts|containTurnLifecycleRecorder": 1
@@ -6011,16 +5996,6 @@
     },
     "packages/worker-shim/src/integration-client.ts": {
       "packages/worker-shim/src/adapter-registry.ts|WorkerInferenceRuntimeHintMapping": 1
-    },
-    "packages/worker-shim/src/native-startup.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1
-    },
-    "packages/worker-shim/src/process-supervisor.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts|LIFECYCLE_DEFAULTS": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|LifecycleDeadline": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|SYSTEM_WORKER_CLOCK": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|WorkerClock": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts|createLifecycleDeadline": 1
     },
     "packages/worker-shim/src/reasoning-effort.ts": {
       "packages/worker-shim/src/adapter-registry.ts|WorkerResidentTurnInput": 1
@@ -9043,15 +9018,10 @@
       "apps/nanocore/src/operation-error.ts": 1
     },
     "packages/worker-shim/src/adapter-registry.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1,
       "packages/worker-shim/src/runtime-capture.ts": 1,
       "packages/worker-shim/src/turn-timeline.ts": 1
     },
-    "packages/worker-shim/src/adapters/codex-app-server.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1
-    },
     "packages/worker-shim/src/adapters/codex.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1,
       "packages/worker-shim/src/neutral-worker-identity.ts": 1,
       "packages/worker-shim/src/reasoning-effort.ts": 1,
       "packages/worker-shim/src/runtime-capture.ts": 1,
@@ -9061,7 +9031,6 @@
       "packages/storage/src/index.ts": 1
     },
     "packages/worker-shim/src/adapters/deepseek.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1,
       "packages/worker-shim/src/neutral-worker-identity.ts": 1,
       "packages/worker-shim/src/reasoning-effort.ts": 1,
       "packages/worker-shim/src/runtime-capture.ts": 1,
@@ -9069,7 +9038,6 @@
     },
     "packages/worker-shim/src/adapters/opencode.ts": {
       "packages/worker-shim/src/control-client.ts": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1,
       "packages/worker-shim/src/neutral-worker-identity.ts": 1,
       "packages/worker-shim/src/reasoning-effort.ts": 1,
       "packages/worker-shim/src/runtime-capture.ts": 1,
@@ -9082,7 +9050,6 @@
       "packages/worker-shim/src/runtime-capture.ts": 1
     },
     "packages/worker-shim/src/adapters/pi.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1,
       "packages/worker-shim/src/reasoning-effort.ts": 1,
       "packages/worker-shim/src/runtime-capture.ts": 1,
       "packages/worker-shim/src/turn-timeline.ts": 1
@@ -9093,12 +9060,8 @@
     "packages/worker-shim/src/codex-runtime-provenance.ts": {
       "packages/worker-shim/src/runtime-capture.ts": 1
     },
-    "packages/worker-shim/src/native-startup.ts": {
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1
-    },
     "packages/worker-shim/src/process-supervisor.ts": {
-      "packages/storage/src/index.ts": 1,
-      "packages/worker-shim/src/lifecycle-deadline.ts": 1
+      "packages/storage/src/index.ts": 1
     }
   },
   "cycleEdges": {
