@@ -252,6 +252,121 @@ client.prepare('request UPDATE status');
   }
 });
 
+// Contract: S1 (sprint-proposals-1217.md S1, item 4) and T-TEST-VALUE: no new NanoCore test support reads
+// storage around its owner, and no NanoCore test file grows past 3,000 lines; existing debt only shrinks.
+test('validateTestGovernance ratchets storage access in NanoCore test support by path, with no filename filter', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const read = "const rows = sqlite.prepare('SELECT * FROM sandbox_runtime_records').all();";
+  const owned = 'export const ready = (owner) => owner.readSnapshot("nanohost.available", []);';
+  const baseline = (allowed) =>
+    JSON.stringify({ supportStorageAccess: allowed, oversizedTests: {} });
+  const table = [
+    { id: 'new-support-read', path: 'apps/nanocore/src/test-support/new-read.ts', source: read },
+    // The historical miss: a nested worker module of test support, not named like a test.
+    {
+      id: 'nested-worker-module',
+      path: 'apps/nanocore/src/test-support/sandbox-fixture-worker.ts',
+      source: `import Database from 'better-sqlite3';\n${read}`,
+    },
+    {
+      id: 'storage-fixture',
+      path: 'apps/nanocore/src/storage/test-support/x.fixture.ts',
+      source: read,
+    },
+    {
+      id: 'test-support-module',
+      path: 'apps/nanocore/src/storage/x.test-support.ts',
+      source: read,
+    },
+    {
+      id: 'growth-past-baseline',
+      path: 'apps/nanocore/src/test-support/known.ts',
+      source: `${read}\n${read}`,
+      baseline: { 'apps/nanocore/src/test-support/known.ts': 1 },
+    },
+    {
+      id: 'within-baseline',
+      allowed: true,
+      path: 'apps/nanocore/src/test-support/known.ts',
+      source: read,
+      baseline: { 'apps/nanocore/src/test-support/known.ts': 2 },
+    },
+    {
+      id: 'owner-read',
+      allowed: true,
+      path: 'apps/nanocore/src/test-support/owner.ts',
+      source: owned,
+    },
+    {
+      id: 'outside-nanocore',
+      allowed: true,
+      path: 'packages/x/src/test-support/read.ts',
+      source: read,
+    },
+  ];
+  const roots = [];
+  try {
+    const observed = table.map((row) => {
+      const root = writeFixtureRepo({
+        [row.path]: row.source,
+        'scripts/test-governance-baseline.json': baseline(row.baseline ?? {}),
+      });
+      roots.push(root);
+      const errors = validateTestGovernance(root);
+      return [
+        row.id,
+        row.allowed
+          ? errors
+          : errors.some((error) => error.includes(row.path) && /around its owner/.test(error)),
+      ];
+    });
+    assert.deepEqual(
+      Object.fromEntries(observed),
+      Object.fromEntries(table.map((row) => [row.id, row.allowed ? [] : true]))
+    );
+  } finally {
+    for (const root of roots) rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('validateTestGovernance refuses NanoCore test files over 3,000 lines unless a shrink-only baseline holds them', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const path = 'apps/nanocore/src/runtime/large.test.ts';
+  const body = (lines) => "it('x', () => {});\n".repeat(lines);
+  const table = [
+    { id: 'at-limit', allowed: true, lines: 3000 },
+    { id: 'over-limit', lines: 3001 },
+    { id: 'within-baseline', allowed: true, lines: 3400, baseline: 3500 },
+    { id: 'past-baseline', lines: 3501, baseline: 3500 },
+    { id: 'outside-nanocore', allowed: true, lines: 3001, path: 'packages/x/src/large.test.ts' },
+  ];
+  const roots = [];
+  try {
+    const observed = table.map((row) => {
+      const file = row.path ?? path;
+      const root = writeFixtureRepo({
+        [file]: body(row.lines),
+        'scripts/test-governance-baseline.json': JSON.stringify({
+          supportStorageAccess: {},
+          oversizedTests: row.baseline ? { [file]: row.baseline } : {},
+        }),
+      });
+      roots.push(root);
+      const errors = validateTestGovernance(root);
+      return [
+        row.id,
+        row.allowed ? errors : errors.some((error) => error.includes(file) && /3000/.test(error)),
+      ];
+    });
+    assert.deepEqual(
+      Object.fromEntries(observed),
+      Object.fromEntries(table.map((row) => [row.id, row.allowed ? [] : true]))
+    );
+  } finally {
+    for (const root of roots) rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test('scanNanoCoreRawSqlWrites counts literal writes and ignores reads, schema, and trigger bodies', async () => {
   const { scanNanoCoreRawSqlWrites } = await loadGovernance();
   const path = 'apps/nanocore/src/evaluation-candidates.test.ts';

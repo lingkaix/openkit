@@ -20,8 +20,8 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
+  assertAdmittedNanoHostReady,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHostSettled,
   readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
@@ -192,7 +192,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
       const { owner } = storage.value;
       const harnessLifecycle = owner.harnessTurnLifecycle;
       const readHarness = async (columns: string) => {
-        await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+        await assertAdmittedNanoHostReady(coreDb);
         return readTestEvidence(coreDb, (sqlite) =>
           sqlite.prepare(`SELECT ${columns} FROM harness_instance_records`).get()
         );
@@ -664,7 +664,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           timestamp: now,
         });
         const routeBinding = async () => {
-          await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+          await assertAdmittedNanoHostReady(coreDb);
           return readTestEvidence(coreDb, (sqlite) =>
             sqlite
               .prepare(

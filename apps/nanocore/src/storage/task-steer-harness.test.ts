@@ -26,8 +26,7 @@ import {
   createConfiguredWorkerLifecycleRuntime,
   QUALIFIED_STEER_PINS,
 } from '../runtime/turn-executor-factory.js';
-import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
-import { readAdmittedTestNanoHostSettled } from '../test-support/admitted-nanohost.js';
+import { readAdmittedNanoHostNamed } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -337,9 +336,9 @@ describe('Task steer through the existing native Harness slot', () => {
             turnId: f.input.turnId,
           });
           expect(
-            await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
-              getWorkerControlAcceptedFinalStatus({ sqlite }, f.native.executor.nativeLineage!)
-            )
+            await readAdmittedNanoHostNamed(f.coreDb, 'nanohost.worker-final', [
+              f.native.executor.nativeLineage!,
+            ])
           ).toMatchObject({ status: 'completed', stopReason: 'completed' });
         },
         { timeout: 30_000 }
@@ -775,19 +774,24 @@ describe('Task steer through the existing native Harness slot', () => {
     vi.mocked(acknowledgement).mockImplementation(async (...args) => {
       const [db, input] = args;
       try {
-        const row = await readAdmittedTestNanoHostSettled(
-          db,
-          (sqlite) =>
-            sqlite
-              .prepare(`SELECT operation, command_body_json FROM harness_instance_records
-              WHERE harness_instance_id=? AND operation_id=? AND operation_sequence=?`)
-              .get(
-                input.result.harnessInstanceId,
-                input.result.operationId,
-                input.result.sequence
-              ) as { operation: string; command_body_json: string } | undefined
+        const { harnessInstanceId, operationId, sequence } = input.result;
+        const command = f.native.steerCalls.find(
+          (entry) =>
+            entry.harnessInstanceId === harnessInstanceId &&
+            entry.operationId === operationId &&
+            entry.sequence === sequence
         );
-        if (row?.operation === 'turn.steer') {
+        if (command) {
+          const evidence = await readAdmittedNanoHostNamed(db, 'nanohost.core-steer-evidence', [
+            f.input.workspaceId,
+            f.input.threadId,
+          ]);
+          const current = evidence.filter(
+            (entry) =>
+              entry.turnId === f.input.turnId && entry.attempt === f.admitted.attempt.attemptId
+          );
+          expect(current).toHaveLength(1);
+          expect(current[0]!.operation).toBe('turn.steer');
           const receipt = f.store.getCommandRequest('task.steer', f.input.requestId, f.scope);
           expect(receipt?.response).toEqual({ kind: 'turn', id: f.input.turnId });
           const instruction = f.store.readThreadTimelineSnapshot(
@@ -796,7 +800,7 @@ describe('Task steer through the existing native Harness slot', () => {
             (snapshot) => snapshot.item(taskSteerInputItemId(f.input, f.userId))
           );
           expect(instruction).toMatchObject({ steerDisposition: { disposition: 'accepted' } });
-          const refs = JSON.parse(row.command_body_json);
+          const refs = JSON.parse(current[0]!.command);
           expect(refs).not.toHaveProperty('input');
           expect(refs.inputItemId).toBe(instruction!.id);
           expect(f.store.getTurnById(f.input.turnId).items.at(-1)?.text).toBe(f.input.input);

@@ -537,8 +537,14 @@ export function nextStockExchangeSeq(
  */
 export function withStockIdleDeleteReception(
   coreDb: CoreDb,
-  peer: Omit<NanoHostSessionDispatch, 'objectExchange'> & {
+  {
+    sharedLifecycle,
+    ...peer
+  }: Omit<NanoHostSessionDispatch, 'objectExchange'> & {
     readonly objectExchange?: NanoHostObjectExchange;
+    readonly sharedLifecycle?: Parameters<
+      typeof createModeledNanoHostObjectExchange
+    >[0]['sharedLifecycle'];
     readonly effect?: (
       requestOrConnection: object,
       carried?: NanoHostSessionEffectRequest
@@ -553,6 +559,7 @@ export function withStockIdleDeleteReception(
   const baseExchange =
     peer.objectExchange ??
     createModeledNanoHostObjectExchange({
+      ...(sharedLifecycle ? { sharedLifecycle } : {}),
       effect: (request) => {
         if (!peer.effect) {
           throw new Error('Modeled NanoHost peer provides neither objectExchange nor effect.');

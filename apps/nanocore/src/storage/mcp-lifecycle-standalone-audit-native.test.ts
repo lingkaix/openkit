@@ -1161,7 +1161,7 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   const { getWorkerControlAcceptedFinalStatus } = await import(
     '../runtime/worker-control-records.js'
   );
-  const { readAdmittedTestNanoHostSettled, readTestEvidence } = await import(
+  const { assertAdmittedNanoHostReady, readTestEvidence } = await import(
     '../test-support/admitted-nanohost.js'
   );
   const { listWorkspaceCapabilityCalls, listWorkspaceUsageRecords } = await import(
@@ -1215,7 +1215,7 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
             expect(isCanonicalUserActive(coreDb, userId)).toBe(false);
             expect(revokedPublication.inventory()).toBe(beforeImport);
             const lineage = native.executor.nativeLineage!;
-            await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
+            await assertAdmittedNanoHostReady(coreDb);
             const final = readTestEvidence(coreDb, (sqlite) =>
               getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
             );

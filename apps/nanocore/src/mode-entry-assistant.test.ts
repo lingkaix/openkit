@@ -44,7 +44,6 @@ import { shutdownTestStoreWorker } from './test-support/store.js';
 import {
   readOwnerMembershipRow,
   removePlacementTestMember,
-  runPlacementMembershipSql,
 } from './test-support/workspace-membership-location.js';
 import { getWorkspaceMember, removeWorkspaceMember } from './workspace-sharing.js';
 
@@ -361,19 +360,14 @@ describe('#144 real Assistant command wiring', () => {
       }
     );
     f.createResponses.mockImplementationOnce(async () => {
-      expect(
-        runPlacementMembershipSql(
-          f.coreDb,
-          workspaceIdForOwner(f.thread.owner),
-          (db) =>
-            db
-              .prepare(
-                "UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE workspace_id = ? AND user_id = ?"
-              )
-              .run(new Date().toISOString(), workspaceIdForOwner(f.thread.owner), f.actorUserId)
-              .changes
-        )
-      ).toBe(1);
+      const workspaceId = workspaceIdForOwner(f.thread.owner);
+      const before = getWorkspaceMember(f.coreDb, workspaceId, f.actorUserId);
+      expect(before).toMatchObject({ status: 'active', isOwner: false });
+      removePlacementTestMember(f.coreDb, workspaceId, f.actorUserId);
+      expect(getWorkspaceMember(f.coreDb, workspaceId, f.actorUserId)).toMatchObject({
+        status: 'removed',
+        revision: before!.revision + 1,
+      });
       return {
         id: 'native-read-after-revocation',
         object: 'response',

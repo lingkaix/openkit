@@ -17,6 +17,7 @@ import * as observations from './storage/nanohost-observation.js';
 import { joinSandboxParticipantInTransaction } from './storage/sandbox-participant-native.js';
 import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
+import { mcpEchoTool } from './test-support/mcp-echo-tool.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
@@ -8205,19 +8206,6 @@ function mcpEffectCounts(workspaceDb: ReturnType<typeof openWorkspaceDb>) {
       workspaceDb.sqlite.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get(),
     ])
   );
-}
-
-/** Returns one valid tool declaration for MCP route fixtures. */
-function mcpEchoTool() {
-  return {
-    inputSchema: {
-      additionalProperties: false,
-      properties: { message: { type: 'string' } },
-      required: ['message'],
-      type: 'object',
-    },
-    name: 'echo',
-  };
 }
 
 // This fixture supplies confirmed image evidence; the production resolver and subject checks still run.

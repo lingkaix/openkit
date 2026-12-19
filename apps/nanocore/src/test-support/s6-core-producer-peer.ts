@@ -13,12 +13,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createSecureServer } from 'node:http2';
 import { dirname, join } from 'node:path';
 import { serve } from '@hono/node-server';
-import {
-  OPERATION_DEFINITIONS,
-  type OperationId,
-  type OperationInput,
-  type OperationOutput,
-} from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import {
   createApp,
@@ -35,7 +29,7 @@ import { readDataRootDeploymentId } from '../storage/db.js';
 import { readTestEvidence } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
-import { operationRequest } from './operation-request.js';
+import { invoke as invokeApp } from './operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
 import { createTestCoreDb } from './store.js';
 
@@ -264,39 +258,8 @@ coreApp = createApp({
   releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 });
 
-/** Calls the real local App operation and validates its response with the operation contract. */
-async function invoke<Id extends OperationId>(
-  id: Id,
-  input: OperationInput<Id>,
-  adminToken?: string
-): Promise<OperationOutput<Id>> {
-  const definition = OPERATION_DEFINITIONS[id];
-  const response = await coreApp.request(
-    ...operationRequest(
-      id,
-      {},
-      {
-        body: JSON.stringify(input),
-        ...(adminToken ? { headers: { authorization: `Bearer ${adminToken}` } } : {}),
-      }
-    )
-  );
-  const body: unknown = await response.json();
-  const code = body && typeof body === 'object' && 'code' in body ? body.code : undefined;
-  const message =
-    id !== 'bootstrap.consume' && body && typeof body === 'object' && 'message' in body
-      ? body.message
-      : undefined;
-  assert.equal(
-    response.status,
-    definition.successStatus,
-    [id, code, message].filter(Boolean).join(' ')
-  );
-  return definition.outputSchema.parse(body) as OperationOutput<Id>;
-}
-
 const expiresAt = new Date(Date.now() + 120_000).toISOString();
-const admin = await invoke('bootstrap.consume', {
+const admin = await invokeApp(coreApp, 'bootstrap.consume', {
   token: bootstrap.token,
   ownerUserId: allocateEntityId('usr'),
   displayName: 'W1 Fixture Owner',
@@ -304,13 +267,15 @@ const admin = await invoke('bootstrap.consume', {
   password: randomUUID(),
   tokenExpiresAt: expiresAt,
 });
-await invoke('nanohost.enroll', { expiresAt, targetSlot: 'A' }, admin.token);
-const workspace = await invoke(
+await invokeApp(coreApp, 'nanohost.enroll', { expiresAt, targetSlot: 'A' }, { token: admin.token });
+const workspace = await invokeApp(
+  coreApp,
   'workspace.create',
   { requestId: randomUUID(), name: 'S6 W1 Workspace' },
-  admin.token
+  { token: admin.token }
 );
-const thread = await invoke(
+const thread = await invokeApp(
+  coreApp,
   'thread.create',
   {
     requestId: randomUUID(),
@@ -318,7 +283,7 @@ const thread = await invoke(
     name: 'S6 W1 Thread',
     visibility: 'workspace',
   },
-  admin.token
+  { token: admin.token }
 );
 
 /** Reads the original ownership records through their admitted owners. */
@@ -352,7 +317,8 @@ const server = serve({
       !startedTurn
     ) {
       startedTurn = true;
-      void invoke(
+      void invokeApp(
+        coreApp,
         'task.start',
         {
           workspaceId: workspace.id,
@@ -362,7 +328,7 @@ const server = serve({
           agentId: setup.manifest.id,
           modelId: setup.manifest.models.preferredLogicalModelId,
         },
-        admin.token
+        { token: admin.token }
       ).catch((error) => console.error('s6-w1 task.start error:', error));
     }
     return response;

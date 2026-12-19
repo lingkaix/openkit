@@ -765,6 +765,8 @@ For a pending Vault grant, `attention.list` and `thread.dashboard` consult the V
 
 ## Identifier Boundaries
 
+Use `src/server-boot-readiness-admission.test.ts` for boot refusal and `src/operation-request-id-required.test.ts` for command identity. The [test support guide](src/test-support/README.md) describes the route fixtures, enrolled Host and production Worker Turn setup.
+
 Direct Task command replay uses the current worker Turn and existing command owner. Historical Task-to-Goal replay is removed under the authorized pre-stable reset because its producer is retired. Run the complete `src/server.test.ts` suite for current replay and lineage refusal.
 
 Command receipt normalization selects the existing per-kind validator from the response discriminator before memory, SQLite or owner-directory publication and on retained-row readback. Direct Workspace, User, Thread, Turn, Artifact, Material, Review, Knowledge, invitation, presentation and Worker storage pointers use their declared owners; composite, request, Goal and native keys retain their own opaque contracts. Run the complete `src/storage/command-request-records.test.ts` suite for malformed and wrong-kind refusal, unchanged inventory, retained-row refusal and opaque-owner controls.

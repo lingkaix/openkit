@@ -43,7 +43,7 @@ import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHostSettled,
+  readAdmittedResidentWorker,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
@@ -56,13 +56,13 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { publishNativeTaskFixturePolicy } from '../test-support/native-task-admission.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
   createStockDetachedWriterHost,
   stockCreateReceipt,
-  TEST_NANOHOST_PHYSICAL_EPOCH,
   withStockIdleDeleteReception,
 } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
@@ -74,7 +74,6 @@ import {
 } from './aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
-import { readResidentWorker } from './nanohost-attempt-records.js';
 import { settleNanoHostHarnessOperation } from './nanohost-harness.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
@@ -173,6 +172,8 @@ async function createCheckpointCloseoutFixture(
       createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] }).manifest
     );
   }
+  // The Core opening holds the runtime Policy that App boot publishes; storage admission checks it.
+  await publishNativeTaskFixturePolicy(coreDb, loadRuntimeConfig(dataRoot));
   const setup = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] });
   const requestId = options.requestId ?? '00000000-0000-4000-8000-000000000501';
   const input = 'Recover exact worker closeout';
@@ -255,6 +256,22 @@ async function createCheckpointCloseoutFixture(
   });
   const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
   const { owner } = nanoHostStorage.value;
+  const target = await owner.readRuntimeTarget('target_local');
+  if (
+    target.state !== 'ready' ||
+    !target.value?.ready ||
+    !target.value.physicalEpoch ||
+    !target.value.receiptStoreId
+  )
+    throw new Error('Worker recovery requires the admitted Host epoch and receipt store.');
+  const {
+    targetId,
+    identityId,
+    deploymentId,
+    physicalEpoch,
+    connectionGeneration,
+    receiptStoreId,
+  } = target.value;
   const gateway = createDefaultWorkerControlGateway(coreDb, undefined, nanoHostStorage);
   const lineage = {
     workspaceId,
@@ -301,6 +318,7 @@ async function createCheckpointCloseoutFixture(
       return waitForFinalStatus(...args);
     });
   const detachedWriterHost = createStockDetachedWriterHost(coreDb);
+  const hostIntegrations = new Set<string>();
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
@@ -312,6 +330,17 @@ async function createCheckpointCloseoutFixture(
     nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
     // The idle Delete and retirement inspect replies travel through the actual receivers.
     nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, {
+      // The cleanup journal must withdraw the very Sandbox admitted at Create.
+      sharedLifecycle: {
+        coreDb,
+        storage: nanoHostStorage.value,
+        targetId,
+        identityId,
+        deploymentId,
+        physicalEpoch,
+        connectionGeneration,
+        receiptStoreId,
+      },
       async effect(first, second) {
         const request = second ?? (first as NanoHostSessionEffectRequest);
         switch (request.kind) {
@@ -341,8 +370,10 @@ async function createCheckpointCloseoutFixture(
               },
             };
           case 'sandbox.create':
-            return stockCreateReceipt(request.input, TEST_NANOHOST_PHYSICAL_EPOCH).consumer;
+            return stockCreateReceipt(request.input, physicalEpoch).consumer;
           case 'bridge.open':
+            // The Host learns each Harness integration binding from the bridge it was asked to open.
+            hostIntegrations.add(String(request.input.sandboxIntegrationBindingRef));
             return { accepted: true, integrationReady: true, state: 'open' };
           case 'reference.import':
             return { state: 'imported' };
@@ -376,7 +407,7 @@ async function createCheckpointCloseoutFixture(
             request.cleanupCarriage?.admit({ kind: request.kind, requestId: request.requestId! });
             return request.kind === 'bridge.close'
               ? { state: 'closed' }
-              : detachedWriterHost.deleted(request, TEST_NANOHOST_PHYSICAL_EPOCH);
+              : detachedWriterHost.deleted(request, physicalEpoch);
           case 'storage.inspect':
             return detachedWriterHost.inspect(request);
           default:
@@ -493,17 +524,8 @@ async function createCheckpointCloseoutFixture(
   try {
     const deadline = Date.now() + 25_000;
     while (!done && Date.now() < deadline) {
-      const integrations = await readAdmittedTestNanoHostSettled(
-        coreDb,
-        (sqlite) =>
-          sqlite
-            .prepare('SELECT sandbox_integration_binding_ref AS ref FROM sandbox_runtime_records')
-            .all() as { ref: string }[]
-      );
-      for (const integration of integrations) {
-        const queued = await owner.harnessTurnLifecycle.dispatch({
-          sandboxIntegrationBindingRef: integration.ref,
-        });
+      for (const sandboxIntegrationBindingRef of hostIntegrations) {
+        const queued = await owner.harnessTurnLifecycle.dispatch({ sandboxIntegrationBindingRef });
         if (!queued) continue;
         const command = await runtime.acceptNanoHostHarnessCommand(queued);
         const native = { nativeHandleState: 'ready', nativeHandleDigest: 'c'.repeat(64) };
@@ -542,7 +564,7 @@ async function createCheckpointCloseoutFixture(
           coreDb,
           {
             result,
-            sandboxIntegrationBindingRef: integration.ref,
+            sandboxIntegrationBindingRef,
             timestamp: new Date().toISOString(),
           },
           owner.harnessTurnLifecycle
@@ -1067,11 +1089,7 @@ describe('worker recovery materialization', () => {
         status: 'failed',
         error: { code: 'unsupported_gateway_feature' },
       });
-      expect(
-        await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
-          readResidentWorker(sqlite, f.checkpoint)
-        )
-      ).toBeNull();
+      expect(await readAdmittedResidentWorker(f.coreDb, f.checkpoint)).toBeNull();
       await expect(
         recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
       ).resolves.toBe('error');
@@ -1083,11 +1101,7 @@ describe('worker recovery materialization', () => {
   it('recovers completion from the original run after its Task stops', async () => {
     const f = await createCheckpointCloseoutFixture('completed');
     try {
-      expect(
-        await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
-          readResidentWorker(sqlite, f.checkpoint)
-        )
-      ).toBeNull();
+      expect(await readAdmittedResidentWorker(f.coreDb, f.checkpoint)).toBeNull();
       expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
         launchId: f.launchId,
         packageSnapshotId: f.environmentPackage.snapshotId,
@@ -1204,11 +1218,7 @@ describe('worker recovery materialization', () => {
       const f = await createCheckpointCloseoutFixture(outcome, retained);
       try {
         expect(f.store.getTurnById(f.checkpoint.turnId).status).toBe(status);
-        expect(
-          await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
-            readResidentWorker(sqlite, f.checkpoint)
-          )
-        ).toBeNull();
+        expect(await readAdmittedResidentWorker(f.coreDb, f.checkpoint)).toBeNull();
         expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
           launchId: f.launchId,
           packageSnapshotId: f.environmentPackage.snapshotId,

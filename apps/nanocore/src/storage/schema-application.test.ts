@@ -54,6 +54,7 @@ import {
   workspaceMembershipDecisionFixture,
   writeManagedThreadPolicyFixture,
 } from '../test-support/resource-policy.js';
+import { schemaDeltaObjects, schemaDeltaScalars } from '../test-support/schema-delta.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { signInTestUser } from '../test-support/user-session.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -3095,21 +3096,6 @@ it('includes the observation after the first full native page in schema impact',
   });
   expect(f.audits(requestId)).toHaveLength(1);
 });
-
-/** Observes structured delta facts without prescribing an unowned error-envelope field name. */
-function schemaDeltaObjects(value: unknown): Record<string, unknown>[] {
-  if (Array.isArray(value)) return value.flatMap(schemaDeltaObjects);
-  if (!value || typeof value !== 'object') return [];
-  const row = value as Record<string, unknown>;
-  return [row, ...Object.values(row).flatMap(schemaDeltaObjects)];
-}
-
-/** Observes exact scalar identities in an error delta; message substrings do not qualify. */
-function schemaDeltaScalars(value: unknown): unknown[] {
-  if (Array.isArray(value)) return value.flatMap(schemaDeltaScalars);
-  if (value && typeof value === 'object') return Object.values(value).flatMap(schemaDeltaScalars);
-  return [value];
-}
 
 it('applies a review after benign Notebook advance with more instances of its valid class', async () => {
   const f = await nativeSchemaReviewFixture();

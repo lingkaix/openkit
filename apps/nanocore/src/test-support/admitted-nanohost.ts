@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import Database from 'better-sqlite3';
 import { prepareNanoHostOwner } from '../app.js';
 import type { CreateConfiguredTurnExecutorOptions } from '../runtime/turn-executor-factory.js';
@@ -637,44 +636,6 @@ export function readAdmittedTestNanoHost<Value>(
     throw new Error('NanoHost fixture read: await assertAdmittedNanoHostReady.');
   }
   throw new Error('NanoHost fixture read requires a named snapshot.');
-}
-
-/** Object-blob rows belong to Core. Count them when the test-only row-read seam is posted. */
-export function countAdmittedTestNanoHostObjectBlobs(_coreDb: CoreDb): Promise<number> {
-  return Promise.reject(new Error('Core object-blob rows wait for the test-only row-read seam.'));
-}
-
-/**
- * Reads fixture evidence after any production NanoHost write in flight has been acknowledged.
- * A fixture Harness polls like the real Harness; the admitted reader refuses reads during a pending write.
- */
-export async function readAdmittedTestNanoHostSettled<Value>(
-  coreDb: CoreDb,
-  query: (sqlite: Database.Database) => Value
-): Promise<Value> {
-  for (let attempt = 0; ; attempt += 1) {
-    const owner = currentAdmittedTestNanoHostOwner(coreDb);
-    if (owner) {
-      const ready = await owner.readSnapshot('nanohost.available', []);
-      if (ready.state === 'ready') {
-        if (query.length === 0) {
-          const fence = query as (connection?: Database.Database) => Value;
-          return fence();
-        }
-        throw new Error('NanoHost fixture read requires a named snapshot.');
-      }
-      if (attempt >= 1000) {
-        if (ready.state === 'unavailable') {
-          throw new Error(`NanoHost fixture read: ${ready.reason}`);
-        }
-        const unreachable: never = ready;
-        throw new Error(`NanoHost fixture read: ${String(unreachable)}`);
-      }
-    } else if (attempt >= 1000) {
-      throw new Error('NanoHost fixture read: missing');
-    }
-    await delay(5);
-  }
 }
 
 /**

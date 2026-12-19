@@ -35,7 +35,8 @@ import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   admitPlacementTestMember,
-  runPlacementMembershipSql,
+  readOwnerMembershipRow,
+  removePlacementTestMember,
 } from '../test-support/workspace-membership-location.js';
 import { mcpToolArgumentsContentDigest } from './mcp-tool-schema-snapshots.js';
 import { TurnStartValidationError } from './orchestrator.js';
@@ -914,26 +915,23 @@ describe('pending requests', () => {
       expect(preview('"'.repeat(Math.floor(room / 2) + 1))).toMatchObject({
         status: 'unavailable',
       });
+      const viewer = testEntityId('usr', 'another-user');
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
       coreDb.sqlite
         .prepare(
           `INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, 'Shared viewer', 'viewer@example.invalid', 0, ?, ?, 'human', 'active')`
         )
-        .run(testEntityId('usr', 'another-user'), Date.now(), Date.now());
-      admitPlacementTestMember(
-        coreDb,
-        'ws_00000000-0000-7000-8000-000000000001',
-        testEntityId('usr', 'another-user'),
-        new Date(NOW)
-      );
-      expect(preview('not for this viewer', testEntityId('usr', 'another-user'))).toMatchObject({
+        .run(viewer, Date.now(), Date.now());
+      admitPlacementTestMember(coreDb, workspaceId, viewer, new Date(NOW));
+      expect(preview('not for this viewer', viewer)).toMatchObject({
         status: 'unavailable',
       });
       const privateThread = await store.createThread(
-        'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
         'Private source',
         undefined,
         'conversation',
-        { visibility: 'private', privateOwnerUserId: testEntityId('usr', 'another-user') }
+        { visibility: 'private', privateOwnerUserId: viewer }
       );
       expect(
         projectApprovalEffect({
@@ -943,24 +941,24 @@ describe('pending requests', () => {
           actor: { kind: 'session', userId: 'usr_00000000-0000-7000-8000-000000000001' },
         })
       ).toMatchObject({ status: 'unavailable' });
-      expect(
-        runPlacementMembershipSql(
-          coreDb,
-          'ws_00000000-0000-7000-8000-000000000001',
-          (db) =>
-            db
-              .prepare(
-                "UPDATE workspace_members SET status = 'removed', removed_at = '2026-10-01T00:00:00.000Z', updated_at = '2026-10-01T00:00:00.000Z', revision = 2 WHERE user_id = ?"
-              )
-              .run(testEntityId('usr', 'another-user')).changes
-        )
-      ).toBe(1);
+      const revokedAt = '2026-10-01T00:00:00.000Z';
+      expect(readOwnerMembershipRow(coreDb, workspaceId, viewer)).toMatchObject({
+        status: 'active',
+        revision: 1,
+      });
+      removePlacementTestMember(coreDb, workspaceId, viewer, new Date(revokedAt));
+      expect(readOwnerMembershipRow(coreDb, workspaceId, viewer)).toMatchObject({
+        status: 'removed',
+        revision: 2,
+        removed_at: revokedAt,
+        updated_at: revokedAt,
+      });
       expect(
         projectApprovalEffect({
-          record: { ...record, responsibleUserId: testEntityId('usr', 'another-user') },
+          record: { ...record, responsibleUserId: viewer },
           store,
           coreDb,
-          actor: { kind: 'session', userId: testEntityId('usr', 'another-user') },
+          actor: { kind: 'session', userId: viewer },
         })
       ).toMatchObject({ status: 'unavailable' });
       expect(

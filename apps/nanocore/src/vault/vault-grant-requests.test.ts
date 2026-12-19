@@ -44,8 +44,8 @@ import {
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import {
+  assertAdmittedNanoHostReady,
   readAdmittedResidentWorker,
-  readAdmittedTestNanoHostSettled,
   readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -975,7 +975,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           (command) => command.operation === 'session.open' && command.body.launchId === sessionId
         );
       expect(opened).toHaveLength(1);
-      await readAdmittedTestNanoHostSettled(f.coreDb, () => undefined);
+      await assertAdmittedNanoHostReady(f.coreDb);
       const [oldAttempt] = readTestEvidence(f.coreDb, (sqlite) =>
         sqlite
           .prepare(

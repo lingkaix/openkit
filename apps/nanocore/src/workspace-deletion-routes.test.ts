@@ -75,6 +75,7 @@ import {
   readDeletionFirstHarnessResidency,
   readDeletionHarnessResidencyByRun,
   readDeletionStorageCensusWithTableFault,
+  stagedDeletionBytes,
 } from './storage/test-support/workspace-deletion-routes.fixture.js';
 import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
@@ -2591,17 +2592,6 @@ async function archiveDeletionFixture(f: Awaited<ReturnType<typeof nativeDeletio
   expect(archive.status, await archive.clone().text()).toBe(200);
   expect(await archive.json()).toMatchObject({ state: 'archived' });
   return readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)!;
-}
-
-/** Exact regular-file bytes after native close and rename; no live WAL/SHM exclusions. */
-function stagedDeletionBytes(root: string) {
-  return readdirSync(root, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => {
-      const path = join(entry.parentPath, entry.name);
-      return [relative(root, path), readFileSync(path).toString('base64')] as const;
-    })
-    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 }
 
 it('refuses legacy reactivation with query-only Main and preserves the exact W8 tuple', async () => {

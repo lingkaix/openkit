@@ -45,8 +45,6 @@ import { applyMigrations } from './src/storage/migrate.js';
 import { readThreadResumeProof } from './src/storage/work-turn-admission-read.js';
 import {
   currentAdmittedTestNanoHostStorage,
-  readAdmittedTestNanoHostSettled,
-  readTestEvidence,
   testNanoHostRecoveryJoins,
 } from './src/test-support/admitted-nanohost.js';
 import {
@@ -251,6 +249,7 @@ export async function assertCapturedOutcome(
   let liveCaptureCount = 0;
   const sandboxSessionRoot = join(dataRoot, 'sandbox-sessions');
   let liveFilePath = '';
+  const hostIntegrations = new Set<string>();
   const detachedHost = createStockDetachedWriterHost(coreDb);
   const nanoHostSessionDispatch: NanoHostSessionDispatch = {
     async effect(
@@ -297,6 +296,7 @@ export async function assertCapturedOutcome(
       }
       if (request.kind === 'reference.import') return { state: 'imported' };
       if (request.kind === 'bridge.open') {
+        hostIntegrations.add(request.input.sandboxIntegrationBindingRef);
         return { accepted: true, integrationReady: true, state: 'open' };
       }
       if (request.kind === 'file.export') {
@@ -418,6 +418,14 @@ export async function assertCapturedOutcome(
     workerMcpGateway,
   });
 
+  /** One pass over the Host's bindings: the next queued Harness command, if any. */
+  const pollNextCommand = async () => {
+    for (const integrationRef of hostIntegrations) {
+      const command = await harness.dispatch({ sandboxIntegrationBindingRef: integrationRef });
+      if (command) return { integrationRef, command };
+    }
+    return null;
+  };
   const dispatchNext = async (
     operation:
       | 'session.open'
@@ -427,32 +435,14 @@ export async function assertCapturedOutcome(
       | 'session.close'
   ) => {
     while (!caseSignal.aborted) {
-      await readAdmittedTestNanoHostSettled(coreDb, () => undefined);
-      const bindings = readTestEvidence(
-        coreDb,
-        (sqlite) =>
-          sqlite
-            .prepare(`SELECT sandbox_integration_binding_ref AS integrationRef
-              FROM sandbox_runtime_records`)
-            .all() as { integrationRef: string }[]
-      );
-      let binding: { integrationRef: string } | undefined;
-      let command: Awaited<ReturnType<typeof harness.dispatch>> = null;
-      for (const candidate of bindings) {
-        command = await harness.dispatch({
-          sandboxIntegrationBindingRef: candidate.integrationRef,
-        });
-        if (command) {
-          binding = candidate;
-          break;
-        }
-      }
+      const next = await pollNextCommand();
+      const command = next?.command ?? null;
       if (command) {
         const wire = await workerLifecycleRuntime.acceptNanoHostHarnessCommand(command);
         if (!wire) continue;
         if (operation === 'turn.start' && command.operation === 'session.inspect') {
           await settle(
-            { command, integrationRef: binding!.integrationRef },
+            { command, integrationRef: next!.integrationRef },
             {
               childState: 'absent',
               cleanupState: 'clean',
@@ -464,7 +454,7 @@ export async function assertCapturedOutcome(
           continue;
         }
         expect(command.operation).toBe(operation);
-        return { command: wire, integrationRef: binding!.integrationRef };
+        return { command: wire, integrationRef: next!.integrationRef };
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 1));
     }
@@ -760,6 +750,28 @@ export async function assertCapturedOutcome(
     );
     if (running < 0) throw new Error('Expected the admitted Task execution.');
     await execution.mock.results[running]!.value;
+    // lifecycle-contract.json K5 and docs/core/sandbox.md: closeout disposes the exact reusable
+    // member through its own session.close before the next Task may reuse the Thread; the warm
+    // Sandbox attachment stays for the successor. Every Task here runs on a reusable member.
+    let memberClosed = false;
+    while (!memberClosed && !caseSignal.aborted) {
+      const next = await pollNextCommand();
+      if (next) {
+        const wire = await workerLifecycleRuntime.acceptNanoHostHarnessCommand(next.command);
+        if (!wire) continue;
+        expect(next.command.operation).toBe('session.close');
+        expect((wire.body as { launchId?: unknown }).launchId).toBe(
+          environmentPackage.scope.launchId
+        );
+        await settle(
+          { command: wire, integrationRef: next.integrationRef },
+          { childState: 'absent', privateState: 'absent', state: 'closed' }
+        );
+        memberClosed = true;
+        continue;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
     return { launchId: environmentPackage.scope.launchId, toolCall };
   };
 

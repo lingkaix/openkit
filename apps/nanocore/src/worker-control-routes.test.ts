@@ -17,7 +17,6 @@ import {
   workerObservationSourceRelativePath,
 } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
-import { Hono } from 'hono';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { WorkerControlClient } from '../../../packages/worker-shim/src/control-client.js';
 import { LIFECYCLE_DEFAULTS } from '../../../packages/worker-shim/src/lifecycle-deadline.js';
@@ -32,11 +31,10 @@ import { recordWorkerBackendSessionMaterializing } from './runtime/worker-backen
 import {
   hashWorkerRouteToken,
   WorkerControlGateway,
-  WorkerControlGatewayError,
+  type WorkerControlGatewayError,
   type WorkerControlLineage,
 } from './runtime/worker-control-gateway.js';
 import { recoverWorkerObservationSource } from './runtime/worker-control-records.js';
-import { registerWorkerControlRoutes } from './runtime/worker-control-routes.js';
 import {
   createSchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
@@ -49,6 +47,7 @@ import {
   CONTROL_WORKER_VERSION,
   isControlWorkerRequest,
 } from './storage/control-store-worker-protocol.js';
+import { arm, within } from './storage/core-write-witness-journal.fixture.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { coreDbPath } from './storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
@@ -586,92 +585,93 @@ function absoluteAttemptDeadline(coreDb: CoreDb, turnId: string): string {
 }
 
 describe('worker control routes', () => {
-  it('returns authenticated ACK expiry without quarantining and retains a genuine final binding refusal', async () => {
-    const coreDb = createTestCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-control-route-')));
-    workerControlCoreFixtures.push(coreDb);
-    ensureLocalUser(coreDb);
-    const { environmentPackage, lineage } = await createWorkerControlRouteFixture([], coreDb);
-    await openAdmittedTestNanoHost(coreDb);
-    let failAfterPublication: 'expiry' | 'authority' = 'expiry';
-    let published = false;
-    const publishFinalStatus = vi.fn(async () => {
-      published = true;
-      return {
-        finalStatusDuplicate: false,
-        eventDuplicate: false,
-        nextFinalStatusSequence: 8,
-        nextEventSequence: 8,
-      };
-    });
-    const resolveFinalStatusTokenBinding = vi.fn(() =>
-      published && failAfterPublication === 'authority'
-        ? ({ status: 'rejected', reason: 'attempt-not-live' } as const)
-        : ({ status: 'accepted', replayOnly: false } as const)
-    );
-    const gateway = new WorkerControlGateway({
-      publishFinalStatus,
-      resolveFinalStatusTokenBinding,
-      async afterWorkerControlAcknowledgement(read) {
-        if (published && failAfterPublication === 'expiry')
-          throw new WorkerControlGatewayError(
-            'worker_observation_storage_unavailable',
-            'NanoHost Worker control storage is unavailable.',
-            503
-          );
-        return read();
-      },
-    });
-    const { token } = gateway.registerSession(environmentPackage, {
-      sandboxBindingRef: 'lease-binding:ack-quarantine',
-    });
-    const app = new Hono();
-    registerWorkerControlRoutes({ app, coreDb, workerControlGateway: gateway });
-    const postFinal = () =>
-      app.request('/api/worker-control/final-status', {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          body: { status: 'completed', stopReason: 'completed' },
+  it.each(['ACK loss', 'binding refusal'] as const)(
+    'retains only an authenticated Worker refusal on final status: %s',
+    async (fault) => {
+      const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-final-status-ack-loss-')));
+      try {
+        applyMigrations(coreDb);
+        ensureLocalUser(coreDb);
+        const { environmentPackage, lineage, store } = await createWorkerControlRouteFixture(
+          [],
+          coreDb
+        );
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          workspaceId: lineage.workspaceId,
+          ownerUserId: LOCAL_USER_ID,
+        });
+        const binding = await createDurableWorkerControlLease(
+          coreDb,
+          environmentPackage,
           lineage,
-          operation: 'final_status',
-          schemaVersion: 2,
-          sequence: 7,
-        }),
-      });
-    const evidence = () =>
-      readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [lineage.workspaceId]);
-    const quarantineWrite = vi.spyOn(getControlStoreWorkerClient(), 'workerControlEvidence');
-    try {
-      const expired = await postFinal();
-      expect(publishFinalStatus).toHaveBeenCalledOnce();
-      expect(resolveFinalStatusTokenBinding).toHaveBeenCalledOnce();
-      expect(expired.status).toBe(503);
-      await expect(expired.json()).resolves.toMatchObject({
-        code: 'worker_observation_storage_unavailable',
-      });
-      expect(quarantineWrite).not.toHaveBeenCalled();
-      expect(await evidence()).toEqual([]);
-
-      published = false;
-      failAfterPublication = 'authority';
-      const refused = await postFinal();
-      expect(refused.status).toBe(403);
-      await expect(refused.json()).resolves.toMatchObject({
-        code: 'worker_control_lease_not_live',
-      });
-      expect(quarantineWrite).toHaveBeenCalledOnce();
-      expect(await evidence()).toMatchObject([
-        {
-          operation: 'final_status',
-          errorCode: 'worker_control_lease_not_live',
-          httpStatus: 403,
-          turnId: lineage.turnId,
-        },
-      ]);
-    } finally {
-      quarantineWrite.mockRestore();
+          'final_status_ack_loss'
+        );
+        const gateway = await durableWorkerControlGateway(coreDb);
+        registerDurableWorkerControlSession(gateway, environmentPackage, binding);
+        const app = createApp({ coreDb, mode: 'server', store, workerControlGateway: gateway });
+        const postFinal = () =>
+          app.request('/api/worker-control/final-status', {
+            body: JSON.stringify({
+              body: { status: 'completed', stopReason: 'completed' },
+              lineage,
+              operation: 'final_status',
+              schemaVersion: 2,
+              sequence: 7,
+            }),
+            headers: {
+              authorization: `Bearer ${workerRouteToken(binding, 'worker-control')}`,
+              'content-type': 'application/json',
+            },
+            method: 'POST',
+          });
+        const evidence = () =>
+          readAdmittedNanoHostNamed(coreDb, 'nanohost.rejected-evidence', [lineage.workspaceId]);
+        if (fault === 'binding refusal') {
+          // The authenticated closing lease admits only a cancellation final.
+          await getControlStoreWorkerClient().executionAttempt(
+            `core:${coreDbPath(coreDb.dataRoot)}`,
+            {
+              kind: 'closing',
+              attemptId: testEntityId('attempt', 'lease_final_status_ack_loss'),
+              cause: 'turn-cancelled',
+            }
+          );
+          const refused = await postFinal();
+          expect(refused.status).toBe(403);
+          await expect(refused.json()).resolves.toMatchObject({
+            code: 'worker_control_lease_not_live',
+          });
+          expect(await evidence()).toMatchObject([
+            {
+              operation: 'final_status',
+              errorCode: 'worker_control_lease_not_live',
+              httpStatus: 403,
+              turnId: lineage.turnId,
+            },
+          ]);
+          return;
+        }
+        const loss = arm((seams) =>
+          seams.armKillAfterCommitBeforeReply({ operation: 'worker-control-final-status' })
+        );
+        try {
+          const expired = await within(postFinal(), 20_000);
+          expect(expired.status).toBe(503);
+          await expect(expired.json()).resolves.toMatchObject({
+            code: 'worker_observation_storage_unavailable',
+          });
+          await within(loss.killed);
+        } finally {
+          loss.disarm();
+        }
+        await reopenRouteNanoHost(coreDb);
+        expect(await evidence()).toEqual([]);
+      } finally {
+        coreDb.sqlite.close();
+      }
     }
-  });
+  );
 
   it.each([
     ['final-status', 'final_status'],

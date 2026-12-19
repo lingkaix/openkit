@@ -43,8 +43,8 @@ import {
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import {
+  assertAdmittedNanoHostReady,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHostSettled,
   readTestEvidence,
 } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
@@ -745,7 +745,7 @@ describe('E13B2 original allocated private Worker authority', () => {
       recoveryState: null,
     });
     const sequences = async () => {
-      await readAdmittedTestNanoHostSettled(w.g.coreDb, () => undefined);
+      await assertAdmittedNanoHostReady(w.g.coreDb);
       return readTestEvidence(w.g.coreDb, (sqlite) =>
         listWorkerControlAcceptedEvents({ sqlite }, w.lineage).map((record) => record.sequence)
       );

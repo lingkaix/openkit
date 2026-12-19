@@ -1547,13 +1547,12 @@ describe('Worker environment operations', () => {
     try {
       await within(reserving.promise);
       await within(pause.reached);
-      expect(
-        fixture.coreDb.sqlite
-          .prepare(
-            'UPDATE openkit_access_tokens SET expires_at=? WHERE token_id=? AND expires_at>?'
-          )
-          .run(new Date().toISOString(), 'token_admin_local', new Date().toISOString()).changes
-      ).toBe(1);
+      // Strictly past: an expiry equal to the current millisecond is a boundary this case does not decide.
+      const past = new Date(Date.now() - 60_000).toISOString();
+      const expire = fixture.coreDb.sqlite.prepare(
+        'UPDATE openkit_access_tokens SET expires_at=? WHERE token_id=? AND expires_at>?'
+      );
+      expect(expire.run(past, 'token_admin_local', new Date().toISOString()).changes).toBe(1);
     } finally {
       pause.release();
       pause.disarm();

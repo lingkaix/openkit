@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import Database from 'better-sqlite3';
 import { readWorkspaceStorageCleanupCensus } from '../../runtime/worker-storage-binding-records.js';
 import { serverStoragePath } from '../fs-layout.js';
@@ -89,4 +91,15 @@ export function readDeletionStorageCensusWithTableFault(
       sqlite.prepare = prepare;
     }
   });
+}
+
+/** Exact regular-file bytes after native close and rename; no live WAL/SHM exclusions. */
+export function stagedDeletionBytes(root: string) {
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => {
+      const path = join(entry.parentPath, entry.name);
+      return [relative(root, path), readFileSync(path).toString('base64')] as const;
+    })
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 }

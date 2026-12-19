@@ -377,57 +377,6 @@ export async function submitTestNanoHostWorkerLease(
   return requireSchedulerExecutionAttempt(coreDb, attemptId);
 }
 
-/** Plants contradictory Worker activity on a failed-start fixture with no submitted operation. */
-export async function seedTestPreSubmitNativeWorkerEvidence(
-  coreDb: CoreDb,
-  attemptId: string,
-  target: NanoHostRuntimeTargetRecord
-): Promise<void> {
-  const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-  if (!attempt.inputRef || !attempt.launchId || !attempt.bindingRef || !target.physicalEpoch)
-    throw new Error('Worker evidence fixture requires its exact attempt and target lineage.');
-  const startupDeadline = nanoHostStartupDeadline(attempt);
-  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    sqlite
-      .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
-        backend_kind, deployment_id, backend_session_id, staging_directory_ref,
-        workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
-        origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_recovery_json
-      ) VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, ?, ?, 'pending', 'materializing',
-        ?, ?, ?, ?, ?, ?, ?)`)
-      .run(
-        attemptId,
-        attempt.workspaceId,
-        attempt.threadId,
-        attempt.turnId,
-        attempt.launchId,
-        attempt.inputRef,
-        target.deploymentId,
-        testEntityId('sbxi', attemptId),
-        `fixture-staging-${attemptId}`,
-        attempt.createdAt,
-        attempt.createdAt,
-        target.targetId,
-        target.physicalEpoch,
-        '{"imageRef":"registry.example/worker"}',
-        attempt.bindingRef,
-        canonicalJsonText({
-          version: 1,
-          sessionCompatibilityKey: null,
-          startupDeadline,
-          heartbeatTimeoutMs: NANO_HOST_HEARTBEAT_BUDGET_MS,
-          heartbeatDeadline: startupDeadline,
-          lastAcceptedHeartbeatAt: null,
-          lastWorkerSequence: 1,
-          workerProcessKeyHash: null,
-          recoveryState: null,
-          recoveryDeadline: null,
-        })
-      );
-  });
-}
-
 /** Retains the handoff already completed by the fixture's modeled backend. */
 export async function seedTestNanoHostCompletedWorkspaceHandoff(
   coreDb: CoreDb,

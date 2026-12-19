@@ -407,6 +407,13 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
 ]);
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
+const NANOCORE_ROOT = 'apps/nanocore';
+// Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
+const NANOCORE_SUPPORT_FILE =
+  /(?:^|\/)test-support\/.*\.[cm]?[jt]sx?$|\.(?:fixture|test-support)\.[cm]?[jt]sx?$/u;
+const NANOCORE_TEST_MAX_LINES = 3000;
+// Shrink-only per-path allowances for existing support storage access and oversized tests.
+const GOVERNANCE_BASELINE = 'scripts/test-governance-baseline.json';
 const TEST_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
 const IGNORED_DIRECTORIES = new Set(['.git', '.turbo', 'coverage', 'dist', 'node_modules', 'temp']);
 const CHILD_PROCESS_CALLEES = new Set([
@@ -475,6 +482,7 @@ const PRE_RUN_BINARY_OPERATORS = new Set([
 export function validateTestGovernance(root) {
   const errors = [];
   const resolvedRoot = resolve(root);
+  const baseline = readGovernanceBaseline(resolvedRoot);
   const hostMappedPaths = hostMappedTestPaths(resolvedRoot);
   for (const path of testFiles(resolvedRoot)) {
     const text = readFileSync(path, 'utf8');
@@ -494,6 +502,15 @@ export function validateTestGovernance(root) {
         errors.push(finding(path, source, node, access.message));
       }
     });
+    if (relativePath.startsWith(`${NANOCORE_ROOT}/`)) {
+      const lines = physicalLines(text);
+      const allowed = Math.max(NANOCORE_TEST_MAX_LINES, baseline.oversizedTests[relativePath] ?? 0);
+      if (lines > allowed) {
+        errors.push(
+          `${path}:1: test file has ${lines} lines; the limit is ${NANOCORE_TEST_MAX_LINES}${allowed > NANOCORE_TEST_MAX_LINES ? ` and its shrink-only baseline is ${allowed}` : ''}. Put new cases in a file named after their contract fact`
+        );
+      }
+    }
     visit(source, (node) => {
       collectSkipFinding(errors, path, source, node);
       if (!containerSubject) {
@@ -508,7 +525,61 @@ export function validateTestGovernance(root) {
       }
     });
   }
+  for (const { relativePath, accesses } of supportStorageAccesses(resolvedRoot)) {
+    const allowed = baseline.supportStorageAccess[relativePath] ?? 0;
+    if (accesses.length > allowed) {
+      errors.push(
+        `${accesses[allowed]}: test support reads storage around its owner (${accesses.length} accesses, shrink-only baseline ${allowed}); use an owner operation or a named owner read`
+      );
+    }
+  }
   return errors;
+}
+
+/** Physical line count as `wc -l` reports it for a newline-terminated file. */
+function physicalLines(text) {
+  if (text.length === 0) return 0;
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+}
+
+/** Reads the shrink-only governance allowances of one root; an absent file allows nothing. */
+function readGovernanceBaseline(root) {
+  const path = join(root, GOVERNANCE_BASELINE);
+  if (!existsSync(path)) return { supportStorageAccess: {}, oversizedTests: {} };
+  const value = JSON.parse(readFileSync(path, 'utf8'));
+  return {
+    supportStorageAccess: value.supportStorageAccess ?? {},
+    oversizedTests: value.oversizedTests ?? {},
+  };
+}
+
+/**
+ * Lists every storage access in NanoCore test support, by file, with stable `path:line` locations.
+ * The same syntactic detector as test files applies, with no filename filter, so nested worker modules count.
+ */
+export function supportStorageAccesses(root) {
+  const resolvedRoot = resolve(root);
+  const base = join(resolvedRoot, NANOCORE_ROOT);
+  if (!existsSync(base)) return [];
+  const result = [];
+  for (const path of sourceFiles(base)) {
+    const relativePath = relative(resolvedRoot, path).split('\\').join('/');
+    if (TEST_FILE.test(path) || !NANOCORE_SUPPORT_FILE.test(relativePath)) continue;
+    const source = ts.createSourceFile(
+      path,
+      readFileSync(path, 'utf8'),
+      ts.ScriptTarget.Latest,
+      true
+    );
+    const accesses = [];
+    visit(source, (node) => {
+      if (!testStorageAccess(node)) return;
+      const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+      accesses.push(`${path}:${line}`);
+    });
+    if (accesses.length > 0) result.push({ path, relativePath, accesses });
+  }
+  return result;
 }
 
 /**
@@ -837,6 +908,23 @@ function executeTestSuite(options) {
     );
   }
   return { errors, stderr, stdout };
+}
+
+/** Returns JavaScript and TypeScript source files beneath one directory without generated trees. */
+function sourceFiles(root) {
+  const files = [];
+  const pending = [root];
+  while (pending.length > 0) {
+    const directory = pending.pop();
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRECTORIES.has(entry.name)) pending.push(resolve(directory, entry.name));
+      } else if (entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name)) {
+        files.push(resolve(directory, entry.name));
+      }
+    }
+  }
+  return files.sort();
 }
 
 /** Returns test files beneath one repository root without following generated dependency trees. */
