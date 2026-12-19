@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { expect, it, onTestFinished } from 'vitest';
+import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recovery.js';
 import {
   localCoreJournalIntent,
   readCoreIdleDeleteReceipt,
@@ -36,6 +37,7 @@ import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
+import { controlExecutions } from './schema/execution-journal.js';
 import { seedU3StoppedSandboxRuntimeRecord } from './test-support/host-desired-objects-u3.fixture.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
@@ -459,6 +461,75 @@ async function openInspection() {
   );
   return { ...fx, requestId, ref };
 }
+
+it('Workspace recovery boot accepts a closed and forgotten storage inspection', async () => {
+  const { coreDb, exchange, conn, connectionGeneration, requestId, ref, targetId } =
+    await openInspection();
+  const offered = await exchange.exchange(conn, inventory(1, 0, [], connectionGeneration));
+  const settled = await exchange.exchange(
+    conn,
+    inventory(
+      2,
+      offered.revision,
+      [
+        {
+          id: requestId,
+          kind: 'storage',
+          phase: 'succeeded',
+          attempt: 1,
+          result: {
+            state: 'available',
+            storageRef: 'wst_ds_retire',
+            attachment: null,
+            capacity: { availableBytes: 1000, totalBytes: 2000 },
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            targets: [
+              { initialized: true, target: '/openkit/threads', volumeRef: 'vol_ds_retire' },
+            ],
+          },
+        },
+      ],
+      connectionGeneration
+    )
+  );
+  await exchange.exchange(conn, inventory(3, settled.revision, [], connectionGeneration));
+  expect((await exchange.readDesiredObject(targetId, requestId))?.forgottenAt).toEqual(
+    expect.any(String)
+  );
+  expect(readExecutionJournalRoot(coreDb, ref.execution).phase).toBe('closed');
+  expect(() => restoreWorkspaceRecoveryAdmission(coreDb)).not.toThrow();
+});
+
+it.each([
+  ['workspace-recovery:invalid:1', CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION],
+  [`storage-inspect:${'a'.repeat(64)}`, CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION],
+  [`storage-inspect:${'a'.repeat(64)}`, 'core-workspace-recovery/v2'],
+])(
+  'Workspace recovery boot refuses a malformed zero-step root %s under %s',
+  (id, definitionVersion) => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-invalid-recovery-'));
+    const coreDb = openCoreDb(dir);
+    onTestFinished(() => disposeTestStore(dir, coreDb));
+    applyMigrations(coreDb);
+    coreDb.db
+      .insert(controlExecutions)
+      .values({
+        id,
+        definitionVersion,
+        workId: 'a'.repeat(64),
+        schemaVersion: 1,
+        ownerJson: '{"kind":"server"}',
+        phase: 'closed',
+        revision: 1,
+        inputFingerprint: TEST_DIGEST,
+        exclusionRefsJson: '[]',
+        spanJson: '{"startTimeUnixNano":"1","endTimeUnixNano":"2"}',
+      })
+      .run();
+    expect(() => restoreWorkspaceRecoveryAdmission(coreDb)).toThrow(/ws_/);
+  }
+);
 
 it('S7 an unknown inspection settles the step unknown and closes the root', async () => {
   const { exchange, targetId, conn, connectionGeneration, coreDb, requestId, ref, renewals } =
