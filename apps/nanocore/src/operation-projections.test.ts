@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import {
   type JsonOperationId,
   type KernelOperationId,
@@ -12,13 +11,7 @@ import {
   operationToolName,
 } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
-import {
-  ApiErrorSchema,
-  deriveEntityId,
-  PROTOCOL_VERSION,
-  TimestampSchema,
-  workspaceIdForOwner,
-} from '@openkit/protocol';
+import { ApiErrorSchema, PROTOCOL_VERSION, TimestampSchema } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -33,7 +26,6 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from './auth/nanohost-transport-session.js';
-import { createInMemoryRuntimeConfigSnapshot } from './config/runtime-config.js';
 import * as commands from './generative-kernel/commands.js';
 import { createLightApp, listRecords, updateRecord } from './generative-kernel/commands.js';
 import { KernelCommandError } from './generative-kernel/errors.js';
@@ -49,34 +41,27 @@ import { OperationError } from './operation-error.js';
 import { createInternalOperationEngine, createOperationEngine } from './operation-invocation.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import type { OperationAdmissionDependencies } from './operation-resolvers.js';
-import * as goalCoordinator from './runtime/goal-coordinator.js';
-import { runIdempotentCommand } from './runtime/idempotent-command.js';
 import {
   dispatchOpenkitGenerativeTool,
   OPENKIT_GENERATIVE_TOOL_OPERATIONS,
 } from './runtime/openkit-generative-mcp.js';
-import type { WorkerControlGateway } from './runtime/worker-control-gateway.js';
-import { createDefaultWorkerMcpGateway } from './runtime/worker-mcp-gateway.js';
-import { createSchedulerAdmissionEntry } from './scheduler-records.js';
 import { openExistingAppDb } from './storage/app-db.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { openCoreDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
-import { createTestAgentSetup } from './test-support/agent-environment.js';
-import { type CreateAppOptions, createApp, createLoopbackAppFetch } from './test-support/app.js';
+import { createApp, createLoopbackAppFetch } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
-import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { testGoalDomainProposal } from './test-support/goal-domain.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
+import {
+  generativeRequest,
+  operationFixture,
+  operationProjections,
+} from './test-support/operation-projections.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
-import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
-import { createTestServerWorkDemoStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
-import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
-import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
 // kernel.records.create calls lightAppsPort.createRecord. The port freezes the function it was built with, so a fault has to replace that port function.
@@ -449,350 +434,7 @@ describe('shared family contract', () => {
   });
 });
 
-/** Isolated domain authority shared by every projection in this invariant. */
-async function operationFixture(
-  options: Pick<CreateAppOptions, 'llmGatewayDispatcher' | 'mode'> & {
-    readonly serverWork?: true;
-  } = {}
-) {
-  const { serverWork, ...appOptions } = options;
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-operation-slice-'));
-  const coreDb = openCoreDb(dataRoot);
-  applyMigrations(coreDb);
-  ensureLocalUser(coreDb);
-  const store = serverWork
-    ? await createTestServerWorkDemoStore(coreDb)
-    : await createDemoStore({ dataRoot });
-  recordWorkspaceOwnerMembership({
-    coreDb,
-    ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-  });
-  const command = {
-    store,
-    dataRoot,
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    actor: { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' },
-    requestId: randomUUID(),
-    inflightCommands: new WeakMap(),
-  };
-  const schema: LightAppSchemaInput = {
-    format: 'openkit.light-app',
-    schemaVersion: 1,
-    title: 'Operation slice',
-    purpose: 'Invariant',
-    collections: [
-      {
-        name: 'entries',
-        type: 'base',
-        description: 'Entries',
-        indexes: [],
-        fields: [{ name: 'note', type: 'text', required: true, description: 'Note' }],
-      },
-    ],
-  };
-  const appRecord = await createLightApp(command, schema);
-  // Join the real App boot before this fixture publishes live Goal work.
-  const createCoordinator = goalCoordinator.createGoalCoordinator;
-  const coordinators = vi
-    .spyOn(goalCoordinator, 'createGoalCoordinator')
-    .mockImplementation((options) => {
-      const coordinator = createCoordinator(options);
-      vi.spyOn(coordinator, 'boot');
-      return coordinator;
-    });
-  try {
-    const app = createApp({ coreDb, dataRoot, store, ...appOptions });
-    for (const { value: coordinator } of coordinators.mock.results)
-      await vi.mocked(coordinator.boot).mock.results[0]!.value;
-    return { app, coreDb, store, command, appRecord, schema, mode: options.mode ?? 'local' };
-  } finally {
-    for (const { value: coordinator } of coordinators.mock.results)
-      vi.mocked(coordinator.boot).mockRestore();
-    coordinators.mockRestore();
-  }
-}
-
-/** Reuses the real projection assembly over one isolated Kernel authority and exact Worker admission. */
-async function operationProjections(f: Awaited<ReturnType<typeof operationFixture>>) {
-  const cliModule = new URL('../../../skills/openkit-operations.mjs', import.meta.url).href;
-  const { operationCatalog } = await import(cliModule);
-  const client = createCoreClient({
-    baseUrl: 'http://nanocore.test',
-    fetch: createLoopbackAppFetch(f.app),
-  });
-  const requestId = randomUUID();
-  const scope = {
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    threadId: 'th_00000000-0000-7000-8000-000000000001',
-  };
-  const turn = await runIdempotentCommand({
-    store: f.store,
-    inflightCommands: new WeakMap(),
-    command: 'turn.start',
-    requestId,
-    scope,
-    input: { ...scope, requestId, input: 'Operation invariant' },
-    responseKind: 'turn',
-    replay: (record) => f.store.getTurn(scope.workspaceId, scope.threadId, record.response.id),
-    responseId: (created) => created.id,
-    execute: (commandReceipt) =>
-      f.store.createTurn(
-        scope.workspaceId,
-        scope.threadId,
-        'Operation invariant',
-        f.command.actor,
-        undefined,
-        {
-          commandReceipt,
-          agentId: 'agent_codex_host',
-          executorKind: 'worker',
-          status: 'pending',
-          turnId: deriveEntityId('tu', [
-            JSON.stringify(f.command.actor),
-            scope.workspaceId,
-            scope.threadId,
-            requestId,
-            null,
-          ]),
-          triggerSource: { kind: 'user-input', summary: 'Direct Worker input.' },
-        }
-      ),
-  });
-  const environmentPackage = await resolveAgentEnvironmentPackage({
-    captureCoverage: { scope: 'server', value: 'off' },
-    launchId: 'launch_00000000-0000-7dd2-9c72-030c3ef6118f',
-    agentSetup: createTestAgentSetup(),
-    backend: { kind: 'openshell' },
-    createdAt: new Date().toISOString(),
-    requestId,
-    triggerActor: turn.triggerActor,
-    turn,
-    workspaceCwd: '/workspace',
-    workspaceRoots: [],
-  });
-  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.launchId, {
-    attemptId: testEntityId('attempt', 'lease_operation'),
-    environmentPackageSnapshotId: environmentPackage.snapshotId,
-  });
-  const workerAuthority = createOpenKitAccessTokenRecord(f.coreDb, {
-    ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-    scope: 'server-admin',
-    workspaceIds: [],
-    expiresAt: '2099-01-01T00:00:00.000Z',
-  });
-  const entry = createSchedulerAdmissionEntry(f.coreDb, {
-    backendId: 'nanohost',
-    queueEntryId: 'queue_operation',
-    requestId,
-    triggerActor: turn.triggerActor,
-    serverAdminTokenId: workerAuthority.record.tokenId,
-    workspaceId: workspaceIdForOwner(turn.owner),
-    threadId: turn.threadId,
-    turnId: turn.id,
-    inputRef: schedulerFixtureInput(
-      workspaceIdForOwner(turn.owner),
-      turn.id,
-      'Operation invariant'
-    ),
-    requestedAgentId: environmentPackage.agent.agentId,
-  });
-  recordTestExecutionAttempt(f.coreDb, {
-    entry,
-    attemptId: testEntityId('attempt', 'lease_operation'),
-    launchId: 'launch_00000000-0000-7dd2-9c72-030c3ef6118f',
-    inputRef: environmentPackage.snapshotId,
-    bindingRef: 'binding_operation',
-    sessionCompatibilityKey: 'operation-projection-session',
-    now: () => new Date().toISOString(),
-    operationId: 'submit_operation',
-  });
-  const mcp = new Hono();
-  registerWorkerMcpRoutes({
-    app: mcp,
-    coreDb: f.coreDb,
-    store: f.store,
-    runtimeConfig: () =>
-      createInMemoryRuntimeConfigSnapshot({
-        dataRoot: f.command.dataRoot,
-        agentManifests: [],
-        workspaceMcpServerCatalogs: [],
-      }),
-    workerMcpGateway: createDefaultWorkerMcpGateway(f.coreDb),
-    workerControlGateway: {
-      afterWorkerControlAcknowledgement: async <Value>(read: () => Value) => read(),
-      authenticatePackageToken: () => environmentPackage,
-    } as unknown as WorkerControlGateway,
-  });
-  const projections: Record<
-    string,
-    (id: KernelOperationId, args: Record<string, unknown>) => Promise<unknown>
-  > = {
-    http: async (id, args) => {
-      const { requestId, ...body } = args;
-      const response = await f.app.request(`/api/app/operations/${id}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(requestId ? { 'x-openkit-request-id': String(requestId) } : {}),
-        },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) throw ApiErrorSchema.parse(await response.json());
-      expect(response.status).toBe(200);
-      return response.json();
-    },
-    client: (id, args) => client.operations[id](args as never),
-    worker: async (id, args) => {
-      const { requestId, workspaceId: _workspaceId, ...modelInput } = args;
-      const response = await mcp.request('/api/worker-capabilities/mcp/openkit-generative', {
-        method: 'POST',
-        headers: {
-          accept: 'application/json, text/event-stream',
-          authorization: 'Bearer private-test-capability',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: requestId ?? randomUUID(),
-          method: 'tools/call',
-          params: { name: operationToolName(id), arguments: modelInput },
-        }),
-      });
-      expect(response.status).toBe(200);
-      const envelope = (await response.json()) as {
-        result?: { structuredContent: unknown };
-        error?: { message: string; data?: { code: string } };
-      };
-      if (envelope.error) throw { ...envelope.error.data, message: envelope.error.message };
-      return envelope.result!.structuredContent;
-    },
-    cli: async (id, args) => {
-      const operation = operationCatalog.find((entry: { id: string }) => entry.id === id);
-      expect(operation, 'CLI must derive canonical ids from the definition').toBeDefined();
-      return operation.handler({ client }, operation.inputSchema.parse(args));
-    },
-  };
-  return { projections, mcp, workerAuthorityTokenId: workerAuthority.record.tokenId };
-}
-
-function generativeRequest(mcp: Hono) {
-  return async (method: string, params: Record<string, unknown>) => {
-    const response = await mcp.request('/api/worker-capabilities/mcp/openkit-generative', {
-      method: 'POST',
-      headers: {
-        accept: 'application/json, text/event-stream',
-        authorization: 'Bearer private-test-capability',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
-    });
-    expect(response.status).toBe(200);
-    return response.json();
-  };
-}
-
 describe('operation projection cutover', () => {
-  // ACTION-REGISTRY-DESIGN-V2-1219 §6. Only the verified Worker package binds invocation identity.
-  it('supplies four fixed Worker Action tools and discovers a pinned export through the relay', async () => {
-    const f = await operationFixture();
-    try {
-      const { mcp } = await operationProjections(f);
-      const request = generativeRequest(mcp);
-      const tools = async () => {
-        const reply = await request('tools/list', {});
-        return (
-          reply.result.tools as {
-            name: string;
-            inputSchema: { properties: Record<string, unknown> };
-          }[]
-        ).filter((tool) => tool.name.startsWith('action_'));
-      };
-      const before = await tools();
-      expect(before.map((tool) => tool.name).sort()).toEqual([
-        'action_call',
-        'action_describe',
-        'action_read',
-        'action_search',
-      ]);
-      for (const tool of before) {
-        for (const name of [
-          'workspaceId',
-          'requestId',
-          'threadId',
-          'turnId',
-          'actor',
-          'packageSnapshotId',
-          'connectors',
-        ]) {
-          expect(tool.inputSchema.properties).not.toHaveProperty(name);
-        }
-      }
-      const call = (name: string, args: Record<string, unknown>) =>
-        request('tools/call', { name, arguments: args });
-      const search = () => call('action_search', { query: 'add_entry', limit: 1 });
-      const initial = await search();
-      expect(initial.error?.data?.code).toBeUndefined();
-      expect(initial.result.structuredContent).toEqual({ items: [] });
-      const forged = await call('action_search', { query: '', connectors: [] });
-      expect(forged.error).toBeDefined();
-      expect(forged.result).toBeUndefined();
-      const app = await createLightApp(
-        { ...f.command, requestId: randomUUID() },
-        {
-          ...f.schema,
-          title: 'Worker Action notes',
-          exports: [
-            {
-              id: 'add_entry',
-              purpose: 'Add an entry',
-              objectType: 'note',
-              command: 'kernel.records.create',
-              collection: 'entries',
-              fields: [{ field: 'note', dataClass: 'workspace' }],
-            },
-          ],
-        }
-      );
-      const pin = {
-        key: { origin: 'app', appId: app.appId, actionId: 'add_entry' },
-        version: app.schemaDigest,
-        bindingRevision: app.schemaRevision,
-      };
-      expect(await tools()).toEqual(before);
-      expect((await search()).result.structuredContent).toMatchObject({
-        items: [{ ...pin, effect: 'write' }],
-      });
-      const details = await call('action_describe', pin);
-      expect(details.result.structuredContent).toMatchObject({
-        ...pin,
-        input: { required: ['note'] },
-      });
-      expect(
-        (await call('action_describe', { ...pin, bindingRevision: app.schemaRevision + 1 })).error
-          .data.code
-      ).toBe('not_found');
-      for (const [name, args] of [
-        ['action_search', { query: '', workspaceId: testEntityId('ws', 'foreign') }],
-        ['action_call', { ...pin, arguments: { note: 'untrusted' }, requestId: randomUUID() }],
-      ] as const) {
-        expect((await call(name, args)).error.data.code).toBe('bound_input_conflict');
-      }
-      for (const name of ['action_read', 'action_call']) {
-        expect(
-          (await call(name, { ...pin, arguments: { note: 'withheld' } })).error.data.code
-        ).toBe('not_found');
-      }
-      expect(
-        listRecords(f.command.dataRoot, f.command.workspaceId, app.appId, 'entries', {
-          schemaRevision: app.schemaRevision,
-        }).totalItems
-      ).toBe(0);
-    } finally {
-      f.coreDb.sqlite.close();
-    }
-  });
-
   it('refuses a one-time-secret result before native dispatch even if a built-in Worker mapping accidentally supplies it', async () => {
     const f = await operationFixture();
     const db = openWorkspaceDb(f.command.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
