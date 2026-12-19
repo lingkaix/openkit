@@ -227,6 +227,13 @@ export interface ResolveAgentEnvironmentPackageInput {
   workspaceDataSourceCatalog?: WorkspaceDataSourceCatalog;
   /** Optional Workspace MCP catalog used to resolve manifest-selected servers. */
   workspaceMcpServerCatalog?: WorkspaceMcpServerCatalog;
+  /** Exact connector versions already selected for this Turn by Core admission. */
+  connectorSelection?: Pick<
+    AgentEnvironmentPackage['scope'],
+    'workspaceId' | 'threadId' | 'turnId'
+  > & {
+    readonly connectors: Readonly<NonNullable<AgentEnvironmentPackage['supply']['connectors']>>;
+  };
   /** Optional root-id to sourceRef bindings supplied by manifest resolution. */
   workspaceSourceRefs?: Record<string, string>;
   /** Optional vault backend used to validate grant-derived provider attachments. */
@@ -355,7 +362,7 @@ export async function resolveAgentEnvironmentPackageMetadataAsync(
  * @throws DeterministicAgentPreparationError when resolved static package fields violate their schemas.
  */
 function parseAgentEnvironmentPlanningFields(
-  input: Record<string, unknown>
+  input: Record<string, unknown> & Pick<AgentEnvironmentPackagePreview, 'supply'>
 ): AgentEnvironmentPackagePreview {
   const fields = AgentEnvironmentPackageSchema.shape;
   try {
@@ -368,6 +375,7 @@ function parseAgentEnvironmentPlanningFields(
       agent: fields.agent.parse(input.agent),
       runtime: fields.runtime.parse(input.runtime),
       workspace: fields.workspace.parse(input.workspace),
+      supply: input.supply,
       control: fields.control.parse(input.control),
       capabilities: fields.capabilities.parse(input.capabilities),
       credentials: fields.credentials.parse(input.credentials),
@@ -669,6 +677,28 @@ async function resolveOpenShellAgentEnvironmentPackage(
     createOpenkitGenerativeMcpSupply(),
     createOpenkitWorkMcpSupply(),
   ];
+  const selection = input.connectorSelection;
+  if (
+    selection !== undefined &&
+    (selection?.workspaceId !== workspaceIdForOwner(input.turn.owner) ||
+      selection.threadId !== input.turn.threadId ||
+      selection.turnId !== input.turn.id ||
+      !Array.isArray(selection.connectors))
+  ) {
+    throw new DeterministicAgentPreparationError(
+      'Connector selection must match the admitted Turn.'
+    );
+  }
+  const supply = AgentEnvironmentPackageSchema.shape.supply.safeParse({
+    skills: workerSkills,
+    mcpServers: workerMcpServers,
+    ...(selection ? { connectors: selection.connectors } : {}),
+  });
+  if (!supply.success) {
+    throw new DeterministicAgentPreparationError('Invalid Worker supply.', undefined, undefined, {
+      cause: supply.error,
+    });
+  }
   const preparedContextPackage = input.preparedContextPackage
     ? requirePreparedWorkerContextPackage(
         input.turn,
@@ -810,6 +840,7 @@ async function resolveOpenShellAgentEnvironmentPackage(
           retention: 'sync-on-turn-end',
         })),
     },
+    supply: supply.data,
     control: {
       protocol: 'openkit-worker-control-v1',
       mode: 'sandbox-integration',

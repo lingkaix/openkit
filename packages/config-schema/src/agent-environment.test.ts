@@ -1308,6 +1308,41 @@ describe('agent environment package schema', () => {
     ).toBe(false);
   });
 
+  it('keeps historical supply absent and admits only exact scoped connector versions', () => {
+    const original = AgentEnvironmentPackageSchema.parse(openshellPackageFixture());
+    const local = {
+      scope: 'workspace',
+      entryId: 'reports',
+      version: `sha256:${'b'.repeat(64)}`,
+      bindingRevision: 2,
+    };
+    const shared = { ...local, scope: 'server' };
+    const selected = (connectors: unknown[]) => ({
+      ...original,
+      supply: { ...original.supply, connectors },
+    });
+
+    for (const reader of [AgentEnvironmentPackageSchema, RetainedAgentEnvironmentPackageSchema]) {
+      expect(reader.parse(original).supply).not.toHaveProperty('connectors');
+      expect(reader.parse(selected([])).supply.connectors).toEqual([]);
+      expect(reader.parse(selected([local, shared])).supply.connectors).toEqual([local, shared]);
+      for (const invalid of [
+        [local, { ...local, bindingRevision: 3 }],
+        [local, { ...local, version: shared.version.replaceAll('b', 'c') }],
+        [{ ...local, scope: 'user' }],
+        [{ ...local, entryId: '../reports' }],
+        [{ ...local, version: 'latest' }],
+        [{ ...local, bindingRevision: 0 }],
+        [{ ...local, bindingRevision: 1.5 }],
+        [{ ...local, connection: { grants: [] } }],
+        [{ ...local, command: 'local-tool', args: [] }],
+        [{ ...local, tools: [{ name: 'read' }] }],
+      ]) {
+        expect(reader.safeParse(selected(invalid)).success).toBe(false);
+      }
+    }
+  });
+
   it('rejects runtime binary and native argv authority in supply', () => {
     for (const supply of [
       {

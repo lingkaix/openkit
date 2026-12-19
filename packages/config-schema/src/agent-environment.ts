@@ -561,13 +561,33 @@ export const AgentEnvironmentServiceSchema = z
   })
   .strict();
 
+/** The package scope identifies the consuming Workspace and owns any Workspace-local entry. */
+const connectorVersions = z
+  .array(
+    z.strictObject({
+      scope: z.enum(['workspace', 'server']),
+      entryId: z
+        .string()
+        .max(128)
+        .regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/),
+      version: z.string().regex(LOWERCASE_SHA256_PATTERN),
+      bindingRevision: z.int().positive(),
+    })
+  )
+  .refine(
+    (entries) =>
+      new Set(entries.map(({ scope, entryId }) => `${scope}:${entryId}`)).size === entries.length,
+    'A scoped connector can select only one version and binding per Turn.'
+  );
+
 /**
- * Worker supply manifest for tools, skills, MCP servers, and helper services.
+ * Worker supply manifest for tools, skills, MCP servers, connectors and helper services.
  */
 export const AgentEnvironmentSupplySchema = z
   .object({
     skills: z.array(AgentEnvironmentSkillSchema).default([]),
     mcpServers: z.array(AgentEnvironmentMcpServerSchema).default([]),
+    connectors: connectorVersions.optional(),
     services: z.array(AgentEnvironmentServiceSchema).default([]),
   })
   .strict()

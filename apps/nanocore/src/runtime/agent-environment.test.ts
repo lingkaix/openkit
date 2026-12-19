@@ -706,6 +706,109 @@ describe('agent environment package resolver', () => {
     expect(resolved.control.transcript.runtimeProvenance).toBeUndefined();
   });
 
+  it('pins only the admitted connector versions through preview, launch and retained readback', async () => {
+    const turn = await createTurnFixture('Use the approved reporting connector');
+    const workspaceId = workspaceIdForOwner(turn.owner);
+    const input = {
+      agentSetup: createTestSetup(),
+      launchId: 'launch_00000000-0000-74aa-82e0-950d23a646f3',
+      backend: { kind: 'openshell' as const },
+      captureCoverage: { scope: 'server', value: 'off' } as const,
+      turn,
+      triggerActor: USER_TRIGGER_ACTOR,
+      workspaceRoots: [],
+    };
+    const pins = [
+      {
+        scope: 'server' as const,
+        entryId: 'reports',
+        version: `sha256:${'a'.repeat(64)}`,
+        bindingRevision: 2,
+      },
+      {
+        scope: 'workspace' as const,
+        entryId: 'reports',
+        version: `sha256:${'b'.repeat(64)}`,
+        bindingRevision: 4,
+      },
+    ];
+    const selection = { workspaceId, threadId: turn.threadId, turnId: turn.id, connectors: pins };
+    const admitted = { ...input, connectorSelection: selection };
+    const preview = await resolveAgentEnvironmentPackageMetadataAsync(admitted);
+    const environmentPackage = await resolveAgentEnvironmentPackage(admitted);
+    const absent = await resolveAgentEnvironmentPackage(input);
+    const empty = await resolveAgentEnvironmentPackage({
+      ...input,
+      connectorSelection: { ...selection, connectors: [] },
+    });
+    expect(absent.supply).not.toHaveProperty('connectors');
+    expect(empty.supply).toEqual({ ...absent.supply, connectors: [] });
+    expect(environmentPackage.supply).toEqual({ ...absent.supply, connectors: pins });
+    expect(preview.supply).toEqual(environmentPackage.supply);
+
+    const dataRoot = mkdtempSync(join(tmpdir(), 'agent-environment-connectors-'));
+    const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+    try {
+      applyScopedMigrations(workspaceDb);
+      const recorded = recordAgentEnvironmentPackageSnapshot(workspaceDb, {
+        createdAt: environmentPackage.createdAt,
+        environmentPackage,
+      });
+      const expected = structuredClone(pins);
+      pins[0]!.bindingRevision++;
+      expect(environmentPackage.supply.connectors).toEqual(expected);
+      expect(
+        requireAgentEnvironmentPackageSnapshot(workspaceDb, workspaceId, recorded.snapshotId)
+          .snapshot.supply.connectors
+      ).toEqual(expected);
+    } finally {
+      workspaceDb.sqlite.close();
+      rmSync(dataRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('refuses foreign or authority-bearing connector selection before Worker materialization', async () => {
+    const turn = await createTurnFixture('Require the exact connector selection');
+    const selection = {
+      workspaceId: workspaceIdForOwner(turn.owner),
+      threadId: turn.threadId,
+      turnId: turn.id,
+      connectors: [
+        {
+          scope: 'server' as const,
+          entryId: 'reports',
+          version: `sha256:${'a'.repeat(64)}`,
+          bindingRevision: 1,
+        },
+      ],
+    };
+    for (const connectorSelection of [
+      { ...selection, workspaceId: 'ws_00000000-0000-7000-8000-000000000002' },
+      { ...selection, threadId: 'th_00000000-0000-7000-8000-000000000002' },
+      { ...selection, turnId: 'tu_00000000-0000-7000-8000-000000000002' },
+      {
+        ...selection,
+        connectors: [{ ...selection.connectors[0]!, vaultGrantId: 'not-for-workers' }],
+      },
+      { ...selection, connectors: [{ ...selection.connectors[0]!, command: 'local-tool' }] },
+    ]) {
+      const input = {
+        agentSetup: createTestSetup(),
+        launchId: 'launch_00000000-0000-74aa-82e0-950d23a646f3',
+        backend: { kind: 'openshell' as const },
+        captureCoverage: { scope: 'server', value: 'off' } as const,
+        turn,
+        triggerActor: USER_TRIGGER_ACTOR,
+        workspaceRoots: [],
+        connectorSelection,
+      };
+      await expect(resolveAgentEnvironmentPackageMetadataAsync(input)).rejects.toThrow(
+        /selection|supply/
+      );
+      await expect(resolveAgentEnvironmentPackage(input)).rejects.toThrow(/selection|supply/);
+    }
+  });
+
   it('previews a future Turn without fabricating admitted capture coverage', async () => {
     const input = {
       agentSetup: createTestSetup(),
