@@ -225,26 +225,89 @@ export function useAccountAdmission(options?: { readonly enabled?: boolean }) {
   return admission;
 }
 
-/**
- * Runs one email-auth operation and replaces account admission after success.
- *
- * The request object is the TanStack mutation variable while the operation is in flight. Its credential fields are erased before settlement, and auth responses and credential-bearing server errors are deliberately not retained. Settings and Operations reads are disposed before admission resets so an earlier account's rows or pending response cannot satisfy the next account. The following protected read starts from a reset admission query, so the previous product, gate, or failure does not stay mounted while that read is in flight.
- */
+/** Project identity only after admission. Never cache the session response or a mismatched name. */
+export function useAccountIdentity() {
+  const client = useCoreClient();
+  const admission = useAccountAdmission({ enabled: false });
+  return useQuery({
+    queryKey: ['account', 'session-user', admission.dataUpdatedAt],
+    enabled: admission.isSuccess && !admission.isFetching,
+    gcTime: 0,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const caller = await client.operations['caller.read']({}, { signal });
+        signal.throwIfAborted();
+        const kind = caller.credential.kind;
+        const userId = caller.userId;
+        if (kind === 'local') return { userId, kind, name: 'Local account' };
+        if (kind !== 'session') return { userId, kind, name: null };
+        const session = await client.auth.email.getSession();
+        signal.throwIfAborted();
+        if (session?.user.id === userId) {
+          const name = session.user.name?.trim();
+          return {
+            userId,
+            kind,
+            name: name && !name.includes('@') && name !== userId ? name : null,
+          };
+        }
+      }
+      throw new Error("Couldn't verify the signed-in name.");
+    },
+  });
+}
+
+/** Share the existing Credentials inventory. A failed refresh is not current authority. */
+export const credentialsKey = ['settings', 'access-tokens'] as const;
+
+export function useAccountCredentials(enabled: boolean) {
+  const client = useCoreClient();
+  const inventory = useQuery({
+    queryKey: credentialsKey,
+    queryFn: ({ signal }) => client.operations['credential.list']({}, { signal }),
+    enabled,
+    retry: false,
+  });
+  const current =
+    enabled && inventory.isSuccess && inventory.fetchStatus === 'idle' ? inventory.data : undefined;
+  return { current, inventory };
+}
+
+/** The only errors returned to the form are local messages, not server diagnostics. */
+function authFailure(operation: AccountMutationRequest['operation'], error: unknown) {
+  if (error instanceof ApiCallError && error.status === 429) {
+    return new Error('Too many attempts. Wait a little, then try again.');
+  }
+  if (error instanceof TypeError) {
+    return new Error(`Couldn't confirm the result. Check your connection and try again.`);
+  }
+  if (
+    operation === 'signIn' &&
+    error instanceof ApiCallError &&
+    [400, 401, 403, 422].includes(error.status)
+  ) {
+    return new Error("Couldn't sign in. Check your email and password and try again.");
+  }
+  return new Error('The account operation failed. Try again.');
+}
+
+/** Discard request fields before waiting, then replace account-scoped state before readmission. */
 export function useAccountMutation() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
 
   return useMutation({
     mutationFn: async (request: AccountMutationRequest) => {
+      const { email, name, password } = request;
+      request.email = '';
+      request.password = '';
+      request.name = '';
       try {
         if (request.operation === 'signIn') {
-          await client.auth.email.signIn({ email: request.email, password: request.password });
+          await client.auth.email.signIn({ email, password });
         } else if (request.operation === 'signUp') {
-          await client.auth.email.signUp({
-            email: request.email,
-            name: request.name,
-            password: request.password,
-          });
+          await client.auth.email.signUp({ email, name, password });
         } else {
           await client.auth.email.signOut();
         }
@@ -252,11 +315,7 @@ export function useAccountMutation() {
         if (request.operation === 'signUp' && isIncompleteBootstrapRefusal(error)) {
           throw new ServerBootstrapRequiredError();
         }
-        throw new Error('The account operation failed.');
-      } finally {
-        request.email = '';
-        request.password = '';
-        request.name = '';
+        throw authFailure(request.operation, error);
       }
     },
     onSuccess: (_data, variables) => {
@@ -296,7 +355,7 @@ export function useAccountMutation() {
       // The refetch below joins the admission read that replaces them.
       queryClient.setQueryData(['workspaces'], []);
       queryClient.removeQueries({ queryKey: ['workspaces', 'summaries'], exact: true });
-      queryClient.removeQueries({ queryKey: ['account', 'session-user'], exact: true });
+      queryClient.removeQueries({ queryKey: ['account', 'session-user'] });
       queryClient.removeQueries({ queryKey: ['thread-dashboard'] });
       queryClient.removeQueries({ queryKey: ['settings'] });
       queryClient.removeQueries({ queryKey: ['operations'] });

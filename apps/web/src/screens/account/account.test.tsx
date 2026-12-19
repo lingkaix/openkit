@@ -490,6 +490,7 @@ function makeClient(overrides: ClientOverrides = {}) {
     },
     core: { meta: forbidden.meta },
     operations: {
+      'caller.read': vi.fn().mockResolvedValue({ userId: 'local', credential: { kind: 'local' } }),
       'diagnostics.app': forbidden.diagnostics,
       'diagnostics.setup': forbidden.setup,
       'runtime.file-read': forbidden.runtimeConfig,
@@ -2215,7 +2216,7 @@ describe('selected-Workspace member management', () => {
     const createWorkspaceInvitation = vi.fn().mockReturnValue(invite.promise);
     const { client, methods } = makeSharingClient({ methods: { createWorkspaceInvitation } });
     useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
-    const { queryClient } = renderApp('/settings/account', client);
+    renderApp('/settings/account', client);
 
     await screen.findByText(/Workspace access:/i);
     const invitations = screen.getByRole('region', { name: 'Workspace invitations' });
@@ -2243,7 +2244,7 @@ describe('selected-Workspace member management', () => {
     ).not.toBeInTheDocument();
 
     invite.reject(failure);
-    expect(within(invitations).getByRole('alert')).toHaveTextContent(/couldn.t|failed/i);
+    expect(await within(invitations).findByRole('alert')).toHaveTextContent(/couldn.t|failed/i);
     expect(createWorkspaceInvitation).toHaveBeenCalledTimes(1);
     expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
   });
@@ -2817,7 +2818,7 @@ describe('selected-Workspace member management', () => {
       const createWorkspaceInvitation = vi.fn().mockRejectedValue(failure);
       const { client, methods } = makeSharingClient({ methods: { createWorkspaceInvitation } });
       useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
-      const { queryClient } = renderApp('/settings/account', client);
+      renderApp('/settings/account', client);
 
       await screen.findByText(/Workspace access:/i);
       const invitations = screen.getByRole('region', { name: 'Workspace invitations' });

@@ -5,7 +5,7 @@ import type {
   OpenKitAccessTokenScope,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import {
@@ -24,6 +24,7 @@ import {
   Skeleton,
   TextField,
 } from '../../primitives';
+import { credentialsKey as QUERY_KEY, useAccountCredentials } from '../account/session';
 import {
   attentionClause,
   attentionSentence,
@@ -33,7 +34,6 @@ import {
   usePhoneLayout,
 } from './LongList';
 
-const QUERY_KEY = ['settings', 'access-tokens'] as const;
 const SCOPE_ITEMS = [
   { id: 'server-admin', label: 'server-admin' },
   { id: 'workspace', label: 'workspace' },
@@ -51,11 +51,8 @@ export function AccessTokensScreen() {
     new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
   );
   const [issuedSecret, setIssuedSecret] = useState<string | null>(null);
-  const listed = useQuery({
-    queryKey: QUERY_KEY,
-    queryFn: () => client.operations['credential.list']({}),
-    retry: false,
-  });
+  const { current, inventory: listed } = useAccountCredentials(true);
+  const rows = current?.items.filter((item) => item.kind !== 'auth-session') ?? [];
   const issue = useMutation({
     mutationFn: () =>
       client.operations['token.create']({
@@ -145,7 +142,7 @@ export function AccessTokensScreen() {
         )
       ) : null}
 
-      {listed.data?.canManageServerCredentials ? (
+      {current?.canManageServerCredentials ? (
         <Card className="flex flex-col gap-3">
           <h2 className="text-sm font-bold text-fg-strong">Issue token</h2>
           <TextField
@@ -187,7 +184,7 @@ export function AccessTokensScreen() {
         <EmptyState
           icon="key"
           title="Access denied"
-          hint="Access-token administration requires derived server-admin authority on the signed-in session."
+          hint="Your credentials couldn't be read. Check the current account and retry."
           action={
             <Button variant="secondary" onPress={() => void listed.refetch()}>
               Retry
@@ -196,7 +193,7 @@ export function AccessTokensScreen() {
         />
       ) : listed.isError ? (
         <InlineAlert message="Couldn't load access tokens." onRetry={() => void listed.refetch()} />
-      ) : listed.data?.items.length === 0 ? (
+      ) : rows.length === 0 ? (
         <EmptyState
           icon="key"
           title="No access tokens"
@@ -205,7 +202,7 @@ export function AccessTokensScreen() {
       ) : (
         <LongList
           summary={(filter) => {
-            const lines = (listed.data?.items ?? [])
+            const lines = rows
               .filter(
                 (item) =>
                   isAttention(credentialStatus(item)) &&
@@ -231,7 +228,7 @@ export function AccessTokensScreen() {
             );
           }}
           records={(filter) =>
-            (listed.data?.items ?? [])
+            rows
               .filter((item) =>
                 matchesLoadedRow(filter, {
                   outcome: credentialStatus(item),
@@ -245,7 +242,7 @@ export function AccessTokensScreen() {
                     key={`${item.kind}:${item.id}`}
                     item={item.record}
                     busy={revoke.isPending || rotate.isPending}
-                    canRotate={listed.data?.canManageServerCredentials === true}
+                    canRotate={current?.canManageServerCredentials === true}
                     onRevoke={() => revoke.mutate(item)}
                     onRotate={() => rotate.mutate(item.id)}
                   />
@@ -262,6 +259,9 @@ export function AccessTokensScreen() {
                 ) : (
                   <ListRow key={`${item.kind}:${item.id}`}>
                     <div className="min-w-0 flex-1">
+                      <p className="text-sm font-bold text-fg-strong">
+                        {item.kind === 'discord-pairing' ? 'Discord pairing' : 'Worker run'}
+                      </p>
                       <p className="truncate text-xs text-fg-muted">
                         {item.id} · {credentialStatus(item)}
                       </p>

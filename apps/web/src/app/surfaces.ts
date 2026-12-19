@@ -45,6 +45,7 @@ export interface Surface {
   wp: string;
   /** Workspace kinds that must not see this destination; omitted means every kind. */
   excludeWorkspaceKinds?: readonly string[];
+  accountSection?: 'access-tokens' | 'my-admin-access' | 'vault' | 'vault-admin';
 }
 
 export const SURFACES: Surface[] = [
@@ -255,6 +256,7 @@ export const SURFACES: Surface[] = [
   },
   {
     id: 'my-admin-access',
+    accountSection: 'my-admin-access',
     title: 'My admin access',
     path: '/settings/admin-access',
     tier: 'A',
@@ -315,6 +317,7 @@ export const SURFACES: Surface[] = [
   },
   {
     id: 'vault',
+    accountSection: 'vault',
     title: 'Vault',
     path: '/workspace/vault',
     tier: 'A',
@@ -365,6 +368,7 @@ export const SURFACES: Surface[] = [
   },
   {
     id: 'access-tokens',
+    accountSection: 'access-tokens',
     title: 'Credentials',
     path: '/settings/access-tokens',
     tier: 'A',
@@ -397,6 +401,7 @@ export const SURFACES: Surface[] = [
   },
   {
     id: 'vault-admin',
+    accountSection: 'vault-admin',
     title: 'Vault backend',
     path: '/settings/vault-admin',
     tier: 'A',

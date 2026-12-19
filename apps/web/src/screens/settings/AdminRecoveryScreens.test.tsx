@@ -28,11 +28,21 @@ const DISABLED = {
   token: POISON,
 };
 
-/** Only the session probe and the three scoped operations are available. */
+/** The authorized Workspace selector and the three scoped operations share one session. */
 function makeClient(): CoreClient {
   return {
     operations: {
       'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
+      'workspace.list': vi.fn().mockResolvedValue({
+        items: [
+          {
+            workspace: { id: RECOVERY.recovery.workspaceId, name: 'Research', kind: 'general' },
+            accessCause: 'administrator',
+            membershipStatus: null,
+            registryRevision: 7,
+          },
+        ],
+      }),
       'workspace.access-recovery-read': vi.fn().mockResolvedValue(RECOVERY),
       'workspace.access-recover': vi.fn().mockResolvedValue({
         recovery: {
@@ -60,13 +70,25 @@ function renderScreen(client: CoreClient, id = 'workspace-access-recovery') {
 }
 
 /** Load a deliberately named fixture through the visible form. */
+async function chooseWorkspace() {
+  await userEvent.click(await screen.findByRole('button', { name: /Workspace/ }));
+  await userEvent.click(await screen.findByRole('option', { name: 'Research' }));
+}
+
 async function loadRecovery() {
-  await userEvent.type(
-    await screen.findByLabelText('Workspace ID'),
-    '  ws_00000000-0000-7981-ab18-24cc470147b4  '
-  );
+  await chooseWorkspace();
   await userEvent.click(screen.getByRole('button', { name: 'Load recovery state' }));
-  await screen.findByText('usr_00000000-0000-7011-88df-c2b1e8466b6f');
+  await screen.findByText('Recovery state');
+}
+
+async function confirmMembership() {
+  await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm membership' }));
+}
+
+async function waitForTarget(id: string) {
+  if (id === 'disable-user' || id === 'user.disable') await screen.findByLabelText('User ID');
+  else await screen.findByRole('button', { name: /Workspace/ });
 }
 
 /** Confirm one fixture user explicitly; production identities never enter these tests. */
@@ -108,7 +130,7 @@ describe('Web admin recovery and user disable', () => {
     });
     for (const value of ['No active membership', '7'])
       expect(screen.getByText(value)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+    await confirmMembership();
     await screen.findByText('active');
     expect(client.operations['workspace.access-recover']).toHaveBeenCalledExactlyOnceWith({
       workspaceId: 'ws_00000000-0000-7981-ab18-24cc470147b4',
@@ -137,10 +159,7 @@ describe('Web admin recovery and user disable', () => {
     const authorityKey = ['settings', 'workspace-access-recovery', 'admin-access'];
     try {
       await loadRecovery();
-      await userEvent.type(
-        screen.getByLabelText('Confirm workspace ID'),
-        RECOVERY.recovery.workspaceId
-      );
+      await userEvent.type(screen.getByLabelText('Confirm Workspace name'), 'Research');
       const member = screen.getByRole('button', { name: 'Add myself as member' });
       const transfer = screen.getByRole('button', { name: 'Transfer ownership to myself' });
       expect(member).toBeEnabled();
@@ -218,7 +237,7 @@ describe('Web admin recovery and user disable', () => {
       expect(container.querySelector('input')).toBeNull();
       expect(container.innerHTML).not.toContain(POISON);
       await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
-      await screen.findByLabelText(id === 'disable-user' ? 'User ID' : 'Workspace ID');
+      await waitForTarget(id);
       expect(client.operations['credential.list']).toHaveBeenCalledTimes(2);
       expect(client.operations['workspace.access-recover']).not.toHaveBeenCalled();
       expect(client.operations['user.disable']).not.toHaveBeenCalled();
@@ -263,12 +282,9 @@ describe('Web admin recovery and user disable', () => {
       if (method === 'user.disable') await confirmDisable();
       else if (method === 'workspace.access-recover') {
         await loadRecovery();
-        await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+        await confirmMembership();
       } else {
-        await userEvent.type(
-          await screen.findByLabelText('Workspace ID'),
-          'ws_00000000-0000-7981-ab18-24cc470147b4'
-        );
+        await chooseWorkspace();
         await userEvent.click(screen.getByRole('button', { name: 'Load recovery state' }));
       }
       await screen.findByText('Access denied');
@@ -277,7 +293,7 @@ describe('Web admin recovery and user disable', () => {
         screen.queryByText('usr_00000000-0000-7011-88df-c2b1e8466b6f')
       ).not.toBeInTheDocument();
       await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
-      await screen.findByLabelText(method === 'user.disable' ? 'User ID' : 'Workspace ID');
+      await waitForTarget(method);
       expect(client.operations[method]).toHaveBeenCalledTimes(1);
     }
   );
@@ -294,7 +310,7 @@ describe('Web admin recovery and user disable', () => {
       if (method === 'user.disable') await confirmDisable();
       else {
         await loadRecovery();
-        await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+        await confirmMembership();
       }
       await screen.findByRole('alert');
       expect(container.innerHTML).not.toContain(POISON);
@@ -314,7 +330,7 @@ describe('Web admin recovery and user disable', () => {
     );
     renderScreen(client);
     await loadRecovery();
-    await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+    await confirmMembership();
     await screen.findByRole('alert');
     expect(screen.getByRole('button', { name: 'Add myself as member' })).toBeDisabled();
     const firstRequest = vi.mocked(client.operations['workspace.access-recover']).mock.calls[0][0];
@@ -325,7 +341,7 @@ describe('Web admin recovery and user disable', () => {
     });
     await userEvent.click(screen.getByRole('button', { name: 'Load recovery state' }));
     await screen.findByText('9');
-    await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+    await confirmMembership();
     await screen.findByText('active');
     const secondRequest = vi.mocked(client.operations['workspace.access-recover']).mock.calls[1][0];
     expect(secondRequest.expectedRegistryRevision).toBe(9);
@@ -341,7 +357,7 @@ describe('Web admin recovery and user disable', () => {
       await screen.findByRole('alert');
       expect(container.innerHTML).not.toContain(POISON);
       await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-      await screen.findByLabelText(id === 'disable-user' ? 'User ID' : 'Workspace ID');
+      await waitForTarget(id);
       expect(client.operations['user.disable']).not.toHaveBeenCalled();
       expect(client.operations['workspace.access-recover']).not.toHaveBeenCalled();
     }
@@ -365,12 +381,9 @@ describe('Web admin recovery and user disable', () => {
       if (method === 'user.disable') await confirmDisable();
       else if (method === 'workspace.access-recover') {
         await loadRecovery();
-        await userEvent.click(screen.getByRole('button', { name: 'Add myself as member' }));
+        await confirmMembership();
       } else {
-        await userEvent.type(
-          await screen.findByLabelText('Workspace ID'),
-          'ws_00000000-0000-7981-ab18-24cc470147b4'
-        );
+        await chooseWorkspace();
         await userEvent.click(screen.getByRole('button', { name: 'Load recovery state' }));
       }
       await screen.findByRole('status');

@@ -757,6 +757,7 @@ function makeClient(
     },
     repositories: {},
     operations: {
+      'caller.read': vi.fn().mockResolvedValue({ userId: 'local', credential: { kind: 'local' } }),
       'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
       'runtime.file-list': vi.fn().mockResolvedValue({
         files: [
@@ -2210,7 +2211,13 @@ describe('Gateway (board 20)', () => {
     });
     expect(isSurfaceLive(surface!)).toBe(true);
 
-    const client = makeClient();
+    const client = makeClient({
+      operations: {
+        'credential.list': vi
+          .fn()
+          .mockResolvedValue({ items: [], canManageServerCredentials: true }),
+      },
+    });
     renderApp('/settings/ai-interface', client);
 
     expect(

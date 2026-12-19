@@ -1,6 +1,7 @@
 import { ApiCallError, type CoreClient, parseWorkspaceSharingError } from '@openkit/core-client';
 import { useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCoreClient } from '../../app/core-client';
+import { useRef } from 'react';
+import { useConnection, useCoreClient } from '../../app/core-client';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
@@ -11,7 +12,12 @@ import {
   watchWorkspaceLeave,
   workspaceQueryFilter,
 } from './leave-scope';
-import { accountAdmissionKey, myInvitationDecisionMutationKey, myInvitationsKey } from './session';
+import {
+  accountAdmissionKey,
+  myInvitationDecisionMutationKey,
+  myInvitationsKey,
+  useAccountAdmission,
+} from './session';
 
 /** One authorized Workspace summary returned by the protected account read. */
 export type AccountWorkspaceSummary = Awaited<
@@ -70,14 +76,6 @@ export interface WorkspaceSharingFailure {
   resource?: 'workspace' | 'membership' | 'invitation' | 'workspace_recovery';
 }
 
-/** Mutable live invitation input whose email is scrubbed before settlement. */
-export interface CreateInvitationVariables {
-  /** Exact selected Workspace identity. */
-  workspaceId: string;
-  /** Exact live email input; cleared in place before TanStack retains settlement. */
-  inviteeEmail: string;
-}
-
 /** Exact current member removal command. */
 export interface RemoveMemberVariables {
   workspaceId: string;
@@ -132,6 +130,11 @@ function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
       message: 'A backup is in progress. Retry this action shortly after the freeze clears.',
     };
   }
+  if (refusal)
+    return {
+      code: 'workspace_blocked',
+      message: 'Workspace sharing operation failed. Check the Workspace before trying again.',
+    };
   const parsed = parseWorkspaceSharingError(error);
   if (parsed) {
     if (parsed.code === 'invitation_not_pending') {
@@ -168,7 +171,23 @@ function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
   if (error instanceof ApiCallError && error.code === 'recovery_required') {
     return { code: error.code, message: 'Recovery required.' };
   }
-  return { code: 'unknown', message: 'Workspace sharing operation failed.' };
+  if (error instanceof ApiCallError && (error.status === 401 || error.status === 403)) {
+    return error.status === 401
+      ? { code: 'unauthenticated', message: 'Please sign in again.' }
+      : { code: 'forbidden', message: 'Workspace access denied.' };
+  }
+  return {
+    code: 'unknown',
+    message: "We couldn't confirm the change. Check the current records before trying again.",
+  };
+}
+
+function needsAccessCheck(error: WorkspaceSharingFailure) {
+  return (
+    error.code === 'workspace_access_denied' ||
+    error.code === 'unauthenticated' ||
+    error.code === 'forbidden'
+  );
 }
 
 /** Replaces one exact invitation row while preserving collection order and siblings. */
@@ -187,12 +206,8 @@ function replaceInvitation(
 
 /** Resolves the exact selected authorized Workspace without scanning another collection. */
 function useSelectedAccountWorkspace() {
-  const queryClient = useQueryClient();
   const selectedWorkspaceId = useCurrentWorkspaceId();
-  const admission =
-    queryClient.getQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
-      accountAdmissionKey
-    );
+  const { data: admission } = useAccountAdmission({ enabled: false });
 
   return {
     selectedWorkspace:
@@ -207,44 +222,65 @@ export function useWorkspaceMemberManagement() {
   const queryClient = useQueryClient();
   const { selectedWorkspace, selectedWorkspaceId } = useSelectedAccountWorkspace();
 
-  const createInvitation = useMutation<
-    InvitationMutationResponse,
-    WorkspaceSharingFailure,
-    CreateInvitationVariables
-  >({
-    retry: false,
-    mutationFn: async (variables: CreateInvitationVariables) => {
-      try {
-        return await client.operations['workspace.invitation-create']({
-          workspaceId: variables.workspaceId,
-          inviteeEmail: variables.inviteeEmail,
-        });
-      } catch (error) {
-        throw safeSharingFailure(error);
-      } finally {
-        variables.inviteeEmail = '';
-      }
-    },
-    onSuccess: ({ invitation }, variables) => {
-      queryClient.setQueryData<
-        Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>
-      >(memberManagementKeys.invitations(variables.workspaceId), (current) => ({
-        items: current
-          ? current.items.some((item) => item.invitationId === invitation.invitationId)
-            ? current.items.map((item) =>
-                item.invitationId === invitation.invitationId ? invitation : item
-              )
-            : [invitation, ...current.items]
-          : [invitation],
-      }));
-    },
-  });
+  const connection = useConnection();
+  const effectiveWorkspace = selectedWorkspace;
+  const canManage =
+    (effectiveWorkspace?.membershipStatus === 'active' ||
+      effectiveWorkspace?.accessCause === 'administrator') &&
+    effectiveWorkspace.workspace.kind !== 'personal';
+
+  function refreshAccess(error: WorkspaceSharingFailure) {
+    if (needsAccessCheck(error)) {
+      void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+    }
+  }
+
+  // Only the Workspace enters the mutation cache. Consume the address once, before awaiting Core.
+  const address = useRef('');
+  const createInvitation = useMutation<InvitationMutationResponse, WorkspaceSharingFailure, string>(
+    {
+      mutationKey: ['account', 'createInvitation', selectedWorkspaceId],
+      retry: false,
+      networkMode: 'always',
+      mutationFn: async (workspaceId) => {
+        const request = { workspaceId, inviteeEmail: address.current };
+        address.current = '';
+        try {
+          return await client.operations['workspace.invitation-create'](request);
+        } catch (error) {
+          throw safeSharingFailure(error);
+        }
+      },
+      onError: async (error, workspaceId) => {
+        refreshAccess(error);
+        if (error.code === 'unknown') {
+          await queryClient.invalidateQueries({
+            queryKey: memberManagementKeys.invitations(workspaceId),
+          });
+        }
+      },
+      onSuccess: ({ invitation }, workspaceId) => {
+        queryClient.setQueryData<
+          Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>
+        >(memberManagementKeys.invitations(workspaceId), (current) => ({
+          items: current
+            ? current.items.some((item) => item.invitationId === invitation.invitationId)
+              ? current.items.map((item) =>
+                  item.invitationId === invitation.invitationId ? invitation : item
+                )
+              : [invitation, ...current.items]
+            : [invitation],
+        }));
+      },
+    }
+  );
 
   const revokeInvitation = useMutation<
     InvitationMutationResponse,
     WorkspaceSharingFailure,
     RevokeInvitationVariables
   >({
+    mutationKey: ['account', 'revokeInvitation', selectedWorkspaceId],
     retry: false,
     mutationFn: async (variables: RevokeInvitationVariables) => {
       try {
@@ -271,6 +307,11 @@ export function useWorkspaceMemberManagement() {
       );
     },
     onError: (error, variables) => {
+      refreshAccess(error);
+      if (error.code === 'unknown')
+        void queryClient.invalidateQueries({
+          queryKey: memberManagementKeys.invitations(variables.workspaceId),
+        });
       if (error.resource !== 'invitation' || !error.current) return;
       const invitation = error.current as AccountWorkspaceInvitation;
       queryClient.setQueryData<
@@ -292,6 +333,7 @@ export function useWorkspaceMemberManagement() {
     WorkspaceSharingFailure,
     RemoveMemberVariables
   >({
+    mutationKey: ['account', 'removeMember', selectedWorkspaceId],
     retry: false,
     mutationFn: async (variables: RemoveMemberVariables) => {
       try {
@@ -318,6 +360,11 @@ export function useWorkspaceMemberManagement() {
       );
     },
     onError: (error, variables) => {
+      refreshAccess(error);
+      if (error.code === 'unknown')
+        void queryClient.invalidateQueries({
+          queryKey: memberManagementKeys.members(variables.workspaceId),
+        });
       if (error.resource !== 'membership' || !error.current) return;
       const member = error.current as AccountWorkspaceMember;
       queryClient.setQueryData<
@@ -332,11 +379,37 @@ export function useWorkspaceMemberManagement() {
     },
   });
 
+  // The registry write changes ownership, not the membership revisions.
+  function settleOwnership(workspace: AccountWorkspaceSummary) {
+    const id = workspace.workspace.id;
+    queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
+      accountAdmissionKey,
+      (current) =>
+        current && {
+          items: current.items.map((item) => (item.workspace.id === id ? workspace : item)),
+        }
+    );
+    queryClient.setQueryData<
+      Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>
+    >(
+      memberManagementKeys.members(id),
+      (current) =>
+        current && {
+          items: current.items.map((item) =>
+            item.status === 'active'
+              ? { ...item, isOwner: item.userId === workspace.ownerUserId }
+              : item
+          ),
+        }
+    );
+  }
+
   const transferOwnership = useMutation<
     OwnershipMutationResponse,
     WorkspaceSharingFailure,
     TransferOwnershipVariables
   >({
+    mutationKey: ['account', 'transferOwnership', selectedWorkspaceId],
     retry: false,
     mutationFn: async (variables: TransferOwnershipVariables) => {
       try {
@@ -349,47 +422,16 @@ export function useWorkspaceMemberManagement() {
         throw safeSharingFailure(error);
       }
     },
-    onSuccess: ({ workspace }) => {
-      queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
-        accountAdmissionKey,
-        (current) =>
-          current
-            ? {
-                items: current.items.map((item) =>
-                  item.workspace.id === workspace.workspace.id ? workspace : item
-                ),
-              }
-            : current
-      );
-    },
+    onSuccess: ({ workspace }) => settleOwnership(workspace),
     onError: (error) => {
-      if (error.resource !== 'workspace' || !error.current) return;
-      const workspace = error.current as AccountWorkspaceSummary;
-      queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
-        accountAdmissionKey,
-        (current) =>
-          current
-            ? {
-                items: current.items.map((item) =>
-                  item.workspace.id === workspace.workspace.id ? workspace : item
-                ),
-              }
-            : current
-      );
+      refreshAccess(error);
+      if (error.code === 'unknown')
+        void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+      if (error.resource === 'workspace' && error.current)
+        settleOwnership(error.current as AccountWorkspaceSummary);
     },
   });
 
-  const transferCurrent =
-    transferOwnership.data?.workspace ??
-    (transferOwnership.error?.resource === 'workspace'
-      ? (transferOwnership.error.current as AccountWorkspaceSummary | undefined)
-      : undefined);
-  const effectiveWorkspace =
-    transferCurrent?.workspace.id === selectedWorkspaceId ? transferCurrent : selectedWorkspace;
-  const canManage =
-    (effectiveWorkspace?.membershipStatus === 'active' ||
-      effectiveWorkspace?.accessCause === 'administrator') &&
-    effectiveWorkspace.workspace.kind !== 'personal';
   const members = useQuery({
     queryKey: memberManagementKeys.members(selectedWorkspaceId ?? ''),
     queryFn: () =>
@@ -411,6 +453,19 @@ export function useWorkspaceMemberManagement() {
 
   return {
     createInvitation,
+    sendInvitation(inviteeEmail: string, onSuccess: () => void) {
+      if (
+        !canManage ||
+        !selectedWorkspaceId ||
+        connection.failed ||
+        createInvitation.isPending ||
+        address.current
+      )
+        return;
+      address.current = inviteeEmail;
+      createInvitation.mutate(selectedWorkspaceId, { onSuccess });
+    },
+    writesPaused: connection.failed,
     effectiveWorkspace,
     invitations,
     canManage,
@@ -477,12 +532,14 @@ export function useMyWorkspaceInvitations() {
         );
         return;
       }
+      if (needsAccessCheck(error)) {
+        void queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });
+      }
       if (
-        error.code === 'workspace_access_denied' ||
-        error.code === 'idempotency_key_conflict' ||
-        error.code === 'recovery_required'
+        needsAccessCheck(error) ||
+        ['idempotency_key_conflict', 'recovery_required', 'unknown'].includes(error.code)
       ) {
-        void queryClient.refetchQueries({ exact: true, queryKey: myInvitationsKey });
+        void queryClient.invalidateQueries({ exact: true, queryKey: myInvitationsKey });
       }
     },
   });

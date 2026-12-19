@@ -10,6 +10,7 @@ import {
   type MenuSection,
   NavRow,
 } from '../primitives';
+import { useAccountCredentials, useAccountIdentity } from '../screens/account/session';
 import {
   type useConversationNavigation,
   useCurrentWorkspaceId,
@@ -59,7 +60,7 @@ function NavSection({
   pathname: string;
   go: (path: string) => void;
 }) {
-  const items = surfacesInGroup(group);
+  const items = surfacesInGroup(group).filter((surface) => !surface.accountSection);
   if (items.length === 0) return null;
   return (
     <div className="flex flex-col gap-0.5">
@@ -251,14 +252,9 @@ function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void
   );
 }
 
-/**
- * The account row (ia.md §1): avatar, "Account" and a menu with Profile and Appearance; the
- * gear opens Settings. Sign out sits on the Profile page.
- *
- * The web app has no read for the caller's name yet (`caller.read` is roadmap R044), and the
- * auth session route does not exist in local mode, so the row names the place, not the person.
- */
 function AccountRow({ go }: { go: (path: string) => void }) {
+  const identity = useAccountIdentity();
+  const name = (identity.isSuccess && !identity.isFetching && identity.data.name) || 'Account';
   return (
     <div className="flex min-w-0 items-center gap-1 border-t border-separator pt-2">
       <div className="min-w-0 flex-1">
@@ -267,9 +263,9 @@ function AccountRow({ go }: { go: (path: string) => void }) {
           trigger={
             <>
               <span aria-hidden className="contents">
-                <Avatar hue="you" initials="A" name="Account" size="sm" />
+                <Avatar hue="you" initials={Array.from(name)[0] ?? 'A'} name={name} size="sm" />
               </span>
-              <span className="min-w-0 flex-1 truncate text-left text-sm font-medium">Account</span>
+              <span className="min-w-0 flex-1 truncate text-left text-sm font-medium">{name}</span>
               <Icon name="chevron-down" size="sm" className="text-fg-muted" />
             </>
           }
@@ -317,6 +313,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
     summaries.data?.find((candidate) => candidate.workspace.id === workspaceId)?.workspace ?? null;
   const inSettings = pathname === '/workspace' || pathname.startsWith('/settings');
   // Needs you spans every member Workspace, so its badge counts the same Workspaces.
+  const { current: credentials } = useAccountCredentials(inSettings);
   const memberWorkspaces = useMemberWorkspaces();
   const needsYouCount = useHumanAttentionCount(
     inSettings ? [] : (memberWorkspaces ?? []).map((item) => item.id)
@@ -388,6 +385,17 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
               />
             ) : null}
             <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
+            {credentials?.canManageServerCredentials ? (
+              <>
+                <NavSection group="settings-server" heading="Server" pathname={pathname} go={go} />
+                <NavSection
+                  group="settings-admin"
+                  heading="Administration"
+                  pathname={pathname}
+                  go={go}
+                />
+              </>
+            ) : null}
           </>
         ) : (
           <>

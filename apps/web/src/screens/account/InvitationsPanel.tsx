@@ -1,16 +1,60 @@
-import { Button, Card, InlineAlert, StatusLight } from '../../primitives';
+import { useQueryClient } from '@tanstack/react-query';
+import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useConnection } from '../../app/core-client';
 import {
-  type AccountWorkspaceInvitation,
-  type MyInvitationDecisionVariables,
-  useMyWorkspaceInvitations,
-} from './data';
+  Button,
+  Card,
+  Dialog,
+  DialogFooter,
+  InlineAlert,
+  Modal,
+  StatusLight,
+} from '../../primitives';
+import { chatKeys } from '../chat/data';
+import { useWorkspaceStore } from '../workspace-store';
+import { useMyWorkspaceInvitations } from './data';
 import { useAccountAdmission } from './session';
 
 /** Account-level current-user invitation lifecycle across Workspaces. */
 export function InvitationsPanel() {
+  const caller = useWorkspaceStore((state) => state.selectionUserKey);
+  return <CallerInvitations key={caller} />;
+}
+
+/** A change of caller dismisses any pending confirmation and receipt. */
+function CallerInvitations() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const connection = useConnection();
   const admission = useAccountAdmission({ enabled: false });
   const myInvitations = useMyWorkspaceInvitations();
-  const authorizedWorkspaces = admission.data?.items ?? [];
+  const authorizedWorkspaces = admission.isSuccess ? admission.data.items : [];
+  const { decision, invitations } = myInvitations;
+  const busy =
+    connection.failed || decision.isPending || invitations.isFetching || admission.isFetching;
+  const accepted = decision.data?.invitation;
+  const [checkedId, setCheckedId] = useState<string>();
+  const joined =
+    accepted?.effectiveStatus === 'accepted' &&
+    checkedId === accepted.invitationId &&
+    authorizedWorkspaces.find(
+      (item) =>
+        item.workspace.id === accepted.workspaceId &&
+        item.membershipStatus === 'active' &&
+        item.workspace.name.trim() &&
+        authorizedWorkspaces.filter(
+          (other) => other.workspace.name.trim() === item.workspace.name.trim()
+        ).length === 1
+    );
+
+  async function refreshAccess() {
+    const [rows, workspaces] = await Promise.all([invitations.refetch(), admission.refetch()]);
+    if (rows.isSuccess && workspaces.isSuccess) {
+      await queryClient.refetchQueries({ queryKey: chatKeys.workspaces, exact: true });
+      setCheckedId(accepted?.invitationId);
+    }
+  }
 
   return (
     <section aria-label="My invitations">
@@ -22,6 +66,41 @@ export function InvitationsPanel() {
           </p>
         </div>
 
+        {connection.failed ? (
+          <p role="status">Showing saved invitations. Reconnect to make changes.</p>
+        ) : null}
+        {decision.isPending ? <p role="status">Saving your decision…</p> : null}
+        {decision.isSuccess ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <p role="status">
+              {accepted?.effectiveStatus === 'accepted'
+                ? 'Invitation accepted.'
+                : 'Invitation declined.'}
+            </p>
+            {accepted?.effectiveStatus === 'accepted' &&
+              (joined &&
+              !busy &&
+              invitations.isSuccess &&
+              invitations.data.items.some(
+                (row) =>
+                  row.invitationId === accepted.invitationId && row.effectiveStatus === 'accepted'
+              ) ? (
+                <Button
+                  variant="secondary"
+                  onPress={() => {
+                    useWorkspaceStore.getState().setCurrentWorkspaceId(joined.workspace.id);
+                    navigate('/new');
+                  }}
+                >
+                  Open {joined.workspace.name}
+                </Button>
+              ) : (
+                <Button variant="secondary" isDisabled={busy} onPress={() => void refreshAccess()}>
+                  Refresh access
+                </Button>
+              ))}
+          </div>
+        ) : null}
         {myInvitations.invitations.isPending ? (
           <div role="status" aria-live="polite" className="flex flex-col gap-2 py-3">
             <span className="sr-only">Loading My invitations.</span>
@@ -36,9 +115,15 @@ export function InvitationsPanel() {
             onRetry={() => void myInvitations.invitations.refetch()}
           />
         ) : null}
+        {myInvitations.decision.isError ? (
+          <InlineAlert message={myInvitations.decision.error.message} />
+        ) : null}
         {myInvitations.invitations.isSuccess ? (
           myInvitations.invitations.data.items.length > 0 ? (
-            <table aria-label="My invitation records" className="w-full divide-y divide-separator">
+            <table
+              aria-label="My invitation records"
+              className="w-full divide-y divide-separator wrap-anywhere"
+            >
               <tbody>
                 {myInvitations.invitations.data.items.map((invitation) => {
                   const authorizedName = authorizedWorkspaces.find(
@@ -47,7 +132,14 @@ export function InvitationsPanel() {
                   const workspaceName =
                     authorizedName && authorizedName.trim() !== '' ? authorizedName : null;
                   return (
-                    <tr key={invitation.invitationId} className="align-top">
+                    <tr
+                      key={JSON.stringify([
+                        invitation.invitationId,
+                        invitation.revision,
+                        workspaceName,
+                      ])}
+                      className="align-top"
+                    >
                       <td className="min-w-0 py-3 pr-3">
                         <p className="text-sm font-bold text-fg-strong">
                           {workspaceName ?? invitation.workspaceId}
@@ -62,7 +154,67 @@ export function InvitationsPanel() {
                             {invitation.effectiveStatus}
                           </StatusLight>
                           <span className="text-xs text-fg-muted">Full member access</span>
+                          <span className="text-xs text-fg-muted">
+                            Expires{' '}
+                            <time dateTime={invitation.expiresAt}>
+                              {new Date(invitation.expiresAt).toLocaleString()}
+                            </time>
+                          </span>
                         </div>
+                      </td>
+                      <td className="py-3">
+                        {invitation.effectiveStatus === 'pending' ? (
+                          <div className="flex flex-wrap justify-end gap-2">
+                            {(['accept', 'decline'] as const).map((operation) => {
+                              const accepting = operation === 'accept';
+                              return (
+                                <Modal
+                                  key={operation}
+                                  trigger={
+                                    <Button
+                                      size="sm"
+                                      variant={accepting ? 'secondary' : 'negative'}
+                                      fillStyle="outline"
+                                      isDisabled={busy}
+                                    >
+                                      {accepting ? 'Accept' : 'Decline'}
+                                    </Button>
+                                  }
+                                >
+                                  <Dialog
+                                    title={accepting ? 'Confirm acceptance' : 'Confirm decline'}
+                                  >
+                                    <p className="wrap-anywhere">
+                                      {accepting
+                                        ? `Join ${workspaceName ?? 'this Workspace'} as a full member?`
+                                        : `Decline this invitation to ${workspaceName ?? 'the Workspace'}? You will need another invitation to join.`}
+                                    </p>
+                                    <p>Expires {new Date(invitation.expiresAt).toLocaleString()}</p>
+                                    <DialogFooter>
+                                      <Button variant="secondary" slot="close">
+                                        Cancel
+                                      </Button>
+                                      <Button
+                                        variant={accepting ? 'accent' : 'negative'}
+                                        slot="close"
+                                        isDisabled={busy}
+                                        onPress={() =>
+                                          decision.mutate({
+                                            invitationId: invitation.invitationId,
+                                            expectedRevision: invitation.revision,
+                                            operation,
+                                          })
+                                        }
+                                      >
+                                        Confirm
+                                      </Button>
+                                    </DialogFooter>
+                                  </Dialog>
+                                </Modal>
+                              );
+                            })}
+                          </div>
+                        ) : null}
                       </td>
                     </tr>
                   );

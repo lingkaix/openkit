@@ -77,7 +77,7 @@ function NotFound() {
 export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   administration: <AdministrationScreen />,
   diagnostics: <DiagnosticsScreen />,
-  account: <AccountScreen />,
+  account: <AccountHome />,
   appearance: <AppearanceScreen />,
   configuration: <ConfigurationScreen />,
   'app-update': <AppUpdateScreen />,
@@ -132,6 +132,21 @@ function AliasedScreen({ to, children }: { to?: string; children: ReactNode }) {
 }
 
 /** A moved Settings address: replaced by its current one, keeping search and hash. */
+function AccountHome() {
+  const { key, state } = useLocation();
+  const section = SURFACES.find((surface) => surface.path === state?.movedFrom)?.accountSection;
+  return (
+    <AccountScreen
+      key={key}
+      initialSection={section}
+      accessTokens={SURFACE_ELEMENTS['access-tokens']}
+      adminAccess={SURFACE_ELEMENTS['my-admin-access']}
+      vault={SURFACE_ELEMENTS.vault}
+      vaultAdmin={SURFACE_ELEMENTS['vault-admin']}
+    />
+  );
+}
+
 function MovedTo({ to, from }: { to: string; from: string }) {
   const { search, hash } = useLocation();
   return <Navigate to={{ pathname: to, search, hash }} replace state={{ movedFrom: from }} />;
@@ -154,6 +169,7 @@ function elementFor(surface: Surface) {
   if (!content) {
     throw new Error(`No screen registered for surface "${surface.id}" (board ${surface.board}).`);
   }
+  if (surface.accountSection) return <MovedTo to="/settings/account" from={surface.path} />;
   if (surface.id === 'settings' || surface.id === 'ai-interface') {
     return <AliasedScreen>{content}</AliasedScreen>;
   }
@@ -196,7 +212,7 @@ export function AppRoutes() {
           <Route path="/tasks/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
           <Route path="/goals/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
           <Route path="/login" element={<Navigate to="/" replace />} />
-          <Route path="/settings" element={<Navigate to="/settings/account" replace />} />
+          <Route path="/settings" element={<MovedTo to="/settings/account" from="/settings" />} />
           <Route path="/settings/appearance/components" element={SURFACE_ELEMENTS.appearance} />
           <Route
             path="/settings/debug"

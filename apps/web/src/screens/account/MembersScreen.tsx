@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from 'react';
+import { useState } from 'react';
 import {
   Button,
   Card,
@@ -9,6 +9,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { useWorkspaceStore } from '../workspace-store';
 import {
   type AccountWorkspaceInvitation,
   type AccountWorkspaceMember,
@@ -105,24 +106,35 @@ function ConfirmAction({
 
 /** Selected-Workspace member management and ownership projection. */
 export function MembersScreen() {
-  const management = useWorkspaceMemberManagement();
   const selfLeave = useSelfLeave();
+  const management = useWorkspaceMemberManagement();
+  const caller = useWorkspaceStore((state) => state.selectionUserKey);
+  return (
+    <WorkspaceMembers
+      key={JSON.stringify([caller, selfLeave.selectedWorkspaceId])}
+      selfLeave={selfLeave}
+      management={management}
+    />
+  );
+}
+
+/** A draft and its mutation results belong to one caller in one Workspace. */
+function WorkspaceMembers({
+  selfLeave,
+  management,
+}: {
+  selfLeave: ReturnType<typeof useSelfLeave>;
+  management: ReturnType<typeof useWorkspaceMemberManagement>;
+}) {
+  const paused = management.writesPaused;
   const [inviteeEmail, setInviteeEmail] = useState('');
   const workspaceId = management.selectedWorkspaceId;
   const workspace = management.effectiveWorkspace;
   const selectedWorkspace = selfLeave.selectedWorkspace;
   const membershipRevision = selectedWorkspace?.membershipRevision ?? null;
 
-  /** Submits one exact live email and scrubs the field after either settlement. */
-  function createInvitation(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!workspaceId) return;
-    management.createInvitation.mutate(
-      { inviteeEmail, workspaceId },
-      { onSettled: () => setInviteeEmail('') }
-    );
-  }
-
+  const leaveError =
+    selfLeave.leave.variables?.workspaceId === workspaceId ? selfLeave.leave.error : null;
   const transferSuccess = management.transferOwnership.data?.workspace;
   const transferConflict =
     management.transferOwnership.error?.resource === 'workspace'
@@ -130,28 +142,35 @@ export function MembersScreen() {
       : undefined;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex min-w-0 flex-col gap-6 wrap-anywhere">
+      {paused ? (
+        <p role="status">Showing saved Workspace access. Reconnect to make changes.</p>
+      ) : null}
       <section aria-label="Current Workspace access">
         <Card className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           {workspace ? (
             <>
               <div className="min-w-0">
                 <p className="text-sm font-bold text-fg-strong">{workspace.workspace.name}</p>
-                <p className="mt-1 text-xs text-fg-muted">{workspace.workspace.id}</p>
                 <p className="mt-2 text-sm text-fg-muted">
-                  Workspace access:{' '}
-                  {workspace.membershipStatus === 'active' ? 'Active member' : 'Administrator'}
-                  {workspace.isOwner ? ' · Owner' : ''}
+                  {workspace.membershipStatus === 'active'
+                    ? `Workspace access: Active member${workspace.isOwner ? ' · Owner' : ''}`
+                    : 'You have administrator access'}
                 </p>
+                {workspace.isOwner && management.canManage ? (
+                  <p className="mt-2 text-sm text-fg-muted">
+                    Transfer ownership before leaving this Workspace.
+                  </p>
+                ) : null}
               </div>
               {selfLeave.canLeave &&
               selectedWorkspace &&
               membershipRevision !== null &&
               selfLeave.selectedWorkspaceId ? (
                 <LeaveConfirmation
-                  key={selectedWorkspace.workspace.id}
-                  errorMessage={selfLeave.leave.error?.message}
-                  pending={selfLeave.leave.isPending}
+                  key={membershipRevision}
+                  errorMessage={leaveError?.message}
+                  pending={paused || selfLeave.leave.isPending}
                   workspaceName={selectedWorkspace.workspace.name}
                   onConfirm={() =>
                     selfLeave.leave.mutate({
@@ -167,7 +186,7 @@ export function MembersScreen() {
           )}
         </Card>
       </section>
-      {selfLeave.leave.isError ? <InlineAlert message={selfLeave.leave.error.message} /> : null}
+      {selfLeave.leave.error ? <InlineAlert message={selfLeave.leave.error.message} /> : null}
 
       {transferSuccess ? (
         <p
@@ -217,12 +236,15 @@ export function MembersScreen() {
                   >
                     <tbody>
                       {management.members.data.items.map((member: AccountWorkspaceMember) => {
-                        // Transfer returns the current registry owner without changing membership revisions.
-                        const isOwner = member.userId === workspace.ownerUserId;
+                        const isOwner = member.isOwner;
                         const activeNonOwner = member.status === 'active' && !isOwner;
                         return (
                           <tr
-                            key={JSON.stringify([workspaceId, member.userId])}
+                            key={JSON.stringify([
+                              member.userId,
+                              member.revision,
+                              workspace.registryRevision,
+                            ])}
                             className="align-top"
                           >
                             <td className="min-w-0 py-3 pr-3">
@@ -247,7 +269,7 @@ export function MembersScreen() {
                                   <ConfirmAction
                                     label="Remove member"
                                     message={`Remove ${member.userId} from this Workspace?`}
-                                    pending={management.removeMember.isPending}
+                                    pending={paused || management.removeMember.isPending}
                                     onConfirm={() =>
                                       management.removeMember.mutate({
                                         expectedRevision: member.revision,
@@ -259,7 +281,7 @@ export function MembersScreen() {
                                   <ConfirmAction
                                     label="Transfer ownership"
                                     message={`Transfer Workspace ownership to ${member.userId}?`}
-                                    pending={management.transferOwnership.isPending}
+                                    pending={paused || management.transferOwnership.isPending}
                                     onConfirm={() =>
                                       management.transferOwnership.mutate({
                                         expectedRegistryRevision: workspace.registryRevision,
@@ -289,19 +311,42 @@ export function MembersScreen() {
               <form
                 className="mt-3 flex flex-wrap items-end gap-2"
                 aria-label="Create Workspace invitation"
-                onSubmit={createInvitation}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (
+                    inviteeEmail &&
+                    management.invitations.isSuccess &&
+                    !management.invitations.isFetching
+                  ) {
+                    management.sendInvitation(inviteeEmail, () => setInviteeEmail(''));
+                  }
+                }}
               >
+                <p className="w-full text-sm text-fg-muted">
+                  If accepted, this invitation grants full membership in {workspace.workspace.name},
+                  including permission to manage members.
+                </p>
                 <TextField
                   label="Invitee email"
+                  autoComplete="off"
                   type="email"
                   value={inviteeEmail}
-                  onChange={setInviteeEmail}
+                  onChange={(value) => {
+                    if (!management.createInvitation.isIdle) management.createInvitation.reset();
+                    setInviteeEmail(value);
+                  }}
                   isDisabled={management.createInvitation.isPending}
                   isRequired
                 />
                 <Button
                   type="submit"
-                  isDisabled={management.createInvitation.isPending || !inviteeEmail}
+                  isDisabled={
+                    paused ||
+                    management.createInvitation.isPending ||
+                    !inviteeEmail ||
+                    !management.invitations.isSuccess ||
+                    management.invitations.isFetching
+                  }
                 >
                   Create invitation
                 </Button>
@@ -310,6 +355,9 @@ export function MembersScreen() {
                 <p role="status" aria-live="polite" className="mt-3 text-sm text-fg-muted">
                   Creating invitation…
                 </p>
+              ) : null}
+              {management.createInvitation.isSuccess ? (
+                <p role="status">Invitation created.</p>
               ) : null}
               {management.createInvitation.isError ? (
                 <div className="mt-3">
@@ -339,7 +387,7 @@ export function MembersScreen() {
                     <tbody>
                       {management.invitations.data.items.map(
                         (invitation: AccountWorkspaceInvitation) => (
-                          <tr key={invitation.invitationId}>
+                          <tr key={JSON.stringify([invitation.invitationId, invitation.revision])}>
                             <td className="min-w-0 py-3 pr-3">
                               <p className="text-sm font-bold text-fg-strong">
                                 {invitation.inviteeUserId}
@@ -353,6 +401,12 @@ export function MembersScreen() {
                                   {invitation.effectiveStatus}
                                 </StatusLight>
                                 <span className="text-xs text-fg-muted">Full member access</span>
+                                <span className="text-xs text-fg-muted">
+                                  Expires{' '}
+                                  <time dateTime={invitation.expiresAt}>
+                                    {new Date(invitation.expiresAt).toLocaleString()}
+                                  </time>
+                                </span>
                               </div>
                             </td>
                             {invitation.effectiveStatus === 'pending' ? (
@@ -360,7 +414,7 @@ export function MembersScreen() {
                                 <ConfirmAction
                                   label="Revoke invitation"
                                   message={`Revoke the invitation for ${invitation.inviteeUserId}?`}
-                                  pending={management.revokeInvitation.isPending}
+                                  pending={paused || management.revokeInvitation.isPending}
                                   onConfirm={() =>
                                     management.revokeInvitation.mutate({
                                       expectedRevision: invitation.revision,

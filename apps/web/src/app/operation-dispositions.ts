@@ -48,7 +48,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'automation.history', disposition: { kind: 'live', surface: 'automations' } },
   { key: 'automation.list', disposition: { kind: 'live', surface: 'automations' } },
   { key: 'automation.update', disposition: { kind: 'live', surface: 'automations' } },
-  { key: 'caller.read', disposition: { kind: 'roadmap', issue: 954 } },
+  { key: 'caller.read', disposition: { kind: 'live', surface: 'account' } },
   { key: 'catalog.light-app-export', disposition: { kind: 'live', surface: 'catalog' } },
   { key: 'catalog.light-app-history-import', disposition: { kind: 'live', surface: 'catalog' } },
   { key: 'catalog.light-app-import', disposition: { kind: 'live', surface: 'catalog' } },
