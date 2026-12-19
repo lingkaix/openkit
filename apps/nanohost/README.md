@@ -216,6 +216,10 @@ cargo fmt
 
 The package test command uses one Rust test thread. Parallel native fixture startup has exceeded the existing startup bound under load; direct Cargo invocations use the same serial setting.
 
+The ignored Linux test `epoch_runtime::epoch_coordinator::tests::nhc_imp_5o_private_member_resolver_mount_drives_real_dns` is **unqualified on the current revision**. It requires an authorized isolated host or container running as root with permission to create and join network and mount namespaces, bind-mount a read-only resolver, bring up private loopback and bind an unused UDP port 53 on `127.0.0.1`. The ordinary suite skips it even as root. A separate run must select the exact case with `--ignored --exact` and show it executed successfully.
+
+Line 36 of the persistent Worker environments plan in Git revision `17c878fed` reports a separate successful run after an AppArmor setup refusal. It names `host/linux-daemon-dns-real-mount-test-unconfined.log` in the temporary evidence bundle. That log is unavailable for verification here.
+
 Format checks must invoke the pinned toolchain from `apps/nanohost/mise.toml`, for example `rustfmt +1.100.0 --edition 2024 --check <files>` (or `cargo +1.100.0 fmt --check`), because the default `stable` toolchain on remote build hosts such as `a2` omits `rustfmt`.
 
 On Linux, the slow-pull test runs the NanoHost session loop against a native NanoCore H2 listener and the production dispatcher. Build the peer dependencies from the repository root with `pnpm --filter '@openkit/nanocore^...' run build`. The default test serves the manifest immediately. To hold it for 75 seconds against the default 60-second Host lease, run this command from `apps/nanohost`.
