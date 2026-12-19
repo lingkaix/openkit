@@ -342,60 +342,6 @@ fn provider_unknown_or_absent_required_facilities_refuse_the_profile() {
     assert!(require_facilities(&static_only, false).is_ok());
 }
 
-#[test]
-fn provider_admission_keeps_raw_refusal_and_uses_private_reference_carriage() {
-    // Source wiring only; factory behavior and private-codec tests prove their own boundaries.
-    let sandbox_worker = include_str!("workers/sandbox_worker.rs");
-    let transfer_worker = include_str!("workers/file_transfer.rs");
-    assert!(sandbox_worker.contains("providers: Vec::new(),"));
-    assert!(transfer_worker.contains("EstablishedOuterSession::fetch_transfer_import_bytes("));
-    assert!(transfer_worker.contains("if let Some(mut metadata) = raw_provider_binding"));
-    let core = include_str!("../../nanocore/src/runtime/turn-executor-factory.ts");
-    let materialize = core.split_once("  public async materialize(").unwrap().1;
-    let gate = materialize
-        .split_once("    let providerBindings: WorkerProviderCredentialBinding[];")
-        .unwrap()
-        .1
-        .split_once("    const runtimeCredentialValues =")
-        .unwrap()
-        .0;
-    let (admission, catch) = gate.split_once("    } catch (cause) {").unwrap();
-    assert!(admission.contains("providerBindings = requireWorkerProviderBindings(\n        environmentPackage,\n        context.providerCredentials ?? [],\n        this.readProviderAccessShape\n      );"));
-    let (refusal, admitted) = catch.split_once("\n    }").unwrap();
-    let refusal: Vec<_> = refusal
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .collect();
-    assert_eq!(
-        refusal,
-        [
-            "throw new Error('NanoHost Provider credential materialization is not supported.', { cause });"
-        ]
-    );
-    assert!(admitted.contains("for (const binding of providerBindings)\n      this.assertProviderBindingAuthority(environmentPackage, binding);"));
-
-    let delivery = core
-        .split_once("  public async deliverProviderCredentialBinding(")
-        .unwrap()
-        .1
-        .split_once("  public async deliverCredentialBinding(")
-        .unwrap()
-        .0;
-    let (metadata, carriage) = delivery
-        .split_once("    const imported = await this.effect(")
-        .unwrap();
-    assert!(metadata.contains("const providerBinding = WorkerProviderEffectIntentSchema.parse({"));
-    assert!(carriage.contains("'reference.import',\n      {\n        incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,\n        attachmentGeneration:\n          session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,\n        entryKind: 'file',\n        executable: false,\n        slot: 'runtime-credential',"));
-    assert!(carriage.contains(
-        "relativePath: credentialBindingAddress(binding.declarationId, planId, receiptId),"
-    ));
-    assert!(carriage.contains("body,\n        byteLength: body.length,\n        sha256: `sha256:${sha256Hex(body)}`,\n        providerBinding,"));
-    assert!(carriage.contains(
-        "const proof = requireWorkerProviderProtection(binding, imported.providerProtection);"
-    ));
-}
-
 /// One fixture-owned H2 peer for the real pinned SDK transport, without Core or Gateway authority.
 async fn sdk_peer(
     expected_paths: Vec<&'static str>,

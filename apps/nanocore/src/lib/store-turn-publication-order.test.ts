@@ -1144,51 +1144,78 @@ it('does not wait for progress queued behind its own durable predecessor under c
       createdAt: turn.startedAt, completedAt: turn.startedAt,
     });
     const p0 = status(turns[0], 8 * 1024 * 1024, 'Actual held progress');
-    const d1 = status(turns[1], 14 * 1024 * 1024, 'Unmarked durable status');
+    const d1 = status(turns[1], 4 * 1024 * 1024, 'Unmarked durable status');
     const p1 = status(turns[1], 1024, 'Actual later progress');
+    const d1b = status(turns[2], 16 * 1024 * 1024, 'Unmarked cross-Turn pressure status');
     const d2 = status(turns[2], 31 * 1024 * 1024, 'Unmarked large durable status');
     const originalPost = Worker.prototype.postMessage, originalEmit = Worker.prototype.emit;
-    let selected, release;
-    let entered;
-    const held = new Promise(resolve => { entered = resolve; });
+    // Three genuine lost ACKs: while a write reply is held the admission neither settles nor
+    // releases its byte reservation, and its same-Turn durable tail stays installed. The hold
+    // itself is the owned evidence that the admission charged and the worker wrote the input.
+    const wanted = new Map([[p0.id, 'p0'], [d1.id, 'd1'], [d1b.id, 'd1b']]);
+    const selected = new Map();
+    const releases = new Map();
+    const resolvers = new Map();
+    const holds = new Map();
+    for (const key of wanted.values()) holds.set(key, new Promise(resolve => resolvers.set(key, resolve)));
     Worker.prototype.postMessage = function (...args) {
       const request = args[0]?.command;
-      if (request?.operation === 'item' && (request.input.item ?? request.input.stagedItem).id === p0.id) selected = args[0].id;
+      if (request?.operation === 'item') {
+        const key = wanted.get((request.input.item ?? request.input.stagedItem).id);
+        if (key) selected.set(args[0].id, key);
+      }
       return Reflect.apply(originalPost, this, args);
     };
     Worker.prototype.emit = function (event, ...args) {
       const reply = args[0]?.reply;
-      if (event === 'message' && reply?.id === selected && reply?.operation === 'item' && reply.status === 'ok') {
-        release = () => Reflect.apply(originalEmit, this, [event, ...args]);
-        entered(); return true;
+      if (event === 'message' && reply?.operation === 'item' && reply.status === 'ok' && selected.has(reply?.id)) {
+        const key = selected.get(reply.id);
+        releases.set(key, () => Reflect.apply(originalEmit, this, [event, ...args]));
+        resolvers.get(key)();
+        return true;
       }
       return Reflect.apply(originalEmit, this, [event, ...args]);
     };
     const observe = promise => promise.then(value => ({ status: 'ok', value }),
       error => ({ status: 'error', code: error.code, commit: error.commit }));
+    const settled = (key, result) => { throw new Error(key + ' settled before ACK hold: ' + result.status + ':' + result.code); };
     const first = observe(store.createItem(p0, RETAINED_PROGRESS_PUBLICATION));
-    await Promise.race([held, first.then(result => { throw new Error('Progress settled before ACK hold: ' + result.status + ':' + result.code); })]);
-    // No await between these three authentic caller admissions: later large input is owned before D1 prepares.
+    await Promise.race([holds.get('p0'), first.then(result => settled('p0', result))]);
+    // The durable predecessor is small enough to stay inside every byte allowance, so no byte
+    // check can decide the later progress offer before the same-Turn guard runs. Its ACK hold
+    // engages only after the worker wrote it: at that point its charge and its same-Turn
+    // durable tail are owned facts, and it cannot settle before the assertion.
     const middle = observe(store.createItem(d1));
+    await Promise.race([holds.get('d1'), middle.then(result => settled('d1', result))]);
     const laterProgress = observe(store.createItem(p1, RETAINED_PROGRESS_PUBLICATION));
-    const large = observe(store.createItem(d2));
-    process.send({ phase: 'three-public-offers-after-real-progress-ACK' });
     // Later progress must refuse BEFORE it can become a byte-drain dependency of its predecessor.
-    const beforeRelease = await Promise.race([laterProgress, new Promise(resolve => setImmediate(() => resolve({ status: 'pending' })))]);
-    if (beforeRelease.status !== 'error' || beforeRelease.code !== 'busy' || beforeRelease.commit !== 'not-committed') throw new Error('Later progress was admitted behind an unsettled durable predecessor');
-    release();
-    const results = await Promise.all([first, middle, laterProgress, large]);
-    for (const [index, item] of [p0, d1].entries()) {
+    // The byte allowance passes it with room to spare, so the same-Turn durable guard is the
+    // only admission refuser left: a wrong admission settles ok through the worker, a correct
+    // refusal settles at once.
+    const progressRefusal = await laterProgress;
+    if (progressRefusal.status !== 'error' || progressRefusal.code !== 'busy' || progressRefusal.commit !== 'not-committed') throw new Error('Later progress was admitted behind an unsettled durable predecessor');
+    // The cross-Turn byte pressure is owned the same way: a second durable input in the large
+    // input's own Turn, small enough to reach the worker, held unsettled at its ACK. When its
+    // hold engages, the reserved bytes already exceed what the large input needs for refusal.
+    const pressure = observe(store.createItem(d1b));
+    await Promise.race([holds.get('d1b'), pressure.then(result => settled('d1b', result))]);
+    const large = observe(store.createItem(d2));
+    // The large durable input faces the held reservations together; a wrong admission settles
+    // or waits behind the held ACKs, and either outcome fails its assertion or the deadline.
+    const largeRefusal = await large;
+    if (largeRefusal.status !== 'error' || largeRefusal.code !== 'busy' || largeRefusal.commit !== 'not-committed') throw new Error('Original durable-vs-durable bounded refusal changed');
+    process.send({ phase: 'three-public-offers-after-real-progress-ACK' });
+    for (const key of ['p0', 'd1', 'd1b']) releases.get(key)();
+    const results = await Promise.all([first, middle, pressure, laterProgress, large]);
+    for (const [index, item] of [p0, d1, d1b].entries()) {
       if (results[index].status !== 'ok' || JSON.stringify(results[index].value) !== JSON.stringify(item)) throw new Error('Original progress/durable ACK or bytes changed');
     }
-    // These two durable copies contend with each other under the ORIGINAL64MiB bound; no new queue is authorized.
-    if (results[3].status !== 'error' || results[3].code !== 'busy' || results[3].commit !== 'not-committed') throw new Error('Original durable-vs-durable bounded refusal changed');
     const expected = turns.map(turn => store.getTurnById(turn.id).items);
-    if (JSON.stringify(expected) !== JSON.stringify([[p0], [d1], []])) throw new Error('Refused progress/durable input acquired retained authority');
+    if (JSON.stringify(expected) !== JSON.stringify([[p0], [d1], [d1b]])) throw new Error('Refused progress/durable input acquired retained authority');
     await shutdownControlStoreWorkerClient(); closeWorkspaceProductReadHandles(root);
     const cold = new FsStore({ dataRoot: root });
     if (JSON.stringify(turns.map(turn => cold.getTurnById(turn.id).items)) !== JSON.stringify(expected)) throw new Error('Cold retained tuple changed');
-    process.send({ phase: 'all-ACKed-and-cold-exact', count: 2 });
+    process.send({ phase: 'all-ACKed-and-cold-exact', count: 3 });
     await shutdownControlStoreWorkerClient();
     process.disconnect();
   `;
@@ -1211,7 +1238,7 @@ it('does not wait for progress queued behind its own durable predecessor under c
       'phase' in message &&
       message.phase === 'all-ACKed-and-cold-exact' &&
       'count' in message &&
-      message.count === 2
+      message.count === 3
     )
       finished = true;
   });
