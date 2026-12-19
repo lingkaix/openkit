@@ -33,7 +33,7 @@ Use this index under root `AGENTS.md` W-12 whenever repository code or documenta
 - **Do not copy**:
   - `apps/nanocore/src/worker-environments/worker-environment-app.test.ts` still has a pre-existing raw `INSERT INTO users` fixture setup; use the owner helper `createCanonicalUser` (via `createBetterAuth`) as new tests in the same file do (TA-6).
   - `apps/nanocore/src/worker-environments/README.md` retains unmounted `worker-environment.idle-stop` seam notes; do not add unmounted seams or speculative operation stubs (Q-2, DA-3).
-  - `docs/core/protocol.md` exceeds the 40 KB Core aspect limit (67.7 KB), retains ten legacy archive markers (including inside Command Idempotency), and embeds HTTP 202 and wire JSON keys in Core prose; keep Core prose conceptual and place wire details in `packages/app-api-schemas` (DM-4, WR-4, `docs/core/AGENTS.md`).
+  - `docs/core/protocol.md` retains ten legacy archive markers (including inside Command Idempotency) and embeds HTTP 202 and wire JSON keys in Core prose; keep Core prose conceptual and place wire details in `packages/app-api-schemas` (DM-4, WR-4, `docs/core/README.md` keep test).
 
 ## Web Surface
 
@@ -69,7 +69,7 @@ Use this index under root `AGENTS.md` W-12 whenever repository code or documenta
 - **Non-anchor aspect reference**: Until an anchor-conformant Core file lands, `docs/core/vault.md` (12.6 KB, zero legacy archive markers, matching accepted merge `aa871d501`) is the cleanest non-anchor reference for Core aspect document shape. It meets root `AGENTS.md` DM-1, DM-4, T-1, T-5, and T-6; `docs/roles/writer.md` WR-7, WR-10, and WR-12; `docs/core/README.md`; and `docs/core/AGENTS.md`, but it is not a Core anchor exemplar.
 - **Copy this** (for aspect shape only; every new or updated Core anchor must also add an anchor ID and enforcer reference):
   - Give every Core anchor an explicit anchor ID and an enforcer reference (root `AGENTS.md` section DM).
-  - State what the aspect owns and what it does not own in the opening paragraphs, and keep the document within 10–40 KB with zero legacy archive markers (`docs/core/AGENTS.md`).
+  - State what the aspect owns and what it does not own in the opening paragraphs, with zero legacy archive markers (`docs/core/AGENTS.md`).
   - Separate conceptual definitions, authority versus projection boundaries, lifecycle and failure semantics, prohibited surfaces, and concise RFC 2119 invariants (`MUST`, `MUST NOT`).
   - Keep wire formats, SQL tables, module ports, and test names in their structured contracts (`docs/core/retained-format-register.json`, `docs/core/module-map.json`, and contract tests) rather than duplicating them in Core prose (DM-4).
   - Keep active Core prose free of decision IDs, release staging labels, and open-question sections (P-12, WR-8, `docs/core/AGENTS.md`).

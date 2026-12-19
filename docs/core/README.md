@@ -13,21 +13,45 @@ The goal is to keep promoted concepts, aspect principles, contracts, lifecycle v
 
 ## Core Document Definition
 
-A core document owns one durable aspect of the OpenKit model.
+Core is part of the seed of OpenKit. The seed is the product vision, the engineering doctrine and the Core documents together. It holds the intent from which agents derive, build, repair, maintain, use and improve the product at any project size. Models, harnesses, languages, technology, use cases and markets change, so the form and the details of the grown product can change too, for example a routing strategy, a registration method or an implementation technique. The seed holds what stays true across those changes. The engineer supplies the first intent and the later corrections, ideas and direction; agents do the rest of the work and propose changes to the seed.
 
-Each aspect document should define:
+There are two truths. The seed and the applicable structured contracts state intent and obligation. Code and tests state current behavior. An implementation choice is free only where both the seed and the contracts leave it open. When code contradicts a seed statement, either the code is wrong or the seed changes on purpose, and only the engineer changes the vision or the doctrine. Code detail that the seed does not mention is growth, not drift.
 
-- the problem area and purpose of the aspect
-- the aspect-level principles that guide design decisions
-- the canonical terms owned by the aspect
-- what the aspect owns and what it does not own
-- boundaries, non-goals, and prohibited responsibility leaks
-- invariants that implementations and projections must preserve
-- relationships to other core aspects
-- which implementation details are only projections
-- stable relationships to sibling core aspects
+A Core document owns one durable aspect of OpenKit. It states the purpose of the aspect, its principles, the terms it owns, what it owns and what it does not own, its promises, and its relationships to the other aspects.
 
-Core documents are not implementation plans. They should not define full database schemas, endpoint inventories, UI component structure, native adapter payloads, launch commands, provider-specific config, or one-off migration steps unless the abstract model needs a stable term for them.
+### Keep Test
+
+Keep a statement in Core only when all three conditions are true. Judge each condition without code, because a derive task does not see code.
+
+1. A replacement implementation (another language, model, harness or deployment) must keep the statement, so that users, operators and agents keep the same rights, promises and recovery guarantees, or so that the system stays recognizably OpenKit.
+2. The product vision, the engineering doctrine and the rest of Core do not already entail the statement.
+3. Without the statement, a design or a review that does not see code has no independent target to correct against.
+
+State the promise, not the mechanism. State what the system must allow and what it must refuse. Example: "By default, account creation requires an administrator action or an invitation to register. Open self-registration requires an operator opt-in. An invitation to register neither requires nor grants Workspace membership." The workflow and the setting names can change; the promise stays.
+
+### Placement
+
+Choose the authority for each statement first. Then put the shortest route to that authority where the agent starts: a brief names the controlling clause and the deciding test, and a module README can point to the same owner.
+
+| # | Content | Authority | Rule |
+| --- | --- | --- | --- |
+| 1 | Seed content: concepts and terms, the object model that users see, cross-module rules for safety, permission, data, deletion and recovery, fact ownership, aspect principles, and other promises that pass the keep test | `docs/core/*.md` | Short statements; each checkable promise is an anchor |
+| 2 | Exact contract: wire format, schema, state machine, retained format | Its existing structured owner: the `docs/core/*.json` contracts, the schema packages (each routed by its consumers), and the retained reader obligations | Change an owner only together with its consumers and its inbound links |
+| 3 | A promise local to one module | One boundary contract or one contract test that names the ID of the promise it proves, linked from the module README or local `AGENTS.md` | A README, a local `AGENTS.md` or a decision record is never the only home of a promise; while no such test exists, the promise stays in Core |
+| 4 | Mechanism | Code and tests | Do not describe it in documents |
+| 5 | The reason for a choice, its alternatives and its history | `docs/decisions/`, found through the decision effects | Link it from the authority; it is never the authority |
+| 6 | Procedure | `docs/cookbooks/` for a general procedure; the private operations knowledge base for one deployment | |
+| 7 | Inputs that CI or scripts read (the owner map, ratchet baselines), pending Stories, append-only audits | Git, in their current homes, with one path-to-owner map | Core links to them |
+| 8 | Transient measurement, dispatch and work state, plans, status | The OpenKit deployment that coordinates the work, as Tasks, Threads and Artifacts | Not in the repository; Git history keeps earlier text |
+| 9 | A restatement of what another owner already states | None | Delete it; link the owner when a reader needs the route |
+
+### Self-Explanatory Statements
+
+A Core statement carries its meaning by itself. It relies only on the seed: the product vision, the engineering doctrine and the other Core documents. It never relies for its meaning on a lower layer: code, a file path or a line, a test, a module document, a decision record, an issue, a plan, history, or an internal rule or ruling ID. An ID or a link is a trace tag after a plain statement; it never carries the meaning. Each term has one definition, in its Core home, in plain words or as an established industry term. A rule whose reason is not obvious carries a one-line reason beside it. Write in the ASD-STE100 Simplified Technical English style: plain, direct, short, complete, exact and without ambiguity.
+
+### Anchors
+
+An anchor is a checkable promise in a Core document: a reviewer or a test can decide whether an implementation keeps it. Definitions, principles, boundaries and relationships are not anchors. Write each anchor as one list item that starts with the plain statement and ends with its trace tag, in the form `` (`A-IDN-3`; enforced by: review) ``. The anchor ID is `A-`, the aspect code from the required aspect set below, and a number; the number of a removed anchor is never used again. The enforcer names what decides the promise: a contract test or a check script by path and case name, a structured contract member ID, or `review` when only a reviewer decides it. An anchor whose enforcer is `review` is an open test gap.
 
 ## Document Layers
 
@@ -99,45 +123,45 @@ Descriptive text can explain intent, but stable protocol, model, ownership, and 
 
 ## Required Core Aspect Set
 
-The current required core aspect set contains 20 documents. Future merge or retirement work should first migrate canonical definitions, update cross-references, and update this inventory.
+The current required core aspect set contains 20 documents. The code in parentheses is the aspect code of anchor IDs. Future merge or retirement work should first migrate canonical definitions, update cross-references, and update this inventory.
 
 ### Doctrine
 
-- `doctrine.md` — cross-aspect doctrine, human final authority, execution accountability, durable product truth, governed projections, source-traceable learning, and explicit trust boundaries.
-- `core-concepts.md` — shared vocabulary and object boundaries.
-- `architecture.md` — stable system architecture and layer boundaries.
-- `fault-tolerance.md` — fault model, durable execution, correctness properties under failure, collection before loss, proportional recovery, and guarantee limits.
-- `contract-evolution.md` — stability classes, stabilization mechanisms, retained data continuity, the closed core and open extension of owned data shapes, breaking-change discipline, the post-launch operation semantic promise, conformance dimensions, and fixture expectations.
+- `doctrine.md` (`DOC`) — cross-aspect doctrine, human final authority, execution accountability, durable product truth, governed projections, source-traceable learning, and explicit trust boundaries.
+- `core-concepts.md` (`CON`) — shared vocabulary and object boundaries.
+- `architecture.md` (`ARC`) — stable system architecture and layer boundaries.
+- `fault-tolerance.md` (`FLT`) — fault model, durable execution, correctness properties under failure, collection before loss, proportional recovery, and guarantee limits.
+- `contract-evolution.md` (`EVO`) — stability classes, stabilization mechanisms, retained data continuity, the closed core and open extension of owned data shapes, breaking-change discipline, the post-launch operation semantic promise, conformance dimensions, and fixture expectations.
 
 ### Work
 
-- `work-model.md` — user-facing work model, Core workflow mechanisms, workflow modes and recipes, default setup, bounded steps, gates, human attention, deliverables, workflow evidence, Judgement Grounding, Judgement and Candidate Set, and improvement inputs.
-- `knowledge.md` — workspace knowledge, source references, proposals, review, and context injection.
-- `generative-apps.md` — Light Apps, Generative Kernel, Generative UI, agent-first understanding and operation, optional generative presentation over admitted commands, and the non-goal distinguishing agent-generated apps from low-code/no-code builders.
+- `work-model.md` (`WRK`) — user-facing work model, Core workflow mechanisms, workflow modes and recipes, default setup, bounded steps, gates, human attention, deliverables, workflow evidence, Judgement Grounding, Judgement and Candidate Set, and improvement inputs.
+- `knowledge.md` (`KNW`) — workspace knowledge, source references, proposals, review, and context injection.
+- `generative-apps.md` (`GEN`) — Light Apps, Generative Kernel, Generative UI, agent-first understanding and operation, optional generative presentation over admitted commands, and the non-goal distinguishing agent-generated apps from low-code/no-code builders.
 
 ### Execution
 
-- `runtime-model.md` — agent execution model.
-- `sandbox.md` — execution isolation, runtime environments, containment, and resource boundaries.
-- `agent-supply.md` — agent catalogs, Agent Manifests, profiles, readiness, capability summaries, and supply model.
+- `runtime-model.md` (`RUN`) — agent execution model.
+- `sandbox.md` (`SBX`) — execution isolation, runtime environments, containment, and resource boundaries.
+- `agent-supply.md` (`SUP`) — agent catalogs, Agent Manifests, profiles, readiness, capability summaries, and supply model.
 
 ### Authority
 
-- `identity.md` — users, workspace membership, auth sessions, tokens, invitations, automations, integrations, and stable actor references.
-- `policy.md` — Policy authority model: principals, statements, decisions, approval, administration, workspace and administrator eligibility, and disclosure authorization.
-- `security.md` — security charter, trust boundaries, threat model, findings, response classes and levels, advisory feeds, inventory, and accepted limits.
-- `mediation.md` — operation definition and invocation, `<operation>@<stage>` mediation points, Capability Mediation Boundary, `CapabilityCall`, gateway projection and routing, transformer/advice/gate ordering, invocation evidence, vault injection, capability-call usage production, logical-model routing, and the rate-limit and Budget boundary.
-- `vault.md` — secret vault references, grants, injection boundaries, and secret handling constraints.
+- `identity.md` (`IDN`) — users, workspace membership, auth sessions, tokens, invitations, automations, integrations, and stable actor references.
+- `policy.md` (`POL`) — Policy authority model: principals, statements, decisions, approval, administration, workspace and administrator eligibility, and disclosure authorization.
+- `security.md` (`SEC`) — security charter, trust boundaries, threat model, findings, response classes and levels, advisory feeds, inventory, and accepted limits.
+- `mediation.md` (`MED`) — operation definition and invocation, `<operation>@<stage>` mediation points, Capability Mediation Boundary, `CapabilityCall`, gateway projection and routing, transformer/advice/gate ordering, invocation evidence, vault injection, capability-call usage production, logical-model routing, and the rate-limit and Budget boundary.
+- `vault.md` (`VLT`) — secret vault references, grants, injection boundaries, and secret handling constraints.
 
 ### State And Evidence
 
-- `storage.md` — two explicit persistence layers: Layer 1 (System State And Work Data: scope-owned stores, control-record authority, immutable content, item log, retention and deletion classes, format markers, and portability) and Layer 2 (User Data And The Storage Service: locations and byte operations, backends, `contentRef` digest and locator references, leases under Policy grants, Knowledge package bytes, and external Git/object-storage boundaries).
-- `evidence.md` — what is recorded and with which authority across four record classes: Audit (`AuditEvent`), Usage and metering (`UsageRecord`, capability usage units, attribution, system-wide measurement, aggregation, and cost projection), Capture Coverage, and Telemetry.
+- `storage.md` (`STO`) — two explicit persistence layers: Layer 1 (System State And Work Data: scope-owned stores, control-record authority, immutable content, item log, retention and deletion classes, format markers, and portability) and Layer 2 (User Data And The Storage Service: locations and byte operations, backends, `contentRef` digest and locator references, leases under Policy grants, Knowledge package bytes, and external Git/object-storage boundaries).
+- `evidence.md` (`EVD`) — what is recorded and with which authority across four record classes: Audit (`AuditEvent`), Usage and metering (`UsageRecord`, capability usage units, attribution, system-wide measurement, aggregation, and cost projection), Capture Coverage, and Telemetry.
 
 ### Interfaces
 
-- `protocol.md` — core protocol semantics.
-- `communication.md` — commands, events, streaming, and transport bindings.
+- `protocol.md` (`PRT`) — core protocol semantics.
+- `communication.md` (`COM`) — commands, events, streaming, and transport bindings.
 
 ## Canonical Term Index
 

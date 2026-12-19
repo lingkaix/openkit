@@ -66,6 +66,8 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 | Model tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
 | All usages | The complete set of places that use a symbol, file, or record, found by impact analysis before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
 | Clean-room rebuild | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a clean-room rebuild samples it. | Documentation | legacy:docs/specs/20260719-verification_calibration.md |
+| Seed | The product vision, the engineering doctrine and the Core documents together: the intent from which agents derive, build, repair and grow the product. | Documentation | docs/core/README.md |
+| Keep test | The three conditions that a statement must meet to stay in Core. | Documentation | docs/core/README.md |
 | Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | Root AGENTS.md (P-13) |
 | Storage access lease | A Layer-2 access that ends at its required `expiresAt` or on revocation. The Host heartbeat `lease_ttl` is the same time-expiring sense. | Storage and Host liveness | docs/core/storage.md |
 | Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | tests/stories/README.md, docs/core/story-acceptance.json |

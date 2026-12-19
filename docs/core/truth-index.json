@@ -2781,6 +2781,14 @@
       "traces": "D-P7, D-P6"
     },
     {
+      "id": "WR-13",
+      "kind": "rule",
+      "source": "docs/roles/writer.md:32",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P7, D-P6, D-P12"
+    },
+    {
       "id": "WR-2",
       "kind": "rule",
       "source": "docs/roles/writer.md:21",
@@ -4465,6 +4473,24 @@
       "from": "WR-12",
       "to": "D-P7",
       "source": "docs/roles/writer.md:31"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WR-13",
+      "to": "D-P12",
+      "source": "docs/roles/writer.md:32"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WR-13",
+      "to": "D-P6",
+      "source": "docs/roles/writer.md:32"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WR-13",
+      "to": "D-P7",
+      "source": "docs/roles/writer.md:32"
     },
     {
       "kind": "rule-trace",

@@ -11,7 +11,7 @@ Tier: standard or higher; clear writing that keeps every meaning needs judgment.
 
 Inputs: AGENTS.md, the owning vocabulary (T-5: the owning Core document for a product term, `docs/glossary.md` for an engineering-process term), the owning documents and local guides of the paths you write, then the source material (discussion, decision records, current text) before you draft.
 
-Leading words: Single Source of Truth and normalization; the clean-room rebuild; Chesterton's Fence; Traceability; Design by Contract; Diataxis.
+Leading words: Single Source of Truth and normalization; the clean-room rebuild; Chesterton's Fence; Traceability; Design by Contract; Diataxis; ASD-STE100 Simplified Technical English.
 
 Root rules that this role applies most: T-1, T-3, T-5, T-6, H-2, R-3, P-12, P-13, T-7.
 
@@ -29,3 +29,4 @@ Root rules that this role applies most: T-1, T-3, T-5, T-6, H-2, R-3, P-12, P-13
 | WR-10 | A heading names what its section decides. | judgment | D-P2 |
 | WR-11 | When a concept grows too large, split by concept: the entry document keeps the definition, invariants, and boundary, and links the parts. Do not cut a document into chapter files. | judgment (FLAG: only if prose Core stays large) | D-P6, D-P2 |
 | WR-12 | For each Core concept, state: definition and exclusions; one durable authority and its projections; lifecycle (create, update, end, retry, recover); behavior on conflict, missing, stale, restart, and dependency failure; and observable acceptance. Write "not applicable" where a class does not apply. | judgment (FLAG: was DOC-017 for Core and Spec sets) | D-P7, D-P6 |
+| WR-13 | Write every document so that it carries its meaning by itself. A document depends for its meaning only on its own layer and the layers above it (H-1): a Core statement relies only on the product vision, the engineering doctrine and other Core documents, and never on code, a path or a line, a test, a module document, a decision record, an issue, a plan, history, or an internal rule or ruling ID. A document without authority (decision record, evidence, reference) may cite any layer, but states its point in its own words. An ID or a link is a trace tag after a plain statement and never carries the meaning. Define each term once at its owner, in plain words or an established industry term, and give a rule whose reason is not obvious its one-line reason beside it. | judgment | D-P7, D-P6, D-P12 |

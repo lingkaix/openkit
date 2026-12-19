@@ -4,7 +4,7 @@ Read `README.md` first. This file holds only the rules that apply under this pat
 
 ## Local Agent Rules
 
-- Keep one aspect per document, conceptual and implementation-neutral. Keep each aspect within 10 to 40 KB.
+- Keep one aspect per document, conceptual and implementation-neutral. No size limit applies; before you add a statement, apply the keep test and the placement table in `README.md`.
 - Before you edit a core document, find the aspect that owns the terms you change in the README term index.
 - Define each canonical concept in exactly one owner document. Other core documents may project that concept into their aspect, but they must not redefine it. Replace a duplicated concept definition with a cross-reference to the canonical owner and keep only the aspect-specific projection.
 - Keep or add an explicit owns / does-not-own boundary near the top of each aspect file when you make a substantial edit.
