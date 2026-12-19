@@ -1548,7 +1548,7 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
         self.assertIn("v0.[2-9].*", workflow["push"]["tags"])
         self.assertEqual(workflow["shard"]["if"], f"{direct_stable_candidate} && ({condition})")
         self.assertEqual(workflow["aggregate"]["if"], f"{direct_stable_candidate} && (always() && ({condition}))")
-        self.assertEqual(workflow["aggregate"]["needs"], ["l0-l2-plan", "l0-l2-shards", "l0-l2-coverage"])
+        self.assertEqual(workflow["aggregate"]["needs"], ["l0-l2-plan", "l0-l2-shards", "l0-l2-coverage", "l0-l2-latency"])
         pr_commands = [step.get("run", "") for step in workflow["prSteps"] if "app-update-helper.test.py" in step.get("run", "")]
         self.assertEqual(len(pr_commands), 1)
         self.assertIn("pnpm -w check:repo && python3 -I -B scripts/docker/app-update-helper.test.py", pr_commands[0])

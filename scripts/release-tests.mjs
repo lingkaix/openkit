@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { nanoCoreLatencyFiles } from './ci-vitest-sequencer.mjs';
 
 /** Reuse the existing skip guard while streaming deciding test output to CI. */
 function guardedExecution({ cwd, command, env }) {
@@ -62,6 +63,43 @@ export function compareInventory(unit, covered) {
     throw Error('Test Strategy: coverage collected a different test inventory');
   return a.length;
 }
+
+/** Keep the ordinary skip guard and check both required results, even when Vitest matches fewer files. */
+export function runLatencyTests(root = process.cwd()) {
+  const cwd = join(root, 'apps/nanocore');
+  const directory = join(root, 'temp/ci-latency');
+  mkdirSync(directory, { recursive: true });
+  const reportFile = join(directory, 'execution.report');
+  const errors = guardedExecution({
+    cwd,
+    env: { ...process.env, VITEST_MAX_WORKERS: '1' },
+    command: [
+      process.execPath,
+      join(cwd, 'node_modules/vitest/vitest.mjs'),
+      'run',
+      '--maxWorkers=1',
+      '--no-file-parallelism',
+      '--retry=0',
+      '--no-coverage',
+      '--reporter=tap-flat',
+      '--reporter=verbose',
+      '--reporter=json',
+      `--outputFile.json=${reportFile}`,
+      ...nanoCoreLatencyFiles,
+    ],
+  });
+  if (errors.length) throw Error(`NanoCore latency: ${errors.join('; ')}`);
+  const report = JSON.parse(readFileSync(reportFile, 'utf8'));
+  verifyExecutionInventory(
+    nanoCoreLatencyFiles.map((file) => ({ file: join(cwd, file) })),
+    report
+  );
+  for (const file of report.testResults) {
+    if (file.assertionResults.length !== 1 || file.assertionResults[0].status !== 'passed')
+      throw Error(`NanoCore latency: expected one passing measurement in ${file.name}`);
+  }
+}
+
 /** Either prove inventory admission or execute the admitted coverage recipe with the existing skip guard. */
 export function coveredSuite(
   owner,
@@ -92,6 +130,7 @@ export function coveredSuite(
   )
     throw Error('Test Strategy: invalid coverage partition');
   const partitionArgs = partition ? [`--shard=${partition.index}/${partition.count}`] : [];
+  if (nanoCore && partition) env.OPENKIT_NANOCORE_COVERAGE_PARTITIONS = '1';
   const collect = (coverage, filesOnly = false) => {
     const r = spawn(
       process.execPath,
@@ -229,7 +268,9 @@ export function mergeCoveredSuite(
   const cli = join(owner.cwd, 'node_modules/vitest/vitest.mjs');
   // Vitest's environment overrides CLI worker limits; keep NanoCore's actual child cap exact.
   const nanoCore = owner.name === '@openkit/nanocore';
-  const env = nanoCore ? { ...process.env, VITEST_MAX_WORKERS: '2' } : undefined;
+  const env = nanoCore
+    ? { ...process.env, VITEST_MAX_WORKERS: '2', OPENKIT_NANOCORE_COVERAGE_PARTITIONS: '1' }
+    : undefined;
   const collected = spawn(
     process.execPath,
     [

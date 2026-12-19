@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 // openkit-test-platform: posix
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { ControlNanoHostDesiredObjectsInputSchema } from '../storage/nanohost-desired-objects-codecs.js';
@@ -20,50 +20,20 @@ import {
   installFailDesiredInsertTrigger,
 } from '../storage/test-support/host-desired-objects-u2.fixture.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  admitReadyConnection,
+  TEST_DIGEST,
+  TEST_EPOCH,
+  TEST_STORE,
+  tempDirs,
+} from '../test-support/host-exchange.js';
 import { imageContext } from '../test-support/image-intent-context.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
-const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
-const TEST_STORE = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
-const TEST_DIGEST = `sha256:${'c'.repeat(64)}`;
 const SRC_ROOT = fileURLToPath(new URL('../', import.meta.url));
-
-const tempDirs: string[] = [];
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-function admitReadyConnection(
-  storage: AdmittedNanoHostTransportStorage,
-  readiness: {
-    readonly connectionId: string;
-    readonly targetId: string;
-    readonly identityId: string;
-    readonly deploymentId: string;
-    readonly connectionGeneration: number;
-    readonly physicalEpoch: string;
-    readonly receiptStoreId: string;
-  }
-) {
-  const barrier = storage.publicationBarrier;
-  if (!barrier) throw new Error('Ready Host admission has no publication barrier.');
-  barrier.registerActiveConnection({
-    connectionId: readiness.connectionId,
-    targetId: readiness.targetId,
-    identityId: readiness.identityId,
-    deploymentId: readiness.deploymentId,
-    connectionGeneration: readiness.connectionGeneration,
-    physicalEpoch: readiness.physicalEpoch,
-    receiptStoreId: readiness.receiptStoreId,
-  });
-}
 
 async function readDesiredObjectViaOwner(
   storage: AdmittedNanoHostTransportStorage,
@@ -547,128 +517,6 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
       expect(content, `${rel} must not contain DIRTY/CLEAN rebuild latch`).not.toMatch(
         /\bRECONCILE_DIRTY\b|\bCLEAN_RUNNING\b/
       );
-    }
-  });
-
-  it('keeps /exchange p99 <= 20 ms with zero Main-thread table scans (ENG-HOST-OFF-LOOP-1212)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-p99-'));
-    tempDirs.push(dir);
-    const coreDb = createTestCoreDb(dir);
-    const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
-    try {
-      const targetId = 'host-u2-p99';
-      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
-        kind: 'allocate',
-        targetId,
-        identityId: targetId,
-        deploymentId,
-        observedAt: '2026-12-14T00:00:00.000Z',
-      });
-      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
-        kind: 'ready',
-        targetId,
-        identityId: targetId,
-        deploymentId,
-        connectionGeneration: 1,
-        slotCount: 2,
-        freshEmpty: true,
-        predecessorFenced: true,
-        ready: true,
-        hostSequence: 1,
-        liveSandboxes: [],
-        liveMounts: [],
-        physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        observedAt: '2026-12-14T00:00:00.000Z',
-      });
-
-      const conn = {};
-      const readiness = {
-        connectionId: randomUUID(),
-        targetId,
-        identityId: targetId,
-        deploymentId,
-        connectionGeneration: 1,
-        physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
-      };
-      admitReadyConnection(admitted.value, readiness);
-      const exchange = createNanoHostObjectExchange({
-        requireExchangeReadiness: () => readiness,
-        readCurrentReadiness: () => readiness,
-        readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
-        readCoreDb: () => coreDb,
-        onHealthySync: () => {},
-        readSettledPreparedImage: async () => null,
-        settlePreparedImage: async () => {},
-        createNotEnqueuedError: (_op, _id, message) => new Error(message),
-      });
-
-      const admittedObj = await exchange.admitImageObject({
-        objectId: 'img-p99-1',
-        operation: 'image.inspect',
-        spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
-      });
-
-      // Emit revision 1 to the Host first so appliedRevision=1 is within Core's Epoch sent bound (B-R3).
-      await exchange.exchange(
-        conn,
-        Buffer.from(
-          JSON.stringify(
-            HostObjectInventorySchema.parse({
-              schemaVersion: 1,
-              session: {
-                physicalEpoch: TEST_EPOCH,
-                connectionGeneration: 1,
-                receiptStoreId: TEST_STORE,
-              },
-              seq: 1,
-              appliedRevision: 0,
-              health: { status: 'healthy', ownerReviewLagMs: 0 },
-              objects: [],
-            })
-          ),
-          'utf8'
-        )
-      );
-
-      const samplesMs: number[] = [];
-      for (let seq = 2; seq <= 31; seq += 1) {
-        const inventory = HostObjectInventorySchema.parse({
-          schemaVersion: 1,
-          session: {
-            physicalEpoch: TEST_EPOCH,
-            connectionGeneration: 1,
-            receiptStoreId: TEST_STORE,
-          },
-          seq,
-          appliedRevision: admittedObj.revision,
-          health: { status: 'healthy', ownerReviewLagMs: 0 },
-          objects: [
-            {
-              id: 'img-p99-1',
-              kind: 'image',
-              phase: 'attempting',
-              attempt: 1,
-              step: 'inspect',
-              startedAtMs: 1000,
-              deadlineMs: 61_000,
-            },
-          ],
-        });
-        const body = Buffer.from(JSON.stringify(inventory), 'utf8');
-        const start = performance.now();
-        await exchange.exchange(conn, body);
-        samplesMs.push(performance.now() - start);
-      }
-      samplesMs.sort((a, b) => a - b);
-      const p99 = samplesMs[Math.min(samplesMs.length - 1, Math.floor(samplesMs.length * 0.99))]!;
-      expect(p99).toBeLessThanOrEqual(20);
-    } finally {
-      closeTestCoreDb(coreDb);
     }
   });
 });

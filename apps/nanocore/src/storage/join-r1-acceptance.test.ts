@@ -14,18 +14,8 @@
  * Fixture and report-delay technique follow join-session-plan.test.ts (P1/P4/P6).
  */
 
-import fs, { mkdtempSync, rmSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { isSealedTurnTerminal } from '@openkit/protocol';
-import { expect, it, onTestFinished, vi } from 'vitest';
-import {
-  createInMemoryRuntimeConfigSnapshot,
-  loadRuntimeConfig,
-} from '../config/runtime-config.js';
-import { ProviderRegistry } from '../providers/registry.js';
+import { expect, it, vi } from 'vitest';
 import {
   localCoreJournalIntent,
   sandboxReleaseRefusalExecutionId,
@@ -40,144 +30,30 @@ import {
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
-import * as harness from '../runtime/nanohost-harness.js';
 import {
   currentAdmittedTestNanoHostStorage,
   readTestEvidence,
-  reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
-import {
-  createTestAgentSetup,
-  createTestGatewayConfig,
-} from '../test-support/agent-environment.js';
-import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import {
-  admitTestNativeEnvironmentForRoot,
+  createJoinFixture,
+  digest,
+  threadId,
+  workspaceId,
+} from '../test-support/join-r1-acceptance.js';
+import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
-import {
-  createNativeCommandTurn,
-  createNativeTaskAdmissionFixture,
-} from '../test-support/native-task-admission.js';
-import { prepareSandboxFixtureWorker, sandboxFixture } from '../test-support/sandbox-fixture.js';
-import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { arm, observe, within } from './core-write-witness-journal.fixture.js';
-import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
+import { openWorkspaceDb } from './db.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
-import { applyMigrations } from './migrate.js';
-import {
-  readParticipantRunReservation,
-  readSandboxTurnSession,
-} from './sandbox-turn-admission-reads.js';
-import { readOriginalTurnRun } from './turn-launch-records.js';
-import { readThreadResumeProof } from './work-turn-admission-read.js';
 
-// T1 must compare one frozen session decision. Only the peer, the timing of delivery
-// and damage to already-committed evidence are controlled; each launch uses the scheduler.
-type Pause = 'T1' | 'publish';
-const digest = 'a'.repeat(64);
-const workspaceId = DEMO_WORKSPACE_ID;
-const threadId = DEMO_THREAD_ID;
+// These fault cases inspect damaged bindings that cannot pass normal continuity validation.
 async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'join-session-plan-'));
-  const coreDb = openCoreDb(root);
-  let stop: (() => Promise<unknown>) | undefined;
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await stop?.();
-    vi.restoreAllMocks();
-    await shutdownControlStoreWorkerClient();
-    coreDb.sqlite.close();
-    rmSync(root, { recursive: true, force: true });
-  };
-  onTestFinished(close);
-
-  applyMigrations(coreDb);
-  const userId = ensureLocalUser(coreDb);
-  const actor = { kind: 'user', id: userId } as const;
-  const manifest = (agentId: string, image: string) =>
-    createTestAgentSetup({
-      agentId,
-      imageRef: `sha256:${image.repeat(64)}`,
-      requiredCapabilities: ['trusted-worker-inference-relay'],
-    }).manifest;
-  const manifestV1 = manifest('agent_original', 'a');
-  const manifestV2 = manifest('agent_original', 'b');
-  for (const entry of [manifestV1, manifestV2])
-    await admitTestNativeEnvironmentForRoot(coreDb, entry);
-  const store = await createDemoStore({ dataRoot: root, knowledge: [] });
-  await shutdownControlStoreWorkerClient();
-  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
-  let activeManifest = manifestV1;
-  const snapshotConfig = () =>
-    createInMemoryRuntimeConfigSnapshot({
-      ...loadRuntimeConfig(root),
-      dataRoot: root,
-      agentManifests: [activeManifest],
-      gatewayConfig: createTestGatewayConfig(),
-      providerRegistry: new ProviderRegistry([
-        {
-          id: 'agent-openrouter',
-          displayName: 'JOIN test',
-          kind: 'local',
-          models: ['openai/gpt-5.2'],
-        },
-      ]),
-    });
-  let afterPublish: (() => Promise<void>) | undefined;
-  let pause: ((point: Pause) => void | Promise<void>) | undefined;
-  const queue = harness.queueNanoHostHarnessOperation;
-  // Install before the stock peer subscribes. Pass through both the Native writer and the peer.
-  vi.spyOn(harness, 'queueNanoHostHarnessOperation').mockImplementation(async (...args) => {
-    const phase = args[1].runAdmission?.phase;
-    if (phase === 'publish') await pause?.('publish');
-    const sequence = await queue(...args);
-    if (phase === 'reserve') await pause?.('T1');
-    if (phase === 'publish' && afterPublish) {
-      const act = afterPublish;
-      afterPublish = undefined;
-      await act();
-    }
-    return sequence;
-  });
-  const native = await createNativeTaskAdmissionFixture(coreDb, store, {
-    readRuntimeConfig: snapshotConfig,
-  });
-  stop = () => native.restore();
-  const wires: Array<{
-    operation: string;
-    launchId: unknown;
-    resume: unknown;
-  }> = [];
-  const receive = native.runtime.acceptNanoHostHarnessCommand;
-  vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand').mockImplementation(async (request) => {
-    const actual = await receive(request);
-    if (actual)
-      wires.push({
-        operation: actual.operation,
-        launchId: actual.body.launchId,
-        resume: actual.body.resume,
-      });
-    return actual;
-  });
-  const read = <T>(fn: (db: ReturnType<typeof openWorkspaceReadDb>) => T) => {
-    const db = openWorkspaceReadDb(root, workspaceId);
-    try {
-      return fn(db);
-    } finally {
-      db.sqlite.close();
-    }
-  };
+  const f = await createJoinFixture();
+  const { coreDb, read } = f;
   const binding = () =>
     read(
       ({ sqlite }) =>
@@ -188,9 +64,6 @@ async function fixture() {
             .get(threadId) as string
         ).threadBinding
     );
-  const proof = () => read((db) => readThreadResumeProof(db.sqlite, workspaceId, threadId));
-  const nativeRun = (attemptId: string) =>
-    readTestEvidence(coreDb, (db) => readParticipantRunReservation(db, attemptId));
   const live = (attemptId: string) =>
     readTestEvidence(coreDb, (db) =>
       db
@@ -199,101 +72,9 @@ async function fixture() {
         )
         .all(attemptId)
     );
-
-  const publish = async (label: string, agentId = activeManifest.id, threadId = DEMO_THREAD_ID) => {
-    const text = `Ordinary ${label} Turn in the same Thread.`;
-    const requestId = testEntityId('tu', `plan-${label}-request`).slice(3);
-    const { turn } = await createNativeCommandTurn(
-      store,
-      { requestId, agentId },
-      workspaceId,
-      threadId,
-      text,
-      actor,
-      undefined,
-      { status: 'pending', executorKind: 'worker' }
-    );
-    const entry = await createTestQueueEntry(coreDb, {
-      backendId: 'nanohost',
-      requestId,
-      queueEntryId: `plan-${label}`,
-      requestedAgentId: agentId,
-      workspaceId,
-      threadId,
-      turnId: turn.id,
-      text,
-      triggerActor: actor,
-    });
-    return {
-      entry,
-      attemptId: testEntityId('attempt', `plan-${label}`),
-      launchId: testEntityId('launch', `plan-${label}`),
-    };
-  };
-  type Run = Awaited<ReturnType<typeof publish>>;
-  const history = (r: Run) =>
-    read(({ sqlite }) =>
-      readOriginalTurnRun(sqlite, workspaceId, r.entry.threadId, r.entry.turnId, r.attemptId)
-    );
-  const start = async (r: Run, expectedLaunch = r.launchId) => {
-    const accepted = await native.admitTurn(r.entry, {
-      attemptId: r.attemptId,
-      candidateLaunchId: r.launchId,
-      launchId: expectedLaunch,
-    });
-    await accepted.complete();
-    return history(r);
-  };
-  const first = async () => {
-    const r = await publish('first');
-    const h = await start(r);
-    expect(proof()).toMatchObject({
-      runId: r.attemptId,
-      launchId: r.launchId,
-      nativeHandleDigest: digest,
-    });
-    wires.length = 0;
-    return { r, h };
-  };
-
-  return {
-    root,
-    close,
-    coreDb,
-    store,
-    native,
-    newPeer: () =>
-      createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig: snapshotConfig }),
-    publish,
-    history,
-    start,
-    first,
-    wires,
-    proof,
-    binding,
-    nativeRun,
-    live,
-    read,
-    originalImage() {
-      activeManifest = manifestV1;
-    },
-    changeImage() {
-      activeManifest = manifestV2;
-    },
-    queued(fn: typeof afterPublish) {
-      afterPublish = fn;
-    },
-    at(fn: typeof pause) {
-      pause = fn;
-    },
-    async restart() {
-      await stop?.();
-      stop = undefined;
-      await shutdownControlStoreWorkerClient();
-      await reopenAdmittedTestNanoHost(coreDb);
-    },
-  };
+  return { ...f, binding, live };
 }
+
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 it('A1: release refusal leaves a terminal Turn or an explicitly owned durable refusal, never an orphan', async () => {
@@ -678,144 +459,6 @@ it('A3: a normal late report after T1 proceeds, but losing currentRun between re
   expect.soft(runs, 'No T1 after evidence loss').toEqual([]);
   expect(live, 'Unsent JOIN must release its claim').toEqual([]);
 }, 60000);
-
-// The timed interval is admission through publication entry. Fixture setup, later
-// peer work and teardown never dilute the tail. Drain the clock through its ACK.
-async function measureJoin(samples: number[]) {
-  const f = await fixture();
-  const { r: first, h } = await f.first();
-  await prepareSandboxFixtureWorker();
-  // Test evidence feeds only the modeled peer's own report below.
-  const proof = readTestEvidence(f.coreDb, (db) =>
-    readSandboxTurnSession(db, h.reservation, digest)
-  )!;
-  expect(proof).toBeDefined();
-  f.changeImage();
-  const next = await f.publish('slow-aep');
-  const db = openWorkspaceDb(f.root, workspaceId);
-  const owner = getControlStoreWorkerClient();
-  const fileRead = fs.readFileSync;
-  const delay = new Int32Array(new SharedArrayBuffer(4));
-  let oldReads = 0;
-  let newReads = 0;
-  let reports = 0;
-  let vault = 0;
-  let start = Infinity;
-  let end = Infinity;
-  const armed = Promise.withResolvers<void>();
-  const drained = Promise.withResolvers<void>();
-  const clock = new Worker(
-    `
-    const { parentPort } = require('node:worker_threads');
-    const timer=setInterval(()=>parentPort.postMessage(performance.now()),2);
-    parentPort.once('message',()=>{
-      clearInterval(timer);
-      parentPort.postMessage('drained');
-      parentPort.close();
-    });
-  `,
-    { eval: true }
-  );
-  clock.on('error', (e) => {
-    armed.reject(e);
-    drained.reject(e);
-  });
-  clock.on('message', (sent: number | 'drained') => {
-    if (sent === 'drained') {
-      drained.resolve();
-      return;
-    }
-    armed.resolve();
-    if (sent >= start && sent <= end) samples.push(performance.now() - sent);
-  });
-  const slow = vi.spyOn(fs, 'readFileSync').mockImplementation((path, options) => {
-    const name = String(path);
-    if (start !== Infinity && end === Infinity && name.includes('/aep-snapshots/')) {
-      if (name.includes(`/${first.launchId}/`)) oldReads++;
-      if (name.includes(`/${next.launchId}/`)) newReads++;
-      Atomics.wait(delay, 0, 0, 45);
-    }
-    return fileRead(path, options);
-  });
-  syncBuiltinESMExports();
-  try {
-    await armed.promise;
-    let published = false;
-    const stop = () => {
-      if (end !== Infinity) return;
-      end = performance.now();
-      clock.postMessage('stop');
-    };
-    f.at((point) => {
-      if (point !== 'publish') return;
-      stop();
-      published = true;
-      expect(f.binding().currentRun).toBe(next.attemptId);
-    });
-    start = performance.now();
-    const load = (async () => {
-      while (end === Infinity) {
-        // Replay the original Workspace-only report before submitting each Vault write.
-        sandboxFixture(db.sqlite.name)('reportSession', {
-          reservation: h.reservation,
-          participantId: proof.participantId,
-          sessionRef: `sha256:${digest}`,
-          nativeReceipt: proof.receiptDigest,
-          timestamp: new Date().toISOString(),
-        });
-        reports++;
-        await new Promise<void>((resolve) => setTimeout(resolve, 45));
-        await owner.vault(f.coreDb, 'reference-create', {
-          referenceId: testEntityId('vault', `join-load-${vault}`),
-          ownerScope: 'workspace',
-          workspaceId,
-          displayName: 'JOIN control-loop load',
-          secretKind: 'github-token',
-          backendKind: 'encrypted-file',
-          backendLocator: `synthetic-join-${vault}`,
-        });
-        vault++;
-      }
-    })();
-    const results = await Promise.allSettled([load, f.start(next).finally(stop), drained.promise]);
-    for (const result of results) if (result.status === 'rejected') throw result.reason;
-    expect(published).toBe(true);
-    expect(f.wires.filter((w) => w.operation === 'session.open')).toMatchObject([
-      { launchId: next.launchId, resume: { locator: first.launchId, digest } },
-    ]);
-    expect(vault).toBeGreaterThan(0);
-    expect(reports).toBe(vault);
-    return { oldReads, newReads, vault };
-  } finally {
-    slow.mockRestore();
-    syncBuiltinESMExports();
-    await clock.terminate();
-    db.sqlite.close();
-    await f.close();
-  }
-}
-
-it('A4: all AEP snapshot reads under concurrent Vault and report load keep p99 <= 20 ms and p99.9 <= 50 ms', async () => {
-  const samples: number[] = [];
-  const rounds = [];
-  while (rounds.length < 5 || samples.length < 2000) {
-    const before = samples.length;
-    const observation = await measureJoin(samples);
-    expect(samples.length).toBeGreaterThan(before);
-    rounds.push({ ...observation, n: samples.length - before });
-  }
-  expect(samples.length).toBeGreaterThanOrEqual(2000);
-  samples.sort((a, b) => a - b);
-  const quantile = (p: number) => samples[Math.ceil(samples.length * p) - 1]!;
-  const p99 = quantile(0.99);
-  const p999 = quantile(0.999);
-  console.info(
-    'A4 JOIN clock',
-    JSON.stringify({ rounds, n: samples.length, p99, p999, max: samples.at(-1) })
-  );
-  expect.soft(p99, 'JOIN p99 (ms)').toBeLessThanOrEqual(20);
-  expect(p999, 'JOIN p99.9 (ms)').toBeLessThanOrEqual(50);
-}, 240000);
 
 it('A4 sibling: successor launch waits for the prior session report during Vault load', async () => {
   const f = await fixture();

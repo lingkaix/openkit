@@ -457,6 +457,42 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  l0-l2-latency:
+    name: L0-L2 NanoCore latency
+    if: (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-')) && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["l0-l2","release-gate","full"]'), inputs.gate)))
+    needs: test-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.test-image.outputs.image }} # zizmor: ignore[unpinned-images] test-image emits a verified repository@sha256 digest.
+      options: --init
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache pnpm store
+        # zizmor: ignore[cache-poisoning] PR jobs do not write this cache; only reviewed main/tag jobs share it.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /pnpm/store
+          key: pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Measure JOIN and Host exchange serially
+        run: |
+          printf 'revision=%s run_id=%s attempt=%s job=%s workers=1 coverage=false\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB"
+          chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}" "/pnpm/store" "/usr/local/cargo" "/usr/local/rustup"
+          runuser -u node -- env HOME="${HOME}" pnpm exec turbo run build --filter=@openkit/nanocore...
+          runuser -u node -- env HOME="${HOME}" node scripts/ci-l0-l2.mjs --latency
+
   l0-l2-shards:
     name: L0-L2 shard (${{ matrix.id }})
     if: (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-')) && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["l0-l2","release-gate","full"]'), inputs.gate)))
@@ -697,7 +733,7 @@ jobs:
   l0-l2:
     name: L0-L2 static, unit, contract
     if: (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-')) && (always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["l0-l2","release-gate","full"]'), inputs.gate))))
-    needs: [l0-l2-plan, l0-l2-shards, l0-l2-coverage]
+    needs: [l0-l2-plan, l0-l2-shards, l0-l2-coverage, l0-l2-latency]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -708,7 +744,8 @@ jobs:
           PLAN_RESULT: ${{ needs.l0-l2-plan.result }}
           SHARDS_RESULT: ${{ needs.l0-l2-shards.result }}
           COVERAGE_RESULT: ${{ needs.l0-l2-coverage.result }}
-        run: test "${PLAN_RESULT}" = success && test "${SHARDS_RESULT}" = success && test "${COVERAGE_RESULT}" = success
+          LATENCY_RESULT: ${{ needs.l0-l2-latency.result }}
+        run: test "${PLAN_RESULT}" = success && test "${SHARDS_RESULT}" = success && test "${COVERAGE_RESULT}" = success && test "${LATENCY_RESULT}" = success
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

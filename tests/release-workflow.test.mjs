@@ -661,7 +661,14 @@ const candidateJobNames = [
   'candidate-index',
 ];
 
-const shardJobNames = ['l0-l2-plan', 'l0-l2-build', 'l0-l2-shards', 'l0-l2-coverage', 'l0-l2'];
+const shardJobNames = [
+  'l0-l2-plan',
+  'l0-l2-build',
+  'l0-l2-shards',
+  'l0-l2-coverage',
+  'l0-l2-latency',
+  'l0-l2',
+];
 
 test('the complete job graph stays enumerated and no checkout persists credentials', () => {
   const placementOwnedElsewhere = [
@@ -1028,7 +1035,12 @@ test('L0-L2 runs complete package coverage and native/root suites through a fail
   );
   assert.match(command.run, /node scripts\/ci-l0-l2\.mjs --run "\$\{SHARD_ID\}"/u);
   assert.equal(command.env.SHARD_ID, actionExpression('matrix.id'));
-  assert.deepEqual(workflow.jobs['l0-l2'].needs, ['l0-l2-plan', 'l0-l2-shards', 'l0-l2-coverage']);
+  assert.deepEqual(workflow.jobs['l0-l2'].needs, [
+    'l0-l2-plan',
+    'l0-l2-shards',
+    'l0-l2-coverage',
+    'l0-l2-latency',
+  ]);
   assert.match(workflow.jobs['l0-l2'].if, /always\(\)/u);
   assert.match(
     step(workflow.jobs['l0-l2'], 'Require every shard job').run,
@@ -1736,7 +1748,12 @@ test('partitioned coverage merges complete same-run reports without a product bu
   assert.match(retained.with.path, /-coverage\.json/u);
   assert.match(retained.with.path, /-merged-execution\.report/u);
   assert.doesNotMatch(retained.with.path, /blobs|\*|inventory/u);
-  assert.deepEqual(workflow.jobs['l0-l2'].needs, ['l0-l2-plan', 'l0-l2-shards', 'l0-l2-coverage']);
+  assert.deepEqual(workflow.jobs['l0-l2'].needs, [
+    'l0-l2-plan',
+    'l0-l2-shards',
+    'l0-l2-coverage',
+    'l0-l2-latency',
+  ]);
 });
 
 test('exact-job reuse restores attempt-bound reports instead of manufacturing success', () => {

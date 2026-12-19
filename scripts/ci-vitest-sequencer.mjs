@@ -6,6 +6,12 @@ const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', im
 export const nanoCorePartitionCount = 12;
 export const nanoCoreSoloFiles = Object.freeze(['src/runtime/turn-executor-factory.test.ts']);
 
+// Only these two single-case files move from CI coverage to the serial latency job.
+export const nanoCoreLatencyFiles = Object.freeze([
+  'src/storage/join-r1-latency.test.ts',
+  'src/runtime/host-exchange-latency.test.ts',
+]);
+
 /** Start expensive files first, with path ties independent of discovery order. */
 function longestFirst(files, duration) {
   return files.slice().sort((a, b) => {

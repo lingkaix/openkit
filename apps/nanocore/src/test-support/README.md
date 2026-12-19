@@ -8,6 +8,8 @@ The stock Stop peer sends modeled server idle Delete results through the authent
 
 ## Boundaries
 
+- `join-r1-acceptance.ts` and `host-exchange.ts` share the original JOIN and Host exchange setup and cleanup between the latency measurements and the corresponding functional checks. The test files own the latency budgets.
+
 - `b5-boot-recovery.ts` owns the shared attributed-Boot real-server fixture for the split B5 recovery tests. Each test file owns case selection and cleanup through `cleanupB5BootRecovery`; the fixture supplies no test expectation beyond the existing server lifecycle and evidence helpers.
 
 - `nanocore-app.ts`, `capability-ledger.ts`, `quick-chat.ts`, and `workspace-membership.ts` are shared re-export boundaries for test fixtures. They centralize cross-module owner imports and re-export the exact owner symbols without adding behavior.

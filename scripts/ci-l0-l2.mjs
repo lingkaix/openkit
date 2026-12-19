@@ -13,6 +13,7 @@ import {
   prepareCoverage,
   rootNodeInventory,
   rootSuite,
+  runLatencyTests,
   testOwners,
 } from './release-tests.mjs';
 
@@ -261,6 +262,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       requireDownloadedObservations(args[1], artifactJobs());
       const files = readdirSync(args[1]).filter((f) => f.endsWith('.json'));
       requireShardResults(files.map((f) => JSON.parse(readFileSync(join(args[1], f), 'utf8'))));
+    } else if (args.length === 1 && args[0] === '--latency') {
+      runLatencyTests();
     } else if (args.length === 1 && args[0] === '--prepare') {
       prepareCoverage(testOwners(process.cwd()).filter((owner) => owner.vitest));
       // The root CLI also consumes Core Client itself, not just its coverage dependencies.
@@ -282,7 +285,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       );
     } else {
       throw Error(
-        'Usage: node scripts/ci-l0-l2.mjs --matrix | --coverage-matrix | --prepare | --run ID [--workers N] | --artifact-ids [COVERAGE_OWNER] | --merge-coverage ID | --join DIRECTORY'
+        'Usage: node scripts/ci-l0-l2.mjs --matrix | --coverage-matrix | --prepare | --latency | --run ID [--workers N] | --artifact-ids [COVERAGE_OWNER] | --merge-coverage ID | --join DIRECTORY'
       );
     }
   } catch (error) {

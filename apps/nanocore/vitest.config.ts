@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
-import CiVitestSequencer from '../../scripts/ci-vitest-sequencer.mjs';
+import CiVitestSequencer, { nanoCoreLatencyFiles } from '../../scripts/ci-vitest-sequencer.mjs';
 
 // Local CPU-slot runners export their held worker count; Vitest itself does not read this variable.
 const slotWorkers = Number(process.env.VITEST_MAX_WORKERS);
@@ -13,7 +13,14 @@ export default defineConfig({
       fileURLToPath(new URL('../../tests/support/vitest-global-setup.mjs', import.meta.url)),
       fileURLToPath(new URL('./vitest-worker-setup.mjs', import.meta.url)),
     ],
-    exclude: ['e2e/**', 'node_modules/**', 'dist/**', 'src/storage/l-ops-load.test.ts'],
+    exclude: [
+      'e2e/**',
+      'node_modules/**',
+      'dist/**',
+      'src/storage/l-ops-load.test.ts',
+      // Only the partitioned gate has a separate required job for these measurements.
+      ...(process.env.OPENKIT_NANOCORE_COVERAGE_PARTITIONS === '1' ? nanoCoreLatencyFiles : []),
+    ],
     include: ['src/**/*.test.ts'],
     testTimeout: 30_000,
     // CI collection and execution already share --shard; ordinary local runs keep Vitest defaults.
