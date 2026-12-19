@@ -47,6 +47,7 @@ import {
   type LightAppBatchRequest,
   type LightAppBatchResponse,
   type LightAppCatalogItem,
+  LightAppCatalogItemSchema,
   type LightAppDefinitionSource,
   LightAppDefinitionSourceSchema,
   type LightAppRecord,
@@ -300,6 +301,29 @@ export async function resolveLightAppActions(
       })),
     };
   });
+}
+
+/** Read only the requested instance for describe. Search walks each live app in stable order. */
+async function* currentLightAppActions(
+  context: Pick<KernelCommandContext, 'dataRoot' | 'workspaceId' | 'recheckAdmission'>,
+  requestedAppId?: string
+) {
+  const ids =
+    requestedAppId === undefined
+      ? listAppDirectories(context.dataRoot, context.workspaceId)
+          .map((entry) => entry.name)
+          .sort(compareCodeUnits)
+      : [requestedAppId];
+  for (const appId of ids) {
+    if (!LightAppCatalogItemSchema.shape.appId.safeParse(appId).success) continue;
+    try {
+      const actions = await resolveLightAppActions(context, appId);
+      if (actions.length) yield actions;
+    } catch (error) {
+      if (!(error instanceof KernelCommandError) || error.code !== 'not_found') throw error;
+      await context.recheckAdmission?.();
+    }
+  }
 }
 
 /** The operation engine pins this member before Policy admission. */
@@ -1074,4 +1098,4 @@ async function discardRollbackCandidate(
 }
 
 /** P15: the native app-scoped mutation; no raw row readers or caller SQL. */
-export const lightAppsPort = Object.freeze({ createRecord });
+export const lightAppsPort = Object.freeze({ createRecord, currentLightAppActions });

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
 const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
+  'action.discover': 'ar:action-discover',
   'api.call': 'ar:core-api-call',
   'administration.configuration.apply': 'ar:worker-git-read-maintenance-apply',
   'approval.respond': 'ar:approval-respond',

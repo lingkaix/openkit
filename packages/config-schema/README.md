@@ -176,3 +176,5 @@ The NanoHost deployment schema accepts an optional `deploymentId` assertion. Nan
 MCP readers preserve stdio declarations, authored settings and version digests. Gateway admission uses `McpHttpDeclarationSchema`. `resolveWorkspaceMcpServer` rejects retained stdio even when its stored binding is enabled.
 
 The browser-safe `@openkit/config-schema/action-declaration` entry defines bounded HTTP Action mappings and grant references. The optional `connectors` group in the scoped resource catalog keeps versions and entry bindings. Absence grants no capability. Descriptive entry and version additions survive owned rewrites. Executable declarations and Connection authority remain closed.
+
+The Product Policy registry maps `action.discover` to `ar:action-discover` for Workspace Action search and description. A discovery decision grants no execution rights.

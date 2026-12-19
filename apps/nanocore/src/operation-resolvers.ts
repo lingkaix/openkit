@@ -471,7 +471,7 @@ export async function admitOperation(
       if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
       const authorize = () => {
         const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
-        const authorized =
+        const check = (policyOperation: OperationDefinition['policyOperation']) =>
           entry.kind === 'worker'
             ? currentWorkerLineageWorkspaceAuthority(
                 coreDb,
@@ -479,11 +479,12 @@ export async function admitOperation(
                   ...entry.lineage,
                   triggerActor: actorRef,
                 },
-                definition.policyOperation,
+                policyOperation,
                 true
               )
             : authorizeWorkspace(coreDb, entry.actor, workspaceId, {
                 ...definition,
+                policyOperation,
                 ...(entry.kind === 'public' &&
                   lifecycle?.generation != null && {
                     diagnoseOwnedScope: {
@@ -493,6 +494,14 @@ export async function admitOperation(
                     },
                   }),
               });
+        const authorized = check(definition.policyOperation);
+        if (
+          authorized &&
+          definition.policyOperation === 'action.discover' &&
+          !check('workspace.read')
+        ) {
+          throw denied();
+        }
         return { lifecycle, authorized };
       };
       // The bearer can publish its personal Workspace after the entry membership read.

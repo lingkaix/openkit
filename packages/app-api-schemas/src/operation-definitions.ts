@@ -438,6 +438,11 @@ export function isJsonOperationId(id: string): id is JsonOperationId {
   return Object.hasOwn(definitions, id) && definitions[id]?.binding === 'json';
 }
 
+/** A live descriptor retains its source. Static entries keep their code-owned operation IDs. */
+export type OperationView<T extends { key: { origin: 'connector' | 'app' } }> =
+  | { origin: 'core'; id: JsonOperationId; definition: OperationDefinition }
+  | { origin: T['key']['origin']; descriptor: T };
+
 /** Complete logical input of an implemented operation. */
 export type OperationInput<K extends OperationId> = z.infer<
   (typeof OPERATION_DEFINITIONS)[K]['inputSchema']

@@ -49,6 +49,7 @@ const read = {
 export const ACTION_OPERATION_DEFINITIONS = {
   'action.search': {
     ...read,
+    policyOperation: 'action.discover',
     description: 'Search visible Actions in one Workspace.',
     inputSchema: z.strictObject({
       workspaceId: WorkspaceIdSchema,
@@ -59,6 +60,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
   },
   'action.describe': {
     ...read,
+    policyOperation: 'action.discover',
     description: 'Describe one exact visible Action.',
     inputSchema: target,
     outputSchema: summary.extend({

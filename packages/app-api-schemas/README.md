@@ -382,3 +382,5 @@ The fingerprint covers declared input/output JSON schemas, description, effect p
 MCP create and stage accept HTTP declarations. Binding and preview inputs accept header and query sinks. Server reads preserve historical declarations and environment bindings. The catalog entry and version projections expose the inactive reason and replacement instruction for retained stdio.
 
 The `connector-operations.ts` family takes an explicit catalog scope for administrator stage, inspect, select, disable and remove commands. The four fixed operations in `action-operations.ts` carry tagged runtime targets separately from static operation IDs. The read and mutation routers have distinct admission flags. The existing JSON and administrator CLI projections derive from the composed tables.
+
+`action.search` and `action.describe` use `action.discover`. A Light App key identifies the live instance and its export. Its version is the admitted definition digest and its binding revision is the schema revision. Use the complete result key and both versions when describing an Action.

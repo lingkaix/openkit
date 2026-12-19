@@ -12,6 +12,7 @@ export type OperationCredential =
   | 'coordinator';
 /** Existing policy vocabulary consumed by the server authorizer. */
 export type OperationPolicy =
+  | 'action.discover'
   | 'api.call'
   | 'deployment.recover'
   | 'invitation.respond'

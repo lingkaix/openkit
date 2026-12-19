@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 /** Closed V1 product-operation to NGAC access-right registry. */
 export const PRODUCT_OPERATION_ACCESS_RIGHTS = {
+  'action.discover': 'ar:action-discover',
   'api.call': 'ar:core-api-call',
   'administration.configuration.apply': 'ar:worker-git-read-maintenance-apply',
   'approval.respond': 'ar:approval-respond',

@@ -5,6 +5,7 @@ import type {
   ConnectorSelection,
 } from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
+import { createActionOperations } from './action-operations.js';
 import { createAdministrationOperationImplementations } from './administration/administration-operations.js';
 import { createServerMcpOperationImplementations } from './administration/server-mcp-operations.js';
 import { createAdministratorCleanupOperationImplementations } from './administrator-cleanup-operations.js';
@@ -318,6 +319,7 @@ export function createOperationImplementations(dependencies: OperationInvocation
         prepareCatalogSkillDecision(dependencies, input, context),
     }),
     createServerMcpOperationImplementations(dependencies),
+    createActionOperations(dependencies),
     createVaultOperationImplementations(dependencies),
     createAppSearchOperationImplementations(dependencies),
     createEnvironmentOperationImplementations(dependencies),

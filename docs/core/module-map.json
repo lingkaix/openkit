@@ -1918,6 +1918,11 @@
       ],
       "ports": [
         {
+          "id": "P170",
+          "path": "apps/nanocore/src/administration/server-mcp-operations.ts",
+          "exports": ["actionDiscovery"]
+        },
+        {
           "id": "P168",
           "path": "apps/nanocore/src/catalog/action-registry.ts",
           "exports": ["actionRegistry"]
@@ -2177,7 +2182,7 @@
         {
           "id": "P15",
           "path": "apps/nanocore/src/generative-kernel/commands.ts",
-          "exports": ["lightAppsPort"]
+          "exports": ["lightAppsPort", "LightAppAction"]
         }
       ]
     },
@@ -2353,6 +2358,7 @@
       "responsibility": "Expose the same governed operations to Web, CLI, channels and the single MCP endpoint.",
       "pathGlobs": [
         "apps/nanocore/src/action-center.ts",
+        "apps/nanocore/src/action-operations.ts",
         "apps/nanocore/src/administration/administration-operations.ts",
         "apps/nanocore/src/administration/administration-tools.ts",
         "apps/nanocore/src/administration/configuration-tools.ts",

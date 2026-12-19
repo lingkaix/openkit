@@ -1,5 +1,4 @@
 import type {
-  ACTION_OPERATION_DEFINITIONS,
   CONNECTOR_OPERATION_DEFINITIONS,
   OperationInput,
   OperationOutput,
@@ -469,10 +468,6 @@ export function createServerMcpOperationImplementations(
   }
 
   return {
-    ...createActionOperations(
-      (scope) => loadResourceCatalog(root(), scope),
-      dependencies.discoverConnectorAction
-    ),
     'administration.connector-inspect': inspect,
     'administration.connector-stage': async (input, context) => {
       let versionDigest: string;
@@ -874,13 +869,16 @@ export function createServerMcpOperationImplementations(
         input.workspaceId
       ),
   } satisfies FamilyImplementations<
-    typeof SERVER_MCP_OPERATION_DEFINITIONS &
-      typeof CONNECTOR_OPERATION_DEFINITIONS &
-      typeof ACTION_OPERATION_DEFINITIONS
+    typeof SERVER_MCP_OPERATION_DEFINITIONS & typeof CONNECTOR_OPERATION_DEFINITIONS
   >;
 }
 
-function summary({ key, version, bindingRevision, action }: ConnectorAction) {
+function describeConnector({
+  key,
+  version,
+  bindingRevision,
+  action,
+}: ConnectorAction): OperationOutput<'action.describe'> {
   return {
     key,
     version,
@@ -888,60 +886,34 @@ function summary({ key, version, bindingRevision, action }: ConnectorAction) {
     purpose: action.purpose,
     effect: action.effect,
     inputSummary: Object.keys(action.input.properties),
+    input: action.input,
+    output: action.output,
   };
 }
 
-function concealed(): never {
-  throw new OperationError('not_found', 'Action not found.', 404);
-}
-
-/** Authority is supplied by the admission owner. Absence cannot expose mappings, accounts or counts. */
-function createActionOperations(
-  load: (scope: ResourceCatalogOwner) => ReturnType<typeof loadResourceCatalog>,
-  discover?: (descriptor: ConnectorAction, context: AdmittedOperationContext) => boolean
-): FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS> {
-  function* current(workspaceId: string) {
+/** Project connector metadata only after discovery admission. Never release a Connection. */
+export const actionDiscovery = {
+  operationView: connectorCatalog.operationView,
+  *connectors(
+    dataRoot: string,
+    workspaceId: string,
+    visible: (descriptor: ConnectorAction) => boolean,
+    pin?: OperationInput<'action.describe'>
+  ) {
+    const load = (scope: ResourceCatalogOwner) => loadResourceCatalog(dataRoot, scope);
+    if (pin) {
+      const action = connectorCatalog.resolveConnectorAction(load, pin);
+      if (action && visible(action)) yield describeConnector(action);
+      return;
+    }
     const scopes: ResourceCatalogOwner[] = [{ kind: 'workspace', workspaceId }, { kind: 'server' }];
-    for (const scope of scopes)
-      yield* connectorCatalog.connectorActions(load(scope), scope, workspaceId);
-  }
-  return {
-    'action.search': ({ workspaceId, query, limit }, context) => {
-      const items: OperationOutput<'action.search'>['items'] = [];
-      if (!discover) return { items };
-      const term = query.trim().toLowerCase();
-      for (const entry of connectorCatalog.operationView(
-        current(workspaceId),
-        (item) => item.origin === 'connector' && discover(item.descriptor, context)
-      )) {
-        if (entry.origin !== 'connector') continue;
-        const { descriptor } = entry;
-        if (
-          ![descriptor.key.actionId, descriptor.action.purpose].some((text) =>
-            text.toLowerCase().includes(term)
-          )
-        )
-          continue;
-        items.push(summary(descriptor));
-        if (items.length === limit) break;
+    for (const scope of scopes) {
+      for (const action of connectorCatalog.connectorActions(load(scope), scope, workspaceId)) {
+        if (visible(action)) yield describeConnector(action);
       }
-      return { items };
-    },
-    'action.describe': (input, context) => {
-      if (!discover) return concealed();
-      const descriptor = connectorCatalog.resolveConnectorAction(load, input);
-      if (!descriptor || !discover(descriptor, context)) return concealed();
-      return {
-        ...summary(descriptor),
-        input: descriptor.action.input,
-        output: descriptor.action.output,
-      };
-    },
-    // Discovery cannot authorize execution. Dispatch stays closed until Action mediation owns it.
-    'action.read': concealed,
-    'action.call': concealed,
-  };
-}
+    }
+  },
+};
 
 /** Public results contain only MCP-specific reference metadata. */
 function projectReference(value: VaultReferenceRecord) {
