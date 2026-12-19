@@ -3,132 +3,82 @@ status: Accepted
 ---
 # Vault Model
 
-This document defines OpenKit secret vault semantics.
+This document owns Vault references, Vault grants, Vault injection with its plan and receipt records, the evidence of Vault use, rotation and revocation, and the rule that secret material stays outside prompts, knowledge, Artifacts, logs and ordinary Workspace records.
 
-This document owns secret vault references, vault grants, the `VaultInjection` concept and its plan and receipt records, current vault-use evidence semantics, future vault-audit terminology, rotation and revocation semantics, and the rule that secret material stays outside prompts, knowledge, artifacts, logs, and ordinary workspace records.
+The Vault is the secure credential boundary for a Workspace or another declared scope. Agents need credentials for model providers, MCP servers, external APIs, repositories, cloud services and internal systems; the Vault lets Core reference, grant, inject, audit, rotate and revoke the use of a secret without putting the secret into any of those records.
 
-This document does not own permission policy, sandbox containment, knowledge semantics, agent setup fields, communication transports, storage layout, provider-native secret payloads, or concrete vault backend implementation.
-
-Vault is the secure credential boundary for workspaces and other declared scopes. It is separate from permission, sandbox, knowledge, agent config, communication, and storage, even though all of those aspects may reference vault records.
-
-## Purpose
-
-Agents often need access to credentials for model providers, MCP servers, external APIs, repositories, cloud services, or internal systems.
-
-The vault model gives Core a stable way to reference, grant, inject, audit, rotate, and revoke secret use without putting secret material into prompts, agent setup records, item logs, knowledge, normal workspace files, protocol payloads, or agent-visible diagnostics.
+This document does not own permission ([Policy](policy.md)), containment ([Sandbox](sandbox.md)), knowledge, agent setup fields, transports, storage layout, provider-native secret payloads or a concrete Vault backend. Those aspects can reference Vault records.
 
 ## Principles
 
-- Secret values are never normal workspace content.
-- Core records should carry vault references, grants, injection summaries, and audit metadata rather than secret values.
-- Permission decides whether a subject may use a vault reference; vault defines how secret material is referenced and injected.
-- Injection must be scoped, revocable, auditable, and outside agent prompt context.
-- Backend-specific storage handles and provider-native secret payloads are implementation projections unless promoted by a future core design.
+- A secret value is never ordinary Workspace content.
+- Core records carry Vault references, grants, injection summaries and audit metadata, never secret values.
+- Policy decides whether a subject may use a Vault reference; the Vault defines how secret material is referenced and injected.
+- Injection is scoped, revocable, auditable and outside the agent prompt context.
+- Backend storage handles and provider-native secret payloads are implementation details unless a Core design promotes them.
 
 ## Boundary
 
-Vault owns secret material and secret references.
-
-Permission decides whether a subject may use a vault reference.
-
-Sandbox constrains where and how injected credentials can be reached.
-
-Agent capability routing applies the runtime injection contract when a capability call needs a credential.
-
-Storage may persist vault metadata, references, grants, and audit records, but normal workspace storage must not store plaintext secret values.
+- The Vault owns secret material and secret references.
+- [Policy](policy.md) decides whether a subject may use a Vault reference.
+- The [Sandbox](sandbox.md) limits where and how an injected credential can be reached.
+- Capability routing ([Mediation](mediation.md)) applies the injection contract when a capability call needs a credential.
+- [Storage](storage.md) can keep Vault metadata, references, grants and audit records; ordinary Workspace storage never keeps a plain secret value.
 
 ## Scope
 
-Vault records may be server-scoped, user-scoped, or workspace-scoped.
+A Vault record belongs to the Server, a User or a Workspace. A Server provider configuration can use secret references for credentials of the whole deployment.
 
-Server-owned provider config may use secret references for deployment-level credentials. Cross-scope use must be explicit and auditable.
+- Use of a Vault record across scopes MUST be explicit and auditable. (`A-VLT-1`; enforced by: review)
 
 ## Core Concepts
 
-`SecretVault` is the secure boundary for one workspace or another declared scope.
+- `SecretVault` is the secure boundary for one Workspace or another declared scope.
+- `VaultReference` is a non-secret, stable reference to secret material.
+- `VaultGrant` records that a subject or a capability path may use a Vault reference under Policy.
+- `VaultInjection` is the governed act of making secret material available through an approved path. It has a plan before the effect, the backend resolution and the delivery to the target, and a receipt only after successful completion.
+- `VaultInjectionPlan` is the durable, non-secret plan for one approved injection path, written before the effect. It records the intended visibility, target, expiry behavior, revocation behavior, redaction and required backend capability. It does not prove that material was resolved or injected, and it does not authorize use.
+- `VaultInjectionReceipt` is the durable, non-secret fact that one planned injection completed successfully. It records the completion lineage and redacted outcome metadata.
+- `VaultUse` is the durable, non-secret evidence of one attempt to resolve material from the backend. It records success or a typed, redacted failure. It is not authorization and does not prove that delivery to the target completed.
+- `VaultAudit` is a reserved name for a future combined audit view of Vault activity. Until a design adds it, the evidence is `VaultUse` and the audit events that [Evidence](evidence.md) owns.
 
-`VaultReference` is a non-secret stable reference to secret material.
-
-`VaultGrant` records that a subject or capability path may use a vault reference under policy.
-
-`VaultInjection` is the governed umbrella concept for making secret material available through an approved path. It spans a pre-effect plan, the backend resolution and sink effect, and, only after successful completion, a receipt.
-
-`VaultInjectionPlan` is the durable non-secret pre-effect plan for one approved injection path. It records intended visibility, target, expiry behavior, revocation behavior, redaction, and required backend capability. It is not proof that material was resolved or injected and does not itself authorize use.
-
-`VaultInjectionReceipt` is the durable non-secret fact that one planned injection completed successfully. It records completion lineage and redacted outcome metadata. A denied, failed, interrupted, or unproven injection MUST NOT produce a receipt.
-
-`VaultUse` is the current durable non-secret evidence record for an attempted backend material resolution. It records either success or a typed redacted failure and is not authorization or proof that the downstream injection sink completed.
-
-`VaultAudit` is reserved for a future consolidated audit projection over Vault activity. No current schema, service, table, or public record implements it; current evidence consists of `VaultUse` and the audit events owned by the Audit aspect.
-
-These are conceptual record families, not a complete field list. The Vault specification owns their concrete non-secret record requirements.
+These are record families, not field lists; the record schemas own the exact non-secret fields.
 
 ## Authority And Projection Boundaries
 
-- `VaultReference` metadata is the durable Core identity and scope authority for a secret reference. The Vault backend separately owns secret material, material versions, revocation, and material-integrity facts.
-- `VaultGrant` is the durable use authority produced under permission policy. Every use MUST validate the active grant, reference, actor, target, lifetime, and injection path at the governed effect boundary.
-- `VaultInjectionPlan`, `VaultInjectionReceipt`, `VaultUse`, and audit events are durable non-secret records and evidence. They MUST NOT create, extend, restore, or substitute for a grant.
-- A plan's identity, original intended effect, target, grant lineage, and creation fact are immutable. A receipt's identity, successful completion fact, original plan and grant lineage, target execution lineage, and completion time are immutable. Lifecycle fields such as plan status or receipt revocation status are mutable projections over those facts; they MUST NOT rewrite history, retract completion, or claim that already exposed material was recalled.
-- App API, CLI, Web, Agent Environment Package, workspace export, and runtime-backend representations are projections. They MUST preserve these meanings, redact secret material and backend-private locators, and MUST NOT become a second authority.
+- `VaultReference` metadata is the durable Core identity and scope authority for a secret reference. The Vault backend separately owns the secret material, its versions, its revocation and its integrity facts. (`A-VLT-2`; enforced by: review)
+- `VaultGrant` is the durable use authority that Policy produces. Every use MUST validate the active grant, the reference, the actor, the target, the lifetime and the injection path at the governed effect boundary. (`A-VLT-3`; enforced by: review)
+- Plans, receipts, `VaultUse` records and audit events are durable, non-secret records and evidence. They MUST NOT create, extend, restore or replace a grant. (`A-VLT-4`; enforced by: review)
+- The identity, original intended effect, target, grant lineage and creation fact of a plan are immutable. The identity, successful completion fact, original plan and grant lineage, target execution lineage and completion time of a receipt are immutable. Lifecycle fields, such as the plan status or the receipt revocation status, are mutable views over those facts; they MUST NOT rewrite history, retract a completion or claim that already exposed material was recalled. (`A-VLT-5`; enforced by: review)
+- App API, command-line, Web, Agent Environment Package, Workspace export and runtime backend representations are projections. They MUST keep these meanings, MUST redact secret material and backend-private locators, and MUST NOT become a second authority. (`A-VLT-6`; enforced by: review)
 
 ## Lifecycle And Failure Semantics
 
-1. A reference becomes usable only after the backend has accepted its material and Core has a matching active non-secret `VaultReference`. Missing or contradictory backend and Core facts fail closed.
-2. A grant may be created only for an active reference under the owning permission policy. Revoked, expired, imported-history, wrong-scope, or wrong-target grants do not authorize an injection.
-3. NanoCore creates a `VaultInjectionPlan` after validating the intended target and visibility and before resolving material or invoking an injection sink. A plan remains a pre-effect description even when a later step fails.
-4. Backend resolution records one `VaultUse` success or typed failure. If authorization, resolution, or the injection sink fails, no `VaultInjectionReceipt` is created and no success may be inferred from the plan.
-5. NanoCore creates a `VaultInjectionReceipt` only after the planned sink effect completes successfully. If completion cannot be proved after interruption, the state is unknown rather than successful: no receipt may be fabricated, affected runtime state must be inspected or torn down at its existing lifecycle boundary, and any later attempt requires current authority.
-6. Rotation keeps the reference identity, creates a new backend material version, and makes that version current. A bounded backend grace period may keep an explicitly requested prior version resolvable; after grace it fails as expired. Existing plans, receipts, and use evidence remain immutable history and do not select a new version.
-7. Revocation immediately blocks future material resolution and can advance dependent plans and receipts without changing their original facts. Gateway and helper authority ends at the applicable attempt or grant fence, without a Sandbox Stop. A fence does not recall a bearer already returned by a helper. Direct exposure without a current end remains exposed and can remain `stale-session`; for-cause revocation and a narrower audience require physical containment by the runtime owner.
-8. Grant, plan, receipt, and material expiry is enforced when the corresponding governed boundary is evaluated. Stored expiry timestamps and status fields do not imply an implemented background transition; an expired fact fails closed even when its persisted status has not been advanced.
-9. A missing reference, grant, plan, material version, or required lineage; a stale or contradictory record; a locked or unavailable backend; an expired version; or a revoked reference produces a typed redacted failure. Failures may produce `VaultUse` and audit evidence, but never a successful receipt or implicit repair.
-10. Backend integrity disagreement remains failed closed. Recovery MUST use an explicitly owned reviewed cleanup or ordinary new-request path; plans, receipts, use evidence, and projections MUST NOT reconstruct material, settle an unknown effect, or repair backend state.
+- A reference becomes usable only after the backend has accepted its material and Core has a matching, active, non-secret `VaultReference`. Missing or contradictory backend and Core facts MUST fail closed. (`A-VLT-7`; enforced by: review)
+- A grant MAY be created only for an active reference under Policy. A revoked, expired, imported-history, wrong-scope or wrong-target grant MUST NOT authorize an injection. (`A-VLT-8`; enforced by: review)
+- Core MUST create the plan after it validates the intended target and visibility, and before it resolves material or delivers it. A plan stays a description of intent even when a later step fails. (`A-VLT-9`; enforced by: review)
+- Backend resolution records one `VaultUse` success or typed failure. If authorization, resolution or delivery fails, no receipt is created, and success MUST NOT be inferred from the plan. (`A-VLT-10`; enforced by: review)
+- Core MUST create a receipt only after the planned delivery completes successfully. If completion cannot be proved after an interruption, the state is unknown, not successful: no receipt is fabricated, the affected runtime state is inspected or torn down at its own lifecycle boundary, and any later attempt needs current authority. (`A-VLT-11`; enforced by: review)
+- Rotation MUST keep the reference identity, create a new backend material version and make that version current. A bounded backend grace period MAY keep an explicitly requested earlier version resolvable; after the grace period it fails as expired. Existing plans, receipts and use evidence stay immutable history and do not select the new version. (`A-VLT-12`; enforced by: review)
+- Revocation MUST block future material resolution at once. It can advance dependent plans and receipts without changing their original facts. Gateway and helper authority ends at the applicable attempt or grant fence without stopping the Sandbox, and a fence does not recall a credential that a helper already returned. Direct exposure with no current end stays exposed and can stay marked as a stale session; revocation for cause and a narrower audience need physical containment by the runtime owner. (`A-VLT-13`; enforced by: review)
+- Grant, plan, receipt and material expiry MUST be enforced when the governed boundary evaluates them. A stored expiry time or status does not mean that a background transition exists; an expired fact fails closed even when its stored status has not changed. (`A-VLT-14`; enforced by: review)
+- A missing reference, grant, plan, material version or required lineage, a stale or contradictory record, a locked or unavailable backend, an expired version or a revoked reference MUST produce a typed, redacted failure. A failure MAY produce `VaultUse` and audit evidence, but never a successful receipt or an implicit repair. (`A-VLT-15`; enforced by: review)
+- A disagreement about backend integrity stays failed closed. Recovery MUST use an explicitly owned, reviewed cleanup or an ordinary new request; plans, receipts, use evidence and projections MUST NOT rebuild material, settle an unknown effect or repair backend state. (`A-VLT-16`; enforced by: review)
 
 ## Injection Contract
 
-Secret values must be injected outside agent prompt context.
-
-Each concrete injection path MUST define where the secret is visible, how long it is valid, how it is revoked, which backend capability it requires, and which non-secret evidence it records. Only authority-bearing credentials and permissions use credential-exposure checks. Configuration and confidential content use their existing audience and access checks. A mediated use checks the original open attempt, authenticated run binding, deadline, current grant, and applicable material version before delivery. A refusal carries no material. A receipt exposes `exposureClass` and `expiresAt` without exposing material. A receipt with no credential-exposure metadata remains readable and does not prove exposure end.
-
-The Core receipt can retain the original attempt and one exposure class: `mediated-handle`, `short-lived-token`, or `guest-direct-bytes`. The historical `exposureEndedAt` value stays readable and receives no new writes. A timestamp is not erasure. Revocation does not recall bytes copied outside the sink, stop the Sandbox, or revoke the grant. Unknown exposure counts as exposed. An exposed Sandbox is not reused warm, including after restart. The runtime owner refuses a credential-dependent launch if it cannot enforce one-shot isolation. Receipt metadata grants no authority to use material. For-cause containment follows the retained exposure attempt and the physical creator pin even after local member close removes the runtime binding. Missing or contradictory Stop proof reports containment unresolved; absent runtime metadata does not prove removal.
-
-Vault ciphertext, authenticated backend metadata, and the external master-key file are not normal Workspace storage.
-
-The injection boundary is invariant across deployment shapes. Desktop-embedded, server, container, remote, and managed deployments all keep secret values inside a vault backend or a Core-controlled injection path, and agents receive credentials only through an approved injection path such as a gateway, proxy, or adapter mechanism. No deployment shape, release artifact, container image, or operator procedure may require writing a secret value into a prohibited surface in order to work; a shape that appears to require it is unsupported until an injection path covers it.
-
-## Prohibited Surfaces
-
-Secret values must not appear in:
-
-- agent config or agent setup records
-- agent catalog entries
-- agent, deployment, or container manifests
-- container images and other release artifacts
-- item payloads
-- knowledge entries
-- protocol errors
-- normal workspace files
-- logs intended for product surfaces
-- sandbox summaries
-- capability call audit records
+- Secret values MUST be injected outside the agent prompt context. (`A-VLT-17`; enforced by: review)
+- Each concrete injection path MUST define where the secret is visible, how long it is valid, how it is revoked, which backend capability it needs, and which non-secret evidence it records. (`A-VLT-18`; enforced by: review)
+- Only credentials and permissions that carry authority use the credential-exposure checks; configuration and confidential content use their own audience and access checks. A mediated use MUST check the original open attempt, the authenticated run binding, the deadline, the current grant and the applicable material version before delivery. A refusal MUST carry no material. (`A-VLT-19`; enforced by: review)
+- A receipt shows its exposure class and its expiry time without exposing material. It records the original attempt and one exposure class: a mediated handle, a short-lived token, or direct bytes inside the guest. A receipt without credential-exposure metadata stays readable and does not prove that exposure ended. A historical exposure end time stays readable and gets no new writes, because a time stamp is not erasure. Receipt metadata MUST NOT grant authority to use material. (`A-VLT-20`; enforced by: review)
+- Revocation does not recall bytes copied outside the delivery target, stop the Sandbox or revoke the grant. Unknown exposure MUST count as exposed. An exposed Sandbox MUST NOT be reused warm, also after a restart. The runtime owner MUST refuse a launch that depends on a credential when it cannot enforce one-shot isolation. (`A-VLT-21`; enforced by: review)
+- Containment for cause MUST follow the retained exposure attempt and the physical creator of the Sandbox, also after a local member close removed the runtime binding. Missing or contradictory proof of a stop reports containment as unresolved; absent runtime metadata does not prove removal. (`A-VLT-22`; enforced by: review)
+- Vault ciphertext, authenticated backend metadata and the external master key are not ordinary Workspace storage. (`A-VLT-23`; enforced by: review)
 
 ## Invariants
 
-- Secret values MUST NOT appear in prompts, agent setup records, item payloads, knowledge entries, context packages, protocol errors, normal workspace files, product logs, sandbox summaries, or capability-call audit records.
-- Vault references MUST be non-secret stable references rather than encoded secret material.
-- Vault injection MUST happen outside agent prompt context.
-- Vault use MUST be auditable by reference, scope, actor context, and injection path without recording the secret value.
-- A `VaultInjectionPlan` MUST exist before its effect and MUST NOT be interpreted as evidence that injection occurred.
-- A `VaultInjectionReceipt` MUST exist only for a successfully completed injection.
-- `VaultUse` MUST record backend resolution success or typed failure without becoming use authority or sink-completion proof.
-- Cross-scope vault use MUST be explicit and auditable.
-- Deployment shape, release packaging, and operator procedure MUST NOT require writing a secret value into a prohibited surface; secret values MUST stay in a vault backend or a Core-controlled injection path in every deployment shape.
-
-## Related Docs
-
-- `docs/core/core-concepts.md`
-- `docs/core/policy.md`
-- `docs/core/sandbox.md`
-- `docs/core/mediation.md`
-- `docs/core/communication.md`
-- `docs/core/storage.md`
+- Secret values MUST NOT appear in prompts, agent configuration or setup records, agent catalog entries, agent, deployment or container manifests, container images or other release artifacts, Item payloads, knowledge entries, context packages, protocol errors, ordinary Workspace files, logs for product surfaces, Sandbox summaries or capability-call audit records. (`A-VLT-24`; enforced by: review)
+- A Vault reference MUST be a non-secret, stable reference, never encoded secret material. (`A-VLT-25`; enforced by: review)
+- Vault use MUST be auditable by reference, scope, actor context and injection path, without recording the secret value. (`A-VLT-26`; enforced by: review)
+- A plan MUST exist before its effect and MUST NOT be read as evidence that injection happened. A receipt MUST exist only for a successfully completed injection. A `VaultUse` record MUST record backend resolution success or a typed failure and MUST NOT become use authority or proof of delivery. (`A-VLT-27`; enforced by: review)
+- The injection boundary is the same for every deployment shape: desktop-embedded, server, container, remote and managed. Secret values MUST stay in a Vault backend or a Core-controlled injection path, and agents MUST receive credentials only through an approved injection path, such as a gateway, a proxy or an adapter. A deployment shape, release artifact, container image or operator procedure MUST NOT require a secret value in a prohibited surface; a shape that seems to need it is unsupported until an injection path covers it. (`A-VLT-28`; enforced by: review)
