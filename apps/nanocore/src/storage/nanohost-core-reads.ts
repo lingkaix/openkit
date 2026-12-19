@@ -1172,59 +1172,82 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             };
           }
           const core = bindCoreSqlite(sqlite, opening.dataRoot);
-          if (params.mode === 'attempt') {
-            const released = requireSchedulerExecutionAttempt(core, params.attemptId);
-            return valueResult({
-              phase: released.phase,
-              fenceRef: released.fenceRef,
-            }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
-          }
           if (params.mode === 'terminal') {
             return valueResult({
               settled: inspectCoreNanoHostTerminalRelease(core, params.input).state === 'settled',
             }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
           }
+          // The attempt validation precedes the owner opening so a missing attempt fails
+          // exactly as before; both remaining modes share the single Native read opening.
+          const released =
+            params.mode === 'attempt'
+              ? requireSchedulerExecutionAttempt(core, params.attemptId)
+              : undefined;
           const nativeSqlite = new Database(params.nativePath, {
             readonly: true,
             fileMustExist: true,
           });
-          const wsPath = workspaceDbPath(opening.dataRoot, params.workspaceId);
-          const wsStat = lstatSync(wsPath);
-          const wsHandle = openControlStoreProductReadHandle(wsPath, {
-            kind: 'workspace',
-            workspaceId: params.workspaceId,
-          });
           try {
             nativeSqlite.pragma('query_only = ON');
             nativeSqlite.pragma('busy_timeout = 1000');
-            if (`${wsStat.dev}:${wsStat.ino}` !== params.workspaceIdentity) {
-              return valueResult({ settled: false }) as AsyncReadResult<
+            if (released) {
+              const memberCloseOutstanding =
+                released.launchId !== null &&
+                drizzle(nativeSqlite).get(sql`SELECT 1 AS present
+                  FROM harness_handles handle JOIN harness_instance_records harness
+                    ON harness.harness_instance_id=handle.harness_instance_id
+                  WHERE handle.launch_id=${released.launchId}
+                    AND handle.workspace_id=${released.workspaceId}
+                    AND handle.thread_id=${released.threadId}
+                    AND harness.operation='session.close'
+                    AND json_extract(harness.command_body_json,'$.launchId')=handle.launch_id
+                    AND json_extract(harness.command_body_json,'$.harnessHandleId')=handle.harness_handle_id
+                  LIMIT 1`) !== undefined;
+              return valueResult({
+                phase: released.phase,
+                fenceRef: released.fenceRef,
+                memberCloseOutstanding,
+              }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+            }
+            if (params.mode !== 'recovery')
+              throw new Error('NanoHost terminal release inspection mode is unknown.');
+            const wsPath = workspaceDbPath(opening.dataRoot, params.workspaceId);
+            const wsStat = lstatSync(wsPath);
+            const wsHandle = openControlStoreProductReadHandle(wsPath, {
+              kind: 'workspace',
+              workspaceId: params.workspaceId,
+            });
+            try {
+              if (`${wsStat.dev}:${wsStat.ino}` !== params.workspaceIdentity) {
+                return valueResult({ settled: false }) as AsyncReadResult<
+                  CoreWriteReadQueryMap[QueryName]['result']
+                >;
+              }
+              const workspace = bindWorkspaceSqlite(
+                wsHandle.sqlite,
+                opening.dataRoot,
+                params.workspaceId
+              );
+              const settled = nativeSqlite
+                .transaction(() =>
+                  wsHandle.sqlite
+                    .transaction(
+                      () =>
+                        inspectCoreNanoHostRecoveryRelease(core, params.input, {
+                          native: nativeSqlite,
+                          workspace,
+                        }).state === 'settled'
+                    )
+                    .deferred()
+                )
+                .deferred();
+              return valueResult({ settled }) as AsyncReadResult<
                 CoreWriteReadQueryMap[QueryName]['result']
               >;
+            } finally {
+              wsHandle.sqlite.close();
             }
-            const workspace = bindWorkspaceSqlite(
-              wsHandle.sqlite,
-              opening.dataRoot,
-              params.workspaceId
-            );
-            const settled = nativeSqlite
-              .transaction(() =>
-                wsHandle.sqlite
-                  .transaction(
-                    () =>
-                      inspectCoreNanoHostRecoveryRelease(core, params.input, {
-                        native: nativeSqlite,
-                        workspace,
-                      }).state === 'settled'
-                  )
-                  .deferred()
-              )
-              .deferred();
-            return valueResult({ settled }) as AsyncReadResult<
-              CoreWriteReadQueryMap[QueryName]['result']
-            >;
           } finally {
-            wsHandle.sqlite.close();
             nativeSqlite.close();
           }
         }

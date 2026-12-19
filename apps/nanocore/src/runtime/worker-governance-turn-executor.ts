@@ -1174,7 +1174,8 @@ export interface WorkerGovernanceTurnExecutorOptions {
     | ((
         attemptId: string,
         fenceRef: string,
-        mode?: 'recovery' | 'unused-preparation' | 'ready-binding'
+        mode?: 'recovery' | 'unused-preparation' | 'ready-binding',
+        options?: { readonly memberCloseout?: true }
       ) => Promise<void>)
     | undefined;
   /** The admitted Native Harness writer that the factory uses for its own Sandbox drains. */
@@ -1403,8 +1404,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       current = await readReleasedResidentAsync(
         this.coreDb,
         scope,
-        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
-        true
+        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId
       );
     } catch (error) {
       if (error instanceof WorkerGovernanceCapacityUnavailableError) throw error;
@@ -1526,8 +1526,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const verified = await readReleasedResidentAsync(
         this.coreDb,
         scope,
-        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
-        true
+        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId
       );
       if (!verified || verified.runId !== current.runId || verified.id !== current.id)
         throw new TurnStartValidationError(
@@ -1662,8 +1661,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const refreshed = await readReleasedResidentAsync(
         this.coreDb,
         scope,
-        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
-        true
+        (await this.backend.readThreadHandleLaunch?.(scope))?.launchId
       );
       if (!refreshed || refreshed.runId !== current.runId || refreshed.id !== current.id) {
         throw new TurnStartValidationError(
@@ -1924,8 +1922,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const current = await readReleasedResidentAsync(
       this.coreDb,
       scope,
-      (await this.backend.readThreadHandleLaunch?.(scope))?.launchId,
-      true
+      (await this.backend.readThreadHandleLaunch?.(scope))?.launchId
     );
     await verifyPreparedSessionPlan(current);
     if (!this.backend.prepareHarnessContinuity) {
@@ -5123,6 +5120,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         original.workspaceId,
         original.turnId
       );
+      let terminalMemberClose:
+        | { readonly identity: WorkerGovernanceBackendSessionIdentity }
+        | undefined;
       if (
         original.backendId === 'nanohost' &&
         original.launchId === environmentPackage.scope.launchId &&
@@ -5148,6 +5148,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 this.readNanoHostEnvironment
               )
             : null;
+        const identity = await this.backend.planSession(environmentPackage);
         if (
           !resident?.nativeHandleDigest ||
           resident.id !== original.launchId ||
@@ -5158,10 +5159,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           resident.occupiedTurnId !== null ||
           (resident.state !== 'claimed' && resident.state !== 'closing')
         ) {
-          await this.backend.cleanupSession(await this.backend.planSession(environmentPackage), {
+          await this.backend.cleanupSession(identity, {
             failedCloseout: false,
             wholeSandbox: true,
           });
+        } else {
+          terminalMemberClose = { identity };
         }
         await getControlStoreWorkerClient().journal(
           { dataRoot: this.coreDb!.dataRoot },
@@ -5174,6 +5177,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             stopOriginalKey: task.stopObligations.originalKey,
           }
         );
+        if (terminalMemberClose) {
+          await this.backend.cleanupSession(terminalMemberClose.identity, {
+            failedCloseout: false,
+            memberCloseout: true,
+          });
+        }
       }
       // Scope release wakes the FIFO. Finish any required cleanup before offering its slot.
       if (
@@ -5181,8 +5190,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         original.backendId === 'nanohost' &&
         original.deadline !== null &&
         original.disposition === 'accepted'
-      )
-        await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
+      ) {
+        if (terminalMemberClose) {
+          await this.releaseTerminalScopes?.(original.attemptId, fenceRef, undefined, {
+            memberCloseout: true,
+          });
+          await this.backend.releaseTerminalMemberCloseCapacity?.(original.attemptId);
+        } else {
+          await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
+        }
+      }
     };
     let attempt = await requireSchedulerExecutionAttemptAsync(this.coreDb, attemptId);
     if (attempt.deadline === null && attempt.operationId !== null && this.readNanoHostEnvironment) {

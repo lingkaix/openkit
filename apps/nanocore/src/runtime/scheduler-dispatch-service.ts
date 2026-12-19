@@ -58,11 +58,14 @@ export function startSchedulerDispatchRetryService(
   }
 
   let stopped = false;
+  let activeRuns = 0;
+  let wakeAfterActiveRun = false;
   const runOnce = async (): Promise<SchedulerDispatchLoopResult | null> => {
     if (stopped) {
       return null;
     }
 
+    activeRuns += 1;
     try {
       const snapshot = input.runtimeConfigSnapshot();
       return await runSchedulerDispatchLoop({
@@ -81,6 +84,12 @@ export function startSchedulerDispatchRetryService(
     } catch (error) {
       input.onError?.(error);
       return null;
+    } finally {
+      activeRuns -= 1;
+      if (activeRuns === 0 && wakeAfterActiveRun) {
+        wakeAfterActiveRun = false;
+        void runOnce();
+      }
     }
   };
   const setTimer = input.setInterval ?? setInterval;
@@ -94,7 +103,8 @@ export function startSchedulerDispatchRetryService(
     wakeScheduled = true;
     queueMicrotask(() => {
       wakeScheduled = false;
-      void runOnce();
+      if (activeRuns > 0) wakeAfterActiveRun = true;
+      else void runOnce();
     });
   });
   void runOnce();

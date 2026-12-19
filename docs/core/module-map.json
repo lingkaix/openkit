@@ -1336,6 +1336,7 @@
         "apps/nanocore/src/runtime/nanohost-image-journal.ts",
         "apps/nanocore/src/runtime/nanohost-prior-epoch.ts",
         "apps/nanocore/src/runtime/nanohost-sandbox-objects.ts",
+        "apps/nanocore/src/runtime/nanohost-terminal-member-close.ts",
         "apps/nanocore/src/runtime/nanohost-transfer-objects.ts",
         "apps/nanocore/src/runtime/native-resume-selection.ts",
         "apps/nanocore/src/runtime/orchestrator.ts",

@@ -664,7 +664,6 @@ async function runPublicWorkerMcpTurn(input: {
 
   if (input.retiringSandbox) {
     const retiring = input.retiringSandbox;
-    let sessionClosed = false;
     let bridgeClosed = false;
     let sandboxDeleted = false;
     const retireDeadline = Date.now() + 30_000;
@@ -680,24 +679,15 @@ async function runPublicWorkerMcpTurn(input: {
         204,
         responseFailure('retire workspace.collect poll', collection)
       );
-      if (!sessionClosed) {
-        const nextHarness = await pollHarness(
-          h2,
-          retiring.integrationBindingRef,
-          retiring.sandboxBindingRef
-        );
-        if (nextHarness.status === 200) {
-          const command = parseJson(nextHarness, 'retire session.close command');
-          assert.equal(command.operation, 'session.close');
-          await settleHarness(h2, retiring.integrationBindingRef, command, {
-            privateState: 'absent',
-            state: 'closed',
-          });
-          sessionClosed = true;
-          continue;
-        }
-        assert.equal(nextHarness.status, 204, responseFailure('retire Harness poll', nextHarness));
-      }
+      // The exact member close in the predecessor closeout already disposed the retiring
+      // member and removed its handle: retirement dispatches no second session.close for
+      // a disposed member, so the Harness poll stays empty throughout the teardown.
+      const nextHarness = await pollHarness(
+        h2,
+        retiring.integrationBindingRef,
+        retiring.sandboxBindingRef
+      );
+      assert.equal(nextHarness.status, 204, responseFailure('retire Harness poll', nextHarness));
       if (!bridgeClosed) {
         const closing = await pollEffect(h2, 'bridge.close');
         if (closing.status === 200) {
@@ -733,7 +723,6 @@ async function runPublicWorkerMcpTurn(input: {
       }
       await sleep(10);
     }
-    assert.ok(sessionClosed, 'Retiring Sandbox session.close was not dispatched.');
     assert.ok(bridgeClosed, 'Retiring Sandbox bridge.close was not dispatched.');
     assert.ok(sandboxDeleted, 'Retiring Sandbox sandbox.delete was not dispatched.');
   }
@@ -1132,9 +1121,12 @@ async function runPublicWorkerMcpTurn(input: {
   const exports: Array<{ presence: string; relativePath: string }> = [];
   let bridgeClosed = false;
   let sandboxDeleted = false;
+  let memberCloseSettled = false;
   const closeDeadline = Date.now() + 30_000;
   while (
-    (reusableHandle ? task.state !== 'completed' : !sandboxDeleted || task.state !== 'completed') &&
+    (reusableHandle
+      ? task.state !== 'completed' || !memberCloseSettled
+      : !sandboxDeleted || task.state !== 'completed') &&
     Date.now() < closeDeadline
   ) {
     throwIfFailed(taskFailure);
@@ -1165,8 +1157,29 @@ async function runPublicWorkerMcpTurn(input: {
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
-    // Under rc2 N=1, non-reusable terminal inspection takes whole Stop instead of local session.close.
+    // lifecycle-contract.json K5 and docs/core/sandbox.md: closeout disposes the exact
+    // predecessor member through its own session.close before the Task completes; the warm
+    // Sandbox attachment stays for the successor. Under rc2 N=1, non-reusable terminal
+    // inspection takes whole Stop instead of local session.close.
     const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
+    if (nextHarness.status === 200) {
+      const command = parseJson(nextHarness, 'closeout session.close command');
+      assert.equal(command.operation, 'session.close');
+      assert.equal(
+        reusableHandle,
+        true,
+        'Non-reusable closeout must not dispatch a local member close.'
+      );
+      assert.equal(command.body.launchId, environmentPackage.scope.launchId);
+      harnessOperations.push(command.operation);
+      await settleHarness(h2, integrationBindingRef, command, {
+        childState: 'absent',
+        privateState: 'absent',
+        state: 'closed',
+      });
+      memberCloseSettled = true;
+      continue;
+    }
     assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
     if (!reusableHandle && !bridgeClosed) {
       const closing = await pollEffect(h2, 'bridge.close');
@@ -1218,9 +1231,16 @@ async function runPublicWorkerMcpTurn(input: {
       const replayBody = StartTaskModeResponseSchema.parse(await replay.json());
       assert.equal(replayBody.turn?.id, admitted.turn.id);
       task = replayBody;
+      if (reusableHandle && task.state === 'completed')
+        assert.ok(
+          memberCloseSettled,
+          'The Task completed before its exact member close acknowledgement settled (K5).'
+        );
     }
     if (
-      reusableHandle ? task.state !== 'completed' : !sandboxDeleted || task.state !== 'completed'
+      reusableHandle
+        ? task.state !== 'completed' || !memberCloseSettled
+        : !sandboxDeleted || task.state !== 'completed'
     ) {
       await sleep(10);
     }
@@ -1228,8 +1248,15 @@ async function runPublicWorkerMcpTurn(input: {
   if (!reusableHandle) {
     assert.ok(bridgeClosed, 'NanoHost N=1 whole Stop bridge.close was not dispatched.');
     assert.ok(sandboxDeleted, 'NanoHost N=1 whole Stop sandbox.delete was not dispatched.');
+  } else {
+    assert.ok(memberCloseSettled, 'Terminal member closeout session.close was not dispatched.');
   }
-  assert.deepEqual(harnessOperations, ['session.open', 'turn.start', 'session.inspect']);
+  assert.deepEqual(
+    harnessOperations,
+    reusableHandle
+      ? ['session.open', 'turn.start', 'session.inspect', 'session.close']
+      : ['session.open', 'turn.start', 'session.inspect']
+  );
   const captureRelativeRoot = `${environmentPackage.scope.threadId}/codex/capture/${environmentPackage.scope.turnId}/`;
   assert.deepEqual(exports, [
     { presence: 'required', relativePath: `${captureRelativeRoot}events.jsonl` },

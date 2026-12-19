@@ -115,21 +115,17 @@ export function readResidentWorker(
 export async function readReleasedResidentAsync(
   core: CoreDb | null,
   scope: { workspaceId: string; threadId: string },
-  launchId: string | undefined,
-  allowClosing = false
+  launchId: string | undefined
 ) {
   if (!launchId) return null;
   if (!core) throw new Error('Missing resident Worker owner.');
   const subject = { workspaceId: scope.workspaceId, threadId: scope.threadId };
   const read = () => requireNanoHostSnapshot(core, 'nanohost.resident-worker', [subject]);
   const row = await read();
-  if (
-    !row ||
-    row.id !== launchId ||
-    (row.state !== 'claimed' && !(allowClosing && row.state === 'closing')) ||
-    row.occupiedTurnId ||
-    !row.releasedAt
-  )
+  if (!row) return null;
+  if (row.id !== launchId) throw new Error('Missing original participant release.');
+  if (row.state === 'closing') return null;
+  if (row.state !== 'claimed' || row.occupiedTurnId || !row.releasedAt)
     throw new Error('Missing original participant release.');
   const pkg = (
     await findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync(
@@ -141,7 +137,10 @@ export async function readReleasedResidentAsync(
   )?.snapshot;
   if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
     throw new Error('Invalid resident Worker package.');
-  if (!isDeepStrictEqual(row, await read()))
+  const verified = await read();
+  if (!verified) return null;
+  if (verified.state === 'closing' && verified.id === row.id) return null;
+  if (!isDeepStrictEqual(row, verified))
     throw new Error('Resident Worker changed during package verification.');
   return { ...row, sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg) };
 }

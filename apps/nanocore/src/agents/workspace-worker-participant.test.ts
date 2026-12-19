@@ -2,11 +2,17 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt-records.js';
+import { startSchedulerDispatchRetryService } from '../runtime/scheduler-dispatch-service.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   currentAdmittedTestNanoHostStorage,
+  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -26,10 +32,11 @@ import {
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { setTestNanoHostSandboxSlots } from '../test-support/sandbox-volume-records.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
-it('projects the occupied Worker and removes it after physical deletion', async () => {
+it('projects the occupied Worker and removes it after the exact member close without Sandbox deletion', async () => {
   const cleanups: Array<() => Promise<void>> = [];
   const workspaceId = DEMO_WORKSPACE_ID;
   try {
@@ -52,7 +59,27 @@ it('projects the occupied Worker and removes it after physical deletion', async 
     await openAdmittedTestNanoHost(coreDb);
     await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
     await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: 'target_local' });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    // Two Host slots isolate the thread-exact closing-member admission guard: with a free
+    // slot the successor would start elsewhere unless the exact closing member blocks it.
+    await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      setTestNanoHostSandboxSlots(sqlite, 'target_local', 2)
+    );
+    const releaseClose = Promise.withResolvers<void>();
+    let firstLaunchId: string | undefined;
+    let closeHeld = false;
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      afterHarnessQueue: async (command) => {
+        if (command.operation === 'session.open' && !firstLaunchId)
+          firstLaunchId = String((command.body as { launchId?: unknown }).launchId);
+        if (
+          command.operation === 'session.close' &&
+          (command.body as { launchId?: unknown }).launchId === firstLaunchId
+        ) {
+          closeHeld = true;
+          await releaseClose.promise;
+        }
+      },
+    });
     const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
     // Reuse the fixture's admitted NanoHost owner so the active TargetPublicationBarrier stays single-writer.
     const nanoHostStorage = {
@@ -72,7 +99,27 @@ it('projects the occupied Worker and removes it after physical deletion', async 
       providerRegistry,
       openKitConfig: { defaults: { defaultAgentId: setup.manifest.id } },
     });
+    const retry = startSchedulerDispatchRetryService({
+      coreDb,
+      store,
+      turnExecutor: native.executor,
+      executionBackend: native.executor.executionBackend!,
+      intervalMs: 30_000,
+      setInterval: () => 0,
+      clearInterval: () => {},
+      runtimeConfigSnapshot: () =>
+        createInMemoryRuntimeConfigSnapshot({
+          dataRoot: coreDb.dataRoot,
+          agentManifests: [setup.manifest],
+          gatewayConfig: createTestGatewayConfig(),
+          providerRegistry,
+          workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
+          openKitConfig: {},
+        }),
+    });
     cleanups.push(async () => {
+      retry.stop();
+      releaseClose.resolve();
       await native.restore();
       await disposeTestStore(dataRoot, coreDb);
     });
@@ -80,6 +127,8 @@ it('projects the occupied Worker and removes it after physical deletion', async 
       app,
       setup,
       native,
+      closeHeld: () => closeHeld,
+      releaseClose,
       async startTask(requestId: string, input: string) {
         const response = await app.request(
           ...operationRequest(
@@ -122,9 +171,51 @@ it('projects the occupied Worker and removes it after physical deletion', async 
       turn.completion.resolve();
       await turn.execution;
     }
+    // Closeout dispatches the exact member close, held outstanding here. While the
+    // acknowledgement is outstanding the predecessor member is Closing: it still occupies its
+    // open-session capacity, so the inventory keeps projecting it and a same-Thread successor
+    // stays queued for capacity instead of starting.
+    await vi.waitFor(() => expect(live.closeHeld()).toBe(true), { timeout: 10000 });
     await vi.waitFor(() => expect(live.readOpenAttempts()).toEqual([]), { timeout: 10000 });
-    expect(live.native.effects.map((x) => x.kind)).toContain('sandbox.delete');
-    expect(await workers()).toEqual([]);
+    await vi.waitFor(
+      async () => {
+        expect(await workers()).toMatchObject([
+          { ...resident, participantState: 'closing', turnOccupied: false },
+        ]);
+      },
+      { timeout: 10000 }
+    );
+    const secondTurnId = await live.startTask(
+      '019af588-0201-7000-8000-000000000002',
+      'Continue in the same Thread'
+    );
+    const secondTurn = live.native.executionFor(secondTurnId);
+    void secondTurn.execution.catch(() => undefined);
+    const launchesBefore = live.native.executor.launches;
+    const holdDeadline = Date.now() + 1_500;
+    while (Date.now() < holdDeadline) {
+      expect(live.native.executor.launches).toBe(launchesBefore);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    // Once the exact session.close acknowledgement settles, the member is disposed: capacity
+    // releases, the inventory stops projecting the predecessor, and the queued successor starts
+    // on the retained Sandbox. Neither close requires Sandbox deletion (docs/core/sandbox.md).
+    live.releaseClose.resolve();
+    await vi.waitFor(() => expect(live.native.executor.launches).toBeGreaterThan(launchesBefore), {
+      timeout: 15000,
+    });
+    await secondTurn.launched.promise;
+    await vi.waitFor(
+      async () => {
+        expect(await workers()).toMatchObject([
+          { ...resident, participantState: 'claimed', turnOccupied: true },
+        ]);
+      },
+      { timeout: 10000 }
+    );
+    expect(live.native.effects.map((x) => x.kind)).not.toContain('sandbox.delete');
+    secondTurn.completion.resolve();
+    await secondTurn.execution.catch(() => undefined);
     const replay = await live.app.request(
       ...operationRequest(
         'task.start',

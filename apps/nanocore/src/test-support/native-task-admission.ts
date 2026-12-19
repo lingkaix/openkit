@@ -798,9 +798,9 @@ export async function createNativeTaskAdmissionFixture(
           : owner.releaseIdleSandboxStorage,
       },
       releaseTerminalScopes: options.beforeTerminalScopeRelease
-        ? async (attemptId, fenceRef, mode) => {
+        ? async (attemptId, fenceRef, mode, releaseOptions) => {
             await options.beforeTerminalScopeRelease!(attemptId, fenceRef);
-            await owner.releaseTerminalScopes(attemptId, fenceRef, mode);
+            await owner.releaseTerminalScopes(attemptId, fenceRef, mode, releaseOptions);
           }
         : owner.releaseTerminalScopes,
       writeStorageAttachment: options.afterStorageReservation

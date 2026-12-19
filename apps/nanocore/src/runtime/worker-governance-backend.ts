@@ -1263,10 +1263,14 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
     options?: {
       readonly failedCloseout: boolean;
       readonly wholeSandbox?: boolean;
+      readonly memberCloseout?: true;
       /** Carries the guarded first cleanup of the original disposed capture. */
       readonly resumeAbandonedCapture?: true;
     }
   ): Promise<void>;
+
+  /** Joins terminal Core scope release with the exact member close before waking capacity. */
+  releaseTerminalMemberCloseCapacity?(attemptId: string): void | Promise<void>;
 
   /**
    * Materializes a package into backend-native runtime state.

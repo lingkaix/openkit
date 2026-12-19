@@ -216,6 +216,12 @@ import {
   type NanoHostSessionDispatch,
 } from './nanohost-session-dispatch.js';
 import {
+  attachReleaseTerminalMemberCloseCapacity,
+  closeTerminalHarnessMember,
+  inspectEmptyResidentSandbox,
+  markTerminalMemberCloseRelease,
+} from './nanohost-terminal-member-close.js';
+import {
   executeTurnTransferObject,
   isTurnTransferObjectOperation,
 } from './nanohost-transfer-objects.js';
@@ -897,6 +903,7 @@ interface PendingNanoHostHarnessOperation {
     readonly authority: NonNullable<ReturnType<typeof readNanoHostIdleCloseAuthority>>;
     readonly drain?: IdleSandboxCloseDrain;
     readonly memberHandoff?: true;
+    readonly memberCloseout?: true;
     readonly successorAttemptId?: string;
     prepared?: PreparedNanoHostHarnessOperation;
   };
@@ -976,11 +983,20 @@ interface IdleSandboxCloseDrain {
 interface NanoHostHarnessHandleCloseOwner {
   readonly inspection: NanoHostHarnessContinuityInspection;
   readonly memberHandoff?: true;
+  readonly memberCloseout?: true;
   readonly successorAttemptId?: string;
   readonly drain?: IdleSandboxCloseDrain;
   readonly loginDeparture?: WorkerGovernanceHarnessContinuityInput['loginDeparture'];
   pending: PendingNanoHostHarnessOperation | null;
 }
+
+type NanoHostDurableMemberClose =
+  | { readonly kind: 'handoff'; readonly successorAttemptId: string }
+  | {
+      readonly kind: 'closeout';
+      readonly attemptId: string;
+      readonly queued: () => void;
+    };
 
 /** One compatible physical Sandbox and Harness retained across AgentSessions and Turns. */
 interface NanoHostSharedHarness {
@@ -1141,6 +1157,7 @@ function isWorkerAcknowledgementUnavailable(error: unknown): boolean {
 class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Configured identity is shared by admission, effects and observations; deployment placement adds no target. */
   public readonly id = 'nanohost';
+  releaseTerminalMemberCloseCapacity?: (attemptId: string) => void;
   private workspaceCollectionPublisher:
     | ((
         environmentPackage: AgentEnvironmentPackage,
@@ -1157,6 +1174,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.workspaceCollectionPublisher = publisher;
   }
   private readonly harnessHandleCloseOwners = new Map<string, NanoHostHarnessHandleCloseOwner>();
+  private readonly terminalMemberCloseReleases = new Map<
+    string,
+    { close: boolean; scopes: boolean }
+  >();
   private readonly cleanupRecoveryResults = new Map<
     string,
     Promise<{ readonly kind: 'bridge.close' | 'sandbox.delete'; readonly result: unknown }>
@@ -1227,6 +1248,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     private readonly isRestartHeld?: (attemptId: string) => boolean
   ) {
     this.observations = new TurnNanoHostReads(this.coreDb.dataRoot, this.nanoHostOwner);
+    attachReleaseTerminalMemberCloseCapacity(this, {
+      terminalMemberCloseReleases: this.terminalMemberCloseReleases,
+      dataRoot: this.coreDb.dataRoot,
+    });
   }
   private readonly observations: TurnNanoHostReads;
 
@@ -1443,6 +1468,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const idleClose = pending.coreIdleClose;
     if (idleClose) {
+      const memberClose = idleClose.memberHandoff === true || idleClose.memberCloseout === true;
       const prepared = idleClose.prepared;
       if (
         command.operation !== 'session.close' ||
@@ -1455,7 +1481,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const requireIdleClose = async () => {
         if (idleClose.drain) await this.requireIdleSandboxCloseDrain(session, idleClose.drain);
         if (
-          idleClose.memberHandoff &&
+          memberClose &&
           !(await this.observations.snapshot('nanohost.warm-closing', [
             session.harnessInstanceId,
             prepared.command.body,
@@ -1484,7 +1510,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               ]);
         signal?.throwIfAborted();
 
-        if (idleClose.memberHandoff && pending.closeDeparture?.expectedReferenceId)
+        if (memberClose && pending.closeDeparture?.expectedReferenceId)
           throw new Error('NanoHost credential exposure requires physical retirement (M7).');
 
         if (
@@ -1503,7 +1529,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // The Native member seal checked B09 eligibility; the storage worker reruns the capture gate.
       await this.verifyCaptureAtGate({
         attemptId: session.attemptId,
-        requiredBoundary: 'successor',
+        requiredBoundary: idleClose.memberCloseout ? 'turn-end' : 'successor',
         ...(idleClose.memberHandoff && idleClose.successorAttemptId
           ? { successorAttemptId: idleClose.successorAttemptId }
           : {}),
@@ -2957,6 +2983,38 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
           return result === 'closed' ? 'absent' : result;
         }
+        if (input.reuseAllowed && input.environmentPackage.scope.launchId === input.launchId) {
+          const emptyResident = await inspectEmptyResidentSandbox({
+            sandboxCompatibilityKey: nanoHostSandboxCompatibilityKey(input.environmentPackage),
+            harnessCompatibilityKey: nanoHostHarnessCompatibilityKey(input.environmentPackage),
+            snapshotId: input.environmentPackage.snapshotId,
+            scope: input.environmentPackage.scope,
+            runtimeTargetId: requireNanoHostRuntimeTargetId(
+              await this.planSession(input.environmentPackage)
+            ),
+            readLocalSandbox: (key) => this.sharedSandboxes.get(key),
+            listSessionsOnTarget: (runtimeTargetId) =>
+              [...this.sessions.values()]
+                .filter((session) => session.identity.runtimeTargetId === runtimeTargetId)
+                .map((session) => ({
+                  attemptId: session.attemptId,
+                  sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
+                })),
+            readCapacityCensus: ({ scope, snapshotId, runtimeTargetId, sessionsOnTarget }) =>
+              this.observations.snapshot('nanohost.core-capacity', [
+                this.id,
+                { scope, snapshotId },
+                runtimeTargetId,
+                sessionsOnTarget,
+              ]),
+          });
+          if (emptyResident) {
+            return {
+              disposition: 'closed',
+              residentBindingRef: emptyResident.sandboxBindingRef,
+            };
+          }
+        }
         const responsibleUserId = responsibleUserIdForActor(
           input.environmentPackage.scope.triggerActor
         );
@@ -3298,6 +3356,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     options?: {
       readonly failedCloseout: boolean;
       readonly wholeSandbox?: boolean;
+      readonly memberCloseout?: true;
       readonly resumeAbandonedCapture?: true;
       readonly recovery?: {
         readonly carriage: NanoHostCleanupCarriage;
@@ -3329,6 +3388,31 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     await recovery?.carriage.assertCurrent();
     if (anchor && !this.matchesDurableBackendSessionIdentity(anchor, identity))
       throw new NanoHostCleanupFencePendingError();
+    if (options?.memberCloseout) {
+      if (
+        options.failedCloseout ||
+        options.wholeSandbox === true ||
+        options.resumeAbandonedCapture === true ||
+        recovery
+      )
+        throw new Error('NanoHost terminal member close conflicts with whole-Sandbox cleanup.');
+      await closeTerminalHarnessMember({
+        attemptId,
+        identity,
+        runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
+        assertNanoHostOwner: () => {
+          if (!this.nanoHostOwner) this.unavailableNanoHostRuntime();
+        },
+        findDurableSandboxBinding: (sessionIdentity) =>
+          this.findDurableSandboxBinding(sessionIdentity),
+        readPrebindCensus: (sandboxBindingRef) =>
+          this.observations.snapshot('nanohost.prebind-census', [{ sandboxBindingRef }]),
+        terminalMemberCloseReleases: this.terminalMemberCloseReleases,
+        closeDurableHarnessHandle: (inspection, memberClose) =>
+          this.closeDurableHarnessHandle(inspection, undefined, undefined, memberClose),
+      });
+      return;
+    }
     const session = this.sessions.get(identity.packageSnapshotId);
     const closed = anchor && currentAttempt.phase === 'closed';
     if (
@@ -4986,6 +5070,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         s.sandboxRuntimeId === priorResident?.incarnationId &&
         s.originPhysicalEpoch !== currentPhysicalEpoch
     );
+    if (
+      sandboxes.some(
+        (sandbox) =>
+          sandbox.originPhysicalEpoch === currentPhysicalEpoch &&
+          sandbox.drainState === 'accepting' &&
+          sandbox.bindings.some(
+            (binding) =>
+              binding.participantState === 'closing' &&
+              binding.workspaceId === workspaceId &&
+              binding.threadId === threadId
+          )
+      )
+    ) {
+      return 'capacity-saturated';
+    }
     if (sandboxes.length < slotCapacity && !predecessor) {
       return null;
     }
@@ -5331,13 +5430,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await this.handoffDurableHarnessHandleProof(predecessor, undefined, resident);
       if (!(await this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope)))
         this.unavailableNanoHostRuntime();
-      await this.closeDurableHarnessHandle(
-        predecessor,
-        undefined,
-        input.loginDeparture,
-        true,
-        admissionAttemptId
-      );
+      await this.closeDurableHarnessHandle(predecessor, undefined, input.loginDeparture, {
+        kind: 'handoff',
+        successorAttemptId: admissionAttemptId,
+      });
       for (const harness of this.sharedHarnesses.values()) {
         if (harness.harnessInstanceId === predecessor.harnessInstanceId)
           harness.bindings.delete(predecessor.launchId);
@@ -8954,7 +9050,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     session: NanoHostBackendTurnSession,
     boundary: 'turn-end' | 'release' | 'successor' | 'launch',
     idleCloseDrain?: IdleSandboxCloseDrain,
-    handoff?: { readonly memberHandoff: true; readonly successorAttemptId?: string }
+    memberClose?: { readonly successorAttemptId?: string }
   ): Promise<WorkerGovernanceWorkspaceChangeRecord[]> {
     const disposedCaptures = await this.assertWorkspaceCaptureSettled(
       session.sharedHarness.sandbox.sandboxBindingRef,
@@ -8992,12 +9088,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           session.attemptId,
         ]);
         if (idleAnchor) {
-          await claimIdleWorkspaceCapture(db, idleAnchor, identity, handoff?.successorAttemptId);
+          await claimIdleWorkspaceCapture(
+            db,
+            idleAnchor,
+            identity,
+            memberClose?.successorAttemptId
+          );
           try {
             // After Workspace ACK, join the exact Harness drain already committed by retirement.
             // Warm member handoff defers the Native member seal until verified capture completes.
             if (idleCloseDrain) await this.requireIdleSandboxCloseDrain(session, idleCloseDrain);
-            else if (!handoff?.memberHandoff)
+            else if (!memberClose)
               await claimNanoHostIdleCaptureDrain(
                 this.coreDb,
                 {
@@ -10690,23 +10791,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     inspection: NanoHostHarnessContinuityInspection,
     idleCloseDrain?: IdleSandboxCloseDrain,
     loginDeparture?: WorkerGovernanceHarnessContinuityInput['loginDeparture'],
-    memberHandoff = false,
-    successorAttemptId?: string
+    memberClose?: NanoHostDurableMemberClose
   ): Promise<void> {
+    const handoff = memberClose?.kind === 'handoff' ? memberClose : undefined;
+    const closeout = memberClose?.kind === 'closeout' ? memberClose : undefined;
+    const memberRetirement = handoff !== undefined || closeout !== undefined;
     if (this.nanoHostOwner) {
-      if (!idleCloseDrain && !memberHandoff) this.unavailableNanoHostRuntime();
+      if (!idleCloseDrain && !memberRetirement) this.unavailableNanoHostRuntime();
       this.harnessTurnLifecycle();
     }
     if (this.harnessHandleCloseOwners.has(inspection.harnessHandleId)) {
       throw new Error('NanoHost AgentSession close already has a live producer.');
     }
     const session = await this.restoreDurableHarnessHandle(inspection);
+    if (closeout && session.attemptId !== closeout.attemptId)
+      throw new Error('NanoHost terminal member close lost its original attempt.');
     const closeOwner: NanoHostHarnessHandleCloseOwner = {
       inspection,
       pending: null,
       ...(idleCloseDrain ? { drain: idleCloseDrain } : {}),
-      ...(memberHandoff ? { memberHandoff: true } : {}),
-      ...(successorAttemptId ? { successorAttemptId } : {}),
+      ...(handoff ? { memberHandoff: true, successorAttemptId: handoff.successorAttemptId } : {}),
+      ...(closeout ? { memberCloseout: true } : {}),
       ...(loginDeparture ? { loginDeparture } : {}),
     };
     const packageSnapshotId = session.environmentPackage.snapshotId;
@@ -10737,21 +10842,25 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         await this.requireIdleSandboxCloseDrain(session, idleCloseDrain);
       }
-      await this.collectWorkspaceSnapshot(
-        session,
-        'successor',
-        idleCloseDrain,
-        memberHandoff
-          ? { memberHandoff: true, ...(successorAttemptId ? { successorAttemptId } : {}) }
-          : undefined
-      );
-      if (memberHandoff) {
-        if (!successorAttemptId) this.unavailableNanoHostRuntime();
+      if (!memberRetirement || handoff) {
+        await this.collectWorkspaceSnapshot(
+          session,
+          'successor',
+          idleCloseDrain,
+          memberRetirement
+            ? {
+                ...(handoff ? { successorAttemptId: handoff.successorAttemptId } : {}),
+              }
+            : undefined
+        );
+      }
+      if (memberRetirement) {
         await claimNanoHostIdleCaptureDrain(
           this.coreDb,
           {
-            memberHandoff: true,
-            successorAttemptId,
+            ...(handoff
+              ? { memberHandoff: true as const, successorAttemptId: handoff.successorAttemptId }
+              : { memberCloseout: true as const }),
             harnessBindingRef: session.harnessBindingRef,
             harnessInstanceId: session.harnessInstanceId,
             launchId: inspection.launchId,
@@ -10764,16 +10873,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
         sealed = true;
       }
-      const closed = await this.queueAndWaitForHarnessOperation(session, 'session.close', {
-        launchId: inspection.launchId,
-        harnessHandleId: inspection.harnessHandleId,
-      });
+      const closed = await this.queueAndWaitForHarnessOperation(
+        session,
+        'session.close',
+        {
+          launchId: inspection.launchId,
+          harnessHandleId: inspection.harnessHandleId,
+        },
+        undefined,
+        undefined,
+        closeout?.queued
+      );
       if (closed.state !== 'closed' || closed.privateState !== 'absent')
         throw new Error('NanoHost Harness session.close result is incompatible.');
-      if (!memberHandoff && sandbox?.drainState === 'accepting')
+      if (memberRetirement) {
+        const binding = session.sharedHarness.bindings.get(inspection.launchId);
+        if (binding?.harnessHandleId === inspection.harnessHandleId)
+          session.sharedHarness.bindings.delete(inspection.launchId);
+      }
+      if (!memberRetirement && sandbox?.drainState === 'accepting')
         await restoreNanoHostSandboxAdmissionIfSafe(this.coreDb, { sandboxRuntimeId: sandbox.id });
     } catch (error) {
-      if (memberHandoff && sealed)
+      if (memberRetirement && sealed)
         await drainNanoHostSandboxAdmission(this.harnessWriter(), {
           sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
           originPhysicalEpoch: session.sharedHarness.sandbox.originPhysicalEpoch,
@@ -10785,6 +10906,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.harnessHandleCloseOwners.delete(inspection.harnessHandleId);
       this.sessions.delete(packageSnapshotId);
     }
+    if (closeout)
+      markTerminalMemberCloseRelease({
+        terminalMemberCloseReleases: this.terminalMemberCloseReleases,
+        dataRoot: this.coreDb.dataRoot,
+        attemptId: closeout.attemptId,
+        part: 'close',
+      });
   }
 
   /** Acquires the existing single command cell, releasing it only after its owner's settlement. */
@@ -10821,7 +10949,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         reservation: SandboxTurnAdmission,
         expectedContinuityBasis?: FrozenThreadContinuityBasis
       ) => Promise<SandboxTurnWorkspaceAdmission>;
-    }
+    },
+    onQueued?: () => void
   ): Promise<Readonly<Record<string, unknown>>> {
     const harnessTurnLifecycle = this.harnessTurnLifecycle();
     const admittedUnixMs = Date.now();
@@ -10863,7 +10992,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       attempt.phase === 'closed' &&
       this.nanoHostOwner &&
       !closeOwner?.drain &&
-      !closeOwner?.memberHandoff
+      !closeOwner?.memberHandoff &&
+      !closeOwner?.memberCloseout
     )
       this.unavailableNanoHostRuntime();
     const deadlineUnixMs = Math.min(
@@ -10943,6 +11073,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         authority: consumerReceipt,
         ...(drain ? { drain } : {}),
         ...(closeOwner?.memberHandoff ? { memberHandoff: true } : {}),
+        ...(closeOwner?.memberCloseout ? { memberCloseout: true } : {}),
         ...(closeOwner?.successorAttemptId
           ? { successorAttemptId: closeOwner.successorAttemptId }
           : {}),
@@ -10980,6 +11111,25 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             );
 
           pending.coreIdleClose!.prepared = prepared;
+          let queuedSignaled = false;
+          const signalQueued = () => {
+            if (queuedSignaled) return;
+            queuedSignaled = true;
+            onQueued?.();
+          };
+          const queueLifecycle =
+            harnessTurnLifecycle && onQueued
+              ? {
+                  ...harnessTurnLifecycle,
+                  queue: async (
+                    queueInput: Parameters<AdmittedNanoHostHarnessTurnLifecycle['queue']>[0]
+                  ) => {
+                    const sequence = await harnessTurnLifecycle.queue(queueInput);
+                    signalQueued();
+                    return sequence;
+                  },
+                }
+              : harnessTurnLifecycle;
           pending.sequence = await queueNanoHostHarnessOperation(
             this.coreDb,
             {
@@ -10989,8 +11139,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               operation,
               timestamp: new Date().toISOString(),
             },
-            harnessTurnLifecycle
+            queueLifecycle
           );
+          signalQueued();
           return await result;
         });
       } finally {
@@ -11478,7 +11629,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           // Native can dispatch the exact warm close before the live consumer observes its command.
           // The in-memory absence of an operation ID does not prove that it stayed queued.
           const preparedWarm =
-            !retainedResult && !pending.operationId && pending.coreIdleClose?.memberHandoff
+            !retainedResult &&
+            !pending.operationId &&
+            (pending.coreIdleClose?.memberHandoff || pending.coreIdleClose?.memberCloseout)
               ? pending.coreIdleClose.prepared?.command
               : undefined;
           const warm =

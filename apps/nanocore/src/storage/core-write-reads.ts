@@ -779,10 +779,15 @@ export interface CoreWriteReadQueryMap extends OwnerReadQueries {
       | {
           readonly mode: 'attempt';
           readonly attemptId: string;
+          readonly nativePath: string;
         };
     readonly result:
       | { readonly settled: boolean }
-      | { readonly phase: string; readonly fenceRef: string | null };
+      | {
+          readonly phase: string;
+          readonly fenceRef: string | null;
+          readonly memberCloseOutstanding: boolean;
+        };
   };
   readonly 'core.worker-control-final-inspect': {
     readonly params: {
@@ -3124,6 +3129,8 @@ export const pairedQueries = {
         WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId} AND b.occupied_turn_id IS NOT NULL
       `) as Array<{ attemptId: string; bindingId: string }>;
         const bindings = drizzle(sqlite).all(sql`SELECT b.launch_id AS launchId,
+                b.workspace_id AS workspaceId,
+                b.thread_id AS threadId,
                 b.harness_handle_id AS harnessHandleId,
                 b.harness_instance_id AS harnessInstanceId,
                 h.harness_binding_ref AS harnessBindingRef,
@@ -3139,6 +3146,8 @@ export const pairedQueries = {
          WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId}
          ORDER BY b.harness_handle_id`) as Array<{
           readonly launchId: string;
+          readonly workspaceId: string;
+          readonly threadId: string;
           readonly harnessHandleId: string;
           readonly cleanupState: string;
           readonly currentAttemptId: string | null;

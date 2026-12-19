@@ -1489,22 +1489,60 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   const resident = drizzle(
     sqlite
   ).get(sql`SELECT b.schema_version AS bindingVersion, h.schema_version AS harnessVersion,
+      b.participant_state AS participantState, b.harness_handle_id AS harnessHandleId,
+      h.drain_state AS harnessDrainState, h.active_turn_count AS activeTurnCount,
+      h.operation_state AS operationState, h.operation AS operation,
+      h.command_body_json AS commandBodyJson,
       (b.workspace_id = ${attempt.workspaceId} AND b.thread_id = ${attempt.threadId} AND
        b.harness_instance_id = ${native.binding.harnessInstanceId} AND
        b.occupied_turn_id IS NULL AND b.occupied_attempt_id IS NULL AND
        b.run_occurrence_id=${attempt.attemptId} AND b.run_end_at IS NOT NULL AND b.cleanup_state = 'clean' AND
-       h.lifecycle_state = 'open' AND h.drain_state = 'accepting' AND
+       h.lifecycle_state = 'open' AND
        s.runtime_target_id = ${native.session.runtimeTargetId} AND s.origin_physical_epoch = ${native.session.originPhysicalEpoch} AND
        s.lifecycle_state = 'open' AND s.health_state = 'ready' AND
-       s.drain_state = 'accepting' AND s.cleanup_state = 'clean') AS clean
+       s.drain_state = 'accepting' AND s.cleanup_state = 'clean') AS cleanFoundations
       FROM harness_residency b
       LEFT JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
       LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
       WHERE b.launch_id = ${attempt.launchId}`) as
-    | { bindingVersion: unknown; harnessVersion: unknown; clean: number | null }
+    | {
+        bindingVersion: unknown;
+        harnessVersion: unknown;
+        participantState: unknown;
+        harnessHandleId: unknown;
+        harnessDrainState: unknown;
+        activeTurnCount: unknown;
+        operationState: unknown;
+        operation: unknown;
+        commandBodyJson: unknown;
+        cleanFoundations: number | null;
+      }
     | undefined;
   if (!resident) return true;
-  if (resident.clean !== 1) return false;
+  let closeBody: unknown = null;
+  if (typeof resident.commandBodyJson === 'string') {
+    try {
+      closeBody = JSON.parse(resident.commandBodyJson);
+    } catch {
+      closeBody = null;
+    }
+  }
+  const exactMemberClose =
+    typeof closeBody === 'object' &&
+    closeBody !== null &&
+    (closeBody as { launchId?: unknown }).launchId === attempt.launchId &&
+    (closeBody as { harnessHandleId?: unknown }).harnessHandleId === resident.harnessHandleId;
+  const clean =
+    resident.cleanFoundations === 1 &&
+    (resident.harnessDrainState === 'accepting' ||
+      (resident.participantState === 'closing' &&
+        resident.harnessDrainState === 'draining' &&
+        resident.activeTurnCount === 0 &&
+        typeof resident.operationState === 'string' &&
+        ['queued', 'dispatched', 'unknown'].includes(resident.operationState) &&
+        resident.operation === 'session.close' &&
+        exactMemberClose));
+  if (!clean) return false;
   return readRetainedV1({ schemaVersion: resident.bindingVersion }, () =>
     readRetainedV1({ schemaVersion: resident.harnessVersion }, () => true)
   );

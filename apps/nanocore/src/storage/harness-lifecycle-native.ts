@@ -630,7 +630,7 @@ function claimIdleCaptureDrain(
       AND launch_id=? AND workspace_id=? AND thread_id=?`)
       .get(input.attemptId, input.launchId, binding.workspaceId, binding.threadId);
   if (!closed) throw new Error('Idle capture drain ownership changed.');
-  if (!input.memberHandoff) {
+  if (!input.memberHandoff && !input.memberCloseout) {
     if (!records.claimIdleCaptureDrainRecord(owner, input))
       throw new Error('Idle capture drain ownership changed.');
     return;
@@ -638,15 +638,15 @@ function claimIdleCaptureDrain(
   const workspace = readWorkspaceLifecycle(coreDb.sqlite, binding.workspaceId);
   const participant = drizzle(
     owner.sqlite
-  ).get(sql`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
+  ).get(sql`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId, p.state AS state
     FROM participant_launches p JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
     WHERE s.sandbox_binding_ref=${input.sandboxBindingRef} AND s.origin_physical_epoch=${input.originPhysicalEpoch} AND s.drain_state='accepting'
     AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
     AND p.workspace_id=${binding.workspaceId} AND p.db_generation=${workspace?.generation ?? null} AND p.thread_id=${binding.threadId} AND p.launch_id=${input.launchId}
-    AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.harnessHandleId} AND p.state='claimed' AND p.schema_version=1
+    AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.harnessHandleId} AND p.state IN ('claimed','closing') AND p.schema_version=1
     AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
       AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`) as
-    | { id: string; incarnationId: string }
+    | { id: string; incarnationId: string; state: string }
     | undefined;
   const anchor = records.getWorkerBackendSession(owner, input.attemptId);
   const residentStorage = records.getWorkerStorageBindingForSandbox(owner, {
@@ -656,6 +656,7 @@ function claimIdleCaptureDrain(
     !participant ||
     workspace?.state !== 'active' ||
     !isEntityId('sp', participant.id) ||
+    (input.memberHandoff && participant.state !== 'claimed') ||
     !anchor ||
     !residentStorage ||
     residentStorage.state !== 'attached'
@@ -677,8 +678,8 @@ function claimIdleCaptureDrain(
     collectionIds = verifyWorkspaceCaptureAtGateInDb(
       workspaceDb,
       anchor,
-      'successor',
-      input.successorAttemptId
+      input.memberHandoff ? 'successor' : 'turn-end',
+      input.memberHandoff ? input.successorAttemptId : undefined
     ).map(({ identity }) => identity.collectionId);
     residentCapabilityIds = requireAgentEnvironmentPackageSnapshot(
       workspaceDb,
@@ -688,18 +689,19 @@ function claimIdleCaptureDrain(
   } finally {
     workspaceReader?.sqlite.close();
   }
-  records.assertCurrentSchedulerRetirementSelection(coreDb, {
-    attemptId: input.successorAttemptId!,
-    stage: 'seal',
-    expectedWorkspaceId: binding.workspaceId,
-    warmHandoff: true,
-    residentStorage: {
-      workspaceId: residentStorage.workspaceId,
-      storageRef: residentStorage.storageRef,
-    },
-    actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
-    residentCapabilityIds,
-  });
+  if (input.memberHandoff)
+    records.assertCurrentSchedulerRetirementSelection(coreDb, {
+      attemptId: input.successorAttemptId!,
+      stage: 'seal',
+      expectedWorkspaceId: binding.workspaceId,
+      warmHandoff: true,
+      residentStorage: {
+        workspaceId: residentStorage.workspaceId,
+        storageRef: residentStorage.storageRef,
+      },
+      actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
+      residentCapabilityIds,
+    });
   if (!records.claimIdleCaptureDrainRecord(owner, input))
     throw new Error('Idle capture drain ownership changed.');
   recordDurableOriginalCommitInTransaction(owner.sqlite, {

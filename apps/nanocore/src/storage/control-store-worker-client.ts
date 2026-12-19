@@ -707,7 +707,8 @@ export interface NanoHostOwnerBinding
   releaseTerminalScopes(
     attemptId: string,
     fenceRef: string,
-    mode?: 'recovery' | 'unused-preparation' | 'ready-binding'
+    mode?: 'recovery' | 'unused-preparation' | 'ready-binding',
+    options?: { readonly memberCloseout?: true }
   ): Promise<void>;
   /** Rebuilds and commits one publicly admitted scoped abandonment through the original owner. */
   abandonTerminalScopes(
@@ -3797,7 +3798,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const releaseTerminalScopes: NanoHostOwnerBinding['releaseTerminalScopes'] = async (
         attemptId,
         fenceRef,
-        mode
+        mode,
+        options
       ) => {
         await onHost0CoreAndNative((core, openingRequestId, nanoHostIdentity) =>
           withWorkspaceForAttempt(attemptId, async (workspaceIdentity) => {
@@ -3954,7 +3956,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             const releasedSnapshot = await this.#entry.readCoreSnapshotAtRoot(
               root,
               'core.nanohost-terminal-release-inspect',
-              { mode: 'attempt', attemptId },
+              { mode: 'attempt', attemptId, nativePath: opening.path },
               10_000
             );
             if (
@@ -3962,7 +3964,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               releasedSnapshot.state === 'value' &&
               'phase' in releasedSnapshot.value &&
               releasedSnapshot.value.phase === 'closed' &&
-              releasedSnapshot.value.fenceRef === fenceRef
+              releasedSnapshot.value.fenceRef === fenceRef &&
+              options?.memberCloseout !== true &&
+              !releasedSnapshot.value.memberCloseOutstanding
             )
               notifySchedulerCapacityRelease(root);
           })

@@ -140,6 +140,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('harness.claim-idle-capture-drain'),
       memberHandoff: z.literal(true).optional(),
+      memberCloseout: z.literal(true).optional(),
       successorAttemptId: identity.optional(),
       harnessBindingRef: identity,
       harnessInstanceId: identity,
@@ -153,6 +154,14 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .refine(
       (value) => !value.memberHandoff || value.successorAttemptId !== undefined,
       'Warm member handoff requires its durable successor attempt.'
+    )
+    .refine(
+      (value) => !(value.memberHandoff && value.memberCloseout),
+      'Member close cannot be both handoff and terminal closeout.'
+    )
+    .refine(
+      (value) => !value.memberCloseout || value.successorAttemptId === undefined,
+      'Terminal member closeout has no successor attempt.'
     ),
   z
     .object({
