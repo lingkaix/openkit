@@ -39,8 +39,6 @@ import {
 } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { ensureLocalUser } from './local-user.js';
-import { createTestStore } from './store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const MODELED_RECEIPT_STORE_ID = 'b'.repeat(64);
 const DEFAULT_MODELED_PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -293,6 +291,9 @@ async function seedModeledSandboxLineage(
     .prepare('SELECT attempt_id AS id FROM scheduler_execution_attempts WHERE attempt_id = ?')
     .get(spec.attemptId);
   if (existing) return;
+  // Both setup modules register a synchronous reader. Importing the peer alone must leave Main unregistered.
+  const { createTestStore } = await import('./store.js');
+  const { recordWorkspaceOwnerMembership } = await import('./workspace-membership.js');
   const store = createTestStore({ dataRoot: coreDb.dataRoot });
   const ownerUserId = ensureLocalUser(coreDb);
   const { id: workspaceId } = await store.createWorkspace('Modeled lineage');
