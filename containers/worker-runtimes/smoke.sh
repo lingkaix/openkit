@@ -9,6 +9,7 @@ for path in \
   /usr/local/bin/openkit-worker-common-base-smoke \
   /usr/local/bin/openkit-worker-runtimes-smoke \
   /usr/local/lib/openkit/worker-runtimes-versions.json \
+  /usr/local/lib/openkit/smoke-session.mjs \
   /usr/local/lib/openkit/image-smoke-package.json \
   /usr/local/lib/openkit/pi-native-state.patch; do
   test -r "${path}"
@@ -40,7 +41,8 @@ import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WORKER_ADAPTERS, WorkerHarness } from '/usr/local/lib/openkit/worker-shim/dist/index.js';
+import { createSmokeSession } from '/usr/local/lib/openkit/smoke-session.mjs';
+import { LIFECYCLE_DEFAULTS, WORKER_ADAPTERS, WorkerHarness } from '/usr/local/lib/openkit/worker-shim/dist/index.js';
 import { loadPiMcpInternals } from '/usr/local/lib/openkit/pi-runtime-host/dist/capability-mcp.js';
 import { PiRuntimeHost } from '/usr/local/lib/openkit/pi-runtime-host/dist/host.js';
 
@@ -94,7 +96,6 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
   const runtimeRoot = `/openkit/threads/${threadId}/${runtime}`;
   const captureRoot = `${runtimeRoot}/capture/${packageFixture.scope.turnId}`;
   const workSlot = `/workspace/worktrees/${launchId}-${randomBytes(16).toString('hex')}`;
-  const selector = { launchId, harnessHandleId: `binding-${runtime}` };
   const loopbacks = new Map();
   const integration = {
     registerSessionLoopback(id, credentials) {
@@ -111,13 +112,7 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     rootDirectory: join(root, 'harness'),
     environment: { PATH: process.env.PATH, HOME: process.env.HOME },
   });
-  let sequence = 0;
-  const send = (operation, body) => harness.handle({
-    schemaVersion: 2,
-    harnessInstanceId: `image-smoke-${runtime}`,
-    operationId: sha256(`${runtime}:${sequence}`),
-    sequence: sequence++, operation, body,
-  });
+  let activeSession;
   try {
     const packagePath = join(root, 'config/package.json');
     await mkdir(dirname(packagePath), { recursive: true });
@@ -134,13 +129,10 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     aep.extensions.openkit.sessionWorkspace.layout.slots[0].path = workSlot;
     await writeFile(packagePath, JSON.stringify(aep), { mode: 0o600 });
     assert.deepEqual(JSON.parse(await readFile(packagePath, 'utf8')), aep);
-    const opened = await send('session.open', {
-      ...selector, adapterId: runtime, bindingCompatibilityKey: 'a'.repeat(64),
-      capabilityLoopbackCredential: randomBytes(32).toString('base64url'),
-      inferenceLoopbackCredential: randomBytes(32).toString('base64url'),
-      effectiveSetupGeneration: 1, resume: null,
-      threadId, workspaceId: packageFixture.scope.workspaceId,
-    });
+    // Smoke hands off immediately, so the existing native open allowance is still intact.
+    const session = createSmokeSession(harness, runtime, aep.scope, LIFECYCLE_DEFAULTS.nativeOpenMs);
+    const opened = await session.open();
+    if (opened.disposition === 'succeeded') activeSession = session;
     if (runtime === 'deepseek') {
       assert.equal(opened.disposition, 'refused', 'DeepSeek ambiguous pin must refuse');
       assert.equal(opened.body.reasonCode, 'unsupported');
@@ -150,7 +142,7 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
       continue;
     }
     assert.equal(opened.disposition, 'succeeded', `${runtime} shim dry run open: ${JSON.stringify(opened)}`);
-    const inspected = await send('session.inspect', selector);
+    const inspected = await session.inspect();
     assert.equal(inspected.disposition, 'succeeded', `${runtime} shim dry run inspect`);
     console.log(`${runtime} shim dry run open/inspect OK`);
     assert.equal((await lstat(join(runtimeRoot, 'native'))).isDirectory(), true, `${runtime} retained native directory`);
@@ -161,8 +153,8 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     await rm(output);
     console.log(`${runtime} retained capture read/write OK`);
   } finally {
-    if (runtime !== 'deepseek') {
-      const closed = await send('session.close', selector);
+    if (activeSession) {
+      const closed = await activeSession.close();
       assert.equal(closed.disposition, 'succeeded', `${runtime} shim dry run close: ${JSON.stringify(closed)}`);
       assert.equal(loopbacks.size, 0);
       console.log(`${runtime} shim dry run close OK`);

@@ -45,6 +45,7 @@ import {
   WorkerControlHeartbeatRequestSchema,
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSmokeSession } from '../../../containers/worker-runtimes/smoke-session.mjs';
 import type {
   WorkerAdapterResult,
   WorkerNativeHandle,
@@ -75,7 +76,7 @@ import {
   type CredentialHelperTurnBinding,
   SandboxIntegrationClient,
 } from './integration-client.js';
-import { LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
+import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
 import { NativeStartupAdmission } from './native-startup.js';
 import { NativeRuntimeCapture } from './runtime-capture.js';
 import { WorkerTranscriptWriter } from './transcript.js';
@@ -2954,6 +2955,29 @@ describe('generated launch_00000000-0000-78db-b351-5366ba974132 output slot', ()
 });
 
 describe('session.open workspace initialization', () => {
+  // Worker Control Protocol: the image smoke is a live session.open sender, with no provider Turn.
+  it('opens, inspects and closes the worker image smoke session without a Turn', async () => {
+    const f = harnessFixture({ adapterId: 'codex' });
+    const launchId = allocateEntityId('launch');
+    f.writePackage(launchId, allocateEntityId('tu'));
+    const { scope } = JSON.parse(readFileSync(f.packagePath(launchId), 'utf8'));
+    const session = createSmokeSession(
+      f.harness,
+      f.adapterId,
+      scope,
+      LIFECYCLE_DEFAULTS.nativeOpenMs
+    );
+
+    const opened = await session.open();
+    const inspected = await session.inspect();
+    const closed = await session.close();
+    expect({ opened, inspected, closed }).toMatchObject({
+      opened: { disposition: 'succeeded', body: { state: 'open' } },
+      inspected: { disposition: 'succeeded', body: { state: 'open' } },
+      closed: { disposition: 'succeeded', body: { state: 'closed', privateState: 'absent' } },
+    });
+  });
+
   it('resumes after Sandbox recreation only on the retained native root', async () => {
     const first = harnessFixture();
     expect(await first.open('launch_00000000-0000-7920-9e7e-e8e304a0b149')).toMatchObject({

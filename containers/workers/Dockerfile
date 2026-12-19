@@ -337,6 +337,7 @@ COPY --chmod=0755 --from=worker-shim-builder /deploy/pi-runtime-host/ /usr/local
 COPY --chmod=0644 patches/pi-coding-agent-1.5.2-openkit-native-state.patch /usr/local/lib/openkit/pi-native-state.patch
 COPY --chmod=0644 containers/worker-runtimes/versions.json /usr/local/lib/openkit/worker-runtimes-versions.json
 COPY --chmod=0644 containers/worker-runtimes/smoke-package.json /usr/local/lib/openkit/image-smoke-package.json
+COPY --chmod=0644 containers/worker-runtimes/smoke-session.mjs /usr/local/lib/openkit/smoke-session.mjs
 COPY --chmod=0755 containers/worker-runtimes/smoke.sh /usr/local/bin/openkit-worker-runtimes-smoke
 
 RUN ln -s /usr/local/lib/openkit/pi-runtime-host/dist/bin/openkit-pi-runtime-host.js /usr/local/bin/openkit-pi-runtime-host \
