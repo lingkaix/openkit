@@ -59,6 +59,8 @@ import {
   CatalogIntegrityError,
   CatalogNotFoundError,
   composeWorkspaceMcpCatalog,
+  connectorCatalog,
+  loadResourceCatalog,
   loadWorkspaceResourceCatalog,
   readWorkspaceSkillSnapshot,
 } from '../catalog/resource-catalog.js';
@@ -699,6 +701,11 @@ async function resolveOpenShellAgentEnvironmentPackage(
       cause: supply.error,
     });
   }
+  requireCurrentConnectorSelection(
+    supply.data.connectors,
+    workspaceIdForOwner(input.turn.owner),
+    input.coreDb?.dataRoot
+  );
   const preparedContextPackage = input.preparedContextPackage
     ? requirePreparedWorkerContextPackage(
         input.turn,
@@ -1326,6 +1333,35 @@ export function assertRunSkillSelectionsIncluded(
       'Run Skill selections must name Skills included in the composed Agent setup.',
       409
     );
+  }
+}
+
+/** Resolve each requested scope once. A package carries only its original pins. */
+function requireCurrentConnectorSelection(
+  pins: AgentEnvironmentPackage['supply']['connectors'],
+  workspaceId: string,
+  dataRoot: string | undefined
+) {
+  if (!pins?.length) return;
+  if (!dataRoot) {
+    throw new DeterministicAgentPreparationError('Connector selection requires a catalog.');
+  }
+  for (const owner of [{ kind: 'server' }, { kind: 'workspace', workspaceId }] as const) {
+    const pending = new Map(
+      pins.filter((pin) => pin.scope === owner.kind).map((pin) => [pin.entryId, pin])
+    );
+    if (!pending.size) continue;
+    const catalog = loadResourceCatalog(dataRoot, owner);
+    for (const action of connectorCatalog.connectorActions(catalog, owner, workspaceId)) {
+      const pin = pending.get(action.key.entryId);
+      if (pin && pin.version === action.version && pin.bindingRevision === action.bindingRevision) {
+        pending.delete(pin.entryId);
+        if (!pending.size) break;
+      }
+    }
+    if (pending.size) {
+      throw new DeterministicAgentPreparationError('Connector selection is no longer available.');
+    }
   }
 }
 

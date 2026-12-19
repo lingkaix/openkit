@@ -21,6 +21,7 @@ import {
   workerTurnCapturePaths,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { ConnectorDigestSchema, ConnectorIdSchema } from './action-declaration.js';
 import { SECRET_SHAPED_BUILD_ARGUMENT_PATTERN } from './build-argument-pattern.js';
 import { NativeLogMaxBytesSchema } from './server.js';
 import { WORKER_RUNTIME_CREDENTIAL_FILE_PATH_SCHEMA } from './worker-credentials.js';
@@ -566,6 +567,8 @@ const connectorVersions = z
   .array(
     z.strictObject({
       scope: z.enum(['workspace', 'server']),
+      entryId: ConnectorIdSchema,
+      version: ConnectorDigestSchema,
       bindingRevision: z.int().positive(),
     })
   )
