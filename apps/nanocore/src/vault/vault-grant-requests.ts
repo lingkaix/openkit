@@ -162,7 +162,7 @@ export function isVaultGrantRequest(record: PendingRequestRecord): boolean {
 }
 
 /** Captured session administration cannot silently switch to a replacement administrator Token. */
-function administrator(dependencies: Dependencies, actor: Actor): void {
+function administrator(dependencies: Pick<Dependencies, 'coreDb'>, actor: Actor): void {
   if (!dependencies.coreDb)
     throw new PendingRequestCommandError(
       'vault_storage_unavailable',
@@ -504,7 +504,7 @@ function currentRequester(dependencies: Dependencies, record: PendingRequestReco
 
 /** Current personal consent is distinct from destination admission; old issuers remain administrative. */
 function reviewerAuthority(
-  dependencies: Dependencies,
+  dependencies: Pick<Dependencies, 'coreDb'>,
   record: PendingRequestRecord,
   actor: Actor
 ): void {
@@ -528,6 +528,20 @@ function reviewerAuthority(
     })
   )
     throw denied('Workspace access denied.');
+}
+
+/** Share the live reviewer check across Vault, attention and the Thread dashboard. Commands recheck it. */
+export function canReviewVaultGrant(
+  dependencies: Pick<Dependencies, 'coreDb'>,
+  record: PendingRequestRecord,
+  actor: Actor
+): boolean {
+  try {
+    reviewerAuthority(dependencies, record, actor);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The grant decision keeps the effect owner's exact current reviewer and requester boundary. */
@@ -565,15 +579,7 @@ function view(
 ): VaultGrantRequestView {
   const intent = IntentSchema.parse(record.governedIntent);
   const grantId = issuedGrantId(dependencies, record.requestId);
-  let currentAdministrator = false;
-  if (actor) {
-    try {
-      reviewerAuthority(dependencies, record, actor);
-      currentAdministrator = true;
-    } catch {
-      /* Eligibility is a read projection; every command rechecks it. */
-    }
-  }
+  const currentAdministrator = !!actor && canReviewVaultGrant(dependencies, record, actor);
   if (
     record.disposition === 'approved-executed' &&
     (!grantId || !getVaultGrant(dependencies.coreDb!, grantId))

@@ -1,6 +1,10 @@
 import { THREAD_TIMELINE_PLACEMENT, ThreadDashboardResponseSchema } from '@openkit/app-api-schemas';
 import { type Item, ItemTypeSchema } from '@openkit/protocol';
-import { pendingProjectionFacts, readScopedHumanAttention } from './action-center.js';
+import {
+  pendingProjectionFacts,
+  pendingResponseRights,
+  readScopedHumanAttention,
+} from './action-center.js';
 import type { readThreadDashboard } from './app-dashboard.js';
 import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import { isArtifactVisible } from './auth/thread-visibility.js';
@@ -224,9 +228,8 @@ function projectThreadDashboard(
               disposition: record.disposition,
               canRespond:
                 !contradiction &&
-                record.state === 'pending' &&
-                actor.userId === record.responsibleUserId &&
-                allowed('approval.respond', true),
+                allowed('approval.respond', true) &&
+                pendingResponseRights(input, record).canRespond,
             });
             selected.add(requestId);
           }

@@ -10,9 +10,11 @@ import { compareCodeUnits, type Turn, TurnRecordSchema } from '@openkit/protocol
 import { publishedErrorMessage } from './api-errors.js';
 import { listArtifactReviews, listOpenArtifactReviewsForThreads } from './artifact-reviews.js';
 import type { Actor } from './auth/identity.js';
+import { isCanonicalUserActive } from './auth/identity-port.js';
 import {
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
+  permitsNativeEntry,
 } from './auth/operation-authorizer.js';
 import { isArtifactVisible, isThreadIdVisible, isThreadVisible } from './auth/thread-visibility.js';
 import { boundedJsonText } from './bounded-read-text.js';
@@ -39,6 +41,7 @@ import {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { hasWorkspaceReviewArtifact } from './storage/workspace-review-records.js';
+import { canReviewVaultGrant, isVaultGrantRequest } from './vault/vault-grant-requests.js';
 
 /**
  * Input used to build unified Human Attention rows.
@@ -529,6 +532,30 @@ function pendingProofReceipts(input: BuildHumanAttentionRowsInput, requestId: st
   })();
 }
 
+/** Called after Workspace admission. A human can deny their own request without being its grant issuer. */
+export function pendingResponseRights(
+  input: BuildHumanAttentionRowsInput,
+  record: PendingRequestRecord
+) {
+  const { actor, coreDb } = input;
+  if (!actor || record.state !== 'pending') return { canRespond: false, canGrant: false };
+  const responsible = actor.userId === record.responsibleUserId;
+  if (record.kind !== 'approval') return { canRespond: responsible, canGrant: false };
+  if (
+    coreDb &&
+    (!permitsNativeEntry(coreDb, actor, 'approval.respond') ||
+      !isCanonicalUserActive(coreDb, record.responsibleUserId))
+  ) {
+    return { canRespond: false, canGrant: false };
+  }
+  if (!isVaultGrantRequest(record)) return { canRespond: responsible, canGrant: responsible };
+  const canGrant = !!coreDb && canReviewVaultGrant({ coreDb }, record, actor);
+  return {
+    canRespond: responsible || (input.administratorEligible === true && canGrant),
+    canGrant,
+  };
+}
+
 /** Exact indexed associations feed the unchanged canonical validator and blocking rule. */
 export function pendingProjectionFacts(
   input: BuildHumanAttentionRowsInput,
@@ -668,13 +695,16 @@ function pendingRequestRows(input: BuildHumanAttentionRowsInput) {
       )
         continue;
       const { contradiction, presentation, questionTexts } = pendingProjectionFacts(input, record);
+      const rights = contradiction
+        ? { canRespond: false, canGrant: false }
+        : pendingResponseRights(input, record);
       pendingRequests.push({
         requestId: record.requestId,
         state: contradiction ? 'inspect-only' : record.state,
         resolution: record.resolution,
         ending: record.ending,
         disposition: record.disposition,
-        canRespond: !contradiction && input.actor?.userId === record.responsibleUserId,
+        canRespond: rights.canRespond,
       });
       const secret = (record.questions ?? []).some((question) => question.isSecret === true);
       if (record.kind === 'approval') {
@@ -702,11 +732,14 @@ function pendingRequestRows(input: BuildHumanAttentionRowsInput) {
             turnId: record.raisingTurnId,
             itemId: record.requestItemId,
           },
-          actions: contradiction
+          actions: !rights.canRespond
             ? [openThreadAction(thread.id)]
             : [
                 {
                   kind: 'grant_approval',
+                  ...(!rights.canGrant
+                    ? { disabled: true, reason: 'Current grant authority is required.' }
+                    : {}),
                   label: 'Approve',
                   method: 'POST',
                   href: operationHttpPath('approval.respond'),

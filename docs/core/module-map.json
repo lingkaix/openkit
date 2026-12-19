@@ -1877,6 +1877,11 @@
             "getVaultInjectionReceipt",
             "listVaultInjectionReceipts"
           ]
+        },
+        {
+          "id": "P171",
+          "path": "apps/nanocore/src/vault/vault-grant-requests.ts",
+          "exports": ["isVaultGrantRequest", "canReviewVaultGrant"]
         }
       ]
     },
