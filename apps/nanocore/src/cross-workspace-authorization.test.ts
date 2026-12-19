@@ -2,7 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OPERATION_REGISTRY, type OperationId } from '@openkit/app-api-schemas';
+import {
+  CreateLightAppResponseSchema,
+  OPERATION_REGISTRY,
+  type OperationId,
+} from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
@@ -117,6 +121,10 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['scheduler.cancel', 'covered'],
   ['recovery.worker-list', 'no-scoped-identifier'],
   ['recovery.checkpoint-retry', 'skipped', 'fixture too heavy for slice 1'],
+  ['action.search', 'covered'],
+  ['action.describe', 'covered'],
+  ['action.read', 'covered'],
+  ['action.call', 'covered'],
   ['kernel.apps.get', 'covered'],
   ['kernel.records.create', 'covered'],
   ['kernel.apps.list', 'covered'],
@@ -308,6 +316,31 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
     'skipped',
     'administrator-scoped preview is outside Workspace bearer authority',
   ],
+  [
+    'administration.connector-stage',
+    'skipped',
+    'Staging requires delegated administrator supply authority even for the caller’s own Workspace catalog.',
+  ],
+  [
+    'administration.connector-inspect',
+    'skipped',
+    'Inspection requires administrator admission before the Workspace catalog read check.',
+  ],
+  [
+    'administration.connector-select',
+    'skipped',
+    'Selection requires delegated administrator supply authority before catalog and connection audience checks.',
+  ],
+  [
+    'administration.connector-disable',
+    'skipped',
+    'Disabling a Workspace binding requires delegated administrator supply authority unavailable to the Workspace caller.',
+  ],
+  [
+    'administration.connector-remove',
+    'skipped',
+    'Removing a Workspace catalog entry requires delegated administrator supply authority unavailable to the Workspace caller.',
+  ],
   ['administration.server-mcp-list', 'no-scoped-identifier'],
   ['administration.server-mcp-read', 'no-scoped-identifier'],
   ['administration.server-mcp-create', 'no-scoped-identifier'],
@@ -457,6 +490,25 @@ function direct(fixture: BoundaryFixture, extra: Record<string, unknown> = {}) {
   return { workspaceId: fixture.workspaceB.id, ...extra };
 }
 
+const recordAction = {
+  id: 'add_boundary_record',
+  purpose: 'Boundary B Light App secret action.',
+  objectType: 'record',
+  command: 'kernel.records.create',
+  collection: 'boundary_records',
+  fields: [{ field: 'secret', dataClass: 'workspace' }],
+};
+
+function foreignAction(fixture: BoundaryFixture, extra: Record<string, unknown> = {}) {
+  const { appId, schemaDigest, schemaRevision } = fixture.lightAppB;
+  return direct(fixture, {
+    key: { origin: 'app', appId, actionId: recordAction.id },
+    version: schemaDigest,
+    bindingRevision: schemaRevision,
+    ...extra,
+  });
+}
+
 function foreignThread(fixture: BoundaryFixture, extra: Record<string, unknown> = {}) {
   return { workspaceId: fixture.workspaceA.id, threadId: fixture.threadB.id, ...extra };
 }
@@ -477,6 +529,13 @@ const COVERED_CASES = [
   ),
   covered('scheduler.retry', denied, (f) =>
     direct(f, { queueEntryId: f.schedulerRetryEntryB.queueEntryId })
+  ),
+  // Mediation, Operation. Workspace admission precedes Action lookup and dispatch.
+  covered('action.search', denied, (f) => direct(f, { query: '', limit: 1 })),
+  covered('action.describe', denied, (f) => foreignAction(f)),
+  covered('action.read', denied, (f) => foreignAction(f, { arguments: {} })),
+  covered('action.call', denied, (f) =>
+    foreignAction(f, { arguments: { secret: 'Boundary write attempt' }, requestId: requestId() })
   ),
   covered('kernel.apps.list', denied, (f) => direct(f)),
   covered('kernel.apps.get', denied, (f) => direct(f, { appId: f.lightAppB.appId })),
@@ -824,6 +883,7 @@ async function createBoundaryFixture() {
       schemaVersion: 1,
       title: 'Boundary B Light App secret',
       purpose: 'Boundary B Light App secret purpose.',
+      exports: [recordAction],
       collections: [
         {
           name: 'boundary_records',
@@ -1028,7 +1088,7 @@ async function createBoundaryFixture() {
     itemB,
     knowledgeSourceB,
     ownerTokenSecret: ownerToken.secret,
-    lightAppB: lightAppB as { appId: string; schemaRevision: number },
+    lightAppB: CreateLightAppResponseSchema.parse(lightAppB),
     materialB: {
       ...(materialB as { materialId: string }),
       revisionId: materialRevisionB.revisionId as string,

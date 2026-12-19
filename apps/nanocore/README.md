@@ -893,4 +893,6 @@ The [resource catalog](src/catalog/README.md) retains administrator-staged HTTP 
 
 For `action.read` and `action.call`, Workspace admission checks the Action right and the target's native Workspace right through the same current authority checks. Reads require `action.read` and `workspace.read`. Mutations require `action.execute` and `workspace.write`. These checks run before lookup and repeat on admission recheck.
 
+Run `pnpm --filter @openkit/nanocore exec vitest run src/cross-workspace-authorization.test.ts` to check HTTP refusal across Workspaces. The four Action cases use a second Workspace with a real Light App export. The inventory records why the five administrator connector operations require a separate fixture to reach their Workspace checks.
+
 The Gateway prepares RestoSuite reads from a pinned connector mapping. The [runtime guide](src/runtime/README.md#signed-connector-reads) describes how the Gateway reports unconfirmed sends and checks shop access before disclosure. No live HTTP sink is connected to the Action routes.
