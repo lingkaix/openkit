@@ -1,5 +1,29 @@
+import type { OperationInput } from '@openkit/app-api-schemas';
 import { isEntityId } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
 import type { CoreDb } from '../storage/db.js';
+
+/** An ambiguous display name cannot pick a person. Never disclose an address through a display name. */
+export function lookupCanonicalUser(
+  coreDb: CoreDb,
+  selector: OperationInput<'user.lookup'>['selector']
+) {
+  const predicate =
+    'targetUserId' in selector
+      ? sql`id = ${selector.targetUserId}`
+      : 'email' in selector
+        ? sql`lower(trim(email)) = ${selector.email.trim().toLowerCase()}`
+        : sql`display_name = ${selector.displayName}`;
+  const rows = coreDb.db.all<{
+    userId: string;
+    displayName: string | null;
+    status: 'active' | 'disabled';
+  }>(
+    sql`SELECT id AS userId, CASE WHEN instr(display_name, '@') = 0 THEN display_name END AS displayName, status
+        FROM users WHERE kind = 'human' AND ${predicate} LIMIT 2`
+  );
+  return rows.length === 1 ? rows[0] : undefined;
+}
 
 /**
  * Checks the single canonical user-status authority.

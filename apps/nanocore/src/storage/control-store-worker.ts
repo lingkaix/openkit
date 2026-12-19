@@ -49,6 +49,7 @@ import {
 } from '../audit-events.js';
 import { applyControlAccessTokenLifecycle } from '../auth/access-token-lifecycle-native.js';
 import {
+  accessTokenActor,
   getOpenKitAccessTokenRecord,
   recordVerifiedOpenKitAccessTokenUse,
   setDefaultServerAdminTokenId,
@@ -5291,7 +5292,23 @@ const transactionHandlers: {
   },
   'access-token-lifecycle'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-    const result = applyControlAccessTokenLifecycle(owner.scopeDb, request.input);
+    const coreDb = owner.scopeDb;
+    const result = applyControlAccessTokenLifecycle(
+      coreDb,
+      request.input,
+      ({ actor, authentication, enabled, tokenId }) => {
+        recordServerAuditEvent({
+          coreDb,
+          category: 'system',
+          action: enabled ? 'auth.token.delegation.grant' : 'auth.token.delegation.revoke',
+          actor,
+          authentication,
+          resource: `auth-token:${tokenId}`,
+          outcome: 'succeeded',
+          summary: enabled ? 'Operations delegation granted.' : 'Operations delegation revoked.',
+        });
+      }
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -5365,13 +5382,7 @@ const transactionHandlers: {
       throw new ControlProductPreconditionError();
     recordServerAuditEvent({
       coreDb: owner.scopeDb,
-      actor: token?.principalRef
-        ? {
-            kind: 'integration',
-            id: token.principalRef.id,
-            responsibleUserId: token.ownerUserId,
-          }
-        : { kind: 'user', id: userId },
+      actor: token ? accessTokenActor(token) : { kind: 'user', id: userId },
       action: 'remote-mcp.request',
       authentication,
       resource: operationId ? `operation:${operationId}` : '/mcp',

@@ -382,7 +382,7 @@ describe('server-mode access-token auth', () => {
     try {
       applyMigrations(coreDb);
       insertTokenOwnerUser(coreDb);
-      const admin = createOpenKitAccessTokenRecord(coreDb, {
+      createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         scope: 'server-admin',
@@ -429,7 +429,7 @@ describe('server-mode access-token auth', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -779,7 +779,7 @@ describe('server-mode access-token auth', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -802,7 +802,7 @@ describe('server-mode access-token auth', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({
@@ -821,7 +821,7 @@ describe('server-mode access-token auth', () => {
           {
             method: 'POST',
             headers: {
-              authorization: `Bearer ${admin.secret}`,
+              [OWNER_SESSION_HEADER]: '1',
               'content-type': 'application/json',
             },
             body: JSON.stringify({

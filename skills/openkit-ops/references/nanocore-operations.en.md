@@ -449,7 +449,9 @@ Non-interactive ops that only have a usable `server-admin` bearer can:
 2. Create or select a **workspace-visible** Thread in the target Workspace.
 3. `openkit ops call task.start` (or `POST /api/app/operations/task.start`) with an actionable prompt and `workerStorageChoice: { "kind": "fresh" }`.
 
-Do not print token secrets. Prefer rotating into a named local destination via `token.create` / `token.rotate` when issuing dedicated automation credentials.
+For an existing account, use `user.lookup` with a single `selector` field containing exactly one of `displayName`, `targetUserId` or `email` through protected standard input. Confirm the returned User ID and status. A missing or ambiguous match requires a more precise selector. For a Workspace invitation, use that ID in `inviteeUserId` with the selected Workspace and a fresh request ID. Only a delegated operator can send the invitation from the administrator CLI.
+
+Do not print token secrets. For automation, follow the [delegated issuance procedure](nanocore-deployment-modes.en.md) and use a named local destination.
 
 ## Administer Server-shared MCP supply
 

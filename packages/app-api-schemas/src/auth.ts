@@ -30,6 +30,7 @@ export const HumanCreationPasswordInputLimitSchema = z
 /** OpenKit access-token scope. */
 export const OpenKitAccessTokenScopeSchema = z.enum([
   'server-admin',
+  'user',
   'workspace',
   'workspace-readonly',
 ]);

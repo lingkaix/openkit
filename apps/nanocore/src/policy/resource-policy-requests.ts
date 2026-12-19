@@ -1,4 +1,7 @@
-import { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
+import {
+  OpenKitAccessTokenScopeSchema,
+  WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema,
+} from '@openkit/app-api-schemas';
 import { verifyObjectFactGate, workspaceIdForOwner } from '@openkit/protocol';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 
@@ -57,7 +60,7 @@ const ResourcePolicyRequestOriginSchema = z.discriminatedUnion('kind', [
           userId: UserIdSchema,
           kind: z.enum(['local', 'session', 'token']),
           tokenId: AccessTokenIdSchema.optional(),
-          tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+          tokenScope: OpenKitAccessTokenScopeSchema.optional(),
           tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
           adminTokenId: AccessTokenIdSchema.optional(),
         })

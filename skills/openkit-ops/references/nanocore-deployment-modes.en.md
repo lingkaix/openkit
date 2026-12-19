@@ -190,7 +190,7 @@ Read `skillCompatibility` for the interface and protocol versions and the compat
 
 ## Connect With A Named Workspace Token
 
-Use this procedure for a scoped member connection through the bundled CLI. It requires Node.js 24 or 26, the complete operations package, and the named Token already stored for the exact endpoint in the caller's protected local store. The administrator issues it with `token.create` or `token.rotate` and an explicit `destination`. Issuance must occur in the intended authorized local credential context. A slot on another machine or under another operating-system user is not available here. Do not copy encrypted files between users or expose the secret to transfer it.
+Use this procedure for a scoped member connection through the bundled CLI. It requires Node.js 24 or 26, the complete operations package, and the named Token already stored for the exact endpoint in the caller's protected local store. A delegated operator issues it with `token.create` and an explicit `destination`. Issuance must occur in the intended authorized local credential context. A slot on another machine or under another operating-system user is not available here. Do not copy encrypted files between users or expose the secret to transfer it.
 
 1. Set `OPENKIT_NANOCORE_URL` to the exact endpoint used for issuance. Remote connections require HTTPS.
 2. Clear any `OPENKIT_NANOCORE_TOKEN` override from this process. A named selector and a non-empty override conflict.
@@ -216,7 +216,7 @@ Store persistent bearer credentials through the endpoint-keyed credential operat
 
 Pass bootstrap codes, tokens, and other secret inputs through stdin or a platform credential mechanism. Never pass them as arguments, print them, quote them in conversation, or persist them in artifacts, evidence, knowledge, or logs.
 
-Use `ops search` with terms such as `credential`, `bootstrap`, or `connection`, then use `ops describe` before calling the selected operation. Use `token.create` or `token.rotate` only with an explicit non-reserved local `destination` name such as `automation`, described by the operation. These operations require a server-admin bearer token in server mode, store the issued secret into the named slot, and return redacted token records and storage metadata. They never replace or select the endpoint administration credential.
+Use `ops search` with terms such as `credential`, `bootstrap`, or `connection`, then use `ops describe` before calling the selected operation. The server owner can use a Web session or the original bootstrap credential to call `token.set-delegation` with the existing administrator credential ID in `tokenId` and `enabled: true`. Set `enabled: false` to withdraw the grant. A delegated operator can call `token.create` with an explicit non-reserved local `destination` such as `automation` for a `user`, `workspace` or `workspace-readonly` credential. The CLI stores the issued secret in that slot and returns redacted metadata. Only a human administrator can issue administrator credentials or rotate credentials. Remote MCP refuses every administrator credential.
 
 First-owner bootstrap requires a display name, email, and password as well as the one-time bootstrap code. Submit these through the discovered bootstrap operation using stdin. Successful consumption creates the same owner's Browser login credential and stores the returned administrator Token securely; use that email and password to sign in to the Web UI. Never repeat bootstrap on an initialized deployment.
 

@@ -1,3 +1,4 @@
+import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
 import { OPERATION_DEFINITIONS, type OperationTarget } from '@openkit/app-api-schemas';
 import {
   PRODUCT_OPERATION_ACCESS_RIGHTS,
@@ -28,6 +29,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
+import { credentialPresets } from '../auth/operation-access.js';
 import type { GoalDomainStatement } from './goal-domains.js';
 import { policyScopeContains } from './statements.js';
 
@@ -300,9 +302,58 @@ function matchesThreadPolicySubject(
   );
 }
 
+function requiredClasses(
+  user: string,
+  operation: string,
+  right: string | null,
+  facts: readonly (readonly [string, boolean])[],
+  matchingOwner = true
+) {
+  const target = 'requested-target';
+  const state: PolicyState = {
+    elements: [
+      ...(matchingOwner ? [{ id: user, kind: 'user' as const }] : []),
+      { id: target, kind: 'object' },
+      ...facts.flatMap(([name]) => [
+        { id: `${name}:subject`, kind: 'userAttribute' as const },
+        { id: `${name}:target`, kind: 'objectAttribute' as const },
+        { id: `${name}:required`, kind: 'policyClass' as const },
+      ]),
+    ],
+    assignments: facts.flatMap(([name]) => [
+      ...(matchingOwner ? [{ child: user, parent: `${name}:subject` }] : []),
+      { child: `${name}:subject`, parent: `${name}:required` },
+      { child: target, parent: `${name}:target` },
+      { child: `${name}:target`, parent: `${name}:required` },
+    ]),
+    operations: right ? [{ id: operation, accessRights: [right] }] : [],
+    associations: facts.flatMap(([name, admitted]) =>
+      admitted && right
+        ? [
+            {
+              id: `${name}:current`,
+              userAttribute: `${name}:subject`,
+              targetAttribute: `${name}:target`,
+              accessRights: [right],
+            },
+          ]
+        : []
+    ),
+  };
+  return {
+    policy: state,
+    request: { user, target, operation },
+  };
+}
+
 /** Evaluates the shared projection once; native callers retain admission and fact ownership. */
 export function evaluatePolicyKernel(
   input:
+    | {
+        readonly ceilings: readonly (readonly [string, boolean])[];
+        readonly principal: string;
+        readonly operation: ProductOperation;
+      }
     | ProductPolicyInput
     | ThreadGraphFacts
     | {
@@ -425,6 +476,13 @@ export function compilePolicyGraph(
   principal?: (ActorRef & { readonly kind: 'integration' }) | null;
   onBehalfOfUserId?: string | null;
 } {
+  if ('ceilings' in input)
+    return requiredClasses(
+      input.principal,
+      input.operation,
+      PRODUCT_OPERATION_ACCESS_RIGHTS[input.operation],
+      input.ceilings
+    );
   if ('thread' in input) {
     const facts = input.thread;
 
@@ -798,6 +856,20 @@ export function compilePolicyGraph(
       : definition
         ? PRODUCT_OPERATION_ACCESS_RIGHTS[definition.policyOperation]
         : null;
+    const workspaceScoped =
+      input.native?.workspaceScoped ??
+      (definition?.scope.kind === 'body-workspace' ||
+        definition?.scope.kind === 'opaque-child-workspace' ||
+        definition?.scope.kind === 'actor-quick-chat-workspace');
+    const preset = binding ? credentialPresets[binding.token.scope] : undefined;
+    const delegatedTarget =
+      input.target.kind === 'workspace'
+        ? workspaceScoped &&
+          (preset?.workspaces === 'current' ||
+            (preset?.workspaces === 'listed' &&
+              binding?.token.workspaceIds.includes(input.target.workspaceId) === true))
+        : preset?.workspaces === 'current' &&
+          (input.target.kind === 'user' || input.target.kind === 'invitation');
     const chain = input.issuerChain;
     const terminal = chain?.at(-1);
     const facts: readonly (readonly [string, boolean])[] = [
@@ -807,6 +879,11 @@ export function compilePolicyGraph(
         (input.native !== undefined || definition !== null) && right !== null,
       ],
       ['current-user', input.userKernel.effect === 'allow'],
+      [
+        'scope',
+        delegatedTarget &&
+          (preset?.writable === true || (input.native?.mutating ?? definition?.mutating) === false),
+      ],
       // The credential owner and its terminal issuer are distinct identities; both remain bounded.
       ['complete-issuers', !!chain?.length && terminal?.principal.kind === 'user'],
       ...(chain ?? []).map(
@@ -816,40 +893,8 @@ export function compilePolicyGraph(
     ];
     // NGAC user-kind is the actual Integration, never a substituted human principal.
     const user = `integration:${binding?.principal.id ?? ''}`;
-    const target = 'mcp-requested-target';
-    const state: PolicyState = {
-      elements: [
-        ...(matchingOwner ? [{ id: user, kind: 'user' as const }] : []),
-        { id: target, kind: 'object' },
-        ...facts.flatMap(([name]) => [
-          { id: `${name}:subject`, kind: 'userAttribute' as const },
-          { id: `${name}:target`, kind: 'objectAttribute' as const },
-          { id: `${name}:required`, kind: 'policyClass' as const },
-        ]),
-      ],
-      assignments: facts.flatMap(([name]) => [
-        ...(matchingOwner ? [{ child: user, parent: `${name}:subject` }] : []),
-        { child: `${name}:subject`, parent: `${name}:required` },
-        { child: target, parent: `${name}:target` },
-        { child: `${name}:target`, parent: `${name}:required` },
-      ]),
-      operations: right ? [{ id: input.operation, accessRights: [right] }] : [],
-      associations: facts.flatMap(([name, admitted]) =>
-        admitted && right
-          ? [
-              {
-                id: `${name}:current`,
-                userAttribute: `${name}:subject`,
-                targetAttribute: `${name}:target`,
-                accessRights: [right],
-              },
-            ]
-          : []
-      ),
-    };
     return {
-      policy: state,
-      request: { user, target, operation: input.operation },
+      ...requiredClasses(user, input.operation, right, facts, matchingOwner),
       principal: binding?.principal ?? null,
       onBehalfOfUserId: matchingOwner ? binding!.principalOwnerUserId : null,
     };
@@ -972,7 +1017,10 @@ export function compilePolicyGraph(
         if (current.inviteeUserId !== null) {
           if (
             current.inviteeUserId === facts.userId &&
-            (facts.credential.kind === 'local' || facts.credential.kind === 'session')
+            (facts.credential.kind === 'local' ||
+              facts.credential.kind === 'session' ||
+              facts.credential.kind === 'retained-author' ||
+              facts.credential.scope === 'user')
           )
             bind(member, ['invitation.respond'], 'assoc:invitation-invitee');
           if (facts.administrator)
@@ -981,9 +1029,18 @@ export function compilePolicyGraph(
       } else if (current.kind === 'user' && current.active !== false) {
         if (
           current.userId === undefined &&
-          (facts.credential.kind === 'local' || facts.credential.kind === 'session')
+          (facts.credential.kind === 'local' ||
+            facts.credential.kind === 'session' ||
+            facts.credential.kind === 'retained-author' ||
+            facts.credential.scope === 'user')
         )
-          bind(member, IDENTITY_OPERATIONS, 'assoc:user-authenticated');
+          bind(
+            member,
+            facts.credential.scope === 'user'
+              ? ['workspace.write', 'invitation.respond']
+              : IDENTITY_OPERATIONS,
+            'assoc:user-authenticated'
+          );
         if (facts.administrator)
           bind(administrator, IDENTITY_OPERATIONS, 'assoc:user-administrator');
         const failure = facts.coreConfirmedLoginQuarantine;
@@ -1358,6 +1415,7 @@ export interface ProductPolicyInput {
     };
     readonly credential: {
       readonly current: boolean;
+      readonly scope?: OpenKitAccessTokenScope | undefined;
       readonly workspaceBound: boolean;
       readonly readOnly: boolean;
       readonly kind: 'local' | 'session' | 'token' | 'retained-author' | 'worker-package';

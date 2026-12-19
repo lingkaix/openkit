@@ -16,16 +16,45 @@ import {
   revokeOpenKitAccessTokenRecord,
   rotateOpenKitAccessTokenRecord,
 } from './access-token-store.js';
+import { readBootstrapAuthority, setOperationsDelegation } from './administrator-delegation.js';
+import { auditAuthenticationFromActor } from './audit-attribution.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
-import { evaluateProductAuthorization } from './operation-authorizer.js';
+import {
+  currentAccessTokenActor,
+  evaluateProductAuthorization,
+  permitsNativeEntry,
+} from './operation-authorizer.js';
 
 /** Repeats current Core authority, then applies the original canonical tuple in its native savepoint. */
 export function applyControlAccessTokenLifecycle(
   coreDb: CoreDb,
-  input: ControlAccessTokenLifecycle
+  input: ControlAccessTokenLifecycle,
+  auditDelegation?: (event: {
+    actor: ReturnType<typeof currentAccessTokenActor>;
+    authentication: ReturnType<typeof auditAuthenticationFromActor>;
+    enabled: boolean;
+    tokenId: string;
+  }) => void
 ): ControlAccessTokenLifecycleResult {
   if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
+  const actor = presentControlFacts(input.actor);
+  const operation = {
+    issue: 'token.create',
+    rotate: 'token.rotate',
+    revoke: 'credential.revoke',
+    delegation: 'token.set-delegation',
+  } as const;
+  if (
+    !permitsNativeEntry(
+      coreDb,
+      actor,
+      operation[input.kind],
+      input.kind === 'issue' ? { scope: input.scope, forMcpClient: input.forMcpClient } : {},
+      input.kind === 'delegation' ? readBootstrapAuthority(coreDb, actor) : undefined
+    )
+  )
+    return { kind: 'denied', code: 'core.auth.scope_forbidden' };
   const target =
     input.kind === 'revoke' &&
     getOpenKitAccessTokenRecord(coreDb, input.tokenId)?.ownerUserId === input.actor.userId
@@ -51,6 +80,20 @@ export function applyControlAccessTokenLifecycle(
       return { kind: 'denied', code: WORKSPACE_ACCESS_DENIED.code };
     throw error;
   }
+  if (input.kind === 'delegation') {
+    if (!auditDelegation || !setOperationsDelegation(coreDb, actor, input.tokenId, input.enabled))
+      return { kind: 'denied', code: 'core.auth.scope_forbidden' };
+    auditDelegation({
+      actor:
+        actor.kind === 'token'
+          ? currentAccessTokenActor(coreDb, actor)
+          : { kind: 'user', id: actor.userId },
+      authentication: auditAuthenticationFromActor(actor),
+      enabled: input.enabled,
+      tokenId: input.tokenId,
+    });
+    return { kind: 'delegation', tokenId: input.tokenId, enabled: input.enabled };
+  }
   if (input.kind === 'issue') {
     if (!isCanonicalUserActive(coreDb, input.ownerUserId))
       return { kind: 'denied', code: 'access_token_owner_invalid' };
@@ -65,7 +108,10 @@ export function applyControlAccessTokenLifecycle(
       record: insertOpenKitAccessTokenRecord(coreDb, {
         ...input.token,
         ownerUserId: input.ownerUserId,
-        principalRef: input.forMcpClient ? { kind: 'integration', id: input.token.tokenId } : null,
+        principalRef:
+          input.forMcpClient || input.scope === 'user' || actor.kind === 'token'
+            ? { kind: 'integration', id: input.token.tokenId }
+            : null,
         issuerRef: ControlAccessTokenIssuerRefSchema.parse(
           input.actor.kind === 'token'
             ? { kind: 'token', id: input.actor.tokenId }

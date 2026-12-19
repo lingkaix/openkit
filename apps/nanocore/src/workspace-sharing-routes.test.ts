@@ -578,12 +578,7 @@ describe('Workspace sharing routes', () => {
         scope: 'server-admin',
         workspaceIds: [],
       });
-      administrator = {
-        kind: 'token',
-        tokenId: issued.tokenId,
-        tokenScope: 'server-admin',
-        userId: administratorId,
-      };
+      administrator = { kind: 'session', userId: administratorId, adminTokenId: issued.tokenId };
       if (scenario === 'disabled') {
         fixture.actorState.current = administrator;
         const disabled = await request('user.disable', { targetUserId: inviterId });
@@ -956,9 +951,8 @@ describe('Workspace sharing routes', () => {
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
     fixture.actorState.current = {
-      kind: 'token',
-      tokenId: 'token_admin',
-      tokenScope: 'server-admin',
+      kind: 'session',
+      adminTokenId: 'token_admin',
       userId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
     };
     recordServerAuditEvent({
@@ -1065,9 +1059,8 @@ describe('Workspace sharing routes', () => {
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
     fixture.actorState.current = {
-      kind: 'token',
-      tokenId: 'token_admin',
-      tokenScope: 'server-admin',
+      kind: 'session',
+      adminTokenId: 'token_admin',
       userId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
     };
     const read = await fixture.app.request(
@@ -1159,9 +1152,8 @@ describe('Workspace sharing routes', () => {
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
     fixture.actorState.current = {
-      kind: 'token',
-      tokenId: 'token_admin',
-      tokenScope: 'server-admin',
+      kind: 'session',
+      adminTokenId: 'token_admin',
       userId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
     };
 
@@ -1398,9 +1390,8 @@ describe('Workspace sharing routes', () => {
       workspaceIds: [],
     });
     fixture.actorState.current = {
-      kind: 'token',
-      tokenId,
-      tokenScope: 'server-admin',
+      kind: 'session',
+      adminTokenId: tokenId,
       userId: adminId,
     };
     const client = getControlStoreWorkerClient();

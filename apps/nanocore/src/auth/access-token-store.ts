@@ -392,7 +392,9 @@ export function revokeOpenKitAccessTokenRecord(
       records.some(
         (record) =>
           record.ownerUserId !== selected.ownerUserId ||
-          record.principalRef?.id !== selected.principalRef?.id
+          record.scope !== selected.scope ||
+          (selected.scope !== 'server-admin' &&
+            record.principalRef?.id !== selected.principalRef?.id)
       )
     )
       throw new Error('Access-token rotation family is inconsistent.');
@@ -431,7 +433,11 @@ export function rotateOpenKitAccessTokenRecord(
   tokenId: string,
   input: RotateOpenKitAccessTokenRecordInput | PreparedOpenKitAccessTokenRotationInput
 ): OpenKitAccessTokenRotationResult | PreparedOpenKitAccessTokenRotationResult | null {
-  const current = getOpenKitAccessTokenRecord(coreDb, tokenId);
+  const predecessor = getOpenKitAccessTokenRecord(coreDb, tokenId);
+  // A grant is bound to exactly one credential. Only the principal of a client follows its rotation.
+  const current = predecessor?.principalRef?.delegation
+    ? { ...predecessor, principalRef: null }
+    : predecessor;
   const now = input.now ?? new Date();
 
   if (
@@ -519,14 +525,18 @@ export function getOpenKitAccessTokenRecord(
   return row ? readOpenKitAccessTokenRecord(row) : null;
 }
 
+export { accessTokenActor } from './audit-attribution.js';
+
 /** Current native lifecycle facts, not Kernel grants. NULL lineage never invents a human issuer. */
 export function readCurrentOpenKitAccessTokenLineage(
   coreDb: CoreDb,
   token: OpenKitAccessTokenRecord,
   now = new Date()
 ): { issuers: OpenKitAccessTokenRecord[]; terminalUserId: string | null } | null {
-  if (token.runSubject) return null;
-  if (token.principalRef) {
+  if (token.runSubject || (token.scope === 'user' && !token.principalRef)) return null;
+  if (token.principalRef?.delegation) {
+    if (token.scope !== 'server-admin' || token.principalRef.id !== token.tokenId) return null;
+  } else if (token.principalRef) {
     const root = getOpenKitAccessTokenRecord(coreDb, token.principalRef.id);
     if (
       token.scope === 'server-admin' ||
@@ -539,6 +549,7 @@ export function readCurrentOpenKitAccessTokenLineage(
   const issuers: OpenKitAccessTokenRecord[] = [];
   const visited = new Set<string>();
   let current = token;
+  let delegatedOwner: string | null = null;
   for (let depth = 0; depth < 64; depth++) {
     if (
       visited.has(current.tokenId) ||
@@ -547,8 +558,17 @@ export function readCurrentOpenKitAccessTokenLineage(
     )
       return null;
     visited.add(current.tokenId);
+    if (current.principalRef?.delegation === 'operations') {
+      if (current.scope !== 'server-admin' || current.principalRef.id !== current.tokenId)
+        return null;
+      delegatedOwner = current.ownerUserId;
+    }
     const issuer = current.issuerRef;
-    if (!issuer) return token.principalRef ? null : { issuers, terminalUserId: null };
+    if (!issuer) {
+      // A legacy chain has a responsible owner only through an explicit administrator grant.
+      if (delegatedOwner) return { issuers, terminalUserId: delegatedOwner };
+      return token.principalRef ? null : { issuers, terminalUserId: null };
+    }
     if (issuer.kind === 'user')
       return isCanonicalUserActive(coreDb, issuer.id)
         ? { issuers, terminalUserId: issuer.id }

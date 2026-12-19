@@ -1,3 +1,4 @@
+import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import { WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 
@@ -29,6 +30,7 @@ export type ControlAccessTokenIssuerRef = z.infer<typeof ControlAccessTokenIssue
 export const ControlAccessTokenPrincipalRefSchema = z
   .object({
     kind: z.literal('integration'),
+    delegation: z.literal('operations').optional(),
     id: z.string().min(1),
   })
   .strict();
@@ -54,7 +56,7 @@ export const ControlAccessTokenVerificationResultSchema = z
     issuerRef: ControlAccessTokenIssuerRefSchema.nullable(),
     principalRef: ControlAccessTokenPrincipalRefSchema.nullable(),
     runSubject: ControlAccessTokenRunSubjectSchema.nullable(),
-    scope: z.enum(['server-admin', 'workspace', 'workspace-readonly']),
+    scope: OpenKitAccessTokenScopeSchema,
     workspaceIds: z.array(z.string()),
     status: z.enum(['active', 'expired', 'revoked', 'rotated']),
     issuedAt: z.string(),

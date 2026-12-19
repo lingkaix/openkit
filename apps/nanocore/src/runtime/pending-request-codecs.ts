@@ -1,3 +1,4 @@
+import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   AssistantHandoffSchema,
   ItemIdSchema,
@@ -29,7 +30,7 @@ const PendingDecisionContextSchema = z
     userId: z.string().min(1),
     sessionId: z.string().min(1).optional(),
     tokenId: z.string().min(1).optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
     adminTokenId: z.string().min(1).optional(),
   })

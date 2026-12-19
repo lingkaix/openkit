@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { SURFACE_ELEMENTS } from '../../app/routes';
 import { surfaceById } from '../../app/surfaces';
 

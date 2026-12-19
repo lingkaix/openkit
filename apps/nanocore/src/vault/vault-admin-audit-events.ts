@@ -94,7 +94,12 @@ export function prepareVaultAdminAudit(input: Omit<RecordVaultAdminAuditEventInp
   const severity = input.severity ?? (input.outcome === 'succeeded' ? 'info' : 'warning');
   const now = input.now ?? new Date();
   const audit = prepareAuditEvent({
-    actor: input.actor ? { kind: 'user', id: input.actor.userId } : null,
+    actor:
+      input.actor?.kind === 'token' && input.actor.tokenId
+        ? { kind: 'integration', id: input.actor.tokenId, responsibleUserId: input.actor.userId }
+        : input.actor
+          ? { kind: 'user', id: input.actor.userId }
+          : null,
     authentication: input.actor ? auditAuthenticationFromActor(input.actor) : undefined,
     kernelEvidence: { kind: 'vault.admin', backendKind: input.backendKind },
     action: input.action,

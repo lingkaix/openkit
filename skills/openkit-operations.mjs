@@ -568,6 +568,18 @@ export const operationCatalog = [
     .map(([id, definition]) => ({
       ...STANDARD,
       ...(definition.scope.kind === 'server' ? DEPLOYMENT_ADMIN_ACCESS : {}),
+      ...(id === 'user.lookup'
+        ? {
+            requiredAccess:
+              'Deployment administrator. Supply one exact person selector through stdin.',
+          }
+        : {}),
+      ...(id === 'token.set-delegation'
+        ? {
+            requiredAccess:
+              'Server owner via a Web session or the original bootstrap administrator credential.',
+          }
+        : {}),
       ...(Object.hasOwn(appSchemas.CONNECTOR_OPERATION_DEFINITIONS, id)
         ? {
             requiredAccess:

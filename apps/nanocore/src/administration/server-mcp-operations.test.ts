@@ -18,11 +18,12 @@ import { createOperationInvocation } from '../operation-composition.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { users } from '../storage/schema/index.js';
+
 import { requireVaultReference, vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { getVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -37,25 +38,19 @@ afterEach(async () => {
 });
 
 /** Real Core records, encrypted material, native admission and durable receipt owner. */
-function fixture(closeServerMcpSessions?: () => Promise<void>) {
+async function fixture(closeServerMcpSessions?: () => Promise<void>, human = false) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-server-mcp-administration-'));
   cleanup.push(() => rmSync(dataRoot, { recursive: true, force: true }));
   const coreDb = openCoreDb(dataRoot);
   cleanup.push(() => coreDb.sqlite.close());
   applyMigrations(coreDb);
-  ensureLocalUser(coreDb);
-  const token = createOpenKitAccessTokenRecord(coreDb, {
-    ownerUserId: FIXTURE_LOCAL_USER_ID,
-    scope: 'server-admin',
-    workspaceIds: [],
-    expiresAt: '2999-01-01T00:00:00.000Z',
-  });
-  const actor: Actor = {
-    kind: 'token',
-    userId: FIXTURE_LOCAL_USER_ID,
-    tokenScope: 'server-admin',
-    tokenId: token.tokenId,
-  };
+  const { token, actor: agent } = await createTestOperationsAdministrator(
+    coreDb,
+    FIXTURE_LOCAL_USER_ID
+  );
+  const actor: Actor = human
+    ? { kind: 'session', userId: agent.userId, adminTokenId: token.tokenId }
+    : agent;
   const store = new FsStore({ dataRoot });
   const vaultUnlockState = createVaultUnlockState({
     backendKind: 'encrypted-file',
@@ -105,7 +100,7 @@ describe('Server MCP administration owner and recovery', () => {
   it.each(['https://FAKE_ordinary-user:FAKE_plain-password@example.invalid/mcp', 'not-a-url'])(
     'refuses invalid endpoints before catalog publication: %s',
     async (endpoint) => {
-      const f = fixture();
+      const f = await fixture();
       const path = join(f.dataRoot, 'server/catalog/catalog.json');
       const before = existsSync(path) ? readFileSync(path) : null;
       await expect(
@@ -122,7 +117,7 @@ describe('Server MCP administration owner and recovery', () => {
     }
   );
   it('creates disabled supply, stages without selection, selects by CAS and replays the current resource without another effect', async () => {
-    const f = fixture();
+    const f = await fixture();
     const requestId = randomUUID();
     const reload = vi.spyOn(f.runtimeConfigManager, 'reload').mockImplementation(() => {
       throw new Error('Synthetic unrelated configuration failure.');
@@ -185,7 +180,7 @@ describe('Server MCP administration owner and recovery', () => {
   });
 
   it('rotates material without changing identity, narrows by replacement, and revokes without exposing material', async () => {
-    const f = fixture();
+    const f = await fixture(undefined, true);
     const canary = 'synthetic-shared-mcp-material';
     const reference = await f.call('vault.server-mcp-secret-create', { material: canary });
     const rotated = await f.call('vault.server-mcp-secret-rotate', {
@@ -247,7 +242,7 @@ describe('Server MCP administration owner and recovery', () => {
   });
 
   it('refuses rotation after a committed Core-to-Gateway-to-Core writer ABA', async () => {
-    const f = fixture();
+    const f = await fixture();
     const reference = await f.call('vault.server-mcp-secret-create', {
       material: 'synthetic-writer-aba-original',
     });
@@ -349,7 +344,7 @@ try {
   });
 
   it('excludes Provider and bootstrap Server references from every shared-MCP lifecycle', async () => {
-    const f = fixture();
+    const f = await fixture();
     const referenceId = testEntityId('vault', 'excluded-server-provider-reference');
     f.backend.store({
       referenceId,
@@ -380,7 +375,7 @@ try {
   });
 
   it('rechecks the administrator on replay and refuses Workspace-only credentials before effects', async () => {
-    const f = fixture();
+    const f = await fixture();
     const requestId = randomUUID();
     await f.call('administration.server-mcp-create', { ...creation, requestId });
     const workspace = await f.store.createWorkspace('Ordinary member');
@@ -408,7 +403,7 @@ try {
   });
 
   it('rolls back both grant replacement and revocation if the required linked Audit cannot commit', async () => {
-    const f = fixture();
+    const f = await fixture();
     const reference = await f.call('vault.server-mcp-secret-create', {
       material: 'synthetic-audit-bound-material',
     });
@@ -440,7 +435,7 @@ try {
     'keeps Server grant revocation atomic before session closure (fault: %s)',
     async (fault) => {
       const close = vi.fn(async () => {});
-      const f = fixture(close);
+      const f = await fixture(close);
       const upstream = await createMcpHttpStub();
       cleanup.push(() => upstream.close());
       const reference = await f.call('vault.server-mcp-secret-create', {
@@ -522,7 +517,7 @@ try {
     const close = vi.fn(async () => {
       throw new Error('Synthetic transport cleanup failure.');
     });
-    const f = fixture(close);
+    const f = await fixture(close);
     const requestId = randomUUID();
     await expect(
       f.call('administration.server-mcp-create', { ...creation, requestId })
@@ -537,7 +532,7 @@ try {
   });
 
   it('fences a lost receipt after actual backend and Core effects instead of storing or repeating request material', async () => {
-    const f = fixture();
+    const f = await fixture();
     const requestId = randomUUID();
     const material = 'synthetic-unknown-shared-mcp';
     // Fail the actual separate native receipt INSERT after the backend and Core stages commit.

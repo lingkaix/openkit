@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
 import {
   type ApplyKnowledgeSchemaRequest,
   type ApplyKnowledgeSchemaResponse,
@@ -60,7 +61,7 @@ interface SchemaApplicationActor {
   userId: string;
   sessionId?: string;
   tokenId?: string;
-  tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly';
+  tokenScope?: OpenKitAccessTokenScope;
   tokenWorkspaceIds?: string[];
   adminTokenId?: string;
 }

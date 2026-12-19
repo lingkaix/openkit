@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import type {
   ApplyKnowledgeSchemaResponse,
+  OpenKitAccessTokenScope,
   ServerEvidenceBundleRecord,
   WorkspaceBlocker,
   WorkspaceReconciliationRecord,
@@ -752,7 +753,7 @@ export interface NanoHostOwnerBinding
         readonly userId: string;
         readonly adminTokenId?: string | null | undefined;
         readonly tokenId?: string | undefined;
-        readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+        readonly tokenScope?: OpenKitAccessTokenScope | undefined;
         readonly tokenWorkspaceIds?: readonly string[] | undefined;
       };
       readonly workspaceId: string;
@@ -8304,6 +8305,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           throw new ControlStoreWorkerError('invalid-request', 'unknown');
         const value = result.data;
         if (
+          (value.kind === 'delegation' &&
+            input.kind === 'delegation' &&
+            (value.tokenId !== input.tokenId || value.enabled !== input.enabled)) ||
           (value.kind === 'issue' &&
             input.kind === 'issue' &&
             value.record.tokenId !== input.token.tokenId) ||

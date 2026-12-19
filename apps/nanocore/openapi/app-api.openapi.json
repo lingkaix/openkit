@@ -123,6 +123,7 @@
     "workspace.ownership-transfer": "release-coupled",
     "workspace.access-recovery-read": "release-coupled",
     "workspace.access-recover": "release-coupled",
+    "user.lookup": "release-coupled",
     "user.disable": "release-coupled",
     "workspace.retire-quarantined": "settled",
     "workspace.delete": "settled",
@@ -372,6 +373,7 @@
     "token.my-admin-list": "release-coupled",
     "token.my-admin-default": "release-coupled",
     "token.create": "settled",
+    "token.set-delegation": "release-coupled",
     "token.rotate": "settled",
     "bootstrap.consume": "settled",
     "credential.list": "release-coupled",
@@ -6498,6 +6500,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/workspace.access-recover.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/user.lookup": {
+      "post": {
+        "operationId": "user.lookup",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "user"
+        ],
+        "summary": "Find one account by exact ID, email or unique display name without returning contact details.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/user.lookup.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Find one account by exact ID, email or unique display name without returning contact details.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/user.lookup.output"
                 }
               }
             }
@@ -19914,6 +19966,56 @@
         }
       }
     },
+    "/api/app/operations/token.set-delegation": {
+      "post": {
+        "operationId": "token.set-delegation",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "token"
+        ],
+        "summary": "Grant or revoke operations delegation on an existing administrator credential as its server owner.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/token.set-delegation.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Grant or revoke operations delegation on an existing administrator credential as its server owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/token.set-delegation.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/app/operations/token.rotate": {
       "post": {
         "operationId": "token.rotate",
@@ -21170,6 +21272,7 @@
                     "type": "string",
                     "enum": [
                       "server-admin",
+                      "user",
                       "workspace",
                       "workspace-readonly"
                     ]
@@ -37068,6 +37171,68 @@
                       "type": "string"
                     }
                   },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
                   "collections": {
                     "minItems": 1,
                     "maxItems": 16,
@@ -37731,6 +37896,86 @@
               "type": "string"
             }
           },
+          "exports": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 63,
+                  "pattern": "^[a-z][a-z0-9_]*$"
+                },
+                "purpose": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                },
+                "objectType": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                },
+                "command": {
+                  "type": "string",
+                  "const": "kernel.records.create"
+                },
+                "collection": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 63,
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  ]
+                },
+                "fields": {
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "field": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 63,
+                            "pattern": "^[a-z][a-z0-9_]*$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          }
+                        ]
+                      },
+                      "dataClass": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                      }
+                    },
+                    "required": [
+                      "field",
+                      "dataClass"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "purpose",
+                "objectType",
+                "command",
+                "collection",
+                "fields"
+              ],
+              "additionalProperties": false
+            }
+          },
           "collections": {
             "minItems": 1,
             "maxItems": 16,
@@ -37984,6 +38229,68 @@
                     "type": "array",
                     "items": {
                       "type": "string"
+                    }
+                  },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "collections": {
@@ -38371,6 +38678,86 @@
                   "type": "string"
                 }
               },
+              "exports": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "maxLength": 63,
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "purpose": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "\\S"
+                    },
+                    "objectType": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "const": "kernel.records.create"
+                    },
+                    "collection": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      ]
+                    },
+                    "fields": {
+                      "minItems": 1,
+                      "maxItems": 64,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "maxLength": 63,
+                                "pattern": "^[a-z][a-z0-9_]*$"
+                              },
+                              {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            ]
+                          },
+                          "dataClass": {
+                            "type": "string",
+                            "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "dataClass"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "purpose",
+                    "objectType",
+                    "command",
+                    "collection",
+                    "fields"
+                  ],
+                  "additionalProperties": false
+                }
+              },
               "collections": {
                 "minItems": 1,
                 "maxItems": 16,
@@ -38638,6 +39025,68 @@
                     "type": "array",
                     "items": {
                       "type": "string"
+                    }
+                  },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "collections": {
@@ -39133,6 +39582,68 @@
                     "type": "array",
                     "items": {
                       "type": "string"
+                    }
+                  },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "collections": {
@@ -49563,13 +50074,16 @@
             "format": "email",
             "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
           },
+          "inviteeUserId": {
+            "type": "string",
+            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           }
         },
         "required": [
-          "inviteeEmail",
           "workspaceId"
         ],
         "additionalProperties": false
@@ -52052,6 +52566,93 @@
         },
         "required": [
           "recovery"
+        ],
+        "additionalProperties": false
+      },
+      "user.lookup.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "selector": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "targetUserId": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "targetUserId"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "maxLength": 254,
+                    "format": "email",
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                    "description": "Human email: at most 254 UTF-8 bytes."
+                  }
+                },
+                "required": [
+                  "email"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "displayName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "Human display name: at most 256 Unicode code points."
+                  }
+                },
+                "required": [
+                  "displayName"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "selector"
+        ],
+        "additionalProperties": false
+      },
+      "user.lookup.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "userId": {
+            "type": "string",
+            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled"
+            ]
+          }
+        },
+        "required": [
+          "userId",
+          "displayName",
+          "status"
         ],
         "additionalProperties": false
       },
@@ -108599,6 +109200,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -109455,6 +110057,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -110312,6 +110915,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -111180,6 +111784,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -112042,6 +112647,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -113413,6 +114019,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -114271,6 +114878,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -115127,6 +115735,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -116060,6 +116669,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -116903,6 +117513,7 @@
                         "type": "string",
                         "enum": [
                           "server-admin",
+                          "user",
                           "workspace",
                           "workspace-readonly"
                         ]
@@ -148432,6 +149043,86 @@
                   "type": "string"
                 }
               },
+              "exports": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "maxLength": 63,
+                      "pattern": "^[a-z][a-z0-9_]*$"
+                    },
+                    "purpose": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "\\S"
+                    },
+                    "objectType": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                    },
+                    "command": {
+                      "type": "string",
+                      "const": "kernel.records.create"
+                    },
+                    "collection": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      ]
+                    },
+                    "fields": {
+                      "minItems": 1,
+                      "maxItems": 64,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "maxLength": 63,
+                                "pattern": "^[a-z][a-z0-9_]*$"
+                              },
+                              {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            ]
+                          },
+                          "dataClass": {
+                            "type": "string",
+                            "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "dataClass"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "purpose",
+                    "objectType",
+                    "command",
+                    "collection",
+                    "fields"
+                  ],
+                  "additionalProperties": false
+                }
+              },
               "collections": {
                 "minItems": 1,
                 "maxItems": 16,
@@ -149323,6 +150014,68 @@
                       "type": "string"
                     }
                   },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
                   "collections": {
                     "minItems": 1,
                     "maxItems": 16,
@@ -149831,6 +150584,68 @@
                     "type": "array",
                     "items": {
                       "type": "string"
+                    }
+                  },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "collections": {
@@ -150422,6 +151237,68 @@
                       "type": "string"
                     }
                   },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
                   "collections": {
                     "minItems": 1,
                     "maxItems": 16,
@@ -150915,6 +151792,68 @@
                     "type": "array",
                     "items": {
                       "type": "string"
+                    }
+                  },
+                  "exports": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 63,
+                          "pattern": "^[a-z][a-z0-9_]*$"
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "objectType": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                        },
+                        "command": {
+                          "type": "string",
+                          "const": "kernel.records.create"
+                        },
+                        "collection": {
+                          "type": "string",
+                          "pattern": "^col_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "fields": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "field": {
+                                "type": "string",
+                                "pattern": "^fld_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "dataClass": {
+                                "type": "string",
+                                "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "dataClass"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "purpose",
+                        "objectType",
+                        "command",
+                        "collection",
+                        "fields"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "collections": {
@@ -185090,6 +186029,7 @@
                   "type": "string",
                   "enum": [
                     "server-admin",
+                    "user",
                     "workspace",
                     "workspace-readonly"
                   ]
@@ -185261,6 +186201,7 @@
                   "type": "string",
                   "enum": [
                     "server-admin",
+                    "user",
                     "workspace",
                     "workspace-readonly"
                   ]
@@ -185405,6 +186346,7 @@
             "type": "string",
             "enum": [
               "server-admin",
+              "user",
               "workspace",
               "workspace-readonly"
             ]
@@ -185462,6 +186404,7 @@
                 "type": "string",
                 "enum": [
                   "server-admin",
+                  "user",
                   "workspace",
                   "workspace-readonly"
                 ]
@@ -185586,6 +186529,42 @@
         ],
         "additionalProperties": false
       },
+      "token.set-delegation.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "tokenId": {
+            "type": "string",
+            "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tokenId",
+          "enabled"
+        ],
+        "additionalProperties": false
+      },
+      "token.set-delegation.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "tokenId": {
+            "type": "string",
+            "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tokenId",
+          "enabled"
+        ],
+        "additionalProperties": false
+      },
       "token.rotate.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -185630,6 +186609,7 @@
                 "type": "string",
                 "enum": [
                   "server-admin",
+                  "user",
                   "workspace",
                   "workspace-readonly"
                 ]
@@ -185762,6 +186742,7 @@
                 "type": "string",
                 "enum": [
                   "server-admin",
+                  "user",
                   "workspace",
                   "workspace-readonly"
                 ]
@@ -185959,6 +186940,7 @@
                 "type": "string",
                 "enum": [
                   "server-admin",
+                  "user",
                   "workspace",
                   "workspace-readonly"
                 ]
@@ -186123,6 +187105,7 @@
                           "type": "string",
                           "enum": [
                             "server-admin",
+                            "user",
                             "workspace",
                             "workspace-readonly"
                           ]
@@ -186250,6 +187233,26 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "operationsDelegation": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean"
+                        },
+                        "canGrant": {
+                          "type": "boolean"
+                        },
+                        "canRevoke": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "enabled",
+                        "canGrant",
+                        "canRevoke"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -186555,6 +187558,9 @@
           },
           "canManageServerCredentials": {
             "type": "boolean"
+          },
+          "canManageOperationsDelegation": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -186640,11 +187646,14 @@
             "type": "string",
             "format": "email",
             "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+          },
+          "inviteeUserId": {
+            "type": "string",
+            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           }
         },
         "required": [
-          "requestId",
-          "inviteeEmail"
+          "requestId"
         ],
         "additionalProperties": false
       },
@@ -189743,5 +190752,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:c5083128dc571a94a4227f004f255f6402c1f106c54f65ea1f98c3bbcfe2e1c5"
+  "x-openkit-source-digest": "sha256:68e9eacdff43e3bfa8a12c716d0a1c0c8fcb10f8f887f941db6d7c1bc887104f"
 }

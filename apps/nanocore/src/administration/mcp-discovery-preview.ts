@@ -238,6 +238,7 @@ export async function previewMcpDiscovery(
       await recordServerAuditEvent({
         coreDb,
         actor: context.actorRef,
+        authentication: context.authentication,
         workspaceId,
         requestId: previewId,
         action: 'administration.mcp-discovery-preview',
@@ -253,6 +254,7 @@ export async function previewMcpDiscovery(
     );
     const gateway = createDefaultWorkerMcpGateway(coreDb, {
       actor: context.actorRef,
+      ...(context.authentication ? { authentication: context.authentication } : {}),
       workspaceId,
       requestId: previewId,
     });
@@ -432,6 +434,7 @@ export async function previewMcpDiscovery(
           const deliveryAudit = await recordServerAuditEvent({
             coreDb,
             actor: context.actorRef,
+            authentication: context.authentication,
             workspaceId,
             requestId: previewId,
             vaultGrantId: item.grantId,

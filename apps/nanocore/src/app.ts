@@ -209,6 +209,7 @@ import {
   readVaultReferenceId,
   revokeVaultProviderCredential,
 } from './providers/vault-credential-resolver.js';
+import { recordRemoteMcpAudit } from './remote-mcp-audit.js';
 import { registerRemoteMcpRoutes } from './remote-mcp-routes.js';
 import {
   evaluateCapturedPendingCall,
@@ -1207,6 +1208,14 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(options.coreDb
       ? {
           coreDb: options.coreDb,
+          deniedMcp: (actor: Actor) =>
+            recordRemoteMcpAudit(options.coreDb!, {
+              userId: actor.userId,
+              tokenId: actor.tokenId!,
+              authentication: auditAuthenticationFromActor(actor),
+              requestId: null,
+              outcome: 'denied',
+            }),
           canonicalUserActive: (userId: string) => isCanonicalUserActive(options.coreDb!, userId),
           sessionDeploymentAdmin: (userId: string) =>
             resolveSessionDeploymentAdminTokenId(options.coreDb!, userId),

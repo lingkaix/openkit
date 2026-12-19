@@ -47,7 +47,7 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
     description: 'Create one actor-owned Workspace with exact command replay.',
     inputSchema: CreateWorkspaceRequestSchema.strict(),
     outputSchema: WorkspaceRecordSchema,
-    credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    credentials: publicCredentials,
     scope: { kind: 'user' },
     target: { kind: 'workspace' },
     policyOperation: 'workspace.write',

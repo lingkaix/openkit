@@ -15,6 +15,7 @@ import { createApp, createLoopbackAppFetch } from '../test-support/app.js';
 import { DEMO_WORKSPACE_ID, seedDemoWorkspace } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -86,18 +87,24 @@ function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'connector-catalog-'));
   const coreDb = createTestCoreDb(dataRoot);
   onTestFinished(() => disposeTestStore(dataRoot, coreDb));
-  ensureLocalUser(coreDb);
   const store = createTestStore({ dataRoot });
   return { dataRoot, coreDb, store };
+}
+async function operatorFixture() {
+  const f = fixture();
+  const operator = await createTestOperationsAdministrator(f.coreDb);
+  ensureLocalUser(f.coreDb);
+  return { ...f, operator };
 }
 const target = { catalogScope: { kind: 'server' as const }, entryId: 'restaurants' };
 
 // ENG-DESIGN-FORMAT-1219. Exercise the administrator CLI, JSON route, native Audit and command receipt.
 it('stages and inspects a disabled version through the CLI and replays without republishing', async () => {
-  const f = fixture();
+  const f = await operatorFixture();
   const app = createApp(f);
   const client = createCoreClient({
     baseUrl: 'http://127.0.0.1',
+    headers: { authorization: 'Bearer ' + f.operator.token.secret },
     fetch: createLoopbackAppFetch(app),
   });
   const { operationCatalog } = await import(
@@ -302,7 +309,8 @@ it('keeps the selected digest on malformed mappings, incompatible bindings and d
 });
 
 it('serializes competing Workspace publications and filters the current operation view before disclosure', async () => {
-  const f = fixture();
+  const f = await operatorFixture();
+  const operator = { kind: 'public' as const, actor: f.operator.actor };
   await seedDemoWorkspace(f.store);
   const workspaceId = DEMO_WORKSPACE_ID;
   recordWorkspaceOwnerMembership({
@@ -321,7 +329,8 @@ it('serializes competing Workspace publications and filters the current operatio
     ...f,
     inflightCommands: new WeakMap(),
     authorizeConnectorSelection: (selection, context) =>
-      context.actorRef.id === FIXTURE_LOCAL_USER_ID &&
+      context.actorRef.kind === 'integration' &&
+      context.actorRef.id === f.operator.token.tokenId &&
       selection.connection.connectionId === 'group',
     discoverConnectorAction: (descriptor) =>
       visible && descriptor.workspaceId === workspaceId && descriptor.action.id === 'list_shops',
@@ -330,7 +339,7 @@ it('serializes competing Workspace publications and filters the current operatio
     invoke(
       'administration.connector-stage',
       { ...selector, expectedRevision: 0, requestId: randomUUID(), declaration: manifest(purpose) },
-      actor
+      operator
     );
   const results = await Promise.allSettled([stage('First mapping'), stage('Second mapping')]);
   expect(results.filter((result) => result.status === 'rejected')).toMatchObject([
@@ -348,7 +357,7 @@ it('serializes competing Workspace publications and filters the current operatio
       versionDigest: state.versions[0]!.digest,
       connection: { ...connection, workspaceIds: [workspaceId] },
     },
-    actor
+    operator
   );
   const search = () => invoke('action.search', { workspaceId, query: 'mapping', limit: 1 }, actor);
   const result = await search();

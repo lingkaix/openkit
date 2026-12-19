@@ -6,7 +6,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import { OPERATION_DEFINITIONS, operationUsesBootstrapSecret } from '@openkit/app-api-schemas';
 import { HTTPException } from 'hono/http-exception';
-import { getOpenKitAccessTokenRecord } from './auth/access-token-store.js';
+import { accessTokenActor, getOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import {
   authorizedWorkspaceSet,
@@ -18,6 +18,7 @@ import {
   hasWorkspaceDeletionRetryAuthority,
   isCanonicalUserOperationAuthorized,
   isCurrentDeploymentAdministrator,
+  permitsEntry,
   requireThreadAudience,
 } from './auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
@@ -268,12 +269,8 @@ export async function admitOperation(
   const actorRef =
     entry.kind === 'worker'
       ? entry.actor
-      : token?.principalRef
-        ? {
-            kind: 'integration' as const,
-            id: token.principalRef.id,
-            responsibleUserId: token.ownerUserId,
-          }
+      : token
+        ? accessTokenActor(token)
         : { kind: 'user' as const, id: entry.actor.userId };
   let scope: AdmittedOperationScope;
   // Initial admission and later checks await the same denied-call publication before refusing.
@@ -617,6 +614,28 @@ export async function admitOperation(
     default:
       return unknownStrategy(definition.scope);
   }
+  // Preserve the resource owner's refusal before applying additional credential ceilings.
+  if (
+    !permitsEntry({
+      definition,
+      input: {
+        scope: input.scope,
+        forMcpClient: input.forMcpClient,
+        injectionPath: input.injectionPath,
+        kind: input.kind,
+        proposal:
+          entry.kind === 'coordinator' &&
+          input.candidate !== undefined &&
+          input.pendingRequestId === undefined &&
+          input.decision === undefined,
+      },
+      actor: entry.kind === 'public' ? entry.actor : null,
+      model: entry.kind !== 'public' || entry.delivery === 'model',
+      principal: actorRef.kind + ':' + actorRef.id,
+      delegated: token?.principalRef?.delegation === 'operations',
+    })
+  )
+    throw denied();
   if (definition === OPERATION_DEFINITIONS['conversation.submit']) await assertExposureAvailable();
   if (definition.mutationTarget)
     mutationWorkspaceId = resolveMutationTarget(
@@ -678,6 +697,9 @@ export async function admitOperation(
   const context: AdmittedOperationContext = {
     ...entry,
     actorRef,
+    ...(entry.kind === 'public'
+      ? { authentication: auditAuthenticationFromActor(entry.actor) }
+      : {}),
     scope,
     delivery: entry.kind === 'public' ? (entry.delivery ?? 'human') : 'model',
     ...(resolvedLineage ? { resolvedLineage } : {}),

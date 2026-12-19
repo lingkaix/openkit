@@ -59,6 +59,7 @@ import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeCommandTurn } from './test-support/native-task-admission.js';
+import { createTestOperationsAdministrator } from './test-support/operations-delegation.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
@@ -144,6 +145,7 @@ async function fixture() {
   const coreDb = openCoreDb(dataRoot);
   cleanups.push(() => coreDb.sqlite.close());
   applyMigrations(coreDb);
+  const { token: admin } = await createTestOperationsAdministrator(coreDb);
   ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspaces = [
@@ -161,7 +163,7 @@ async function fixture() {
     cleanups.push(() => db.sqlite.close());
     return db;
   });
-  const admin = createOpenKitAccessTokenRecord(coreDb, {
+  createOpenKitAccessTokenRecord(coreDb, {
     ownerUserId: FIXTURE_LOCAL_USER_ID,
     scope: 'server-admin',
     workspaceIds: [],
@@ -1037,7 +1039,6 @@ describe('Server-shared MCP through governed Worker routes', () => {
       });
     }
     let approvingUserId = FIXTURE_LOCAL_USER_ID;
-    let approvingCredential = f.admin.secret;
     const session =
       authority === 'administrator-session' ||
       authority === 'revoked-administrator-session' ||
@@ -1059,7 +1060,6 @@ describe('Server-shared MCP through governed Worker routes', () => {
           workspaceIds: [],
           expiresAt: '2999-01-01T00:00:00.000Z',
         });
-        approvingCredential = token.secret;
         if (session)
           expect(setDefaultServerAdminTokenId(f.coreDb, approvingUserId, token.tokenId)).toBe(true);
         if (authority === 'revoked-administrator-session')
@@ -1080,9 +1080,7 @@ describe('Server-shared MCP through governed Worker routes', () => {
       approvalRequestId: pending.requestId,
       decision: 'granted',
     };
-    const response = session
-      ? await f.sessionSend(approvingUserId, 'approval.respond', approval)
-      : await f.send('approval.respond', approval, approvingCredential);
+    const response = await f.sessionSend(approvingUserId, 'approval.respond', approval);
     const responseBody = await response.json();
     f.outputs.push(responseBody);
     const settled = readPendingRequest(db.sqlite, pending.requestId)!;

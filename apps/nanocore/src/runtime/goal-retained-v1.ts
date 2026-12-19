@@ -1,3 +1,4 @@
+import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   AccessTokenIdSchema,
   ThreadIdSchema,
@@ -65,7 +66,7 @@ export const StoredGoalV1Schema = z
         userId: UserIdSchema,
         kind: z.enum(['local', 'session', 'token']),
         tokenId: AccessTokenIdSchema.optional(),
-        tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+        tokenScope: OpenKitAccessTokenScopeSchema.optional(),
         tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
         adminTokenId: AccessTokenIdSchema.optional(),
       })

@@ -16,6 +16,12 @@ const preparedToken = z
 
 /** Original canonical lifecycle and authenticated actor facts; never a bearer, clock, SQL or grant. */
 export const ControlAccessTokenLifecycleSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('delegation'),
+    actor: ControlCoreSharingActorSchema,
+    tokenId: AccessTokenIdSchema,
+    enabled: z.boolean(),
+  }),
   z
     .object({
       kind: z.literal('issue'),
@@ -62,6 +68,11 @@ export const ControlAccessTokenLifecycleResultSchema = z.discriminatedUnion('kin
       ]),
     })
     .strict(),
+  z.strictObject({
+    kind: z.literal('delegation'),
+    tokenId: AccessTokenIdSchema,
+    enabled: z.boolean(),
+  }),
   z.object({ kind: z.literal('issue'), record }).strict(),
   z.object({ kind: z.literal('revoke'), record: record.nullable() }).strict(),
   z

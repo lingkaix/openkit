@@ -14,6 +14,7 @@ import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verificatio
 import { createBetterAuth } from '../auth/better-auth.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -42,6 +43,7 @@ async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-e11-issuer-'));
   const coreDb = createTestCoreDb(dataRoot);
   onTestFinished(() => disposeTestStore(dataRoot, coreDb));
+  const operator = await createTestOperationsAdministrator(coreDb);
   ensureLocalUser(coreDb);
   const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: BASE } });
   async function signUp(label: string) {
@@ -70,7 +72,7 @@ async function fixture() {
   const owner = await signUp('owner');
   expect(issuer.userId === owner.userId).toBe(false);
   // Existing owner bootstrap builder, not a fabricated Kernel/admin flag or SQL grant.
-  const administrator = createOpenKitAccessTokenRecord(coreDb, {
+  createOpenKitAccessTokenRecord(coreDb, {
     ownerUserId: issuer.userId,
     scope: 'server-admin',
     workspaceIds: [],
@@ -116,7 +118,18 @@ async function fixture() {
     expect(typeof body.record?.tokenId === 'string' && typeof body.token === 'string').toBe(true);
     return body as { record: { tokenId: string; ownerUserId: string }; token: string };
   }
-  return { coreDb, auth, app, issuer, owner, administrator, legacy, session, input, issue };
+  return {
+    coreDb,
+    auth,
+    app,
+    issuer,
+    owner,
+    administrator: operator.token,
+    legacy,
+    session,
+    input,
+    issue,
+  };
 }
 
 function expectStoredIssuer(db: CoreDb, tokenId: string, expected: unknown) {
@@ -188,7 +201,7 @@ describe('E11 native Token issuer producer', () => {
       let successorId: string;
       let successorSecret: string;
       if (path === 'native-prepared') {
-        const rotator = await f.issue(undefined, {
+        await f.issue(undefined, {
           ownerUserId: f.owner.userId,
           scope: 'server-admin',
           workspaceIds: [],
@@ -198,7 +211,7 @@ describe('E11 native Token issuer producer', () => {
             'token.rotate',
             {},
             {
-              headers: { authorization: `Bearer ${rotator.token}` },
+              headers: { cookie: f.owner.cookie },
               body: JSON.stringify({ tokenId: original.record.tokenId, graceSeconds: 0 }),
             }
           )

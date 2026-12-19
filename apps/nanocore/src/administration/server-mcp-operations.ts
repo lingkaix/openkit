@@ -196,7 +196,8 @@ export function createServerMcpOperationImplementations(
             );
           const started = {
             coreDb: coreDb!,
-            actor: { kind: 'user' as const, id: actor.userId },
+            actor: context.actorRef,
+            authentication: context.authentication,
             workspaceId: workspaceId ?? null,
             requestId: input.requestId,
             action: name,
@@ -206,6 +207,7 @@ export function createServerMcpOperationImplementations(
           };
           if (nativeVault) {
             await recordVaultAuditEvent(started);
+            await context.recheckAdmission?.();
             requireAdministratorOperation(coreDb!, actor, 'api.call', undefined, 'mcp');
           } else if (standaloneStage) {
             await getControlStoreWorkerClient().standaloneAudit(coreDb!, {
@@ -244,7 +246,8 @@ export function createServerMcpOperationImplementations(
           const result = await execute();
           const succeeded = {
             coreDb: coreDb!,
-            actor: { kind: 'user' as const, id: actor.userId },
+            actor: context.actorRef,
+            authentication: context.authentication,
             workspaceId: workspaceId ?? null,
             requestId: input.requestId,
             action: name,
@@ -632,7 +635,8 @@ export function createServerMcpOperationImplementations(
           const referenceId = allocateEntityId('vault');
           await recordVaultAuditEvent({
             coreDb: coreDb!,
-            actor: { kind: 'user', id: publicOperationActor(context).userId },
+            actor: context.actorRef,
+            authentication: context.authentication,
             requestId: input.requestId,
             action: 'vault.server-mcp-secret-create',
             resource: `vault-reference:${referenceId}`,
@@ -647,6 +651,7 @@ export function createServerMcpOperationImplementations(
             undefined,
             'mcp'
           );
+          await context.recheckAdmission?.();
           const inventory = vault.store({
             referenceId,
             material: input.material,
@@ -813,7 +818,8 @@ export function createServerMcpOperationImplementations(
               },
               audit: prepareAuditEvent({
                 workspaceId: null,
-                actor: { kind: 'user', id: publicOperationActor(context).userId },
+                actor: context.actorRef,
+                authentication: context.authentication,
                 requestId: input.requestId,
                 action: 'vault.server-mcp-grant-narrow',
                 outcome: 'succeeded',

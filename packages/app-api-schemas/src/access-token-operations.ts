@@ -57,6 +57,21 @@ export const ACCESS_TOKEN_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: true,
     successStatus: 201,
   },
+  'token.set-delegation': {
+    stability: 'release-coupled',
+    description:
+      'Grant or revoke operations delegation on an existing administrator credential as its server owner.',
+    inputSchema: z.strictObject({ tokenId: AccessTokenIdSchema, enabled: z.boolean() }),
+    outputSchema: z.strictObject({ tokenId: AccessTokenIdSchema, enabled: z.boolean() }),
+    credentials: ['user-session', 'deployment-administrator'],
+    scope: { kind: 'server' },
+    target: { kind: 'server' },
+    policyOperation: 'api.call',
+    mutating: true,
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+  },
   'token.rotate': {
     stability: 'settled',
     description: 'Rotate an OpenKit access token for one-time secret delivery.',

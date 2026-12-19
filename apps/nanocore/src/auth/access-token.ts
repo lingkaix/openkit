@@ -1,3 +1,7 @@
+import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
+
+export type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
+
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 /** Fixed prefix for OpenKit server-issued access-token secrets. */
@@ -99,9 +103,9 @@ export function normalizeOpenKitAccessTokenScope(
 ): OpenKitAccessTokenScopeBinding {
   const uniqueWorkspaceIds = [...new Set(workspaceIds.map((id) => id.trim()).filter(Boolean))];
 
-  if (scope === 'server-admin') {
+  if (scope === 'server-admin' || scope === 'user') {
     if (uniqueWorkspaceIds.length > 0) {
-      throw new AccessTokenScopeError('server-admin tokens must not carry workspace bindings.');
+      throw new AccessTokenScopeError(`${scope} tokens must not carry workspace bindings.`);
     }
 
     return { scope, workspaceIds: [] };

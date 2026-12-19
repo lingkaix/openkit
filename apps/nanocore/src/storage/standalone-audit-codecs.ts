@@ -101,6 +101,11 @@ export const ControlStandaloneAuditInputSchema = z
     }),
   })
   .refine(({ workspaceId, stage, event, canaryLineage, canaryObservation }) => {
+    const attributedIntegration =
+      event.actor?.kind === 'integration' &&
+      event.authentication?.credentialKind === 'token' &&
+      event.authentication.credentialId === event.actor.id &&
+      !!event.actor.responsibleUserId;
     if (event.action !== stage || event.notebookAdmission !== undefined) return false;
     if (
       stage !== 'security.canary' &&
@@ -256,7 +261,8 @@ export const ControlStandaloneAuditInputSchema = z
         stage === 'mcp.server.lifecycle.degraded' || stage === 'mcp.server.lifecycle.failed';
       return (
         (workspaceId === undefined
-          ? event.actor?.kind === 'user' && typeof event.requestId === 'string'
+          ? (event.actor?.kind === 'user' || attributedIntegration) &&
+            typeof event.requestId === 'string'
           : event.workspaceId === workspaceId &&
             event.actor === null &&
             event.requestId === null) &&
@@ -317,7 +323,18 @@ export const ControlStandaloneAuditInputSchema = z
         event.resource.length > 'scheduler-admission:'.length &&
         event.outcome === (stage === 'scheduler.admission.retry' ? 'succeeded' : 'cancelled')
       );
-    if (event.actor?.kind !== 'user') return false;
+    const connector = CONNECTOR_COMMANDS.some((name) => name === stage);
+    if (
+      event.actor?.kind !== 'user' &&
+      !(
+        attributedIntegration &&
+        (connector ||
+          stage === 'auth.token.issue' ||
+          stage.startsWith('administration.server-mcp-') ||
+          stage.startsWith('catalog.'))
+      )
+    )
+      return false;
     if (
       stage === 'auth.token.issue' ||
       stage === 'auth.token.revoke' ||
@@ -374,6 +391,7 @@ export const ControlStandaloneAuditInputSchema = z
           typeof event.permissionDecisionId === 'string' &&
           outcome !== undefined &&
           outcome.decider.kind === 'human' &&
+          event.actor?.kind === 'user' &&
           outcome.decider.id === event.actor.id &&
           outcome.validation === 'valid' &&
           outcome.persistedRevision !== null &&
@@ -396,7 +414,6 @@ export const ControlStandaloneAuditInputSchema = z
             event.resource.length > 'agent:'.length))
       );
     }
-    const connector = CONNECTOR_COMMANDS.some((name) => name === stage);
     if (
       connector ||
       stage === 'administration.server-mcp-create' ||

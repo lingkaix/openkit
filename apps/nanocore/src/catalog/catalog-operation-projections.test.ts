@@ -21,6 +21,8 @@ import { createAppWithLocalIdentity as createApp } from '../test-support/app.js'
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
+import { disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as catalogOwner from './resource-catalog.js';
 import { loadWorkspaceResourceCatalog, skillSnapshotPath } from './resource-catalog.js';
@@ -28,12 +30,14 @@ import { loadWorkspaceResourceCatalog, skillSnapshotPath } from './resource-cata
 /** Real local identity, Workspace admission and immutable catalog owners. */
 async function fixture(
   getBootReadiness?: () => BootReadinessSnapshot,
-  mode: 'local' | 'server' = 'local'
+  mode: 'local' | 'server' = 'local',
+  withOperator = mode === 'local'
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-b5-projections-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
   await openAdmittedTestNanoHost(coreDb);
+  const operator = withOperator ? await createTestOperationsAdministrator(coreDb) : undefined;
   const userId = ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('B5 projection');
@@ -58,7 +62,15 @@ async function fixture(
     ...(getBootReadiness ? { getBootReadiness } : {}),
     agentManifests: [createTestAgentSetup().manifest],
   });
-  return { app, coreDb, dataRoot, userId, workspace, store };
+  return {
+    app,
+    coreDb,
+    dataRoot,
+    userId: mode === 'local' ? operator!.actor.userId : userId,
+    workspace,
+    store,
+    operator,
+  };
 }
 
 /** Posts complete logical input through the real operation admission and native owner. */
@@ -68,6 +80,12 @@ function call(
   input: unknown,
   secret?: string
 ) {
+  if (
+    /^catalog\.(mcp-|skill-(import|select|remove|purge|pin)|plugin-import|light-app-(import|history-import|select|pin))/.test(
+      id
+    )
+  )
+    secret ??= f.operator?.token.secret;
   return f.app.request(
     ...operationRequest(
       id,
@@ -103,6 +121,7 @@ describe('B5 catalog operation projections', () => {
         headers: {
           'content-type': 'application/json',
           'x-openkit-request-id': crypto.randomUUID(),
+          authorization: 'Bearer ' + f.operator!.token.secret,
         },
         body: JSON.stringify({ workspaceId: f.workspace.id, ...input }),
       });
@@ -853,43 +872,33 @@ it('preserves missing-record classifications and lets unexpected family failures
   }
 });
 
-it('keeps real catalog conflict, missing-version and host-execution refusals exact through HTTP and remote MCP without publication', async () => {
-  const f = await fixture(undefined, 'server');
+it('preserves delegated catalog refusals without publication and denies member installation on MCP', async () => {
+  const f = await fixture(undefined, 'server', true);
   const token = createOpenKitAccessTokenRecord(f.coreDb, {
-    ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+    ownerUserId: f.userId,
     scope: 'workspace',
     workspaceIds: [f.workspace.id],
     expiresAt: '2099-01-01T00:00:00.000Z',
   });
   try {
-    const imported = await call(
-      f,
-      'catalog.skill-import',
-      {
-        workspaceId: f.workspace.id,
-        id: 'proof',
-        displayName: 'Proof',
-        tree: tree('# Proof'),
-        expectedRevision: 0,
-        requestId: crypto.randomUUID(),
-      },
-      token.secret
-    );
+    const imported = await call(f, 'catalog.skill-import', {
+      workspaceId: f.workspace.id,
+      id: 'proof',
+      displayName: 'Proof',
+      tree: tree('# Proof'),
+      expectedRevision: 0,
+      requestId: crypto.randomUUID(),
+    });
     expect(imported.status, await imported.clone().text()).toBe(201);
-    const host = await call(
-      f,
-      'catalog.mcp-create',
-      {
-        workspaceId: f.workspace.id,
-        id: 'host',
-        displayName: 'Host',
-        allowedTools: ['echo'],
-        declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
-        expectedRevision: 1,
-        requestId: crypto.randomUUID(),
-      },
-      token.secret
-    );
+    const host = await call(f, 'catalog.mcp-create', {
+      workspaceId: f.workspace.id,
+      id: 'host',
+      displayName: 'Host',
+      allowedTools: ['echo'],
+      declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
+      expectedRevision: 1,
+      requestId: crypto.randomUUID(),
+    });
     expect(host.status).toBe(201);
     const retained = loadWorkspaceResourceCatalog(f.dataRoot, f.workspace.id);
     const declaration = McpStdioDeclarationSchema.parse({
@@ -959,18 +968,16 @@ it('keeps real catalog conflict, missing-version and host-execution refusals exa
         { status: 403, code: 'catalog_forbidden' },
       ],
     ] as const) {
-      const http = await call(f, operation, input, token.secret);
+      const http = await call(f, operation, input);
       expect(http.status, operation).toBe(expected.status);
       expect(await http.json()).toMatchObject({ code: expected.code });
       const remote = await mcp(f, operation, input, token.secret);
       expect(remote.isError).toBe(true);
-      expect(JSON.parse(remote.content[0].text)).toMatchObject(expected);
+      expect(JSON.parse(remote.content[0].text)).toMatchObject({ status: 403 });
       expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspace.id)).toEqual(before);
       expect(f.store.listCommandRequests()).toEqual(receiptsBefore);
     }
   } finally {
-    f.coreDb.sqlite.close();
-    await shutdownControlStoreWorkerClient();
-    rmSync(f.dataRoot, { force: true, recursive: true });
+    await disposeTestStore(f.dataRoot, f.coreDb);
   }
 });

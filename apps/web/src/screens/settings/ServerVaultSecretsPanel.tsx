@@ -179,8 +179,8 @@ export function ServerVaultSecretsPanel() {
       setRotating(null);
       setNotice(
         input.action === 'narrow'
-          ? 'Grant replaced. Bind the replacement explicitly before use.'
-          : 'Shared MCP Vault updated. Grant IDs require an explicit Server binding.'
+          ? 'Grant replaced. An authorized operator must explicitly bind the replacement through the administrator CLI.'
+          : 'Shared MCP Vault updated. An authorized operator can bind grants through the administrator CLI.'
       );
       await inventory.refetch();
     },

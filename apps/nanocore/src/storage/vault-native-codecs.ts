@@ -1,5 +1,6 @@
 import {
   InjectionVisibilitySchema,
+  OpenKitAccessTokenScopeSchema,
   VAULT_OPERATION_DEFINITIONS,
   type VaultCredentialExposureClass,
   VaultCredentialExposureClassSchema,
@@ -1483,7 +1484,7 @@ export function requireVaultInjectionReceipt(
  * @param coreDb Core Audit owner for an administrator preview delivery.
  * @param input Injection receipt creation input.
  * @param plan Existing injection intent.
- * @throws Error when neither Worker lineage nor exact human-preview delivery Audit is present.
+ * @throws Error when neither Worker lineage nor exact administrator-preview delivery Audit is present.
  */
 export function assertReceiptActor(
   coreDb: CoreDb,
@@ -1491,7 +1492,7 @@ export function assertReceiptActor(
   plan: VaultInjectionPlanRecord
 ): void {
   if (input.launchId || input.capabilityCallId) return;
-  // Human tools/list has no Worker lineage. Its existing immutable Audit link must prove this exact delivery.
+  // Administrator tools/list has no Worker lineage. Its existing immutable Audit link must prove this exact delivery.
   if (
     input.auditEventId &&
     plan.packageSnapshotId === null &&
@@ -1508,7 +1509,14 @@ export function assertReceiptActor(
       | { actor_json: string }
       | undefined;
     if (event) {
-      const actor = readAuditEventRowV1(event).actor;
+      const { actor, authentication } = readAuditEventRowV1(event);
+      if (
+        actor?.kind === 'integration' &&
+        actor.responsibleUserId &&
+        authentication?.credentialKind === 'token' &&
+        authentication.credentialId === actor.id
+      )
+        return;
       if (actor?.kind === 'user') return;
     }
   }
@@ -1913,7 +1921,12 @@ export const VaultAuditEventSchema = KernelAuditEventSchema.extend({
     ['succeeded', 'failed', 'denied'].includes(event.outcome) &&
     (event.actor === null
       ? event.authentication === undefined
-      : event.actor.kind === 'user' && event.authentication !== undefined)
+      : event.authentication !== undefined &&
+        (event.actor.kind === 'user' ||
+          (event.actor.kind === 'integration' &&
+            event.authentication.credentialKind === 'token' &&
+            event.actor.id === event.authentication.credentialId &&
+            !!event.actor.responsibleUserId)))
   );
 });
 /** Complete original general Audit with prepared clocks and identity. */
@@ -1926,7 +1939,7 @@ const vaultActor = z
     userId: z.string(),
     sessionId: z.string().optional(),
     tokenId: z.string().optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(z.string()).optional(),
     adminTokenId: z.string().optional(),
   })

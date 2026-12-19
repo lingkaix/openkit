@@ -680,6 +680,7 @@
         "apps/nanocore/src/auth/access-token-verification.ts",
         "apps/nanocore/src/auth/access-token.ts",
         "apps/nanocore/src/auth/admin-recovery-native.ts",
+        "apps/nanocore/src/auth/administrator-delegation.ts",
         "apps/nanocore/src/auth/admin-recovery.ts",
         "apps/nanocore/src/auth/audit-attribution.ts",
         "apps/nanocore/src/auth/better-auth-adapter.ts",
@@ -723,9 +724,12 @@
           "path": "apps/nanocore/src/auth/identity-port.ts",
           "exports": [
             "IdentityPort",
+            "Actor",
+            "auditAuthenticationFromActor",
             "hasRegisteredWorkspaceMembershipReader",
             "invalidateWorkspaceMembershipSnapshot",
             "isCanonicalUserActive",
+            "lookupCanonicalUser",
             "listWorkspaceDeletionInvitationClosureRows",
             "listWorkspaceDeletionMembershipClosureRows",
             "projectWorkspaceInvitationRow",
@@ -786,7 +790,7 @@
         {
           "id": "P68",
           "path": "apps/nanocore/src/auth/access-token-store.ts",
-          "exports": ["revokeOpenKitAccessTokenRecord"]
+          "exports": ["revokeOpenKitAccessTokenRecord", "accessTokenActor"]
         },
         {
           "id": "P111",
@@ -830,6 +834,11 @@
           "id": "P57",
           "path": "apps/nanocore/src/auth/operation-authorizer.ts",
           "exports": [
+            "permitsEntry",
+            "permitsNativeEntry",
+            "currentAccessTokenActor",
+            "permitsRemoteMcp",
+            "credentialLimits",
             "isWorkspaceOperationAuthorized",
             "isCurrentDeploymentAdministrator",
             "canPublishScheduledEvent",

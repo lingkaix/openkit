@@ -10,11 +10,7 @@ import {
 } from '@openkit/config-schema';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as auditEvents from '../audit-events.js';
-import {
-  createOpenKitAccessTokenRecord,
-  revokeOpenKitAccessTokenRecord,
-} from '../auth/access-token-store.js';
-import type { Actor } from '../auth/identity.js';
+import { revokeOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import {
   composeWorkspaceMcpCatalog,
   createMcpConfig,
@@ -29,8 +25,9 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { controlWorkerReply } from '../test-support/control-native-transport.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import { getVaultGrant } from '../vault/vault-grants.js';
@@ -104,25 +101,13 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 /** Real native admission and retained catalog, with no Worker or fabricated binding. */
-function fixture() {
+async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-mcp-preview-'));
   cleanup.push(() => rmSync(dataRoot, { recursive: true, force: true }));
   const coreDb = openCoreDb(dataRoot);
   cleanup.push(() => coreDb.sqlite.close());
   applyMigrations(coreDb);
-  ensureLocalUser(coreDb);
-  const token = createOpenKitAccessTokenRecord(coreDb, {
-    ownerUserId: FIXTURE_LOCAL_USER_ID,
-    scope: 'server-admin',
-    workspaceIds: [],
-    expiresAt: '2999-01-01T00:00:00Z',
-  });
-  const actor: Actor = {
-    kind: 'token',
-    userId: FIXTURE_LOCAL_USER_ID,
-    tokenScope: 'server-admin',
-    tokenId: token.tokenId,
-  };
+  const { token, actor } = await createTestOperationsAdministrator(coreDb, FIXTURE_LOCAL_USER_ID);
   const store = new FsStore({ dataRoot });
   const vaultUnlockState = createVaultUnlockState({
     backendKind: 'encrypted-file',
@@ -167,7 +152,7 @@ function fixture() {
   };
 }
 /** Create an inert retained declaration through the real supported management operation. */
-async function seed(f: ReturnType<typeof fixture>, endpoint: string) {
+async function seed(f: Awaited<ReturnType<typeof fixture>>, endpoint: string) {
   const created = await f.call('administration.server-mcp-create', {
     requestId: randomUUID(),
     id: 'preview-example',
@@ -190,7 +175,7 @@ async function seed(f: ReturnType<typeof fixture>, endpoint: string) {
 describe('explicit administrator MCP discovery preview', () => {
   // Agent supply and mediation. Retained bytes have no Gateway execution authority.
   it('refuses Server stdio create and stage and keeps retained declarations, grants and versions inactive', async () => {
-    const f = fixture();
+    const f = await fixture();
     const marker = join(f.dataRoot, 'unexpected-execution');
     const declaration = McpStdioDeclarationSchema.parse({
       kind: 'stdio',
@@ -299,7 +284,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(existsSync(marker)).toBe(false);
   });
   it('starts with retained Workspace stdio shadowing shared HTTP and refuses prepared calls', async () => {
-    const f = fixture();
+    const f = await fixture();
     const workspaceId = (await f.store.createWorkspace('Retained')).id;
     const owner = { kind: 'workspace', workspaceId } as const;
     const args = {
@@ -365,7 +350,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(readFileSync(path, 'utf8')).toBe(JSON.stringify(catalog));
   });
   it('refuses imported grant provenance in the second binding before resolving any material', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub();
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -417,7 +402,7 @@ describe('explicit administrator MCP discovery preview', () => {
   });
 
   it('lists real tools before an allowlist without publication, Workspace data or tools/call', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub();
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -439,7 +424,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(existsSync(workspaceDir) ? readdirSync(workspaceDir) : []).toEqual(workspacesBefore);
   });
   it('uses exact Workspace scope and refuses a registry-deleted Workspace before resolution or contact', async () => {
-    const f = fixture();
+    const f = await fixture();
     const workspace = await f.store.createWorkspace('Workspace preview');
     recordWorkspaceOwnerMembership({
       coreDb: f.coreDb,
@@ -531,7 +516,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(readUses()).toHaveLength(uses);
   });
   it('refuses stale or revoked current authority before upstream contact', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub();
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -550,7 +535,7 @@ describe('explicit administrator MCP discovery preview', () => {
   ])(
     'returns the full live Tool $field through the preview operation',
     async ({ name, description }) => {
-      const f = fixture();
+      const f = await fixture();
       const upstream = await createMcpHttpStub({
         toolNames: [name],
         credentialListEcho: description,
@@ -565,7 +550,7 @@ describe('explicit administrator MCP discovery preview', () => {
     { reason: 'duplicate', toolNames: ['echo', 'echo'] },
     { reason: 'overlong', toolNames: ['a'.repeat(257)] },
   ])('rejects $reason Tool names with a failed terminal preview Audit', async ({ toolNames }) => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub({ toolNames });
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -581,7 +566,7 @@ describe('explicit administrator MCP discovery preview', () => {
     ).toEqual(['succeeded', 'failed']);
   });
   it('refuses an endless paginated list without a partial result or tool execution', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub({ toolPages: 'nonterminating' });
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -594,7 +579,7 @@ describe('explicit administrator MCP discovery preview', () => {
   it.each(['grant', 'administrator', 'catalog'] as const)(
     'rejects %s authority changed during actual discovery',
     async (changed) => {
-      const f = fixture();
+      const f = await fixture();
       let entered!: () => void;
       const seen = new Promise<void>((resolve) => {
         entered = resolve;
@@ -658,7 +643,7 @@ describe('explicit administrator MCP discovery preview', () => {
     }
   );
   it('bounds the whole operation while an upstream list is held and never returns a partial observation', async () => {
-    const f = fixture();
+    const f = await fixture();
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;
@@ -676,7 +661,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(upstream.observed.some((name) => name.endsWith('|tools/call'))).toBe(false);
   });
   it('returns recovery_required when temporary HTTP teardown is unproved', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub({ hangDelete: true });
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -698,7 +683,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(readFileSync(catalogPath)).toEqual(before);
   });
   it('rejects an oversized live tool list without publishing a partial observation', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub({ credentialListEcho: 'x'.repeat(512 * 1024) });
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -709,7 +694,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(loadResourceCatalog(f.dataRoot, { kind: 'server' }).mcp.bindings).toEqual([]);
   });
   it('bounds the complete observation including upstream initialization metadata', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub({ serverVersion: 'x'.repeat(512 * 1024) });
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -722,7 +707,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(upstream.observed.some((name) => name.includes('|DELETE|'))).toBe(true);
   });
   it('rejects Agent-constrained human-preview credentials before resolution or contact', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub();
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -751,7 +736,7 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(listVaultUseRecords(f.coreDb)).toEqual([]);
   });
   it('retains the credentialed startup Audit fence before upstream contact', async () => {
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub();
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);
@@ -798,7 +783,7 @@ describe('explicit administrator MCP discovery preview', () => {
     }
   });
   it('rejects reflected material after real credentialed discovery without publishing it', async () => {
-    const f = fixture();
+    const f = await fixture();
     const material = 'preview-fake-material-canary';
     const upstream = await createMcpHttpStub({ credentialListEcho: material });
     cleanup.push(() => upstream.close());
@@ -848,7 +833,7 @@ it.each(['administrator', 'catalog', 'grant', 'material', 'deadline'] as const)(
   'refuses %s withdrawal during the real terminal preview Audit ACK and retains delivered evidence',
   async (withdrawal) => {
     const { Worker } = await import('node:worker_threads');
-    const f = fixture();
+    const f = await fixture();
     const upstream = await createMcpHttpStub();
     cleanup.push(() => upstream.close());
     const input = await seed(f, upstream.url);

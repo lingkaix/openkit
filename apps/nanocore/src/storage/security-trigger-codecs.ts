@@ -1,3 +1,4 @@
+import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   AccessTokenIdSchema,
   ActorRefSchema,
@@ -20,7 +21,7 @@ const Actor = z
     userId: UserIdSchema,
     sessionId: z.string().min(1).optional(),
     tokenId: AccessTokenIdSchema.optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(WorkspaceIdSchema).max(512).optional(),
     adminTokenId: AccessTokenIdSchema.optional(),
   })

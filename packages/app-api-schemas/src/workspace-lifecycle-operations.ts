@@ -1,5 +1,6 @@
 import { InvitationIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { HumanDisplayNameInputLimitSchema, HumanEmailInputLimitSchema } from './auth.js';
 import type { OperationDefinition } from './operation-contract.js';
 import {
   AcceptWorkspaceInvitationRequestSchema,
@@ -81,7 +82,7 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
     description: 'List invitations addressed to the current user.',
     inputSchema: z.object({}).strict(),
     outputSchema: ListWorkspaceInvitationsResponseSchema,
-    credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'user' },
     target: { kind: 'user' },
     policyOperation: 'invitation.respond',
@@ -97,7 +98,7 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
       invitationId: InvitationIdSchema,
     }),
     outputSchema: WorkspaceInvitationMutationResponseSchema,
-    credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'user' },
     target: { kind: 'invitation', field: 'invitationId' },
     policyOperation: 'invitation.respond',
@@ -214,6 +215,32 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
     policyOperation: 'deployment.recover',
     mutating: true,
     mutationTarget: { kind: 'body-workspace', field: 'workspaceId' },
+  },
+  'user.lookup': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'Find one account by exact ID, email or unique display name without returning contact details.',
+    inputSensitivity: 'secret stdin',
+    inputSchema: z.strictObject({
+      selector: z.union([
+        z.strictObject({ targetUserId: UserIdSchema }),
+        z.strictObject({ email: HumanEmailInputLimitSchema.email() }),
+        z.strictObject({ displayName: HumanDisplayNameInputLimitSchema.min(1) }),
+      ]),
+    }),
+    outputSchema: z.strictObject({
+      userId: UserIdSchema,
+      displayName: z.string().nullable(),
+      status: z.enum(['active', 'disabled']),
+    }),
+    credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    scope: { kind: 'server' },
+    target: { kind: 'server' },
+    policyOperation: 'api.call',
+    mutating: false,
   },
   'user.disable': {
     stability: 'release-coupled',

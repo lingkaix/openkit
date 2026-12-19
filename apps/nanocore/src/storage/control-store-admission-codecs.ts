@@ -1,6 +1,7 @@
 import {
   CreateAutomationRequestSchema,
   MaterializedWorkspaceRootSchema,
+  OpenKitAccessTokenScopeSchema,
   UpdateAutomationRequestSchema,
 } from '@openkit/app-api-schemas';
 import {
@@ -701,7 +702,7 @@ export const automationActorSchema = z
     kind: z.enum(['local', 'session', 'token']),
     sessionId: z.string().optional(),
     tokenId: z.string().optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(z.string()).optional(),
     adminTokenId: z.string().optional(),
   })

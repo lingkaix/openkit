@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   ApprovalRequestSchema,
   type AssistantHandoff,
@@ -2876,7 +2877,7 @@ function parseDecisionContext(bytes: string | null): Actor | null {
     typeof value.userId !== 'string' ||
     !value.userId ||
     (value.tokenScope !== undefined &&
-      !['server-admin', 'workspace', 'workspace-readonly'].includes(String(value.tokenScope))) ||
+      !OpenKitAccessTokenScopeSchema.safeParse(value.tokenScope).success) ||
     (value.sessionId !== undefined && (typeof value.sessionId !== 'string' || !value.sessionId)) ||
     (value.tokenId !== undefined && typeof value.tokenId !== 'string') ||
     (value.adminTokenId !== undefined && typeof value.adminTokenId !== 'string') ||

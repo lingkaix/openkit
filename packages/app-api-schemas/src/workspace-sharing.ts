@@ -176,13 +176,16 @@ const NonPendingWorkspaceInvitationSchema = z.union([
   RevokedWorkspaceInvitationSchema,
 ]);
 
-/** Request that creates one Workspace invitation for an existing user email. */
+/** An administrator may use an exact User ID instead of the existing email selector. */
 export const CreateWorkspaceInvitationRequestSchema = z
-  .object({
+  .strictObject({
     requestId: RequestIdSchema,
-    inviteeEmail: z.string().email(),
+    inviteeEmail: z.string().email().optional(),
+    inviteeUserId: UserIdSchema.optional(),
   })
-  .strict();
+  .refine((value) => (value.inviteeEmail === undefined) !== (value.inviteeUserId === undefined), {
+    message: 'Provide exactly one invitee.',
+  });
 
 /** Shared request body for one invitation terminal transition. */
 const WorkspaceInvitationTransitionRequestSchema = z

@@ -1,3 +1,5 @@
+import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, type OperationId } from '@openkit/app-api-schemas';
 import type { ProductOperation } from '@openkit/config-schema';
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
@@ -37,16 +39,24 @@ import {
 import { evaluateOpenKitAccessTokenUsability } from './access-token.js';
 import type { ThreadPolicyActor } from './identity.js';
 import {
+  credentialLimits,
+  credentialPresets,
+  type EntryFacts,
+  entryClasses,
+} from './operation-access.js';
+import {
   canDiscloseThreadToAudience,
   isThreadIdVisible,
   readThreadPolicyAncestors,
   readThreadPolicyFacts,
 } from './thread-visibility.js';
 
-/** Canonical target of the existing product-authorization entry, also used by credential adapters. */
 export type { ProductAccessTarget } from '../policy/workspace-access.js';
+/** Canonical target of the existing product-authorization entry, also used by credential adapters. */
+export { credentialLimits } from './operation-access.js';
 
 import {
+  accessTokenActor,
   DeploymentAdminRequiredError,
   getOpenKitAccessTokenRecord,
   type OpenKitAccessTokenRecord,
@@ -332,7 +342,12 @@ export function currentWorkspaceAuthority(
     if (
       requestActor?.kind === 'token' &&
       requestActor.tokenScope === 'server-admin' &&
-      actor.kind !== 'user'
+      actor.kind !== 'user' &&
+      !(
+        presentedActor?.kind === 'token' &&
+        actor.kind === 'integration' &&
+        actor.id === presentedActor.tokenId
+      )
     )
       return null;
     const administrator = requestActor
@@ -355,8 +370,10 @@ export function currentWorkspaceAuthority(
     const credentialCurrent =
       (!presentedActor || isUsablePresentedCredential(coreDb, presentedActor)) &&
       (!requestActor || isUsablePresentedCredential(coreDb, requestActor));
-    const credentialBound =
-      !requestActor || tokenIncludesWorkspace(requestActor, workspaceId, undefined);
+    const limits = requestActor
+      ? credentialLimits(requestActor, workspaceId)
+      : { workspaceBound: true, readOnly: false };
+    const credentialBound = limits.workspaceBound;
     const clientAuthority = requestActor
       ? readCurrentClientAuthorityInputs(
           coreDb,
@@ -375,9 +392,7 @@ export function currentWorkspaceAuthority(
         credential: {
           kind: requestActor?.kind ?? 'retained-author',
           current: credentialCurrent,
-          workspaceBound: credentialBound,
-          readOnly:
-            requestActor?.kind === 'token' && requestActor.tokenScope === 'workspace-readonly',
+          ...limits,
         },
       },
       target: {
@@ -509,11 +524,13 @@ export function currentSchedulerAdmissionWorkspaceAuthority(
     let requestActor: Actor;
     if (admission.credentialRef.kind === 'token') {
       const token = getOpenKitAccessTokenRecord(coreDb, admission.credentialRef.id);
-      const principal: ActorRef | null = !token
-        ? null
-        : token.principalRef
-          ? { kind: 'integration', id: token.principalRef.id, responsibleUserId: token.ownerUserId }
-          : { kind: 'user', id: token.ownerUserId };
+      // Retained admissions may predate operator attribution. Preserve their original initiating actor.
+      const principal =
+        token?.scope === 'server-admin' && admission.triggerActor.kind === 'user'
+          ? { kind: 'user' as const, id: token.ownerUserId }
+          : token
+            ? accessTokenActor(token)
+            : null;
       if (
         !token ||
         token.ownerUserId !== userId ||
@@ -707,24 +724,12 @@ export function evaluateProductAuthorization(
         operation,
         mutating,
       };
-  const clientAuthority =
-    coreDb && !(target.kind === 'server' && target.family === 'mcp' && operation === 'api.call')
-      ? readCurrentClientAuthorityInputs(coreDb, actor, target, operation, mutating, now)
-      : null;
+  const clientAuthority = coreDb
+    ? readCurrentClientAuthorityInputs(coreDb, actor, target, operation, mutating, now)
+    : null;
   let decision: PolicyDecision;
   try {
-    decision = evaluatePolicyKernel({ ...input, ...(context ? { context } : {}) });
-    if (clientAuthority)
-      decision = evaluatePolicyKernel({
-        ...clientAuthority,
-        userKernel: decision,
-        issuerChain:
-          clientAuthority.issuerChain?.map(({ input: issuerInput, ...issuer }) => ({
-            ...issuer,
-            // Every issuer is bounded by the same actual Thread audience, using its own User facts.
-            kernel: evaluatePolicyKernel({ ...issuerInput, ...(context ? { context } : {}) }),
-          })) ?? null,
-      });
+    decision = evaluateCurrentAuthority(input, clientAuthority, context);
   } catch (error) {
     if (target.kind !== 'server') throw error;
     throw new HTTPException(403, { res: workspaceAccessDenied(), cause: error });
@@ -732,6 +737,25 @@ export function evaluateProductAuthorization(
   if (target.kind === 'server' && decision.effect !== 'allow' && !input.facts.administrator)
     throw new DeploymentAdminRequiredError();
   return decision;
+}
+
+function evaluateCurrentAuthority(
+  input: ProductPolicyInput,
+  clientAuthority: ReturnType<typeof readCurrentClientAuthorityInputs>,
+  context?: ProductPolicyInput['context']
+) {
+  const userKernel = evaluatePolicyKernel({ ...input, ...(context ? { context } : {}) });
+  if (!clientAuthority) return userKernel;
+  return evaluatePolicyKernel({
+    ...clientAuthority,
+    userKernel,
+    issuerChain:
+      clientAuthority.issuerChain?.map(({ input: issuerInput, ...issuer }) => ({
+        ...issuer,
+        // Every issuer is bounded by the same actual Thread audience, using its own User facts.
+        kernel: evaluatePolicyKernel({ ...issuerInput, ...(context ? { context } : {}) }),
+      })) ?? null,
+  });
 }
 
 /** Reads actual client and issuer facts before the evaluator-only refusal boundary. */
@@ -747,18 +771,12 @@ function readCurrentClientAuthorityInputs(
     actor.kind === 'token' && actor.tokenId
       ? getOpenKitAccessTokenRecord(coreDb, actor.tokenId)
       : null;
-  if (!token?.principalRef) return null;
+  if (!token?.principalRef || token.principalRef.delegation) return null;
   const lineage = readCurrentOpenKitAccessTokenLineage(coreDb, token, now);
   const issuerChain = lineage?.terminalUserId
     ? [
         ...lineage.issuers.map((issuer) => ({
-          principal: issuer.principalRef
-            ? {
-                kind: 'integration' as const,
-                id: issuer.principalRef.id,
-                responsibleUserId: issuer.ownerUserId,
-              }
-            : { kind: 'user' as const, id: issuer.ownerUserId },
+          principal: accessTokenActor(issuer),
           active:
             isCanonicalUserActive(coreDb, issuer.ownerUserId) &&
             evaluateOpenKitAccessTokenUsability(issuer, now).usable,
@@ -890,10 +908,7 @@ function readProductAuthorizationInput(
       credential: {
         kind: actor.kind,
         current: isUsablePresentedCredential(coreDb, actor, now),
-        workspaceBound:
-          target.kind !== 'workspace' ||
-          tokenIncludesWorkspace(actor, target.workspaceId, undefined),
-        readOnly: actor.kind === 'token' && actor.tokenScope === 'workspace-readonly',
+        ...credentialLimits(actor, target.kind === 'workspace' ? target.workspaceId : undefined),
       },
     },
     target: currentTarget,
@@ -949,8 +964,16 @@ export function isCanonicalUserOperationAuthorized(
     false,
     new Date()
   );
+  const authority = readCurrentClientAuthorityInputs(
+    coreDb,
+    actor,
+    { kind: 'user' },
+    operation,
+    false,
+    new Date()
+  );
   try {
-    return evaluatePolicyKernel(input).effect === 'allow';
+    return evaluateCurrentAuthority(input, authority).effect === 'allow';
   } catch {
     return false;
   }
@@ -998,7 +1021,8 @@ function currentWorkspaceDeletionRetryCoreAuthority(
   if (!isCanonicalUserActive(coreDb, actor.userId) || !isUsablePresentedCredential(coreDb, actor))
     return null;
   if (actor.kind === 'token' && !isUsablePresentedServerAdminToken(coreDb, actor)) {
-    if (actor.tokenScope !== 'workspace' || !actor.tokenWorkspaceIds?.includes(workspaceId)) {
+    const limits = credentialLimits(actor, workspaceId);
+    if (limits.readOnly || !limits.workspaceBound) {
       return null;
     }
   }
@@ -1077,8 +1101,16 @@ export function authorizeWorkspace(
     access.mutating,
     new Date()
   );
+  const authority = readCurrentClientAuthorityInputs(
+    coreDb,
+    actor,
+    { kind: 'workspace', workspaceId },
+    access.policyOperation,
+    access.mutating,
+    new Date()
+  );
   try {
-    const decision = evaluatePolicyKernel(input);
+    const decision = evaluateCurrentAuthority(input, authority);
     if (decision.effect === 'allow') {
       return {
         workspaceId,
@@ -1225,6 +1257,7 @@ export function isUsablePresentedCredential(
   return (
     token?.ownerUserId === actor.userId &&
     token.scope === actor.tokenScope &&
+    (actor.tokenWorkspaceIds ?? []).every((id) => token.workspaceIds.includes(id)) &&
     evaluateOpenKitAccessTokenUsability(token, now).usable &&
     readCurrentOpenKitAccessTokenLineage(coreDb, token, now) !== null
   );
@@ -1348,4 +1381,67 @@ export function canPublishScheduledEvent(
     !!currentWorkerLineageWorkspaceAuthority(coreDb, source, 'turn.run', true) &&
     !!currentWorkerLineageWorkspaceAuthority(coreDb, source, 'runtime.launch', true)
   );
+}
+
+function permitsCredential(
+  principal: string,
+  operation: ProductOperation,
+  ceilings: readonly (readonly [string, boolean])[]
+) {
+  try {
+    return evaluatePolicyKernel({ principal, operation, ceilings }).effect === 'allow';
+  } catch {
+    return false;
+  }
+}
+
+/** An unclassified entry still requires its ordinary resource decision. */
+export function permitsEntry(facts: EntryFacts) {
+  const ceilings = entryClasses(facts);
+  return (
+    !ceilings.length ||
+    permitsCredential(facts.principal, facts.definition.policyOperation, ceilings)
+  );
+}
+
+/** No tool list, negotiation or operation dispatch precedes this decision. */
+export function permitsRemoteMcp(scope: OpenKitAccessTokenScope | undefined) {
+  return permitsCredential('presented-credential', 'api.call', [
+    ['remote', !!scope && credentialPresets[scope]?.remote === true],
+  ]);
+}
+
+/** Only disclose attribution for the caller whose current credential the writer is settling. */
+export function currentAccessTokenActor(coreDb: CoreDb, actor: Actor) {
+  const token =
+    actor.kind === 'token' && actor.tokenId
+      ? getOpenKitAccessTokenRecord(coreDb, actor.tokenId)
+      : null;
+  if (!token || token.ownerUserId !== actor.userId)
+    throw new Error('Access-token attribution requires the current owner.');
+  return accessTokenActor(token);
+}
+
+/** Repeat the same credential ceilings with the current binding after a native writer wait. */
+export function permitsNativeEntry(
+  coreDb: CoreDb,
+  actor: Actor,
+  operation: OperationId,
+  input: Readonly<Record<string, unknown>> = {},
+  ceremony?: { owner: boolean; bootstrap: boolean }
+) {
+  const source =
+    actor.kind === 'token' && actor.tokenId
+      ? getOpenKitAccessTokenRecord(coreDb, actor.tokenId)
+      : null;
+  return permitsEntry({
+    definition: OPERATION_DEFINITIONS[operation],
+    input,
+    actor,
+    model: false,
+    principal: actor.tokenId ?? actor.userId,
+    delegated:
+      source?.principalRef?.delegation === 'operations' && source.ownerUserId === actor.userId,
+    ...(ceremony ? { ceremony } : {}),
+  });
 }

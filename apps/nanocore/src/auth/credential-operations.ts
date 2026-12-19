@@ -37,6 +37,7 @@ import {
   listOwnedServerAdminAccessTokens,
   type OpenKitAccessTokenRecord,
 } from './access-token-store.js';
+import { eligibleDelegationTarget, readBootstrapAuthority } from './administrator-delegation.js';
 import { auditAuthenticationFromActor } from './audit-attribution.js';
 import { commitBetterAuthStage } from './better-auth-adapter.js';
 import { consumeServerBootstrapToken } from './bootstrap-token.js';
@@ -44,7 +45,7 @@ import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
-import { isCurrentDeploymentAdministrator } from './operation-authorizer.js';
+import { isCurrentDeploymentAdministrator, permitsNativeEntry } from './operation-authorizer.js';
 
 /**
  * Builds the redacted requester suffix for one access-token lifecycle audit event.
@@ -103,7 +104,12 @@ async function recordAccessTokenLifecycleAuditEvent(
       action,
       coreDb,
       category: 'system',
-      actor: actor ? { kind: 'user', id: actor.userId } : null,
+      actor:
+        actor?.kind === 'token'
+          ? { kind: 'integration', id: actor.tokenId!, responsibleUserId: actor.userId }
+          : actor
+            ? { kind: 'user', id: actor.userId }
+            : null,
       ...(actor ? { authentication: auditAuthenticationFromActor(actor) } : {}),
       outcome: 'succeeded',
       resource: `auth-token:${record.tokenId}`,
@@ -257,6 +263,16 @@ export function createCommunicationCredentialOperationImplementations(
         await context.recheckAdmission?.();
       }
       const administrator = owners.mode === 'server' && isCurrentDeploymentAdministrator(db, actor);
+      const canManageOperationsDelegation =
+        administrator &&
+        context.delivery !== 'model' &&
+        permitsNativeEntry(
+          db,
+          actor,
+          'token.set-delegation',
+          {},
+          readBootstrapAuthority(db, actor)
+        );
       const items: InboundCredentialRecord[] = listOpenKitAccessTokenRecords(db)
         .filter((record) => administrator || record.ownerUserId === actor.userId)
         .map((record) => ({
@@ -264,6 +280,21 @@ export function createCommunicationCredentialOperationImplementations(
           id: record.tokenId,
           record: publicTokenRecord(record),
           integrationId: record.principalRef?.id ?? null,
+          ...(record.scope === 'server-admin'
+            ? {
+                operationsDelegation: {
+                  enabled: record.principalRef?.delegation === 'operations',
+                  canGrant:
+                    canManageOperationsDelegation &&
+                    !record.principalRef &&
+                    eligibleDelegationTarget(db, actor, record, true),
+                  canRevoke:
+                    canManageOperationsDelegation &&
+                    record.principalRef?.delegation === 'operations' &&
+                    eligibleDelegationTarget(db, actor, record, false),
+                },
+              }
+            : {}),
         }));
       const sessions = db.sqlite
         .prepare(
@@ -308,7 +339,7 @@ export function createCommunicationCredentialOperationImplementations(
           for (const record of transportTokens.value)
             items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
       }
-      return { items, canManageServerCredentials: administrator };
+      return { items, canManageServerCredentials: administrator, canManageOperationsDelegation };
     },
     'credential.revoke': async (input, context) => {
       const actor = publicOperationActor(context);
@@ -486,6 +517,18 @@ export function createCommunicationCredentialOperationImplementations(
       }
       await recordAccessTokenLifecycleAuditEvent(db, 'auth.token.issue', record, actor);
       return { record: publicTokenRecord(record), token: secret };
+    },
+    'token.set-delegation': async (input, context) => {
+      const db = administratorStorage();
+      const result = requireTokenLifecycleResult(
+        await getControlStoreWorkerClient().accessTokenLifecycle(db, {
+          kind: 'delegation',
+          actor: presentControlFacts(publicOperationActor(context)),
+          ...input,
+        })
+      );
+      if (result.kind !== 'delegation') throw new Error('Unexpected delegation result.');
+      return { tokenId: result.tokenId, enabled: result.enabled };
     },
     'token.rotate': async (input, context) => {
       const db = administratorStorage();

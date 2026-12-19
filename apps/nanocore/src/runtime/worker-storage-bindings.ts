@@ -1,4 +1,5 @@
 import { lstat } from 'node:fs/promises';
+import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
@@ -75,7 +76,7 @@ export interface WorkerStoragePurgeActor {
   readonly userId: string;
   readonly adminTokenId?: string | null | undefined;
   readonly tokenId?: string | undefined;
-  readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+  readonly tokenScope?: OpenKitAccessTokenScope | undefined;
   readonly tokenWorkspaceIds?: readonly string[] | undefined;
 }
 

@@ -16,6 +16,7 @@ import {
   authorizeWorkspace,
   currentWorkerLineageWorkspaceAuthority,
   evaluateOwnedUserOperation,
+  permitsNativeEntry,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { issueRunBoundAccessTokenInDb } from '../auth/run-bound-access-token-native.js';
@@ -1373,9 +1374,13 @@ export function applyControlVault(
           if (
             audit.action !== 'vault.workspace_narrow-grant' ||
             audit.workspaceId !== publicMutation.workspaceId ||
-            audit.actor?.kind !== 'user' ||
-            audit.actor.id !== publicMutation.actor.userId ||
-            audit.authentication?.credentialKind !== publicMutation.actor.kind
+            audit.authentication?.credentialKind !== publicMutation.actor.kind ||
+            (publicMutation.actor.kind === 'token'
+              ? audit.actor?.kind !== 'integration' ||
+                audit.actor.id !== publicMutation.actor.tokenId ||
+                audit.actor.responsibleUserId !== publicMutation.actor.userId ||
+                audit.authentication.credentialId !== publicMutation.actor.tokenId
+              : audit.actor?.kind !== 'user' || audit.actor.id !== publicMutation.actor.userId)
           )
             throw new ControlProductPreconditionError();
         }
@@ -1747,6 +1752,31 @@ function assertPublicMutationAuthority(db: CoreDb, input: ControlVaultInput): vo
   else if (input.kind === 'workspace-grant-narrow')
     workspaceId = getVaultGrant(db, input.record.grant.grantId)?.workspaceId;
   else throw new ControlProductPreconditionError();
+  if (workspaceId) {
+    const operation = {
+      'reference-create': 'vault.secret-create',
+      'reference-advance': 'vault.secret-rotate',
+      'reference-revoke': 'vault.secret-revoke',
+      'reference-rebind': 'vault.reference-rebind',
+      'grant-create': 'vault.grant-create',
+      'grant-revoke': 'vault.grant-revoke',
+      'workspace-grant-narrow': 'vault.grant-narrow',
+    } as const;
+    const paths =
+      input.kind === 'grant-create'
+        ? input.record.allowedInjectionPaths
+        : input.kind === 'grant-revoke'
+          ? getVaultGrant(db, input.record.grantId)?.allowedInjectionPaths
+          : input.kind === 'workspace-grant-narrow'
+            ? getVaultGrant(db, input.record.grant.grantId)?.allowedInjectionPaths
+            : undefined;
+    if (
+      !permitsNativeEntry(db, actor, operation[input.kind], {
+        injectionPath: paths?.length === 1 ? paths[0] : null,
+      })
+    )
+      throw new ControlProductPreconditionError();
+  }
   if (workspaceId !== (authority.workspaceId ?? null)) throw new ControlProductPreconditionError();
   if (
     authority.workspaceId !== undefined &&
@@ -1768,7 +1798,21 @@ function assertServerMcpEffectAuthority(db: CoreDb, input: ControlVaultInput): v
   if (!('serverMcp' in input.record) || !input.record.serverMcp) return;
   const authority = input.record.serverMcp;
   try {
-    requireAdministratorOperation(db, definedFields(authority.actor), 'api.call', undefined, 'mcp');
+    const actor = definedFields(authority.actor);
+    requireAdministratorOperation(db, actor, 'api.call', undefined, 'mcp');
+    const operation = {
+      'reference-create': 'vault.server-mcp-secret-create',
+      'reference-advance': 'vault.server-mcp-secret-rotate',
+      'reference-revoke': 'vault.server-mcp-secret-revoke',
+      'grant-create': 'vault.server-mcp-grant-create',
+      'grant-revoke': 'vault.server-mcp-grant-revoke',
+      'server-mcp-grant-narrow': 'vault.server-mcp-grant-narrow',
+    } as const;
+    if (
+      !(input.kind in operation) ||
+      !permitsNativeEntry(db, actor, operation[input.kind as keyof typeof operation])
+    )
+      throw new ControlProductPreconditionError();
   } catch (cause) {
     throw new OperationError(
       'recovery_required',

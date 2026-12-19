@@ -25,6 +25,7 @@ import {
 } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
@@ -39,6 +40,7 @@ async function catalogFixture(checkListenerTlsChange?: () => Promise<boolean>) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-mcp-binding-routes-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  const { token: operator } = await createTestOperationsAdministrator(coreDb);
   ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('MCP binding workspace');
@@ -56,18 +58,31 @@ async function catalogFixture(checkListenerTlsChange?: () => Promise<boolean>) {
     coreDb.sqlite.close();
     rmSync(dataRoot, { force: true, recursive: true });
   };
-  return { app, coreDb, dataRoot, workspace, runtimeConfigManager, workerMcpGateway, close };
+  return {
+    app,
+    coreDb,
+    dataRoot,
+    workspace,
+    runtimeConfigManager,
+    workerMcpGateway,
+    close,
+    operator,
+  };
 }
 
 /** Posts complete logical input through the canonical catalog operation. */
-function postCatalog(app: ReturnType<typeof createApp>, path: OperationId, input: unknown) {
+function postCatalog(
+  { app, operator }: Awaited<ReturnType<typeof catalogFixture>>,
+  path: OperationId,
+  input: unknown
+) {
   return app.request(
     ...operationRequest(
       path,
       {},
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + operator.secret },
         body: JSON.stringify(input),
       }
     )
@@ -95,7 +110,7 @@ async function openActiveMcpFixture(checkListenerTlsChange?: () => Promise<boole
   const f = await catalogFixture(checkListenerTlsChange);
   const workspaceId = f.workspace.id;
   const change = (expectedRevision: number, tool: string, requestId = crypto.randomUUID()) =>
-    postCatalog(f.app, 'catalog.mcp-binding', {
+    postCatalog(f, 'catalog.mcp-binding', {
       workspaceId,
       mcpId: 'echo',
       enabled: true,
@@ -111,7 +126,7 @@ async function openActiveMcpFixture(checkListenerTlsChange?: () => Promise<boole
       .workspaceMcpServerCatalogs.find((entry) => entry.workspaceId === workspaceId)
       ?.catalog.servers.find((server) => server.id === 'echo')?.allowedTools;
   try {
-    const created = await postCatalog(f.app, 'catalog.mcp-create', {
+    const created = await postCatalog(f, 'catalog.mcp-create', {
       workspaceId,
       allowedTools: ['base'],
       declaration: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
@@ -184,7 +199,7 @@ describe('resource catalog operations', () => {
           lifetime: 'workspace',
         });
         expect(grant.targetCapabilityId).toBeNull();
-        const created = await postCatalog(f.app, 'catalog.mcp-create', {
+        const created = await postCatalog(f, 'catalog.mcp-create', {
           workspaceId: f.workspace.id,
           ...{
             allowedTools: ['echo'],
@@ -216,6 +231,7 @@ describe('resource catalog operations', () => {
         const client = createCoreClient({
           baseUrl: 'http://nanocore.test',
           fetch: createLoopbackAppFetch(f.app),
+          headers: { authorization: 'Bearer ' + f.operator.secret },
         });
         const { operationCatalog } = await import(
           new URL('../../../../skills/openkit-operations.mjs', import.meta.url).href
@@ -234,7 +250,7 @@ describe('resource catalog operations', () => {
               })
             );
           }
-          const response = await postCatalog(f.app, 'catalog.mcp-binding', {
+          const response = await postCatalog(f, 'catalog.mcp-binding', {
             workspaceId: f.workspace.id,
             mcpId: 'echo',
             ...body,
@@ -263,7 +279,7 @@ describe('resource catalog operations', () => {
         expect(
           projectEffectiveWorkspaceMcpCatalog(retained).servers[0]?.credentialBindings
         ).toEqual(credentialBindings);
-        const stale = await postCatalog(f.app, 'catalog.mcp-binding', {
+        const stale = await postCatalog(f, 'catalog.mcp-binding', {
           workspaceId: f.workspace.id,
           mcpId: 'echo',
           ...{
@@ -276,7 +292,7 @@ describe('resource catalog operations', () => {
         });
         expect(stale.status).toBe(409);
         expect(ApiErrorSchema.parse(await stale.json()).code).toBe('conflict');
-        const staleBinding = await postCatalog(f.app, 'catalog.mcp-binding', {
+        const staleBinding = await postCatalog(f, 'catalog.mcp-binding', {
           workspaceId: f.workspace.id,
           mcpId: 'echo',
           ...{
@@ -317,7 +333,7 @@ describe('resource catalog operations', () => {
     async (invalid) => {
       const f = await catalogFixture();
       try {
-        const created = await postCatalog(f.app, 'catalog.mcp-create', {
+        const created = await postCatalog(f, 'catalog.mcp-create', {
           workspaceId: f.workspace.id,
           ...{
             allowedTools: ['echo'],
@@ -339,7 +355,7 @@ describe('resource catalog operations', () => {
               : { kind: 'header', name: invalid === 'bearer-sink' ? 'X-Token' : 'Authorization' },
           ...(invalid === 'bearer-sink' ? { presentation: 'bearer' } : {}),
         };
-        const response = await postCatalog(f.app, 'catalog.mcp-binding', {
+        const response = await postCatalog(f, 'catalog.mcp-binding', {
           workspaceId: f.workspace.id,
           mcpId: 'echo',
           ...{
@@ -376,7 +392,7 @@ describe('resource catalog operations', () => {
     const closeWorkspace = vi.spyOn(f.workerMcpGateway, 'closeWorkspace');
     try {
       const request = { workspaceId: f.workspace.id, requestId: crypto.randomUUID() };
-      const created = await postCatalog(f.app, 'catalog.mcp-create', {
+      const created = await postCatalog(f, 'catalog.mcp-create', {
         ...request,
         allowedTools: ['echo'],
         declaration: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
@@ -391,7 +407,7 @@ describe('resource catalog operations', () => {
         enabled: true,
         schemaPolicy: 'tracking',
       };
-      const enabled = await postCatalog(f.app, 'catalog.mcp-binding', {
+      const enabled = await postCatalog(f, 'catalog.mcp-binding', {
         ...binding,
         allowedTools: ['echo'],
         expectedRevision: 1,
@@ -400,7 +416,7 @@ describe('resource catalog operations', () => {
       });
       expect(enabled.status, await enabled.clone().text()).toBe(200);
       closeIdle.mockClear();
-      const unchanged = await postCatalog(f.app, 'catalog.mcp-binding', {
+      const unchanged = await postCatalog(f, 'catalog.mcp-binding', {
         ...binding,
         allowedTools: ['echo'],
         expectedRevision: 2,
@@ -417,7 +433,7 @@ describe('resource catalog operations', () => {
       closeIdle.mockClear();
       closeWorkspace.mockClear();
 
-      const failed = await postCatalog(f.app, 'catalog.mcp-binding', {
+      const failed = await postCatalog(f, 'catalog.mcp-binding', {
         ...binding,
         allowedTools: ['changed'],
         expectedRevision: 3,
@@ -440,7 +456,7 @@ describe('resource catalog operations', () => {
       expect(closeWorkspace).not.toHaveBeenCalled();
 
       rmSync(invalidGateway);
-      const reload = await postCatalog(f.app, 'runtime.reload', { mode: 'safe' });
+      const reload = await postCatalog(f, 'runtime.reload', { mode: 'safe' });
       expect(reload.status).toBe(200);
       expect(await reload.json()).toMatchObject({ status: 'applied' });
       expect(
@@ -525,7 +541,7 @@ describe('resource catalog operations', () => {
     const { committed, reply, audit } = holdCatalogAudit(requestId, 'catalog.mcp-select');
     let selection: Promise<Response> | undefined;
     try {
-      const created = await postCatalog(f.app, 'catalog.mcp-create', {
+      const created = await postCatalog(f, 'catalog.mcp-create', {
         ...common,
         id: 'unbound',
         declaration: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
@@ -534,7 +550,7 @@ describe('resource catalog operations', () => {
       });
       expect(created.status, await created.clone().text()).toBe(201);
       const initialDigest = (await created.json()).versionDigest;
-      const staged = await postCatalog(f.app, 'catalog.mcp-stage-version', {
+      const staged = await postCatalog(f, 'catalog.mcp-stage-version', {
         ...common,
         mcpId: 'unbound',
         declaration: { endpoint: 'https://mcp.example.test/new', kind: 'http' },
@@ -544,7 +560,7 @@ describe('resource catalog operations', () => {
       expect(staged.status, await staged.clone().text()).toBe(201);
       const { versionDigest } = await staged.json();
       selection = Promise.resolve(
-        postCatalog(f.app, 'catalog.mcp-select', {
+        postCatalog(f, 'catalog.mcp-select', {
           workspaceId,
           mcpId: 'unbound',
           digest: versionDigest,
@@ -559,7 +575,7 @@ describe('resource catalog operations', () => {
           throw new Error('The select Audit did not reach the acknowledgement gate.');
         }),
       ]);
-      const removed = await postCatalog(f.app, 'catalog.mcp-remove', {
+      const removed = await postCatalog(f, 'catalog.mcp-remove', {
         workspaceId,
         mcpId: 'unbound',
         expectedRevision: 3,
@@ -593,7 +609,7 @@ describe('resource catalog operations', () => {
           throw new Error('The binding Audit did not reach the acknowledgement gate.');
         }),
       ]);
-      const unrelated = await postCatalog(f.app, 'catalog.mcp-create', {
+      const unrelated = await postCatalog(f, 'catalog.mcp-create', {
         workspaceId: f.workspace.id,
         id: 'other',
         displayName: 'Other',
@@ -621,7 +637,7 @@ describe('resource catalog operations', () => {
     const closeIdle = vi.spyOn(f.workerMcpGateway, 'closeServerIfIdle');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      const disabled = await postCatalog(f.app, 'catalog.mcp-binding', {
+      const disabled = await postCatalog(f, 'catalog.mcp-binding', {
         workspaceId: f.workspace.id,
         mcpId: 'echo',
         enabled: false,
@@ -725,7 +741,7 @@ describe('resource catalog operations', () => {
   it('returns JSON invalid_request for a malformed catalog body', async () => {
     const f = await catalogFixture();
     try {
-      const response = await postCatalog(f.app, 'catalog.mcp-create', {
+      const response = await postCatalog(f, 'catalog.mcp-create', {
         workspaceId: f.workspace.id,
         ...{ displayName: 42 },
       });
@@ -747,6 +763,7 @@ describe('resource catalog operations', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-resource-catalog-routes-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
+    const { token: operator } = await createTestOperationsAdministrator(coreDb);
     ensureLocalUser(coreDb);
     const store = new FsStore({ dataRoot });
     const workspace = await store.createWorkspace('Catalog workspace');
@@ -785,6 +802,7 @@ describe('resource catalog operations', () => {
           {
             method: 'POST',
             headers: {
+              authorization: 'Bearer ' + operator.secret,
               ...{ 'content-type': 'application/json' },
               'content-type': 'application/json',
             },
@@ -845,6 +863,7 @@ describe('resource catalog operations', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-resource-catalog-routes-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
+    const { token: operator } = await createTestOperationsAdministrator(coreDb);
     ensureLocalUser(coreDb);
     const store = new FsStore({ dataRoot });
     const workspace = await store.createWorkspace('Catalog workspace');
@@ -862,6 +881,7 @@ describe('resource catalog operations', () => {
           {
             method: 'POST',
             headers: {
+              authorization: 'Bearer ' + operator.secret,
               ...{ 'content-type': 'application/json' },
               'content-type': 'application/json',
             },

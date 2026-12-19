@@ -13,6 +13,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { OpenKitAccessTokenScopeSchema } from './auth.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 /** Shared Goal identities and compare-and-set revisions. */
@@ -162,7 +163,7 @@ export const GoalActorContextSchema = z.object({
   userId: UserIdSchema,
   kind: z.enum(['local', 'session', 'token']),
   tokenId: AccessTokenIdSchema.optional(),
-  tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+  tokenScope: OpenKitAccessTokenScopeSchema.optional(),
   tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
   adminTokenId: AccessTokenIdSchema.optional(),
 });

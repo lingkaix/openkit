@@ -51,10 +51,7 @@ import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
-import {
-  admitPlacementTestMember,
-  readOwnerMembershipRow,
-} from './test-support/workspace-membership-location.js';
+
 import * as materialOwners from './workspace-materials.js';
 import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from './workspace-materials.js';
 
@@ -405,12 +402,7 @@ describe('remote MCP App endpoint', () => {
 
   it('refuses Artifact and archive streams before processing and omits support discovery', async () => {
     const f = await fixture();
-    const admin = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: FIXTURE_LOCAL_USER_ID,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const admin = f.token();
     const before = f.store.listWorkspaces();
     const registryBefore = f.coreDb.sqlite
       .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
@@ -944,12 +936,7 @@ describe('remote MCP App endpoint', () => {
   it('gates every newly migrated command before MCP effects during closed boot admission', async () => {
     let readiness = computeBootReadinessSnapshot({ bootId: 'boot_core_command_mcp' });
     const f = await fixture('server', () => readiness);
-    const token = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: testEntityId('usr', 'user_remote_mcp'),
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2999-01-01T00:00:00.000Z',
-    });
+    const token = f.token();
     const turn = await f.store.createTurn(DEMO_WORKSPACE_ID, DEMO_THREAD_ID, 'Preserve this Turn', {
       kind: 'user',
       id: testEntityId('usr', 'user_remote_mcp'),
@@ -1013,12 +1000,7 @@ describe('remote MCP App endpoint', () => {
 
   it('preserves the native interrupt refusal through MCP without a receipt or Turn write', async () => {
     const f = await fixture();
-    const token = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: testEntityId('usr', 'user_remote_mcp'),
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2999-01-01T00:00:00.000Z',
-    });
+    const token = f.token();
     const turn = await f.store.createTurn(
       DEMO_WORKSPACE_ID,
       DEMO_THREAD_ID,
@@ -1050,12 +1032,7 @@ describe('remote MCP App endpoint', () => {
 
   it('preserves a typed owner validation refusal through MCP without a Workspace or receipt write', async () => {
     const f = await fixture();
-    const token = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: testEntityId('usr', 'user_remote_mcp'),
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2999-01-01T00:00:00.000Z',
-    });
+    const token = f.token();
     const workspace = f.store.getWorkspace(DEMO_WORKSPACE_ID);
     const receipts = f.store.listCommandRequests();
     vi.spyOn(f.store, 'updateWorkspace').mockImplementation(() => {
@@ -2024,12 +2001,7 @@ describe('remote MCP App endpoint', () => {
     'omits and refuses %s over remote MCP before token writes',
     async (id) => {
       const f = await fixture();
-      const token = createOpenKitAccessTokenRecord(f.coreDb, {
-        ownerUserId: testEntityId('usr', 'user_remote_mcp'),
-        scope: 'server-admin',
-        workspaceIds: [],
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      });
+      const token = f.token();
       const input =
         id === 'token.create'
           ? { scope: 'server-admin', expiresAt: '2099-01-01T00:00:00.000Z' }
@@ -2153,129 +2125,11 @@ describe('remote MCP App endpoint', () => {
   });
 });
 
-it('preserves Workspace sharing HTTP/MCP conflict status and safe details without changing the target row or receipt', async () => {
-  const f = await fixture('server', () => computeBootReadinessSnapshot({ bootId: 'boot_b23_mcp' }));
-  try {
-    const timestamp = new Date().toISOString();
-    admitPlacementTestMember(
-      f.coreDb,
-      DEMO_WORKSPACE_ID,
-      FIXTURE_LOCAL_USER_ID,
-      new Date(timestamp)
-    );
-    const token = f.token();
-    const before = readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID);
-    for (const transport of ['http', 'mcp']) {
-      const requestId = randomUUID();
-      const input = {
-        workspaceId: DEMO_WORKSPACE_ID,
-        targetUserId: FIXTURE_LOCAL_USER_ID,
-        expectedRevision: 2,
-        requestId,
-      };
-      let error: { code: string; status?: number; details?: unknown };
-      if (transport === 'mcp') {
-        const result = await f.call(
-          'openkit_call',
-          { operation: 'workspace.member-remove', input },
-          token.secret
-        );
-        expect(result.isError).toBe(true);
-        error = JSON.parse(result.content[0].text);
-        expect(error.status).toBe(409);
-      } else {
-        const { requestId: identity, ...body } = input;
-        const response = await f.app.request('/api/app/operations/workspace.member-remove', {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${token.secret}`,
-            'content-type': 'application/json',
-            'x-openkit-request-id': identity,
-          },
-          body: JSON.stringify(body),
-        });
-        expect(response.status).toBe(409);
-        error = await response.json();
-      }
-      expect(error).toMatchObject({
-        code: 'revision_conflict',
-        details: {
-          resource: 'membership',
-          current: {
-            userId: FIXTURE_LOCAL_USER_ID,
-            revision: 1,
-            status: 'active',
-          },
-        },
-      });
-      expect(readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID)).toEqual(
-        before
-      );
-      expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
-          .all(requestId)
-      ).toEqual([]);
-    }
-    const requestId = randomUUID();
-    const input = {
-      workspaceId: DEMO_WORKSPACE_ID,
-      targetUserId: FIXTURE_LOCAL_USER_ID,
-      expectedRevision: 1,
-      requestId,
-    };
-    const accepted = await f.call(
-      'openkit_call',
-      { operation: 'workspace.member-remove', input },
-      token.secret
-    );
-    expect(accepted.isError).not.toBe(true);
-    const committedMember = readOwnerMembershipRow(
-      f.coreDb,
-      DEMO_WORKSPACE_ID,
-      FIXTURE_LOCAL_USER_ID
-    );
-    const readSharingReceipt = () => {
-      const workspaceDb = openWorkspaceDb(f.dataRoot, DEMO_WORKSPACE_ID);
-      try {
-        return workspaceDb.sqlite
-          .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
-          .all(requestId);
-      } finally {
-        workspaceDb.sqlite.close();
-      }
-    };
-    const committedReceipt = readSharingReceipt();
-    expect(committedReceipt).toHaveLength(1);
-    const conflict = await f.call(
-      'openkit_call',
-      { operation: 'workspace.member-remove', input: { ...input, expectedRevision: 2 } },
-      token.secret
-    );
-    expect(conflict.isError).toBe(true);
-    expect(JSON.parse(conflict.content[0].text)).toMatchObject({
-      code: 'idempotency_key_conflict',
-      status: 409,
-    });
-    expect(readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID)).toEqual(
-      committedMember
-    );
-    expect(readSharingReceipt()).toEqual(committedReceipt);
-  } finally {
-    f.coreDb.sqlite.close();
-  }
-});
-
 it('refuses user.disable through MCP closed product admission without changing the target or a receipt', async () => {
   let readiness = computeBootReadinessSnapshot({ bootId: 'boot_b23_disable_mcp' });
   const f = await fixture('server', () => readiness);
   try {
-    const admin = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: testEntityId('usr', 'user_remote_mcp'),
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const admin = f.token();
     readiness = computeBootReadinessSnapshot({
       bootId: readiness.bootId,
       subsystems: {
@@ -2451,12 +2305,7 @@ for (const sensitivity of ['restricted', 'public', 'internal'] as const) {
         );
         expect(metadata.isError).not.toBe(true);
         expect(JSON.parse(metadata.content[0].text).material.sensitivity).toBe('restricted');
-        const admin = createOpenKitAccessTokenRecord(f.coreDb, {
-          ownerUserId: testEntityId('usr', 'user_remote_mcp'),
-          scope: 'server-admin',
-          workspaceIds: [],
-          expiresAt: '2099-01-01T00:00:00.000Z',
-        });
+        const admin = f.token('workspace-readonly');
         const adminRead = await f.call(
           'openkit_read',
           { operation: 'material.revision-read', input: readInput },

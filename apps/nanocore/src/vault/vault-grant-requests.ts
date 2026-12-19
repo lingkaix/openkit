@@ -1,4 +1,5 @@
 import {
+  OpenKitAccessTokenScopeSchema,
   type VaultGrantRequestTerms,
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
@@ -105,7 +106,7 @@ const ActorSchema = z
     kind: z.enum(['local', 'session', 'token']),
     sessionId: z.string().min(1).optional(),
     tokenId: AccessTokenIdSchema.optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
     adminTokenId: AccessTokenIdSchema.optional(),
   })

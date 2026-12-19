@@ -21,6 +21,7 @@ import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
   bindPolicyPort,
+  credentialLimits,
   DeploymentAdminRequiredError,
   isCanonicalUserOperationAuthorized,
   requireCurrentDeploymentAdmin,
@@ -494,11 +495,7 @@ async function authorizeWorkspaceOperation(
   input: Parameters<typeof registerRetainedOperationRoutes>[0]
 ): Promise<Response | null> {
   if (route.access.resolver === 'authorized-workspace-set') {
-    if (
-      actor.kind === 'token' &&
-      actor.tokenScope === 'workspace-readonly' &&
-      route.access.mutating
-    ) {
+    if (credentialLimits(actor).readOnly && route.access.mutating) {
       return workspaceAccessDenied();
     }
     const workspaceIds = authorizedWorkspaceSet(

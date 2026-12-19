@@ -1,4 +1,8 @@
-import { GOAL_OPERATION_DEFINITIONS, type GoalView } from '@openkit/app-api-schemas';
+import {
+  GOAL_OPERATION_DEFINITIONS,
+  type GoalView,
+  OpenKitAccessTokenScopeSchema,
+} from '@openkit/app-api-schemas';
 import {
   ActorRefSchema,
   PolicyDocumentV1Schema,
@@ -20,7 +24,7 @@ const GoalActorSchema: z.ZodType<Actor> = z
     kind: z.enum(['local', 'session', 'token']),
     sessionId: z.string().min(1).optional(),
     tokenId: z.string().min(1).optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
     adminTokenId: z.string().min(1).optional(),
   })

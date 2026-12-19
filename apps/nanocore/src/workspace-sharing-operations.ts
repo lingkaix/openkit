@@ -30,6 +30,7 @@ import {
 import { z } from 'zod';
 import { recordServerAuditEvent } from './audit-events.js';
 import type { Actor } from './auth/identity.js';
+import { lookupCanonicalUser } from './auth/identity-port.js';
 import {
   currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
@@ -277,6 +278,15 @@ export function createWorkspaceSharingOperationImplementations(
             )
           )
         );
+        if (
+          request.inviteeUserId &&
+          !isCurrentDeploymentAdministrator(coreDb, publicOperationActor(context))
+        )
+          throw new OperationError(
+            'deployment_admin_required',
+            'Inviting by User ID requires an administrator.',
+            403
+          );
         requireShareableWorkspace(coreDb, workspaceId);
         const invitation = await runWorkspaceSharingIdempotentCommand({
           command: 'workspace.invitation.create',
@@ -709,6 +719,12 @@ export function createWorkspaceSharingOperationImplementations(
       }
     },
 
+    'user.lookup': (value) => {
+      const user = lookupCanonicalUser(requireCoreDb(input.coreDb), value.selector);
+      if (!user)
+        throw new OperationError('not_found', 'No unique account matches this selector.', 404);
+      return user;
+    },
     'user.disable': async (value, context) => {
       try {
         const coreDb = requireCoreDb(input.coreDb);

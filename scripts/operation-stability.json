@@ -265,12 +265,12 @@
     "bootstrap.consume": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:256b0b42aec93e2de532e5cdd27ab7ca5273ef9a8d647e627d7c6a5c7824ea81"
+      "digest": "sha256:3be1e109b8efb44cfbf82a358b23693166c539809bc1c182cfb4f27372505685"
     },
     "caller.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:3a44b1c31086617e865655a03bd84ccaa2cc18a45d771a396bd59f652c41a23d"
+      "digest": "sha256:0013111d3868e2da910098bdb1c882f3ad19321c8faf348b8b66e22be745c20d"
     },
     "catalog.light-app-export": {
       "stability": "release-coupled",
@@ -540,12 +540,12 @@
     "goal.completion.accept": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:b5c5d739bb031d4a44af11c1961987629727e12ecbd1a9e7ef306dd8d612cae8"
+      "digest": "sha256:948a30ebb29161b893ce91cd4c6d5e488c72b6767c228c6c9855cf3f175761bd"
     },
     "goal.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5cbae9ed38de191b836e41e621e388099d337814bfbfbb1a5bbcc8c53034275c"
+      "digest": "sha256:dfb3322340a98047995a7c8f58fe284b291b822bdd83998c54c7c45d7dcb54cc"
     },
     "goal.intent.revise": {
       "stability": "release-coupled",
@@ -554,7 +554,7 @@
     "goal.plan.approve": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:83551aac7398cbfa5346c17f2549d1842c8bc1d40fdec6c56b03a5419e2612cd"
+      "digest": "sha256:8f598e146f0b5a20abe187d1224b5fa6907dd2592438a9741f1fc2e07ed1ce5a"
     },
     "goal.plan.propose": {
       "stability": "release-coupled",
@@ -563,7 +563,7 @@
     "goal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2e0119d83508eadcf559a80723c952659d70c354044df67f4452e9e113797bc6"
+      "digest": "sha256:3f07bcbcbf78a9364bdd0a4686b9985c54a27fb771f0750b8b98f021dc7d0a84"
     },
     "kernel.apps.create": {
       "stability": "release-coupled",
@@ -1235,7 +1235,7 @@
     "token.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e9568483fcfeb323082b621c62c007ac4f549d4dcf0453df57f4263ab8f2f19b"
+      "digest": "sha256:b537cea7b78a63579241f3ff5844a142eec489754aabfe0f1161598c2f81ede8"
     },
     "token.list": {
       "stability": "release-coupled",
@@ -1256,7 +1256,11 @@
     "token.rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2c60577b5afedcd62d17da392b972acb599b26167e036104adecb7c4ccf78d49"
+      "digest": "sha256:6910f39303e01324b8a27f8ba3950c0700d8732a623e4a304b862f2a45dbfd46"
+    },
+    "token.set-delegation": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "turn.feedback": {
       "stability": "release-coupled",
@@ -1286,6 +1290,10 @@
       "digest": "sha256:4539d47522f0ea810cb6c9fc7c613096ac119a1d43996bc43bfcb22d8f08c536"
     },
     "user.disable": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "user.lookup": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -1557,7 +1565,7 @@
     "workspace.invitation-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c601a97e787020be0bc97dcdbae9d15d3c35535bcf122ea1fb64e0b4ac40cd58"
+      "digest": "sha256:2dc16aa814253e6e786bdabd7c2b6502cbc39a5f5fd6553a6b742903310e81f0"
     },
     "workspace.invitation-list": {
       "stability": "release-coupled",

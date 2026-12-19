@@ -20,6 +20,13 @@ export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [
       id: AccessTokenIdSchema,
       record: OpenKitAccessTokenRecordSchema,
       integrationId: z.string().min(1).nullable(),
+      operationsDelegation: z
+        .strictObject({
+          enabled: z.boolean(),
+          canGrant: z.boolean(),
+          canRevoke: z.boolean(),
+        })
+        .optional(),
     })
     .strict(),
   z
@@ -98,6 +105,7 @@ export const ListInboundCredentialsResponseSchema = z
   .object({
     items: z.array(InboundCredentialRecordSchema),
     canManageServerCredentials: z.boolean(),
+    canManageOperationsDelegation: z.boolean().optional(),
   })
   .strict();
 

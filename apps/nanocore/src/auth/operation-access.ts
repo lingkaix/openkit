@@ -1,5 +1,12 @@
-import { OPERATION_DEFINITIONS, operationUsesBootstrapSecret } from '@openkit/app-api-schemas';
+import {
+  OPERATION_DEFINITIONS,
+  type OpenKitAccessTokenScope,
+  type OperationDefinition,
+  type OperationId,
+  operationUsesBootstrapSecret,
+} from '@openkit/app-api-schemas';
 import type { ProductOperation } from '@openkit/config-schema';
+import type { AuditEvent } from '@openkit/protocol';
 
 /** Public authorization scope declared by one canonical operation. */
 export type PublicOperationScope = 'server' | 'user' | 'workspace';
@@ -157,3 +164,215 @@ for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
 /** Canonical access metadata for every public App API and direct Core/Gateway operation. */
 export const PUBLIC_OPERATION_ACCESS: Readonly<Record<string, PublicOperationAccess>> =
   Object.freeze(catalog);
+
+// These are defaults on the original operation, including its non-HTTP projections.
+// A request for approval is deliberately separate from a response to it.
+function definitions(...ids: OperationId[]) {
+  return new Set<OperationDefinition>(ids.map((id) => OPERATION_DEFINITIONS[id]));
+}
+
+const decisions = definitions(
+  'approval.respond',
+  'question.answer',
+  'pending-request.withdraw',
+  'goal.intent.revise',
+  'goal.plan.approve',
+  'evaluation.judgement-add',
+  'evaluation.candidate-set-select',
+  'artifact.review.select',
+  'knowledge.schema.apply',
+  'knowledge.notebook.delete',
+  'worker-environment.activate',
+  'worker-environment.purge',
+  'memory.proposal.decide',
+  'knowledge.proposal.decide',
+  'knowledge.proposal.reverse',
+  'knowledge.server.proposal.decide',
+  'artifact.review.decide',
+  'sync.review-decide',
+  'sync.recovery-decide',
+  'catalog.skill-candidate-decide',
+  'workspace.resource-access-apply',
+  'administration.configuration-apply'
+);
+const identity = definitions(
+  'channel.discord.pair',
+  'user.disable',
+  'credential.revoke',
+  'token.rotate',
+  'token.my-admin-default',
+  'workspace.member-remove',
+  'workspace.ownership-transfer',
+  'workspace.access-recover',
+  'workspace.leave',
+  'workspace.my-invitation-decline',
+  'nanohost.enroll',
+  'nanohost.decommission',
+  'nanohost.token-issue',
+  'nanohost.token-rotate',
+  'nanohost.token-rotation-abort',
+  'provider-subscription.account-create',
+  'provider-subscription.account-delete',
+  'provider-subscription.account-update',
+  'provider-subscription.login-import',
+  'provider-subscription.login-start',
+  'provider-subscription.login-cancel',
+  'provider-subscription.account-logout',
+  'vault.binding-deliver',
+  'vault.binding-replace',
+  'vault.binding-revoke',
+  'vault.login-release',
+  'vault.login-quarantine',
+  'vault.unlock',
+  'vault.lock',
+  'vault.bootstrap-codex-auth',
+  'vault.grant-issue',
+  'vault.grant-withdraw',
+  'vault.reference-rebind'
+);
+const delegable = definitions(
+  'workspace.invitation-create',
+  'workspace.invitation-revoke',
+  'vault.server-mcp-secret-create',
+  'vault.server-mcp-secret-rotate',
+  'vault.server-mcp-secret-revoke',
+  'vault.server-mcp-grant-create',
+  'vault.server-mcp-grant-narrow',
+  'vault.server-mcp-grant-revoke',
+  'vault.secret-create',
+  'vault.secret-rotate',
+  'vault.secret-revoke',
+  'vault.grant-create',
+  'vault.grant-narrow',
+  'vault.grant-revoke'
+);
+const supply = definitions(
+  'vault.provider-api-key-set',
+  'administration.connector-stage',
+  'administration.connector-select',
+  'administration.connector-disable',
+  'administration.connector-remove',
+  'administration.server-mcp-create',
+  'administration.server-mcp-stage-version',
+  'administration.server-mcp-select-version',
+  'administration.server-mcp-update-binding',
+  'administration.server-mcp-remove',
+  'administration.mcp-discovery-preview',
+  'catalog.shared-mcp-set-disabled',
+  'catalog.mcp-create',
+  'catalog.mcp-stage-version',
+  'catalog.mcp-select',
+  'catalog.mcp-remove',
+  'catalog.mcp-binding',
+  'catalog.plugin-import',
+  'catalog.skill-import',
+  'catalog.skill-remove',
+  'catalog.skill-purge',
+  'catalog.skill-select',
+  'catalog.skill-pin',
+  'catalog.light-app-import',
+  'catalog.light-app-history-import',
+  'catalog.light-app-select',
+  'catalog.light-app-pin'
+);
+
+export const credentialPresets = {
+  'server-admin': { workspaces: 'administrator', writable: true, remote: false },
+  user: { workspaces: 'current', writable: true, remote: true },
+  workspace: { workspaces: 'listed', writable: true, remote: true },
+  'workspace-readonly': { workspaces: 'listed', writable: false, remote: true },
+} as const satisfies Record<
+  OpenKitAccessTokenScope,
+  { workspaces: 'administrator' | 'current' | 'listed'; writable: boolean; remote: boolean }
+>;
+
+// The public operation catalog is also consumed by Web. Only these authenticated facts enter its presets.
+interface PresentedCredential {
+  readonly kind: NonNullable<AuditEvent['authentication']>['credentialKind'];
+  readonly tokenScope?: OpenKitAccessTokenScope;
+  readonly tokenWorkspaceIds?: readonly string[];
+}
+
+export function credentialLimits(actor: PresentedCredential, workspaceId?: string) {
+  const preset =
+    actor.kind === 'token' && actor.tokenScope ? credentialPresets[actor.tokenScope] : undefined;
+  return {
+    scope: actor.kind === 'token' ? actor.tokenScope : undefined,
+    workspaceBound:
+      actor.kind !== 'token' ||
+      workspaceId === undefined ||
+      preset?.workspaces === 'current' ||
+      (preset?.workspaces === 'listed' && actor.tokenWorkspaceIds?.includes(workspaceId) === true),
+    readOnly: actor.kind === 'token' && !preset?.writable,
+  };
+}
+
+export interface EntryFacts {
+  readonly definition: OperationDefinition;
+  readonly input: Readonly<Record<string, unknown>>;
+  readonly model: boolean;
+  readonly delegated: boolean;
+  readonly actor: PresentedCredential | null;
+  readonly principal: string;
+  /** Final native write binds the owner to the original bootstrap ceremony. */
+  readonly ceremony?: { owner: boolean; bootstrap: boolean };
+}
+
+/** Independent associations for the client, role and credential ceilings. Resource authority is still required. */
+export function entryClasses({
+  definition,
+  input,
+  model,
+  delegated,
+  actor,
+  ceremony,
+}: EntryFacts): [string, boolean][] {
+  const human = !model && (actor?.kind === 'session' || actor?.kind === 'local');
+  const administratorBearer =
+    !model && actor?.kind === 'token' && actor.tokenScope === 'server-admin';
+  const authorizedAgent = administratorBearer && delegated;
+  const classes: [string, boolean][] = [];
+  const runtimeSupply =
+    (definition === OPERATION_DEFINITIONS['runtime.file-create'] ||
+      definition === OPERATION_DEFINITIONS['runtime.file-update'] ||
+      definition === OPERATION_DEFINITIONS['runtime.file-delete']) &&
+    (input.kind === 'gateway' || input.kind === 'provider');
+  if (supply.has(definition) || runtimeSupply) {
+    classes.push(['administrator', administratorBearer], ['supply', delegated]);
+  }
+  if (identity.has(definition)) classes.push(['identity', human]);
+  // A Coordinator can submit a candidate, never the human's answer.
+  const completionDecision =
+    definition === OPERATION_DEFINITIONS['goal.completion.accept'] && !(input.proposal === true);
+  if (decisions.has(definition) || completionDecision) classes.push(['decision', human]);
+  if (definition === OPERATION_DEFINITIONS['workspace.my-invitation-accept']) {
+    // The invitation owner independently verifies the exact invitee for User credentials.
+    classes.push([
+      'invitation',
+      human || authorizedAgent || (actor?.kind === 'token' && actor.tokenScope === 'user'),
+    ]);
+  }
+  if (delegable.has(definition)) classes.push(['delegation', human || authorizedAgent]);
+  if (
+    definition === OPERATION_DEFINITIONS['vault.grant-create'] ||
+    definition === OPERATION_DEFINITIONS['vault.grant-narrow'] ||
+    definition === OPERATION_DEFINITIONS['vault.grant-revoke']
+  ) {
+    classes.push([
+      'supply-grant',
+      human || input.injectionPath === undefined || input.injectionPath === 'gateway-only',
+    ]);
+  }
+  if (definition === OPERATION_DEFINITIONS['token.create']) {
+    classes.push(['issuance', human || (authorizedAgent && input.scope !== 'server-admin')]);
+    classes.push(['client-scope', input.forMcpClient !== true || input.scope !== 'server-admin']);
+  }
+  if (definition === OPERATION_DEFINITIONS['token.set-delegation'])
+    classes.push(['owner-entry', !model && (actor?.kind === 'session' || administratorBearer)]);
+  if (ceremony)
+    classes.push([
+      'server-owner',
+      ceremony.owner && (human || (administratorBearer && ceremony.bootstrap)),
+    ]);
+  return classes;
+}

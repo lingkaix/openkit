@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { types } from 'node:util';
+import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
 import {
   ApplyKnowledgeSchemaRequestSchema,
   type ApplyKnowledgeSchemaResponse,
@@ -922,7 +923,7 @@ export type NanoHostOwnerMutation =
           readonly userId: string;
           readonly adminTokenId?: string | null | undefined;
           readonly tokenId?: string | undefined;
-          readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+          readonly tokenScope?: OpenKitAccessTokenScope | undefined;
           readonly tokenWorkspaceIds?: readonly string[] | undefined;
         };
         readonly workspaceId: string;
@@ -952,7 +953,7 @@ export type NanoHostOwnerMutation =
           readonly userId: string;
           readonly adminTokenId?: string | null | undefined;
           readonly tokenId?: string | undefined;
-          readonly tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly' | undefined;
+          readonly tokenScope?: OpenKitAccessTokenScope | undefined;
           readonly tokenWorkspaceIds?: readonly string[] | undefined;
         };
         readonly workspaceId: string;

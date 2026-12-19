@@ -3,7 +3,6 @@ import {
   operationHttpPath,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
-
 import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import type { MiddlewareHandler } from 'hono';
 import { prepareServerAuditEvent } from '../audit-events.js';
@@ -20,6 +19,7 @@ import { isLoopbackHost } from './loopback-host.js';
 import { isNanoHostTransportAdmissionPath } from './nanohost-transport-admission.js';
 import { NANOHOST_TRANSPORT_TOKEN_SCOPE } from './nanohost-transport-token.js';
 import type { WorkspaceAccess } from './operation-authorizer.js';
+import { permitsRemoteMcp } from './operation-authorizer.js';
 
 /**
  * Minimal Better Auth server surface used by NanoCore middleware.
@@ -74,6 +74,7 @@ type SessionDeploymentAdminResolver = (userId: string) => string | null | Promis
  * Optional auth middleware dependencies.
  */
 interface AuthMiddlewareOptions {
+  deniedMcp?: (actor: Actor) => Promise<void>;
   /** Original native Server Audit owner; never supplied by a request. */
   coreDb?: CoreDb;
   /** Unique recorded local User selected at trusted app construction; never a caller input. */
@@ -212,7 +213,20 @@ export function createAuthMiddleware(
         return unauthorized(c);
       }
 
-      c.set('actor', { ...token.actor, kind: 'token', tokenId: token.tokenId });
+      const actor: Actor = { ...token.actor, kind: 'token', tokenId: token.tokenId };
+      if (c.req.path === '/mcp' && !permitsRemoteMcp(actor.tokenScope)) {
+        await options.deniedMcp?.(actor);
+        return c.json(
+          {
+            error: {
+              code: 'core.auth.scope_forbidden',
+              message: 'Credential is not eligible for MCP.',
+            },
+          },
+          403
+        );
+      }
+      c.set('actor', actor);
       await next();
       return;
     }

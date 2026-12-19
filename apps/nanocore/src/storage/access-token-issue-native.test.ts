@@ -161,11 +161,9 @@ async function fixture(ordinaryMember = false) {
   const context: AdmittedOperationContext = {
     kind: 'public',
     actor: {
-      kind: 'token',
+      kind: 'session',
       userId: administratorId,
-      tokenId: administrator.tokenId,
-      tokenScope: 'server-admin',
-      tokenWorkspaceIds: [],
+      adminTokenId: administrator.tokenId,
     },
     actorRef: { kind: 'user', id: administratorId },
     scope: { kind: 'server' },

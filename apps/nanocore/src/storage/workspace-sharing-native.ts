@@ -2,12 +2,15 @@ import { isDeepStrictEqual } from 'node:util';
 import { AuthorizedWorkspaceSummarySchema } from '@openkit/app-api-schemas';
 import { sql } from 'drizzle-orm';
 import { recordServerAuditEvent } from '../audit-events.js';
+import { type Actor, auditAuthenticationFromActor } from '../auth/identity-port.js';
 import {
+  currentAccessTokenActor,
   currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
   evaluateProductAuthorization,
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
+  permitsNativeEntry,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
@@ -250,7 +253,7 @@ function hasSharingAudit(
     sql`request_id = ${requestId}`,
     sql`action = ${action}`,
     sql`outcome = 'succeeded'`,
-    sql`json_extract(actor_json, '$.kind') = 'user' AND json_extract(actor_json, '$.id') = ${actorId}`,
+    sql`((json_extract(actor_json, '$.kind') = 'user' AND json_extract(actor_json, '$.id') = ${actorId}) OR (json_extract(actor_json, '$.kind') = 'integration' AND json_extract(actor_json, '$.responsibleUserId') = ${actorId}))`,
   ];
   if (resource) predicates.push(sql`resource = ${resource}`);
   if (workspaceId) predicates.push(sql`workspace_id = ${workspaceId}`);
@@ -275,6 +278,7 @@ function audit(
   input: {
     action: string;
     actorId: string;
+    requester?: Actor;
     requestId: string;
     resource: string;
     resourceRevision: number;
@@ -284,10 +288,17 @@ function audit(
     now?: Date;
   }
 ): void {
+  const requester = input.requester;
   recordServerAuditEvent({
     coreDb: db,
     action: input.action,
-    actor: { kind: 'user', id: input.actorId },
+    actor:
+      requester?.kind === 'token'
+        ? currentAccessTokenActor(db, requester)
+        : { kind: 'user', id: input.actorId },
+    ...(requester?.kind === 'token'
+      ? { authentication: auditAuthenticationFromActor(requester) }
+      : {}),
     category: 'command',
     outcome: 'succeeded',
     requestId: input.requestId,
@@ -339,6 +350,7 @@ function settleSharingAudit(
   audit(db, {
     action,
     actorId,
+    requester: presentControlFacts(input.actor),
     requestId,
     resource,
     resourceRevision,
@@ -549,6 +561,23 @@ export function applyControlCoreSharing(
   const { receipt, request, command } = input;
   const actor = presentControlFacts(input.actor);
   const actorId = actor.userId;
+  const operation = {
+    'workspace.invitation.create': 'workspace.invitation-create',
+    'workspace.invitation.accept': 'workspace.my-invitation-accept',
+    'workspace.invitation.decline': 'workspace.my-invitation-decline',
+    'workspace.invitation.revoke': 'workspace.invitation-revoke',
+    'workspace.member.remove': 'workspace.member-remove',
+    'workspace.ownership.transfer': 'workspace.ownership-transfer',
+    'workspace.access.recover': 'workspace.access-recover',
+    'workspace.leave': 'workspace.leave',
+  } as const;
+  if (!permitsNativeEntry(db, actor, operation[command])) return denied();
+  if (
+    input.command === 'workspace.invitation.create' &&
+    input.request.inviteeUserId &&
+    !isCurrentDeploymentAdministrator(db, actor)
+  )
+    return denied();
   const expectedKind = command.startsWith('workspace.invitation.')
     ? 'workspace_invitation'
     : command === 'workspace.ownership.transfer'
@@ -689,7 +718,9 @@ export function applyControlCoreSharing(
         inviterUserId: actorId,
         authorization: authorization(input.workspaceId),
         workspaceId: input.workspaceId,
-        inviteeEmail: input.request.inviteeEmail,
+        ...(input.request.inviteeUserId
+          ? { inviteeUserId: input.request.inviteeUserId }
+          : { inviteeEmail: input.request.inviteeEmail! }),
         workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
       });
       if (created.kind !== 'created') return domainFailure(created);

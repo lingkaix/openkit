@@ -13,7 +13,7 @@ import {
   ProtocolError as ServerProtocolError,
 } from '@modelcontextprotocol/server';
 import { type ResolvedWorkspaceMcpServer, resolveWorkspaceMcpServer } from '@openkit/config-schema';
-import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
+import { type ActorRef, type AuditEvent, responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { StartedCapabilityCall } from '../capability/usage-ledger.js';
@@ -167,8 +167,9 @@ export interface WorkerMcpGatewayServerInput {
 
 /** Trusted administrator preview attribution, supplied only by its admitted native owner. */
 export interface McpPreviewAuditContext {
-  /** Actual admitted human actor; never a fabricated Worker. */
+  /** Actual admitted administrator principal; never a fabricated Worker. */
   readonly actor: ActorRef;
+  readonly authentication?: NonNullable<AuditEvent['authentication']>;
   /** Real affected Workspace, or null for Server-owned configuration. */
   readonly workspaceId: string | null;
   /** Current explicit preview invocation identity. */

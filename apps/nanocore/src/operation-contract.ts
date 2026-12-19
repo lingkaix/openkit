@@ -4,7 +4,7 @@ import type {
   OperationInput,
   OperationOutput,
 } from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
+import type { ActorRef, AuditEvent } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
 import { OperationError } from './operation-error.js';
@@ -77,6 +77,8 @@ export type AdmittedOperationContext = Exclude<
   { kind: 'bootstrap' }
 > & {
   readonly actorRef: ActorRef;
+  /** Verified request authentication for owner Audit, without credential material. */
+  readonly authentication?: AuditEvent['authentication'];
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */
   readonly recheckAdmission?: () => Promise<void>;
   readonly scope: AdmittedOperationScope;

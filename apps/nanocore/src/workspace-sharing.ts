@@ -58,14 +58,12 @@ interface WorkspaceMutationInput {
 }
 
 /** Input for creating one registered-user invitation. */
-export interface CreateWorkspaceInvitationInput extends WorkspaceMutationInput {
+export type CreateWorkspaceInvitationInput = WorkspaceMutationInput & {
   /** Fresh common-authorizer result consumed in this synchronous command transaction. */
   authorization: PolicyDecision;
   /** Exact active member creating the invitation. */
   inviterUserId: string;
-  /** Exact email lookup input; it is never stored as invitation authority. */
-  inviteeEmail: string;
-}
+} & ({ inviteeEmail: string } | { inviteeUserId: string });
 
 /** Input for one invitee-owned invitation transition. */
 export interface InviteeInvitationTransitionInput extends WorkspaceMutationInput {
@@ -350,14 +348,17 @@ export function createWorkspaceInvitation(
   if (generation === null) {
     return WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  const normalizedEmail = input.inviteeEmail.trim().toLowerCase();
-  const candidates = input.coreDb.sqlite
-    .prepare("SELECT id FROM users WHERE lower(trim(email)) = ? AND status = 'active'")
-    .all(normalizedEmail) as Array<{ id: string }>;
-  if (candidates.length !== 1) {
-    return { kind: 'invitee_unavailable' };
+  let inviteeUserId: string | undefined;
+  if ('inviteeUserId' in input) {
+    if (isCanonicalUserActive(input.coreDb, input.inviteeUserId))
+      inviteeUserId = input.inviteeUserId;
+  } else {
+    const normalizedEmail = input.inviteeEmail.trim().toLowerCase();
+    const candidates = input.coreDb.sqlite
+      .prepare("SELECT id FROM users WHERE lower(trim(email)) = ? AND status = 'active'")
+      .all(normalizedEmail) as Array<{ id: string }>;
+    if (candidates.length === 1) inviteeUserId = candidates[0]?.id;
   }
-  const inviteeUserId = candidates[0]?.id;
   if (!inviteeUserId) {
     return { kind: 'invitee_unavailable' };
   }

@@ -5,6 +5,7 @@ import {
   DeclineWorkspaceInvitationRequestSchema,
   DisableUserRequestSchema,
   LeaveWorkspaceRequestSchema,
+  OpenKitAccessTokenScopeSchema,
   RecoverWorkspaceAccessRequestSchema,
   RemoveWorkspaceMemberRequestSchema,
   RetireQuarantinedWorkspaceRequestSchema,
@@ -24,7 +25,7 @@ const actor = z
     kind: z.enum(['local', 'session', 'token']),
     sessionId: z.string().optional(),
     tokenId: z.string().optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
     tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
     adminTokenId: z.string().optional(),
   })

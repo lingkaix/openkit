@@ -1,3 +1,4 @@
+import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import { z } from 'zod';
 import type { Actor } from './identity.js';
 import type {
@@ -33,7 +34,7 @@ const actor = z
     userId: z.string(),
     tokenId: z.string().optional(),
     adminTokenId: z.string().optional(),
-    tokenScope: z.enum(['server-admin', 'workspace', 'workspace-readonly']).optional(),
+    tokenScope: OpenKitAccessTokenScopeSchema.optional(),
   })
   .strict();
 const clock = z.date().optional();
