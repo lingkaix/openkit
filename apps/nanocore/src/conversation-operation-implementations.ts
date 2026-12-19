@@ -136,6 +136,7 @@ export function createTaskConversationOperationImplementations(
           {
             store,
             turnExecutor: dependencies.turnExecutor,
+            isCurrentTarget: dependencies.conversationService?.isCurrentSteerTarget,
             inflightCommands: dependencies.inflightCommands!,
           },
           input,

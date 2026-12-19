@@ -171,7 +171,7 @@ import {
 } from './runtime/product-turn-start.js';
 import { readScheduledAdmissionText } from './runtime/scheduler-dispatch-input.js';
 import { waitForTerminalWorkerTask } from './runtime/task-turn-wait.js';
-import type { TurnCommandRuntimeContext } from './runtime/types.js';
+import type { TaskSteerAvailability, TurnCommandRuntimeContext } from './runtime/types.js';
 import {
   createWorkerCheckpointEvidenceDiagnostics,
   getWorkerCheckpoint,
@@ -3129,6 +3129,30 @@ export function createConversationService({
     };
   }
 
+  /** Only a running Task on the addressed Thread can be qualified for live input. */
+  function currentTask(
+    store: FsStore,
+    workspaceId: string,
+    threadId: string,
+    resident: ReturnType<typeof readResidentWorker>
+  ) {
+    const turn = store.readThreadTimelineSnapshot(
+      workspaceId,
+      threadId,
+      (cut) => cut.activeTurn()?.record
+    );
+    if (
+      turn?.status !== 'running' ||
+      typeof turn.id !== 'string' ||
+      typeof turn.agentId !== 'string' ||
+      turn.agentId === 'goal-coordinator' ||
+      (resident && (resident.occupiedTurnId !== turn.id || resident.agentId !== turn.agentId)) ||
+      !runtimeConfig().agentManifests.some((entry) => entry.id === turn.agentId)
+    )
+      return null;
+    return { threadId, turnId: turn.id, agentId: turn.agentId };
+  }
+
   /** Builds the single target projection shared by catalog reads and command acceptance. */
   function conversationTargetCatalog(
     store: FsStore,
@@ -3136,9 +3160,7 @@ export function createConversationService({
     requestedThreadId: string | null,
     userId: string,
     resident: ReturnType<typeof readResidentWorker>,
-    readSteer?: (
-      target: import('./runtime/types.js').TaskSteerRunTarget
-    ) => import('./runtime/types.js').TaskSteerAvailability
+    observed?: { turnId: string; steer: TaskSteerAvailability }
   ): z.infer<typeof ConversationTargetCatalogSchema> {
     const snapshot = runtimeConfig();
     const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
@@ -3245,16 +3267,13 @@ export function createConversationService({
     }
 
     const activeTask = requestedThreadId
-      ? store.readThreadTimelineSnapshot(
-          workspaceId,
-          requestedThreadId,
-          (cut) => cut.activeTurn()?.record
-        )
-      : undefined;
-
-    for (const session of resident ? [resident] : []) {
-      const manifest = snapshot.agentManifests.find((entry) => entry.id === session.agentId);
-      if (!manifest) continue;
+      ? currentTask(store, workspaceId, requestedThreadId, resident)
+      : null;
+    // A live executor can own this Task without offering a reusable resident session.
+    const live = activeTask && activeTask.turnId === observed?.turnId ? observed.steer : null;
+    const worker = resident ?? (live?.availability === 'available' ? activeTask : null);
+    const manifest = worker && snapshot.agentManifests.find((entry) => entry.id === worker.agentId);
+    if (worker && manifest) {
       const setup = resolveAgentSetup(manifest, {
         ...setupProviderSupply,
         gatewayConfig: snapshot.gatewayConfig,
@@ -3263,19 +3282,19 @@ export function createConversationService({
         ...(workspaceConfig ? { workspaceConfig } : {}),
         ...(userConfig ? { userConfig } : {}),
       }).setup;
-      const busy = !!session.occupiedTurnId;
-      const ready = !busy && session.state === 'claimed' && session.releasedAt && setup;
-      const activeTurnId =
-        activeTask?.id === session.occupiedTurnId ? session.occupiedTurnId : null;
+      const busy = !resident || !!resident.occupiedTurnId;
+      const ready =
+        resident && !busy && resident.state === 'claimed' && resident.releasedAt && setup;
+      const activeTurnId = activeTask?.turnId ?? null;
       const steer =
-        activeTurnId && session.threadId && readSteer
-          ? readSteer({ workspaceId, threadId: session.threadId, turnId: activeTurnId })
+        activeTurnId && live
+          ? live
           : {
               availability: 'unavailable' as const,
               reason: activeTurnId ? 'steer_capability_unavailable' : 'steer_no_running_task',
             };
       targets.push({
-        targetRef: `running-worker:${encodeURIComponent(session.threadId)}:${encodeURIComponent(session.agentId)}`,
+        targetRef: `running-worker:${encodeURIComponent(worker.threadId)}:${encodeURIComponent(worker.agentId)}`,
         kind: 'running-worker',
         activeTurnId,
         steerAvailability: steer.availability,
@@ -3284,7 +3303,7 @@ export function createConversationService({
         description: 'Continue work in this conversation.',
         availability: busy ? 'busy' : ready ? 'available' : 'unavailable',
         unavailableReason: busy ? 'Worker is busy.' : ready ? null : 'Worker is not ready.',
-        threadId: session.threadId,
+        threadId: worker.threadId,
         profileId: setup?.profileId ?? manifest.defaultProfileId ?? null,
         logicalModels: setup?.logicalModels.allowed.map(conversationModelChoice) ?? [],
         defaultLogicalModelId: setup?.logicalModels.preferredLogicalModelId ?? null,
@@ -3367,6 +3386,29 @@ export function createConversationService({
     });
   }
 
+  function readResident(input: { workspaceId: string; threadId?: string | undefined }) {
+    return input.threadId && coreDb
+      ? getControlStoreWorkerClient().readNanoHostSnapshot(
+          coreDb.dataRoot,
+          'nanohost.resident-worker',
+          [{ workspaceId: input.workspaceId, threadId: input.threadId }]
+        )
+      : null;
+  }
+
+  /** Recheck membership at input admission. The executor still proves its own live binding. */
+  async function isCurrentSteerTarget(
+    store: FsStore,
+    target: import('./runtime/types.js').TaskSteerRunTarget
+  ) {
+    const resident = await readResident(target);
+    return (
+      resident?.state === 'ready' &&
+      currentTask(store, target.workspaceId, target.threadId, resident.value)?.turnId ===
+        target.turnId
+    );
+  }
+
   /** Reads the context-sensitive catalog after native Workspace and optional Thread admission. */
   async function targets(
     store: FsStore,
@@ -3374,29 +3416,22 @@ export function createConversationService({
     actor: Actor,
     readSteer?: (
       target: import('./runtime/types.js').TaskSteerRunTarget
-    ) =>
-      | import('./runtime/types.js').TaskSteerAvailability
-      | Promise<import('./runtime/types.js').TaskSteerAvailability>
+    ) => TaskSteerAvailability | Promise<TaskSteerAvailability>
   ) {
-    const readResident = () =>
-      input.threadId && coreDb
-        ? getControlStoreWorkerClient().readNanoHostSnapshot(
-            coreDb.dataRoot,
-            'nanohost.resident-worker',
-            [{ workspaceId: input.workspaceId, threadId: input.threadId }]
-          )
+    const initial = await readResident(input);
+    const task =
+      initial?.state === 'ready' && input.threadId
+        ? currentTask(store, input.workspaceId, input.threadId, initial.value)
         : null;
-    const initial = await readResident();
-    const active = initial?.state === 'ready' ? initial.value : null;
     const observed =
-      active?.occupiedTurnId && active.threadId && readSteer
+      task && readSteer
         ? await readSteer({
             workspaceId: input.workspaceId,
-            threadId: active.threadId,
-            turnId: active.occupiedTurnId,
+            threadId: task.threadId,
+            turnId: task.turnId,
           })
         : null;
-    const resident = observed ? await readResident() : initial;
+    const resident = observed ? await readResident(input) : initial;
     store.getWorkspace(input.workspaceId);
     return conversationTargetCatalog(
       store,
@@ -3404,11 +3439,8 @@ export function createConversationService({
       input.threadId ?? null,
       actor.userId,
       resident?.state === 'ready' ? resident.value : null,
-      observed && resident?.state === 'ready' && isDeepStrictEqual(active, resident.value)
-        ? (target) =>
-            target.turnId === active?.occupiedTurnId
-              ? observed
-              : { availability: 'unavailable', reason: 'steer_target_stale' }
+      task && observed && resident?.state === 'ready' && isDeepStrictEqual(initial, resident)
+        ? { turnId: task.turnId, steer: observed }
         : undefined
     );
   }
@@ -5329,6 +5361,7 @@ export function createConversationService({
 
   return {
     targets,
+    isCurrentSteerTarget,
     submit,
     async interrupt(store: FsStore, turnId: string, context?: TurnCommandRuntimeContext) {
       if (await interruptKnowledgeManagerTurn(store, turnId, context)) return true;

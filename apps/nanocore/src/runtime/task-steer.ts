@@ -25,7 +25,7 @@ import {
 } from './idempotent-command.js';
 import { readWorkspaceInputItem } from './scheduler-dispatch-input.js';
 import { taskSteerCausation, taskSteerRefusal } from './task-steer-receipt.js';
-import type { TurnExecutor } from './types.js';
+import type { TaskSteerRunTarget, TurnExecutor } from './types.js';
 
 /** Names one submitted instruction independently of its text and addressed Turn, so changed replay conflicts. */
 export function taskSteerInputItemId(
@@ -46,6 +46,9 @@ export async function steerTask(
   dependencies: {
     readonly store: FsStore;
     readonly turnExecutor: TurnExecutor | undefined;
+    readonly isCurrentTarget?:
+      | ((store: FsStore, target: TaskSteerRunTarget) => Promise<boolean>)
+      | undefined;
     readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
   },
   input: SteerTaskRequest,
@@ -261,6 +264,14 @@ export async function steerTask(
             recheck,
             complete,
             admit: async (source) => {
+              if (
+                dependencies.isCurrentTarget &&
+                !(await dependencies.isCurrentTarget(store, target))
+              )
+                throw failure(
+                  'steer_target_stale',
+                  'The addressed Turn is no longer a current Task target.'
+                );
               await recheck();
               const timestamp = new Date().toISOString();
               const item = ItemSchema.parse({

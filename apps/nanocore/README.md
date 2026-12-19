@@ -871,7 +871,7 @@ Prerelease upgrade: The existing vault.bootstrap-codex-auth operation now acquir
 
 `conversation.targets` separately projects nullable `activeTurnId`, `steerAvailability` (`available`, `busy`, `unsupported`, `unavailable`) and its safe `steerUnavailableReason`. Ordinary busy availability is not steer support. Existing Worker rows match the exact admitted active Turn and Session; the live backend reads its adopted qualified adapter pin, current attempt/binding and existing slot. No operation is prepared, reserved or queued by a read; unavailable/oversized slot evidence disables steer. Non-Task entries cannot offer steer and the Coordinator is unsupported. Current `turn.run` permission is checked independently; dispatch repeats its original admission.
 
-The real simulator accepts same-run input only while its own existing execution owner is active and the exact Turn/Session remains current. Its public callbacks publish the ordinary input and completed Accepted receipt; replay and stale refusals retain their original owners. Simulator execution does not manufacture a native Worker busy state or claim that a model read or obeyed the note.
+The simulator has no resident process. While it owns the current Task Turn and its exact launch, `conversation.targets` shows the Worker as busy for ordinary submission and available for live input. Before admitting fresh input, `task.steer` rechecks the current target and the executor verifies its binding. A stale target returns `409 steer_target_stale`. Completed requests replay their retained receipts even after the Turn ends.
 
 ## Main-loop observations
 

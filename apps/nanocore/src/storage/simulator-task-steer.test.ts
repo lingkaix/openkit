@@ -7,6 +7,7 @@ import {
   StartTaskModeResponseSchema,
   SteerTaskResponseSchema,
 } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import * as productTurnStart from '../runtime/product-turn-start.js';
@@ -171,7 +172,15 @@ describe('Real simulator Task live steer through the public operation', () => {
     );
     expect(targets.status).toBe(200);
     const catalog = ConversationTargetCatalogSchema.parse(await targets.json());
-    expect(catalog.targets.some((target) => target.kind === 'running-worker')).toBe(false);
+    expect(catalog.targets.filter((target) => target.kind === 'running-worker')).toMatchObject([
+      {
+        threadId: f.thread.id,
+        activeTurnId: f.turn.id,
+        availability: 'busy',
+        steerAvailability: 'available',
+        steerUnavailableReason: null,
+      },
+    ]);
     const after = f.store.getTurnById(f.turn.id);
     // Task Live steer: preserve all admission-time metadata, not only the displayed input.
     expect({ ...after, items: before.items }).toEqual(before);
@@ -266,5 +275,64 @@ describe('Real simulator Task live steer through the public operation', () => {
     expect(f.store.getCommandRequest('task.steer', f.input.requestId, f.scope)).toBeNull();
     missing.mockRestore();
     await f.finish();
+  }, 30_000);
+
+  it('refuses a live execution when its Worker is missing from the current targets', async () => {
+    const f = await fixture();
+    const other = createTestAgentSetup({ agentId: 'other-worker' }).manifest;
+    const app = createAppWithWorkspaceAuthority({
+      store: f.store,
+      turnExecutor: f.executor,
+      agentManifests: [other],
+      openKitConfig: { defaults: { defaultAgentId: other.id } },
+    });
+    const before = f.store.getTurnById(f.turn.id);
+    const targets = await app.request(
+      ...operationRequest('conversation.targets', {
+        workspaceId: f.input.workspaceId,
+        threadId: f.thread.id,
+      })
+    );
+    expect(targets.status).toBe(200);
+    const catalog = ConversationTargetCatalogSchema.parse(await targets.json());
+    expect(catalog.targets.some((target) => target.kind === 'running-worker')).toBe(false);
+    const response = await f.steer(f.input, app);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'steer_target_stale' });
+    expect(f.store.getTurnById(f.turn.id)).toEqual(before);
+    expect(f.store.getCommandRequest('task.steer', f.input.requestId, f.scope)).toBeNull();
+    await f.finish();
+  }, 30_000);
+
+  it('refuses a running Turn whose current launch differs from the simulator execution', async () => {
+    const f = await fixture();
+    const before = f.store.getTurnById(f.turn.id);
+    const lookup = f.store.getTurnLineage.bind(f.store);
+    const otherLaunch = allocateEntityId('launch');
+    const changed = vi.spyOn(f.store, 'getTurnLineage').mockImplementation((turn) => {
+      const lineage = lookup(turn);
+      return typeof turn !== 'string' && turn.id === f.turn.id && lineage
+        ? { ...lineage, launchId: otherLaunch }
+        : lineage;
+    });
+    try {
+      const targets = await f.app.request(
+        ...operationRequest('conversation.targets', {
+          workspaceId: f.input.workspaceId,
+          threadId: f.thread.id,
+        })
+      );
+      expect(targets.status).toBe(200);
+      const catalog = ConversationTargetCatalogSchema.parse(await targets.json());
+      expect(catalog.targets.some((target) => target.kind === 'running-worker')).toBe(false);
+      const response = await f.steer();
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: 'steer_target_stale' });
+      expect(f.store.getTurnById(f.turn.id)).toEqual(before);
+      expect(f.store.getCommandRequest('task.steer', f.input.requestId, f.scope)).toBeNull();
+    } finally {
+      changed.mockRestore();
+      await f.finish();
+    }
   }, 30_000);
 });

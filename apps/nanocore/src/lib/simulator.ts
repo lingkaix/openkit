@@ -407,7 +407,18 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       const turn = store.getTurnMetadata(target.workspaceId, target.threadId, target.turnId);
       if (turn.agentId === 'goal-coordinator')
         return { availability: 'unsupported', reason: 'steer_unsupported' };
-      if (!this.activeTurnExecutions.has(target.turnId) || turn.status !== 'running')
+      const launchId = this.activeTurnExecutions.get(target.turnId);
+      if (
+        !launchId ||
+        turn.status !== 'running' ||
+        !turn.agentId ||
+        store.getTurnLineage(turn)?.launchId !== launchId ||
+        store.readThreadTimelineSnapshot(
+          target.workspaceId,
+          target.threadId,
+          (cut) => cut.activeTurn()?.record.id
+        ) !== target.turnId
+      )
         return { availability: 'unavailable', reason: 'steer_target_stale' };
       return { availability: 'available', reason: null };
     } catch {
