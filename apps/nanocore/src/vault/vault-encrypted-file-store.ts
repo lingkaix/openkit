@@ -260,13 +260,22 @@ export function initializeOrVerifyEncryptedFileVaultStore(input: {
     return canonicalStoreDir;
   }
 
-  const header = readEncryptedFileVaultStoreHeader(path);
+  verifyEncryptedFileVaultKey(canonicalStoreDir, input.masterKey);
+  // Authentication alone does not commit a header left visible by a failed rename acknowledgement.
+  syncEncryptedFileVaultDirectory(canonicalStoreDir);
+  return canonicalStoreDir;
+}
 
+/** Authenticate an existing store without creating it or changing its lock state. */
+export function verifyEncryptedFileVaultKey(storeDir: string, masterKey: Uint8Array): void {
+  const header = readEncryptedFileVaultStoreHeader(
+    headerPath(assertEncryptedFileVaultDirectory(storeDir))
+  );
   try {
     const verification = decryptAesGcm({
       associatedData: headerAssociatedDataBuffer(header.createdAt),
       ciphertext: '',
-      key: input.masterKey,
+      key: masterKey,
       nonce: header.masterKeyVerification.nonce,
       tag: header.masterKeyVerification.tag,
     });
@@ -277,10 +286,6 @@ export function initializeOrVerifyEncryptedFileVaultStore(input: {
       cause,
     });
   }
-
-  // Authentication alone does not commit a header left visible by a failed rename acknowledgement.
-  syncEncryptedFileVaultDirectory(canonicalStoreDir);
-  return canonicalStoreDir;
 }
 
 /**

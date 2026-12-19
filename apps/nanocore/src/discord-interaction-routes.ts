@@ -32,8 +32,11 @@ export function registerDiscordInteractionRoutes(input: {
     }),
     async (c) => {
       c.header('Cache-Control', 'no-store');
-      const discord = input.services()?.discord;
-      if (!input.config || !discord)
+      const config = input.config;
+      const services = input.services();
+      const discord = services?.discord;
+      const recoverAttention = services?.recoverAttention;
+      if (!config || !discord)
         return c.json(
           apiErrorPayload({
             code: 'channel_unavailable',
@@ -48,15 +51,15 @@ export function registerDiscordInteractionRoutes(input: {
           body,
           signature: c.req.header('x-signature-ed25519') ?? '',
           timestamp: c.req.header('x-signature-timestamp') ?? '',
-          applicationId: input.config.applicationId,
-          publicKey: input.config.publicKey,
+          applicationId: config.applicationId,
+          publicKey: config.publicKey,
         });
         if (input.exposureAvailable && !input.exposureAvailable())
           throw new OperationError('route_group_unavailable', 'Resource is unavailable.', 403);
         const work = discord.handleVerified(verified).then((reply) => {
           queueMicrotask(async () => {
             try {
-              await input.services()?.recoverAttention();
+              await recoverAttention?.();
             } catch {
               /* A transport binding never decides a Core request. */
             }

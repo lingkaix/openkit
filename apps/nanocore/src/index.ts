@@ -894,6 +894,7 @@ const runtimeConfigManager = createRuntimeConfigManager({
   checkListenerTlsChange,
   dataRoot,
   initialSnapshot: runtimeConfigSnapshot,
+  verifyVaultKeyFile: (path) => activeVaultUnlockState.verifyKeyFile(dataRoot, path),
   readNanoHostResidentTurnLimit: () =>
     bootNanoHostIdentity &&
     nanohostTransportSessionAuthority.authoritativeGeneration(bootNanoHostIdentity) !== null

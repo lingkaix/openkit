@@ -48,6 +48,7 @@ import {
 import { asApiError, asOperationError } from './api-errors.js';
 import {
   type AppUpdateHostTransport,
+  createAppUpdateReceiptTransport,
   createSshAppUpdateHostTransport,
 } from './app-update/host-transport.js';
 import { registerArtifactFileRoutes } from './artifact-file-routes.js';
@@ -629,8 +630,8 @@ export interface CreateAppOptions {
   /**
    * Optional App-update host transport.
    *
-   * Tests inject an in-process transport. When omitted, boot-time `appUpdate` config
-   * creates the SSH transport; absence of that config disables the capability.
+   * Tests inject an in-process transport. Otherwise each new preparation uses
+   * the current target and its receipt keeps that transport.
    */
   appUpdateHostTransport?: AppUpdateHostTransport | null;
   /** The single acknowledged Native selection shared by boot, App and private transport. */
@@ -1314,6 +1315,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     createRuntimeConfigManager({
       dataRoot,
       captureCoverage: sharedStore,
+      ...(dataRoot && vaultUnlockState
+        ? { verifyVaultKeyFile: (path: string) => vaultUnlockState.verifyKeyFile(dataRoot, path) }
+        : {}),
       ...setupProviderSupply,
       ...(!dataRoot || hasInlineRuntimeConfigInput
         ? {
@@ -2857,7 +2861,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   };
   registerDiscordInteractionRoutes({
     app,
-    config: startupOpenKitConfig.channels?.discord,
+    get config() {
+      return runtimeConfig().openKitConfig.channels?.discord;
+    },
     services: () => channelServices,
     exposureAvailable: () => operationExposureAvailable('POST /api/channels/discord/interactions'),
   });
@@ -2958,9 +2964,10 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const appUpdateTransport =
     options.appUpdateHostTransport !== undefined
       ? options.appUpdateHostTransport
-      : startupOpenKitConfig.appUpdate
-        ? createSshAppUpdateHostTransport(startupOpenKitConfig.appUpdate, dataRoot)
-        : null;
+      : createAppUpdateReceiptTransport(
+          () => runtimeConfig().openKitConfig.appUpdate,
+          (config) => createSshAppUpdateHostTransport(config, dataRoot)
+        );
   const appUpdateServices = {
     ...(options.coreDb ? { coreDb: options.coreDb } : {}),
     transport: appUpdateTransport,
@@ -3528,24 +3535,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   };
 
   if (options.coreDb) {
-    const discordConfig = startupOpenKitConfig.channels?.discord;
-    const botTokenRef = discordConfig?.botTokenRef;
-    const transport =
-      options.discordAttentionTransport ??
-      (botTokenRef && publicBaseUrl
-        ? createDiscordRestTransport({
-            publicBaseUrl,
-            resolveBotToken: async () => resolveEnvSecretRef(botTokenRef),
-          })
-        : undefined);
     const channelInputs: Parameters<typeof createCommunicationChannelServices>[0] = {
       coreDb: options.coreDb,
       store: sharedStore,
       mode,
       openWorkspace: repositoryWorkspaceDb,
-      ...(publicBaseUrl ? { publicBaseUrl } : {}),
-      ...(discordConfig ? { discordConfig } : {}),
-      ...(transport ? { transport } : {}),
       invokePending: (id, value, actor) =>
         createOperationInvocation({
           coreDb: options.coreDb,
@@ -3559,25 +3553,64 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     };
     if (communicationStorage?.binding.state === 'ready') {
       const binding = communicationStorage.binding.value;
-      const selected = createCommunicationChannelServices({
-        ...channelInputs,
-        discordOwners: binding.owners,
-      });
+      const selectChannels = (config: OpenKitConfig) => {
+        const discordConfig = config.channels?.discord;
+        const publicBaseUrl = config.server?.publicBaseUrl;
+        const botTokenRef = discordConfig?.botTokenRef;
+        const transport =
+          options.discordAttentionTransport ??
+          (botTokenRef && publicBaseUrl
+            ? createDiscordRestTransport({
+                publicBaseUrl,
+                resolveBotToken: async () => resolveEnvSecretRef(botTokenRef),
+              })
+            : undefined);
+        return createCommunicationChannelServices({
+          ...channelInputs,
+          ...(publicBaseUrl ? { publicBaseUrl } : {}),
+          ...(discordConfig ? { discordConfig } : {}),
+          ...(transport ? { transport } : {}),
+          discordOwners: binding.owners,
+        });
+      };
+      let installed = runtimeConfig().openKitConfig;
+      const selected = selectChannels(installed);
       if (selected.state === 'ready') {
         const owned = selected.value;
+        let active = owned;
+        const currentChannels = () => {
+          const next = runtimeConfig().openKitConfig;
+          if (
+            next.channels !== installed.channels ||
+            next.server?.publicBaseUrl !== installed.server?.publicBaseUrl
+          ) {
+            active = requireChannelStorage(selectChannels(next));
+            installed = next;
+          }
+          return active;
+        };
         const run = async <Value>(effect: () => Promise<Value>): Promise<Value> =>
           requireChannelStorage(await binding.withProducer(effect));
-        const discord = owned.discord;
         channelServices = {
           ...owned,
-          discord: discord
-            ? {
-                beginPairing: (actor) => run(() => discord.beginPairing(actor)),
-                // The signed route races a response deadline after this producer starts.
-                handleVerified: (interaction) => run(() => discord.handleVerified(interaction)),
-              }
-            : null,
-          recoverAttention: () => run(owned.recoverAttention),
+          get discord(): ChannelServices['discord'] {
+            const discord = currentChannels().discord;
+            return discord
+              ? {
+                  beginPairing: (actor) => run(() => discord.beginPairing(actor)),
+                  handleVerified: (interaction) => run(() => discord.handleVerified(interaction)),
+                }
+              : null;
+          },
+          get recoverAttention() {
+            const { recoverAttention } = currentChannels();
+            return () => run(recoverAttention);
+          },
+          get sendingAvailable() {
+            return currentChannels().sendingAvailable;
+          },
+          send: (...args) => currentChannels().send(...args),
+          attentionRaised: (record) => currentChannels().attentionRaised(record),
         };
         communicationCredentialBinding = {
           ...communicationCredentialBinding,

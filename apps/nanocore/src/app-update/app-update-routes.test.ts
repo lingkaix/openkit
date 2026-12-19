@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AppUpdateStatusResponse } from '@openkit/app-api-schemas';
@@ -8,13 +8,19 @@ import { listServerAuditEvents } from '../audit-events.js';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { BetterAuthServer } from '../auth/middleware.js';
 import { PUBLIC_OPERATION_ACCESS } from '../auth/operation-access.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { initializeTestCore } from '../test-support/store.js';
 import type { AppUpdateHostCommand } from './host-request.js';
-import type { AppUpdateHostResult, AppUpdateHostTransport } from './host-transport.js';
+import {
+  type AppUpdateHostResult,
+  type AppUpdateHostTransport,
+  createAppUpdateReceiptTransport,
+} from './host-transport.js';
 
 const COMMIT = 'a'.repeat(40);
 const DIGEST = `sha256:${'b'.repeat(64)}`;
@@ -126,6 +132,75 @@ function createMemoryTransport(
 }
 
 describe('app-update routes', () => {
+  it('keeps a receipt on the host admitted before reload even when handoff is uncertain', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-update-reload-'));
+    const dataRoot = join(root, 'data');
+    try {
+      mkdirSync(dataRoot);
+      initializeTestCore(dataRoot);
+      mkdirSync(join(dataRoot, 'config'), { recursive: true });
+      const identityFile = join(root, 'identity');
+      const knownHostsFile = join(root, 'hosts');
+      for (const path of [identityFile, knownHostsFile])
+        writeFileSync(path, 'fixture', { mode: 0o600 });
+      const write = (host: string, identity = identityFile) =>
+        writeFileSync(
+          join(dataRoot, 'config', 'server.jsonc'),
+          JSON.stringify({
+            schemaVersion: 1,
+            appUpdate: { host, port: 22, user: 'update', identityFile: identity, knownHostsFile },
+          })
+        );
+      write('first');
+      const manager = createRuntimeConfigManager({ dataRoot });
+      const pending = Promise.withResolvers<void>();
+      const hosts: string[] = [];
+      const transport = createAppUpdateReceiptTransport(
+        () => manager.current().openKitConfig.appUpdate,
+        ({ host }) => {
+          const helper = createMemoryTransport();
+          return {
+            async invoke(command) {
+              hosts.push(host);
+              if (host === 'first' && command.op === 'prepare') await pending.promise;
+              if (command.op === 'start')
+                return {
+                  ok: false,
+                  code: 'app_update_recovery_required',
+                  message: 'Unknown outcome.',
+                };
+              return helper.invoke(command);
+            },
+          };
+        }
+      );
+      const prepare = { ...PREPARE_BODY, op: 'prepare' as const };
+      const admitted = transport.invoke(prepare);
+      write('second', join(root, 'absent'));
+      expect((await manager.reload({ mode: 'safe' })).status).toBe('failed');
+      expect(manager.current().openKitConfig.appUpdate?.host).toBe('first');
+      write('second');
+      const switched = await manager.reload({ mode: 'strict' });
+      expect(switched.status).toBe('applied');
+      expect(switched.plan.applied).toContainEqual(expect.objectContaining({ path: 'appUpdate' }));
+      expect((await transport.invoke(prepare)).ok).toBe(true);
+      pending.resolve();
+      const old = await admitted;
+      if (!old.ok) throw new Error('missing receipt');
+      const requestId = old.status.requestId;
+      expect(
+        await transport.invoke({ op: 'start', requestId, maintenanceConsent: true })
+      ).toMatchObject({ ok: false, code: 'app_update_recovery_required' });
+      expect(await transport.invoke({ op: 'status', requestId })).toMatchObject({
+        ok: true,
+        status: { requestId },
+      });
+      expect(hosts).toEqual(['first', 'second', 'first', 'first']);
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+
   it('disables prepare when deployment configuration is absent', async () => {
     const app = createApp();
     const response = await app.request(

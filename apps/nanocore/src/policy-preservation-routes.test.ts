@@ -1,9 +1,10 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
+import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { openCommunicationFixture } from './storage/communication-worker.test-support.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { createApp } from './test-support/app.js';
@@ -14,6 +15,81 @@ const cleanup: (() => void)[] = [];
 afterEach(async () => {
   await shutdownControlStoreWorkerClient();
   for (const close of cleanup.splice(0)) close();
+});
+
+it('admits only the current Discord signer and application after configuration publication', async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-discord-reload-'));
+  const coreDb = createTestCoreDb(dataRoot);
+  cleanup.push(() => {
+    closeTestCoreDb(coreDb);
+    rmSync(dataRoot, { recursive: true, force: true });
+  });
+  ensureLocalUser(coreDb);
+  const store = createTestStore({ dataRoot });
+  const communication = await openCommunicationFixture(coreDb, 'server');
+  mkdirSync(join(dataRoot, 'config'), { recursive: true });
+  const identity = (applicationId: string) => {
+    const keys = generateKeyPairSync('ed25519');
+    const publicKey = keys.publicKey
+      .export({ type: 'spki', format: 'der' })
+      .subarray(-32)
+      .toString('hex');
+    const body = JSON.stringify({
+      id: '223456789012345678',
+      application_id: applicationId,
+      type: 1,
+      version: 1,
+    });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    return {
+      publish: () =>
+        writeFileSync(
+          join(dataRoot, 'config', 'server.jsonc'),
+          JSON.stringify({
+            schemaVersion: 1,
+            mode: 'server',
+            server: { publicBaseUrl: 'https://openkit.invalid' },
+            channels: { discord: { applicationId, publicKey } },
+          })
+        ),
+      request: {
+        method: 'POST',
+        body,
+        headers: {
+          'content-type': 'application/json',
+          'x-signature-timestamp': timestamp,
+          'x-signature-ed25519': sign(
+            null,
+            Buffer.from(timestamp + body),
+            keys.privateKey
+          ).toString('hex'),
+        },
+      },
+    };
+  };
+  const old = identity('123456789012345678');
+  const next = identity('323456789012345678');
+  old.publish();
+  const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
+  const app = createApp({
+    coreDb,
+    dataRoot,
+    store,
+    mode: 'server',
+    runtimeConfigManager,
+    communicationStorage: { binding: { state: 'ready', value: communication } },
+  });
+  const send = ({ request }: typeof old) =>
+    app.request('/api/channels/discord/interactions', request);
+  expect((await send(old)).status).toBe(200);
+  next.publish();
+  expect(
+    (await runtimeConfigManager.reload({ mode: 'safe', dryRun: true })).plan.applied
+  ).toContainEqual(expect.objectContaining({ path: 'channels' }));
+  expect((await send(next)).status).not.toBe(200);
+  expect((await runtimeConfigManager.reload({ mode: 'strict' })).status).toBe('applied');
+  expect((await send(old)).status).not.toBe(200);
+  expect((await send(next)).status).toBe(200);
 });
 
 // E13 must include this signed ingress, without replacing its external signature with App bearer auth.

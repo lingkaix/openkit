@@ -40,6 +40,7 @@ import {
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type { AgentManifest } from '../agents/manifest.js';
+import { assertAppUpdateSecretPath } from '../app-update/host-transport.js';
 import { refuseScope } from '../bootstrap/readiness.js';
 import {
   loadWorkspaceResourceCatalog,
@@ -263,6 +264,8 @@ interface RuntimeConfigManagerOptions {
   dataRoot: string | null;
   /** The listener owner's bounded check for a new valid public certificate generation. */
   checkListenerTlsChange?: NativeTlsReloadCheck | undefined;
+  /** Authenticate a replacement unlock source without unlocking or initializing a store. */
+  verifyVaultKeyFile?: (path: string) => void;
   /** Optional initial snapshot for tests or already-loaded startup state. */
   initialSnapshot?: RuntimeConfigSnapshot;
   /** Reports the current resident's exact comparable aggregate bound, when available. */
@@ -370,8 +373,8 @@ export interface RuntimeConfigManager {
   status(): SetupDiagnosticsResponse['runtimeConfig'];
 }
 
-/** OpenKitConfig sibling fields whose process-bound identity takes effect only after restart. */
-const RESTART_REQUIRED_CONFIG_PATHS = [
+/** Service paths in the order reported by validation and reload. */
+const SERVICE_CONFIG_PATHS = [
   'mode',
   'auth',
   'server',
@@ -668,6 +671,26 @@ export function createRuntimeConfigManager(
   let publicationBinding: { db: CoreDb; publisherId: string } | undefined;
   let installation: Promise<void> | undefined;
 
+  /** Check the actual service inputs, not the temporary tree used for draft validation. */
+  function validateServiceChanges(previous: OpenKitConfig, next: OpenKitConfig) {
+    const path = next.vault?.encryptedFile?.keyFilePath;
+    if (options.verifyVaultKeyFile && path !== previous.vault?.encryptedFile?.keyFilePath) {
+      if (!path)
+        throw new Error('vault.encryptedFile.keyFilePath: a replacement source is required.');
+      options.verifyVaultKeyFile(path);
+    }
+    if (next.appUpdate && !equalSemantic(previous.appUpdate, next.appUpdate)) {
+      try {
+        assertAppUpdateSecretPath(next.appUpdate.identityFile, options.dataRoot);
+        assertAppUpdateSecretPath(next.appUpdate.knownHostsFile, options.dataRoot);
+      } catch (cause) {
+        throw new Error('appUpdate: SSH identity or known hosts file is unavailable.', { cause });
+      }
+    }
+    if (next.channels?.discord && !next.server?.publicBaseUrl?.startsWith('https://'))
+      throw new Error('channels.discord requires an active HTTPS App origin.');
+  }
+
   /** Uses the installed generation for restart-held fields before checking safe-mode compatibility. */
   function prepareReloadCandidate(dataRoot: string, mode: RuntimeConfigReloadRequest['mode']) {
     const previous = current;
@@ -682,10 +705,13 @@ export function createRuntimeConfigManager(
     }
 
     assertCatalogContextRemovalIsValid(previous, candidate);
-    if (mode === 'strict' || plan.requiresRestart.length === 0)
+    if (mode === 'strict' || plan.requiresRestart.length === 0) {
+      validateServiceChanges(previous.openKitConfig, candidate.openKitConfig);
       return { snapshot: candidate, plan };
+    }
 
     const snapshot = applySafeRuntimeConfigReload(previous, candidate, plan, options);
+    validateServiceChanges(previous.openKitConfig, snapshot.openKitConfig);
     const diagnostics = runtimeConfigPlanDiagnostics(snapshot);
     return {
       snapshot,
@@ -1037,6 +1063,7 @@ export function createRuntimeConfigManager(
           const ready = installSnapshot(
             snapshot,
             () => {
+              validateServiceChanges(previous.openKitConfig, snapshot.openKitConfig);
               if (
                 plan.applied.some(({ path }) => path === 'providers') &&
                 providerCredentialHandoverRequired(
@@ -1456,7 +1483,7 @@ export function diffRuntimeConfig(
   next: RuntimeConfigSnapshot,
   supply?: Pick<
     RuntimeConfigManagerOptions,
-    'providerCredentialConfigured' | 'subscriptionAccounts'
+    'providerCredentialConfigured' | 'subscriptionAccounts' | 'verifyVaultKeyFile'
   >
 ): RuntimeConfigReloadPlan {
   const applied: RuntimeConfigChange[] = [];
@@ -1606,10 +1633,21 @@ export function diffRuntimeConfig(
     );
   }
 
-  for (const path of RESTART_REQUIRED_CONFIG_PATHS) {
-    if (
-      !equalSemantic(readPath(previous.openKitConfig, path), readPath(next.openKitConfig, path))
-    ) {
+  for (const path of SERVICE_CONFIG_PATHS) {
+    if (equalSemantic(readPath(previous.openKitConfig, path), readPath(next.openKitConfig, path)))
+      continue;
+    if (path === 'appUpdate' || path === 'channels') {
+      applied.push(change(path, 'hot-swappable', 'applied', `${path} changed for later requests.`));
+    } else if (path === 'vault' && supply?.verifyVaultKeyFile) {
+      applied.push(
+        change(
+          'vault.encryptedFile.keyFilePath',
+          'hot-swappable',
+          'applied',
+          'Vault source changed for the next unlock.'
+        )
+      );
+    } else {
       requiresRestart.push(
         change(path, 'restart-required', 'requires-restart', `${path} requires restart.`)
       );

@@ -85,7 +85,7 @@ Each owner validates its file and journal. An unavailable service or extension b
 | `server.publicBaseUrl` | Exact public origin used by authentication; `BETTER_AUTH_URL` overrides it. |
 | `server.cors.origins` | Exact browser origins allowed to send credentialed requests. |
 | `auth.signup.enabled` | Email/password sign-up policy. |
-| `vault.encryptedFile.keyFilePath` | Absolute path to the exact 32-byte `0600` Vault key file. |
+| `vault.encryptedFile.keyFilePath` | Absolute path to the exact 32-byte `0600` Vault key file. To move it, keep the same key, validate the new path and reload. This does not unlock a locked Vault. |
 | `nanohost` | Optional private NanoHost HTTP/2 identity, bind, rendezvous, credential reference, and two file-backed rotation slots. |
 | `nanohost.deploymentId` | Optional assertion of `deploymentId` from `DATA_ROOT/server/layout.json`. Omit it to use the Data Root identity directly. Enrollment refuses a conflicting assertion before writing any enrollment state. |
 
@@ -471,7 +471,7 @@ Invalid composed configuration leaves the last-known-good runtime snapshot activ
 
 ## Configure Discord
 
-The optional `channels.discord` object in `config/server.jsonc` selects the first channel. Set `applicationId` to the Discord application identity and `publicKey` to its 64-character hexadecimal interaction verification key. Both are public identity values. The object rejects unknown authority fields. Configuration changes require a NanoCore restart; runtime reload reports that requirement and retains the active configuration.
+The optional `channels.discord` object in `config/server.jsonc` selects the first channel. Set `applicationId` to the Discord application identity and `publicKey` to its 64-character hexadecimal interaction verification key. Both are public identity values. The object rejects unknown authority fields. Validate the identity and bot reference together and run `runtime.reload` to apply them to new interactions and sends. Existing deliveries keep their admitted transport. Changing a launch environment value still requires relaunch.
 
 Set the Discord interaction endpoint to `/api/channels/discord/interactions` on the deployment's public HTTPS origin. The endpoint verifies the signature over the original body, application identity, and timestamp. Ordinary OpenKit bearer authentication does not replace Discord signature verification.
 

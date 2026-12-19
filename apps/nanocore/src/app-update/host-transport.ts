@@ -41,7 +41,7 @@ export interface AppUpdateHostChild {
 /**
  * Builds the fixed SSH argument vector for the configured App-update identity.
  *
- * @param config Boot-bound App-update SSH configuration.
+ * @param config Admitted App-update SSH configuration.
  * @returns Argument vector with no remote command or shell interpolation.
  */
 export function buildAppUpdateSshArgs(config: OpenKitAppUpdateConfig): string[] {
@@ -219,12 +219,49 @@ function classifyAppUpdateSecretPath(
 }
 
 /**
- * Creates the production SSH transport bound to one boot-time App-update identity.
+ * A request ID identifies a receipt at one host. Capture the target before prepare awaits
+ * SSH; a later start or status never follows a configuration edit to another host.
+ */
+export function createAppUpdateReceiptTransport(
+  current: () => OpenKitAppUpdateConfig | undefined,
+  connect: (config: OpenKitAppUpdateConfig) => AppUpdateHostTransport
+): AppUpdateHostTransport {
+  const boot = current();
+  const prepared = new Map<string, AppUpdateHostTransport>();
+  return {
+    async invoke(command) {
+      const config = command.op === 'prepare' ? current() : boot;
+      const owner = command.op === 'prepare' ? undefined : prepared.get(command.requestId);
+      const transport = owner ?? (config && connect(config));
+      if (!transport)
+        return {
+          ok: false,
+          code: 'app_update_unconfigured',
+          message: 'App update is not configured.',
+        };
+      const result = await transport.invoke(command);
+      if (command.op === 'prepare' && result.ok) {
+        const id = result.status.requestId;
+        if (prepared.has(id))
+          return {
+            ok: false,
+            code: 'app_update_recovery_required',
+            message: 'App-update receipt identity is already in use. Inspect the host.',
+          };
+        prepared.set(id, transport);
+      }
+      return result;
+    },
+  };
+}
+
+/**
+ * Creates the production SSH transport bound to one admitted App-update identity.
  *
  * Missing, linked, or in-tree identity files keep Core serving and classify helper
  * invokes as unavailable. They do not throw from app construction.
  *
- * @param config Boot-bound SSH configuration.
+ * @param config Admitted SSH configuration.
  * @param dataRoot NanoCore data root used to reject in-tree keys.
  * @returns Host transport.
  */

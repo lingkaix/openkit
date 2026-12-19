@@ -23,7 +23,7 @@ const HOST_ERROR_STATUS: Record<string, number> = {
   app_update_unavailable: 503,
 };
 
-/** Joins App-update definitions to the boot-bound restricted host transport and existing audit owner. */
+/** Joins App-update definitions to the receipt-bound host transport and existing audit owner. */
 export function createAppUpdateOperationImplementations(input: {
   readonly coreDb?: CoreDb;
   readonly transport: AppUpdateHostTransport | null;
@@ -34,7 +34,7 @@ export function createAppUpdateOperationImplementations(input: {
 }) {
   const { coreDb, transport } = input;
   /**
-   * Invokes the boot-bound helper or reports that the capability is absent.
+   * Invokes the admitted helper or reports that the capability is absent.
    *
    * @param command Closed helper command.
    * @returns Host observation.

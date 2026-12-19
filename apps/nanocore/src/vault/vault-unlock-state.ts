@@ -1,5 +1,7 @@
 import { createLockedVaultBackend, type VaultBackend, VaultBackendError } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
+import { verifyEncryptedFileVaultKey } from './vault-encrypted-file-store.js';
+import { loadEncryptedFileVaultKeyFile } from './vault-key-file.js';
 
 /** Required raw encrypted-file unlock key length. */
 const RAW_UNLOCK_KEY_BYTES = 32;
@@ -33,6 +35,8 @@ export interface VaultUnlockState {
    * @returns Locked or available vault backend.
    */
   backend(): VaultBackend;
+  /** Check a proposed unlock source without unlocking the Vault. */
+  verifyKeyFile(dataRoot: string, keyFilePath: string): void;
   /**
    * Unlocks the encrypted-file backend with raw key material.
    *
@@ -84,6 +88,21 @@ class ProcessVaultUnlockState implements VaultUnlockState {
    */
   public backend(): VaultBackend {
     return this.currentBackend;
+  }
+
+  /** The operator can move an unlock source, not replace the key for existing ciphertext. */
+  public verifyKeyFile(dataRoot: string, keyFilePath: string): void {
+    let key: Buffer | undefined;
+    try {
+      key = loadEncryptedFileVaultKeyFile({ dataRoot, keyFilePath });
+      verifyEncryptedFileVaultKey(this.input.storeDir, key);
+    } catch (cause) {
+      throw new Error('vault.encryptedFile.keyFilePath: the source cannot unlock this Vault.', {
+        cause,
+      });
+    } finally {
+      key?.fill(0);
+    }
   }
 
   /**

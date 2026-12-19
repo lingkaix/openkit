@@ -886,7 +886,7 @@ describe('runtime config loading and reload planning', () => {
     expect(manager.current()).toBe(initialSnapshot);
   });
 
-  it('classifies appUpdate host-identity changes as restart-required', () => {
+  it('loads the authored App-update host identity and SSH paths', () => {
     const baseRoot = createDataRoot();
     const nextRoot = createDataRoot();
     writeConfiguredServer(baseRoot, 'openai/gpt-5.1');
