@@ -93,6 +93,9 @@ const DIRECT_CORE_GATEWAY_OPERATION_KEYS = [
   'POST /v1/responses',
 ] as const;
 const PRODUCT_POLICY_OPERATIONS = new Set([
+  'action.discover',
+  'action.read',
+  'action.execute',
   'api.call',
   'workspace.read',
   'workspace.write',

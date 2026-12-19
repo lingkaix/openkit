@@ -175,6 +175,8 @@ The NanoHost deployment schema accepts an optional `deploymentId` assertion. Nan
 
 MCP readers preserve stdio declarations, authored settings and version digests. Gateway admission uses `McpHttpDeclarationSchema`. `resolveWorkspaceMcpServer` rejects retained stdio even when its stored binding is enabled.
 
+The browser-safe `@openkit/config-schema/product-policy` entry exposes the registered product operations and their access rights. Goal proposals use this same operation vocabulary in the browser and in NanoCore.
+
 The browser-safe `@openkit/config-schema/action-declaration` entry defines bounded HTTP Action mappings and grant references. The optional `connectors` group in the scoped resource catalog keeps versions and entry bindings. Absence grants no capability. Descriptive entry and version additions survive owned rewrites. Executable declarations and Connection authority remain closed.
 
 The Product Policy registry assigns separate rights to `action.discover`, `action.read` and `action.execute`. A discovery decision grants no execution rights.

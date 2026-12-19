@@ -113658,6 +113658,9 @@
                     "items": {
                       "type": "string",
                       "enum": [
+                        "action.discover",
+                        "action.execute",
+                        "action.read",
                         "api.call",
                         "administration.configuration.apply",
                         "approval.respond",
@@ -190840,5 +190843,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:032573c6202d805952a1bbac114bc6595a4cd0d0857b05206a5b520ee5fa981b"
+  "x-openkit-source-digest": "sha256:8d106efece9a2e2ec126e373780d174ec40ad9c545963c855a34dc7d731c01be"
 }

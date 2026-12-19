@@ -20,6 +20,10 @@
       "types": "./dist/native-environment.d.ts",
       "default": "./dist/native-environment.js"
     },
+    "./product-policy": {
+      "types": "./dist/product-policy.d.ts",
+      "default": "./dist/product-policy.js"
+    },
     "./provider-subscription": {
       "types": "./dist/provider-subscription.d.ts",
       "default": "./dist/provider-subscription.js"
