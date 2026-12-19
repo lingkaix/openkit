@@ -18,6 +18,7 @@ import {
   HarnessCommandBodySchemas,
   HarnessQueuedCommandBodySchemas,
   HarnessResultEnvelopeReaderSchema,
+  HarnessSessionOpenCredentialBodySchema,
   NativeEnvironmentRecordSchema,
   parseHarnessResultBody,
 } from '@openkit/worker-protocol';
@@ -3143,7 +3144,9 @@ function redactHarnessWireBody(
   const parsed = (
     operation === 'turn.steer'
       ? HarnessQueuedCommandBodySchemas[operation]
-      : HarnessCommandBodySchemas[operation]
+      : operation === 'session.open'
+        ? HarnessSessionOpenCredentialBodySchema
+        : HarnessCommandBodySchemas[operation]
   ).safeParse(value);
   if (!parsed.success) throw new Error(`NanoHost ${operation} prepared wire body is invalid.`);
   const body: Record<string, unknown> = { ...parsed.data };

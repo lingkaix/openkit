@@ -27,6 +27,7 @@ const sessionOpen = {
   capabilityLoopbackCredential: credential('c'),
   effectiveSetupGeneration: 1,
   inferenceLoopbackCredential: credential('i'),
+  openAllowanceMs: 60_000,
   resume: null,
   threadId: 'th_00000000-0000-7267-800d-a65e1b6a22d7',
   workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
@@ -258,6 +259,7 @@ describe('staged Worker Shim poll codecs', () => {
     const {
       capabilityLoopbackCredential: _c,
       inferenceLoopbackCredential: _i,
+      openAllowanceMs: _allowance,
       ...open
     } = sessionOpen;
     const { capabilityToken: _p, inferenceToken: _q, workerControlToken: _w, ...start } = turnStart;
@@ -332,8 +334,12 @@ describe('private Harness command bodies', () => {
     expect(schema.safeParse(sessionOpen).success).toBe(true);
     const { capabilityLoopbackCredential: _c, ...withoutCapability } = sessionOpen;
     const { inferenceLoopbackCredential: _i, ...withoutInference } = sessionOpen;
+    const { openAllowanceMs: _allowance, ...withoutAllowance } = sessionOpen;
     expect(schema.safeParse(withoutCapability).success).toBe(false);
     expect(schema.safeParse(withoutInference).success).toBe(false);
+    expect(schema.safeParse(withoutAllowance).success).toBe(false);
+    for (const openAllowanceMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY])
+      expect(schema.safeParse({ ...sessionOpen, openAllowanceMs }).success).toBe(false);
     expect(
       schema.safeParse({ ...sessionOpen, capabilityLoopbackCredential: credential('i') }).success
     ).toBe(false);
@@ -436,6 +442,7 @@ describe('private Harness command bodies', () => {
     const {
       capabilityLoopbackCredential: _c,
       inferenceLoopbackCredential: _i,
+      openAllowanceMs: _allowance,
       ...queuedOpen
     } = sessionOpen;
     expect(HarnessQueuedCommandBodySchemas['session.open'].safeParse(queuedOpen).success).toBe(

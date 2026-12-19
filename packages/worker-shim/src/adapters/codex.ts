@@ -24,8 +24,17 @@ import type {
   WorkerResidentTurnInput,
 } from '../adapter-registry.js';
 import { CodexRuntimeCapture } from '../codex-runtime-capture.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
-import { nativeStartupAdmission } from '../native-startup.js';
+import {
+  LIFECYCLE_DEFAULTS,
+  LifecycleDeadline,
+  SYSTEM_WORKER_CLOCK,
+} from '../lifecycle-deadline.js';
+import {
+  type NativeOpenControl,
+  raceNativeOpenWait,
+  runNativeOpenAdmission,
+  throwIfNativeOpenInterrupted,
+} from '../native-open-control.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import {
   type ProcessStopResult,
@@ -693,21 +702,23 @@ class CodexResidentSession implements WorkerResidentSession {
   }
 
   /** Fences admission and memoizes the complete qualified close result, including refusal. */
-  close(): Promise<void> {
+  close(deadline?: LifecycleDeadline): Promise<void> {
     this.closing = true;
     this.loginQuotaScope = null;
-    this.closePromise ??= this.closeOnce();
+    this.closePromise ??= this.closeOnce(
+      deadline ??
+        new LifecycleDeadline(
+          this.launch.stopGraceMs === undefined
+            ? LIFECYCLE_DEFAULTS.nativeStopMs
+            : this.stopGraceMs * 2,
+          this.stopGraceMs * 2
+        )
+    );
     return this.closePromise;
   }
 
   /** Qualifies only an idle paginated read barrier with unchanged retained context and orderly host absence. */
-  private async closeOnce(): Promise<void> {
-    const deadline = new LifecycleDeadline(
-      this.launch.stopGraceMs === undefined
-        ? LIFECYCLE_DEFAULTS.nativeStopMs
-        : this.stopGraceMs * 2,
-      this.stopGraceMs * 2
-    );
+  private async closeOnce(deadline: LifecycleDeadline): Promise<void> {
     const requiresFlush = this.threadId !== null || this.active;
     let retained: Buffer | undefined;
     try {
@@ -774,21 +785,29 @@ class CodexResidentSession implements WorkerResidentSession {
    * Handshake only for a new conversation. Resume proves the exact id before the handle is ready.
    * A failed resume leaves no new thread.
    */
-  async establish(resumeThreadId: string | null, deadline: LifecycleDeadline): Promise<void> {
+  async establish(
+    resumeThreadId: string | null,
+    deadline: LifecycleDeadline,
+    openControl: NativeOpenControl
+  ): Promise<void> {
+    const interrupted = () => new Error('Codex session open deadline expired.');
+    throwIfNativeOpenInterrupted(openControl, interrupted);
     await this.rpc.request(
       'initialize',
       {
         clientInfo: { name: 'openkit-worker', title: 'OpenKit', version: CODEX_ADAPTER_VERSION },
         ...(this.open.hostManagedLogin ? { capabilities: { experimentalApi: true } } : {}),
       },
-      deadline.remainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
+      deadline.workRemainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
     );
+    throwIfNativeOpenInterrupted(openControl, interrupted);
     await this.rpc.notify(
       'initialized',
-      deadline.remainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
+      deadline.workRemainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
     );
     let cwd = this.open.stateRoot;
     if (resumeThreadId) {
+      throwIfNativeOpenInterrupted(openControl, interrupted);
       // Metadata-only read proves the exact directory without loading a conversation or MCP clients.
       const metadata = (await this.rpc.request(
         'thread/read',
@@ -796,7 +815,7 @@ class CodexResidentSession implements WorkerResidentSession {
           threadId: resumeThreadId,
           includeTurns: false,
         },
-        deadline.remainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
+        deadline.workRemainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
       )) as ThreadBody;
       if (
         metadata?.thread?.id !== resumeThreadId ||
@@ -807,8 +826,10 @@ class CodexResidentSession implements WorkerResidentSession {
       }
       cwd = metadata.thread.cwd;
     }
+    throwIfNativeOpenInterrupted(openControl, interrupted);
     const idleMcpServerIds = Object.keys(await this.readEffectiveMcpServers(cwd, deadline));
     if (!resumeThreadId) return;
+    throwIfNativeOpenInterrupted(openControl, interrupted);
     const resumed = (await this.rpc.request(
       'thread/resume',
       {
@@ -824,7 +845,7 @@ class CodexResidentSession implements WorkerResidentSession {
         threadId: resumeThreadId,
         cwd,
       },
-      deadline.remainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
+      deadline.workRemainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
     )) as ThreadBody;
     this.rememberThread(resumed, resumeThreadId);
   }
@@ -837,7 +858,7 @@ class CodexResidentSession implements WorkerResidentSession {
     const effective = (await this.rpc.request(
       'config/read',
       { includeLayers: false, cwd },
-      deadline?.remainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
+      deadline?.workRemainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
     )) as {
       config?: { mcp_servers?: Record<string, unknown>; model_providers?: unknown };
     };
@@ -1753,10 +1774,11 @@ class CodexResidentSession implements WorkerResidentSession {
   async failOpen(
     error: unknown,
     resumeThreadId: string | null,
-    secrets: readonly string[]
+    secrets: readonly string[],
+    deadline: LifecycleDeadline
   ): Promise<void> {
     this.unusable = true;
-    if (!(await this.haltHost())) {
+    if (!(await this.haltHost(deadline))) {
       this.noteExitUnproved();
       return;
     }
@@ -1920,55 +1942,94 @@ export async function openCodexResidentSession(
   input: WorkerResidentOpenInput,
   launch?: CodexResidentLaunch
 ): Promise<WorkerResidentSession> {
-  return nativeStartupAdmission.run(async () => {
+  return runNativeOpenAdmission(input.openControl, SYSTEM_WORKER_CLOCK, async (open) => {
+    const deadline = open.deadline;
+    const failure = () => new Error('Codex session open deadline expired.');
     const secrets = [input.loopback.inferenceCredential, input.loopback.capabilityCredential];
     if (secrets.some((secret) => secret.length === 0)) {
       throw new Error('Codex requires both loopback credentials before native work.');
     }
     assertLaunchEnvironment(input.environment, secrets);
     const resumeThreadId = input.resumeReference ? decodeThreadId(input.resumeReference) : null;
-    const identity = await readNeutralWorkerIdentity();
-    await mkdir(input.stateRoot, { recursive: true, mode: 0o700 });
-    await projectCodexIdentity(input.stateRoot, identity);
+    let preparation: Promise<void> | undefined;
+    try {
+      await raceNativeOpenWait(
+        open,
+        () => {
+          preparation = (async () => {
+            const identity = await readNeutralWorkerIdentity();
+            await mkdir(input.stateRoot, { recursive: true, mode: 0o700 });
+            await projectCodexIdentity(input.stateRoot, identity);
+          })();
+          return preparation;
+        },
+        failure
+      );
+    } catch (error) {
+      await preparation?.catch(() => undefined);
+      throw error;
+    }
+    throwIfNativeOpenInterrupted(open, failure);
     const transportEvents = new EventEmitter();
     let sessionRef: CodexResidentSession | null = null;
     let earlyExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null =
       null;
-    let proc: SupervisedProcess;
-    try {
-      proc = await startSupervisedProcess({
-        bindingHost: true,
-        command: launch?.binaryPath ?? CODEX_PRODUCTION_BINARY,
-        args: codexLaunchArguments(
-          Boolean(input.hostManagedLogin),
-          launch?.nativeLoginTransportBaseUrl
-        ),
-        cwd: input.stateRoot,
-        env: codexChildEnvironment(input.environment, input.stateRoot),
-        onExit: (info) => {
-          transportEvents.emit('exit');
-          if (sessionRef) sessionRef.handleHostExit(info.code, info.signal);
-          else earlyExit = info;
-        },
-        ...(launch?.spawnProcess
-          ? {
-              spawnOverride: (command, args, options) => {
-                const spawned = launch.spawnProcess!(command, args, {
-                  cwd: options.cwd ?? input.stateRoot,
-                  env: options.env,
-                });
-                spawned.on('error', (error) => transportEvents.emit('error', error));
-                return spawned;
-              },
-            }
-          : {}),
-      });
-    } catch (error) {
+    const redactOpenError = (error: unknown): Error => {
       const message = error instanceof Error ? error.message : 'Codex session.open failed.';
       const withoutThread = resumeThreadId
         ? message.split(resumeThreadId).join('[thread]')
         : message;
-      throw new Error(redactDiagnostic(withoutThread, secrets).slice(0, 300));
+      return new Error(redactDiagnostic(withoutThread, secrets).slice(0, 300));
+    };
+    let spawnAttempt: Promise<SupervisedProcess> | undefined;
+    let spawnFailure: unknown;
+    let proc: SupervisedProcess;
+    try {
+      proc = await raceNativeOpenWait(
+        open,
+        () => {
+          spawnAttempt = startSupervisedProcess({
+            bindingHost: true,
+            command: launch?.binaryPath ?? CODEX_PRODUCTION_BINARY,
+            args: codexLaunchArguments(
+              Boolean(input.hostManagedLogin),
+              launch?.nativeLoginTransportBaseUrl
+            ),
+            cwd: input.stateRoot,
+            env: codexChildEnvironment(input.environment, input.stateRoot),
+            signal: open.signal,
+            signalStopDeadline: open.deadline,
+            signalStopTermGraceMs: launch?.stopGraceMs ?? CODEX_STOP_GRACE_MS,
+            onExit: (info) => {
+              transportEvents.emit('exit');
+              if (sessionRef) sessionRef.handleHostExit(info.code, info.signal);
+              else earlyExit = info;
+            },
+            ...(launch?.spawnProcess
+              ? {
+                  spawnOverride: (command, args, options) => {
+                    const spawned = launch.spawnProcess!(command, args, {
+                      cwd: options.cwd ?? input.stateRoot,
+                      env: options.env,
+                    });
+                    spawned.on('error', (error) => transportEvents.emit('error', error));
+                    return spawned;
+                  },
+                }
+              : {}),
+          });
+          return spawnAttempt;
+        },
+        failure
+      );
+    } catch (error) {
+      const lateProc = await spawnAttempt?.then(
+        (value) => value,
+        () => undefined
+      );
+      if (!lateProc) throw redactOpenError(error);
+      proc = lateProc;
+      spawnFailure = error;
     }
     const session = new CodexResidentSession(
       input,
@@ -1983,10 +2044,23 @@ export async function openCodexResidentSession(
         earlyExit;
       session.handleHostExit(observedExit.code, observedExit.signal);
     }
+    let establishment: Promise<void> | undefined;
     try {
-      await controlDeadline(session.establish(resumeThreadId, deadline), deadline.remainingMs());
+      if (spawnFailure) throw spawnFailure;
+      await raceNativeOpenWait(
+        open,
+        () => {
+          establishment = controlDeadline(
+            session.establish(resumeThreadId, deadline, open),
+            deadline.workRemainingMs()
+          );
+          return establishment;
+        },
+        failure
+      );
     } catch (error) {
-      await session.failOpen(error, resumeThreadId, secrets);
+      await establishment?.catch(() => undefined);
+      await session.failOpen(error, resumeThreadId, secrets, deadline);
     }
     return session;
   });

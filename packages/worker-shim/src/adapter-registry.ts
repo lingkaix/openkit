@@ -4,6 +4,7 @@ import { codexResidentAdapter } from './adapters/codex.js';
 import { opencodeAdapter } from './adapters/opencode.js';
 import { piResidentAdapter } from './adapters/pi.js';
 import type { LifecycleDeadline } from './lifecycle-deadline.js';
+import type { NativeOpenControl } from './native-open-control.js';
 import type { RuntimeCaptureInput } from './runtime-capture.js';
 import type { TurnLifecycleRecorder } from './turn-timeline.js';
 
@@ -177,6 +178,8 @@ export interface WorkerResidentOpenInput {
   readonly environment: Readonly<Record<string, string>>;
   /** Loopback endpoints and session credentials. */
   readonly loopback: WorkerResidentLoopback;
+  /** One open interruption owner supplied by the Worker Shim receipt; direct embeddings may omit it for the default local open allowance. */
+  readonly openControl?: NativeOpenControl;
   /** Private native callback; only explicit harness or codex-login admission installs it. */
   readonly hostManagedLogin?: WorkerHostManagedLogin;
   /**
@@ -252,8 +255,12 @@ export interface WorkerResidentSession {
   readonly exited: Promise<void>;
   /** Liveness of the resident host process. */
   childState(): 'absent' | 'running' | 'stopping' | 'unknown';
-  /** Revokes the native binding and ends a dedicated host; retained native data stays. */
-  close(): Promise<void>;
+  /**
+   * Revokes the native binding and ends a dedicated host; retained native data stays.
+   * Failed-open cleanup passes the original open deadline; an omitted deadline starts the
+   * ordinary close allowance for an established binding.
+   */
+  close(deadline?: LifecycleDeadline): Promise<void>;
   /** Proves the current restricted native handle without starting work. */
   nativeHandle(): Promise<WorkerNativeHandle>;
   /** Reports current native proofs without starting work; omission supplies no implicit proof. */

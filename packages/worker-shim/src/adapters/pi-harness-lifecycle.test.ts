@@ -170,6 +170,7 @@ function harnessFor(
       capabilityLoopbackCredential: credential(`capability-${launchId}`),
       effectiveSetupGeneration: 1,
       inferenceLoopbackCredential: credential(`inference-${launchId}`),
+      openAllowanceMs: 60_000,
       resume,
       threadId,
       workspaceId,

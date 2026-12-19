@@ -24,7 +24,11 @@ import {
   SYSTEM_WORKER_CLOCK,
   type WorkerClock,
 } from '../lifecycle-deadline.js';
-import { nativeStartupAdmission } from '../native-startup.js';
+import {
+  raceNativeOpenWait,
+  runNativeOpenAdmission,
+  throwIfNativeOpenInterrupted,
+} from '../native-open-control.js';
 import {
   type SupervisedProcess,
   startSupervisedProcess,
@@ -438,50 +442,95 @@ export class PiResidentBinding implements WorkerResidentSession {
   ): Promise<PiResidentBinding> {
     const clock = injectedPiClock ?? SYSTEM_WORKER_CLOCK;
     injectedPiClock = undefined;
-    return nativeStartupAdmission.run(async () => {
+    return runNativeOpenAdmission(input.openControl, clock, async (open) => {
+      const failure = () => new PiAdapterError('Pi session open deadline expired.');
+      const deadline = open.deadline;
       assertLoopback(input.loopback);
       const resume = input.resumeReference
-        ? await piDeadline(
-            proveResumeReference(input.resumeReference, input.stateRoot),
-            deadline.workRemainingMs(),
-            'Pi resume proof timed out.',
-            clock
+        ? await raceNativeOpenWait(
+            open,
+            () =>
+              piDeadline(
+                proveResumeReference(input.resumeReference!, input.stateRoot),
+                deadline.workRemainingMs(),
+                'Pi resume proof timed out.',
+                clock
+              ),
+            failure
           )
         : null;
-      await piDeadline(
-        initializePiNativeHome(input.stateRoot),
-        deadline.workRemainingMs(),
-        'Pi native home preparation timed out.',
-        clock
-      );
+      let publication: Promise<void> | undefined;
+      try {
+        await raceNativeOpenWait(
+          open,
+          () => {
+            publication = initializePiNativeHome(input.stateRoot);
+            return piDeadline(
+              publication,
+              deadline.workRemainingMs(),
+              'Pi native home preparation timed out.',
+              clock
+            );
+          },
+          failure
+        );
+      } catch (error) {
+        // A filesystem rename cannot be withdrawn; join it before the refusal can be observed.
+        await publication?.catch(() => undefined);
+        throw error;
+      }
       if (hostCommand.length === 0 || !hostCommand[0]) {
         throw new PiAdapterError('Pi host command is missing.');
       }
+      throwIfNativeOpenInterrupted(open, failure);
       let bindingRef: PiResidentBinding | null = null;
       let earlyExit: {
         readonly code: number | null;
         readonly signal: NodeJS.Signals | null;
       } | null = null;
-      const proc = await piDeadline(
-        startSupervisedProcess({
-          bindingHost: true,
-          command: hostCommand[0],
-          args: hostCommand.slice(1),
-          env: childEnvironment(input.environment, [
-            input.loopback.inferenceCredential,
-            input.loopback.capabilityCredential,
-          ]),
-          stdio: 'ignore-stdin-with-fd3',
-          clock,
-          onExit: (info) => {
-            if (bindingRef) bindingRef.#handleHostExit(info.code, info.signal);
-            else earlyExit = info;
+      let spawnAttempt: Promise<SupervisedProcess> | undefined;
+      let spawnFailure: unknown;
+      let proc: SupervisedProcess;
+      try {
+        proc = await raceNativeOpenWait(
+          open,
+          () => {
+            spawnAttempt = startSupervisedProcess({
+              bindingHost: true,
+              command: hostCommand[0]!,
+              args: hostCommand.slice(1),
+              env: childEnvironment(input.environment, [
+                input.loopback.inferenceCredential,
+                input.loopback.capabilityCredential,
+              ]),
+              stdio: 'ignore-stdin-with-fd3',
+              signal: open.signal,
+              signalStopDeadline: open.deadline,
+              signalStopTermGraceMs: 0,
+              clock,
+              onExit: (info) => {
+                if (bindingRef) bindingRef.#handleHostExit(info.code, info.signal);
+                else earlyExit = info;
+              },
+            });
+            return piDeadline(
+              spawnAttempt,
+              deadline.workRemainingMs(),
+              'Pi host spawn timed out.',
+              clock
+            );
           },
-        }),
-        deadline.workRemainingMs(),
-        'Pi host spawn timed out.',
-        clock
-      );
+          failure
+        );
+      } catch (error) {
+        const lateProc = await spawnAttempt?.then(
+          (value) => value,
+          () => undefined
+        );
+        if (!lateProc) throw error;
+        proc = lateProc;
+        spawnFailure = error;
+      }
       const connected = proc.channel !== null;
       const binding = new PiResidentBinding(
         proc,
@@ -498,6 +547,13 @@ export class PiResidentBinding implements WorkerResidentSession {
           readonly signal: NodeJS.Signals | null;
         } = earlyExit;
         binding.#handleHostExit(observedExit.code, observedExit.signal);
+      }
+      try {
+        if (spawnFailure) throw spawnFailure;
+        throwIfNativeOpenInterrupted(open, failure);
+      } catch (error) {
+        await binding.#releaseOrSurface(error, deadline);
+        return binding;
       }
       if (!connected) {
         await binding.#releaseOrSurface(
@@ -517,7 +573,11 @@ export class PiResidentBinding implements WorkerResidentSession {
       // Cold SDK loading belongs to open, before the bounded stop exchange can begin.
       // No state-changing request has been sent; require the fresh-host refusal, not a closing refusal.
       try {
-        const readiness = await binding.#request({ op: 'inspect' }, deadline.workRemainingMs());
+        const readiness = await raceNativeOpenWait(
+          open,
+          () => binding.#request({ op: 'inspect' }, deadline.workRemainingMs()),
+          failure
+        );
         if (
           readiness.ok ||
           readiness.error.code !== 'invalid_state' ||
@@ -567,8 +627,8 @@ export class PiResidentBinding implements WorkerResidentSession {
   }
 
   /** Requires the close reply and confirmed host stop. */
-  public close(): Promise<void> {
-    this.#closePromise ??= this.#finishClose();
+  public close(deadline = stopDeadline(this.#clock)): Promise<void> {
+    this.#closePromise ??= this.#finishClose(deadline);
     return this.#closePromise;
   }
 
@@ -1046,9 +1106,8 @@ export class PiResidentBinding implements WorkerResidentSession {
     else this.#rejectActive(new PiAdapterError('Pi native stop was not proved.'));
   }
 
-  async #finishClose(): Promise<void> {
+  async #finishClose(deadline: LifecycleDeadline): Promise<void> {
     this.#closing = true;
-    const deadline = stopDeadline(this.#clock);
     const response = await this.#request(
       { op: 'close' },
       deadline.workRemainingMs(this.#requestTimeoutMs)

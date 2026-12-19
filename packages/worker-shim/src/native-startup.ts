@@ -11,7 +11,7 @@ export class NativeStartupAdmission {
       throw new Error('Native startup concurrency must be a positive integer.');
   }
 
-  /** Starts preparation only after admission; the caller creates its native deadlines inside work. */
+  /** Starts preparation only after admission; queue time belongs to any caller-supplied enclosing controller. */
   public async run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     await this.acquire(signal);
     try {

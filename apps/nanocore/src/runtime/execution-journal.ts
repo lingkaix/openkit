@@ -1160,10 +1160,10 @@ export function readExecutionJournalInvocation(
     const now = BigInt(Date.now()) * 1_000_000n;
     const elapsed = process.hrtime.bigint() - clock.admittedMonotonicNano;
     if (elapsed >= 0n && now >= clock.admittedUnixNano) {
-      const wallRemaining = expiry - now;
-      const monotonicRemaining = expiry - clock.admittedUnixNano - elapsed;
-      const remaining = wallRemaining < monotonicRemaining ? wallRemaining : monotonicRemaining;
-      if (remaining > 0n) remainingMs = Number(remaining / 1_000_000n);
+      const wallRemaining = Number(expiry - now);
+      const monotonicRemaining = Number(expiry - clock.admittedUnixNano - elapsed);
+      const remaining = Math.min(wallRemaining, monotonicRemaining);
+      if (remaining > 0) remainingMs = remaining / 1_000_000;
     }
   }
   const parent = stored.invocation.parent;

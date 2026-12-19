@@ -193,6 +193,7 @@ describe('real native child environment through Harness', () => {
           bindingCompatibilityKey: 'a'.repeat(64),
           capabilityLoopbackCredential: credential(`capability-${id}`),
           inferenceLoopbackCredential: credential(`inference-${id}`),
+          openAllowanceMs: 60_000,
           effectiveSetupGeneration: 1,
           resume: null,
           nativeEnvironment: values,

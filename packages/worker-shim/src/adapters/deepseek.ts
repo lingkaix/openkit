@@ -46,7 +46,17 @@ import type {
   WorkerResidentTurn,
   WorkerResidentTurnInput,
 } from '../adapter-registry.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
+import {
+  LIFECYCLE_DEFAULTS,
+  LifecycleDeadline,
+  SYSTEM_WORKER_CLOCK,
+} from '../lifecycle-deadline.js';
+import {
+  type NativeOpenControl,
+  raceNativeOpenWait,
+  runNativeOpenAdmission,
+  throwIfNativeOpenInterrupted,
+} from '../native-open-control.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import {
@@ -270,12 +280,40 @@ export function classifyDeepSeekStop(input: {
  * Harness fences; they are not reported as a clean refusal.
  */
 async function openDeepSeekSession(input: WorkerResidentOpenInput): Promise<WorkerResidentSession> {
-  return nativeStartupAdmission.run(async () => {
+  return runNativeOpenAdmission(input.openControl, SYSTEM_WORKER_CLOCK, async (open) => {
+    const failure = () => new Error('DeepSeek open deadline expired.');
     // Filesystem initialization completes before refusal so it cannot race a successor's home writes.
-    await initializeNativeHome(input.stateRoot);
-    if (deadline.workRemainingMs() <= 0) throw new Error('DeepSeek open did not prepare.');
+    let preparation: Promise<void> | undefined;
+    try {
+      await raceNativeOpenWait(
+        open,
+        () => {
+          preparation = initializeNativeHome(input.stateRoot);
+          return preparation;
+        },
+        failure
+      );
+    } catch (error) {
+      await preparation?.catch(() => undefined);
+      throw error;
+    }
     const session = new DeepSeekSession(input);
-    if (input.resumeReference) await session.proveResume(deadline);
+    if (input.resumeReference) {
+      let resumeProof: Promise<void> | undefined;
+      try {
+        await raceNativeOpenWait(
+          open,
+          () => {
+            resumeProof = session.proveResume(open.deadline, open);
+            return resumeProof;
+          },
+          failure
+        );
+      } catch (error) {
+        await resumeProof?.catch(() => undefined);
+        throw error;
+      }
+    }
     return session;
   });
 }
@@ -387,21 +425,23 @@ class DeepSeekSession implements WorkerResidentSession {
    * Drains the addressed session and ends the process. Retained native data stays.
    * Every caller shares one promise, including its rejection. A close does not settle {@link exited}.
    */
-  close(): Promise<void> {
+  close(deadline?: LifecycleDeadline): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
     this.startupAbort.abort(new Error('DeepSeek binding is closing.'));
-    this.closePromise = this.finishClose();
+    this.closePromise = this.finishClose(
+      deadline ??
+        // Preserve the former two sequential ten-second drains plus cleanup, with one budget.
+        new LifecycleDeadline(
+          LIFECYCLE_DEFAULTS.nativeStopMs * 3,
+          LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+        )
+    );
     return this.closePromise;
   }
 
   /** Bounds cancellation, native close, and process exit. Late output after that boundary fails close. */
-  private async finishClose(): Promise<void> {
-    // Preserve the former two sequential ten-second drains plus cleanup, with one budget.
-    const deadline = new LifecycleDeadline(
-      LIFECYCLE_DEFAULTS.nativeStopMs * 3,
-      LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
-    );
+  private async finishClose(deadline: LifecycleDeadline): Promise<void> {
     this.closeEvidence = false;
     let drainFailed = false;
     try {
@@ -516,7 +556,7 @@ class DeepSeekSession implements WorkerResidentSession {
    * Proves the retained conversation and workspace without contacting the capability loopback.
    * MCP stays unmounted until the first Turn, after Integration has bound that Turn's routes.
    */
-  async proveResume(deadline: LifecycleDeadline): Promise<void> {
+  async proveResume(deadline: LifecycleDeadline, openControl?: NativeOpenControl): Promise<void> {
     this.preparationDeadline = deadline;
     const sessionId = decodeSessionId(this.input.resumeReference);
     if (!sessionId) {
@@ -526,7 +566,13 @@ class DeepSeekSession implements WorkerResidentSession {
     try {
       const record = await readBindingRecord(this.input.stateRoot, sessionId);
       if (!record) throw new Error('DeepSeek resume did not prove the native session.');
-      await this.spawnHost(record);
+      await this.spawnHost(record, openControl);
+      if (openControl) {
+        throwIfNativeOpenInterrupted(
+          openControl,
+          () => new Error('DeepSeek open deadline expired.')
+        );
+      }
       const resumed = await this.rpc<ResumeSessionResponse>(() =>
         this.agentConnection().request(methods.agent.session.resume, {
           cwd: record.cwd,
@@ -534,7 +580,19 @@ class DeepSeekSession implements WorkerResidentSession {
           sessionId: record.sessionId,
         })
       );
+      if (openControl) {
+        throwIfNativeOpenInterrupted(
+          openControl,
+          () => new Error('DeepSeek open deadline expired.')
+        );
+      }
       await this.requireModel(record.model, resumed.configOptions, record.sessionId);
+      if (openControl) {
+        throwIfNativeOpenInterrupted(
+          openControl,
+          () => new Error('DeepSeek open deadline expired.')
+        );
+      }
       this.sessionId = record.sessionId;
       this.record = record;
       this.ready = true;
@@ -1352,7 +1410,7 @@ class DeepSeekSession implements WorkerResidentSession {
   }
 
   /** Spawns `dsh` from the pinned package and completes ACP initialize. */
-  private async spawnHost(record: BindingRecord): Promise<void> {
+  private async spawnHost(record: BindingRecord, openControl?: NativeOpenControl): Promise<void> {
     if (this.closing) throw new Error('DeepSeek binding is closing.');
     if (this.host && this.processExited !== true && this.host.state() !== 'absent') return;
     this.selectedNativeModel = null;
@@ -1371,6 +1429,9 @@ class DeepSeekSession implements WorkerResidentSession {
     const executable = resolveDshExecutable();
     // Asynchronous setup cannot launch a host after close has fenced admission.
     if (this.closing) throw new Error('DeepSeek binding is closing.');
+    if (openControl) {
+      throwIfNativeOpenInterrupted(openControl, () => new Error('DeepSeek open deadline expired.'));
+    }
     if (this.preparationDeadline && this.preparationDeadline.workRemainingMs() <= 0)
       throw new Error('DeepSeek preparation did not finish.');
     this.closeProof = null;
@@ -1383,40 +1444,68 @@ class DeepSeekSession implements WorkerResidentSession {
     this.closeEvidence = undefined;
     const generation = ++this.generation;
     let hostRef: SupervisedProcess | null = null;
-    const host = await startSupervisedProcess({
-      bindingHost: true,
-      command: process.execPath,
-      args: deepseekLaunchArgs(executable, patch),
-      cwd: record.cwd || this.input.controlRoot,
-      env: deepseekHostEnvironment(this.input),
-      onExit: ({ code, signal }) => {
-        if (generation === this.generation) {
-          // A lost reaper cannot authorize replacing this host on a later Turn.
-          this.processExited = code !== null || signal !== null;
-          if (!this.processExited) {
-            this.ended = true;
-            this.exitUnproved = true;
-            this.unknownIdentity = true;
-          } else {
-            this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
+    const startHost = () =>
+      startSupervisedProcess({
+        bindingHost: true,
+        command: process.execPath,
+        args: deepseekLaunchArgs(executable, patch),
+        cwd: record.cwd || this.input.controlRoot,
+        env: deepseekHostEnvironment(this.input),
+        signal: openControl?.signal,
+        signalStopDeadline: openControl?.deadline,
+        signalStopTermGraceMs: LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2,
+        onExit: ({ code, signal }) => {
+          if (generation === this.generation) {
+            // A lost reaper cannot authorize replacing this host on a later Turn.
+            this.processExited = code !== null || signal !== null;
+            if (!this.processExited) {
+              this.ended = true;
+              this.exitUnproved = true;
+              this.unknownIdentity = true;
+            } else {
+              this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
+            }
           }
-        }
-        if (this.host && this.host === hostRef && this.host.state() === 'absent') {
-          this.host = null;
-        }
-        if (generation === this.generation && this.activeStops === 0) {
-          const active = this.turn;
-          if (active) {
-            active.hostEnded = true;
-            active.fail('host_ended');
+          if (this.host && this.host === hostRef && this.host.state() === 'absent') {
+            this.host = null;
           }
-          this.resolveExited?.();
-          this.resolveExited = null;
-        }
-      },
-    });
+          if (generation === this.generation && this.activeStops === 0) {
+            const active = this.turn;
+            if (active) {
+              active.hostEnded = true;
+              active.fail('host_ended');
+            }
+            this.resolveExited?.();
+            this.resolveExited = null;
+          }
+        },
+      });
+    let spawnAttempt: Promise<SupervisedProcess> | undefined;
+    let spawnFailure: unknown;
+    let host: SupervisedProcess;
+    try {
+      host = openControl
+        ? await raceNativeOpenWait(
+            openControl,
+            () => {
+              spawnAttempt = startHost();
+              return spawnAttempt;
+            },
+            () => new Error('DeepSeek open deadline expired.')
+          )
+        : await startHost();
+    } catch (error) {
+      const lateHost = await spawnAttempt?.then(
+        (value) => value,
+        () => undefined
+      );
+      if (!lateHost) throw error;
+      host = lateHost;
+      spawnFailure = error;
+    }
     hostRef = host;
     this.host = host;
+    if (spawnFailure) throw spawnFailure;
     const stdin = host.stdin!;
     this.pipesEnd = Promise.all(
       [host.stdout, host.stderr].map(
@@ -1519,6 +1608,9 @@ class DeepSeekSession implements WorkerResidentSession {
     if (this.closing) {
       await this.haltHost();
       throw new Error('DeepSeek binding is closing.');
+    }
+    if (openControl) {
+      throwIfNativeOpenInterrupted(openControl, () => new Error('DeepSeek open deadline expired.'));
     }
     const initialized = await this.rpc(() =>
       this.agentConnection().request(methods.agent.initialize, {

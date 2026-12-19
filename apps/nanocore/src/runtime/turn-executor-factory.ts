@@ -499,7 +499,8 @@ export interface ConfiguredWorkerLifecycleRuntime {
     signal?: AbortSignal,
     setLaunchCheck?: (
       check: (adoptionContradicted?: boolean) => void | Promise<void>,
-      workspaceId?: string
+      workspaceId?: string,
+      mintSessionOpenHandoff?: () => NanoHostHarnessCommand
     ) => void
   ) => Promise<NanoHostHarnessCommand | null>;
   /** Advances one exact live producer after its durable Harness result settles. */
@@ -1387,7 +1388,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     signal?: AbortSignal,
     setLaunchCheck?: (
       check: (adoptionContradicted?: boolean) => void | Promise<void>,
-      workspaceId?: string
+      workspaceId?: string,
+      mintSessionOpenHandoff?: () => NanoHostHarnessCommand
     ) => void
   ): Promise<NanoHostHarnessCommand | null> {
     const bindingId = command.body.harnessHandleId;
@@ -1543,9 +1545,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             ? { ...journal.prepared.wireBody, runtimeEnvironment }
             : journal.prepared.wireBody,
     };
+    const comparableCommand =
+      command.operation === 'session.open' && Object.hasOwn(command.body, 'openAllowanceMs')
+        ? {
+            ...command,
+            body: Object.fromEntries(
+              Object.entries(command.body).filter(([name]) => name !== 'openAllowanceMs')
+            ),
+          }
+        : command;
     if (
-      !isDeepStrictEqual(journal.prepared.command, command) &&
-      !isDeepStrictEqual(expectedWire, command)
+      !isDeepStrictEqual(journal.prepared.command, comparableCommand) &&
+      !isDeepStrictEqual(expectedWire, comparableCommand)
     )
       throw new Error('NanoHost dispatched command conflicts with its exact prepared carriage.');
     // Core has already committed its redacted dispatch. Retain that fact even if proof fails.
@@ -1570,15 +1581,31 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       }
     }
-    const started = performance.now();
     const invocation = await journal.store.writeWorkspaceExecutionJournalIntent(
       journal.workspaceScope.workspaceId,
       journal.child
     );
     const { child, prepared } = journal;
+    const currentInvocationAllowanceMs = () => {
+      const expiry = invocation.control.deadlineUnixNano;
+      const parentExpiry = invocation.parent?.deadlineUnixNano ?? null;
+      if (invocation.state !== 'intent' || invocation.remainingMs <= 0 || expiry === null) return 0;
+      const now = BigInt(Date.now()) * 1_000_000n;
+      const elapsed = process.hrtime.bigint() - invocation.clock.admittedMonotonicNano;
+      if (elapsed < 0n || now < invocation.clock.admittedUnixNano) return 0;
+      let remaining: number | undefined;
+      for (const deadline of parentExpiry === null ? [expiry] : [expiry, parentExpiry]) {
+        const wallRemaining = Number(deadline - now);
+        const monotonicRemaining = Number(deadline - invocation.clock.admittedUnixNano - elapsed);
+        const candidate = Math.min(wallRemaining, monotonicRemaining);
+        remaining = remaining === undefined || candidate < remaining ? candidate : remaining;
+      }
+      return remaining !== undefined && remaining > 0 ? remaining / 1_000_000 : 0;
+    };
     const requireCurrentInvocation = () => {
       const remaining = Math.min(
-        invocation.remainingMs - (performance.now() - started),
+        invocation.remainingMs,
+        currentInvocationAllowanceMs(),
         pending.deadlineUnixMs - Date.now(),
         pending.deadlineMonotonicMs - performance.now()
       );
@@ -1596,6 +1623,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           'NanoHost original native invocation allowance or current producer is unavailable.'
         );
       }
+      return remaining;
     };
     const mayLaunch = command.operation === 'turn.start' || command.operation === 'session.open';
     const requireCurrentCommand = async () => {
@@ -1737,7 +1765,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     await requireCurrentCommand();
     signal?.throwIfAborted();
     requireCurrentInvocation();
-    if (mayLaunch || pending.requiresTurnAdmission) setLaunchCheck?.(requireCurrentCommand);
+    const mintSessionOpenHandoff =
+      command.operation === 'session.open' && session
+        ? () => {
+            // Refresh only the live relative authority after the final producer check. The durable
+            // command identity and every other prepared byte remain unchanged across carriage.
+            const openAllowanceMs = requireCurrentInvocation();
+            const body = { ...command.body, openAllowanceMs };
+            return runtimeEnvironment && Object.keys(runtimeEnvironment).length > 0
+              ? { ...command, body: { ...body, runtimeEnvironment } }
+              : { ...command, body };
+          }
+        : undefined;
+    if (mayLaunch || pending.requiresTurnAdmission)
+      setLaunchCheck?.(requireCurrentCommand, undefined, mintSessionOpenHandoff);
     command = { ...command, body: journal.prepared.wireBody };
     if (command.operation === 'session.open' && session?.runtimeCredentialValues === null) {
       throw new Error('NanoHost AgentSession credential material is unavailable.');
@@ -1856,11 +1897,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       }
     }
-    if (command.operation === 'session.open' && session) {
-      const runtimeEnvironment = nanoHostProcessEnvironment(session.runtimeCredentialValues!);
-      return Object.keys(runtimeEnvironment).length === 0
-        ? command
-        : { ...command, body: { ...command.body, runtimeEnvironment } };
+    if (command.operation === 'session.open') {
+      if (!session || session.runtimeCredentialValues === null || !mintSessionOpenHandoff) {
+        throw new Error('NanoHost AgentSession credential material is unavailable.');
+      }
+      return mintSessionOpenHandoff();
     }
     return command;
   }

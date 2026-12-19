@@ -27,7 +27,17 @@ import type {
   WorkerResidentTurnInput,
 } from '../adapter-registry.js';
 import { WorkerControlError } from '../control-client.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
+import {
+  LIFECYCLE_DEFAULTS,
+  LifecycleDeadline,
+  SYSTEM_WORKER_CLOCK,
+} from '../lifecycle-deadline.js';
+import {
+  type NativeOpenControl,
+  raceNativeOpenWait,
+  runNativeOpenAdmission,
+  throwIfNativeOpenInterrupted,
+} from '../native-open-control.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import {
@@ -141,7 +151,8 @@ export function createOpenCodeAdapter(
   const rpcTimeoutMs = dependencies.rpcTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs;
   return {
     async openSession(input) {
-      return nativeStartupAdmission.run(async () => {
+      return runNativeOpenAdmission(input.openControl, SYSTEM_WORKER_CLOCK, async (open) => {
+        const deadline = open.deadline;
         const secrets = [input.loopback.inferenceCredential, input.loopback.capabilityCredential];
         let binary: string;
         try {
@@ -151,12 +162,10 @@ export function createOpenCodeAdapter(
         }
         let clientModule: OpenCodeClientModule;
         try {
-          if (deadline.workRemainingMs() <= 0)
-            throw new NativeDeadlineError('OpenCode open preparation timed out.');
-          clientModule = await nativeDeadline(
-            'client loading',
-            loadClient(),
-            deadline.workRemainingMs()
+          clientModule = await raceNativeOpenWait(
+            open,
+            () => nativeDeadline('client loading', loadClient(), deadline.workRemainingMs()),
+            () => new NativeDeadlineError('OpenCode open deadline expired.')
           );
         } catch (error) {
           throw new Error(
@@ -174,7 +183,7 @@ export function createOpenCodeAdapter(
           stopTimeoutMs,
           rpcTimeoutMs,
           dependencies.interruptTimeoutMs ?? Number.POSITIVE_INFINITY,
-          deadline
+          open
         );
       });
     },
@@ -225,8 +234,9 @@ async function supervise(
   stopTimeoutMs: number,
   rpcTimeoutMs: number,
   interruptTimeoutMs: number,
-  openDeadline: LifecycleDeadline
+  openControl: NativeOpenControl
 ): Promise<WorkerResidentSession> {
+  const openDeadline = openControl.deadline;
   let preparationDeadline: LifecycleDeadline | undefined = openDeadline;
   const rpc = <T>(name: string, work: Promise<T>) =>
     nativeDeadline(name, work, preparationDeadline?.workRemainingMs(rpcTimeoutMs) ?? rpcTimeoutMs);
@@ -236,10 +246,26 @@ async function supervise(
   }
   const password = randomBytes(24).toString('base64url');
   const secretValues = [...secrets, password];
-  const directories = await prepareDirectories(input);
-  // Filesystem preparation must finish before refusal; its pending writes cannot be cancelled safely.
-  if (openDeadline.workRemainingMs() <= 0)
-    throw new NativeDeadlineError('OpenCode open preparation timed out.');
+  let preparation: ReturnType<typeof prepareDirectories> | undefined;
+  let directories: Awaited<ReturnType<typeof prepareDirectories>>;
+  try {
+    directories = await raceNativeOpenWait(
+      openControl,
+      () => {
+        preparation = prepareDirectories(input);
+        return preparation;
+      },
+      () => new NativeDeadlineError('OpenCode open deadline expired.')
+    );
+  } catch (error) {
+    // Filesystem preparation must finish before refusal; its pending writes cannot be cancelled safely.
+    await preparation?.catch(() => undefined);
+    throw error;
+  }
+  throwIfNativeOpenInterrupted(
+    openControl,
+    () => new NativeDeadlineError('OpenCode open deadline expired.')
+  );
   const environment = serverEnvironment(input, directories, password, secretValues);
   const databasePath = openCodeDatabasePath(directories.xdgDir, environment.OPENCODE_DB);
   environment.OPENCODE_DB = databasePath;
@@ -314,40 +340,62 @@ async function supervise(
     }
     nativeExit.abort();
   };
+  throwIfNativeOpenInterrupted(
+    openControl,
+    () => new NativeDeadlineError('OpenCode open deadline expired.')
+  );
+  let spawnAttempt: Promise<SupervisedProcess> | undefined;
+  let spawnFailure: unknown;
   let proc: SupervisedProcess;
   try {
-    proc = await startSupervisedProcess({
-      bindingHost: true,
-      command: binary,
-      args: ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
-      cwd: directories.workDir,
-      env: environment,
-      onExit: ({ code, signal }) => {
-        noteHostExited(code, signal);
-        if (!closing) resolveUnexpectedExit();
+    proc = await raceNativeOpenWait(
+      openControl,
+      () => {
+        spawnAttempt = startSupervisedProcess({
+          bindingHost: true,
+          command: binary,
+          args: ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
+          cwd: directories.workDir,
+          env: environment,
+          signal: openControl.signal,
+          signalStopDeadline: openControl.deadline,
+          signalStopTermGraceMs: stopTimeoutMs,
+          onExit: ({ code, signal }) => {
+            noteHostExited(code, signal);
+            if (!closing) resolveUnexpectedExit();
+          },
+          ...(spawnServer
+            ? {
+                spawnOverride: (command, args, options) => {
+                  const spawned = spawnServer(command, args, {
+                    cwd: options.cwd ?? directories.workDir,
+                    env: options.env,
+                  });
+                  spawned.once('close', () => {
+                    drainAttempted = true;
+                    closeObserved = true;
+                    resolveClosed();
+                  });
+                  spawned.on('error', (error) => {
+                    spawnError = error;
+                  });
+                  return spawned;
+                },
+              }
+            : {}),
+        });
+        return spawnAttempt;
       },
-      ...(spawnServer
-        ? {
-            spawnOverride: (command, args, options) => {
-              const spawned = spawnServer(command, args, {
-                cwd: options.cwd ?? directories.workDir,
-                env: options.env,
-              });
-              spawned.once('close', () => {
-                drainAttempted = true;
-                closeObserved = true;
-                resolveClosed();
-              });
-              spawned.on('error', (error) => {
-                spawnError = error;
-              });
-              return spawned;
-            },
-          }
-        : {}),
-    });
+      () => new NativeDeadlineError('OpenCode open deadline expired.')
+    );
   } catch (error) {
-    throw new Error(boundOpenCodeDiagnostic(errorText(error), secretValues));
+    const lateProc = await spawnAttempt?.then(
+      (value) => value,
+      () => undefined
+    );
+    if (!lateProc) throw new Error(boundOpenCodeDiagnostic(errorText(error), secretValues));
+    proc = lateProc;
+    spawnFailure = error;
   }
   proc.stdin?.on('error', (error) => {
     spawnError = error;
@@ -502,17 +550,18 @@ async function supervise(
   };
 
   try {
+    if (spawnFailure) throw spawnFailure;
     const baseUrl = await waitForListening(
       () => stdout,
       () => spawnError,
       () => hostExited || proc.state() !== 'running',
-      openDeadline
+      openControl
     );
     const client = clientModule.OpenCode.make({
       baseUrl,
       headers: { authorization: `Basic ${basicAuth(password)}` },
     });
-    const proved = await proveConversation(client, input.resumeReference, rpc);
+    const proved = await proveConversation(client, input.resumeReference, rpc, openControl);
     const session = bindSession(proved, client);
     preparationDeadline = undefined;
     return session;
@@ -1544,18 +1593,26 @@ async function waitForListening(
   stdout: () => string,
   spawnFailure: () => Error | null,
   hasExited: () => boolean,
-  deadline: LifecycleDeadline
+  openControl: NativeOpenControl
 ): Promise<string> {
+  const expired = () => new Error('OpenCode server did not listen.');
   for (;;) {
-    if (deadline.workRemainingMs() <= 0) throw new Error('OpenCode server did not listen.');
+    throwIfNativeOpenInterrupted(openControl, expired);
     const match = stdout().match(/https?:\/\/127\.0\.0\.1:\d+/);
-    if (match) return match[0];
+    if (match) {
+      throwIfNativeOpenInterrupted(openControl, expired);
+      return match[0];
+    }
     const failure = spawnFailure();
     if (failure) throw failure;
     if (hasExited()) {
       throw new Error('OpenCode server exited before it listened.');
     }
-    await delay(deadline.workRemainingMs(20));
+    await raceNativeOpenWait(
+      openControl,
+      () => delay(openControl.deadline.workRemainingMs(20)),
+      expired
+    );
   }
 }
 
@@ -1587,13 +1644,19 @@ function assertSessionInfo(
 async function proveConversation(
   client: OpenCodeClient,
   resumeReference: Uint8Array | null,
-  rpc: NativeRpc
+  rpc: NativeRpc,
+  openControl: NativeOpenControl
 ): Promise<{ reference: Uint8Array | null; sessionId: string | null }> {
+  const openExpired = () => new NativeDeadlineError('OpenCode open deadline expired.');
   if (resumeReference) {
     const sessionId = decodeHandle(resumeReference);
     if (!sessionId) return { reference: null, sessionId: null };
     try {
-      const info = await rpc('session.get', client.session.get({ sessionID: sessionId }));
+      const info = await raceNativeOpenWait(
+        openControl,
+        () => rpc('session.get', client.session.get({ sessionID: sessionId })),
+        openExpired
+      );
       assertSessionInfo(info, sessionId);
     } catch (error) {
       if (error instanceof NativeDeadlineError) throw error;
@@ -1601,12 +1664,73 @@ async function proveConversation(
     }
     return { reference: Buffer.from(resumeReference), sessionId };
   }
-  const created = await rpc(
-    'session.create',
-    client.session.create({
+  type CreateRequest = ReturnType<OpenCodeClient['session']['create']>;
+  type CreateValue = Awaited<CreateRequest>;
+  let createRequest: CreateRequest | undefined;
+  let createOutcome:
+    | { readonly status: 'fulfilled'; readonly value: CreateValue }
+    | { readonly status: 'rejected' }
+    | undefined;
+  const startCreate = () => {
+    const request = client.session.create({
       permissions: [{ action: '*', resource: '*', effect: 'allow' }],
-    })
-  );
+    });
+    createRequest = request;
+    void request.then(
+      (value) => {
+        createOutcome = { status: 'fulfilled', value };
+      },
+      () => {
+        createOutcome = { status: 'rejected' };
+      }
+    );
+    return rpc('session.create', request);
+  };
+  let created: CreateValue;
+  try {
+    created = await raceNativeOpenWait(openControl, startCreate, openExpired);
+  } catch (error) {
+    const request = createRequest;
+    if (!request) throw error;
+    if (!openControl.signal.aborted && openControl.deadline.workRemainingMs() > 0) throw error;
+    if (!createOutcome) {
+      await raceNativeOpenWait(
+        openControl,
+        () =>
+          request.then(
+            () => undefined,
+            () => undefined
+          ),
+        openExpired,
+        { cleanup: true }
+      ).catch(() => undefined);
+    }
+    if (
+      createOutcome?.status === 'fulfilled' &&
+      typeof createOutcome.value.id === 'string' &&
+      createOutcome.value.id.length > 0
+    ) {
+      const sessionId = createOutcome.value.id;
+      const removed = await raceNativeOpenWait(
+        openControl,
+        () => Promise.resolve().then(() => client.session.remove({ sessionID: sessionId })),
+        openExpired,
+        { cleanup: true }
+      ).then(
+        () => true,
+        () => false
+      );
+      if (removed) {
+        throw new Error(
+          `OpenCode session.create completed after the open deadline; created session ${sessionId} was removed.`
+        );
+      }
+      throw new Error(
+        `OpenCode session.create outcome is unknown after the open deadline; created session ${sessionId} removal was not proved.`
+      );
+    }
+    throw new Error('OpenCode session.create outcome is unknown after the open deadline.');
+  }
   if (typeof created.id !== 'string' || created.id.length === 0) {
     throw new Error('OpenCode session id is missing.');
   }

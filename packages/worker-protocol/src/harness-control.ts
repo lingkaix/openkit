@@ -157,16 +157,22 @@ const HarnessTurnStartQueuedBodyCoreSchema = z
   })
   .strict();
 
-/** Exact `session.open` wire body delivered in the live dispatch response. */
-const HarnessSessionOpenBodyCoreSchema = HarnessSessionOpenQueuedBodyCoreSchema.extend({
+/** Exact staged `session.open` body after dispatch credential materialization, before live-only handoff fields. */
+const HarnessSessionOpenCredentialBodyCoreSchema = HarnessSessionOpenQueuedBodyCoreSchema.extend({
   capabilityLoopbackCredential: HarnessRouteCredentialSchema,
   inferenceLoopbackCredential: HarnessRouteCredentialSchema,
-  runtimeEnvironment: HarnessRuntimeEnvironmentSchema.optional(),
 })
   .strict()
   .refine((body) => body.capabilityLoopbackCredential !== body.inferenceLoopbackCredential, {
     message: 'Session loopback credentials must be distinct.',
   });
+
+/** Exact `session.open` wire body delivered in the live dispatch response. */
+const HarnessSessionOpenBodyCoreSchema = HarnessSessionOpenCredentialBodyCoreSchema.extend({
+  /** Remaining end-to-end open allowance minted at live handoff; never queued identity. */
+  openAllowanceMs: z.number().positive().max(Number.MAX_SAFE_INTEGER),
+  runtimeEnvironment: HarnessRuntimeEnvironmentSchema.optional(),
+}).strict();
 
 /** Exact `turn.start` wire body delivered in the live dispatch response. */
 const HarnessTurnStartBodyCoreSchema = HarnessTurnStartQueuedBodyCoreSchema.extend({
@@ -253,6 +259,8 @@ export const HarnessSessionSelectorBodySchema = HarnessSessionSelectorBodyCoreSc
 export const HarnessTurnInterruptBodySchema = HarnessTurnInterruptBodyCoreSchema;
 /** Exact drain instruction. */
 export const HarnessDrainBodySchema = HarnessDrainBodyCoreSchema;
+/** Exact staged session-open instruction, including its two dispatch credentials but no live-only handoff fields. */
+export const HarnessSessionOpenCredentialBodySchema = HarnessSessionOpenCredentialBodyCoreSchema;
 /** Exact live session-open instruction, including its two credentials. */
 export const HarnessSessionOpenBodySchema = HarnessSessionOpenBodyCoreSchema;
 /** Exact live Turn-start instruction, including its three credentials. */

@@ -49,7 +49,18 @@ import {
   SANDBOX_NATIVE_INFERENCE_BASE_URL,
   type SandboxIntegrationClient,
 } from './integration-client.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
+import {
+  LIFECYCLE_DEFAULTS,
+  LifecycleDeadline,
+  SYSTEM_WORKER_CLOCK,
+  type WorkerClock,
+} from './lifecycle-deadline.js';
+import {
+  createNativeOpenControl,
+  type NativeOpenControl,
+  raceNativeOpenWait,
+  throwIfNativeOpenInterrupted,
+} from './native-open-control.js';
 import { readWorkerReleaseIdentity, type WorkerBuildIdentity } from './release-identity.js';
 import {
   describeWorkerStartupFailure,
@@ -234,6 +245,8 @@ export interface WorkerHarnessOptions {
   readonly rootDirectory?: string | undefined;
   /** Sandbox root containing owner-materialized AEP and Context references. */
   readonly sandboxRoot?: string | undefined;
+  /** Owner cancellation that withdraws any in-progress session open. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Owns the resident lifecycle and native effects for one adapter's bindings. */
@@ -252,6 +265,7 @@ class ResidentRuntime {
   private maxActiveTurns = HARNESS_DEFAULT_MAX_ACTIVE_TURNS;
   private readonly rootDirectory: string;
   private readonly sandboxRoot: string;
+  private readonly ownerSignal: AbortSignal | undefined;
   private readonly clock: WorkerClock | undefined;
   private readonly sessions = new Map<string, HarnessSession>();
 
@@ -264,6 +278,7 @@ class ResidentRuntime {
     this.threadRootDirectory = resolve(options.threadRootDirectory ?? '/openkit/threads');
     this.rootDirectory = resolve(options.rootDirectory ?? '/openkit/harness/handles');
     this.sandboxRoot = resolve(options.sandboxRoot ?? '/openkit');
+    this.ownerSignal = options.signal;
   }
 
   /** Stops new admissions and reports the remaining resident bindings. */
@@ -282,251 +297,316 @@ class ResidentRuntime {
     admission?: {
       readonly isCurrent: () => boolean;
       readonly handoffChild: (child: WorkerResidentSession) => () => Promise<void>;
+      readonly openControl?: NativeOpenControl;
     }
   ) {
-    if (
-      this.adapterId !== null &&
-      body.maxActiveTurns !== undefined &&
-      body.maxActiveTurns !== this.maxActiveTurns
-    )
-      throw harnessError('conflict');
-    if (this.draining) throw harnessError('busy', 'harness.draining');
-    if (
-      this.sessions.size + this.unprovedResidents >=
-      Math.max(HARNESS_MAX_OPEN_SESSIONS, this.maxActiveTurns)
-    )
-      throw harnessError('busy', 'harness.openSessions');
-    const adapter = this.adapters[body.adapterId];
-    if (
-      !adapter ||
-      (this.adapterId !== null && this.adapterId !== body.adapterId) ||
-      !isEntityId('launch', body.launchId)
-    ) {
-      throw harnessError('unsupported');
-    }
-    const threadKey = `${this.sandboxRoot}\0${body.threadId}`;
-    if (
-      this.sessions.has(body.harnessHandleId) ||
-      [...this.sessions.values()].some((session) => session.launchId === body.launchId) ||
-      LIVE_THREAD_BINDINGS.has(threadKey)
-    ) {
-      throw harnessError('conflict');
-    }
-    const runtimeEnvironment = body.runtimeEnvironment ?? {};
-    const nativeEnvironment = body.nativeEnvironment ? { ...body.nativeEnvironment } : null;
-    if (
-      Object.keys(runtimeEnvironment).some((name) =>
-        isProtectedNativeEnvironmentName(name, body.adapterId)
-      ) ||
-      Object.keys(nativeEnvironment ?? {}).some(
-        (name) =>
-          isProtectedNativeEnvironmentName(name, body.adapterId) ||
-          Object.hasOwn(runtimeEnvironment, name)
-      )
-    ) {
-      throw harnessError('unsupported');
-    }
-    const resumeReference = body.resume
-      ? await this.readResumeReference(body.resume, body.threadId, body.adapterId)
-      : null;
-    if (admission && !admission.isCurrent()) throw harnessError('stale');
-
-    if (this.adapterId === null) this.maxActiveTurns = body.maxActiveTurns ?? this.maxActiveTurns;
-    this.adapterId = body.adapterId;
-    LIVE_THREAD_BINDINGS.set(threadKey, body.harnessHandleId);
-    const sessionDirectory = resolve(
-      this.rootDirectory,
-      createHash('sha256').update(body.harnessHandleId).digest('hex')
-    );
-    let loopbackRegistered = false;
-    let closeResident: (() => Promise<void>) | undefined;
-    try {
+    const openControl =
+      admission?.openControl ??
+      createNativeOpenControl(
+        body.openAllowanceMs,
+        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+        this.clock ?? SYSTEM_WORKER_CLOCK
+      );
+    const raceOpen = <T>(start: () => Promise<T>) =>
+      raceNativeOpenWait(openControl, start, () => harnessError('dependency_failed'));
+    const raceOpenEffect = async <T>(start: () => Promise<T>): Promise<T> => {
+      let effect: Promise<T> | undefined;
       try {
-        this.integration.registerSessionLoopback(body.launchId, {
-          capabilityCredential: body.capabilityLoopbackCredential,
-          inferenceCredential: body.inferenceLoopbackCredential,
-          ...(adapter.inferenceRuntimeHintMapping
-            ? { inferenceRuntimeHintMapping: adapter.inferenceRuntimeHintMapping }
-            : {}),
+        return await raceOpen(() => {
+          effect = start();
+          return effect;
         });
-        loopbackRegistered = true;
-      } catch {
+      } catch (error) {
+        await effect?.catch(() => undefined);
+        throw error;
+      }
+    };
+    const withdrawOpen = () => openControl.abort(harnessError('stale'));
+    if (this.ownerSignal?.aborted) withdrawOpen();
+    else this.ownerSignal?.addEventListener('abort', withdrawOpen, { once: true });
+    try {
+      throwIfNativeOpenInterrupted(openControl, () => harnessError('dependency_failed'));
+      if (
+        this.adapterId !== null &&
+        body.maxActiveTurns !== undefined &&
+        body.maxActiveTurns !== this.maxActiveTurns
+      )
+        throw harnessError('conflict');
+      if (this.draining) throw harnessError('busy', 'harness.draining');
+      if (
+        this.sessions.size + this.unprovedResidents >=
+        Math.max(HARNESS_MAX_OPEN_SESSIONS, this.maxActiveTurns)
+      )
+        throw harnessError('busy', 'harness.openSessions');
+      const adapter = this.adapters[body.adapterId];
+      if (
+        !adapter ||
+        (this.adapterId !== null && this.adapterId !== body.adapterId) ||
+        !isEntityId('launch', body.launchId)
+      ) {
+        throw harnessError('unsupported');
+      }
+      const threadKey = `${this.sandboxRoot}\0${body.threadId}`;
+      if (
+        this.sessions.has(body.harnessHandleId) ||
+        [...this.sessions.values()].some((session) => session.launchId === body.launchId) ||
+        LIVE_THREAD_BINDINGS.has(threadKey)
+      ) {
         throw harnessError('conflict');
       }
-      const controlRoot = resolve(sessionDirectory, 'native-control');
-      const stateRoot = join(this.runtimeRoot(body.threadId, body.adapterId), 'native');
-      const inputPaths = workerSessionInputPaths(body.launchId);
-      await rm(sessionDirectory, { force: true, recursive: true });
-      await mkdir(controlRoot, { mode: 0o700, recursive: true });
-      await mkdir(stateRoot, { mode: 0o700, recursive: true });
-      await mkdir(dirname(this.mapSandboxPath(inputPaths.packagePath)), {
-        mode: 0o700,
-        recursive: true,
-      });
-      await mkdir(this.mapSandboxPath(inputPaths.contextRoot), { mode: 0o700, recursive: true });
-      let workspaceGitBaseline: { commit: string; tree: string } | null;
-      try {
-        workspaceGitBaseline = await initializeSessionWorkspace(
-          this.mapSandboxPath(inputPaths.packagePath),
-          sessionDirectory,
-          body
-        );
-      } catch (error) {
-        throw Object.assign(harnessError('dependency_failed'), {
-          startupFailure: describeWorkerStartupFailure('workspace_materialization', error),
-        });
+      const runtimeEnvironment = body.runtimeEnvironment ?? {};
+      const nativeEnvironment = body.nativeEnvironment ? { ...body.nativeEnvironment } : null;
+      if (
+        Object.keys(runtimeEnvironment).some((name) =>
+          isProtectedNativeEnvironmentName(name, body.adapterId)
+        ) ||
+        Object.keys(nativeEnvironment ?? {}).some(
+          (name) =>
+            isProtectedNativeEnvironmentName(name, body.adapterId) ||
+            Object.hasOwn(runtimeEnvironment, name)
+        )
+      ) {
+        throw harnessError('unsupported');
       }
-      const hostManagedLogin = await readWorkerSessionHostManagedLogin(
-        this.mapSandboxPath(inputPaths.packagePath),
-        body
-      );
-      const credentialAgentPath = await this.integration.openCredentialAgentSocket(body.launchId);
-      const initialPackage: unknown = JSON.parse(
-        await readFile(this.mapSandboxPath(inputPaths.packagePath), 'utf8')
-      );
-      const helperBootstrap =
-        credentialHelperDeclarations(
-          isRecord(initialPackage) && isRecord(initialPackage.credentials)
-            ? initialPackage.credentials.declarations
-            : undefined
-        ).length > 0;
+      const resumeReference = body.resume
+        ? await raceOpen(() =>
+            this.readResumeReference(body.resume!, body.threadId, body.adapterId)
+          )
+        : null;
       if (admission && !admission.isCurrent()) throw harnessError('stale');
-      // The adapter contract owns the no-live-effect guarantee. A resident that still exists when
-      // close fails keeps the Thread reserved and drains this Harness.
-      const resident = await adapter
-        .openSession({
-          launchId: body.launchId,
-          controlRoot,
-          environment: {
-            ...residentEnvironment(
-              this.environment,
-              runtimeEnvironment,
-              nativeEnvironment,
-              body.adapterId
-            ),
-            ...(helperBootstrap
+
+      if (this.adapterId === null) this.maxActiveTurns = body.maxActiveTurns ?? this.maxActiveTurns;
+      this.adapterId = body.adapterId;
+      LIVE_THREAD_BINDINGS.set(threadKey, body.harnessHandleId);
+      const sessionDirectory = resolve(
+        this.rootDirectory,
+        createHash('sha256').update(body.harnessHandleId).digest('hex')
+      );
+      let loopbackRegistered = false;
+      let closeResident: (() => Promise<void>) | undefined;
+      try {
+        throwIfNativeOpenInterrupted(openControl, () => harnessError('dependency_failed'));
+        try {
+          this.integration.registerSessionLoopback(body.launchId, {
+            capabilityCredential: body.capabilityLoopbackCredential,
+            inferenceCredential: body.inferenceLoopbackCredential,
+            ...(adapter.inferenceRuntimeHintMapping
+              ? { inferenceRuntimeHintMapping: adapter.inferenceRuntimeHintMapping }
+              : {}),
+          });
+          loopbackRegistered = true;
+        } catch {
+          throw harnessError('conflict');
+        }
+        const controlRoot = resolve(sessionDirectory, 'native-control');
+        const stateRoot = join(this.runtimeRoot(body.threadId, body.adapterId), 'native');
+        const inputPaths = workerSessionInputPaths(body.launchId);
+        await raceOpenEffect(() => rm(sessionDirectory, { force: true, recursive: true }));
+        await raceOpenEffect(() => mkdir(controlRoot, { mode: 0o700, recursive: true }));
+        await raceOpenEffect(() => mkdir(stateRoot, { mode: 0o700, recursive: true }));
+        await raceOpenEffect(() =>
+          mkdir(dirname(this.mapSandboxPath(inputPaths.packagePath)), {
+            mode: 0o700,
+            recursive: true,
+          })
+        );
+        await raceOpenEffect(() =>
+          mkdir(this.mapSandboxPath(inputPaths.contextRoot), { mode: 0o700, recursive: true })
+        );
+        let workspaceGitBaseline: { commit: string; tree: string } | null;
+        try {
+          workspaceGitBaseline = await raceOpenEffect(() =>
+            initializeSessionWorkspace(
+              this.mapSandboxPath(inputPaths.packagePath),
+              sessionDirectory,
+              body
+            )
+          );
+        } catch (error) {
+          throw Object.assign(harnessError('dependency_failed'), {
+            startupFailure: describeWorkerStartupFailure('workspace_materialization', error),
+          });
+        }
+        const hostManagedLogin = await raceOpen(() =>
+          readWorkerSessionHostManagedLogin(this.mapSandboxPath(inputPaths.packagePath), body)
+        );
+        const credentialAgentPath = await raceOpenEffect(() =>
+          this.integration.openCredentialAgentSocket(body.launchId)
+        );
+        const initialPackage: unknown = JSON.parse(
+          await raceOpen(() => readFile(this.mapSandboxPath(inputPaths.packagePath), 'utf8'))
+        );
+        const helperBootstrap =
+          credentialHelperDeclarations(
+            isRecord(initialPackage) && isRecord(initialPackage.credentials)
+              ? initialPackage.credentials.declarations
+              : undefined
+          ).length > 0;
+        if (admission && !admission.isCurrent()) throw harnessError('stale');
+        // The adapter contract owns the no-live-effect guarantee. A resident that still exists when
+        // close fails keeps the Thread reserved and drains this Harness.
+        const resident = await adapter
+          .openSession({
+            launchId: body.launchId,
+            controlRoot,
+            environment: {
+              ...residentEnvironment(
+                this.environment,
+                runtimeEnvironment,
+                nativeEnvironment,
+                body.adapterId
+              ),
+              ...(helperBootstrap
+                ? {
+                    OPENKIT_CREDENTIAL_HELPER_URL: new URL(
+                      '/worker-control/credential-helper',
+                      SANDBOX_NATIVE_CAPABILITY_BASE_URL
+                    ).href,
+                    OPENKIT_CREDENTIAL_HELPER_TOKEN: body.capabilityLoopbackCredential,
+                  }
+                : {}),
+              SSH_AUTH_SOCK: credentialAgentPath,
+            },
+            loopback: {
+              capabilityBaseUrl: SANDBOX_NATIVE_CAPABILITY_BASE_URL,
+              capabilityCredential: body.capabilityLoopbackCredential,
+              inferenceBaseUrl: SANDBOX_NATIVE_INFERENCE_BASE_URL,
+              inferenceCredential: body.inferenceLoopbackCredential,
+            },
+            ...(hostManagedLogin
               ? {
-                  OPENKIT_CREDENTIAL_HELPER_URL: new URL(
-                    '/worker-control/credential-helper',
-                    SANDBOX_NATIVE_CAPABILITY_BASE_URL
-                  ).href,
-                  OPENKIT_CREDENTIAL_HELPER_TOKEN: body.capabilityLoopbackCredential,
+                  hostManagedLogin: {
+                    acquire: async (reason, signal) =>
+                      readNativeLoginAccess(
+                        await this.loginExchange(
+                          body.harnessHandleId,
+                          'acquire',
+                          { reason },
+                          signal
+                        )
+                      ),
+                    complete: async (receipt, signal) => {
+                      await this.loginExchange(
+                        body.harnessHandleId,
+                        'complete',
+                        { ...receipt },
+                        signal
+                      );
+                    },
+                    observe: async (value) => {
+                      await this.loginExchange(body.harnessHandleId, 'observe', {
+                        ...value,
+                      });
+                    },
+                  },
                 }
               : {}),
-            SSH_AUTH_SOCK: credentialAgentPath,
-          },
-          loopback: {
-            capabilityBaseUrl: SANDBOX_NATIVE_CAPABILITY_BASE_URL,
-            capabilityCredential: body.capabilityLoopbackCredential,
-            inferenceBaseUrl: SANDBOX_NATIVE_INFERENCE_BASE_URL,
-            inferenceCredential: body.inferenceLoopbackCredential,
-          },
-          ...(hostManagedLogin
-            ? {
-                hostManagedLogin: {
-                  acquire: async (reason, signal) =>
-                    readNativeLoginAccess(
-                      await this.loginExchange(body.harnessHandleId, 'acquire', { reason }, signal)
-                    ),
-                  complete: async (receipt, signal) => {
-                    await this.loginExchange(
-                      body.harnessHandleId,
-                      'complete',
-                      { ...receipt },
-                      signal
-                    );
-                  },
-                  observe: async (value) => {
-                    await this.loginExchange(body.harnessHandleId, 'observe', {
-                      ...value,
-                    });
-                  },
-                },
-              }
-            : {}),
-          resumeReference,
-          stateRoot,
-        })
-        .catch((error: unknown) => {
-          const refusal = harnessError('dependency_failed');
-          if (
-            resumeReference &&
-            isRecord(error) &&
-            (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')
-          )
-            Object.assign(refusal, { retainedSessionWork: error.retainedSessionWork });
-          throw refusal;
-        });
-      closeResident = admission?.handoffChild(resident) ?? (() => resident.close());
-      if (admission && !admission.isCurrent()) throw harnessError('stale');
-      const session: HarnessSession = {
-        activeTurn: null,
-        launchId: body.launchId,
-        bindingId: body.harnessHandleId,
-        hostManagedLogin,
-        cleanupState: 'clean',
-        closing: false,
-        credentialValues: [
-          body.capabilityLoopbackCredential,
-          body.inferenceLoopbackCredential,
-          ...Object.values(runtimeEnvironment),
-        ],
-        established: false,
-        expectedHandleDigest: body.resume?.digest ?? null,
-        failed: false,
-        handleDigest: null,
-        resident,
-        closeResident,
-        runtimeEnvironmentNames: new Set(Object.keys(runtimeEnvironment)),
-        nativeEnvironment,
-        sessionDirectory,
-        threadId: body.threadId,
-        turnsStarted: 0,
-        workspaceId: body.workspaceId,
-      };
-      const handle = await this.proveHandle(session, admission?.isCurrent).catch(() => {
-        throw harnessError('dependency_failed');
-      });
-      if (
-        handle.nativeHandleState === 'unknown' ||
-        (resumeReference && handle.nativeHandleState !== 'ready')
-      ) {
-        // A resumed conversation must prove the exact carried reference before any work.
-        throw harnessError(resumeReference ? 'conflict' : 'dependency_failed');
+            openControl,
+            resumeReference,
+            stateRoot,
+          })
+          .catch((error: unknown) => {
+            const refusal = harnessError('dependency_failed');
+            if (
+              resumeReference &&
+              isRecord(error) &&
+              (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')
+            )
+              Object.assign(refusal, { retainedSessionWork: error.retainedSessionWork });
+            throw refusal;
+          });
+        let openCompleted = false;
+        closeResident =
+          admission?.handoffChild(resident) ??
+          (() => resident.close(openCompleted ? undefined : openControl.deadline));
+        if (admission && !admission.isCurrent()) throw harnessError('stale');
+        const session: HarnessSession = {
+          activeTurn: null,
+          launchId: body.launchId,
+          bindingId: body.harnessHandleId,
+          hostManagedLogin,
+          cleanupState: 'clean',
+          closing: false,
+          credentialValues: [
+            body.capabilityLoopbackCredential,
+            body.inferenceLoopbackCredential,
+            ...Object.values(runtimeEnvironment),
+          ],
+          established: false,
+          expectedHandleDigest: body.resume?.digest ?? null,
+          failed: false,
+          handleDigest: null,
+          resident,
+          closeResident,
+          runtimeEnvironmentNames: new Set(Object.keys(runtimeEnvironment)),
+          nativeEnvironment,
+          sessionDirectory,
+          threadId: body.threadId,
+          turnsStarted: 0,
+          workspaceId: body.workspaceId,
+        };
+        const handle = await raceOpen(() => this.proveHandle(session, admission?.isCurrent)).catch(
+          () => {
+            throw harnessError('dependency_failed');
+          }
+        );
+        if (
+          handle.nativeHandleState === 'unknown' ||
+          (resumeReference && handle.nativeHandleState !== 'ready')
+        ) {
+          // A resumed conversation must prove the exact carried reference before any work.
+          throw harnessError(resumeReference ? 'conflict' : 'dependency_failed');
+        }
+        session.established = handle.nativeHandleState === 'ready';
+        openCompleted = true;
+        this.sessions.set(session.bindingId, session);
+        // The Turn runner fails an active Turn itself when the host ends; the binding only closes.
+        const onExit = () => {
+          if (!session.closing) session.failed = true;
+        };
+        void resident.exited.then(onExit, onExit);
+        return {
+          ...(workspaceGitBaseline ? { workspaceGitBaseline } : {}),
+          maxActiveTurns: this.maxActiveTurns,
+          nativeHandleDigest: handle.nativeHandleDigest,
+          nativeHandleState: handle.nativeHandleState,
+          state: 'open',
+        };
+      } catch (error) {
+        if (loopbackRegistered) this.integration.destroySessionLoopback(body.launchId);
+        let refusal = error;
+        let cleanupProved = true;
+        const failedOpenClose = closeResident;
+        if (failedOpenClose) {
+          try {
+            cleanupProved = await raceNativeOpenWait(
+              openControl,
+              () =>
+                failedOpenClose().then(
+                  () => true,
+                  () => false
+                ),
+              () => harnessError('cleanup_required'),
+              { cleanup: true }
+            );
+          } catch {
+            cleanupProved = false;
+          }
+        }
+        if (closeResident && !cleanupProved) {
+          // The refused host may still be live: keep its control material and Thread reservation.
+          this.unprovedResidents += 1;
+          this.draining = true;
+          refusal = harnessError('cleanup_required');
+        } else {
+          await rm(sessionDirectory, { force: true, recursive: true }).catch(() => undefined);
+          LIVE_THREAD_BINDINGS.delete(threadKey);
+        }
+        throw refusal;
       }
-      session.established = handle.nativeHandleState === 'ready';
-      this.sessions.set(session.bindingId, session);
-      // The Turn runner fails an active Turn itself when the host ends; the binding only closes.
-      const onExit = () => {
-        if (!session.closing) session.failed = true;
-      };
-      void resident.exited.then(onExit, onExit);
-      return {
-        ...(workspaceGitBaseline ? { workspaceGitBaseline } : {}),
-        maxActiveTurns: this.maxActiveTurns,
-        nativeHandleDigest: handle.nativeHandleDigest,
-        nativeHandleState: handle.nativeHandleState,
-        state: 'open',
-      };
-    } catch (error) {
-      if (loopbackRegistered) this.integration.destroySessionLoopback(body.launchId);
-      let refusal = error;
-      if (
-        closeResident &&
-        !(await closeResident().then(
-          () => true,
-          () => false
-        ))
-      ) {
-        // The refused host may still be live: keep its control material and Thread reservation.
-        this.unprovedResidents += 1;
-        this.draining = true;
-        refusal = harnessError('cleanup_required');
-      } else {
-        await rm(sessionDirectory, { force: true, recursive: true }).catch(() => undefined);
-        LIVE_THREAD_BINDINGS.delete(threadKey);
-      }
-      throw refusal;
+    } finally {
+      this.ownerSignal?.removeEventListener('abort', withdrawOpen);
+      if (!admission?.openControl) openControl.disarm();
     }
   }
 
@@ -1184,6 +1264,7 @@ interface WorkerLifetime {
   readonly runtime: ResidentRuntime;
   readonly selector: HarnessSessionSelectorBody;
   readonly result: Promise<WorkerShimDisposition>;
+  readonly openControl: NativeOpenControl;
   state?: WorkerShimObservation['state'];
   child?: WorkerResidentSession;
   closeChild?: () => Promise<void>;
@@ -1303,6 +1384,11 @@ export class WorkerShim implements WorkerShimPort {
       })
     )
       return 'refused';
+    const openControl = createNativeOpenControl(
+      body.openAllowanceMs,
+      LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+      SYSTEM_WORKER_CLOCK
+    );
     const entry: WorkerLifetime = {
       start: { ...worker, resume: body.resume },
       stopScope: adapter.stop ?? { kind: 'best-effort' },
@@ -1313,6 +1399,7 @@ export class WorkerShim implements WorkerShimPort {
       },
       opened: false,
       stopped: false,
+      openControl,
       result: Promise.resolve().then(() => this.open(entry, body)),
     };
     this.workers.set(worker.workerId, entry);
@@ -1329,6 +1416,7 @@ export class WorkerShim implements WorkerShimPort {
     }
     if (!entry.stopped) {
       entry.stopped = true;
+      if (!entry.opened) entry.openControl.abort(harnessError('stale'));
       if (entry.state !== 'exited') entry.state = 'stopping';
       // Handle inspection may need the child to close before the open can finish.
       if (!entry.opened) void entry.closeChild?.().catch(() => undefined);
@@ -1579,10 +1667,14 @@ export class WorkerShim implements WorkerShimPort {
       if (!isCurrent()) throw harnessError('stale');
       await entry.runtime.openSession(body, {
         isCurrent,
+        openControl: entry.openControl,
         handoffChild: (child) => {
           entry.child = child;
           let closing: Promise<void> | undefined;
-          entry.closeChild = () => (closing ??= Promise.resolve().then(() => child.close()));
+          entry.closeChild = () =>
+            (closing ??= Promise.resolve().then(() =>
+              child.close(entry.opened ? undefined : entry.openControl.deadline)
+            ));
           const exited = () => {
             entry.state = 'exited';
           };
@@ -1602,6 +1694,8 @@ export class WorkerShim implements WorkerShimPort {
       if (entry.child.childState() === 'absent') entry.state = 'exited';
       else if (entry.state !== 'exited') entry.state = 'stopping';
       return reasonCode(error) === 'cleanup_required' || entry.stopped ? 'unknown' : 'refused';
+    } finally {
+      entry.openControl.disarm();
     }
   }
 }
@@ -1667,7 +1761,11 @@ export async function runWorkerHarness(
       }
       if (!owner) {
         owner = {
-          harness: new WorkerHarness({ environment: options.environment, integration }),
+          harness: new WorkerHarness({
+            environment: options.environment,
+            integration,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }),
           nextSequence: 0,
         };
         harnesses.set(command.harnessInstanceId, owner);

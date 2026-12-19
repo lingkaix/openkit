@@ -35,6 +35,7 @@ import { WorkerControlError, type WorkerControlFetch } from '../control-client.j
 import { WorkerHarness } from '../harness.js';
 import type { SandboxIntegrationClient } from '../integration-client.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
+import { createNativeOpenControl } from '../native-open-control.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import {
   RuntimeCaptureStoppedError,
@@ -2599,11 +2600,10 @@ describe('OpenCode resident adapter', () => {
       child.emit('close', 0, null);
       return true;
     };
-    const deadline = new LifecycleDeadline(250, 40);
+    const openControl = createNativeOpenControl(250, 40);
     const started = performance.now();
     await delay(50);
     const adapter = createOpenCodeAdapter({
-      openDeadline: deadline,
       loadClient: async () => {
         await delay(40);
         return failingModule('prompt');
@@ -2612,7 +2612,10 @@ describe('OpenCode resident adapter', () => {
       spawnServer: () => child,
     });
     await expect(
-      adapter.openSession(openInput(makeRoots(), loopback('held-open', 'http://127.0.0.1:9')))
+      adapter.openSession({
+        ...openInput(makeRoots(), loopback('held-open', 'http://127.0.0.1:9')),
+        openControl,
+      })
     ).rejects.toThrow(/did not listen/);
     expect(performance.now() - started).toBeLessThan(750);
     expect(child.exitCode).toBe(0);
@@ -2664,17 +2667,16 @@ describe('OpenCode resident adapter', () => {
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
     try {
       const f = timelineFixture('new');
-      const deadline = new LifecycleDeadline(200, 40);
+      const openControl = createNativeOpenControl(200, 40);
       const adapter = createOpenCodeAdapter({
-        openDeadline: deadline,
         loadClient: async () => ({ OpenCode: { make: () => f.client } }),
         resolveBinary: () => '/unused',
         spawnServer: () => f.child,
       });
-      const session = await adapter.openSession(openInput(f.layout, f.creds));
+      const session = await adapter.openSession({ ...openInput(f.layout, f.creds), openControl });
       sessions.push(session);
       now = 250;
-      expect(deadline.remainingMs()).toBe(0);
+      expect(openControl.deadline.remainingMs()).toBe(0);
       const turn = await session.startTurn(
         turnInput(f.layout, f.creds, 'after-idle', 'prompt-model')
       );
@@ -3860,6 +3862,7 @@ describe('OpenCode resident adapter', () => {
         capabilityLoopbackCredential: credential('harness-capability'),
         effectiveSetupGeneration: 1,
         inferenceLoopbackCredential: credential('harness-inference'),
+        openAllowanceMs: 60_000,
         resume: null,
         threadId: 'th_00000000-0000-7ec0-b284-bff6fc8d1f4c',
         workspaceId: 'ws_00000000-0000-7099-952e-2dc83159e133',
@@ -3883,6 +3886,7 @@ describe('OpenCode resident adapter', () => {
         capabilityLoopbackCredential: credential('harness-capability-2'),
         effectiveSetupGeneration: 1,
         inferenceLoopbackCredential: credential('harness-inference-2'),
+        openAllowanceMs: 60_000,
         resume: null,
         threadId: 'th_00000000-0000-76ed-aef1-ce3441b44588',
         workspaceId: 'ws_00000000-0000-7099-952e-2dc83159e133',
@@ -6041,6 +6045,7 @@ describe('W4 round-eight refused setup cleanup', () => {
             capabilityLoopbackCredential: credential(`capability-${id}`),
             effectiveSetupGeneration: 1,
             inferenceLoopbackCredential: credential(`inference-${id}`),
+            openAllowanceMs: 60_000,
             resume,
             threadId: 'th_00000000-0000-7912-a2a7-b0a76905d908',
             workspaceId: 'ws_00000000-0000-7533-a1af-6d78aa286488',

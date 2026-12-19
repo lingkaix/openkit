@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { setTimeout as delay } from 'node:timers/promises';
 
 /** Monotonic and diagnostic clock surface for worker-control schedules and deadlines. */
 export interface WorkerClock {
@@ -12,11 +11,30 @@ export interface WorkerClock {
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
-/** Production clock backed by the process monotonic timer, epoch clock, and Node promise timers. */
+/** Production clock backed by the process monotonic timer, epoch clock, and Node timers. */
 export const SYSTEM_WORKER_CLOCK: WorkerClock = {
   now: () => performance.now(),
   epochMs: () => Date.now(),
-  sleep: (ms, signal) => delay(ms, undefined, signal ? { signal } : undefined),
+  sleep: (ms, signal) =>
+    new Promise<void>((resolve, reject) => {
+      const abortError = () =>
+        signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
+      const cleanup = () => signal?.removeEventListener('abort', abort);
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, ms);
+      const abort = () => {
+        clearTimeout(timer);
+        cleanup();
+        reject(abortError());
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+    }),
 };
 
 /** Shared lifecycle defaults; adapter-specific limits stay in their owners until adoption. */

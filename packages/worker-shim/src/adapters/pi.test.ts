@@ -1385,7 +1385,9 @@ ${
       outcomePromise,
       new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
     ]);
-    expect(outcome instanceof Error ? outcome.message : outcome).toBe('Pi host request timed out.');
+    expect(outcome instanceof Error ? outcome.message : outcome).toBe(
+      'Pi session open deadline expired.'
+    );
     expect(outcome).toBeInstanceOf(Error);
     expect(clock.now() - started).toBeLessThan(LIFECYCLE_DEFAULTS.nativeOpenMs);
     expect(clock.pendingTimers()).toBe(0);

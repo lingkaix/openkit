@@ -142,10 +142,9 @@ const HARNESS_LOGIN_PATH = '/worker-control/harness/login';
 /** One serial poll interval plus one response-header bound; never the result deadline. */
 const HARNESS_DELIVERY_PROOF_MS = 1_250;
 
-/** Original private wire bytes for one unsettled, proof-capable live delivery. */
+/** One unsettled, proof-capable live delivery of original private authority. */
 interface HarnessDelivery {
   readonly command: NanoHostHarnessCommand;
-  readonly wire: string;
   readonly integrationBindingRef: string;
   readonly sandboxBindingRef: string;
   readonly releaseTimer: ReturnType<typeof setTimeout>;
@@ -422,7 +421,8 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
         signal?: AbortSignal,
         setLaunchCheck?: (
           check: (adoptionContradicted?: boolean) => void | Promise<void>,
-          workspaceId?: string
+          workspaceId?: string,
+          mintSessionOpenHandoff?: () => NanoHostHarnessCommand
         ) => void
       ) => NanoHostHarnessCommand | null | Promise<NanoHostHarnessCommand | null>)
     | undefined;
@@ -1594,6 +1594,14 @@ export function registerNanoHostSessionSemanticRoutes(
     clearTimeout(delivery.releaseTimer);
     if (delivery.proofTimer) clearTimeout(delivery.proofTimer);
   };
+  /** Compares repeated carriage after removing the one live-only session-open allowance. */
+  const repeatedCarriageInvariant = (command: NanoHostHarnessCommand) => {
+    if (command.operation !== 'session.open') return command;
+    const body = Object.fromEntries(
+      Object.entries(command.body).filter(([name]) => name !== 'openAllowanceMs')
+    );
+    return { ...command, body };
+  };
   /** Reads exact dispatched authority off-Main; an accepted result or fenced successor always wins. */
   const pendingDelivery = async (command: NanoHostHarnessCommand, signal?: AbortSignal) => {
     if (!input.nativeStorage && !input.coreDb) return undefined;
@@ -1850,6 +1858,7 @@ export function registerNanoHostSessionSemanticRoutes(
           const launch: {
             check?: (adoptionContradicted?: boolean) => void | Promise<void>;
             workspaceId?: string;
+            mintSessionOpenHandoff?: () => NanoHostHarnessCommand;
           } = {};
           if (command) {
             if (!input.harnessCommandDispatched)
@@ -1860,9 +1869,12 @@ export function registerNanoHostSessionSemanticRoutes(
               command = await input.harnessCommandDispatched(
                 selectedCommand,
                 request.signal,
-                (check, workspaceId) => {
+                (check, workspaceId, mintSessionOpenHandoff) => {
                   launch.check = check;
                   if (workspaceId) launch.workspaceId = workspaceId;
+                  if (mintSessionOpenHandoff) {
+                    launch.mintSessionOpenHandoff = mintSessionOpenHandoff;
+                  }
                 }
               );
             } catch (error) {
@@ -1903,11 +1915,44 @@ export function registerNanoHostSessionSemanticRoutes(
             await failDelivery(handed);
             return context.body(null, 204);
           }
+          const unrefreshedHandoffCommand = handed;
           const handoff = (fenced: boolean): Response => {
             if (fenced || !canHandOff()) return context.body(null, 204);
+            let handedCommand = unrefreshedHandoffCommand;
+            if (handedCommand.operation === 'session.open') {
+              if (!launch.mintSessionOpenHandoff) {
+                throw new Error('NanoHost session.open lacks live handoff authority.');
+              }
+              try {
+                handedCommand = launch.mintSessionOpenHandoff();
+              } catch {
+                // No byte was emitted; the original invocation deadline owns the refusal.
+                return context.body(null, 204);
+              }
+            }
+            const handed = handedCommand;
             const wire = JSON.stringify(handed);
-            if (delivery && delivery.wire !== wire)
-              throw new Error('NanoHost Harness repeated carriage changed its exact handed.');
+            if (delivery) {
+              const previousAllowance =
+                delivery.command.operation === 'session.open' &&
+                typeof delivery.command.body.openAllowanceMs === 'number'
+                  ? delivery.command.body.openAllowanceMs
+                  : undefined;
+              const nextAllowance =
+                handed.operation === 'session.open' &&
+                typeof handed.body.openAllowanceMs === 'number'
+                  ? handed.body.openAllowanceMs
+                  : undefined;
+              if (
+                canonicalJsonText(repeatedCarriageInvariant(delivery.command)) !==
+                  canonicalJsonText(repeatedCarriageInvariant(handed)) ||
+                (handed.operation === 'session.open' &&
+                  (previousAllowance === undefined ||
+                    nextAllowance === undefined ||
+                    nextAllowance > previousAllowance))
+              )
+                throw new Error('NanoHost Harness repeated carriage changed its exact handed.');
+            }
             const encodedAt = performance.now();
             if (!delivery && progress?.get(handed.harnessInstanceId) === handed.sequence) {
               const selected = handed;
@@ -1918,7 +1963,6 @@ export function registerNanoHostSessionSemanticRoutes(
               releaseTimer.unref();
               delivery = {
                 command: handed,
-                wire,
                 integrationBindingRef: sandboxIntegrationBindingRef,
                 sandboxBindingRef,
                 releaseTimer,

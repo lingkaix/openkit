@@ -63,6 +63,10 @@ export interface SupervisedProcessSpec {
   readonly env: NodeJS.ProcessEnv;
   readonly stdio?: 'pipes' | 'ignore-stdin' | 'ignore-stdin-with-fd3' | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Existing deadline consumed when `signal` starts cleanup; omission keeps the independent stop default. */
+  readonly signalStopDeadline?: LifecycleDeadline | undefined;
+  /** Adapter-owned signal escalation window used when `signal` starts cleanup. */
+  readonly signalStopTermGraceMs?: number | undefined;
   readonly clock?: WorkerClock | undefined;
   readonly onExit?:
     | ((info: { readonly code: number | null; readonly signal: NodeJS.Signals | null }) => void)
@@ -1384,9 +1388,15 @@ export async function startSupervisedProcess(
 
   if (spec.signal) {
     const onAbort = () => {
-      void stop();
+      void stop({
+        ...(spec.signalStopDeadline ? { deadline: spec.signalStopDeadline } : {}),
+        ...(spec.signalStopTermGraceMs !== undefined
+          ? { termGraceMs: spec.signalStopTermGraceMs }
+          : {}),
+      }).catch(() => undefined);
     };
-    spec.signal.addEventListener('abort', onAbort, { once: true });
+    if (spec.signal.aborted) onAbort();
+    else spec.signal.addEventListener('abort', onAbort, { once: true });
     void exitPromise.finally(() => {
       spec.signal?.removeEventListener('abort', onAbort);
     });

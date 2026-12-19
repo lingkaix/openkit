@@ -153,6 +153,7 @@ it.each([
         bindingCompatibilityKey: hash('setup'),
         capabilityLoopbackCredential: credential(`cap-${id}`),
         inferenceLoopbackCredential: credential(`inf-${id}`),
+        openAllowanceMs: 60_000,
         effectiveSetupGeneration: 1,
         resume,
         threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
