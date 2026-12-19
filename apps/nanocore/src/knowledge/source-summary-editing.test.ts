@@ -30,7 +30,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
-import { retainTestServerWorkReader, shutdownTestStoreWorker } from '../test-support/store.js';
+import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { prepareKnowledgeMaintenance } from './knowledge-agent-maintenance.js';
@@ -81,8 +81,7 @@ async function fixture(
   if (initialize) applyMigrations(coreDb);
   const userId = initialize ? ensureLocalUser(coreDb) : seed.userId;
   const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
-  const { reader, store } = await openTestServerWork(coreDb, runtimeConfigManager);
-  retainTestServerWorkReader(reader);
+  const { store } = await openTestServerWork(coreDb, runtimeConfigManager);
   const workspace = initialize
     ? await store.createWorkspace('Source description correction')
     : store.getWorkspace(baseline.workspace.id);
