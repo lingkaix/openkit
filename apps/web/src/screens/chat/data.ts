@@ -1585,7 +1585,7 @@ export function useCreateThread() {
 
 export type DecisionItem = Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }>;
 
-function decisionRequestId(item: DecisionItem) {
+export function decisionRequestId(item: DecisionItem) {
   return item.type === 'approval-request' ? item.approvalRequestId : item.userInputRequestId;
 }
 

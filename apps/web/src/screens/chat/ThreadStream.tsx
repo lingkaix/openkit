@@ -29,6 +29,7 @@ import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
 import { openHrefForRow } from '../workspace/data';
 import { availableApprovalEffect } from './approval-effect';
 import {
+  decisionRequestId,
   type ThreadItem,
   useDecisionItem,
   useLiveThreadItems,
@@ -1432,6 +1433,23 @@ export function ThreadStream({
       !live.isError &&
       connection.connected
   );
+  // A new attention row can arrive before the dashboard poll. Check once on opening
+  // the exact Item. An omitted request still has no response controls after this read.
+  const requestId =
+    selected.item && openRow && decisionId ? decisionRequestId(selected.item) : null;
+  const missingRequest =
+    requestId &&
+    dashboard &&
+    !live.isError &&
+    !attention.isError &&
+    connection.connected &&
+    !dashboard.pendingRequests?.some((request) => request.requestId === requestId)
+      ? requestId
+      : null;
+  const refreshDashboard = live.refetch;
+  useEffect(() => {
+    if (missingRequest) void refreshDashboard({ cancelRefetch: false });
+  }, [missingRequest, refreshDashboard]);
   if (holdContent) {
     return (
       <div className="flex min-h-dvh flex-col gap-5" aria-busy="true">

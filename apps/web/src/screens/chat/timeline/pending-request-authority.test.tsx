@@ -202,6 +202,34 @@ describe('Pending Request authority in the Thread decision sheet', () => {
     });
   });
 
+  it('rechecks a newly visible question when the opening dashboard predates the request', async () => {
+    const fresh = deferred<unknown>();
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ ...dashboard(), pendingRequests: [] })
+      .mockReturnValue(fresh.promise);
+    const { answer } = openRequest({ operations: { 'thread.dashboard': read } });
+    const dialog = await decision();
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(dialog.queryByRole('button', { name: 'Submit answers' })).toBeNull();
+    fresh.resolve({
+      ...dashboard(),
+      pendingRequests: [
+        {
+          requestId: 'question-one',
+          state: 'pending',
+          resolution: null,
+          ending: null,
+          disposition: null,
+          canRespond: false,
+        },
+      ],
+    });
+    expect(await dialog.findByRole('button', { name: 'Submit answers' })).toBeDisabled();
+    expect(answer).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a ninth request inspectable without treating a historical Item as current authority', async () => {
     const { answer } = openRequest({ state: 'omitted' });
     const dialog = await decision();

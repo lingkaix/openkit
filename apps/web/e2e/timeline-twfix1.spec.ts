@@ -122,6 +122,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         steer: null,
       };
     };
+    const userInputRequestId = 'uir1';
     const questionValue = ItemSchema.parse({
       id: questionId,
       owner: { kind: 'workspace', workspaceId },
@@ -130,7 +131,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       type: 'user-input-request',
       status: 'completed',
       responsibleUserId: userId,
-      userInputRequestId: 'uir1',
+      userInputRequestId,
       prompt: questionText,
       questions: [
         {
@@ -270,7 +271,14 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
             turnId: turn.id,
             itemId: questionId,
           },
-          actions: [],
+          actions: [
+            {
+              kind: 'answer_question',
+              label: 'Answer',
+              method: 'POST',
+              href: '/api/app/operations/question.answer',
+            },
+          ],
         },
         {
           id: 'att-missing',
@@ -317,7 +325,17 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
           completedAt: string | null;
         }[];
         now?: unknown;
+        pendingRequests?: unknown[];
       };
+      body.pendingRequests = [
+        {
+          requestId: userInputRequestId,
+          state: 'pending',
+          resolution: null,
+          ending: null,
+          disposition: null,
+        },
+      ];
       const match = body.turns?.find((entry) => entry.id === turn.id) ?? body.turns?.at(-1);
       if (match) {
         match.status = 'running';
