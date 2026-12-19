@@ -1901,6 +1901,7 @@
         "apps/nanocore/src/providers/llm-config.ts",
         "apps/nanocore/src/providers/profile-capabilities.ts",
         "apps/nanocore/src/providers/registry.ts",
+        "apps/nanocore/src/runtime/action-http.ts",
         "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts",
         "apps/nanocore/src/runtime/worker-control-gateway.ts",
         "apps/nanocore/src/runtime/worker-mcp-capture.ts",

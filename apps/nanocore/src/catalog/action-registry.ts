@@ -11,11 +11,13 @@ import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import {
   type ActionField,
   type ConnectorAction,
+  type ConnectorDeclaration,
   ConnectorDeclarationSchema,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
+import { connectorEndpoint } from '../runtime/action-http.js';
 
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -58,6 +60,66 @@ function checkField(field: ActionField, depth = 0): void {
         invalid('Invalid Action enum.');
       break;
   }
+}
+
+function validateMapping(action: ConnectorDeclaration['actions'][number]) {
+  checkField(action.input);
+  checkField(action.output);
+  const { body, path, response } = action.http;
+  const endpoint = connectorEndpoint(path);
+  if (!Object.keys(action.output.properties).length || response !== endpoint.response)
+    invalid('Missing output projection or incompatible business envelope.');
+  if (body.corporationId?.from !== 'connection') invalid('Missing trusted account.');
+  const used = new Set<string>();
+  for (const [name, source] of Object.entries(body)) {
+    if (source.from === 'input') {
+      if (!Object.hasOwn(action.input.properties, source.field) || used.has(source.field))
+        invalid('Invalid or ambiguous input mapping.');
+      used.add(source.field);
+    }
+    if (source.from === 'connection' && name !== 'corporationId')
+      invalid('Invalid Connection mapping.');
+  }
+  if (
+    Object.keys(action.input.properties).some((name) => !used.has(name)) ||
+    Object.hasOwn(action.input.properties, 'corporationId')
+  )
+    invalid('Unused input or account override.');
+  for (const target of action.targets) {
+    const source = body[target];
+    if (
+      !source ||
+      source.from === 'constant' ||
+      (source.from === 'input' && !action.input.required.includes(source.field))
+    )
+      invalid('Target must identify an exact required field or account.');
+  }
+  const requiredInput = (name: string) => {
+    const mapping = body[name];
+    if (mapping?.from !== 'input' || !action.input.required.includes(mapping.field))
+      invalid('Missing required request field.');
+    return action.input.properties[mapping.field]!;
+  };
+  if (response === 'report') {
+    const shops = requiredInput('shopIds');
+    if (
+      shops.type !== 'array' ||
+      shops.items.type !== 'string' ||
+      requiredInput('businessDate').type !== 'string' ||
+      requiredInput('currency').type !== 'string' ||
+      requiredInput('page').type !== 'object'
+    )
+      invalid('Report requires shops, a business date, currency and pagination.');
+    if (endpoint.kind === 'dishes' && requiredInput('itemTypes').type !== 'array')
+      invalid('Dish report requires item types.');
+  } else if (endpoint.kind !== 'shops') {
+    if (requiredInput('shopId').type !== 'string') invalid('Missing shop identifier.');
+    if (endpoint.kind === 'stock') {
+      if (requiredInput('sizeUIDs').type !== 'array') invalid('Stock requires size identifiers.');
+    } else if (body.channelType?.from !== 'constant' || body.channelType.value !== 'POS')
+      invalid('Menu channel must be fixed to POS.');
+  }
+  if (!action.targets.includes(endpoint.target)) invalid('Missing shop or group selector.');
 }
 
 /** Compilation never resolves a grant, touches a network or mutates the declaration supplied by the caller. */

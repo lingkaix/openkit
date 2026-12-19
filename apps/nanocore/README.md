@@ -890,3 +890,5 @@ The [resource catalog](src/catalog/README.md) retains administrator-staged HTTP 
 `action.search` and `action.describe` read the current Workspace's active Light App exports through the Kernel. Both require Action discovery and Workspace read access. Search checks eligibility before applying the limit. Use the returned app ID, Action ID, definition digest and schema revision together when describing a result. A stale or retired selection requires a new search. Only exported fields with representable bounds and classifications appear. Discovery cannot authorize a call.
 
 For `action.read` and `action.call`, Workspace admission checks the Action right and the target's native Workspace right through the same current authority checks. Reads require `action.read` and `workspace.read`. Mutations require `action.execute` and `workspace.write`. These checks run before lookup and repeat on admission recheck.
+
+The Gateway prepares RestoSuite reads from a pinned connector mapping. The [runtime guide](src/runtime/README.md#signed-connector-reads) describes the transport boundary. No live HTTP sink is connected to the Action routes.
