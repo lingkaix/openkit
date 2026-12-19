@@ -566,11 +566,6 @@ const connectorVersions = z
   .array(
     z.strictObject({
       scope: z.enum(['workspace', 'server']),
-      entryId: z
-        .string()
-        .max(128)
-        .regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/),
-      version: z.string().regex(LOWERCASE_SHA256_PATTERN),
       bindingRevision: z.int().positive(),
     })
   )
