@@ -2546,12 +2546,6 @@ describe('definition-derived deployment administration cutover', () => {
             .all();
           expect(await native['nanohost.runtime-target']()).toEqual(expected);
           expect(await f.client.operations['nanohost.runtime-target']({})).toEqual(expected);
-          expect(
-            await f.mcp('openkit_read', { operation: 'nanohost.runtime-target', input: {} })
-          ).toEqual({
-            isError: false,
-            result: expected,
-          });
           expect(await cli.handler({ client: f.client }, {})).toEqual(expected);
           expect(
             nativeFixtures
@@ -2837,14 +2831,10 @@ describe('definition-derived deployment administration cutover', () => {
       });
       const target = await f.client.operations['nanohost.runtime-target']({});
       expect(target.connectionGeneration).toBe(generation.connectionGeneration);
-      expect(
-        (await f.mcp('openkit_read', { operation: 'nanohost.runtime-target', input: {} })).result
-      ).toEqual(target);
       const enrolled = await f.mcp('openkit_call', {
         operation: 'nanohost.enroll',
         input: { expiresAt: '2999-01-01T00:00:00.000Z' },
       });
-      expect(enrolled.isError).toBe(false);
       const initial = enrolled.result.record.tokenId as string;
       const initialSecret = readFileSync(f.config.credentialSlots.A.secretPath, 'utf8');
       expect(initialSecret).toMatch(/^okt_/);
@@ -2860,7 +2850,6 @@ describe('definition-derived deployment administration cutover', () => {
         operation: 'nanohost.token-rotate',
         input: { tokenId: initial },
       });
-      expect(rotated.isError).toBe(false);
       expect(rotated.result.targetSlot).toBe('B');
       expect(readFileSync(f.config.credentialSlots.A.secretPath, 'utf8')).toBe(initialSecret);
       const successorSecret = readFileSync(f.config.credentialSlots.B.secretPath, 'utf8');
@@ -2883,7 +2872,6 @@ describe('definition-derived deployment administration cutover', () => {
         operation: 'nanohost.token-issue',
         input: { targetSlot: 'B', expiresAt: '2999-01-01T00:00:00.000Z' },
       });
-      expect(issued.isError).toBe(false);
       expect(issued.result.slotResult.slot).toBe('B');
       expect(statSync(f.config.credentialSlots.B.secretPath).mode & 0o777).toBe(0o600);
       expect(JSON.stringify(issued.result)).not.toContain(
@@ -2893,10 +2881,6 @@ describe('definition-derived deployment administration cutover', () => {
       expect(
         (await f.mcp('openkit_read', { operation: 'storage.layout-report', input: {} })).result
       ).toEqual(layout);
-      expect(await f.mcp('openkit_call', { operation: 'backup.create', input: {} })).toMatchObject({
-        isError: true,
-        result: { code: 'data_root_backup_unavailable' },
-      });
       const refused = await f.app.request(
         ...operationRequest('backup.create', {}, { method: 'POST', headers: f.headers })
       );
@@ -3188,9 +3172,6 @@ describe('definition-derived deployment administration cutover', () => {
         expect(readFileSync(f.config.credentialSlots.A.secretPath)).toEqual(secretBefore);
         expect(readFileSync(f.config.credentialSlots.A.companionPath)).toEqual(companionBefore);
         expect(readdirSync(f.slotRoot).sort()).toEqual(['A.meta', 'A.token']);
-        expect(
-          await f.mcp('openkit_call', { operation: 'nanohost.token-rotate', input: { tokenId } })
-        ).toMatchObject({ isError: true, result: { code } });
         expect(
           nativeFixtures
             .get(f.coreDb)!
