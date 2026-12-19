@@ -407,6 +407,10 @@ it('keeps both original Core stages native and FULL-acknowledged before contact 
   expect(await f.coldRows()).toEqual(original);
   expect([...STANDALONE_AUDIT_STAGES].sort()).toEqual([
     'administration.configuration.apply',
+    'administration.connector-disable',
+    'administration.connector-remove',
+    'administration.connector-select',
+    'administration.connector-stage',
     'administration.server-mcp-create',
     'administration.server-mcp-remove',
     'administration.server-mcp-select-version',

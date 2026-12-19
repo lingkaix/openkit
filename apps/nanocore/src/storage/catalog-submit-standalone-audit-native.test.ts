@@ -434,6 +434,10 @@ it('acknowledges exact native admission before publishing the inactive candidate
   ).toBe(tree[0]!.contentBase64);
   expect([...STANDALONE_AUDIT_STAGES].sort()).toEqual([
     'administration.configuration.apply',
+    'administration.connector-disable',
+    'administration.connector-remove',
+    'administration.connector-select',
+    'administration.connector-stage',
     'administration.server-mcp-create',
     'administration.server-mcp-remove',
     'administration.server-mcp-select-version',
