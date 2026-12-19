@@ -307,14 +307,14 @@ describe('Discord original durable stage boundaries', () => {
       expect(f.retained(event.id)).toMatchObject({ origin_json: null, receipt_digest: null });
     }
     const pending = [f.retained(firstEvent.id), f.retained(secondEvent.id)];
-    const binding = f.channel.binding(actor);
+    const binding = await f.channel.binding(actor);
     const durable = { challenges: challenges(), bindings: bindings() };
     const disclosures = () =>
       f.sqlite.prepare('SELECT * FROM channel_disclosures ORDER BY token_digest').all();
     const beforeReopen = disclosures();
     f.sqlite.exec('DROP TRIGGER fail_settlement');
     await f.restart();
-    expect(f.channel.binding(actor)).toEqual(binding);
+    expect(await f.channel.binding(actor)).toEqual(binding);
     expect({ challenges: challenges(), bindings: bindings() }).toEqual(durable);
     expect(disclosures()).toEqual(beforeReopen);
     expect([f.retained(firstEvent.id), f.retained(secondEvent.id)]).toEqual(pending);
@@ -411,9 +411,9 @@ describe('Discord signed transport and account binding', () => {
       'unavailable'
     );
     await f.restart();
-    expect(f.channel.binding(actor)?.externalAccountId).toBe(discordUserId);
+    expect((await f.channel.binding(actor))?.externalAccountId).toBe(discordUserId);
     await f.channel.revoke(actor);
-    expect(f.channel.binding(actor)).toBeNull();
+    expect(await f.channel.binding(actor)).toBeNull();
     expect(content(await f.send('inspect', f.target))).toContain('binding');
     expect(f.inspectPending).not.toHaveBeenCalled();
   });
@@ -429,7 +429,7 @@ describe('Discord signed transport and account binding', () => {
       'unavailable'
     );
     expect(content(await f.send('pair', { actorId: actor.userId }))).toContain('unsupported');
-    expect(f.channel.binding(actor)).toBeNull();
+    expect(await f.channel.binding(actor)).toBeNull();
   });
 
   it('cannot replace another active user binding and revocation also ends open challenges', async () => {
@@ -441,7 +441,7 @@ describe('Discord signed transport and account binding', () => {
     expect(content(await f.send('pair', { challenge: challenge.challenge }))).toContain(
       'active binding'
     );
-    expect(f.channel.binding(actor)?.userId).toBe(actor.userId);
+    expect((await f.channel.binding(actor))?.userId).toBe(actor.userId);
     await f.channel.revoke(other);
     expect(content(await f.send('pair', { challenge: challenge.challenge }))).toContain(
       'unavailable'
@@ -674,7 +674,7 @@ describe('Discord trusted capture origin', () => {
       await f.pair();
       f.view({ kind });
       const disclosure = await f.disclose();
-      const binding = f.channel.binding(actor)!;
+      const binding = (await f.channel.binding(actor))!;
       const input = f.envelope(
         kind === 'approval' ? 'deny' : 'answer',
         {
@@ -739,7 +739,7 @@ describe('Discord trusted capture origin', () => {
     f.actor(other);
     const challenge = await f.channel.beginPairing(other);
     await f.send('pair', { challenge: challenge.challenge });
-    expect(f.channel.binding(other)?.userId).toBe(other.userId);
+    expect((await f.channel.binding(other))?.userId).toBe(other.userId);
     await f.restart();
     expect(content(await f.channel.handleSignedInteraction(input))).toContain('unknown');
     expect(f.retained(eventId)).toEqual(retained);
