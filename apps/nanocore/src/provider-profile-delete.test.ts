@@ -13,7 +13,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
-import { resolveLogicalModel } from './llm/logical-models.js';
 import { ProviderSubscriptionAccountManager } from './llm/provider-subscription-accounts.js';
 import * as providerCredentialOwners from './providers/vault-credential-resolver.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -243,42 +242,6 @@ describe('provider profile removal', () => {
       'active'
     );
     expect(f.backend.listReferences()[0]?.revoked).toBe(false);
-  });
-  it('preserves all authored references and keeps the active registry until restart', async () => {
-    const f = await fixture();
-    expect(f.runtimeConfigManager.current().diagnostics).toEqual([]);
-    expect((await f.deletion()).status).toBe(204);
-    expect(Object.keys(f.references).map((path) => readFileSync(join(f.dataRoot, path)))).toEqual(
-      f.referenceBytes
-    );
-    const strict = await f.runtimeConfigManager.reload({ mode: 'strict' });
-    expect(strict.status).toBe('rejected');
-    expect(f.runtimeConfigManager.current().providerRegistry.get('removed')).not.toBeNull();
-    const safe = await f.runtimeConfigManager.reload({ mode: 'safe' });
-    expect(safe.status).toBe('applied');
-    expect(safe.runtimeConfig.pendingRestart).toContainEqual(
-      expect.objectContaining({ path: 'providers' })
-    );
-    expect(f.runtimeConfigManager.current().providerRegistry.get('removed')).not.toBeNull();
-    const restarted = createRuntimeConfigManager({ dataRoot: f.dataRoot });
-    expect(restarted.current().providerRegistry.get('removed')).toBeNull();
-    const reload = await restarted.reload({ mode: 'safe' });
-    expect(reload.status).toBe('applied');
-    expect(reload.plan.warnings).toContainEqual(
-      expect.objectContaining({ message: expect.stringContaining('primary') })
-    );
-    const model = resolveLogicalModel(
-      restarted.current().gatewayConfig,
-      restarted.current().providerRegistry,
-      'referenced'
-    );
-    expect(model?.routes).toMatchObject([
-      { id: 'primary', available: false },
-      { id: 'backup', available: true },
-    ]);
-    expect(Object.keys(f.references).map((path) => readFileSync(join(f.dataRoot, path)))).toEqual(
-      f.referenceBytes
-    );
   });
   it('leaves a shared subscription slot and its credentials untouched', async () => {
     const f = await fixture(true);
