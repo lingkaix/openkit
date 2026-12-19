@@ -80,6 +80,10 @@ export interface VerifiedLifecycleGate {
   readonly originalKey: string;
 }
 
+function isGeneration(value: unknown): value is string | number {
+  return typeof value === 'string' ? value.trim().length > 0 : Number.isSafeInteger(value);
+}
+
 function assertVersionEvidence(
   ownerModule: CoreOwnerModuleId,
   object: CoreObjectName,
@@ -141,18 +145,7 @@ function assertVersionEvidence(
       }
       return;
     case 'generation':
-      if (
-        versionEvidence.expected === undefined ||
-        versionEvidence.expected === null ||
-        versionEvidence.actual === undefined ||
-        versionEvidence.actual === null ||
-        String(versionEvidence.expected).trim().length === 0 ||
-        String(versionEvidence.actual).trim().length === 0 ||
-        (typeof versionEvidence.expected === 'number' &&
-          !Number.isSafeInteger(versionEvidence.expected)) ||
-        (typeof versionEvidence.actual === 'number' &&
-          !Number.isSafeInteger(versionEvidence.actual))
-      ) {
+      if (!isGeneration(versionEvidence.expected) || !isGeneration(versionEvidence.actual)) {
         throw new LifecycleGateError(
           ownerModule,
           object,
@@ -171,6 +164,14 @@ function assertVersionEvidence(
         );
       }
       return;
+    default:
+      throw new LifecycleGateError(
+        ownerModule,
+        object,
+        'missing_version_evidence',
+        `Unrecognized version evidence for ${object} on ${originalKey}.`,
+        edgeId
+      );
   }
 }
 

@@ -113,3 +113,5 @@ The current live wire identity is `0.7.0`. Release-coupled Core Client admission
 `isRecord` is a browser-safe non-null, non-array object guard for named-field access. It accepts class instances and does not replace schema, prototype, or authority validation.
 
 `src/lifecycle-contract.ts` and `src/lifecycle-commit.ts` expose the v3.1 19-object, 50-state, 70-edge transition graph, the single module-map writer assignment per object, precondition gate validation, and the post-commit effect and original-key readback runner ([lifecycle contract](../../docs/core/lifecycle-contract.json), [module map](../../docs/core/module-map.json)).
+
+Both lifecycle and object fact gates require version evidence. Initial writes prove row absence, revisions compare safe integers, and generations compare nonblank strings or safe integers without conversion. An unknown evidence kind fails with `missing_version_evidence`.

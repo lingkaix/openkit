@@ -94,3 +94,49 @@ test('only SQL mutations outside the mapped owner count', () => {
     'bridge.ts:2 DELETE workspace_registry',
   ]);
 });
+
+test('V1 checks the registered Volume writer even when a transition field is dynamic', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'volume-writer-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = (path) => {
+    const target = join(root, 'apps/nanocore/src', path);
+    mkdirSync(dirname(target), { recursive: true });
+    const source = readFileSync(new URL(`../apps/nanocore/src/${path}`, import.meta.url), 'utf8');
+    writeFileSync(target, source);
+    return { target, source };
+  };
+  file('storage/worker-storage-binding-native.ts');
+  const { target, source } = file('runtime/worker-storage-binding-records.ts');
+  const control = measureLifecycleSource(root);
+  assert.deepEqual(control.unused, []);
+  assert.deepEqual(control.mismatches, []);
+  const probe = (variant) => {
+    assert.notEqual(variant, source);
+    writeFileSync(target, variant);
+    return measureLifecycleSource(root).mismatches;
+  };
+  // Keep the product caller and writer. Change only the V1 gate input.
+  const wrongOwner = source.replace(
+    /ownerModule: 'Execution',(?=\s*object: 'Volume',\s*edgeId: 'V1')/,
+    "ownerModule: 'History',"
+  );
+  await t.test('rejects a different registered module for the same edge', () => {
+    const wrong = probe(wrongOwner);
+    assert.equal(wrong.length, 1);
+    assert.match(wrong[0], /Volume.*History.*Execution/);
+  });
+  await t.test('rejects an unregistered edge independently of the state expression', () => {
+    const dynamic = source.replace("nextState: 'Attached'", "nextState: String('Attached')");
+    assert.deepEqual(probe(dynamic), []);
+    const unknown = probe(dynamic.replace("edgeId: 'V1'", "edgeId: 'V99'"));
+    assert.equal(unknown.length, 1);
+    assert.match(unknown[0], /V99.*known edge/);
+  });
+  await t.test('does not flag a writer overridden by a later spread', () => {
+    const overridden = wrongOwner.replace(
+      "edgeId: 'V1'",
+      "edgeId: 'V1', ...{ ownerModule: 'Execution' }"
+    );
+    assert.deepEqual(probe(overridden), []);
+  });
+});

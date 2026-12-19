@@ -270,10 +270,10 @@ function literalText(node) {
   return current && ts.isStringLiteralLike(current) ? current.text : undefined;
 }
 
-function literalGateTuple(argument, resolveConstText) {
-  argument = unwrap(argument);
-  if (!argument || !ts.isObjectLiteralExpression(argument)) return undefined;
+function literalGateFields(argument, resolveConstText) {
   const values = new Map();
+  argument = unwrap(argument);
+  if (!argument || !ts.isObjectLiteralExpression(argument)) return values;
   for (const property of argument.properties) {
     const name = property.name;
     const key = name && ts.isComputedPropertyName(name) ? unwrap(name.expression) : name;
@@ -289,8 +289,7 @@ function literalGateTuple(argument, resolveConstText) {
       values.set(key.text, literalText(initializer) ?? resolveConstText(initializer));
     }
   }
-  const tuple = fields.map((field) => values.get(field));
-  return tuple.every((value) => value !== undefined) ? tuple : undefined;
+  return values;
 }
 
 /** Use lexical symbols and import aliases only, not type or data-flow analysis. */
@@ -311,6 +310,7 @@ export function measureLifecycleSource(root) {
   const edges = new Map(
     LIFECYCLE_EDGE_CONTRACTS.map(({ id, object, from, to }) => [id, [id, object, from, to]])
   );
+  const owners = new Map(CORE_OBJECT_CONTRACTS.map(({ name, ownerModule }) => [name, ownerModule]));
   const helpers = new Map();
   const callers = new Set();
   const mismatches = [];
@@ -591,8 +591,21 @@ export function measureLifecycleSource(root) {
             [...constObjects(argument)].some((object) =>
               CONST_EDGE_ALLOWLIST.has(`${path}:${line(object)}`)
             );
-          const direct = literalGateTuple(argument, resolveConstText);
-          const tuples = direct ? [direct] : indexedStateTuples(argument);
+          const values = literalGateFields(argument, resolveConstText);
+          const tuple = fields.map((field) => values.get(field));
+          const complete = tuple.every((value) => value !== undefined);
+          const edgeId = values.get('edgeId');
+          const object = values.get('object') ?? edges.get(edgeId)?.[1];
+          const owner = values.get('ownerModule');
+          if (owner !== undefined && owners.has(object) && owners.get(object) !== owner) {
+            mismatches.push(
+              `${path}:${line(node)} ${object} writer ${owner}; expected ${owners.get(object)}`
+            );
+          }
+          if (!complete && edgeId !== undefined && !edges.has(edgeId)) {
+            mismatches.push(`${path}:${line(node)} gate edge ${edgeId}; expected known edge`);
+          }
+          const tuples = complete ? [tuple] : indexedStateTuples(argument);
           if (tuples.length === 0) nonliteral++;
           else {
             literals += tuples.length;
