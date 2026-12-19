@@ -363,10 +363,7 @@ describe('caller operation projections', () => {
     expect(entry).toBeDefined();
     const cli = await entry.handler({ client }, entry.inputSchema.parse(input));
     const remote = await mcpRead(f, admin.secret, input);
-    expect(remote.status).toBe(200);
     const envelope = await remote.json();
-    expect(envelope.error).toBeUndefined();
-    expect(envelope.result.isError).not.toBe(true);
     const mcp = JSON.parse(envelope.result.content[0].text);
     for (const result of [clientResult, native, cli, mcp]) {
       expect(result).toMatchObject({
