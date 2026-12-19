@@ -36,7 +36,7 @@ The existing `github-release` and `verify-release` jobs generate, upload and ind
 
 Stable promotion additionally verifies the source prerelease's SBOMs and signatures, signs the unchanged subjects at the stable tag, then verifies the stable provenance without rebuilding any artifact. Source-tag attachment names remain unchanged. Only actual tag signing jobs receive `id-token: write` and `attestations: write`; there is no long-lived signing key or App-update signature admission in this cut (#690 remains after v0.1.0).
 
-The detailed testing strategy is documented in `legacy:docs/specs/20260529-test_strategy.md`.
+The current test matrix and verification routing are documented in `docs/cookbooks/testing-and-verification.md`.
 
 The release contract and operator sequence are documented in `legacy:docs/specs/20260829-release_management.md` and `docs/cookbooks/release.md`.
 
