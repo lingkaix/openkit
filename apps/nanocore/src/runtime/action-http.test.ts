@@ -28,7 +28,11 @@ const paths = {
   stock: '/api/v1/local/pos/queryStock',
 } as const;
 
-function pin(kind: keyof typeof paths, region: ConnectorAction['connection']['region'] = 'SEA') {
+function pin(
+  kind: keyof typeof paths,
+  region: ConnectorAction['connection']['region'] = 'SEA',
+  shopFields = schema({ shopId: text })
+) {
   const report = kind === 'sales' || kind === 'dishes';
   const page = schema({ pageNo: count, pageSize: count, total: count });
   const input = report
@@ -48,7 +52,7 @@ function pin(kind: keyof typeof paths, region: ConnectorAction['connection']['re
   const output = report
     ? schema({ rows: array(schema({ amount: schema({ value: text }) })), page })
     : kind === 'shops'
-      ? schema({ list: array(schema({ shopId: text })) })
+      ? schema({ list: array(shopFields) })
       : kind === 'menu'
         ? schema({ menuList: array(schema({ name: text })) })
         : schema({ stockItems: array(schema({ sizeUid: text })) });
@@ -249,20 +253,33 @@ it('withholds a completed read after the account is revoked while awaiting the r
 
 it('refuses redirects, large bodies, malformed envelopes, errors and undeclared value shapes', async () => {
   const sink = fixture();
-  for (const response of [
-    (r: Request) => reply(r, { list: [] }, 1),
-    (r: Request) => reply(r, { code: 5, list: [] }),
-    (r: Request) => reply(r, { list: [{ shopId: false }] }),
-    (r: Request) => reply(r, { list: [{}] }),
-    (r: Request) => reply(r, { list: [], extra: 'x'.repeat(512 * 1024) }),
-    () => Response.redirect('https://invalid.example/'),
-    () => Response.json({ 'openapi-code': '000', 'biz-data': { list: [] } }),
-    () => new Response('not JSON'),
-  ]) {
+  for (const [outcome, response] of [
+    ['failed', (r: Request) => reply(r, { list: [] }, 1)],
+    ['failed', (r: Request) => reply(r, { code: 5, list: [] })],
+    ['denied', (r: Request) => reply(r, { list: [{ shopId: false }] })],
+    ['denied', (r: Request) => reply(r, { list: [{}] })],
+    ['unknown', (r: Request) => reply(r, { list: [], extra: 'x'.repeat(512 * 1024) })],
+    ['unknown', () => Response.redirect('https://invalid.example/')],
+    ['unknown', () => Response.json({ 'openapi-code': '000', 'biz-data': { list: [] } })],
+    ['unknown', () => new Response('not JSON')],
+    ['unknown', (r: Request) => reply(r, { list: [] }, null)],
+    ['unknown', (r: Request) => reply(r, { code: null, list: [] })],
+    [
+      'unknown',
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error('Body lost'));
+            },
+          })
+        ),
+    ],
+  ] as const) {
     sink.exchange.mockImplementationOnce(async (request) => response(request));
-    await expect(prepareConnectorRead(pin('shops'), {}).dispatch(sink)).rejects.toThrow(
-      'Connector read failed'
-    );
+    await expect(prepareConnectorRead(pin('shops'), {}).dispatch(sink)).rejects.toMatchObject({
+      outcome,
+    });
   }
   sink.exchange.mockImplementationOnce(async (request) =>
     reply(request, { code: 1, data: { rows: [], page } })
@@ -288,7 +305,7 @@ it('drops the whole response on credential echoes and never exposes upstream dia
       });
     });
     await expect(prepareConnectorRead(pin('shops'), {}).dispatch(sink)).rejects.toThrow(
-      /^Connector read failed \([a-f0-9-]{36}\)\.$/
+      /^Connector read outcome unknown \([a-f0-9-]{36}\)\.$/
     );
   }
 });
@@ -301,9 +318,14 @@ it('ends an aborted exchange without waiting for the transport or resending', as
     controller.abort();
     return never;
   });
-  await expect(
-    prepareConnectorRead(pin('shops'), {}).dispatch({ ...sink, signal: controller.signal })
-  ).rejects.toThrow('Connector read failed');
+  const plan = prepareConnectorRead(pin('shops'), {});
+  const attempt = plan.dispatch({ ...sink, signal: controller.signal });
+  await expect(attempt).rejects.toMatchObject({
+    outcome: 'unknown',
+    stage: 'exchange',
+    traceId: sink.exchange.mock.calls[0]![0].headers.get('RS-OpenAPI-TraceId'),
+  });
+  await expect(plan.dispatch(sink)).rejects.toThrow('already attempted');
   expect(sink.exchange).toHaveBeenCalledTimes(1);
 });
 
@@ -327,13 +349,20 @@ it('correlates an operator diagnostic without retaining the request or upstream 
     sink.exchange.mockRejectedValueOnce(
       new Error(sink.secretKey, { cause: new Error(sink.appKey) })
     );
-    const attempt = prepareConnectorRead(pin('shops'), {}).dispatch(sink);
-    await expect(attempt).rejects.toThrow('Connector read failed');
+    const plan = prepareConnectorRead(pin('shops'), {});
+    const attempt = plan.dispatch(sink);
+    await expect(attempt).rejects.toMatchObject({
+      outcome: 'unknown',
+      stage: 'exchange',
+      traceId: sink.exchange.mock.calls[0]![0].headers.get('RS-OpenAPI-TraceId'),
+    });
+    await expect(plan.dispatch(sink)).rejects.toThrow('already attempted');
+    expect(sink.exchange).toHaveBeenCalledTimes(1);
     await attempt.catch((failure) => {
       expect(failure.cause === undefined).toBe(true);
       expect(log).toHaveBeenCalledWith(
-        'gateway.connector.read-failed',
-        expect.objectContaining({ traceId: failure.traceId })
+        'gateway.connector.read-unknown',
+        expect.objectContaining({ traceId: failure.traceId, outcome: 'unknown', stage: 'exchange' })
       );
       const recorded = JSON.stringify([log.mock.calls, failure]);
       expect(recorded.includes(sink.appKey) || recorded.includes(sink.secretKey)).toBe(false);
@@ -341,4 +370,71 @@ it('correlates an operator diagnostic without retaining the request or upstream 
   } finally {
     log.mockRestore();
   }
+});
+
+// Mediation, Capability Call. A refusal and a correlated rejection establish different outcomes.
+it('distinguishes pre-send refusal from a confirmed business rejection', async () => {
+  const sink = fixture();
+  const refused = prepareConnectorRead(pin('shops'), {});
+  await expect(refused.dispatch({ ...sink, currentShopIds: () => null })).rejects.toMatchObject({
+    outcome: 'denied',
+    stage: 'admission',
+  });
+  await expect(refused.dispatch(sink)).rejects.toThrow('already attempted');
+  expect(sink.exchange).not.toHaveBeenCalled();
+  sink.exchange.mockImplementationOnce(async (request) => reply(request, { code: 5 }));
+  await expect(prepareConnectorRead(pin('shops'), {}).dispatch(sink)).rejects.toMatchObject({
+    outcome: 'failed',
+    stage: 'response',
+  });
+  expect(sink.exchange).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a timeout after handoff unknown and consumes the plan', async () => {
+  const sink = fixture();
+  sink.exchange.mockImplementationOnce(() => new Promise<Response>(() => {}));
+  const plan = prepareConnectorRead(pin('shops'), {});
+  await expect(plan.dispatch({ ...sink, signal: AbortSignal.timeout(0) })).rejects.toMatchObject({
+    outcome: 'unknown',
+    stage: 'exchange',
+  });
+  await expect(plan.dispatch(sink)).rejects.toThrow('already attempted');
+  expect(sink.exchange).toHaveBeenCalledTimes(1);
+});
+
+// ACTION-REGISTRY-DESIGN-V2-1219 §9. A group request does not authorize each returned shop.
+it('refuses the entire shop list if a returned shop leaves the merchant account in flight', async () => {
+  const sink = fixture();
+  let allowed = new Set(['s1', 's2']);
+  sink.exchange.mockImplementationOnce(async (request) => {
+    allowed = new Set(['s1']);
+    return reply(request, { list: [{ shopId: 's1' }, { shopId: 's2' }] });
+  });
+  await expect(
+    prepareConnectorRead(pin('shops'), {}).dispatch({
+      ...sink,
+      currentShopIds: () => allowed,
+    })
+  ).rejects.toMatchObject({ outcome: 'denied', stage: 'release' });
+  expect(sink.exchange).toHaveBeenCalledTimes(1);
+});
+
+it('checks each raw shop identity before a name-only projection', async () => {
+  const sink = fixture();
+  const listing = pin('shops', 'SEA', schema({ name: text }));
+  const list = (row: Record<string, string>) => {
+    sink.exchange.mockImplementationOnce(async (request) => reply(request, { list: [row] }));
+    return prepareConnectorRead(listing, {}).dispatch(sink);
+  };
+  expect((await list({ shopId: 's1', name: 'visible' })).result).toEqual({
+    list: [{ name: 'visible' }],
+  });
+  await expect(list({ name: 'missing' })).rejects.toMatchObject({
+    outcome: 'denied',
+    stage: 'release',
+  });
+  await expect(list({ shopId: 'other', name: 'outside' })).rejects.toMatchObject({
+    outcome: 'denied',
+    stage: 'release',
+  });
 });

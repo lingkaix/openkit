@@ -118,17 +118,34 @@ function project(field: ActionField, value: unknown, input: boolean): unknown {
   return value;
 }
 
+const readOutcomes = {
+  admission: 'denied',
+  exchange: 'unknown',
+  response: 'failed',
+  release: 'denied',
+} as const;
+type ReadStage = keyof typeof readOutcomes;
+
 /** The trace links the safe result to operator evidence. Never retain the raw request on the thrown error. */
-class ConnectorReadFailure extends Error {
+export class ConnectorReadError extends Error {
+  readonly outcome: (typeof readOutcomes)[ReadStage];
+
   constructor(
     readonly traceId: string,
+    readonly stage: ReadStage,
     { cause }: ErrorOptions
   ) {
-    super(`Connector read failed (${traceId}).`);
+    const outcome = readOutcomes[stage];
+    super(`Connector read ${outcome === 'unknown' ? 'outcome unknown' : outcome} (${traceId}).`);
+    this.outcome = outcome;
     try {
-      logRedactedErrorCause('gateway.connector.read-failed', cause, { traceId });
+      logRedactedErrorCause(`gateway.connector.read-${outcome}`, cause, {
+        traceId,
+        stage,
+        outcome,
+      });
     } catch {
-      // A diagnostic sink failure cannot change the refusal.
+      // A diagnostic sink failure cannot change the outcome.
     }
   }
 }
@@ -216,21 +233,28 @@ export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
   if (report) delete mapped.corporationId;
   const bytes = Buffer.from(JSON.stringify(mapped), 'utf8');
   if (bytes.length > wireLimit) invalid();
-  let sent = false;
+  let consumed = false;
   return {
     targets: Object.freeze(targets),
     async dispatch(sink: GatewaySink) {
-      if (sent) throw new Error('Connector read already attempted.');
-      sent = true;
+      if (consumed) throw new Error('Connector read already attempted.');
+      consumed = true;
+      let stage: ReadStage = 'admission';
       const traceId = randomUUID();
       const signal = AbortSignal.any([sink.signal, AbortSignal.timeout(15_000)]);
-      function recheck() {
+      function recheck(ids: readonly string[]) {
         signal.throwIfAborted();
         const allowed = sink.currentShopIds(pin);
-        if (!allowed || shops.some((id) => !allowed.has(id))) invalid();
+        if (!allowed || ids.some((id) => !allowed.has(id))) invalid();
+      }
+      function requireSuccess(code: unknown) {
+        if (code === 0) return;
+        // Only an explicit error code establishes a rejection.
+        if (Number.isSafeInteger(code)) stage = 'response';
+        invalid();
       }
       try {
-        recheck();
+        recheck(shops);
         if (!/^[!-~]+$/.test(sink.appKey) || !sink.secretKey) invalid();
         const timestamp = String(Date.now());
         const signature = createHash('md5')
@@ -255,19 +279,25 @@ export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
             'RS-OpenAPI-Signature': signature,
           },
         });
-        const response = await exchange(sink, request);
+        // Once handed off, only a correlated reply can settle the external outcome.
+        const response = await exchange(request.signal, async () => {
+          stage = 'exchange';
+          return sink.exchange(request);
+        });
         const raw = await readResponse(response, request.url, signal);
         const envelope = object(JSON.parse(raw));
         rejectEchoes(raw, envelope, sink, signature);
         const code = envelope['openapi-code'];
-        if (envelope.traceId !== traceId || (code !== 0 && code !== '000')) invalid();
+        if (envelope.traceId !== traceId) invalid();
+        if (code !== '000') requireSuccess(code);
         const business = object(envelope['biz-data']);
-        if ((report || Object.hasOwn(business, 'code')) && business.code !== 0) invalid();
+        if (report || Object.hasOwn(business, 'code')) requireSuccess(business.code);
         const data = report ? object(business.data) : business;
         const rows = data[endpoint.collection];
         if (!Array.isArray(rows)) invalid();
+        if (report) object(data.page);
+        stage = 'response';
         if (report) {
-          object(data.page);
           for (const row of rows) {
             const id = object(row).shopId;
             if (
@@ -284,11 +314,12 @@ export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
           invalid();
         if (endpoint.kind === 'menu' && data.shopId !== undefined && data.shopId !== shops[0])
           invalid();
-        const result = object(project(action.output, data, false));
-        recheck();
-        return { traceId, result };
+        // A group request has no shop targets. Check raw IDs before projection can drop them.
+        stage = 'release';
+        recheck(endpoint.kind === 'shops' ? rows.map((row) => shopId(object(row).shopId)) : shops);
+        return { traceId, result: object(project(action.output, data, false)) };
       } catch (cause) {
-        throw new ConnectorReadFailure(traceId, { cause });
+        throw new ConnectorReadError(traceId, stage, { cause });
       }
     },
   };
@@ -318,14 +349,13 @@ function rejectEchoes(raw: string, envelope: unknown, sink: GatewaySink, signatu
 }
 
 /** Bound even a transport that ignores cancellation. A late result cannot be released. */
-async function exchange(sink: GatewaySink, request: Request) {
-  const { signal } = request;
+async function exchange(signal: AbortSignal, send: () => Promise<Response>) {
   signal.throwIfAborted();
   const { promise, reject } = Promise.withResolvers<never>();
   const abort = () => reject(signal.reason);
   signal.addEventListener('abort', abort, { once: true });
   try {
-    return await Promise.race([sink.exchange(request), promise]);
+    return await Promise.race([send(), promise]);
   } finally {
     signal.removeEventListener('abort', abort);
   }
