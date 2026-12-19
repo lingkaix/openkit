@@ -1,5 +1,5 @@
 import { ApiCallError, type GetArtifactResponse } from '@openkit/core-client';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
@@ -24,6 +24,7 @@ import {
 import { useMaterialProposalText, useWorkspaceMaterialRevision } from '../material/data';
 import { MaterialRangeFeedback } from '../material/MaterialRangeFeedback';
 import { ProposalReview } from '../material/ProposalReview';
+import type { AttentionRow } from '../workspace/data';
 import {
   type ArtifactReview,
   type ArtifactReviewDecisionInput,
@@ -47,23 +48,80 @@ export function ArtifactReviewScreen() {
     artifactId = '',
   } = useSurfaceParams('artifact-review');
   const workspaceId = useCurrentWorkspaceId(routeWorkspaceId);
+  const [params] = useSearchParams();
+  const version = params.get('version');
+  const reviewId = params.get('review');
+  if (
+    params.getAll('version').length > 1 ||
+    params.getAll('review').length > 1 ||
+    reviewId === '' ||
+    (version !== null && (!/^[1-9]\d*$/.test(version) || !Number.isSafeInteger(Number(version))))
+  )
+    return (
+      <InlineAlert message="This review address is invalid. Open the review again from Needs you." />
+    );
+  return (
+    <div className="@container/review h-full min-h-0 overflow-y-auto">
+      <ReviewContent
+        workspaceId={workspaceId}
+        artifactId={artifactId}
+        reviewId={reviewId}
+        artifactVersion={version === null ? null : Number(version)}
+        backToGoal={threadPath(routeWorkspaceId, threadId)}
+      />
+    </div>
+  );
+}
+
+type ReviewSource = Extract<AttentionRow['source'], { type: 'artifact_review' }>;
+
+/** Embedded reviews use the row's own Workspace without switching the active Workspace. */
+export function ArtifactReviewPanel({
+  source,
+  blocked = false,
+}: {
+  source: ReviewSource;
+  blocked?: boolean;
+}) {
+  return <ReviewContent {...source} blocked={blocked} />;
+}
+
+function ReviewContent({
+  workspaceId,
+  artifactId,
+  reviewId,
+  artifactVersion,
+  threadId,
+  turnId,
+  backToGoal,
+  blocked = false,
+}: {
+  workspaceId: string | null;
+  artifactId: string;
+  reviewId: string | null;
+  artifactVersion: number | null;
+  threadId?: string;
+  turnId?: string;
+  backToGoal?: string;
+  blocked?: boolean;
+}) {
   const artifact = useArtifact(workspaceId, artifactId);
   const reviews = useArtifactReviews(workspaceId, artifactId);
-  const [searchParams] = useSearchParams();
-  const addressedReviewId = searchParams.get('review');
-  const versionText = searchParams.get('version');
-  const addressedVersion =
-    versionText && /^[1-9]\d*$/.test(versionText) ? Number(versionText) : null;
-  const addressed = addressedReviewId !== null || addressedVersion !== null;
-  const pendingReview = reviews.data?.find((review) => review.decision === null) ?? null;
-  const addressedReview =
-    reviews.data?.find((review) => {
-      if (!addressed) return false;
-      if (addressedReviewId && review.reviewId !== addressedReviewId) return false;
-      if (addressedVersion !== null && review.artifactVersion !== addressedVersion) return false;
-      return true;
-    }) ?? null;
-  const review = addressed ? addressedReview : (pendingReview ?? reviews.data?.at(-1) ?? null);
+  const addressed = reviewId !== null || artifactVersion !== null;
+  const candidates = reviews.data?.filter(
+    (item) =>
+      item.workspaceId === workspaceId &&
+      item.artifactId === artifactId &&
+      (reviewId === null || item.reviewId === reviewId) &&
+      (artifactVersion === null || item.artifactVersion === artifactVersion) &&
+      (threadId === undefined || item.sourceThreadId === threadId) &&
+      (turnId === undefined || item.sourceTurnId === turnId)
+  );
+  const review = addressed
+    ? candidates?.length === 1
+      ? candidates[0]
+      : null
+    : (candidates?.find((item) => item.decision === null) ?? candidates?.at(-1));
   const loadedHead =
     artifact.data && artifact.data.id === artifactId && artifact.data.workspaceId === workspaceId
       ? artifact.data
@@ -82,12 +140,14 @@ export function ArtifactReviewScreen() {
       workspaceId &&
         artifactId &&
         review &&
-        (artifact.isSuccess || artifact.isError) &&
+        loadedHead &&
+        artifact.isSuccess &&
+        !reviews.isError &&
         !headIsExact
     )
   );
 
-  if (!workspaceId || reviews.isLoading || (artifact.isLoading && !review)) {
+  if (!workspaceId || reviews.isLoading || artifact.isLoading) {
     return (
       <div className="mx-auto w-full max-w-[960px] px-6 py-8" aria-busy="true">
         <Skeleton lines={6} />
@@ -95,16 +155,22 @@ export function ArtifactReviewScreen() {
     );
   }
 
-  const sourceUnavailable = reviews.isError || artifact.isError;
-  if (sourceUnavailable && !review) {
+  const sourceUnavailable = reviews.isError || artifact.isError || !loadedHead;
+  const refresh = () => {
+    void reviews.refetch();
+    void artifact.refetch();
+    if (review && !headIsExact && !sourceUnavailable) void exactVersion.refetch();
+  };
+  if (!review && (sourceUnavailable || addressed)) {
     return (
       <div className="mx-auto w-full max-w-[960px] px-6 py-8">
         <InlineAlert
-          message="Couldn't load this artifact review."
-          onRetry={() => {
-            void reviews.refetch();
-            void artifact.refetch();
-          }}
+          message={
+            sourceUnavailable
+              ? "Couldn't load this artifact review."
+              : 'This review is unavailable. Check the original request.'
+          }
+          onRetry={refresh}
         />
       </div>
     );
@@ -122,42 +188,54 @@ export function ArtifactReviewScreen() {
     );
   }
 
-  const retained = exactVersion.data?.artifact;
-  const retainedMatches = Boolean(
-    retained &&
-      retained.id === artifactId &&
-      retained.workspaceId === workspaceId &&
-      retained.version === review.artifactVersion &&
-      retained.contentDigest === review.contentDigest
-  );
+  const retained = !headIsExact && exactVersion.isSuccess ? exactVersion.data.artifact : null;
+
   let exactArtifact: GetArtifactResponse | null = null;
   if (headIsExact && loadedHead) exactArtifact = loadedHead;
-  else if (retained && retainedMatches) exactArtifact = retained;
+  else if (retained?.contentDigest === review.contentDigest) exactArtifact = retained;
 
   return (
     <ExactArtifactReview
-      key={`${workspaceId}:${artifactId}:${review.artifactVersion}:${review.contentDigest}`}
+      key={JSON.stringify([
+        workspaceId,
+        artifactId,
+        review.reviewId,
+        review.artifactVersion,
+        review.contentDigest,
+        review.materialProposal,
+      ])}
       workspaceId={workspaceId}
-      routeWorkspaceId={routeWorkspaceId}
-      threadId={threadId}
+      backToGoal={backToGoal}
+      blocked={
+        blocked ||
+        reviews.isFetching ||
+        artifact.isFetching ||
+        (!headIsExact && exactVersion.isFetching)
+      }
+      loadingVersion={!headIsExact && exactVersion.isLoading}
       artifactId={artifactId}
       review={review}
       sourceUnavailable={sourceUnavailable}
       exactArtifact={exactArtifact}
-      onRefresh={() => {
-        void reviews.refetch();
-        void artifact.refetch();
-        void exactVersion.refetch();
-      }}
+      onRefresh={refresh}
     />
   );
 }
 
+const verdicts = [
+  ['accepted', 'Accept'],
+  ['needs_refinement', 'Request refinement'],
+  ['redo', 'Redo'],
+  ['rejected', 'Reject'],
+  ['deferred', 'Defer'],
+] as const;
+
 /** Keeps transient feedback and command retry identity within one exact reviewed candidate. */
 function ExactArtifactReview({
   workspaceId,
-  routeWorkspaceId,
-  threadId,
+  backToGoal,
+  blocked,
+  loadingVersion,
   artifactId,
   review,
   sourceUnavailable,
@@ -165,8 +243,9 @@ function ExactArtifactReview({
   onRefresh,
 }: {
   workspaceId: string;
-  routeWorkspaceId: string;
-  threadId: string;
+  backToGoal?: string;
+  blocked: boolean;
+  loadingVersion: boolean;
   artifactId: string;
   review: ArtifactReview;
   sourceUnavailable: boolean;
@@ -197,6 +276,14 @@ function ExactArtifactReview({
     review.artifactVersion,
     review.contentDigest
   );
+  const outcome = useRef<HTMLDivElement>(null);
+  const submitted = useRef(false);
+  useEffect(() => {
+    if (submitted.current && review.decision && outcome.current) {
+      submitted.current = false;
+      outcome.current.focus();
+    }
+  }, [review.decision]);
   const proposal = review.materialProposal;
   const base = useWorkspaceMaterialRevision(
     workspaceId,
@@ -215,9 +302,13 @@ function ExactArtifactReview({
         <InlineAlert message="Couldn't load this artifact review." onRetry={onRefresh} />
       </div>
     );
+  if (loadingVersion) return <Skeleton lines={6} />;
   if (review.decision === null && !exactArtifact)
     return (
-      <InlineAlert message="This review is unavailable. Recovery is required before a decision can be recorded." />
+      <InlineAlert
+        message="This review is unavailable. Recovery is required before a decision can be recorded."
+        onRetry={onRefresh}
+      />
     );
   if (proposal && base.isError)
     return (
@@ -229,6 +320,7 @@ function ExactArtifactReview({
   const exactBase =
     proposal &&
     base.data &&
+    base.data.revision.workspaceId === workspaceId &&
     base.data.revision.materialId === proposal.materialId &&
     base.data.revision.revisionId === proposal.baseRevisionId &&
     base.data.revision.contentDigest === proposal.baseContentDigest
@@ -247,6 +339,7 @@ function ExactArtifactReview({
   const candidateUnavailable = !exactArtifact || !review.sourceThreadId;
   const trimmedFeedback = feedback.trim();
   const writeBlocked =
+    blocked ||
     checking ||
     disconnected ||
     decide.isPending ||
@@ -275,6 +368,7 @@ function ExactArtifactReview({
             : review.decision === 'redo'
               ? 'Redo'
               : null;
+  const Heading = backToGoal ? 'h1' : 'h2';
   const reviewStatus = (
     <>
       <StatusLight
@@ -300,6 +394,7 @@ function ExactArtifactReview({
 
   /** Submits one exact decision without projecting the mutation response. */
   const submitDecision = (decision: ArtifactReviewDecisionInput['decision']) => {
+    submitted.current = true;
     const input: ArtifactReviewDecisionInput = trimmedFeedback
       ? { decision, feedback: trimmedFeedback }
       : { decision };
@@ -307,19 +402,25 @@ function ExactArtifactReview({
   };
 
   return (
-    <div className="flex h-full min-h-0">
-      <div className="min-w-0 flex-1 overflow-y-auto px-6 py-6">
+    <div className="flex min-w-0 flex-col @4xl/review:h-full @4xl/review:flex-row">
+      <div
+        className={
+          backToGoal ? 'min-w-0 p-6 @4xl/review:flex-1 @4xl/review:overflow-y-auto' : 'min-w-0 py-4'
+        }
+      >
         <div className="mx-auto mb-4 max-w-[760px]">
-          <Link
-            to={`${threadPath(routeWorkspaceId, threadId)}?lens=plan`}
-            state={threadRouteState('goal')}
-            className="text-xs font-medium text-accent hover:underline"
-          >
-            ← Back to goal
-          </Link>
-          <h1 className="mt-4 text-title font-heading text-fg-strong">
-            {exactArtifact?.title ?? `Artifact ${artifactId}`}
-          </h1>
+          {backToGoal ? (
+            <Link
+              to={`${backToGoal}?lens=plan`}
+              state={threadRouteState('goal')}
+              className="text-xs font-medium text-accent hover:underline"
+            >
+              ← Back to goal
+            </Link>
+          ) : null}
+          <Heading className="mt-4 text-title font-heading text-fg-strong">
+            {exactArtifact?.title ?? 'Artifact review'}
+          </Heading>
           <p className="mt-1 text-xs text-fg-muted">Review version {review.artifactVersion}</p>
         </div>
         {exactArtifact?.content.format === 'file' && !proposal ? (
@@ -381,7 +482,10 @@ function ExactArtifactReview({
         ) : null}
       </div>
 
-      <aside aria-label="Provenance and review">
+      <aside
+        aria-label="Provenance and review"
+        className="flex min-w-0 flex-col items-stretch gap-4 border-t border-separator bg-layer-1 p-4 @4xl/review:w-72 @4xl/review:shrink-0 @4xl/review:overflow-y-auto @4xl/review:border-t-0 @4xl/review:border-l"
+      >
         <div>
           <Eyebrow>Provenance</Eyebrow>
           <dl className="mt-2 flex flex-col gap-2 text-sm">
@@ -403,92 +507,22 @@ function ExactArtifactReview({
         <div>
           <Eyebrow>Artifact</Eyebrow>
           <div className="mt-2">
-            <ArtifactRow name={exactArtifact?.title ?? artifactId} />
+            <ArtifactRow name={exactArtifact?.title ?? 'Artifact review'} />
           </div>
         </div>
-
-        <section aria-label="Candidate choice" className="flex flex-col gap-3">
-          <Eyebrow>Candidate choice</Eyebrow>
-          <div aria-live="polite">
-            {review.candidateSelections?.length ? (
-              <p className="text-sm text-fg">Candidate selected.</p>
-            ) : null}
-            {(review.candidateSelections ?? []).map((choice) => (
-              <div key={choice.requestId} className="text-sm text-fg">
-                <p>{choice.actorId}</p>
-                <p className="text-xs text-fg-muted">{choice.selectedAt}</p>
-                {choice.reason ? <p>{choice.reason}</p> : null}
-              </div>
-            ))}
-          </div>
-          <TextField
-            label="Selection reason"
-            value={reason}
-            onChange={setReason}
-            isDisabled={writeBlocked || candidateUnavailable || select.isUncertain}
-            description="Optional. Selection records a choice and starts no work."
-          />
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={writeBlocked || candidateUnavailable}
-            onPress={() => select.mutate(reason.trim() || undefined)}
-          >
-            Select candidate
-          </Button>
-          {select.isPending ? (
-            <p role="status" className="text-sm text-fg-muted">
-              Recording candidate choice.
-            </p>
-          ) : null}
-          {select.isError ? (
-            <InlineAlert
-              message={
-                select.error instanceof ApiCallError &&
-                (select.error.code === 'stale' || select.error.status === 404)
-                  ? 'This exact candidate is unavailable. Refresh the review.'
-                  : 'Candidate selection could not be confirmed. Inspect the review or retry the same choice.'
-              }
-              onRetry={onRefresh}
-            />
-          ) : null}
-          <Button
-            size="sm"
-            isDisabled={
-              writeBlocked ||
-              !exactArtifact ||
-              !sourceDestination ||
-              !review.candidateSelections?.length
-            }
-            onPress={() => {
-              if (!review.sourceThreadId || !exactArtifact || !sourceDestination) return;
-              navigate(sourceDestination, {
-                state: {
-                  candidateInput: {
-                    workspaceId,
-                    threadId: review.sourceThreadId,
-                    artifactId,
-                    artifactVersion: review.artifactVersion,
-                    contentDigest: review.contentDigest,
-                  },
-                },
-              });
-            }}
-          >
-            Use in next Turn
-          </Button>
-          <p className="text-xs text-fg-muted">
-            Use adds the selected candidate to the source conversation draft. Choose Send there to
-            start a Turn.
-          </p>
-        </section>
 
         <div>
           <Eyebrow>Review gate</Eyebrow>
           {review.decision === null ? (
             <div className="mt-2 flex flex-col gap-2">{reviewStatus}</div>
           ) : (
-            <div role="status" aria-label="Artifact review" className="mt-2 flex flex-col gap-2">
+            <div
+              ref={outcome}
+              tabIndex={-1}
+              role="status"
+              aria-label="Artifact review"
+              className="mt-2 flex flex-col gap-2 focus-visible:outline-2 focus-visible:outline-focus"
+            >
               {reviewStatus}
             </div>
           )}
@@ -522,62 +556,27 @@ function ExactArtifactReview({
                 value={feedback}
                 onChange={setFeedback}
                 isDisabled={writeBlocked || decide.isUncertain}
-                description="Required for refinement and redo."
+                description="Required for refinement and redo. Both start a follow-up Turn."
               />
-              <Button
-                size="sm"
-                onPress={() => submitDecision('accepted')}
-                isDisabled={
-                  writeBlocked || (decide.isUncertain && decide.variables?.decision !== 'accepted')
-                }
-              >
-                Accept
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={() => submitDecision('needs_refinement')}
-                isDisabled={
-                  writeBlocked ||
-                  (decide.isUncertain && decide.variables?.decision !== 'needs_refinement') ||
-                  !trimmedFeedback
-                }
-              >
-                Request refinement
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={() => submitDecision('redo')}
-                isDisabled={
-                  writeBlocked ||
-                  (decide.isUncertain && decide.variables?.decision !== 'redo') ||
-                  !trimmedFeedback
-                }
-              >
-                Redo
-              </Button>
-              <Button
-                size="sm"
-                variant="negative"
-                fillStyle="outline"
-                onPress={() => submitDecision('rejected')}
-                isDisabled={
-                  writeBlocked || (decide.isUncertain && decide.variables?.decision !== 'rejected')
-                }
-              >
-                Reject
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={() => submitDecision('deferred')}
-                isDisabled={
-                  writeBlocked || (decide.isUncertain && decide.variables?.decision !== 'deferred')
-                }
-              >
-                Defer
-              </Button>
+              <div className="flex flex-wrap gap-3 pointer-coarse:gap-3.5">
+                {verdicts.map(([decision, label]) => (
+                  <Button
+                    key={decision}
+                    size="sm"
+                    variant={
+                      decision === 'accepted' ? (backToGoal ? 'accent' : 'primary') : 'secondary'
+                    }
+                    onPress={() => submitDecision(decision)}
+                    isDisabled={
+                      writeBlocked ||
+                      (decide.isUncertain && decide.variables?.decision !== decision) ||
+                      ((decision === 'needs_refinement' || decision === 'redo') && !trimmedFeedback)
+                    }
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
             </div>
           ) : (
             <dl className="mt-3 flex flex-col gap-2 text-sm">
@@ -614,6 +613,87 @@ function ExactArtifactReview({
             </dl>
           )}
         </div>
+        <section
+          aria-label="Candidate choice"
+          className="flex flex-col gap-3 pointer-coarse:gap-3.5"
+        >
+          <Eyebrow>Candidate choice</Eyebrow>
+          <div aria-live="polite">
+            {review.candidateSelections?.length ? (
+              <p className="text-sm text-fg">Candidate selected.</p>
+            ) : null}
+            {(review.candidateSelections ?? []).map((choice) => (
+              <div key={choice.requestId} className="text-sm text-fg">
+                <p>{choice.actorId}</p>
+                <p className="text-xs text-fg-muted">{choice.selectedAt}</p>
+                {choice.reason ? <p>{choice.reason}</p> : null}
+              </div>
+            ))}
+          </div>
+          <TextField
+            label="Selection reason"
+            value={reason}
+            onChange={setReason}
+            isDisabled={writeBlocked || candidateUnavailable || select.isUncertain}
+            description="Optional. Selection records a choice and starts no work."
+          />
+          <Button
+            size="sm"
+            className="self-start"
+            variant="secondary"
+            isDisabled={writeBlocked || candidateUnavailable}
+            onPress={() => select.mutate(reason.trim() || undefined)}
+          >
+            Select candidate
+          </Button>
+          {select.isPending ? (
+            <p role="status" className="text-sm text-fg-muted">
+              Recording candidate choice.
+            </p>
+          ) : null}
+          {select.isError ? (
+            <InlineAlert
+              message={
+                select.error instanceof ApiCallError &&
+                (select.error.code === 'stale' || select.error.status === 404)
+                  ? 'This exact candidate is unavailable. Refresh the review.'
+                  : 'Candidate selection could not be confirmed. Inspect the review or retry the same choice.'
+              }
+              onRetry={onRefresh}
+            />
+          ) : null}
+          <Button
+            size="sm"
+            className="self-start"
+            variant="secondary"
+            isDisabled={
+              writeBlocked ||
+              !exactArtifact ||
+              !sourceDestination ||
+              !review.candidateSelections?.length
+            }
+            onPress={() => {
+              if (!review.sourceThreadId || !exactArtifact || !sourceDestination) return;
+              navigate(sourceDestination, {
+                state: {
+                  candidateInput: {
+                    workspaceId,
+                    threadId: review.sourceThreadId,
+                    artifactId,
+                    artifactVersion: review.artifactVersion,
+                    contentDigest: review.contentDigest,
+                  },
+                },
+              });
+            }}
+          >
+            Use in next Turn
+          </Button>
+          <p className="text-xs text-fg-muted">
+            Use adds the selected candidate to the source conversation draft. Choose Send there to
+            start a Turn.
+          </p>
+        </section>
       </aside>
     </div>
   );

@@ -1,7 +1,7 @@
 import { createRequestId } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-aria-components';
 import { useConnection } from '../../app/core-client';
 import {
@@ -59,10 +59,11 @@ import {
   useSubmitKnowledgeProposalDecision,
   useSuggestKnowledgeRepairs,
   useUpdateKnowledge,
+  withoutDeniedReadData,
   workspaceKeys,
   workspaceKnowledgePageScopeId,
 } from './data';
-import { KnowledgeProposalRow } from './KnowledgeProposalRow';
+import { KnowledgeProposalReview } from './KnowledgeProposalRow';
 import { useOpenKitKnowledgeClient } from './knowledge-client';
 import {
   composeUserAuthoredKnowledgePage,
@@ -238,7 +239,7 @@ export function KnowledgeScreen() {
   const create = useCreateKnowledge();
   const update = useUpdateKnowledge();
   const remove = useDeleteKnowledge();
-  const attention = useHumanAttention(workspaceId);
+  const attention = withoutDeniedReadData(useHumanAttention(workspaceId));
   const proposalDecision = useSubmitKnowledgeProposalDecision();
   const { checking, failed } = useConnection();
   const queryClient = useQueryClient();
@@ -433,12 +434,6 @@ export function KnowledgeScreen() {
     remove.isError && matchesWorkspace(workspaceId, remove.variables?.workspaceId)
       ? remove.variables
       : undefined;
-  const failedProposalDecision =
-    proposalDecision.isError &&
-    matchesWorkspace(workspaceId, proposalDecision.variables?.source.workspaceId)
-      ? proposalDecision.variables
-      : undefined;
-
   const editingBaseline = editing ? readKnowledgePageDisplay(editing.path, editing.content) : null;
   const editStateChanged = Boolean(
     editingBaseline && editDraft.state !== null && editDraft.state !== editingBaseline.state
@@ -455,18 +450,11 @@ export function KnowledgeScreen() {
   const pages = knowledge.data?.pages ?? [];
   const knowledgeProposals = attention.data?.filter((row) => row.source.type === 'knowledge') ?? [];
 
-  /** Submit a decision, then read the authoritative attention owner before UI settlement. */
-  function submitProposalDecision(input: KnowledgeProposalDecisionInput) {
-    proposalDecision.mutate(input, {
-      onSuccess: async (_data, settled) => {
-        await refetchWorkspaceCatalog(
-          queryClient,
-          workspaceKeys.attention(settled.source.workspaceId),
-          () => {}
-        );
-      },
-    });
-  }
+  const [recorded, setRecorded] = useState<KnowledgeProposalDecisionInput | null>(null);
+  const receipt = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (recorded) receipt.current?.focus();
+  }, [recorded]);
 
   return (
     <Page>
@@ -479,6 +467,7 @@ export function KnowledgeScreen() {
           actions={
             <Button
               ref={addKnowledgeRef}
+              className="shrink-0 whitespace-nowrap"
               size="sm"
               isDisabled={entryWriteBlocked}
               onPress={() => {
@@ -807,34 +796,29 @@ export function KnowledgeScreen() {
           </fieldset>
         ) : null}
 
+        {recorded && recorded.source.workspaceId === workspaceId ? (
+          <p
+            ref={receipt}
+            role="status"
+            tabIndex={-1}
+            className="text-sm text-fg focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            Knowledge proposal {recorded.decision}.
+          </p>
+        ) : null}
         {knowledgeProposals.length > 0 ? (
           <section className="flex flex-col gap-2">
             <Eyebrow>Knowledge proposals</Eyebrow>
-            {failedProposalDecision ? (
-              <fieldset disabled={proposalWriteBlocked} className="contents">
-                <InlineAlert
-                  message="Couldn't submit that proposal decision."
-                  onRetry={
-                    failedProposalDecision.decision === 'accepted'
-                      ? undefined
-                      : () => submitProposalDecision(failedProposalDecision)
-                  }
+            <Card className="divide-y divide-separator p-0 px-4">
+              {knowledgeProposals.map((row) => (
+                <KnowledgeProposalReview
+                  key={row.id}
+                  row={row}
+                  blocked={proposalWriteBlocked}
+                  decision={proposalDecision}
+                  onRecorded={setRecorded}
                 />
-              </fieldset>
-            ) : null}
-            <Card className="p-0 px-4">
-              {knowledgeProposals.map((row) => {
-                const source = row.source;
-                if (source.type !== 'knowledge') return null;
-                return (
-                  <KnowledgeProposalRow
-                    key={`${source.workspaceId}/${source.knowledgeProposalId}/${source.proposalDigest}/${source.candidateRevision}`}
-                    row={row}
-                    blocked={proposalWriteBlocked}
-                    onDecide={submitProposalDecision}
-                  />
-                );
-              })}
+              ))}
             </Card>
           </section>
         ) : null}

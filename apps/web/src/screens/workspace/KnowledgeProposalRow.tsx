@@ -1,14 +1,18 @@
 import type { CoreClient } from '@openkit/core-client';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
-import { Button, DiffView, InlineAlert, ListRow, Skeleton } from '../../primitives';
-import type {
-  AttentionRow,
-  KnowledgeProposalDecision,
-  KnowledgeProposalDecisionInput,
+import { ActionButton, Button, DiffView, InlineAlert, Skeleton } from '../../primitives';
+import {
+  type AttentionRow,
+  type KnowledgeProposalDecision,
+  type KnowledgeProposalDecisionInput,
+  type useSubmitKnowledgeProposalDecision,
+  workspaceKeys,
 } from './data';
 import { readKnowledgePageLifecycle } from './knowledge-okf';
+
+const reviewAction = 'h-auto min-h-control-sm max-w-full self-start py-1';
 
 type Source = KnowledgeProposalDecisionInput['source'];
 type Preview = Awaited<ReturnType<CoreClient['operations']['knowledge.proposal.read']>>;
@@ -40,6 +44,102 @@ function decisionFor(action: AttentionRow['actions'][number]): KnowledgeProposal
   }
 }
 
+function previewKey(source: Source) {
+  return [
+    'knowledge-proposal-preview',
+    source.workspaceId,
+    source.knowledgeProposalId,
+    source.proposalDigest,
+    source.baseRevision,
+    source.candidateRevision,
+  ];
+}
+
+/** Share one decision observer across the rows in a view, including while its Workspace changes. */
+export function KnowledgeProposalReview({
+  row,
+  blocked,
+  decision,
+  onRecorded,
+}: {
+  row: AttentionRow;
+  blocked: boolean;
+  decision: ReturnType<typeof useSubmitKnowledgeProposalDecision>;
+  onRecorded?: (input: KnowledgeProposalDecisionInput) => void;
+}) {
+  const cache = useQueryClient();
+  if (row.source.type !== 'knowledge') return null;
+  const source = row.source;
+  const key = JSON.stringify(previewKey(source));
+  const attempt =
+    decision.variables && JSON.stringify(previewKey(decision.variables.source)) === key
+      ? decision.variables
+      : null;
+  const failed = decision.isError && attempt;
+  const uncertain = failed && failed.decision === 'accepted';
+  const disabled = blocked || decision.isPending;
+  const attention = workspaceKeys.attention(source.workspaceId);
+
+  async function refresh(accepted: boolean) {
+    if (accepted) {
+      void cache.invalidateQueries({ queryKey: workspaceKeys.knowledge(source.workspaceId) });
+      void cache.invalidateQueries({
+        queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId),
+      });
+    }
+    await cache.refetchQueries({ queryKey: attention, exact: true, type: 'all' });
+    return cache.getQueryState(attention)?.status === 'success';
+  }
+
+  async function submit(input: KnowledgeProposalDecisionInput) {
+    if (disabled || uncertain) return;
+    try {
+      await decision.mutateAsync(input);
+    } catch {
+      // The observer below owns feedback only for this exact candidate.
+      return;
+    }
+    if (await refresh(input.decision === 'accepted')) onRecorded?.(input);
+  }
+
+  return (
+    <div className="min-w-0">
+      <KnowledgeProposalRow
+        key={uncertain ? `uncertain:${key}` : key}
+        row={row}
+        blocked={disabled || Boolean(uncertain)}
+        onDecide={submit}
+      />
+      {attempt && decision.isPending ? (
+        <p role="status" className="text-sm text-fg-muted">
+          Recording proposal decision.
+        </p>
+      ) : null}
+      {failed ? (
+        <InlineAlert
+          message={
+            uncertain
+              ? "We couldn't confirm the change. Check the proposal before deciding again."
+              : "Couldn't submit that proposal decision."
+          }
+          action={
+            <ActionButton
+              className={reviewAction}
+              isDisabled={disabled}
+              onPress={async () => {
+                if (!uncertain) return submit(failed);
+                if (await refresh(true)) decision.reset();
+              }}
+            >
+              {uncertain ? 'Check status' : 'Try again'}
+            </ActionButton>
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /** Displays exact saved candidate changes before accepting the identity shown to the user. */
 export function KnowledgeProposalRow({
   row,
@@ -53,15 +153,13 @@ export function KnowledgeProposalRow({
   const client = useCoreClient();
   const [open, setOpen] = useState(false);
   const [inspected, setInspected] = useState<string[]>([]);
+  const [reading, setReading] = useState<string | null>(null);
+  const nextPage = useRef<HTMLButtonElement>(null);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const accept = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
   const source = row.source as Source;
-  const key = [
-    'knowledge-proposal-preview',
-    source.workspaceId,
-    source.knowledgeProposalId,
-    source.proposalDigest,
-    source.baseRevision,
-    source.candidateRevision,
-  ];
+  const key = previewKey(source);
   const preview = useQuery({
     queryKey: key,
     queryFn: async () =>
@@ -76,37 +174,48 @@ export function KnowledgeProposalRow({
     retry: false,
     refetchOnMount: 'always',
   });
-  const displayed = preview.isSuccess && !preview.isFetching ? preview.data : null;
+  const displayed = open && preview.isSuccess && !preview.isFetching ? preview.data : null;
   useEffect(() => {
     if (!displayed) setInspected((current) => (current.length ? [] : current));
   }, [displayed]);
-  const complete = Boolean(
-    displayed?.paths.length && displayed.paths.every((path) => inspected.includes(path))
-  );
+  const next = displayed?.paths.find((path) => !inspected.includes(path));
+  const complete = Boolean(displayed?.paths.length && !next);
+  useEffect(() => {
+    if (!returnFocus.current || !inspected.length) return;
+    returnFocus.current = false;
+    if (complete) accept.current?.focus();
+    else nextButton.current?.focus();
+  }, [complete, inspected]);
   return (
     <div className="flex min-w-0 flex-col gap-3 py-2">
-      <ListRow>
-        <div className="min-w-0 flex-1 py-1">
+      <div className="flex min-w-0 flex-wrap items-start gap-2 pointer-coarse:gap-3.5">
+        <div className="min-w-0 grow basis-60 py-1">
           <p className="text-sm font-bold text-fg-strong">{row.title}</p>
           <p className="mt-0.5 text-xs text-fg-muted">{row.summary}</p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-start gap-2">
-          <Button
+        <div className="flex min-w-0 flex-wrap items-start gap-2 pointer-coarse:gap-3.5">
+          <ActionButton
+            isQuiet
             size="sm"
-            variant="secondary"
+            className={reviewAction}
             aria-expanded={open}
             isDisabled={blocked}
-            onPress={() => setOpen((value) => !value)}
+            onPress={() => {
+              setReading(null);
+              setOpen(!open);
+            }}
           >
             {open ? 'Hide changes' : 'Inspect changes'}
-          </Button>
+          </ActionButton>
           {row.actions.map((action) => {
             const decision = decisionFor(action);
             return decision ? (
               <div key={action.kind} className="flex flex-col items-start gap-1">
                 <Button
                   size="sm"
-                  variant="secondary"
+                  className={reviewAction}
+                  ref={decision === 'accepted' ? accept : undefined}
+                  variant={decision === 'accepted' ? 'primary' : 'secondary'}
                   isDisabled={
                     blocked || action.disabled === true || (decision === 'accepted' && !complete)
                   }
@@ -121,9 +230,15 @@ export function KnowledgeProposalRow({
             ) : null;
           })}
         </div>
-      </ListRow>
+      </div>
+      {row.actions.some((action) => decisionFor(action) === 'accepted' && !action.disabled) &&
+      !complete ? (
+        <p className="text-xs text-fg-muted">
+          Read every part and mark each changed page inspected to enable Accept.
+        </p>
+      ) : null}
       {open ? (
-        <div className="flex min-w-0 flex-col gap-3">
+        <div className="flex min-w-0 flex-col gap-3 pointer-coarse:gap-3.5">
           {preview.isPending || preview.isFetching ? <Skeleton lines={2} /> : null}
           {preview.isError ? (
             <InlineAlert
@@ -134,12 +249,38 @@ export function KnowledgeProposalRow({
               }}
             />
           ) : null}
+          {displayed ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <p role="status" className="text-sm text-fg">
+                {inspected.length} of {displayed.paths.length}{' '}
+                {displayed.paths.length === 1 ? 'page' : 'pages'} inspected
+              </p>
+              {next ? (
+                <ActionButton
+                  size="sm"
+                  className={reviewAction}
+                  ref={nextButton}
+                  isDisabled={blocked}
+                  onPress={() => {
+                    setReading(next);
+                    nextPage.current?.focus();
+                  }}
+                >
+                  Next unreviewed
+                </ActionButton>
+              ) : null}
+            </div>
+          ) : null}
           {displayed
             ? displayed.paths.map((path) => (
                 <ProposalPage
                   key={path}
                   source={source}
                   path={path}
+                  open={reading === path}
+                  onToggle={() => setReading(reading === path ? null : path)}
+                  trigger={path === next ? nextPage : undefined}
+                  paths={displayed.paths}
                   queryKey={key}
                   blocked={blocked}
                   inspected={inspected.includes(path)}
@@ -148,11 +289,10 @@ export function KnowledgeProposalRow({
                       current.includes(path) ? current.filter((value) => value !== path) : current
                     )
                   }
-                  onInspected={() =>
-                    setInspected((current) =>
-                      current.includes(path) ? current : [...current, path]
-                    )
-                  }
+                  onInspected={() => {
+                    returnFocus.current = true;
+                    setInspected((current) => [...current, path]);
+                  }}
                 />
               ))
             : null}
@@ -166,6 +306,10 @@ export function KnowledgeProposalRow({
 function ProposalPage({
   source,
   path,
+  paths,
+  open,
+  onToggle,
+  trigger,
   queryKey,
   blocked,
   inspected,
@@ -174,6 +318,10 @@ function ProposalPage({
 }: {
   source: Source;
   path: string;
+  paths: string[];
+  open: boolean;
+  onToggle: () => void;
+  trigger?: React.Ref<HTMLButtonElement>;
   queryKey: string[];
   blocked: boolean;
   inspected: boolean;
@@ -181,7 +329,6 @@ function ProposalPage({
   onUnavailable: () => void;
 }) {
   const client = useCoreClient();
-  const [open, setOpen] = useState(false);
   const chunks = useInfiniteQuery({
     queryKey: [...queryKey, path],
     initialPageParam: 0,
@@ -197,7 +344,10 @@ function ProposalPage({
       );
       if (
         value.path !== path ||
+        value.paths.length !== paths.length ||
+        !paths.every((entry) => value.paths.includes(entry)) ||
         value.nextOffset === undefined ||
+        (value.nextOffset !== null && value.nextOffset <= pageParam) ||
         value.before === undefined ||
         value.after === undefined
       )
@@ -218,16 +368,18 @@ function ProposalPage({
     if (!complete) onUnavailable();
   }, [complete, onUnavailable]);
   return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <Button
+    <div className="flex min-w-0 flex-col gap-2 pointer-coarse:gap-3.5">
+      <ActionButton
+        ref={trigger}
         size="sm"
-        variant="secondary"
+        className={reviewAction}
+        isQuiet
         aria-expanded={open}
         isDisabled={blocked}
-        onPress={() => setOpen((value) => !value)}
+        onPress={onToggle}
       >
         {open ? `Hide ${path}` : `Read ${path}`}
-      </Button>
+      </ActionButton>
       {open ? (
         <>
           {chunks.isPending || chunks.isFetching ? <Skeleton lines={2} /> : null}
@@ -255,9 +407,10 @@ function ProposalPage({
                 />
               ))
             : null}
-          {chunks.hasNextPage ? (
+          {chunks.isSuccess && chunks.hasNextPage ? (
             <Button
               size="sm"
+              className={reviewAction}
               variant="secondary"
               isDisabled={blocked || chunks.isFetching}
               onPress={() => {
@@ -267,14 +420,15 @@ function ProposalPage({
               Read next part of {path}
             </Button>
           ) : null}
-          <Button
+          <ActionButton
+            isQuiet
             size="sm"
-            variant="secondary"
+            className={reviewAction}
             isDisabled={blocked || !complete || inspected}
             onPress={onInspected}
           >
             {inspected ? `${path} inspected` : `Mark ${path} inspected`}
-          </Button>
+          </ActionButton>
         </>
       ) : null}
     </div>

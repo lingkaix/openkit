@@ -5,10 +5,11 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { accountGeneration } from '../account/generation';
+import { workspaceKeys } from '../workspace/data';
 
 export { useCurrentWorkspaceId } from '../chat/data';
 /** One server-owned, version-keyed Artifact Review projection. */
@@ -122,7 +123,11 @@ export function useSubmitArtifactReview(
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const pending = useRef<{ signature: string; requestId: string } | null>(null);
+  const mutationKey = ['artifact.review.decide', workspaceId, artifactId, artifactVersion];
+  const inFlight = useIsMutating({ mutationKey });
   const mutation = useMutation({
+    mutationKey,
+    retry: false,
     mutationFn: (input: ArtifactReviewDecisionInput) => {
       const signature = JSON.stringify({ workspaceId, artifactId, artifactVersion, input });
       if (pending.current && pending.current.signature !== signature)
@@ -141,13 +146,15 @@ export function useSubmitArtifactReview(
     },
     onSuccess: async () => {
       pending.current = null;
-      await queryClient.refetchQueries({
-        queryKey: goalKeys.reviews(workspaceId, artifactId),
-        exact: true,
-      });
+      await queryClient.invalidateQueries({ queryKey: goalKeys.reviews(workspaceId, artifactId) });
+      await queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) });
     },
   });
-  return { ...mutation, isUncertain: mutation.isError && !reviewCommandRefused(mutation.error) };
+  return {
+    ...mutation,
+    isPending: mutation.isPending || inFlight > 0,
+    isUncertain: mutation.isError && !reviewCommandRefused(mutation.error),
+  };
 }
 
 /** Records an exact candidate choice with one request identity retained through uncertain retry. */
@@ -161,6 +168,7 @@ export function useSelectArtifactCandidate(
   const cache = useQueryClient();
   const pending = useRef<{ signature: string; requestId: string } | null>(null);
   const mutation = useMutation({
+    retry: false,
     mutationFn: (reason: string | undefined) => {
       const signature = JSON.stringify({
         workspaceId,
