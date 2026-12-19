@@ -4,6 +4,7 @@ import type {
   OperationInput,
   OperationOutput,
 } from '@openkit/app-api-schemas';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { ActorRef, AuditEvent } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
@@ -59,6 +60,8 @@ export type OperationInvocationContext = OperationRequestFacts &
         readonly kind: 'worker';
         readonly actor: ActorRef;
         readonly lineage: SchedulerExecutionLineage;
+        /** The verified Turn can narrow live connector discovery, never authorize it. */
+        readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
         readonly requestId: string;
         readonly bindings: Readonly<
           Partial<Record<'workspaceId' | 'threadId' | 'turnId' | 'requestId', string>>

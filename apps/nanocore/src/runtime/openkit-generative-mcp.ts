@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import { OPERATION_DEFINITIONS, operationMcpEligible } from '@openkit/app-api-schemas';
+import {
+  ACTION_OPERATION_DEFINITIONS,
+  OPERATION_DEFINITIONS,
+  operationMcpEligible,
+} from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { type ActorRef, RequestIdSchema } from '@openkit/protocol';
 import type { FsStore } from '../lib/store.js';
@@ -44,6 +48,8 @@ export interface OpenkitGenerativeMcpContext {
   readonly workspaceDb: WorkspaceDb;
   /** Authenticated environment scope. */
   readonly scope: AgentEnvironmentPackage['scope'];
+  /** Exact connector versions from the same package as the scope. */
+  readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
   /** MCP protocol request identity used to stabilize Kernel request ids. */
   readonly protocolRequestId?: string | number;
   /** Existing current Policy and entry recheck, shared with transport-free invocation. */
@@ -96,6 +102,7 @@ export async function dispatchOpenkitGenerativeTool(
     kind: 'worker' as const,
     actor: context.actor,
     lineage: { ...context.scope, packageSnapshotId },
+    connectors: context.connectors,
     requestId: requestIdFrom(context),
     bindings: {
       workspaceId: context.scope.workspaceId,
@@ -131,7 +138,9 @@ export async function dispatchOpenkitGenerativeTool(
   }
   const result = textResult(output);
   if (
-    (operationId === 'vault.grant-request' || operationId === 'vault.grant-request-list') &&
+    (Object.hasOwn(ACTION_OPERATION_DEFINITIONS, operationId) ||
+      operationId === 'vault.grant-request' ||
+      operationId === 'vault.grant-request-list') &&
     Buffer.byteLength(JSON.stringify(result), 'utf8') > 512 * 1024
   )
     throw new OperationError('mcp-result-too-large', MCP_RESULT_TOO_LARGE_MESSAGE, 413);

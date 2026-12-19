@@ -278,7 +278,9 @@ Worker observation ingress retains structural facts and restricted chunks throug
 
 An unavailable Worker observation may cite an earlier expected observation from the same authenticated package and Turn; ingress validates that anchor before persisting the parent reference.
 
-`openkit-generative-mcp.ts` derives every descriptor and canonical Tool spelling from the shared `OPENKIT_GENERATIVE_OPERATION_DEFINITIONS` table in `openkit-generative-supply.ts`: the Kernel, Light App definition, Generative UI and two Vault grant-request operations. Its dispatch passes authenticated package actor, Workspace, Thread, Turn, AgentSession, package snapshot and owner-derived request identity to native invocation. Model input omits bound fields; conflicts fail before effects. Selected supply, capability-call evidence and generic Tool admission remain in `worker-mcp-routes.ts` and their existing owners.
+`openkit-generative-mcp.ts` derives every descriptor and canonical Tool spelling from the shared `OPENKIT_GENERATIVE_OPERATION_DEFINITIONS` table in `openkit-generative-supply.ts`: the Kernel, Light App definition, Generative UI, Action and two Vault grant-request operations. Its dispatch passes authenticated package actor, Workspace, Thread, Turn, AgentSession, package snapshot and owner-derived request identity to native invocation. Model input omits bound fields. Conflicts fail before effects. Selected supply, capability-call evidence and generic Tool admission remain in `worker-mcp-routes.ts` and their existing owners.
+
+The Worker receives four fixed Action Tools. Search and description read the current authorized view. Connector discovery also requires the scope, entry, version digest and binding revision from the verified Turn package. An absent or empty selection exposes no connectors. The relay supplies these facts outside the Tool arguments. Action results use the Gateway's 512 KiB limit for the complete MCP result. The read and call routes check admission and withhold execution until the target owner can dispatch.
 
 ## Verification
 

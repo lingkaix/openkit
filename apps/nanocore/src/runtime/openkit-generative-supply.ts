@@ -1,6 +1,7 @@
 /** Policy candidate validation reads this metadata without loading native execution or composition. */
 import { createHash } from 'node:crypto';
 import {
+  ACTION_OPERATION_DEFINITIONS,
   composeOperationTables,
   GENERATIVE_UI_OPERATION_DEFINITIONS,
   KERNEL_OPERATION_DEFINITIONS,
@@ -23,6 +24,7 @@ export const OPENKIT_GENERATIVE_OPERATION_DEFINITIONS = composeOperationTables(
   KERNEL_REMAINING_OPERATION_DEFINITIONS,
   LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
   GENERATIVE_UI_OPERATION_DEFINITIONS,
+  ACTION_OPERATION_DEFINITIONS,
   {
     'vault.grant-request': VAULT_OPERATION_DEFINITIONS['vault.grant-request'],
     'vault.grant-request-list': VAULT_OPERATION_DEFINITIONS['vault.grant-request-list'],

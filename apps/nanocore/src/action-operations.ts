@@ -105,7 +105,20 @@ export function createActionOperations(
       yield actionDiscovery.connectors(
         dataRoot,
         workspaceId,
-        (descriptor) => discoverConnectorAction(descriptor, context),
+        (descriptor) => {
+          if (
+            context.kind === 'worker' &&
+            !context.connectors?.some(
+              (selection) =>
+                selection.scope === descriptor.key.scope.kind &&
+                selection.entryId === descriptor.key.entryId &&
+                selection.version === descriptor.version &&
+                selection.bindingRevision === descriptor.bindingRevision
+            )
+          )
+            return false;
+          return discoverConnectorAction(descriptor, context);
+        },
         pin
       );
     }

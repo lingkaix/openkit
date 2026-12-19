@@ -387,4 +387,6 @@ The `connector-operations.ts` family takes an explicit catalog scope for adminis
 
 `action.search` and `action.describe` use `action.discover`. A Light App key identifies the live instance and its export. Its version is the admitted definition digest and its binding revision is the schema revision. Use the complete result key and both versions when describing an Action. For Light App strings, `maxLength` counts UTF-8 bytes, including for select options. For example, `été` requires five bytes.
 
+The four Action operations accept the Worker package credential. The Worker Tool projection omits the bound Workspace and request IDs. The Agent Environment Package supplies connector selections separately from operation input.
+
 `action.read` requires Action read and Workspace read access. `action.call` requires Action execution and Workspace write access. Both require admission for the pinned target before dispatch.

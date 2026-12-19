@@ -1075,6 +1075,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                             actor: environmentPackage.scope.triggerActor,
                             workspaceDb: workspaceDb,
                             scope: environmentPackage.scope,
+                            connectors: environmentPackage.supply.connectors,
                             protocolRequestId: ctx.mcpReq.id,
                             readRuntimePolicy: () =>
                               input.runtimeConfig().openKitConfig.policy?.mediation,

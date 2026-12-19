@@ -11,12 +11,20 @@ import { createCoreClient } from '@openkit/core-client';
 import { expect, it, onTestFinished } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
 import { createOperationInvocation } from '../operation-composition.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { createApp, createLoopbackAppFetch } from '../test-support/app.js';
-import { DEMO_WORKSPACE_ID, seedDemoWorkspace } from '../test-support/demo-store.js';
+import {
+  DEMO_THREAD_ID,
+  DEMO_WORKSPACE_ID,
+  seedDemoWorkspace,
+} from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestOperationsAdministrator } from '../test-support/operations-delegation.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   CatalogConflictError,
@@ -385,4 +393,118 @@ it('serializes competing Workspace publications and filters the current operatio
   await expect(
     invoke('action.describe', { ...pin, key: { origin: 'core', id: 'workspace.read' } }, actor)
   ).rejects.toMatchObject({ status: 400 });
+});
+
+// ACTION-REGISTRY-DESIGN-V2-1219 §6. Package selection is a ceiling on live discovery.
+it('limits Worker Action discovery to current authorized connector pins from this Turn', async () => {
+  const f = fixture();
+  ensureLocalUser(f.coreDb);
+  await seedDemoWorkspace(f.store);
+  const workspaceId = DEMO_WORKSPACE_ID;
+  const actor = { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID };
+  recordWorkspaceOwnerMembership({ coreDb: f.coreDb, workspaceId, ownerUserId: actor.id });
+  const turn = await f.store.createTurn(
+    workspaceId,
+    DEMO_THREAD_ID,
+    'Inspect the connector',
+    actor,
+    null,
+    { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
+  );
+  const lineage = {
+    workspaceId,
+    threadId: DEMO_THREAD_ID,
+    turnId: turn.id,
+    launchId: testEntityId('launch', 'connector-launch'),
+    packageSnapshotId: 'selected-package',
+  };
+  admitTestWorkerTurn(f.store, turn, lineage.launchId, {
+    attemptId: testEntityId('attempt', 'connector-attempt'),
+    environmentPackageSnapshotId: lineage.packageSnapshotId,
+  });
+  const requestId = randomUUID();
+  const entry = createSchedulerAdmissionEntry(f.coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue_connector',
+    requestId,
+    triggerActor: actor,
+    workspaceId,
+    threadId: lineage.threadId,
+    turnId: lineage.turnId,
+    inputRef: schedulerFixtureInput(workspaceId, lineage.turnId, 'Inspect the connector'),
+    requestedAgentId: 'agent_codex_host',
+  });
+  recordTestExecutionAttempt(f.coreDb, {
+    entry,
+    attemptId: testEntityId('attempt', 'connector-attempt'),
+    launchId: lineage.launchId,
+    inputRef: lineage.packageSnapshotId,
+    bindingRef: 'binding_connector',
+    sessionCompatibilityKey: 'connector',
+    now: () => new Date().toISOString(),
+  });
+  const base = { owner: target.catalogScope, entryId: target.entryId, dataRoot: f.dataRoot };
+  const stage = publishConnector({
+    ...base,
+    kind: 'stage',
+    expectedRevision: 0,
+    declaration: manifest(),
+  });
+  const version = stage.connectors!.versions[0]!.digest;
+  const select = (expectedRevision: number) =>
+    publishConnector({
+      ...base,
+      kind: 'select',
+      expectedRevision,
+      versionDigest: version,
+      connection: { ...connection, workspaceIds: [workspaceId] },
+      authorize: () => true,
+    });
+  select(1);
+  const descriptor = [
+    ...connectorActions(loadResourceCatalog(f.dataRoot, base.owner), base.owner, workspaceId),
+  ][0]!;
+  const selected = {
+    scope: 'server' as const,
+    entryId: base.entryId,
+    version,
+    bindingRevision: descriptor.bindingRevision,
+  };
+  const pin = { key: descriptor.key, version, bindingRevision: descriptor.bindingRevision };
+  let granted = true;
+  const invoke = createOperationInvocation({
+    ...f,
+    inflightCommands: new WeakMap(),
+    discoverConnectorAction: () => granted,
+  });
+  const worker = { kind: 'worker' as const, actor, lineage, requestId, bindings: { workspaceId } };
+  const search = { query: 'shops', limit: 1 };
+  const admitted = { ...worker, connectors: [selected] };
+  for (const context of [
+    worker,
+    { ...worker, connectors: [] },
+    { ...worker, connectors: [{ ...selected, scope: 'workspace' as const }] },
+    { ...worker, connectors: [{ ...selected, entryId: 'other' }] },
+    { ...worker, connectors: [{ ...selected, version: `sha256:${'0'.repeat(64)}` }] },
+    { ...worker, connectors: [{ ...selected, bindingRevision: selected.bindingRevision + 1 }] },
+  ]) {
+    expect(await invoke('action.search', search, context)).toEqual({ items: [] });
+    await expect(invoke('action.describe', pin, context)).rejects.toMatchObject({ status: 404 });
+  }
+  expect(await invoke('action.search', search, admitted)).toMatchObject({ items: [pin] });
+  expect(await invoke('action.describe', pin, admitted)).toMatchObject(pin);
+  await expect(
+    invoke('action.search', search, {
+      ...admitted,
+      lineage: { ...lineage, packageSnapshotId: 'other' },
+    })
+  ).rejects.toMatchObject({ status: 403 });
+  granted = false;
+  expect(await invoke('action.search', search, admitted)).toEqual({ items: [] });
+  granted = true;
+  publishConnector({ ...base, kind: 'disable', expectedRevision: 2 });
+  expect(await invoke('action.search', search, admitted)).toEqual({ items: [] });
+  select(3);
+  expect(await invoke('action.search', search, admitted)).toEqual({ items: [] });
+  await expect(invoke('action.describe', pin, admitted)).rejects.toMatchObject({ status: 404 });
 });

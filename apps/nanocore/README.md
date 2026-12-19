@@ -899,4 +899,6 @@ For `action.read` and `action.call`, Workspace admission checks the Action right
 
 Run `pnpm --filter @openkit/nanocore exec vitest run src/cross-workspace-authorization.test.ts` to check HTTP refusal across Workspaces. The four Action cases use a second Workspace with a real Light App export. The inventory records why the five administrator connector operations require a separate fixture to reach their Workspace checks.
 
+The built-in `openkit-generative` Worker server derives `action_search`, `action_describe`, `action_read` and `action_call` from the shared operation definitions. The relay binds identity from the verified package and request. Use `pnpm --filter @openkit/nanocore exec vitest run src/operation-projections.test.ts src/catalog/connector-catalog.test.ts -t "Worker Action"` to exercise the relay and the connector selection checks.
+
 The Gateway prepares RestoSuite reads from a pinned connector mapping. The [runtime guide](src/runtime/README.md#signed-connector-reads) describes how the Gateway reports unconfirmed sends and checks shop access before disclosure. No live HTTP sink is connected to the Action routes.
