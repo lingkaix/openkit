@@ -368,7 +368,6 @@ function parseAgentEnvironmentPlanningFields(
       agent: fields.agent.parse(input.agent),
       runtime: fields.runtime.parse(input.runtime),
       workspace: fields.workspace.parse(input.workspace),
-      supply: fields.supply.parse(input.supply),
       control: fields.control.parse(input.control),
       capabilities: fields.capabilities.parse(input.capabilities),
       credentials: fields.credentials.parse(input.credentials),
@@ -810,11 +809,6 @@ async function resolveOpenShellAgentEnvironmentPackage(
           registerAsArtifacts: true,
           retention: 'sync-on-turn-end',
         })),
-    },
-    supply: {
-      skills: workerSkills,
-      mcpServers: workerMcpServers,
-      services: [],
     },
     control: {
       protocol: 'openkit-worker-control-v1',
