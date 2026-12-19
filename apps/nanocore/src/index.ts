@@ -885,6 +885,7 @@ const providerSubscriptionAccountManager = new ProviderSubscriptionAccountManage
 });
 const providerCredentialConfigured = createProviderCredentialConfigured({
   coreDb,
+  vaultBackend: () => activeVaultUnlockState.backend(),
   fallback: resolveEnvSecretRef,
 });
 const bootNanoHostIdentity = runtimeConfigSnapshot.openKitConfig.nanohost?.identityId;

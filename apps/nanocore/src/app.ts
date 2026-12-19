@@ -1161,6 +1161,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     options.providerCredentialResolver?.(secretRef, context) ?? resolveEnvSecretRef(secretRef);
   const providerCredentialConfigured = createProviderCredentialConfigured({
     ...(options.coreDb ? { coreDb: options.coreDb } : {}),
+    ...(vaultUnlockState ? { vaultBackend: () => vaultUnlockState.backend() } : {}),
     // Managed Vault presence comes only from metadata; an injected resolver may release material.
     fallback: (secretRef) =>
       secretRef.startsWith('vault://') ? null : providerCredentialResolverFallback(secretRef),

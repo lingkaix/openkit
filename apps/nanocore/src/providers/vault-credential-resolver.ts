@@ -83,17 +83,24 @@ export function createVaultProviderCredentialResolver(
  */
 export function createProviderCredentialConfigured(input: {
   readonly coreDb?: CoreDb;
+  readonly vaultBackend?: () => VaultBackend;
   readonly fallback: (secretRef: string) => string | null;
 }): ProviderCredentialConfigured {
-  return (secretRef) => {
+  return (secretRef, purpose) => {
     if (!secretRef) return false;
     const fallbackValue = input.fallback(secretRef);
     if (fallbackValue != null) return Boolean(fallbackValue);
     const referenceId = readVaultReferenceId(secretRef);
-    return Boolean(
-      referenceId &&
-        input.coreDb &&
-        getVaultReference(input.coreDb, referenceId, { ownerScope: 'server' })?.status === 'active'
+    if (!referenceId || !input.coreDb) return false;
+    if (purpose === 'handover') {
+      const backend = input.vaultBackend?.();
+      return (
+        backend?.health().state === 'available' &&
+        matchesServerProviderKey(input.coreDb, backend, referenceId)
+      );
+    }
+    return (
+      getVaultReference(input.coreDb, referenceId, { ownerScope: 'server' })?.status === 'active'
     );
   };
 }
@@ -114,6 +121,35 @@ export function readVaultReferenceId(secretRef: string): string | null {
   const referenceId = secretRef.slice(prefix.length);
 
   return isEntityId('vault', referenceId) ? referenceId : null;
+}
+
+/** Both activation and revocation need the exact server key, not just an active reference. */
+function matchesServerProviderKey(
+  coreDb: CoreDb,
+  backend: VaultBackend,
+  referenceId: string
+): boolean {
+  const reference = getVaultReference(coreDb, referenceId);
+  const inventory = backend
+    .listReferences({ ownerScope: 'server' })
+    .find((entry) => entry.referenceId === referenceId);
+  return Boolean(
+    reference &&
+      reference.ownerScope === 'server' &&
+      reference.workspaceId === null &&
+      reference.userId === null &&
+      reference.status === 'active' &&
+      reference.secretKind === 'provider-api-key' &&
+      inventory &&
+      !inventory.revoked &&
+      inventory.currentVersion === reference.currentVersion &&
+      inventory.backendKind === reference.backendKind &&
+      reference.backendKind === backend.kind &&
+      inventory.workspaceId === undefined &&
+      inventory.userId === undefined &&
+      inventory.providerSubscriptionAccount === undefined &&
+      reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
+  );
 }
 
 /**
@@ -142,27 +178,7 @@ export async function revokeVaultProviderCredential(
       'Vault backend is not available.'
     );
   try {
-    const reference = getVaultReference(input.coreDb, referenceId);
-    const inventory = backend
-      .listReferences({ ownerScope: 'server' })
-      .find((entry) => entry.referenceId === referenceId);
-    if (
-      !reference ||
-      reference.ownerScope !== 'server' ||
-      reference.workspaceId !== null ||
-      reference.userId !== null ||
-      reference.status !== 'active' ||
-      reference.secretKind !== 'provider-api-key' ||
-      !inventory ||
-      inventory.revoked ||
-      inventory.currentVersion !== reference.currentVersion ||
-      inventory.backendKind !== reference.backendKind ||
-      reference.backendKind !== backend.kind ||
-      inventory.workspaceId !== undefined ||
-      inventory.userId !== undefined ||
-      inventory.providerSubscriptionAccount !== undefined ||
-      reference.backendLocator !== `${backend.kind}://server/vault/${referenceId}`
-    ) {
+    if (!matchesServerProviderKey(input.coreDb, backend, referenceId)) {
       throw new Error('Vault storage requires inspection.');
     }
     backend.revoke({ referenceId });

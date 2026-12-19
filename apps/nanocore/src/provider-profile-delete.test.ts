@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
+import { resolveLogicalModel } from './llm/logical-models.js';
 import { ProviderSubscriptionAccountManager } from './llm/provider-subscription-accounts.js';
 import * as providerCredentialOwners from './providers/vault-credential-resolver.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -143,7 +144,15 @@ async function fixture(subscription = false) {
     onReferenceRevoked: (referenceId) =>
       closeRevokedCredentialBindings({ coreDb }, { referenceId }),
   });
-  const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfigManager = createRuntimeConfigManager({
+    dataRoot,
+    providerCredentialConfigured: providerCredentialOwners.createProviderCredentialConfigured({
+      coreDb,
+      vaultBackend: () => vaultUnlockState.backend(),
+      fallback: () => null,
+    }),
+    subscriptionAccounts: accountManager,
+  });
   const app = createApp({
     store,
     dataRoot,
@@ -187,6 +196,129 @@ async function fixture(subscription = false) {
     store,
   };
 }
+
+describe('Provider configuration identity', () => {
+  it('activates a staged Provider reference only for later calls without restarting', async () => {
+    const f = await fixture();
+    const manager = f.runtimeConfigManager;
+    const admitted = manager.current().providerRegistry;
+    const path = join(f.dataRoot, 'config', f.id);
+    const original = JSON.parse(readFileSync(path, 'utf8'));
+    const secretRef = 'vault://vault_00000000-0000-7d1d-9a06-27e8a2468989';
+    const read = await f.app.request(...operationRequest('runtime.file-read', { id: f.id }));
+    const revision = (await read.json()).file.revision;
+    const saved = await f.app.request(
+      ...operationRequest(
+        'runtime.file-update',
+        {},
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: f.id,
+            kind: 'provider',
+            expectedRevision: revision,
+            content: JSON.stringify({ ...original, secretRef }),
+          }),
+        }
+      )
+    );
+    expect(saved.status).toBe(200);
+    expect((await manager.reload({ mode: 'strict' })).status).toBe('rejected');
+    expect(manager.current().providerRegistry).toBe(admitted);
+    const staged = await f.app.request(
+      ...operationRequest(
+        'vault.provider-api-key-set',
+        { providerId: 'removed' },
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ apiKey: 'synthetic-successor' }),
+        }
+      )
+    );
+    expect(staged.status).toBe(200);
+    const checked = await f.app.request(
+      ...operationRequest(
+        'runtime.validate',
+        {},
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'strict', files: [] }),
+        }
+      )
+    );
+    expect(await checked.json()).toMatchObject({
+      valid: true,
+      plan: { applied: [{ path: 'providers' }], requiresRestart: [] },
+    });
+    f.vaultUnlockState.lock();
+    expect((await manager.reload({ mode: 'strict' })).status).toBe('rejected');
+    expect(manager.current().providerRegistry).toBe(admitted);
+    f.vaultUnlockState.unlock({ masterKey: Buffer.alloc(32, 18) });
+    const preview = await manager.reload({ mode: 'strict', dryRun: true });
+    expect(preview.status).toBe('dry-run');
+    expect(preview.plan.applied).toContainEqual(expect.objectContaining({ path: 'providers' }));
+    expect(manager.current().providerRegistry).toBe(admitted);
+    const result = await manager.reload({ mode: 'strict' });
+    expect(result.status).toBe('applied');
+    expect(result.plan.requiresRestart).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain('synthetic-successor');
+    expect(manager.current().providerRegistry.get('removed')?.secretRef).toBe(secretRef);
+    expect(admitted.get('removed')?.secretRef).toBe(original.secretRef);
+  });
+
+  it('waits for a usable replacement subscription slot without changing the admitted registry', async () => {
+    const f = await fixture(true);
+    const manager = f.runtimeConfigManager;
+    const admitted = manager.current().providerRegistry;
+    const path = join(f.dataRoot, 'config', f.id);
+    const profile = JSON.parse(readFileSync(path, 'utf8'));
+    profile.extensions.openkit.subscriptionAccount.accountSlotId = 'replacement';
+    writeFileSync(path, JSON.stringify(profile));
+    expect((await manager.reload({ mode: 'strict' })).status).toBe('rejected');
+    const pair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'replacement' };
+    await f.accountManager.createAccount(pair);
+    expect((await manager.reload({ mode: 'strict' })).status).toBe('rejected');
+    const handle = await f.accountManager.getPairHandle(pair);
+    await handle.credentials.modify(pair.subscriptionProviderId, async () => ({
+      type: 'oauth',
+      access: 'fixture-access',
+      refresh: 'fixture-refresh',
+      expires: Date.now() + 60000,
+    }));
+    expect((await manager.reload({ mode: 'strict' })).status).toBe('applied');
+    expect(
+      manager.current().providerRegistry.get('removed')?.extensions?.openkit?.subscriptionAccount
+        ?.accountSlotId
+    ).toBe('replacement');
+    expect(admitted.get('removed')?.extensions?.openkit?.subscriptionAccount?.accountSlotId).toBe(
+      'shared'
+    );
+  });
+
+  it('publishes removal after key revocation while preserving the unavailable Gateway member', async () => {
+    const f = await fixture();
+    const admitted = f.runtimeConfigManager.current().providerRegistry;
+    expect((await f.deletion()).status).toBe(204);
+    const result = await f.runtimeConfigManager.reload({ mode: 'strict' });
+    expect(result.status).toBe('applied');
+    expect(result.plan.requiresRestart).toEqual([]);
+    const active = f.runtimeConfigManager.current();
+    expect(active.providerRegistry.get('removed')).toBeNull();
+    expect(admitted.get('removed')).not.toBeNull();
+    expect(
+      resolveLogicalModel(active.gatewayConfig, active.providerRegistry, 'referenced')?.routes
+    ).toMatchObject([
+      { id: 'primary', available: false },
+      { id: 'backup', available: true },
+    ]);
+    expect(Object.keys(f.references).map((path) => readFileSync(join(f.dataRoot, path)))).toEqual(
+      f.referenceBytes
+    );
+  });
+});
 
 describe('provider profile removal', () => {
   it('revokes the key before removing the exact profile file', async () => {

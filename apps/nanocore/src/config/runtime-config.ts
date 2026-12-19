@@ -676,7 +676,7 @@ export function createRuntimeConfigManager(
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
-    const plan = diffRuntimeConfig(previous, candidate);
+    const plan = diffRuntimeConfig(previous, candidate, options);
     if (plan.rejected.length > 0) {
       return { snapshot: candidate, plan: { ...plan, applied: [], deferred: [] } };
     }
@@ -1036,7 +1036,19 @@ export function createRuntimeConfigManager(
 
           const ready = installSnapshot(
             snapshot,
-            undefined,
+            () => {
+              if (
+                plan.applied.some(({ path }) => path === 'providers') &&
+                providerCredentialHandoverRequired(
+                  previous.providerRegistry,
+                  snapshot.providerRegistry,
+                  options
+                )
+              )
+                throw new Error(
+                  'Provider credential supply changed during configuration publication.'
+                );
+            },
             (replaced, active) => {
               pendingRestart = plan.requiresRestart;
               if (plan.deferred.some((entry) => entry.path === 'workspaceMcpServers'))
@@ -1441,7 +1453,11 @@ export function createInMemoryRuntimeConfigSnapshot(
  */
 export function diffRuntimeConfig(
   previous: RuntimeConfigSnapshot,
-  next: RuntimeConfigSnapshot
+  next: RuntimeConfigSnapshot,
+  supply?: Pick<
+    RuntimeConfigManagerOptions,
+    'providerCredentialConfigured' | 'subscriptionAccounts'
+  >
 ): RuntimeConfigReloadPlan {
   const applied: RuntimeConfigChange[] = [];
   const deferred: RuntimeConfigChange[] = [];
@@ -1450,7 +1466,7 @@ export function diffRuntimeConfig(
   const providersChanged = !equalSemantic(providerSummary(previous), providerSummary(next));
   const handoverRequired =
     providersChanged &&
-    providerCredentialHandoverRequired(previous.providerRegistry, next.providerRegistry);
+    providerCredentialHandoverRequired(previous.providerRegistry, next.providerRegistry, supply);
   // A pending credential change holds the same Gateway bundle across every edited path.
   const planSupplyChange = (path: string, summary: string) => {
     if (handoverRequired) {
@@ -1471,7 +1487,7 @@ export function diffRuntimeConfig(
     planSupplyChange(
       'providers',
       handoverRequired
-        ? 'An existing Provider credential binding changed and requires restart.'
+        ? 'The new Provider credential binding is not ready. Check supply and reload again.'
         : 'Provider registry changed.'
     );
   }
@@ -1856,17 +1872,34 @@ function readPath(value: unknown, path: string): unknown {
   }, value);
 }
 
-/** Keeps the old generation only when a running Provider's credential binding needs handover. */
+/** The admitted call owns its registry. A new binding needs current supply before publication. */
 function providerCredentialHandoverRequired(
   previous: ProviderRegistry,
-  next: ProviderRegistry
+  next: ProviderRegistry,
+  supply:
+    | Pick<RuntimeConfigManagerOptions, 'providerCredentialConfigured' | 'subscriptionAccounts'>
+    | undefined
 ): boolean {
   return previous.list().some((profile) => {
     const replacement = next.get(profile.id);
-    return !equalSemantic(
-      providerCredentialBinding(profile),
-      providerCredentialBinding(replacement)
-    );
+    const binding = providerCredentialBinding(replacement);
+    if (equalSemantic(providerCredentialBinding(profile), binding)) return false;
+    if (!replacement) {
+      // Removing a key profile requires revocation; removing a subscription never revokes its account.
+      return Boolean(
+        profile.secretRef && supply?.providerCredentialConfigured?.(profile.secretRef) !== false
+      );
+    }
+    if (binding?.accountSlotId) {
+      if (!binding.subscriptionProviderId) return true;
+      return (
+        supply?.subscriptionAccounts?.gatewayUnavailableReason({
+          subscriptionProviderId: binding.subscriptionProviderId,
+          accountSlotId: binding.accountSlotId,
+        }) !== null
+      );
+    }
+    return !next.canActivateKeyBinding(profile.id, supply?.providerCredentialConfigured);
   });
 }
 
