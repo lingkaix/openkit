@@ -207,7 +207,7 @@ for (const [name, subject, passes] of [
     if (name === 'failure')
       assert.match(result.stderr, /Test command exited with status [1-9]\d*\./);
   });
-test('routine test:ci refuses a non-Vitest skip before later build or root checks', (t) => {
+test('routine test:ci refuses a non-Vitest skip before root tests', (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'release-routine-admission-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, 'apps'));
@@ -229,6 +229,16 @@ test('routine test:ci refuses a non-Vitest skip before later build or root check
     path.join(root, 'packages/native/subject.mjs'),
     'console.log("ok 1 - fixture.native > injected # SKIP");'
   );
+  for (const name of ['core-client', 'nanocore', 'retrieval-kernel']) {
+    const directory = path.join(root, 'packages', name);
+    mkdirSync(directory);
+    writeFileSync(
+      path.join(directory, 'package.json'),
+      JSON.stringify({ name: `@openkit/${name}` })
+    );
+  }
+  mkdirSync(path.join(root, 'scripts'));
+  writeFileSync(path.join(root, 'scripts/check-openkit-cli.mjs'), '');
   const result = runAdmissionFixture(`releaseTests(${JSON.stringify({ root })});`);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout, /fixture.native > injected # SKIP/);

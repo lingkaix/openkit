@@ -428,8 +428,8 @@ export function rootNodeSuite({ root = process.cwd() } = {}) {
   return files;
 }
 
-/** Execute the root suite with its generated-CLI equality check and existing skip guard. */
-export function rootSuite({ root = process.cwd() } = {}) {
+/** Build the root suite prerequisites and check the starting CLI before running tests. */
+function prepareRootSuite(root) {
   const command = (args) => {
     const r = spawnSync(args[0], args.slice(1), { cwd: root, stdio: 'inherit' });
     if (r.error || r.signal || r.status !== 0)
@@ -446,24 +446,18 @@ export function rootSuite({ root = process.cwd() } = {}) {
     '--filter=@openkit/nanocore...',
     '--concurrency=1',
   ]);
-  command([
-    'pnpm',
-    'exec',
-    'esbuild',
-    'skills/openkit-cli.mjs',
-    '--bundle',
-    '--platform=node',
-    '--target=node24',
-    '--format=cjs',
-    '--minify',
-    '--outfile=skills/openkit-ops/scripts/openkit',
-  ]);
-  command(['git', 'diff', '--exit-code', '--', 'skills/openkit-ops/scripts/openkit']);
+  command([process.execPath, 'scripts/check-openkit-cli.mjs']);
+}
+
+/** A standalone root shard cannot rely on an earlier preparation job. */
+export function rootSuite({ root = process.cwd() } = {}) {
+  prepareRootSuite(root);
   return rootNodeSuite({ root });
 }
 /** Run distinct native/catalog tests and root tests without losing the previous unit gate's build checks. */
 export function releaseTests({ root = process.cwd(), inventoryOnly = false } = {}) {
   const owners = testOwners(root);
+  if (!inventoryOnly) prepareRootSuite(root);
   // Dependency builds were previously supplied by turbo test's ^build edges.
   prepareCoverage(
     owners.filter((o) => o.vitest),
@@ -473,7 +467,7 @@ export function releaseTests({ root = process.cwd(), inventoryOnly = false } = {
     console.log(JSON.stringify(coveredSuite(owner, { inventoryOnly })));
   if (inventoryOnly) return;
   for (const owner of owners.filter((o) => !o.vitest)) packageSuite(owner, { root });
-  rootSuite({ root });
+  rootNodeSuite({ root });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {

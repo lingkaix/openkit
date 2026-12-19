@@ -158,24 +158,37 @@ test('ordinary root scripts use any placement rather than image', () => {
     ),
     Object.fromEntries(placedRootScripts.map((scriptName) => [scriptName, []]))
   );
-  const openkitCliEsbuild = /esbuild skills\/openkit-cli\.mjs(?:\s+--[^\s'"]+)+/u;
-  const esbuildProducers = ['build', 'build:openkit', 'bundle:openkit', 'test:unit'].map(
-    (scriptName) => (rootManifest.scripts[scriptName] ?? '').match(openkitCliEsbuild)?.[0] ?? ''
+  const openkitCliWriter =
+    /\besbuild\s+skills\/openkit-cli\.mjs\b[^&|;]*\s--outfile=skills\/openkit-ops\/scripts\/openkit\b/u;
+  const writerScripts = Object.entries(rootManifest.scripts)
+    .filter(([, command]) => openkitCliWriter.test(command))
+    .map(([scriptName]) => scriptName);
+  assert.deepEqual(
+    writerScripts,
+    ['bundle:openkit'],
+    'Only bundle:openkit may write the tracked administrator CLI'
   );
-  assert.ok(esbuildProducers[0], 'openkit-cli esbuild producer invocation is missing');
-  assert.deepEqual(esbuildProducers, [
-    esbuildProducers[0],
-    esbuildProducers[0],
-    esbuildProducers[0],
-    esbuildProducers[0],
-  ]);
   const bundleCommand = rootManifest.scripts['bundle:openkit'] ?? '';
-  const bundleEsbuildIndex = bundleCommand.indexOf(esbuildProducers[0]);
+  const bundleWriterIndex = bundleCommand.search(openkitCliWriter);
   assert.ok(
-    bundleEsbuildIndex > 0 &&
-      bundleCommand.slice(0, bundleEsbuildIndex).includes('@openkit/core-client...') &&
-      bundleCommand.slice(0, bundleEsbuildIndex).includes('@openkit/nanocore...'),
+    bundleWriterIndex > 0 &&
+      bundleCommand.slice(0, bundleWriterIndex).includes('@openkit/core-client...') &&
+      bundleCommand.slice(0, bundleWriterIndex).includes('@openkit/nanocore...'),
     'bundle:openkit must build @openkit/core-client and @openkit/nanocore inputs before bundling'
+  );
+  const unitCommand = rootManifest.scripts['test:unit'] ?? '';
+  const unitComparisonIndex = unitCommand.indexOf('node scripts/check-openkit-cli.mjs');
+  const workspaceTestsIndex = unitCommand.indexOf('turbo run test');
+  const rootTestsIndex = unitCommand.indexOf('node scripts/release-tests.mjs --root-node');
+  assert.ok(
+    unitComparisonIndex > 0 &&
+      unitCommand.slice(0, unitComparisonIndex).includes('@openkit/core-client...') &&
+      unitCommand.slice(0, unitComparisonIndex).includes('@openkit/nanocore...'),
+    'test:unit must compile both administrator CLI Node inputs before its read-only comparison'
+  );
+  assert.ok(
+    workspaceTestsIndex > unitComparisonIndex && rootTestsIndex > unitComparisonIndex,
+    'the read-only administrator CLI comparison must precede the distinct workspace and root tests'
   );
 });
 

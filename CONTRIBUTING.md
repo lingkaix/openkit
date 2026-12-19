@@ -112,6 +112,7 @@ Before committing, ensure:
 - [ ] Commit message follows Conventional Commits format
 - [ ] All text is in English
 - [ ] No linter errors (`pnpm lint`)
+- [ ] If the administrator CLI inputs changed, run `pnpm build:openkit` to check the tracked bundle. Regenerate intended changes with `pnpm bundle:openkit` and include them in the same commit.
 - [ ] Code is formatted (`pnpm fmt`)
 
 ### 5. Local Validation Workflow

@@ -225,6 +225,11 @@ test('grouped coverage prepares once and writes a distinct original-owner execut
       '#!/bin/sh\nprintf \'%s\\n\' "$*" >> prepared-commands\n',
       { mode: 0o755 }
     );
+    mkdirSync(join(root, 'scripts'));
+    writeFileSync(
+      join(root, 'scripts/check-openkit-cli.mjs'),
+      "import { writeFileSync } from 'node:fs'; writeFileSync('compared', 'yes');"
+    );
     const preparation = spawnSync(
       process.execPath,
       [join(process.cwd(), 'scripts/ci-l0-l2.mjs'), '--prepare'],
@@ -235,6 +240,7 @@ test('grouped coverage prepares once and writes a distinct original-owner execut
       }
     );
     assert.equal(preparation.status, 0, preparation.stdout + preparation.stderr);
+    assert.ok(existsSync(join(root, 'compared')), 'check the CLI before launching CI shards');
     const commands = readFileSync(join(root, 'prepared-commands'), 'utf8').trim().split('\n');
     assert.equal(commands.length, 2);
     for (const owner of testOwners(root).filter((owner) => owner.vitest))
@@ -677,6 +683,31 @@ test('real Turbo cache restores removed outputs without rebuilding and rejects c
   build();
   assert.equal(readFileSync(join(pkg, 'dist/value.txt'), 'utf8'), 'changed');
   assert.equal(readFileSync(join(pkg, 'build-count'), 'utf8'), 'built\nbuilt\n');
+});
+
+test('CLI drift stops the root shard after input builds and before tests or regeneration', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-cli-drift-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'bin'));
+  mkdirSync(join(root, 'scripts'));
+  writeFileSync(join(root, 'bin/git'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(root, 'bin/pnpm'), '#!/bin/sh\necho "$*" >> commands\n', { mode: 0o755 });
+  writeFileSync(
+    join(root, 'scripts/check-openkit-cli.mjs'),
+    "import { appendFileSync } from 'node:fs'; appendFileSync('commands', 'compare\\n'); process.exitCode = 1;"
+  );
+  const previousPath = process.env.PATH;
+  try {
+    process.env.PATH = `${join(root, 'bin')}:${previousPath}`;
+    assert.throws(() => rootSuite({ root }), /check-openkit-cli\.mjs/);
+  } finally {
+    process.env.PATH = previousPath;
+  }
+  const commands = readFileSync(join(root, 'commands'), 'utf8').trim().split('\n');
+  assert.equal(commands.length, 2);
+  assert.match(commands[0], /build .*@openkit\/core-client/);
+  assert.match(commands[0], /build .*@openkit\/nanocore/);
+  assert.equal(commands[1], 'compare');
 });
 
 // The root gate's real P29 native fixture requires Linux before tests start.

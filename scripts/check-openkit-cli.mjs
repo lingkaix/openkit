@@ -20,6 +20,8 @@ const generated = await build({
 });
 
 if (!inspected.equals(generated.outputFiles[0].contents)) {
-  console.error('Generated administrator CLI is stale. Run pnpm build:openkit.');
+  console.error(
+    'skills/openkit-ops/scripts/openkit is stale. Run pnpm bundle:openkit and commit the updated CLI.'
+  );
   process.exitCode = 1;
 }
