@@ -308,6 +308,12 @@ async function decideInvitation(
   const row = invitations.getByRole('row', { name: /pending/i }).first();
   await expect(row).toBeVisible();
   await row.getByRole('button', { name: operation }).click();
+  await page
+    .getByRole('dialog', {
+      name: operation === 'Accept' ? 'Confirm acceptance' : 'Confirm decline',
+    })
+    .getByRole('button', { name: 'Confirm', exact: true })
+    .click();
   // Snapshot maintenance can refuse this mutation with retryable workspace_frozen until the capture fence releases. The screen keeps the same decision in flight for that refusal.
   await expect(
     invitations.getByRole('row', {
