@@ -423,6 +423,9 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
     expect(deniedResponse.status()).toBe(403);
     await expect(deniedResponse.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
     await expect(staleOwnerPage.getByRole('alert')).toContainText('Workspace access denied.');
+    await expect(
+      staleOwnerPage.getByRole('textbox', { name: 'Invitee email', includeHidden: true })
+    ).toHaveCount(0);
     await expect(staleOwnerPage.locator('body')).not.toContainText(deniedEmail);
     await expectUiOnlyBrowserStorage(
       staleOwnerPage,
