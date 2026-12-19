@@ -11,19 +11,17 @@ import {
 } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createTestAgentSetup } from './agent-environment.js';
 import { createApp, prepareTestAppOptions } from './app.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './local-user.js';
 import { operationRequest } from './operation-request.js';
+import { closeTestCoreDb, createTestCoreDb } from './store.js';
 
 /** Owns one isolated real App/API fixture and removes every synthetic record at closeout. */
 export function fixture(sessionUserId = FIXTURE_LOCAL_USER_ID) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'vault-grant-request-'));
-  const coreDb = openCoreDb(dataRoot);
-  applyMigrations(coreDb);
+  const coreDb = createTestCoreDb(dataRoot);
   ensureLocalUser(coreDb);
   const vaultUnlockState = createVaultUnlockState({
     backendKind: 'encrypted-file',
@@ -137,7 +135,7 @@ export function fixture(sessionUserId = FIXTURE_LOCAL_USER_ID) {
     cleanup: async () => {
       await shutdownControlStoreWorkerClient();
       vaultUnlockState.lock();
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
       rmSync(dataRoot, { recursive: true, force: true });
     },
   };
