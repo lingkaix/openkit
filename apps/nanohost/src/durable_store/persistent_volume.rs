@@ -2067,10 +2067,15 @@ fn parse_image_inspect(
         && release_tag
             .is_none_or(|value| value.len() <= 4000 && !value.chars().any(char::is_control));
     let release_identity = match source_commit {
-        Some(source_commit) if tag_valid => json!({
-            "sourceCommit": source_commit,
-            "releaseTag": release_tag.map(|value| if value.starts_with('v') {value.to_string()} else {format!("v{value}")}),
-        }),
+        Some(source_commit) if tag_valid => {
+            // Only the exact local version for this revision denotes an untagged Worker.
+            let tag = release_tag
+                .filter(|value| value.strip_prefix("0.0.0-local+") != Some(source_commit.as_str()));
+            json!({
+                "sourceCommit": source_commit,
+                "releaseTag": tag.map(|value| if value.starts_with('v') {value.to_string()} else {format!("v{value}")}),
+            })
+        }
         _ => Value::Null,
     };
     Ok(ImageStorageLayout {
@@ -3345,6 +3350,90 @@ mod tests {
             defaults["defaultsDigest"],
             "sha256:e9da50d95e0b0d577121e89a67f0665120f72a7421cd304ce8407b35775c6467"
         );
+    }
+
+    #[test]
+    fn image_inspection_preserves_worker_build_identity_from_local_docker_arguments() {
+        let revision = "a".repeat(40);
+        let local = format!("0.0.0-local+{revision}");
+        let image_digest = digest('a');
+        for (image, tag, version) in [
+            ("worker-common", "", local.as_str()),
+            ("worker-runtimes", "", local.as_str()),
+            ("worker-runtimes", "v0.2.0-rc.1", "0.2.0-rc.1"),
+        ] {
+            // Exercise the build helper with a shell recorder in place of the Docker CLI.
+            let output = std::process::Command::new("bash")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("OPENKIT_SOURCE_COMMIT", &revision)
+                .env("OPENKIT_RELEASE_TAG", tag)
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+                .args([
+                    "-c",
+                    r#"docker() { printf '%s\n' "$@"; }; source scripts/docker/build-image.sh "$1""#,
+                    "record",
+                    image,
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "build helper failed for {image}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let args: Vec<_> = stdout.lines().collect();
+            let fields = |option: &str| {
+                args.windows(2)
+                    .filter(|pair| pair[0] == option)
+                    .map(|pair| pair[1].split_once('=').unwrap())
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let build = fields("--build-arg");
+            let labels = fields("--label");
+            assert_eq!(labels["org.opencontainers.image.version"], version);
+            assert_eq!(labels["org.opencontainers.image.revision"], revision);
+            assert_eq!(
+                labels["org.opencontainers.image.source"],
+                "https://github.com/lingkaix/openkit"
+            );
+            let fixture = json!({
+                "Id": image_digest, "Os": "linux", "Architecture": "amd64",
+                "Config": {"User": "1000:1000", "WorkingDir": "/tmp/bootstrap",
+                    "Volumes": {"/workspace": {}}, "Labels": labels}
+            });
+            let layout =
+                parse_image_inspect(&image_digest, &serde_json::to_vec(&fixture).unwrap()).unwrap();
+            // The Worker file uses these same arguments and null for an absent tag.
+            assert_eq!(
+                layout.result_json()["releaseIdentity"],
+                json!({
+                    "sourceCommit": build["OPENKIT_SOURCE_COMMIT"],
+                    "releaseTag": Some(build["OPENKIT_RELEASE_TAG"]).filter(|tag| !tag.is_empty()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn image_inspection_recognizes_only_the_exact_untagged_revision() {
+        let image_digest = digest('a');
+        let revision = "a".repeat(40);
+        let inspect = |version: String| {
+            let fixture = json!({
+                "Id": image_digest, "Os": "linux", "Architecture": "amd64",
+                "Config": {"User": "1000:1000", "WorkingDir": "/tmp/bootstrap",
+                    "Volumes": {"/workspace": {}}, "Labels": {
+                        "org.opencontainers.image.revision": revision,
+                        "org.opencontainers.image.version": version,
+                    }}
+            });
+            parse_image_inspect(&image_digest, &serde_json::to_vec(&fixture).unwrap())
+                .unwrap()
+                .result_json()["releaseIdentity"]
+                .clone()
+        };
+        let untagged = json!({"sourceCommit": revision, "releaseTag": null});
+        assert_eq!(inspect(format!("0.0.0-local+{revision}")), untagged);
+        assert_ne!(inspect(format!("0.0.0-local+{}", "b".repeat(40))), untagged);
+        assert_ne!(inspect(format!("v0.0.0-local+{revision}")), untagged);
     }
 
     #[test]

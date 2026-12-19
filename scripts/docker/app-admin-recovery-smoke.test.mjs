@@ -187,3 +187,13 @@ test('app image runs stopped-server administrator recovery through disposable mo
   assert.deepEqual(retry, first);
   process.stdout.write('OpenKit app image administrator recovery smoke PASS\n');
 });
+
+test('the disposable App built in CI identifies its checkout through OCI labels', {
+  skip: process.env.OPENKIT_TEST_APP_IMAGE_RECOVERY !== '1' || !process.env.GITHUB_SHA,
+}, () => {
+  const { stdout } = runDocker(['image', 'inspect', '--format', '{{json .Config.Labels}}', image]);
+  const labels = JSON.parse(stdout);
+  assert.equal(labels['org.opencontainers.image.source'], 'https://github.com/lingkaix/openkit');
+  assert.equal(labels['org.opencontainers.image.revision'], process.env.GITHUB_SHA);
+  assert.equal(labels['org.opencontainers.image.version'], `0.0.0-local+${process.env.GITHUB_SHA}`);
+});

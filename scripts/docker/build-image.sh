@@ -67,6 +67,14 @@ if [[ "${image_kind}" == "app" || "${image_kind}" == "worker" ]]; then
     --build-arg "OPENKIT_SOURCE_COMMIT=${source_commit}"
     --build-arg "OPENKIT_RELEASE_TAG=${OPENKIT_RELEASE_TAG:-}"
   )
+  if [[ -n "${source_commit}" ]]; then
+    version="${OPENKIT_RELEASE_TAG:-0.0.0-local+${source_commit}}"
+    docker_args+=(
+      --label "org.opencontainers.image.source=https://github.com/lingkaix/openkit"
+      --label "org.opencontainers.image.revision=${source_commit}"
+      --label "org.opencontainers.image.version=${version#v}"
+    )
+  fi
 fi
 
 if [[ "${IMAGE_ID}" == "test-env" ]]; then

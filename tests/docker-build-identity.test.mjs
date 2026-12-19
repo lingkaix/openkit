@@ -215,3 +215,28 @@ test('local image builds forward real Git or explicit candidate identity without
     ]);
   });
 });
+
+test('local App labels identify the built revision independently of Docker tags', (t) => {
+  const f = fixture(t);
+  const labels = (inputs) => optionValues(build(f, 'app', inputs), '--label');
+  const expected = (version) => [
+    'org.opencontainers.image.source=https://github.com/lingkaix/openkit',
+    `org.opencontainers.image.revision=${f.sourceCommit}`,
+    `org.opencontainers.image.version=${version}`,
+  ];
+  const clean = labels({ tag: 'openkit/local:custom' });
+  for (const label of expected(`0.0.0-local+${f.sourceCommit}`)) {
+    assert.ok(clean.includes(label), `Missing local App label ${label}`);
+  }
+
+  writeFileSync(join(f.repo, 'uncommitted-source.txt'), 'Uncommitted change.\n');
+  assert.ok(
+    !labels({ tag: `local:${f.sourceCommit}` }).some((label) =>
+      label.startsWith('org.opencontainers.image.revision=')
+    )
+  );
+  const candidate = labels({ sourceCommit: f.sourceCommit, releaseTag: 'v0.2.0-rc.1' });
+  for (const label of expected('0.2.0-rc.1')) {
+    assert.ok(candidate.includes(label), `Missing candidate App label ${label}`);
+  }
+});
