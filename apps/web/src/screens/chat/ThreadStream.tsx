@@ -2538,56 +2538,7 @@ export function ThreadStream({
                 )?.text ?? null)
               : null
           }
-          pending={
-            openItem.type === 'approval-request'
-              ? respond.isPending &&
-                respond.variables?.approvalRequestId === openItem.approvalRequestId
-              : submitAnswers.isPending &&
-                openItem.type === 'user-input-request' &&
-                submitAnswers.variables?.userInputRequestId === openItem.userInputRequestId
-          }
-          holdReason={holdReason}
-          failed={
-            openItem.type === 'approval-request' &&
-            respond.isError &&
-            respond.variables?.approvalRequestId === openItem.approvalRequestId
-          }
-          onRetry={
-            openItem.type === 'approval-request' &&
-            respond.isError &&
-            respond.variables?.approvalRequestId === openItem.approvalRequestId
-              ? () => {
-                  const variables = respond.variables;
-                  if (variables) respond.mutate(variables);
-                }
-              : undefined
-          }
           more={decisionsAfter}
-          onApprove={
-            openItem.type === 'approval-request'
-              ? () =>
-                  respond.mutate({
-                    approvalRequestId: openItem.approvalRequestId,
-                    turnId: openItem.turnId,
-                    decision: 'granted',
-                    requestId: createRequestId(),
-                  })
-              : undefined
-          }
-          onDeny={
-            openItem.type === 'approval-request'
-              ? () =>
-                  respond.mutate({
-                    approvalRequestId: openItem.approvalRequestId,
-                    turnId: openItem.turnId,
-                    decision: 'denied',
-                    requestId: createRequestId(),
-                  })
-              : undefined
-          }
-          onSubmitAnswers={(userInputRequestId, answers) =>
-            submitAnswers.mutate({ userInputRequestId, answers, requestId: createRequestId() })
-          }
           onNext={
             decisionsAfter > 0 && nextWalk
               ? () => openSheet('decision', nextWalk.key, 'replace')
