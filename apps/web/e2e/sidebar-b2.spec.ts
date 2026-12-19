@@ -1,5 +1,5 @@
 import { createCoreClient } from '@openkit/core-client';
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Locator, type Page, type Request, test } from '@playwright/test';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 /**
@@ -48,24 +48,61 @@ test.afterAll(async () => {
   stack = null;
 });
 
+/**
+ * Failure-only diagnostic timeline for the phone case. Events carry relative milliseconds and
+ * fixed labels only: no payloads, no Workspace or Thread identifiers.
+ */
+interface SidebarTrace {
+  record(event: string, detail: string): void;
+  lines(): string[];
+}
+
 /** Serves the live navigation rows with the Goal and its Task marked; counts goal.read calls. */
-async function prepare(page: Page): Promise<{ goalReads: () => number; groupReads: () => number }> {
+async function prepare(page: Page): Promise<{
+  goalReads: () => number;
+  groupReads: () => number;
+  trace: SidebarTrace;
+}> {
   let goalReads = 0;
   let groupReads = 0;
+  const startedAt = Date.now();
+  const events: string[] = [];
+  const trace: SidebarTrace = {
+    record(event, detail) {
+      events.push(`t=${Date.now() - startedAt}ms ${event} ${detail}`);
+    },
+    lines: () => [...events],
+  };
+  const sequenceByRequest = new WeakMap<Request, number>();
+  let nextSequence = 0;
+  /** Assigns one correlation sequence per navigation request whichever hook observes it first. */
+  const sequenceFor = (request: Request): number => {
+    let sequence = sequenceByRequest.get(request);
+    if (sequence === undefined) {
+      sequence = ++nextSequence;
+      sequenceByRequest.set(request, sequence);
+    }
+    return sequence;
+  };
   page.on('request', (request) => {
     const { pathname } = new URL(request.url());
     if (pathname === '/api/app/operations/goal.read') goalReads += 1;
-    if (
-      pathname === '/api/app/operations/conversation.navigation' &&
-      request.postDataJSON()?.workspaceId === workspaceId
-    ) {
-      groupReads += 1;
+    if (pathname === '/api/app/operations/conversation.navigation') {
+      const target = request.postDataJSON()?.workspaceId === workspaceId;
+      trace.record(
+        'request',
+        `seq=${sequenceFor(request)} operation=conversation.navigation workspace=${target ? 'target' : 'other'}`
+      );
+      if (target) groupReads += 1;
     }
   });
   await page.route('**/api/app/operations/conversation.navigation', async (route) => {
+    const sequence = sequenceFor(route.request());
+    trace.record('fetch', `seq=${sequence}`);
     const response = await route.fetch();
     if (route.request().postDataJSON().workspaceId !== workspaceId) {
       await route.fulfill({ response });
+      trace.record('fulfill', `seq=${sequence} branch=passthrough`);
       return;
     }
     const body = (await response.json()) as { items: { thread: { id: string } }[] };
@@ -81,12 +118,51 @@ async function prepare(page: Page): Promise<{ goalReads: () => number; groupRead
       ...body.items.filter((item) => !ours.has(item.thread.id)),
     ];
     await route.fulfill({ response, json: { ...body, items } });
+    trace.record('fulfill', `seq=${sequence} branch=synthesized`);
   });
-  return { goalReads: () => goalReads, groupReads: () => groupReads };
+  return { goalReads: () => goalReads, groupReads: () => groupReads, trace };
 }
 
 function rowOf(page: Page, name: string) {
   return page.getByRole('row').filter({ has: page.getByRole('link', { name, exact: true }) });
+}
+
+/**
+ * Records expansion and goal-link visibility transitions into the trace until stopped.
+ * Observation only: it adds no wait and never changes what the test asserts.
+ */
+function startStateSampler(
+  trace: SidebarTrace,
+  header: Locator,
+  goalLink: Locator
+): () => Promise<void> {
+  let stopped = false;
+  let lastExpansion: string | null | undefined;
+  let lastVisible: boolean | undefined;
+  const loop = (async () => {
+    while (!stopped) {
+      try {
+        const expanded = await header.getAttribute('aria-expanded', { timeout: 500 });
+        const visible = await goalLink.isVisible();
+        if (expanded !== lastExpansion) {
+          trace.record('expansion', `value=${expanded}`);
+          lastExpansion = expanded;
+        }
+        if (visible !== lastVisible) {
+          trace.record('goal-link-visible', `value=${visible}`);
+          lastVisible = visible;
+        }
+      } catch {
+        /* A closing drawer or navigated page only ends the evidence window. The bounded
+           attribute read cannot hold the sampler past a detached header. */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  })();
+  return async () => {
+    stopped = true;
+    await loop.catch(() => {});
+  };
 }
 
 test('desktop: one creation control, one Thread list, a nested Task, no goal.read', async ({
@@ -188,10 +264,10 @@ test('desktop: one creation control, one Thread list, a nested Task, no goal.rea
   expect(goalReads()).toBe(settled);
 });
 
-test('phone: the drawer shows the same sidebar content', async ({ page }) => {
+test('phone: the drawer shows the same sidebar content', async ({ page }, testInfo) => {
   if (!stack) throw new Error('stack not started');
   await page.setViewportSize({ width: 360, height: 800 });
-  await prepare(page);
+  const { trace } = await prepare(page);
   await page.goto(`${stack.webUrl}/needs-you`);
   await expect(page.getByRole('heading', { name: 'Needs you', exact: true })).toBeVisible();
   await page
@@ -203,12 +279,32 @@ test('phone: the drawer shows the same sidebar content', async ({ page }) => {
     await expect(drawer.getByRole('button', { name, exact: true })).toBeVisible();
   }
   const group = drawer.getByRole('region', { name: workspaceName, exact: true });
-  await group.getByRole('button', { name: workspaceName, exact: true }).click();
-  await expect(group.getByRole('link', { name: GOAL, exact: true })).toBeVisible();
-  await expect(
-    group.getByRole('button', { name: `${workspaceName} options`, exact: true })
-  ).toBeVisible();
-  await group.getByRole('link', { name: CHAT, exact: true }).click();
-  await expect(drawer).toBeHidden();
-  await expect(page).toHaveURL(new RegExp(`/w/${workspaceId}/t/[^/]+$`));
+  const header = group.getByRole('button', { name: workspaceName, exact: true });
+  const goalLink = group.getByRole('link', { name: GOAL, exact: true });
+  trace.record('click', 'target=workspace-group');
+  const stopSampling = startStateSampler(trace, header, goalLink);
+  try {
+    await header.click();
+    await expect(group.getByRole('link', { name: GOAL, exact: true })).toBeVisible();
+    await expect(
+      group.getByRole('button', { name: `${workspaceName} options`, exact: true })
+    ).toBeVisible();
+    await group.getByRole('link', { name: CHAT, exact: true }).click();
+    await expect(drawer).toBeHidden();
+    await expect(page).toHaveURL(new RegExp(`/w/${workspaceId}/t/[^/]+$`));
+  } catch (error) {
+    // Failure only. Retention cannot replace or complete the original failure.
+    await stopSampling();
+    trace.record('evidence-end', 'outcome=failure');
+    try {
+      await testInfo.attach('phone-sidebar-trace', {
+        body: `${trace.lines().join('\n')}\n`,
+        contentType: 'text/plain',
+      });
+    } catch {
+      // The attachment is optional. The original exception continues below.
+    }
+    throw error;
+  }
+  await stopSampling();
 });
