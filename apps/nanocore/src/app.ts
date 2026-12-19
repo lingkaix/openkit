@@ -403,12 +403,14 @@ export function getNanoHostTransportSessionAuthority(
  * Creates credentialed browser CORS middleware for configured origins.
  *
  * @param mode Resolved Core mode.
- * @param configuredOrigins Exact operator-configured browser origins.
+ * @param current Reads the published settings once at admission.
+ * @param auth Optional server authentication facade with deployment URL precedence.
  * @returns Browser CORS middleware that rejects disallowed origins before route handling.
  */
 function createBrowserCors(
   mode: CoreMode,
-  configuredOrigins: readonly string[]
+  current: () => OpenKitConfig,
+  auth?: BetterAuthServer
 ): ReturnType<typeof cors> {
   const allowedCors = cors({
     credentials: true,
@@ -422,9 +424,11 @@ function createBrowserCors(
   });
 
   return async (context, next) => {
+    const config = current();
+    const server = config.server;
+    const admitted = auth?.withAdmission ? () => auth.withAdmission!(config, next) : next;
     const origin = context.req.header('origin') ?? '';
-    let allowed = configuredOrigins.includes(origin);
-
+    let allowed = server?.cors?.origins?.includes(origin) || server?.publicBaseUrl === origin;
     if (!allowed && mode === 'local') {
       try {
         const url = new URL(origin);
@@ -442,10 +446,10 @@ function createBrowserCors(
     }
 
     if (!origin) {
-      return next();
+      return admitted();
     }
 
-    return allowedCors(context, next);
+    return allowedCors(context, admitted);
   };
 }
 
@@ -1142,11 +1146,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       ? { ...authoredNanoHost, deploymentId: nanoHostDeploymentId }
       : undefined;
   sharedStore.setLiveCaptureCoverage(captureCoverageBindingFromOpenKitConfig(startupOpenKitConfig));
-  const publicBaseUrl = startupOpenKitConfig.server?.publicBaseUrl;
-  const browserCors = createBrowserCors(mode, [
-    ...(startupOpenKitConfig.server?.cors?.origins ?? []),
-    ...(publicBaseUrl ? [new URL(publicBaseUrl).origin] : []),
-  ]);
+  const browserCors = createBrowserCors(mode, () => runtimeConfig().openKitConfig, auth);
   const bootReadiness = options.bootReadiness ?? createBootReadinessSnapshot();
   const getBootReadiness = options.getBootReadiness ?? (() => bootReadiness);
   const vaultUnlockState =

@@ -959,6 +959,7 @@ const auth =
         mode,
         onActiveUserSession,
         openKitConfig: runtimeConfigSnapshot.openKitConfig,
+        currentOpenKitConfig: () => runtimeConfigManager.current().openKitConfig,
       })
     : undefined;
 

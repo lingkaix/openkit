@@ -83,9 +83,10 @@ Each owner validates its file and journal. An unavailable service or extension b
 | `defaults.defaultAgentId` | Server fallback used only when no explicit, User, or Workspace Agent choice exists. |
 | `server.bind` | App listener host and port. Changes require restart. `OPENKIT_BIND_HOST` and `PORT` override them. |
 | `server.fileReserveBytes` | Free bytes to keep on the Data Root filesystem. Reload applies the new reserve without releasing outstanding writes. Publication checks the current reserve again. |
-| `server.publicBaseUrl` | Exact public origin used by authentication; `BETTER_AUTH_URL` overrides it. |
-| `server.cors.origins` | Exact browser origins allowed to send credentialed requests. |
-| `auth.signup.enabled` | Email/password sign-up policy. |
+| `server.publicBaseUrl` | Reload changes the public App origin for new requests and links. `BETTER_AUTH_URL` overrides only the authentication URL. |
+| `server.cors.origins` | Reload changes the additional exact browser origins accepted by both the App and authentication service. |
+| `auth.signup.enabled` | Reload changes email/password signup eligibility for new requests. |
+| `auth.trustedProxyHops` | Reload changes how many proxy hops to trust from the right for sign-in. Zero uses the socket peer. Existing rate limits remain in effect. |
 | `vault.encryptedFile.keyFilePath` | Absolute path to the exact 32-byte `0600` Vault key file. To move it, keep the same key, validate the new path and reload. This does not unlock a locked Vault. |
 | `nanohost` | Optional private NanoHost HTTP/2 identity, bind, rendezvous, credential reference, and two file-backed rotation slots. |
 | `nanohost.deploymentId` | Optional assertion of `deploymentId` from `DATA_ROOT/server/layout.json`. Omit it to use the Data Root identity directly. Enrollment refuses a conflicting assertion before writing any enrollment state. |

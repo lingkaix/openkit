@@ -3,6 +3,7 @@ import {
   operationHttpPath,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
+import type { OpenKitConfig } from '@openkit/config-schema';
 import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import type { MiddlewareHandler } from 'hono';
 import { prepareServerAuditEvent } from '../audit-events.js';
@@ -25,6 +26,8 @@ import { permitsRemoteMcp } from './operation-authorizer.js';
  * Minimal Better Auth server surface used by NanoCore middleware.
  */
 export interface BetterAuthServer {
+  /** Bind App CORS and SDK checks to one request before either reads a body. */
+  withAdmission?<T>(config: Pick<OpenKitConfig, 'auth' | 'server'>, proceed: () => T): T;
   /** Better Auth API helpers. */
   api: {
     /** Validates request headers and returns the active session if present. */

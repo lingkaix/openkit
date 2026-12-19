@@ -376,9 +376,10 @@ export interface RuntimeConfigManager {
 /** Service paths in the order reported by validation and reload. */
 const SERVICE_CONFIG_PATHS = [
   'mode',
-  'auth',
+  'auth.signup.enabled',
+  'auth.trustedProxyHops',
   'server.bind',
-  'server.cors',
+  'server.cors.origins',
   'server.publicBaseUrl',
   'server.fileReserveBytes',
   'vault',
@@ -654,6 +655,7 @@ export function createRuntimeConfigManager(
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
+  const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
   const bindOverrides = [
     process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
     process.env.PORT !== undefined ? 'PORT' : undefined,
@@ -708,6 +710,10 @@ export function createRuntimeConfigManager(
     });
     const plan = diffRuntimeConfig(previous, candidate, options);
     const bind = plan.requiresRestart.find((entry) => entry.path === 'server.bind');
+    const origin = plan.applied.find((entry) => entry.path === 'server.publicBaseUrl');
+    if (origin && authUrlOverridden)
+      origin.summary =
+        'App origin changed for later requests. BETTER_AUTH_URL still determines the authentication URL.';
     if (bind && bindOverrides.length > 0)
       bind.summary = `The authored server.bind changed. Launch overrides (${bindOverrides.join(', ')}) still take precedence after restart.`;
     if (plan.rejected.length > 0) {
@@ -1646,7 +1652,15 @@ export function diffRuntimeConfig(
   for (const path of SERVICE_CONFIG_PATHS) {
     if (equalSemantic(readPath(previous.openKitConfig, path), readPath(next.openKitConfig, path)))
       continue;
-    if (path === 'server.fileReserveBytes' || path === 'appUpdate' || path === 'channels') {
+    if (
+      path === 'auth.signup.enabled' ||
+      path === 'auth.trustedProxyHops' ||
+      path === 'server.cors.origins' ||
+      path === 'server.publicBaseUrl' ||
+      path === 'server.fileReserveBytes' ||
+      path === 'appUpdate' ||
+      path === 'channels'
+    ) {
       applied.push(change(path, 'hot-swappable', 'applied', `${path} changed for later requests.`));
     } else if (path === 'vault' && supply?.verifyVaultKeyFile) {
       applied.push(

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isProduction as betterAuthProduction } from '@better-auth/core/env';
 import {
   HumanCreationPasswordInputLimitSchema,
@@ -14,6 +15,7 @@ import { type CoreDb, getCoreDb } from '../storage/db.js';
 import { commitBetterAuthStage, nativeBetterAuthAdapter } from './better-auth-adapter.js';
 import { isServerBootstrapComplete } from './bootstrap-token.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
+import type { BetterAuthServer } from './middleware.js';
 import { createSignInLimiter, SIGN_IN_SOURCE_HEADER, signInSource } from './sign-in-limiter.js';
 
 const LOCAL_DEVELOPMENT_SECRET = 'openkit-local-development-secret-at-least-32-characters';
@@ -64,11 +66,16 @@ interface CreateBetterAuthOptions {
   env?: NodeJS.ProcessEnv;
   /** Resolved deployment mode. */
   mode?: CoreMode;
-  /** Startup operator config used for public URL, CORS, and sign-up policy. */
+  /** Startup settings for the bound address and callers without a runtime manager. */
   openKitConfig?: OpenKitConfig;
+  /** Current policy for SDK calls outside an App request. */
+  currentOpenKitConfig?: () => OpenKitConfig;
   /** Ensures product-owned personal scope before an active user's new session is recorded. */
   onActiveUserSession?: (userId: string) => Promise<void>;
 }
+
+type AuthFacade = Pick<ReturnType<typeof createSdk>, 'api' | 'options' | '$context'> &
+  Required<Pick<BetterAuthServer, 'handler' | 'withAdmission'>>;
 
 /**
  * Creates Better Auth with Core Drizzle reads and acknowledged native mutation stages.
@@ -81,25 +88,96 @@ interface CreateBetterAuthOptions {
 export function createBetterAuth(
   coreDb: CoreDb = getCoreDb(),
   options: CreateBetterAuthOptions = {}
-) {
+): AuthFacade {
   const env = options.env ?? process.env;
   const mode = options.mode ?? 'local';
   const config = options.openKitConfig ?? {};
   const secret = resolveBetterAuthSecret(env, mode);
-  let baseURL = env.BETTER_AUTH_URL ?? config.server?.publicBaseUrl;
-
-  if (!baseURL) {
-    const bindHost = resolveBindHost(env, mode, config);
-    const reachableHost =
-      bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost === '::' ? '::1' : bindHost;
-    const urlHost = reachableHost.includes(':') ? `[${reachableHost}]` : reachableHost;
-    baseURL = `http://${urlHost}:${resolveBindPort(env, config)}`;
-  }
-
-  const trustedOrigins = [...(config.server?.cors?.origins ?? [])];
-  const browserOrigins = [new URL(baseURL).origin, ...trustedOrigins];
-
+  const override = env.BETTER_AUTH_URL;
   const limiter = createSignInLimiter(coreDb);
+  // Bind settings are process-owned even when a reload requests another listener.
+  const bindHost = resolveBindHost(env, mode, config);
+  const reachableHost = bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost === '::' ? '::1' : bindHost;
+  const urlHost = reachableHost.includes(':') ? `[${reachableHost}]` : reachableHost;
+  const fallback = `http://${urlHost}:${resolveBindPort(env, config)}`;
+
+  function snapshot(input: OpenKitConfig) {
+    const baseURL = (override ?? input.server?.publicBaseUrl) || fallback;
+    const trustedOrigins = [...(input.server?.cors?.origins ?? [])];
+    const browserOrigins = [new URL(baseURL).origin, ...trustedOrigins];
+    return {
+      baseURL,
+      trustedOrigins,
+      browserOrigins,
+      signup: input.auth?.signup?.enabled !== false,
+      hops: input.auth?.trustedProxyHops ?? 0,
+    };
+  }
+  const requests = new AsyncLocalStorage<ReturnType<typeof snapshot>>();
+  const current = () => requests.getStore() ?? snapshot(options.currentOpenKitConfig?.() ?? config);
+  const create = (view: ReturnType<typeof snapshot>) =>
+    createSdk(coreDb, mode, secret, options, view.baseURL, view.trustedOrigins, current);
+  let sdk = create(current());
+  function select(view = current()) {
+    // Cookie security and URL construction are fixed by the SDK at initialization.
+    if (sdk.options.baseURL !== view.baseURL) sdk = create(view);
+    return sdk;
+  }
+  return {
+    get api() {
+      return select().api;
+    },
+    get options() {
+      return select().options;
+    },
+    get $context() {
+      return select().$context;
+    },
+    withAdmission<T>(input: OpenKitConfig, proceed: () => T): T {
+      return requests.run(snapshot(input), proceed);
+    },
+    handler(request: Request, peerAddress?: string) {
+      const view = current();
+      const handle = select(view).handler;
+      return requests.run(view, async () => {
+        const source = signInSource(request, peerAddress, view.hops);
+        const headers = new Headers(request.headers);
+        headers.delete(SIGN_IN_SOURCE_HEADER);
+        headers.delete('x-forwarded-for');
+        headers.delete('x-real-ip');
+        headers.delete('forwarded');
+        // An unavailable transport peer shares a conservative bucket, never an SDK limiter bypass.
+        headers.set(SIGN_IN_SOURCE_HEADER, source ?? '0.0.0.0');
+        const trusted = new Request(request, { headers });
+        const signIn =
+          new URL(trusted.url).pathname.replace(/\/+$/, '') === '/api/auth/sign-in/email';
+        const account = signIn ? await limiter.account(trusted) : null;
+        const retryAfter = signIn ? limiter.admit(account) : null;
+        if (retryAfter !== null)
+          return Response.json(
+            { message: 'Too many requests. Please try again later.' },
+            { status: 429, headers: { 'Retry-After': String(retryAfter) } }
+          );
+        const response = await handle(trusted);
+        if (signIn && response.status === 401) await limiter.failure(account, source);
+        if (response.status === 429 && !response.headers.has('retry-after')) {
+          response.headers.set('Retry-After', response.headers.get('x-retry-after') ?? '900');
+        }
+        return response;
+      });
+    },
+  };
+}
+
+function createSdk(
+  coreDb: CoreDb,
+  mode: CoreMode,
+  secret: string,
+  options: CreateBetterAuthOptions,
+  baseURL: string,
+  trustedOrigins: string[],
+  current: () => { signup: boolean; browserOrigins: string[] }
+) {
   const auth = betterAuth({
     baseURL,
     rateLimit: {
@@ -187,7 +265,9 @@ export function createBetterAuth(
       },
     },
     emailAndPassword: {
-      disableSignUp: config.auth?.signup?.enabled === false,
+      get disableSignUp() {
+        return !current().signup;
+      },
       enabled: true,
       // Creation is bounded below; verification must still accept retained passwords.
       maxPasswordLength: Number.MAX_SAFE_INTEGER,
@@ -235,7 +315,7 @@ export function createBetterAuth(
           // Keep the operator snapshot fixed, including while another request awaits its body.
           Object.defineProperty(context, 'trustedOrigins', {
             enumerable: true,
-            get: () => [...browserOrigins],
+            get: () => [...current().browserOrigins],
             set: () => {
               // SDK recomputation cannot replace the validated deployment snapshot.
             },
@@ -279,34 +359,5 @@ export function createBetterAuth(
       },
     },
   });
-  const handle = auth.handler;
-  return Object.assign(auth, {
-    /** Supplies the SDK only a transport-derived source, with explicit administrator proxy trust. */
-    async handler(request: Request, peerAddress?: string): Promise<Response> {
-      const source = signInSource(request, peerAddress, config.auth?.trustedProxyHops ?? 0);
-      const headers = new Headers(request.headers);
-      headers.delete(SIGN_IN_SOURCE_HEADER);
-      headers.delete('x-forwarded-for');
-      headers.delete('x-real-ip');
-      headers.delete('forwarded');
-      // An unavailable transport peer shares a conservative bucket, never an SDK limiter bypass.
-      headers.set(SIGN_IN_SOURCE_HEADER, source ?? '0.0.0.0');
-      const trusted = new Request(request, { headers });
-      const signIn =
-        new URL(trusted.url).pathname.replace(/\/+$/, '') === '/api/auth/sign-in/email';
-      const account = signIn ? await limiter.account(trusted) : null;
-      const retryAfter = signIn ? limiter.admit(account) : null;
-      if (retryAfter !== null)
-        return Response.json(
-          { message: 'Too many requests. Please try again later.' },
-          { status: 429, headers: { 'Retry-After': String(retryAfter) } }
-        );
-      const response = await handle(trusted);
-      if (signIn && response.status === 401) await limiter.failure(account, source);
-      if (response.status === 429 && !response.headers.has('retry-after')) {
-        response.headers.set('Retry-After', response.headers.get('x-retry-after') ?? '900');
-      }
-      return response;
-    },
-  });
+  return auth;
 }
