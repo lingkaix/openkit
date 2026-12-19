@@ -44,5 +44,5 @@ Checks that drive Docker or a real worker runtime themselves run on the host: th
 
 - Owning decision: `docs/toolchain.md` Test Execution Environment
 - Image catalog and build scripts: `containers/README.md`
-- Test taxonomy and verification depth: `legacy:docs/specs/20260529-test_strategy.md`
+- Test matrix, verification gates, and placement: `docs/cookbooks/testing-and-verification.md`
 - Container rule, platform-divergence rule, and oracle classification: root `AGENTS.md` V-8 and V-10, and `docs/roles/test-author.md`

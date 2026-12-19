@@ -116,16 +116,9 @@ Before committing, ensure:
 
 ### 5. Local Validation Workflow
 
-- The tracked `lefthook.yml` is the single canonical Git-hook configuration; the repository has no example configuration or promotion lifecycle.
-- `bash scripts/repo-init.sh` installs the Lefthook-managed hooks from that tracked configuration.
-- Pre-commit runs `lint:staged` and `check:security --staged`, so only staged files are validated.
-- Commit-msg runs `commitmsg:check` to validate the subject and scan the entire message for prohibited metadata.
+Git-hook setup (`lefthook.yml`), test layers, placement rules, and verification commands are owned by [`docs/cookbooks/testing-and-verification.md`](./docs/cookbooks/testing-and-verification.md) and [`docs/toolchain.md`](./docs/toolchain.md).
 
-This document owns the commit syntax and allowed types. A commit
-subject is `<type>[optional scope]: <description>`, where type is one of `feat`, `fix`,
-`docs`, `test`, `refactor`, `perf`, `build`, `ci`, or `chore`, and a `!` after the type or
-scope marks a breaking change. `scripts/check-commit-msg.sh` enforces this list and is its
-executable projection, not its owner: a type added there and not here is a defect.
+This document owns the commit syntax and allowed types. A commit subject is `<type>[optional scope]: <description>`, where type is one of `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, or `chore`, and a `!` after the type or scope marks a breaking change. `scripts/check-commit-msg.sh` enforces this list and is its executable projection, not its owner: a type added there and not here is a defect.
 
 Commit messages must omit `Co-authored-by:` and `Signed-off-by:` trailers, email addresses, and harness signature lines such as `Generated with` or `Made-with:`. This restriction applies to the subject and body.
 
@@ -186,7 +179,7 @@ Related to #456
 
 ### PR Review Process
 
-1. **Automated checks**: CI runs the lightweight repository check for pull requests, skips ordinary branch pushes, and runs the release gate on version tags
+1. **Automated checks**: See [`docs/cookbooks/testing-and-verification.md`](./docs/cookbooks/testing-and-verification.md#git-hooks-and-ci-gates) and `.github/workflows/ci.yml` for pull-request, `main`, manual dispatch, and release-tag CI gates
 2. **Code review**: At least one independent approval is required; anyone who edits the artifact after reviewing it is an author for that revision and another independent review is required
 3. **Address feedback**: Make requested changes
 4. **Merge**: Squash and merge (or rebase, per project policy)
@@ -273,7 +266,7 @@ For local documentation roles:
 
 Use this repository-controlled reading order; it adds no rule.
 
-1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](legacy:docs/specs/20260529-test_strategy.md).
+1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Testing And Verification](docs/cookbooks/testing-and-verification.md).
 2. When the branch touches NanoCore, read [NanoCore execution rules](apps/nanocore/AGENTS.md) and the nearest app or package guide before editing.
 3. Use the pre-commit checklist, local validation workflow, pull-request checklist, and review rules in this guide as the execution projection; do not treat generated coordination state as repository authority.
 

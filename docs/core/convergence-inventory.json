@@ -1746,50 +1746,6 @@
       ]
     },
     {
-      "id": "docsmap-duplicate-01-test-fixture-rules",
-      "conceptIds": ["worker_control_record_receipt"],
-      "summary": "Fixture and test-setup rules are duplicated across the test strategy, role contract, and NanoCore test-support guide with divergent stock-reply and proof requirements.",
-      "places": [
-        {
-          "label": "docs/roles/test-author.md",
-          "path": "docs/roles/test-author.md",
-          "lineStart": 30,
-          "lineEnd": 30
-        },
-        {
-          "label": "apps/nanocore/src/test-support/README.md",
-          "path": "apps/nanocore/src/test-support/README.md",
-          "lineStart": 17,
-          "lineEnd": 17
-        }
-      ]
-    },
-    {
-      "id": "docsmap-duplicate-02-verification-gates",
-      "conceptIds": ["idempotency_requests"],
-      "summary": "Test and release gate commands are duplicated across strategy, toolchain, contributing, test, and NanoHost guidance with divergent CI and hook statements.",
-      "places": [
-        {
-          "label": "docs/toolchain.md",
-          "path": "docs/toolchain.md",
-          "lineStart": 75,
-          "lineEnd": 75
-        },
-        {
-          "label": "CONTRIBUTING.md",
-          "path": "CONTRIBUTING.md",
-          "lineStart": 122,
-          "lineEnd": 122
-        },
-        {
-          "label": "tests/README.md",
-          "path": "tests/README.md",
-          "lineStart": 46,
-          "lineEnd": 46
-        }
-      ]
-    },
-    {
       "id": "docsmap-duplicate-04-data-continuity-operation-identity",
       "conceptIds": ["idempotency_requests"],
       "summary": "Retained-data continuity and operation identifier reuse rules are split across the root contract, contract evolution, decisions, and schema/retained-format specifications.",
@@ -1905,7 +1861,7 @@
   ],
   "orphans": [],
   "counts": {
-    "duplicates": 10,
+    "duplicates": 8,
     "stale": 4,
     "orphans": 0,
     "conceptsWithoutTest": 1

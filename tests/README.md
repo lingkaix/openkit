@@ -36,13 +36,9 @@ The administrator CLI catalog tests consume the shared Kernel definition keys an
 
 ## Commands
 
-Run root JavaScript unit tests, including Story parser tests, through the root unit gate:
+See [`docs/cookbooks/testing-and-verification.md`](../docs/cookbooks/testing-and-verification.md) for the full test matrix, `any`/`host` placement rules, and root verification gates (`pnpm -w test:unit`, `pnpm -w test:e2e:web`, `pnpm run test:ci`, `pnpm verify`).
 
-```bash
-pnpm -w test:unit
-```
-
-The direct root-file form is a focused local shard, not a replacement for that gate. Run it with the repository-pinned Node and pnpm already resolvable, as `docs/toolchain.md` requires. From a clean checkout, install dependencies and build the compiled workspace packages, NanoCore, and bundled CLI artifacts that the root files import before invoking Node directly:
+For a focused local shard of root `tests/*.test.mjs` files (not a replacement for `pnpm -w test:unit`), ensure the pinned toolchain is on `PATH` and build the Node closure first:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -57,13 +53,7 @@ node scripts/validate-story-schema.mjs
 node --test tests/story-metadata.test.mjs
 ```
 
-Mechanical acceptance tests stay with the app layer that owns their boundary. Run the root L4 gate with:
-
-```bash
-pnpm -w test:e2e:web
-```
-
-The app-owned L3 real-provider, real-subscription, real-task-mode, and NanoCore-restart gates are documented in `apps/nanocore/README.md` and remain default-off.
+The app-owned L3 opt-in real-runtime and real-provider gates are listed in [`docs/cookbooks/testing-and-verification.md`](../docs/cookbooks/testing-and-verification.md) and documented in `apps/nanocore/README.md`.
 
 ## Release-round acceptance instrument
 

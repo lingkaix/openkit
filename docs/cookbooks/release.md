@@ -377,5 +377,5 @@ After the job succeeds, use the exact reviewed control checkout and repository-r
 Use this repository-controlled reading order; it adds no rule.
 
 1. Start with [AGENTS.md](../../AGENTS.md), [Release Management](legacy:docs/specs/20260829-release_management.md), this cookbook, and [Persistent Live Acceptance](persistent-live-acceptance.md).
-2. Read [Contract Evolution](../core/contract-evolution.md), the [v0.2.0 in-place breaking-change decision](legacy:docs/decisions/20261129-v020_in_place_breaking_changes.md), [Test Strategy](legacy:docs/specs/20260529-test_strategy.md), and the [Retained Format Register](legacy:docs/specs/20261017-retained_format_register.md).
+2. Read [Contract Evolution](../core/contract-evolution.md), the [v0.2.0 in-place breaking-change decision](legacy:docs/decisions/20261129-v020_in_place_breaking_changes.md), [Testing And Verification](testing-and-verification.md), and the [Retained Format Register](legacy:docs/specs/20261017-retained_format_register.md).
 3. Use the [release-notes guide](../../release-notes/README.md) and [workflow guide](../../.github/workflows/README.md) for publication mechanics, then execute the direct stable path and evidence gates in this cookbook.

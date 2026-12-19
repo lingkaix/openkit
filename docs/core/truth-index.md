@@ -17,7 +17,7 @@ The [NanoHost physical address register](retained-format-register.json) links th
 
 | Count | Value | Meaning |
 | --- | ---: | --- |
-| `duplicates` | 10 | Entries in the explicit duplicate-source findings list. |
+| `duplicates` | 8 | Entries in the explicit duplicate-source findings list. |
 | `stale` | 4 | Entries in the explicit stale or contradictory-source findings list. |
 | `orphans` | 0 | Explicit missing spec, schema, owner, or test findings. |
 | `conceptsWithoutTest` | 1 | Concept rows with no named test. |
@@ -95,8 +95,6 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 - `duplicate-host-epoch-identity` — Host Epoch identity is described through physicalEpoch transport text, protocol entity prefixes, and NanoHost address code; these are related but not one canonical definition. Places: Rust physical witness derivation `apps/nanohost/src/epoch_coordinator.rs:537`.
 - `duplicate-worker-control-receipts` — Worker-control receipt truth is split across the private wire package, NanoCore admission codecs, and NanoHost SQLite receipt tables. Places: Worker protocol inventory codec `packages/worker-protocol/src/harness-control.ts:670`; NanoCore record payload codec `apps/nanocore/src/storage/worker-control-record-codecs.ts:54`; NanoHost receipt table `apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql:168`.
 - `duplicate-openshell-release-pin` — The accepted OpenShell release pin is repeated across the specification and operator/test guides while executable release metadata remains the operational source. Places: Executable release metadata `apps/nanohost/openshell/release.json:3`; Operations manual pin `skills/openkit-ops/references/nanocore-operations.en.md:319`.
-- `docsmap-duplicate-01-test-fixture-rules` — Fixture and test-setup rules are duplicated across the test strategy, role contract, and NanoCore test-support guide with divergent stock-reply and proof requirements. Places: docs/roles/test-author.md `docs/roles/test-author.md:30`; apps/nanocore/src/test-support/README.md `apps/nanocore/src/test-support/README.md:17`.
-- `docsmap-duplicate-02-verification-gates` — Test and release gate commands are duplicated across strategy, toolchain, contributing, test, and NanoHost guidance with divergent CI and hook statements. Places: docs/toolchain.md `docs/toolchain.md:75`; CONTRIBUTING.md `CONTRIBUTING.md:122`; tests/README.md `tests/README.md:46`.
 - `docsmap-duplicate-04-data-continuity-operation-identity` — Retained-data continuity and operation identifier reuse rules are split across the root contract, contract evolution, decisions, and schema/retained-format specifications. Places: AGENTS.md `AGENTS.md:20`; docs/core/contract-evolution.md `docs/core/contract-evolution.md:134`.
 - `docsmap-duplicate-14-documentation-lifecycle` — Documentation lifecycle and terminal deletion rules are duplicated in the documentation model and Core README. Places: docs/core/README.md `docs/core/README.md:202`.
 - `docsmap-duplicate-15-public-repository-hygiene` — Public-repository hygiene rules are split between contribution/documentation rules and operational guides that still use private coordination names and host labels. Places: CONTRIBUTING.md `CONTRIBUTING.md:123`; skills/AGENTS.md `skills/AGENTS.md:18`; docs/cookbooks/release.md `docs/cookbooks/release.md:60`; apps/nanohost/README.md `apps/nanohost/README.md:3`.

@@ -88,3 +88,4 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 - `docs/cookbooks/openshell-upgrade.md` — OpenShell Upgrade
 - `docs/cookbooks/persistent-live-acceptance.md` — Persistent Live Acceptance
 - `docs/cookbooks/release.md` — Release Cookbook
+- `docs/cookbooks/testing-and-verification.md` — Testing And Verification

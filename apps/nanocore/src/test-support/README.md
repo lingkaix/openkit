@@ -45,10 +45,9 @@ The stock Stop peer sends modeled server idle Delete results through the authent
 - Its initialization-hang mode keeps stdin open while withholding protocol replies; an unresolved top-level Promise alone makes Node exit rather than simulate a live unresponsive server.
 - `mcp-http-stub.ts` can hold its `delayed` tool response on a test-owned Promise; the test observes request ingress and releases the gate during cleanup to establish concurrency without a guessed delay.
 - `knowledge-operation.ts` projects explicit test selectors and supplied request bytes to definition-derived routes. It supplies no Workspace authority, request identity, data or admission default; malformed bodies stay malformed.
-- Fixtures must use production public paths where practical, stay deterministic, and avoid silently changing production defaults.
 - `knowledge-result.ts` shares the real Knowledge result operation fixture and existing Provider call/feedback builders between result and diagnostic tests. Each invocation keeps its own root and cleanup.
 - `knowledge-main-git-fixture.ts` owns the real-storage setup of the Main-thread Git launch witnesses (Workspace reads, Server maintenance and Memory ask), so that the witness files open no SQLite handle. Each fixture owns its private data root and closes its handles when the calling test finishes. The witness files keep their counters, windows, controls and assertions.
-- Add shared helpers only when multiple tests repeat the same fixture knowledge.
+- Generic fixture and state-setup rules are owned by [the test-author role](../../../../docs/roles/test-author.md) (TA-6) and routed through [Testing And Verification](../../../../docs/cookbooks/testing-and-verification.md#fixture-and-test-support-ownership); add shared helpers here only when multiple NanoCore tests repeat the same fixture setup.
 
 ## Verification
 
@@ -128,6 +127,6 @@ The same native preload installs `load-open-observer.cjs` for the load receipt. 
 
 Use this repository-controlled reading order; it adds no rule.
 
-1. Start with [AGENTS.md](../../../../AGENTS.md), [Test Strategy](legacy:docs/specs/20260529-test_strategy.md), and the [test-author role](../../../../docs/roles/test-author.md).
+1. Start with [AGENTS.md](../../../../AGENTS.md), [Testing And Verification](../../../../docs/cookbooks/testing-and-verification.md), and the [test-author role](../../../../docs/roles/test-author.md).
 2. Read [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), [NanoHost Transport](legacy:docs/specs/20261116-nanohost_transport.md), [NanoHost OpenShell Gateway](legacy:docs/specs/20261116-nanohost_openshell_gateway.md), and [Worker Control Protocol](legacy:docs/specs/20260703-worker_control_protocol.md) for the external boundary being modeled.
 3. Use this guide, the [NanoHost guide](../../../nanohost/README.md), and the [test guide](../../../../tests/README.md) for fixture ownership, admission, and execution.
