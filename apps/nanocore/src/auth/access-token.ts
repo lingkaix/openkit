@@ -6,9 +6,6 @@ export const OPENKIT_ACCESS_TOKEN_PREFIX = 'okt_';
 const ACCESS_TOKEN_RANDOM_BYTES = 32;
 const TOKEN_PATTERN = /^okt_[A-Za-z0-9_-]+$/;
 
-/** Closed v1 OpenKit access-token scope set. */
-export type OpenKitAccessTokenScope = 'server-admin' | 'workspace' | 'workspace-readonly';
-
 /** Durable OpenKit access-token status values. */
 export type OpenKitAccessTokenStatus = 'active' | 'expired' | 'revoked' | 'rotated';
 

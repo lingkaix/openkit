@@ -450,12 +450,6 @@ export function createCommunicationCredentialOperationImplementations(
       const db = administratorStorage();
       const actor = publicOperationActor(context);
       const ownerUserId = input.ownerUserId ?? actor.userId;
-      if (input.forMcpClient && input.scope === 'server-admin')
-        throw new OperationError(
-          'core.auth.scope_forbidden',
-          'MCP clients cannot administer the Server.',
-          400
-        );
       if (!isCanonicalUserActive(db, ownerUserId))
         throw new OperationError(
           'access_token_owner_invalid',

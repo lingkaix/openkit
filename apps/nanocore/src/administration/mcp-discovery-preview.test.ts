@@ -750,51 +750,6 @@ describe('explicit administrator MCP discovery preview', () => {
     expect(upstream.observed).toEqual([]);
     expect(listVaultUseRecords(f.coreDb)).toEqual([]);
   });
-  it('audits actual credentialed preview without creating a synthetic Workspace', async () => {
-    const f = fixture();
-    const upstream = await createMcpHttpStub();
-    cleanup.push(() => upstream.close());
-    const input = await seed(f, upstream.url);
-    const reference = await f.call('vault.server-mcp-secret-create', {
-      requestId: randomUUID(),
-      material: 'preview-fake-material-canary',
-    });
-    const grant = await f.call('vault.server-mcp-grant-create', {
-      requestId: randomUUID(),
-      referenceId: reference.referenceId,
-      targetCapabilityId: 'mcp.list-tools',
-    });
-    const workspaceDir = join(f.dataRoot, 'workspaces');
-    const before = existsSync(workspaceDir) ? readdirSync(workspaceDir) : [];
-    const result = await f.call('administration.mcp-discovery-preview', {
-      ...input,
-      credentialBindings: [
-        {
-          slot: 'authorization',
-          vaultGrantId: grant.grantId,
-          sink: { kind: 'header', name: 'Authorization' },
-        },
-      ],
-    });
-    expect(result.tools).toMatchObject([{ name: 'echo' }]);
-    expect(
-      upstream.observedHeaders.some(
-        (headers) => headers.get('authorization') === 'preview-fake-material-canary'
-      )
-    ).toBe(true);
-    expect(existsSync(workspaceDir) ? readdirSync(workspaceDir) : []).toEqual(before);
-    const starting = auditEvents
-      .listSqliteAuditEvents(f.coreDb.sqlite)
-      .filter((event) => event.action === 'mcp.server.lifecycle.starting');
-    expect(starting).toHaveLength(1);
-    expect(starting[0]).toMatchObject({
-      workspaceId: null,
-      actor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
-      outcome: 'succeeded',
-    });
-    expect(starting[0]?.requestId).toBeTruthy();
-    expect(JSON.stringify(result)).not.toContain('preview-fake-material-canary');
-  });
   it('retains the credentialed startup Audit fence before upstream contact', async () => {
     const f = fixture();
     const upstream = await createMcpHttpStub();

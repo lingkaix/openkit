@@ -504,32 +504,6 @@ describe('remote MCP App endpoint', () => {
     }
   });
 
-  it('serves both named diagnostics only to current administrators through real MCP', async () => {
-    const f = await fixture();
-    const admin = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: FIXTURE_LOCAL_USER_ID,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
-    const member = f.token();
-    try {
-      for (const operation of ['diagnostics.app', 'diagnostics.setup']) {
-        const permitted = await f.call('openkit_read', { operation, input: {} }, admin.secret);
-        expect(permitted.isError).not.toBe(true);
-        expect(JSON.parse(permitted.content[0].text)).toMatchObject({ service: 'nanocore' });
-        const denied = await f.call('openkit_read', { operation, input: {} }, member.secret);
-        expect(denied.isError).toBe(true);
-        expect(JSON.parse(denied.content[0].text)).toMatchObject({
-          code: 'deployment_admin_required',
-          status: 403,
-        });
-      }
-    } finally {
-      f.coreDb.sqlite.close();
-    }
-  });
-
   it.each([
     ['omitted query', {}],
     ['empty query', { query: '' }],

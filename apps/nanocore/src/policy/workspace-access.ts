@@ -798,11 +798,6 @@ export function compilePolicyGraph(
       : definition
         ? PRODUCT_OPERATION_ACCESS_RIGHTS[definition.policyOperation]
         : null;
-    const workspaceScoped =
-      input.native?.workspaceScoped ??
-      (definition?.scope.kind === 'body-workspace' ||
-        definition?.scope.kind === 'opaque-child-workspace' ||
-        definition?.scope.kind === 'actor-quick-chat-workspace');
     const chain = input.issuerChain;
     const terminal = chain?.at(-1);
     const facts: readonly (readonly [string, boolean])[] = [
@@ -812,16 +807,6 @@ export function compilePolicyGraph(
         (input.native !== undefined || definition !== null) && right !== null,
       ],
       ['current-user', input.userKernel.effect === 'allow'],
-      [
-        'scope',
-        !!binding &&
-          workspaceScoped &&
-          input.target.kind === 'workspace' &&
-          binding.token.workspaceIds.includes(input.target.workspaceId) &&
-          (binding.token.scope === 'workspace' ||
-            (binding.token.scope === 'workspace-readonly' &&
-              (input.native?.mutating ?? definition?.mutating) === false)),
-      ],
       // The credential owner and its terminal issuer are distinct identities; both remain bounded.
       ['complete-issuers', !!chain?.length && terminal?.principal.kind === 'user'],
       ...(chain ?? []).map(

@@ -1246,30 +1246,6 @@ function isActiveRegisteredWorkspace(coreDb: CoreDb, workspaceId: string): boole
   return Boolean(row);
 }
 
-/**
- * Checks one token's exact Workspace binding while leaving session and local actors unbounded.
- *
- * @param actor Authenticated request actor.
- * @param workspaceId Canonical target Workspace id.
- * @returns True when the actor's credential may address the Workspace.
- */
-function tokenIncludesWorkspace(
-  actor: Actor,
-  workspaceId: string,
-  authentication: PublicOperationAccess['authentication']
-): boolean {
-  if (actor.kind !== 'token') {
-    return true;
-  }
-  if (actor.tokenScope === 'server-admin') {
-    return authentication === 'deployment-admin';
-  }
-  if (actor.tokenScope !== 'workspace' && actor.tokenScope !== 'workspace-readonly') {
-    return false;
-  }
-  return actor.tokenWorkspaceIds?.includes(workspaceId) === true;
-}
-
 /** Returns the uniform non-enumerating Workspace access failure. */
 function workspaceAccessDenied(): Response {
   return asApiError('Workspace access denied.', 'workspace_access_denied', 403);

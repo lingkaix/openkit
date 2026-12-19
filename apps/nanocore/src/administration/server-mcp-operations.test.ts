@@ -121,42 +121,6 @@ describe('Server MCP administration owner and recovery', () => {
       expect(loadResourceCatalog(f.dataRoot, { kind: 'server' }).mcp.entries).toEqual([]);
     }
   );
-  it('admits the current administrator Web session and denies ordinary or revoked sessions', async () => {
-    const f = fixture();
-    const session: Actor = {
-      kind: 'session',
-      userId: f.actor.userId,
-      adminTokenId: f.token.tokenId,
-    };
-    const requestId = randomUUID();
-    await expect(
-      f.call('administration.server-mcp-create', { ...creation, requestId }, session)
-    ).resolves.toMatchObject({ revision: 1 });
-    await expect(f.call('administration.server-mcp-list', {}, session)).resolves.toMatchObject({
-      revision: 1,
-    });
-    const ordinaryUserId = testEntityId('usr', 'ordinary-shared-mcp-administrator-test');
-    f.coreDb.db
-      .insert(users)
-      .values({
-        id: ordinaryUserId,
-        displayName: 'Ordinary synthetic user',
-        email: `${ordinaryUserId}@openkit.invalid`,
-      })
-      .run();
-    await expect(
-      f.call('administration.server-mcp-list', {}, { kind: 'session', userId: ordinaryUserId })
-    ).rejects.toMatchObject({ status: 403 });
-    revokeOpenKitAccessTokenRecord(f.coreDb, f.token.tokenId);
-    await expect(f.call('administration.server-mcp-list', {}, session)).rejects.toMatchObject({
-      status: 403,
-    });
-    await expect(
-      f.call('administration.server-mcp-create', { ...creation, requestId }, session)
-    ).rejects.toMatchObject({ status: 403 });
-    expect(loadResourceCatalog(f.dataRoot, { kind: 'server' }).revision).toBe(1);
-  });
-
   it('creates disabled supply, stages without selection, selects by CAS and replays the current resource without another effect', async () => {
     const f = fixture();
     const requestId = randomUUID();

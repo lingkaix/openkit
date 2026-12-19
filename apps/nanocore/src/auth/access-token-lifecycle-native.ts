@@ -26,8 +26,6 @@ export function applyControlAccessTokenLifecycle(
 ): ControlAccessTokenLifecycleResult {
   if (coreDb.scope !== 'core' || !coreDb.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
-  if (input.actor.kind === 'token' && input.actor.tokenScope !== 'server-admin')
-    return { kind: 'denied', code: 'core.auth.scope_forbidden' };
   const target =
     input.kind === 'revoke' &&
     getOpenKitAccessTokenRecord(coreDb, input.tokenId)?.ownerUserId === input.actor.userId
@@ -54,12 +52,9 @@ export function applyControlAccessTokenLifecycle(
     throw error;
   }
   if (input.kind === 'issue') {
-    if (input.forMcpClient && input.scope === 'server-admin')
-      return { kind: 'denied', code: 'core.auth.scope_forbidden' };
     if (!isCanonicalUserActive(coreDb, input.ownerUserId))
       return { kind: 'denied', code: 'access_token_owner_invalid' };
     if (
-      input.scope !== 'server-admin' &&
       input.workspaceIds.some(
         (id) => resolveWorkspaceMembershipRelation(coreDb, id, input.ownerUserId) === null
       )
