@@ -134,13 +134,8 @@ export function KnowledgeProposalRow({
               }}
             />
           ) : null}
-          {displayed ? (
-            <>
-              <p className="text-xs text-fg-muted">
-                Inspect each complete page change before accepting. Rejection and deferral do not
-                require acceptance.
-              </p>
-              {displayed.paths.map((path) => (
+          {displayed
+            ? displayed.paths.map((path) => (
                 <ProposalPage
                   key={path}
                   source={source}
@@ -159,9 +154,8 @@ export function KnowledgeProposalRow({
                     )
                   }
                 />
-              ))}
-            </>
-          ) : null}
+              ))
+            : null}
         </div>
       ) : null}
     </div>

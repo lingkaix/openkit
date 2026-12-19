@@ -104,7 +104,6 @@ export function ArtifactReviewScreen() {
           onRetry={() => {
             void reviews.refetch();
             void artifact.refetch();
-            void exactVersion.refetch();
           }}
         />
       </div>
@@ -382,10 +381,7 @@ function ExactArtifactReview({
         ) : null}
       </div>
 
-      <aside
-        aria-label="Provenance and review"
-        className="flex w-72 shrink-0 flex-col gap-4 overflow-y-auto border-l border-separator bg-layer-1 p-4"
-      >
+      <aside aria-label="Provenance and review">
         <div>
           <Eyebrow>Provenance</Eyebrow>
           <dl className="mt-2 flex flex-col gap-2 text-sm">
