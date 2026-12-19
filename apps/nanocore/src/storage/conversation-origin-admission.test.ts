@@ -18,7 +18,6 @@ import { closeRetrievalServices } from '../retrieval-service.js';
 import { conversationTaskTurnId } from '../runtime/conversation-identity.js';
 import { listSchedulerExecutionAttemptsForTurn } from '../runtime/execution-attempts.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import * as productOwners from '../runtime/product-turn-start.js';
 import * as schedulerOwners from '../runtime/scheduler-admission-operations.js';
 import * as loopOwners from '../runtime/worker-turn-loop.js';
@@ -48,6 +47,7 @@ import {
 } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations } from './migrate.js';
+import { requireNanoHostSnapshot } from './nanohost-observation.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
@@ -378,7 +378,7 @@ describe('existing Worker origin admission', () => {
         thread.id,
         'retrieval-traces'
       );
-      const facts = () => ({
+      const facts = async () => ({
         traces: existsSync(traceDirectory) ? readdirSync(traceDirectory).sort() : [],
         checkpoints: workspaceDb.sqlite
           .prepare('SELECT * FROM worker_turn_checkpoints ORDER BY checkpoint_id')
@@ -391,7 +391,9 @@ describe('existing Worker origin admission', () => {
           )
           .all(prior.turnId),
         turns: store.listThreadTurns(workspaceId, thread.id).filter((t) => t.id !== prior.turnId),
-        resident: observeResidentWorker(coreDb, { workspaceId, threadId: thread.id }),
+        resident: await requireNanoHostSnapshot(coreDb, 'nanohost.resident-worker', [
+          { workspaceId, threadId: thread.id },
+        ]),
       });
       const winnerId = randomUUID();
       const pending = submit(winnerId);
@@ -406,7 +408,7 @@ describe('existing Worker origin admission', () => {
             );
           }),
         ]);
-        const before = facts();
+        const before = await facts();
         continuationTurnId = before.turns[0]?.id;
         expect(before.turns).toMatchObject([{ status: 'pending', agentId: setup.manifest.id }]);
         duplicate = submit(winnerId);
@@ -422,7 +424,7 @@ describe('existing Worker origin admission', () => {
           })
         ).toBeNull();
         expect(preparations).toBe(1);
-        expect(facts()).toEqual(before);
+        expect(await facts()).toEqual(before);
         expect(native.executor.launches).toBe(priorLaunches);
         if (mode === 'interrupt-claim') {
           const cold = new FsStore({ dataRoot });
@@ -488,7 +490,7 @@ describe('existing Worker origin admission', () => {
             expect((await duplicate).status).toBe(409);
             await Promise.allSettled(loops);
             expect(native.executor.launches).toBe(priorLaunches);
-            expect(facts().admissions).toMatchObject([{ status: 'cancelled' }]);
+            expect((await facts()).admissions).toMatchObject([{ status: 'cancelled' }]);
             expect(
               coreDb.sqlite
                 .prepare('SELECT * FROM scheduler_execution_attempts WHERE turn_id <> ?')
@@ -520,10 +522,10 @@ describe('existing Worker origin admission', () => {
             expect(failed.status).toBe(500);
             expect((await duplicate).status).toBe(500);
             await Promise.allSettled(loops);
-            expect(facts().turns).toMatchObject([{ status: 'failed' }]);
+            expect((await facts()).turns).toMatchObject([{ status: 'failed' }]);
             expect(native.executor.launches).toBe(priorLaunches);
-            expect(facts().admissions).toEqual(before.admissions);
-            expect(facts().resident).toMatchObject({
+            expect((await facts()).admissions).toEqual(before.admissions);
+            expect((await facts()).resident).toMatchObject({
               id: 'launch_00000000-0000-713e-88a7-b182503728ab',
               state: 'claimed',
               occupiedTurnId: null,
@@ -536,13 +538,13 @@ describe('existing Worker origin admission', () => {
               { kind: 'user', id: actorId }
             );
             expect(later.status).toBe('running');
-            const beforeReplay = facts();
+            const beforeReplay = await facts();
             const replay = await submit(winnerId);
             expect(replay.status, await replay.clone().text()).toBe(202);
             expect(await replay.json()).toMatchObject({
               turn: { id: before.turns[0]!.id, status: 'failed' },
             });
-            expect(facts()).toEqual(beforeReplay);
+            expect(await facts()).toEqual(beforeReplay);
           } finally {
             admissionFault.mockRestore();
           }
@@ -560,7 +562,7 @@ describe('existing Worker origin admission', () => {
         continuation.completion.resolve();
         await continuation.execution;
         await Promise.all(loops);
-        expect(facts().turns).toMatchObject([{ status: 'completed' }]);
+        expect((await facts()).turns).toMatchObject([{ status: 'completed' }]);
         const replay = await submit(winnerId);
         expect(replay.status).toBe(202);
         expect(native.executor.launches).toBe(priorLaunches + 1);
