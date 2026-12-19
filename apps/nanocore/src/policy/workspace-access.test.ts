@@ -1,3 +1,4 @@
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import * as policyKernel from '@openkit/policy-kernel';
 import { describe, expect, it, vi } from 'vitest';
@@ -5,6 +6,8 @@ import { evaluatePolicyKernel } from './workspace-access.js';
 
 const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'action.discover': 'ar:action-discover',
+  'action.execute': 'ar:action-execute',
+  'action.read': 'ar:action-read',
   'api.call': 'ar:core-api-call',
   'administration.configuration.apply': 'ar:worker-git-read-maintenance-apply',
   'approval.respond': 'ar:approval-respond',
@@ -210,6 +213,24 @@ describe('Workspace current-fact Policy projection', () => {
       });
       expect(administrator.effect).toBe('allow');
       expect(administrator.trace.user).toBe(`user:${facts.userId}`);
+    }
+  });
+
+  it('keeps Action execution outside a read-only credential even for an administrator', () => {
+    const current = {
+      ...facts,
+      administrator: true,
+      credential: { ...facts.credential, readOnly: true },
+    };
+    for (const id of ['action.search', 'action.describe', 'action.read', 'action.call'] as const) {
+      const { policyOperation, mutating } = OPERATION_DEFINITIONS[id];
+      const decision = evaluatePolicyKernel({
+        facts: current,
+        target,
+        operation: policyOperation,
+        mutating,
+      });
+      expect(decision.effect, id).toBe(id === 'action.call' ? 'deny' : 'allow');
     }
   });
 

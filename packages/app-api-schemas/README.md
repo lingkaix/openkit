@@ -383,4 +383,6 @@ MCP create and stage accept HTTP declarations. Binding and preview inputs accept
 
 The `connector-operations.ts` family takes an explicit catalog scope for administrator stage, inspect, select, disable and remove commands. The four fixed operations in `action-operations.ts` carry tagged runtime targets separately from static operation IDs. The read and mutation routers have distinct admission flags. The existing JSON and administrator CLI projections derive from the composed tables.
 
-`action.search` and `action.describe` use `action.discover`. A Light App key identifies the live instance and its export. Its version is the admitted definition digest and its binding revision is the schema revision. Use the complete result key and both versions when describing an Action.
+`action.search` and `action.describe` use `action.discover`. A Light App key identifies the live instance and its export. Its version is the admitted definition digest and its binding revision is the schema revision. Use the complete result key and both versions when describing an Action. For Light App strings, `maxLength` counts UTF-8 bytes, including for select options. For example, `été` requires five bytes.
+
+`action.read` requires Action read and Workspace read access. `action.call` requires Action execution and Workspace write access. Both require admission for the pinned target before dispatch.

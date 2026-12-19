@@ -48,7 +48,7 @@ function describeField(field: LightAppAction['fields'][number]): ActionField | n
       return {
         type: 'string',
         dataClass,
-        maxLength: Math.max(...values.map((value) => value.length)),
+        maxLength: Math.max(...values.map((value) => Buffer.byteLength(value, 'utf8'))),
         enum: values,
       };
     }

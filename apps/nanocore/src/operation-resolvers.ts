@@ -495,12 +495,16 @@ export async function admitOperation(
                   }),
               });
         const authorized = check(definition.policyOperation);
-        if (
-          authorized &&
-          definition.policyOperation === 'action.discover' &&
-          !check('workspace.read')
-        ) {
-          throw denied();
+        if (authorized) {
+          switch (definition.policyOperation) {
+            case 'action.discover':
+            case 'action.read':
+              if (!check('workspace.read')) throw denied();
+              break;
+            case 'action.execute':
+              if (!check('workspace.write')) throw denied();
+              break;
+          }
         }
         return { lifecycle, authorized };
       };

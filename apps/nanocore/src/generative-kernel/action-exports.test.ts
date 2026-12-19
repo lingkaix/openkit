@@ -205,6 +205,20 @@ describe('Light App exported Actions', () => {
     ]);
   });
 
+  it('applies the exported text budget in UTF-8 bytes at the native write', async () => {
+    const context = await fixture();
+    const app = await createLightApp(context, { ...definition, exports: [action] });
+    const [exported] = await resolveLightAppActions(context, app.appId);
+    const submit = (text: string) =>
+      executeLightAppAction({ ...context, requestId: randomUUID() }, exported!, { text });
+    const limit = 'é'.repeat(10);
+    await expect(submit(limit)).resolves.toHaveProperty('id');
+    await expect(submit(`${limit}a`)).rejects.toMatchObject({ code: 'limit_exceeded' });
+    expect(
+      listRecords(context.dataRoot, context.workspaceId, app.appId, 'notes', { schemaRevision: 1 })
+    ).toMatchObject({ totalItems: 1, items: [{ data: { text: limit } }] });
+  });
+
   it('rejects reuse of a receipt through a different export of the same command', async () => {
     const context = await fixture();
     const app = await createLightApp(context, {

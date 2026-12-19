@@ -3,7 +3,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
-import { expect, it, onTestFinished } from 'vitest';
+import * as policyKernel from '@openkit/policy-kernel';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createLightApp,
   retireLightApp,
@@ -165,7 +166,12 @@ it('projects the selected field constraints without exposing collection or relat
             type: 'number',
             options: { onlyInt: true, min: 1, max: 5 },
           },
-          { ...optional, name: 'category', type: 'select', options: { values: ['idea', 'bug'] } },
+          {
+            ...optional,
+            name: 'category',
+            type: 'select',
+            options: { values: ['idea', 'bug', 'été'] },
+          },
           { ...optional, name: 'event_date', type: 'date' },
           { ...optional, name: 'parent', type: 'relation', options: { collection: 'notes' } },
         ],
@@ -195,9 +201,57 @@ it('projects the selected field constraints without exposing collection or relat
   expect(detail.input.properties).toEqual({
     text: { type: 'string', maxLength: 20, dataClass: 'workspace' },
     score: { type: 'integer', minimum: 1, maximum: 5, dataClass: 'workspace' },
-    category: { type: 'string', maxLength: 4, enum: ['idea', 'bug'], dataClass: 'public' },
+    category: { type: 'string', maxLength: 5, enum: ['idea', 'bug', 'été'], dataClass: 'public' },
     reviewed: { type: 'boolean', dataClass: 'workspace' },
     event_date: { type: 'string', maxLength: 24, dataClass: 'workspace' },
     parent: { type: 'string', maxLength: 36, dataClass: 'workspace' },
   });
+});
+
+// ACTION-REGISTRY-DESIGN-V2-1219 §3. Remove one grant while leaving membership intact.
+it('requires both the Action and native rights before lookup on every router', async () => {
+  const { invoke, request, search } = await fixture();
+  const app = await createLightApp(request(), definition);
+  const pin = {
+    workspaceId,
+    key: { origin: 'app' as const, appId: app.appId, actionId: note.id },
+    version: app.schemaDigest,
+    bindingRevision: app.schemaRevision,
+  };
+  const describe = () => invoke('action.describe', pin, actor);
+  const read = () => invoke('action.read', { ...pin, arguments: {} }, actor);
+  const call = () =>
+    invoke(
+      'action.call',
+      {
+        ...pin,
+        requestId: randomUUID(),
+        arguments: { text: 'private' },
+      },
+      actor
+    );
+  const evaluate = policyKernel.evaluateAccess;
+  let withheld = '';
+  const kernel = vi
+    .spyOn(policyKernel, 'evaluateAccess')
+    .mockImplementation((policy, access) =>
+      evaluate(access.operation === withheld ? { ...policy, associations: [] } : policy, access)
+    );
+  onTestFinished(() => {
+    kernel.mockRestore();
+  });
+  for (const [right, operations] of [
+    ['workspace.read', [search, describe, read]],
+    ['action.discover', [search, describe]],
+    ['action.read', [read]],
+    ['workspace.write', [call]],
+    ['action.execute', [call]],
+  ] as const) {
+    withheld = right;
+    for (const operation of operations)
+      await expect(operation(), right).rejects.toMatchObject({ status: 403 });
+  }
+  withheld = 'action.execute';
+  expect((await search()).items).toHaveLength(1);
+  expect((await describe()).key).toEqual(pin.key);
 });

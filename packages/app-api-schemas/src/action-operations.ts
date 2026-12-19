@@ -69,12 +69,14 @@ export const ACTION_OPERATION_DEFINITIONS = {
   },
   'action.read': {
     ...read,
+    policyOperation: 'action.read',
     description: 'Run one pinned read without side effects.',
     inputSchema: invocation,
     outputSchema: z.strictObject({ result: z.json() }),
   },
   'action.call': {
     ...read,
+    policyOperation: 'action.execute',
     description: 'Request one exact mutating Action.',
     mutating: true,
     inputSchema: invocation.extend({ requestId: RequestIdSchema }),

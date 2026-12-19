@@ -13,6 +13,8 @@ export type OperationCredential =
 /** Existing policy vocabulary consumed by the server authorizer. */
 export type OperationPolicy =
   | 'action.discover'
+  | 'action.execute'
+  | 'action.read'
   | 'api.call'
   | 'deployment.recover'
   | 'invitation.respond'

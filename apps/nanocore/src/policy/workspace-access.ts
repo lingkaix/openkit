@@ -198,6 +198,8 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
 /** Ordinary membership never supplies Server, delegated-maintenance or Workspace export authority. */
 export const WORKSPACE_MEMBER_OPERATIONS = [
   'action.discover',
+  'action.execute',
+  'action.read',
   'approval.respond',
   'artifact.read',
   'artifact.write',
