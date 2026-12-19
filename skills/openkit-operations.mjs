@@ -215,7 +215,9 @@ function secretDeliveryProjection(id, definition) {
     outputSensitivity: 'redacted token records and credential storage metadata only',
     requiredAccess: bootstrap
       ? 'one-time server bootstrap token over HTTPS or loopback; no authenticated actor'
-      : 'deployment admin: server-admin bearer token in server mode',
+      : id === 'token.rotate'
+        ? 'A human deployment administrator must rotate credentials in Web. No server-admin bearer can rotate credentials in server mode.'
+        : 'The server owner delegates non-admin issuance to a deployment administrator using a server-admin bearer in server mode. For a coordinator use user scope and forMcpClient. Administrator issuance requires a human in Web.',
     inputSchema: bootstrap
       ? strictShared(definition.inputSchema)
       : flatRequest(definition.inputSchema, { destination: CREDENTIAL_DESTINATION }),
@@ -571,7 +573,7 @@ export const operationCatalog = [
       ...(id === 'user.lookup'
         ? {
             requiredAccess:
-              'Deployment administrator. Supply one exact person selector through stdin.',
+              'Deployment administrator. Supply one exact person selector through stdin. To change an existing email or grant or revoke administrator access, have an authorized human verify the account and make the change in Web.',
           }
         : {}),
       ...(id === 'token.set-delegation'

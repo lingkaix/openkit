@@ -498,14 +498,20 @@ it('refuses a revoked deciding credential even when another administrator consum
       workspaceIds: [],
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
-    const approved = await f.serverSend(
-      'approval.respond',
-      decision(request, 'granted'),
-      decider.secret
+    expect(setDefaultServerAdminTokenId(f.coreDb, FIXTURE_LOCAL_USER_ID, decider.tokenId)).toBe(
+      true
     );
+    const approved = await f.sessionSend('approval.respond', decision(request, 'granted'));
     expect(approved.status).toBe(200);
     const db = openWorkspaceDb(f.dataRoot, source.workspaceId);
     try {
+      expect(
+        readPendingRequest(db.sqlite, request.approvalRequestId)?.decidingActorContext
+      ).toMatchObject({
+        kind: 'session',
+        adminTokenId: decider.tokenId,
+        userId: FIXTURE_LOCAL_USER_ID,
+      });
     } finally {
       db.sqlite.close();
     }
@@ -516,15 +522,12 @@ it('refuses a revoked deciding credential even when another administrator consum
       workspaceIds: [],
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
-    const issue = await f.serverSend(
-      'vault.grant-issue',
-      {
-        workspaceId: source.workspaceId,
-        threadId: source.threadId,
-        approvalRequestId: request.approvalRequestId,
-      },
-      other.secret
-    );
+    expect(setDefaultServerAdminTokenId(f.coreDb, FIXTURE_LOCAL_USER_ID, other.tokenId)).toBe(true);
+    const issue = await f.sessionSend('vault.grant-issue', {
+      workspaceId: source.workspaceId,
+      threadId: source.threadId,
+      approvalRequestId: request.approvalRequestId,
+    });
     expect(issue.status).toBe(403);
     expect(grantRows(f.coreDb, source)).toHaveLength(0);
     const list = await f.serverSend(
@@ -565,19 +568,16 @@ it('refuses a revoked initiating credential without substituting current members
       workspaceIds: [],
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
-    expect(
-      (await f.serverSend('approval.respond', decision(request, 'granted'), admin.secret)).status
-    ).toBe(200);
-    revokeOpenKitAccessTokenRecord(f.coreDb, requester.tokenId);
-    const issue = await f.serverSend(
-      'vault.grant-issue',
-      {
-        workspaceId: source.workspaceId,
-        threadId: source.threadId,
-        approvalRequestId: request.approvalRequestId,
-      },
-      admin.secret
+    expect(setDefaultServerAdminTokenId(f.coreDb, FIXTURE_LOCAL_USER_ID, admin.tokenId)).toBe(true);
+    expect((await f.sessionSend('approval.respond', decision(request, 'granted'))).status).toBe(
+      200
     );
+    revokeOpenKitAccessTokenRecord(f.coreDb, requester.tokenId);
+    const issue = await f.sessionSend('vault.grant-issue', {
+      workspaceId: source.workspaceId,
+      threadId: source.threadId,
+      approvalRequestId: request.approvalRequestId,
+    });
     expect(issue.status).toBe(403);
     expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
@@ -783,6 +783,7 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
       workspaceIds: [],
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
+    expect(setDefaultServerAdminTokenId(f.coreDb, FIXTURE_LOCAL_USER_ID, admin.tokenId)).toBe(true);
     const raised = await f.serverSend(
       'vault.grant-request',
       { ...source, terms: oversizedTerms, requestId: randomUUID() },
@@ -791,16 +792,10 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
     expect(raised.status).toBe(200);
     const request = await raised.json();
     expect(request.effect.status).toBe('unavailable');
-    const approve = await f.serverSend(
-      'approval.respond',
-      decision(request, 'granted'),
-      admin.secret
-    );
+    const approve = await f.sessionSend('approval.respond', decision(request, 'granted'));
     expect(approve.status).toBe(409);
     expect((await approve.json()).code).toBe('approval_preview_unavailable');
-    expect(
-      (await f.serverSend('approval.respond', decision(request, 'denied'), admin.secret)).status
-    ).toBe(200);
+    expect((await f.sessionSend('approval.respond', decision(request, 'denied'))).status).toBe(200);
     const another = await (
       await f.serverSend(
         'vault.grant-request',
@@ -810,16 +805,12 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
     ).json();
     expect(
       (
-        await f.serverSend(
-          'pending-request.withdraw',
-          {
-            workspaceId: source.workspaceId,
-            threadId: source.threadId,
-            pendingRequestId: another.approvalRequestId,
-            requestId: randomUUID(),
-          },
-          admin.secret
-        )
+        await f.sessionSend('pending-request.withdraw', {
+          workspaceId: source.workspaceId,
+          threadId: source.threadId,
+          pendingRequestId: another.approvalRequestId,
+          requestId: randomUUID(),
+        })
       ).status
     ).toBe(200);
     expect(grantRows(f.coreDb, source)).toHaveLength(0);

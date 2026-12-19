@@ -451,6 +451,8 @@ Non-interactive ops that only have a usable `server-admin` bearer can:
 
 For an existing account, use `user.lookup` with a single `selector` field containing exactly one of `displayName`, `targetUserId` or `email` through protected standard input. Confirm the returned User ID and status. A missing or ambiguous match requires a more precise selector. For a Workspace invitation, use that ID in `inviteeUserId` with the selected Workspace and a fresh request ID. Only a delegated operator can send the invitation from the administrator CLI.
 
+For an existing account, refer an email change or a grant or revocation of server administrator authority to an authorized human in Web. Have the human verify the account and the intended change in their own session. If the control is unavailable, stop and report the missing control. Do not issue another credential as a substitute.
+
 Do not print token secrets. For automation, follow the [delegated issuance procedure](nanocore-deployment-modes.en.md) and use a named local destination.
 
 ## Administer Server-shared MCP supply
