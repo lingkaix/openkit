@@ -91,7 +91,9 @@ describe('Account authority after admission', () => {
   });
 
   it('shows Server and Administration only with current authority and withdraws both after denial', async () => {
-    const { operations, open, queryClient } = account();
+    const { operations, open, queryClient, email } = account();
+    operations['caller.read'].mockResolvedValue(session);
+    email.getSession.mockResolvedValue({ user: { id: session.userId } });
     const check = deferred<typeof admin>();
     operations['credential.list'].mockReturnValueOnce(check.promise).mockRejectedValue(denied);
     open();

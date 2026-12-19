@@ -252,9 +252,7 @@ function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void
   );
 }
 
-function AccountRow({ go }: { go: (path: string) => void }) {
-  const identity = useAccountIdentity();
-  const name = (identity.isSuccess && !identity.isFetching && identity.data.name) || 'Account';
+function AccountRow({ go, name }: { go: (path: string) => void; name: string }) {
   return (
     <div className="flex min-w-0 items-center gap-1 border-t border-separator pt-2">
       <div className="min-w-0 flex-1">
@@ -312,8 +310,14 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   const workspace =
     summaries.data?.find((candidate) => candidate.workspace.id === workspaceId)?.workspace ?? null;
   const inSettings = pathname === '/workspace' || pathname.startsWith('/settings');
+  const identity = useAccountIdentity();
+  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
+  // The implicit local human administers this deployment without a server credential.
+  const { current: credentials } = useAccountCredentials(
+    inSettings && !!caller && caller.kind !== 'local'
+  );
+  const showAdministration = caller?.kind === 'local' || credentials?.canManageServerCredentials;
   // Needs you spans every member Workspace, so its badge counts the same Workspaces.
-  const { current: credentials } = useAccountCredentials(inSettings);
   const memberWorkspaces = useMemberWorkspaces();
   const needsYouCount = useHumanAttentionCount(
     inSettings ? [] : (memberWorkspaces ?? []).map((item) => item.id)
@@ -385,7 +389,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
               />
             ) : null}
             <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
-            {credentials?.canManageServerCredentials ? (
+            {showAdministration ? (
               <>
                 <NavSection group="settings-server" heading="Server" pathname={pathname} go={go} />
                 <NavSection
@@ -453,7 +457,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
         {/* Settings lists Account and Appearance itself, so its sidebar has no account row. */}
         {inSettings ? null : (
           <div className="mt-auto pt-2">
-            <AccountRow go={go} />
+            <AccountRow go={go} name={caller?.name || 'Account'} />
           </div>
         )}
         {start?.kind === 'task' ? (

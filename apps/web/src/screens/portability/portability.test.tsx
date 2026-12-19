@@ -204,6 +204,10 @@ function makeClient(
     },
 
     operations: {
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: 'usr_00000000-0000-7000-8000-000000000001',
+        credential: { kind: 'local', scope: null },
+      }),
       'vault.reference-list': vi.fn().mockResolvedValue(VAULT_LIST),
       'vault.grant-list': vi
         .fn()
