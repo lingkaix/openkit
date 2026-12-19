@@ -8,7 +8,7 @@ import { createPrivateTree, removePrivateTree } from '@openkit/storage/private-t
 import { WORKER_CREDENTIAL_HELPER_NATIVE_MAX_BYTES } from '@openkit/worker-protocol';
 import { handleSshAgentFrame, type SshAgentCallbacks } from './credential-ssh-agent.js';
 
-/** One session-owned native socket, never a key store or an independent credential authority. */
+/** One private native socket, never a key store or an independent credential authority. */
 export interface CredentialAgentSocket {
   readonly path: string;
   close(): Promise<void>;
@@ -52,21 +52,31 @@ async function serve(socket: Socket, callbacks: SshAgentCallbacks): Promise<void
   }
 }
 
-/** Open a short, private UNIX address; no material/key is written beside it. */
+/** The credential agent owns one private listener for either session SSH or Turn Action requests. */
 export async function openCredentialAgent(
-  callbacks: SshAgentCallbacks
+  client:
+    | { kind: 'ssh'; callbacks: SshAgentCallbacks }
+    | { kind: 'actions'; key: string; accept: (socket: Socket) => void }
 ): Promise<CredentialAgentSocket> {
-  const root = await createPrivateTree(tmpdir(), 'openkit-agent-');
+  if (client.kind === 'actions' && !/^[a-f0-9]{32}$/.test(client.key))
+    throw new Error('Invalid Skill root key.');
+  const root =
+    client.kind === 'ssh'
+      ? await createPrivateTree(tmpdir(), 'openkit-agent-')
+      : await createPrivateTree('/tmp', `openkit-actions-${client.key}-`);
   const path = join(root, 'a');
   const sockets = new Set<Socket>();
-  const server = createServer((socket) => {
+  const server = createServer({ allowHalfOpen: client.kind === 'actions' }, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
-    void serve(socket, callbacks)
+    if (client.kind === 'actions') {
+      client.accept(socket);
+      return;
+    }
+    void serve(socket, client.callbacks)
       .catch(() => undefined)
       .finally(() => socket.destroy());
   });
-  // About one MiB of frame buffers, with ordinary stream backpressure behind each.
   server.maxConnections = 16;
   try {
     await chmod(root, 0o700);
@@ -77,7 +87,9 @@ export async function openCredentialAgent(
     for (const socket of sockets) socket.destroy();
     server.close();
     await removePrivateTree(root);
-    throw new Error('Credential agent unavailable.');
+    throw new Error(
+      client.kind === 'ssh' ? 'Credential agent unavailable.' : 'Action client unavailable.'
+    );
   }
   let closing: Promise<void> | undefined;
   return {

@@ -2329,6 +2329,7 @@
       "responsibility": "Keep the desired Worker inventory and its input and outcomes on one guest.",
       "pathGlobs": [
         "packages/worker-shim/package.json",
+        "packages/worker-shim/src/action-client.ts",
         "packages/worker-shim/src/bin/**",
         "packages/worker-shim/src/control-client.ts",
         "packages/worker-shim/src/credential-helper-agent.ts",

@@ -19,6 +19,7 @@ import {
   workerSessionInputPaths,
   workerTurnCapturePaths,
 } from '@openkit/worker-protocol';
+import { selectActionClient } from './action-client.js';
 import type {
   WorkerAdapterLlmRoute,
   WorkerAdapterResult,
@@ -36,7 +37,10 @@ import {
   workerHeartbeatTick,
 } from './control-client.js';
 import { credentialHelperDeclarations } from './credential-helper-binding.js';
-import type { SandboxIntegrationClient } from './integration-client.js';
+import {
+  containsExactCredentialValue,
+  type SandboxIntegrationClient,
+} from './integration-client.js';
 import {
   createLifecycleDeadline,
   LIFECYCLE_DEFAULTS,
@@ -141,6 +145,17 @@ class NativeSettlementUnknownError extends Error {
   }
 }
 
+/** Route cleanup failed. Keep the deciding Turn error and the cleanup failure separately. */
+export class TurnRouteCleanupError extends Error {
+  public constructor(
+    cause: unknown,
+    public readonly cleanupError: unknown
+  ) {
+    super('Turn route cleanup could not be proved.', { cause });
+    this.name = 'TurnRouteCleanupError';
+  }
+}
+
 /**
  * Whether a rejected resident Turn left native work that could still be running.
  *
@@ -148,7 +163,8 @@ class NativeSettlementUnknownError extends Error {
  * @returns True when the native stop could not be proved.
  */
 export function isNativeSettlementUnknown(error: unknown): boolean {
-  return error instanceof NativeSettlementUnknownError;
+  const failure = error instanceof TurnRouteCleanupError ? error.cause : error;
+  return failure instanceof NativeSettlementUnknownError;
 }
 
 /**
@@ -186,6 +202,11 @@ export interface ResidentTurnResult {
   readonly status: 'completed' | 'blocked' | 'failed' | 'interrupted';
 }
 
+interface TurnProgress {
+  stage: WorkerStartupFailure['stage'] | null;
+  routeCleanupFailure?: { error: unknown };
+}
+
 /**
  * Runs one admitted Turn on a resident binding: validates the AEP, materializes supply and workspace inputs, binds routes, proves worker-control readiness, starts native work on the retained conversation, drains the loopback after settlement, publishes output, and reports final status. One lease-heartbeat schedule remains independent of transcript delivery until the terminal handoff or authority loss. Setup and execution rejections retain their bounded, redacted explanation in final-status diagnostics while closed startup metadata stays value-free. The binding stays open.
  *
@@ -193,21 +214,27 @@ export interface ResidentTurnResult {
  * @returns The worker-local terminal status.
  */
 export async function runResidentTurn(options: ResidentTurnOptions): Promise<ResidentTurnResult> {
-  const progress: { stage: WorkerStartupFailure['stage'] | null } = { stage: 'package_validation' };
+  const progress: TurnProgress = { stage: 'package_validation' };
+  let result: ResidentTurnResult;
   try {
-    return await runResidentTurnImplementation(options, progress, new TurnTimeline());
+    result = await runResidentTurnImplementation(options, progress, new TurnTimeline());
   } catch (error) {
     if (progress.stage) {
       options.onStartupFailure?.(describeWorkerStartupFailure(progress.stage, error));
     }
+    if (progress.routeCleanupFailure)
+      throw new TurnRouteCleanupError(error, progress.routeCleanupFailure.error);
     throw error;
   }
+  if (progress.routeCleanupFailure)
+    throw new TurnRouteCleanupError(undefined, progress.routeCleanupFailure.error);
+  return result;
 }
 
 /** Runs one Turn while identifying the last pre-start dependency entered. */
 async function runResidentTurnImplementation(
   options: ResidentTurnOptions,
-  progress: { stage: WorkerStartupFailure['stage'] | null },
+  progress: TurnProgress,
   timeline: TurnTimeline
 ): Promise<ResidentTurnResult> {
   const packageManifest = await readWorkerShimPackage(options.packagePath);
@@ -384,7 +411,7 @@ async function runResidentTurnImplementation(
     ownedTurnDirectory = await createOwnedDirectory({ exactPath: options.turnDirectory });
     progress.stage = 'integration_ready';
     await options.integration.ready;
-    options.integration.bindTurnRouteTokens(
+    await options.integration.bindTurnRouteTokens(
       options.lineage.launchId,
       options.tokens,
       sessionCollector
@@ -397,7 +424,12 @@ async function runResidentTurnImplementation(
                 if (value && !credentialValues.includes(value)) credentialValues.push(value);
             },
           }
-        : undefined
+        : undefined,
+      selectActionClient(
+        skillSupply,
+        mcpServerIds.length ? packageManifest.supply?.mcpServers : undefined,
+        options.signal
+      )
     );
     const clock = options.clock ?? SYSTEM_WORKER_CLOCK;
     const controlOptions = {
@@ -740,7 +772,12 @@ async function runResidentTurnImplementation(
       terminalPublication,
       writer.drainLiveEvents(),
     ]);
-    options.integration.clearTurnRouteTokens(options.lineage.launchId);
+    try {
+      await options.integration.clearTurnRouteTokens(options.lineage.launchId);
+    } catch (error) {
+      // Report both failures after the native stop proof has decided directory ownership.
+      progress.routeCleanupFailure = { error };
+    }
     if (ownedTurnDirectory) {
       await cleanupOwnedDirectory(ownedTurnDirectory, {
         stopProved: settlementStopProved,
@@ -1829,25 +1866,6 @@ function resolveRuntimeCredentialNames(packageManifest: WorkerShimPackageManifes
   }
 
   return names;
-}
-
-/**
- * Detects exact route credential material in one assistant candidate.
- *
- * @param output Assistant candidate, or null when the adapter produced none.
- * @param credentialValues Exact child credential values that must never be persisted.
- * @returns True when the candidate contains any exact non-empty credential value.
- */
-function containsExactCredentialValue(
-  output: string | null,
-  credentialValues: readonly string[]
-): boolean {
-  return Boolean(
-    output &&
-      credentialValues
-        .flatMap((value) => [value, JSON.stringify(value).slice(1, -1)])
-        .some((value) => value && output.includes(value))
-  );
 }
 
 /**

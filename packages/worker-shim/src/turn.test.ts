@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { PiTurnOutcomeTracker } from '../../pi-runtime-host/src/outcome.ts';
+import { openActionClient } from './action-client.js';
 import type {
   WorkerAdapterResult,
   WorkerResidentSession,
@@ -898,9 +899,14 @@ it.each([undefined, 0])(
 );
 
 // Anchors: docs/core/fault-tolerance.md#release-by-proof, docs/core/sandbox.md#draining
-it.each([false, true])(
-  'W7 retains turnDirectory on unproved native settlement stop and removes it only when stopProved=%s',
-  async (stopProved) => {
+it.each([
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+])(
+  'W7 retains turnDirectory on unproved native settlement stop and removes it only when stopProved=%s, Action close rejects=%s',
+  async (stopProved, closeFails) => {
     const root = mkdtempSync(join(tmpdir(), 'turn-w7-quiescence-'));
     const turnDir = join(root, 'turn-slot');
     mkdirSync(turnDir, { recursive: true });
@@ -960,6 +966,10 @@ it.each([false, true])(
         scope: lineage,
       })
     );
+    const signal = new AbortController().signal;
+    const listener = closeFails
+      ? await openActionClient({ root, signal }, 1024, async () => undefined)
+      : undefined;
     let caught: unknown;
     try {
       await runResidentTurn({
@@ -972,7 +982,7 @@ it.each([false, true])(
         environment: {},
         nativeEnvironment: null,
         runtimeEnvironmentNames: new Set(),
-        signal: new AbortController().signal,
+        signal,
         tokens: {
           capabilityToken: 'capability-value',
           controlToken: 'control-value',
@@ -983,7 +993,11 @@ it.each([false, true])(
         integration: {
           ready: Promise.resolve(),
           bindTurnRouteTokens() {},
-          clearTurnRouteTokens() {},
+          async clearTurnRouteTokens() {
+            if (!listener) return;
+            await listener.close();
+            throw new Error('Action listener cleanup unproved');
+          },
           async drainTurn() {
             return 0;
           },
@@ -1016,6 +1030,14 @@ it.each([false, true])(
     try {
       expect(caught).toBeInstanceOf(Error);
       expect(isNativeSettlementUnknown(caught)).toBe(!stopProved);
+      if (closeFails) {
+        const native = { message: 'native settlement lost' };
+        expect(caught).toMatchObject({
+          name: 'TurnRouteCleanupError',
+          cause: stopProved ? native : { name: 'NativeSettlementUnknownError', cause: native },
+          cleanupError: { message: 'Action listener cleanup unproved' },
+        });
+      }
       if (stopProved) {
         expect(() => readFileSync(join(turnDir, 'active-child-artifact.txt'), 'utf8')).toThrow();
       } else {
@@ -1024,6 +1046,7 @@ it.each([false, true])(
         );
       }
     } finally {
+      await listener?.close();
       rmSync(root, { recursive: true, force: true });
     }
   }

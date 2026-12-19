@@ -68,6 +68,7 @@ import {
   isNativeSettlementUnknown,
   readWorkerSessionHostManagedLogin,
   runResidentTurn,
+  TurnRouteCleanupError,
   type WorkerShimEnvironment,
 } from './turn.js';
 import type {
@@ -783,9 +784,8 @@ class ResidentRuntime {
         await this.cleanTurnInputs(session);
       },
       async (error: unknown) => {
-        if (isNativeSettlementUnknown(error)) {
-          // Native work may still be live. Fence before any await so disposable cleanup cannot
-          // overwrite unknown state or drop the Turn.
+        if (isNativeSettlementUnknown(error) || error instanceof TurnRouteCleanupError) {
+          // Fence before disposable input cleanup can overwrite either missing proof.
           this.fenceSession(session);
         } else {
           await this.cleanTurnInputs(session);

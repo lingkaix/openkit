@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   createServer as createHttpServer,
@@ -20,6 +21,7 @@ import {
   type AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentCredentialDeclarationSchema,
 } from '@openkit/config-schema';
+import { isRecord } from '@openkit/protocol';
 import {
   type WorkerCredentialHelperCommand,
   type WorkerCredentialHelperReply,
@@ -29,6 +31,7 @@ import {
   WorkerShimDesiredSetSchema,
   WorkerShimInventorySchema,
 } from '@openkit/worker-protocol';
+import { openActionClient } from './action-client.js';
 import type { WorkerInferenceRuntimeHintMapping } from './adapter-registry.js';
 import type { WorkerControlFetch } from './control-client.js';
 import { type CredentialAgentSocket, openCredentialAgent } from './credential-helper-agent.js';
@@ -113,6 +116,7 @@ interface BoundTurnRoutes {
   draining: boolean;
   readonly inferenceToken: string;
   readonly helper?: CredentialHelperTurnBinding;
+  actions?: ReturnType<typeof openActionClient>;
 }
 
 /** One AgentSession's session loopback credentials and its current Turn binding. */
@@ -260,6 +264,25 @@ export class WorkerShimPollCarrier {
   }
 }
 
+/**
+ * Detects exact route credential material in a candidate output.
+ *
+ * @param output Output candidate, or null when the adapter produced none.
+ * @param credentialValues Exact child credential values that must never be persisted.
+ * @returns True when the candidate contains any exact non-empty credential value.
+ */
+export function containsExactCredentialValue(
+  output: string | null,
+  credentialValues: readonly string[]
+): boolean {
+  return Boolean(
+    output &&
+      credentialValues
+        .flatMap((value) => [value, JSON.stringify(value).slice(1, -1)])
+        .some((value) => value && output.includes(value))
+  );
+}
+
 /** One accepted socket and its single standard HTTP/2 client session. */
 export class SandboxIntegrationClient {
   private acceptedSocket: Socket | null = null;
@@ -404,13 +427,9 @@ export class SandboxIntegrationClient {
     if (!session) {
       return;
     }
+    void this.clearTurnRouteTokens(launchId)?.catch(() => undefined);
     this.loopbackSessions.delete(launchId);
     void session.agent?.then((agent) => agent.close()).catch(() => undefined);
-    for (const request of session.inflight) {
-      request.abort();
-    }
-    session.inflight.clear();
-    session.turn = null;
   }
 
   /**
@@ -426,8 +445,9 @@ export class SandboxIntegrationClient {
       readonly controlToken: string;
       readonly inferenceToken: string;
     },
-    helper?: CredentialHelperTurnBinding
-  ): void {
+    helper?: CredentialHelperTurnBinding,
+    actionClient?: Parameters<typeof openActionClient>[0]
+  ): void | Promise<void> {
     const session = this.loopbackSessions.get(launchId);
     if (!session) {
       throw new Error('Sandbox Integration AgentSession loopback is not registered.');
@@ -466,6 +486,56 @@ export class SandboxIntegrationClient {
       inferenceToken,
       ...(binding ? { helper: binding } : {}),
     };
+    if (!actionClient) return;
+    const turn = session.turn;
+    const current = () =>
+      session.turn === turn && !turn.draining && !this.closed && !actionClient.signal.aborted;
+    turn.actions = openActionClient(actionClient, CAPABILITY_MAX_BYTES, async (params, signal) => {
+      if (!current()) throw new Error('Turn closed.');
+      const id = randomUUID();
+      const response = await this.request('/capabilities/mcp/openkit-generative', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${turn.capabilityToken}`,
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params }),
+        signal,
+      });
+      const reply = await collectBoundedResponse(response, CAPABILITY_MAX_BYTES, 'Action');
+      const body: unknown = JSON.parse(await reply.text());
+      if (
+        !current() ||
+        !reply.ok ||
+        !isRecord(body) ||
+        body.jsonrpc !== '2.0' ||
+        body.id !== id ||
+        'error' in body ||
+        !isRecord(body.result) ||
+        body.result.isError ||
+        !isRecord(body.result.structuredContent)
+      )
+        throw new Error('Action outcome unknown.');
+      const output = JSON.stringify(body.result.structuredContent);
+      if (
+        containsExactCredentialValue(output, [
+          turn.capabilityToken,
+          turn.controlToken,
+          turn.inferenceToken,
+          session.capabilityCredential,
+          session.inferenceCredential,
+        ])
+      )
+        throw new Error('Action output refused.');
+      return body.result.structuredContent;
+    });
+    return turn.actions.then(async (actions) => {
+      if (!current()) {
+        await actions.close();
+        throw new Error('Turn closed.');
+      }
+    });
   }
 
   /** Opens only this AgentSession's socket; every request still requires a current Turn. */
@@ -517,17 +587,20 @@ export class SandboxIntegrationClient {
       }
     };
     session.agent ??= openCredentialAgent({
-      identities: () => call({ protocol: 'ssh-agent', operation: 'identities' }),
-      sign: (request) => {
-        if (request.flags !== 0 && request.flags !== 2 && request.flags !== 4)
-          throw new Error('Credential unavailable.');
-        return call({
-          protocol: 'ssh-agent',
-          operation: 'sign',
-          keyBlob: request.keyBlob.toString('base64'),
-          data: request.data.toString('base64'),
-          flags: request.flags,
-        });
+      kind: 'ssh',
+      callbacks: {
+        identities: () => call({ protocol: 'ssh-agent', operation: 'identities' }),
+        sign: (request) => {
+          if (request.flags !== 0 && request.flags !== 2 && request.flags !== 4)
+            throw new Error('Credential unavailable.');
+          return call({
+            protocol: 'ssh-agent',
+            operation: 'sign',
+            keyBlob: request.keyBlob.toString('base64'),
+            data: request.data.toString('base64'),
+            flags: request.flags,
+          });
+        },
       },
     });
     const agent = await session.agent;
@@ -596,6 +669,7 @@ export class SandboxIntegrationClient {
       return 0;
     }
     session.turn.draining = true;
+    if (session.turn.actions) await (await session.turn.actions).close();
     const deadline = performance.now() + timeoutMs;
     while (session.inflight.size > 0 && performance.now() < deadline) {
       await new Promise((resolve) =>
@@ -615,16 +689,18 @@ export class SandboxIntegrationClient {
    *
    * @param launchId AgentSession whose Turn ended.
    */
-  public clearTurnRouteTokens(launchId: string): void {
+  public clearTurnRouteTokens(launchId: string): void | Promise<void> {
     const session = this.loopbackSessions.get(launchId);
     if (!session) {
       return;
     }
+    const actions = session.turn?.actions;
     for (const request of session.inflight) {
       request.abort();
     }
     session.inflight.clear();
     session.turn = null;
+    return actions?.then((client) => client.close());
   }
 
   /**
@@ -897,9 +973,10 @@ export class SandboxIntegrationClient {
       request.abort();
     }
     this.nativeRequests.clear();
-    const agents = [...this.loopbackSessions.values()].flatMap((session) =>
-      session.agent ? [session.agent] : []
-    );
+    const agents = [...this.loopbackSessions.values()].flatMap((session) => [
+      ...(session.agent ? [session.agent] : []),
+      ...(session.turn?.actions ? [session.turn.actions] : []),
+    ]);
     for (const id of this.loopbackSessions.keys()) this.destroySessionLoopback(id);
     await Promise.allSettled(agents.map(async (agent) => (await agent).close()));
     this.session?.destroy();
