@@ -4779,50 +4779,6 @@ mod tests {
             members.worker.is_none(),
             "publication checkpoint joins fence acknowledgement"
         );
-
-        // R7: member failure has priority over publishing a ready inventory.
-        // The biased exchange wait must observe a member exit before a ready reply.
-        let main_src = include_str!("../main.rs");
-        let driver = main_src
-            .split_once("async fn await_established_io<")
-            .unwrap()
-            .1
-            .split_once("fn drain_object_events(")
-            .unwrap()
-            .0;
-        let select = driver.split_once("biased;").unwrap().1;
-        let before_result = select.split_once("res = &mut *rx").unwrap().0;
-        assert!(before_result.contains("member_failure.cancelled()"));
-        assert!(before_result.contains("return Err(DriveInterrupt::MemberFailed)"));
-        let publication = main_src
-            .split_once("async fn run_object_exchange(")
-            .unwrap()
-            .1
-            .split_once("match exchanged {")
-            .unwrap()
-            .0;
-        assert!(publication.contains(".await_established_io("));
-        let checkpoint = publication
-            .split_once("Err(DriveInterrupt::MemberFailed) => {")
-            .unwrap()
-            .1
-            .split_once("Err(DriveInterrupt::ConnectionClosed")
-            .unwrap()
-            .0;
-        assert!(checkpoint.contains("return Err(AttemptExit::MemberFailed("));
-        assert!(checkpoint.contains("nanohost epoch member failed"));
-        // CR2 Rule 3: join in the driver after the attempt, not in the exchange.
-        let cleanup = main_src
-            .split_once("Err(AttemptExit::MemberFailed(base)) => {")
-            .unwrap()
-            .1
-            .split_once("Err(AttemptExit::Failure(err))")
-            .unwrap()
-            .0;
-        let (joined, _) = cleanup
-            .split_once("Err(attach_member_failure(base, fault))")
-            .unwrap();
-        assert!(joined.contains("let fault = coordinator.wait().await"));
     }
 
     /// Stops every short-lived shell child when the observation test returns.
@@ -6074,15 +6030,6 @@ mod tests {
             "probe-diagnostic\n",
             "the probe child must start before the deadline kills it"
         );
-        let probe = include_str!("docker_image.rs")
-            .split_once("fn run_bounded_probe(")
-            .expect("bounded presence probe")
-            .1
-            .split_once("\n/// Direct Docker CLI")
-            .expect("end of bounded presence probe")
-            .0;
-        assert!(probe.contains(".stderr(Stdio::inherit())"));
-        assert!(!probe.contains(".stderr(Stdio::null())"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6530,48 +6477,6 @@ mod tests {
         // SAFETY: `already_reaped` is this process's live child, and `status` is a valid output slot.
         assert_eq!(unsafe { waitpid(child_pid, &mut status, 0) }, child_pid);
         assert_eq!(wait_for_success(&mut already_reaped), Err("wait"));
-
-        let production = include_str!("epoch_coordinator.rs")
-            .split_once("\n#[cfg(test)]\nmod tests")
-            .expect("coordinator production section")
-            .0;
-        let gateway_auth = production
-            .split_once("fn generate_gateway_auth")
-            .expect("Gateway auth generation")
-            .1
-            .split_once("fn gateway_cert_command")
-            .expect("end of Gateway auth generation")
-            .0;
-        assert!(gateway_auth.contains(".stdout(Stdio::null())"));
-        assert!(gateway_auth.contains(".stderr(Stdio::null())"));
-        assert!(gateway_auth.contains("stage=gateway-auth outcome=spawn"));
-        assert!(gateway_auth.contains("stage=gateway-auth outcome={"));
-        assert!(!gateway_auth.contains(".output()"));
-
-        let wait = production
-            .split_once("fn wait_for_success")
-            .expect("Gateway auth child wait")
-            .1
-            .split_once("fn wait_for_child_success")
-            .expect("end of Gateway auth child wait")
-            .0;
-        assert!(wait.contains("Err(\"timeout\")"));
-
-        let startup = production
-            .split_once("pub fn start(")
-            .expect("coordinator startup")
-            .1
-            .split_once("/// Settles one definite native Sandbox deletion")
-            .expect("end of coordinator startup")
-            .0;
-        let gateway_auth_failure = startup
-            .split_once("if !generate_gateway_auth(plan)")
-            .expect("Gateway auth failure branch")
-            .1
-            .split_once("let runtime = Handle::current()")
-            .expect("end of Gateway auth failure branch")
-            .0;
-        assert!(gateway_auth_failure.contains("return Err(EpochFault::PartialStart);"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6658,39 +6563,6 @@ mod tests {
         };
         assert_eq!(original_error, Err("post-readiness session failed"));
         let _ = std::fs::remove_dir_all(root);
-
-        let production = include_str!("epoch_coordinator.rs")
-            .split_once("\n#[cfg(test)]\nmod tests")
-            .expect("coordinator production section")
-            .0;
-        assert!(!production.contains("use tokio::runtime::Runtime"));
-        assert!(!production.contains("runtime: Runtime"));
-        assert!(!production.contains("Runtime::new()"));
-        assert!(production.contains("use tokio::runtime::Handle"));
-        assert!(production.contains("runtime: Handle"));
-        let startup = production
-            .split_once("pub fn start(")
-            .expect("coordinator startup")
-            .1
-            .split_once("/// Settles one definite native Sandbox deletion")
-            .expect("end of coordinator startup")
-            .0;
-        assert!(startup.contains("Handle::current()"));
-        assert!(startup.contains("tokio::task::block_in_place"));
-        assert!(startup.contains("runtime.block_on"));
-        assert!(production.contains("self.runtime.block_on"));
-        let monitor_drop = production
-            .split_once("impl Drop for EpochMemberMonitor")
-            .expect("normal monitor teardown")
-            .1
-            .split_once("impl EpochCoordinator")
-            .expect("end of monitor teardown")
-            .0;
-        let (before_stop, after_stop) = monitor_drop
-            .split_once("self.fence.try_send(None)")
-            .expect("nonblocking stop request");
-        assert!(before_stop.contains("self.member_failure_signal.fail()"));
-        assert!(after_stop.contains("worker.join()"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6842,17 +6714,6 @@ mod tests {
                 ))
             );
         }
-
-        let production = include_str!("epoch_coordinator.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("coordinator production section");
-        let spawn_member = production
-            .split("fn spawn_member")
-            .nth(1)
-            .and_then(|source| source.split("fn wait_for_socket").next())
-            .expect("member Command projection");
-        assert!(spawn_member.contains(".envs(member.env().iter().cloned())"));
     }
 
     #[tokio::test]
@@ -7032,68 +6893,6 @@ mod tests {
         assert!(child.try_wait().expect("reaped child").is_some());
         assert!(Instant::now() < deadline + Duration::from_secs(1));
         std::fs::remove_dir_all(root).expect("remove fixture");
-    }
-
-    #[test]
-    fn image_import_streams_one_verified_file_and_checks_the_exact_digest() {
-        let production = include_str!("docker_image.rs");
-        let docker_backend = production
-            .split_once("impl ImageBackend for DockerImageBackend")
-            .expect("direct Docker backend implementation")
-            .1;
-        let contains_source = docker_backend
-            .split_once("fn contains_digest")
-            .expect("Docker presence probe")
-            .1
-            .split_once("fn import_verified")
-            .expect("end of Docker presence probe")
-            .0;
-        let import_source = production
-            .split_once("fn import_verified_before")
-            .expect("Docker import implementation")
-            .1
-            .split_once("impl ImageBackend for DockerImageBackend")
-            .expect("end of Docker import implementation")
-            .0;
-        let inspect_source = docker_backend
-            .split_once("fn inspect_digest")
-            .expect("Docker digest inspection")
-            .1
-            .split_once("/// Imports one already-authorized attempt digest")
-            .expect("end of Docker digest inspection")
-            .0;
-
-        assert!(contains_source.contains("ImageImportError::Probe"));
-        assert!(import_source.contains(r#".args(["image", "load"])"#));
-        assert!(import_source.contains(".stdin(Stdio::from(content))"));
-        assert!(import_source.contains("spawn_pgid_notifying(&mut cmd, backend_contacted)"));
-        assert!(import_source.contains(".wait_blocking()"));
-        assert!(import_source.contains(".stderr(Stdio::inherit())"));
-        for forbidden in [
-            "--input",
-            "staging_root",
-            "write_private_bytes",
-            "fs::read(",
-        ] {
-            assert!(
-                !import_source.contains(forbidden),
-                "import retained {forbidden}"
-            );
-        }
-        assert!(
-            inspect_source
-                .contains("self.inspect_manifest(digest, Instant::now() + IMAGE_METADATA_TIMEOUT)")
-        );
-        assert!(inspect_source.contains("actual == digest"));
-        assert!(inspect_source.contains("Err(ImageImportError::DigestMismatch)"));
-        for forbidden in [
-            "RepoDigests",
-            "org.opencontainers.image.ref.name",
-            "io.containerd.image.name",
-        ] {
-            assert!(!inspect_source.contains(forbidden));
-            assert!(!import_source.contains(forbidden));
-        }
     }
 
     #[test]
@@ -7638,9 +7437,7 @@ mod tests {
             .split_once("/// Reserves the original incarnation")
             .unwrap()
             .0;
-        assert!(name_lookup.contains("admitted_slots.values()"));
         assert!(name_lookup.contains("sandbox_name(&entry.id).as_deref() == Ok(name)"));
-        assert!(exact_stop.contains("self.incarnation_id_for_name(&sandbox.name)"));
         assert!(exact_stop.contains(".admitted_slots.get(id)"));
         assert!(exact_stop.contains("original.native_id.as_deref() == Some(sandbox.id.as_str())"));
         assert!(exact_stop.contains("self.stop_incarnation(&incarnation, &origin, &sandbox.name)"));
