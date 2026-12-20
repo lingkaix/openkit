@@ -74,7 +74,7 @@ A contract test for these promises checks one allocation, the same identity afte
 
 Workspace membership is the default bridge between identity and the work in a Workspace. Every shared Workspace can answer: which Users belong to it, which policy attributes they have, which invitations are pending, which Tokens or automations can act in it, and which User or automation caused a Turn, an approval, a Vault use or a capability call.
 
-- Workspace ownership is a distinct lifecycle and recovery relationship. It MUST NOT grant a higher tier of ordinary operation permission. The owner's user storage is not the parent of the Workspace data, and a change of owner MUST keep the Workspace identity and MUST NOT move Workspace-owned state. (`A-IDN-21`; enforced by: review)
+- Workspace ownership is a distinct lifecycle and recovery relationship. It MUST NOT grant a higher tier of ordinary operation permission. [Storage](storage.md#layer-1-system-state-and-work-data) owns the independence of Workspace data from its human owner. (`A-IDN-21`; enforced by: review)
 - The owner MUST also have an active membership. Ownership is stored once, and owner authority is derived from it; it is not a second, mutable membership role. Disabling a User MUST keep that User's ownership for an explicit administrator recovery and MUST NOT delete a Workspace. A future design that deletes Users MUST transfer ownership first or fail. (`A-IDN-22`; enforced by: review)
 
 ## Invariants

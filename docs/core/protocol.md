@@ -3,755 +3,296 @@ status: Accepted
 ---
 # Core Protocol
 
-This document defines stable OpenKit core protocol semantics.
+This document owns the protocol model that app clients, Core, bridge services, agent adapters and local or remote agents share: the shared entity identifier rule, scope-qualified object references, the public projections of lifecycle states, command semantics and command idempotency, pending requests, the event envelope, ordering, stream replay and terminal proof, capability discovery, the error shape, and protocol versioning and evolution.
 
-This document owns the product-independent protocol model shared by app clients, embedded Core, Core servers, bridge services, agent adapters, local agents, remote agents, and future agent-to-agent transports.
+The protocol represents and manages agent work whatever parties communicate over it. It is not a raw agent-runtime protocol: agent protocols such as ACP, A2A and MCP, provider SDK payloads, harness-native wire formats, shell internals and adapter-native launch payloads are outside the protocol unless an owner projects them into stable OpenKit concepts.
 
-This document owns the shared entity-identifier grammar and generation principles, stable protocol records, command semantics, event families, event envelopes, lifecycle states, stream replay semantics, command idempotency semantics, error shape, protocol versioning, and schema evolution rules.
-
-This document does not own communication topology, transport selection, runtime mediation behavior, app-specific read models, UI convenience endpoints, storage tables, agent-runtime wire formats, provider-native payloads, or complete schema field lists.
-
-## Purpose
-
-The core protocol exists to represent and manage agent work regardless of which parties communicate over it.
-
-It must support:
-
-- explicit protocol version negotiation
-- workspace lifecycle
-- thread lifecycle
-- turn lifecycle
-- item streaming
-- pending approval and user-input requests, their decisions, and their delivery
-- artifact events and artifact references
-- Agent definitions and immutable Worker launch evidence
-- cancellation and interruption
-- resume where supported
-- readable errors
-- ordered event streams
-- additive schema evolution
-
-The protocol is not a raw agent-runtime protocol. ACP, A2A, MCP, Codex app-server JSON-RPC, provider SDK payloads, shell internals, and adapter-native launch payloads are outside this protocol unless intentionally projected into stable OpenKit concepts.
+This document does not own the meaning of Workspace, Thread, Turn, Item, Artifact, ApprovalRequest, Channel and TriggerSource ([Core Concepts](core-concepts.md)); durable lifecycle states and their transitions ([the lifecycle contract](lifecycle-contract.json)); communication topology, transport selection and transport bindings ([Communication](communication.md)); operation definition and runtime mediation ([Mediation](mediation.md)); Worker continuity and run reports ([Runtime Model](runtime-model.md#worker-continuity)); authorization ([Policy](policy.md)); secret values ([Vault](vault.md)); storage and filesystem layouts ([Storage](storage.md)); stability classes and retained data continuity ([Contract Evolution](contract-evolution.md)); Capture Coverage ([Evidence](evidence.md#capture-coverage)); app-only dashboards, sidebar read models and UI convenience endpoints; runtime adapter private APIs; local process and container handles; runtime configuration and agent setup extension namespaces; or raw tool payloads that no owner surfaces as product-visible Items. The protocol and API schema packages own the exact record fields, enum values, event names, operation catalog and identifier registry.
 
 ## Principles
 
 - Protocol records should represent product-independent Core semantics, not transport choices or runtime-native payloads.
-- Protocol messages that cross process, transport, storage replay, or package boundaries must carry enough version and ID information to be validated and replayed.
-- Commands are semantic operations; endpoints, SDK names, and transport mechanics are projections.
-- Live events should use one explicit envelope so clients can reason about ordering, replay, request correlation, and terminal proof.
-- Strict current schemas are preferred; removed old wire shapes should fail clearly instead of being silently accepted. Strictness toward live wire shapes does not permit abandoning retained records, which follow Retained Data Continuity in `docs/core/contract-evolution.md`.
+- A protocol message MUST carry enough information to identify, validate and replay it across process, transport, storage replay and package boundaries.
+- A command is a semantic operation. Endpoints, SDK method names and transport mechanics are projections of it.
+- Live events use one explicit envelope, so that clients can reason about ordering, replay, request correlation and terminal proof.
+- Strict current schemas are preferred: a removed wire shape fails clearly and is not silently accepted. Strictness toward live wire shapes does not permit abandoning retained records; they follow [Retained Data Continuity](contract-evolution.md#retained-data-continuity).
+- The protocol schema package is the machine-readable source of truth for protocol records. Its generated schema files are projections of the same release.
 
-## Primary Model
+## Records
 
-`docs/core/core-concepts.md` owns the `Workspace -> Thread -> Turn -> Item[]` hierarchy and the canonical definitions of those records. Protocol projects that model into commands, events, lifecycle states, replay, and error semantics without redefining it.
+The protocol schema package holds the closed set of record families and their fields. A trigger source is a field of a Turn, not a peer record, and Channel is not a protocol record ([Core Concepts](core-concepts.md#triggersource)).
 
-## Agent Control Model
+Each closed status family has one meaning; the schema package holds its values, and the lifecycle contract holds the valid transitions of durable states:
 
-Worker evidence and requests use `launchId` as the immutable launch ID. Public Turn records omit this field. Worker inventory reports participant state and Turn occupancy. A Thread report supplies no live execution authority.
+- Workspace status projects the owning Workspace lifecycle.
+- Thread archive status is an operational admission projection, not a lifecycle-contract state.
+- Turn status is the public projection of execution admission, progress and terminal outcome ([Turn Semantics](#turn-semantics)).
+- Item status is the public type-specific projection of creation, streaming and authoritative completion.
+- Approval status is the pending decision and its resolution or termination ([Approval Semantics](#approval-semantics)).
+- Reasoning effort is an ordered inference preference, not authority ([Turn Reasoning Effort](#turn-reasoning-effort)).
+- Item delta kind is the typed streaming-update family ([Item Delta Kinds](#item-delta-kinds)).
 
-[Runtime](runtime-model.md#worker-continuity) owns the relationship between an Agent, a Worker run, a participant and Thread continuity.
-
-## Protocol Boundary
-
-The protocol should own:
-
-- stable object names and IDs
-- lifecycle states
-- command semantics
-- event families
-- event envelopes
-- error shape
-- cancellation and interruption semantics
-- resume semantics where supported
-- ordering guarantees
-- stream replay semantics
-- command idempotency semantics
-- compatibility rules
-
-The protocol should not own:
-
-- communication topology
-- transport selection
-- runtime mediation behavior
-- app-only dashboards and sidebar read models
-- database table layouts
-- filesystem layouts
-- runtime adapter private APIs
-- provider-native model payloads
-- secret values
-- raw tool payloads unless intentionally surfaced as product-visible items
-- local process handles or container handles
-
-## Core Records
-
-The first stable protocol family should define records for:
-
-- `Workspace`
-- `Thread`
-- `Turn`
-- `Item`
-- `Artifact`
-- `ApprovalRequest`
-- `Agent`
-- `KnowledgePage`
-- `CapabilityCall`
-- `UsageRecord`
-- `AuditEvent`
-- `ApiError`
-- `EventEnvelope`
-- `ServerEvent`
-
-`docs/core/core-concepts.md` defines `TriggerSource` as a Turn sub-field and keeps `Channel` outside the current record family. Protocol owns the concrete trigger-source values, which Turn Semantics and Pending Request Semantics name, and the field shape; its schemas project them without introducing peer records.
-
-Record schemas should be authored in the active machine-readable protocol schema package.
-
-Skill and model references are protocol projections carried with workspace resources. Provider routing references stay deferred until the abstract product-visible model is settled. Runtime config details belong in agent setup and server config specs, not protocol records.
-
-## Protocol Version
-
-Protocol messages that cross a process, transport, storage replay, or package boundary MUST carry `protocolVersion`.
-
-`protocolVersion` is a semver string for the OpenKit core protocol, not an application release version.
-
-Accepted protocol specs may define breaking schema changes. A breaking change to a record family that OpenKit persists also keeps its retained records usable under Retained Data Continuity in `docs/core/contract-evolution.md`. Core protocol docs define the versioning rules, while concrete version deltas belong in specs and schema package change records.
-
-Required version surfaces:
-
-- capability discovery responses
-- command request envelopes
-- command response envelopes
-- event envelopes
-- API error records
-- conformance fixtures
-
-Readers MUST reject unsupported versions and missing required version fields.
-
-Readers SHOULD preserve unknown optional fields for the same major version only when the target schema explicitly supports forward-compatible parsing.
-
-Patch versions MUST NOT change schema semantics.
-
-Minor versions MAY make breaking schema changes when an accepted spec records the decision. This openness is permanent, not limited to development before the first release.
+- Lifecycle state fields SHOULD use closed enums, because closed enums keep UI behavior, storage indexes and generated schemas stable. Adding an enum value is a compatibility event and MUST be documented. (`A-PRT-1`; enforced by: review)
 
 ## IDs
 
-[Core Concepts](core-concepts.md#identifier-semantics) owns identifier opacity. Protocol owns the shared identifier grammar and generation principles; record owners retain allocation authority and lifecycle.
+[Core Concepts](core-concepts.md#identifier-semantics) owns identifier opacity. This section owns the shared text form and generation rule of entity identifiers. Record owners keep allocation authority and lifecycle. The protocol schema package holds the registry of entity kinds and prefixes, the derivation namespaces and the canonical derivation bytes.
 
-Independently allocated entity identifiers MUST use one shared UUIDv7 mechanism. Each covered kind MUST use its registered nonempty prefix, one underscore, and canonical lowercase UUID text in the 8-4-4-4-12 hexadecimal layout. Owner-declared derivations MUST use UUIDv5 in that same form and preserve their complete immutable distinguishing inputs, allocation triggers, retry, and recovery semantics. A fresh independent identifier MUST NOT replace a derived identity.
-
-A boundary that names an entity kind MUST validate its registered prefix, UUID form, variant, and permitted versions before effects. Other consumers MUST preserve the whole identifier as opaque. UUID shape, version, timestamp, and lexical order MUST NOT supply authority, total event order, or proof of record existence. Event sequences, recorded timestamps, and explicit lineage keep those responsibilities.
-
-Record owners MUST allocate an independent identity once and preserve it through updates, termination, replay, and restart. Exact retry follows the existing request and result owners. Allocation failure MUST stop creation before effects; missing, stale, conflicting, or unavailable authority follows the record owner's failure contract. Identifier handling adds no repair or deletion lifecycle.
-
-External and runtime-native identifiers, content digests, credentials, temporary nonces, request IDs, composite keys, operation names, revisions, and authored selectors retain their owners. They MUST NOT become Core entity identity by inference. A derived value without a kind-named prefixed field remains opaque and owner-defined. Concrete registries, namespace constants, canonical derivation bytes, and cutover contracts belong to the accepted identifier and record contracts.
-
-Core MUST assign IDs to its durable records under their owning contracts. Mutating-command callers MUST supply request identity. Core-created record and event timestamps MUST use RFC3339; event ordering MUST use sequence rather than timestamps.
+- An independently allocated entity identifier MUST use the one shared rule: its registered nonempty kind prefix, one underscore, and a UUIDv7 in canonical lowercase text. A derivation that an owner declares MUST use UUIDv5 in the same text form and MUST keep its complete immutable distinguishing inputs, allocation triggers, retry and recovery semantics. A fresh independent identifier MUST NOT replace a derived identity. (`A-PRT-2`; enforced by: `packages/protocol/src/common/entity-id.test.ts` cases "allocates independent v7 ids with the admitted timestamp and variant for every kind" and "admits v5 only for the owner-declared kinds and never infers authority from a UUID")
+- A boundary that names an entity kind MUST validate the registered prefix, the UUID form, the variant and the permitted versions before effects. Every other consumer MUST keep the whole identifier opaque. UUID shape, version, timestamp and lexical order MUST NOT supply authority, total event order or proof that a record exists; event sequences, recorded timestamps and explicit lineage keep those responsibilities. (`A-PRT-3`; enforced by: review)
+- A record owner MUST allocate an independent identity once and keep it through updates, termination, replay and restart. Exact retry follows the existing request and result owners. An allocation failure MUST stop creation before effects. Missing, stale, conflicting or unavailable authority follows the failure contract of the record owner. Identifier handling adds no repair and no deletion lifecycle. (`A-PRT-4`; enforced by: review)
+- External and runtime-native identifiers, content digests, credentials, temporary nonces, request IDs, composite keys, operation names, revisions and authored selectors keep their own owners and MUST NOT become Core entity identity by inference. A derived value without a field that names its kind and prefix stays opaque and owner-defined. (`A-PRT-5`; enforced by: review)
+- Core MUST assign the IDs of its durable records under their owning contracts. The caller of a mutating command MUST supply the request identity. Timestamps that Core creates for records and events MUST use RFC 3339, and event ordering MUST use the sequence, not timestamps. (`A-PRT-6`; enforced by: review)
 
 ### Scope-Qualified Object References
 
-A reference to a scope-owned object MUST contain `(scope id, object id)`. The scope id denotes its logical owning collection, including the existing owner kind/key and object family needed to resolve it without guessing. Page references address the User Memory or Workspace/Server Knowledge notebook; a query-trace reference addresses the querying Thread/Turn's evidence. This is not a Retrieval Kernel eligibility partition, filesystem root, new scope registry or permission grant. The current Server comes from trusted query context. A future cross-server reference MUST add an explicit server identity before remote resolution; a local pair MUST NOT be resolved against a different ambient Server. An object revision and content digest are separate evidence, not replacements for its identity. A file reference retains its immutable source revision and original-byte digest separately from any delivered representation digest and range. A digest, preview, or continuation locator grants no access and proves no omitted-byte delivery.
+A scope-qualified object reference identifies one object that a scope owns. The scope ID names the logical owning collection: the owner kind and key, and the object family needed to resolve the object without guessing. A page reference addresses the User Memory notebook or a Workspace or Server Knowledge notebook. A query-trace reference addresses the evidence of the querying Thread or Turn. The scope ID is not a retrieval eligibility partition, a filesystem root, a scope registry or a permission grant. A Knowledge Base ID inside a scope does not replace its owner scope and does not grant access. The protocol schema package holds the closed scope forms, the object ID form of each family and the URI codec; [Storage](storage.md) owns mount admission, and [Knowledge](knowledge.md) owns page paths, publication and forgotten-identity reservation.
 
-`scopeId` is one exact path with no empty, `.` or `..` segment. Page collections use `page/user/<userId>/<knowledgeBaseId>`, `page/workspace/<workspaceId>/<knowledgeBaseId>`, or `page/server/<knowledgeBaseId>`. Raw-content collections use the same owner suffix after `raw/`. `skill/server` and `skill/workspace/<workspaceId>` address Skill catalogs. The remaining forms are `retrieval-trace/turn/<workspaceId>/<threadId>/<turnId>`, `retrieval-trace/thread/<workspaceId>/<threadId>`, `artifact/workspace/<workspaceId>`, `material/workspace/<workspaceId>`, and `input/turn/<workspaceId>/<threadId>/<turnId>`. Each inserted id MUST pass its kind's identifier-owner validator and contain no `/`. Retrieval MUST NOT define another UUID or prefix rule. Other scope forms, including a leading server pair and page scopes without a Knowledge Base ID, are invalid. Resolution uses the trusted current Server; a local reference fails against a different ambient Server. A Knowledge Base ID does not replace its owner scope or grant access.
-
-`objectId` remains a separate field: a stable bundle-relative page path without `.md`, a raw-content path relative to that Knowledge Base's `raw/`, the existing `krt_` trace id, an existing Artifact/Material id, a Skill catalog entry id, or a canonical zero-based decimal input ordinal within its Turn. The default raw mount has no synthetic mount-name segment: `image.png` denotes `raw/image.png`. Additional mounts occupy declared `raw/<mount>/` subdirectories; mount admission belongs to Storage, not the reference parser. Object paths MUST be relative and contain no empty, `.` or `..` segment, backslash or control character. Page paths and Source identity remain with Knowledge; these references add no page UUID or scope registry. Revisions and original versus representation digests retain their owners.
-
-Where a string is required, the sole textual form is `openkit:<scopeId>/<objectId>`, with each object-path segment encoded as UTF-8 RFC 3986 unreserved characters or uppercase percent escapes. `/` separates segments; it MUST NOT be hidden inside an encoded segment. Decode once, preserve Unicode without normalization, and reject malformed or noncanonical encoding. Reserved object characters, including `@`, are escaped. An optional final `@sha256:<64 lowercase hexadecimal characters>` pins the observed content digest. The pin is evidence separate from object identity and MUST match any separately supplied digest. A missing, changed or inaccessible object cannot resolve by substituting another object or ignoring its pin. Notebook Git revisions remain separate from this SHA-256 pin.
-
-Models and retained content-reference fields MUST contain URIs, never temporary fetch URLs or credentials. Knowledge Markdown MAY use its owner-defined relative raw path as a local short form. NanoCore MUST recheck current authorization when resolving a URI; it grants no access. URL issuance and byte delivery remain with their owners. URI-only retention does not rewrite authored prose or remove external provenance URIs. The pre-stable reset boundary applies to this format cutover; add no converter, dual write or legacy reader.
-
-Skill references use the existing catalog selector grammar `[a-z][a-z0-9]*(?:-[a-z0-9]+)*` for `objectId`. A Skill URI MUST include its exact `@sha256:<hex>` version pin; an unpinned current default, tag, publisher label or Workspace pin is not an exact version. The scope distinguishes the Server catalog from each Workspace catalog. Selection, availability and authorization remain with [Agent Supply](agent-supply.md); a URI grants none of them.
-
-Knowledge Page selectors remain owner-defined stable bundle-relative paths, not independently allocated entity identifiers. Their qualified reference is a composite key excluded from UUID generation; no KnowledgePage prefix is added to the registered entity kinds. Page path validation, publication and forgotten-identity reservation remain with the Knowledge owner. A consumer MUST NOT infer authority from a reference or redirect it by title when its exact target is missing. Reading referenced content requires the reader's current access in addition to access to the containing record.
-
-## Status Values
-
-Lifecycle state fields should use closed enums.
-
-Closed enums make UI behavior, storage indexes, and generated schemas stable.
-
-Adding an enum value is a compatibility event and must be documented.
-
-Closed families include lifecycle states and typed protocol choices:
-
-- Workspace status: the owning Workspace lifecycle
-- Thread archive status: an operational admission projection, not a lifecycle-contract state
-- Turn status: the public projection of execution admission, progress, and terminal outcome
-- Item status: the public type-specific projection of creation, streaming, and authoritative completion
-- approval status: the pending decision and its resolution or termination
-- reasoning effort, an ordered inference preference rather than authority
-- item delta kind, the typed streaming-update family
-
+- A reference to a scope-owned object MUST contain the pair of a scope ID and an object ID. A scope ID MUST have one of the closed scope forms; every other form, including a leading Server pair and a page scope without a Knowledge Base ID, MUST be refused. Each ID inserted in a scope ID MUST pass the identifier validation of its kind and MUST contain no `/`. Retrieval MUST NOT define another UUID or prefix rule. (`A-PRT-7`; enforced by: review)
+- A scope ID MUST be one exact path with no empty, `.` or `..` segment. An object path MUST be relative and MUST contain no empty, `.` or `..` segment, no backslash and no control character. (`A-PRT-8`; enforced by: review)
+- The current Server comes from the trusted query context. A local reference MUST NOT be resolved against a different ambient Server. A future cross-server reference MUST add an explicit Server identity before remote resolution. (`A-PRT-9`; enforced by: review)
+- An object revision and a content digest are evidence separate from the identity of the object and never replace it. A file reference MUST keep its immutable source revision and its original-byte digest separately from any delivered representation digest and range. A digest, a preview or a continuation locator grants no access and proves no delivery of omitted bytes. (`A-PRT-10`; enforced by: review)
+- Where a reference must be one string, its only text form MUST be `openkit:<scope ID>/<object path>`, optionally followed by `@sha256:<64 lowercase hexadecimal characters>`. Each object-path segment is encoded as UTF-8 with RFC 3986 unreserved characters or uppercase percent escapes, and reserved characters, including `@`, are escaped. A `/` separates segments and MUST NOT be hidden inside an encoded segment. A reader decodes once, keeps Unicode without normalization, and MUST refuse malformed or noncanonical encoding. (`A-PRT-11`; enforced by: `packages/protocol/src/common/reference-uri.test.ts` case "canonical reference URI codec › encodes %s once without normalizing its identity")
+- The optional SHA-256 pin is evidence of the observed content, separate from the identity of the object, and MUST match any digest supplied separately. A missing, changed or inaccessible object MUST NOT resolve by substitution of another object or by ignoring its pin. A notebook Git revision stays separate from this pin. (`A-PRT-12`; enforced by: review)
+- Models and retained content-reference fields MUST contain these URIs, never temporary fetch URLs or credentials. Knowledge Markdown MAY use the relative raw path that its owner defines as a local short form. Retention of URIs only does not rewrite authored prose and does not remove external provenance URIs. (`A-PRT-13`; enforced by: review)
+- Core MUST recheck current authorization when it resolves a URI; a URI grants no access. URL issuance and byte delivery stay with their owners. Reading referenced content requires the current access of the reader in addition to access to the containing record. A consumer MUST NOT infer authority from a reference, and MUST NOT redirect a reference by title when its exact target is missing. (`A-PRT-14`; enforced by: review)
+- A Skill reference uses the catalog entry selector of [Agent Supply](agent-supply.md) as its object ID, and its scope distinguishes the Server catalog from each Workspace catalog. A Skill URI MUST include its exact SHA-256 version pin; an unpinned current default, a tag, a publisher label or a Workspace pin is not an exact version. Selection, availability and authorization stay with Agent Supply; a URI grants none of them. (`A-PRT-15`; enforced by: review)
+- A Knowledge Page selector stays an owner-defined, stable, bundle-relative path, not an independently allocated entity identifier. Its qualified reference is a composite key outside UUID generation, and the protocol MUST NOT add a page entity kind for it. (`A-PRT-16`; enforced by: review)
 
 ## Thread Semantics
 
-[Core Concepts](core-concepts.md#thread) owns Thread meaning, ownership, and cardinality. This section projects that model into protocol records and commands.
+[Core Concepts](core-concepts.md#thread) owns the meaning, ownership and cardinality of a Thread. Thread resume means re-entering an existing durable Thread context, so that a client or channel can read history and submit new Turns. A client continues the Thread; native placement may change between Turns.
 
-Thread, Turn, Item and CapabilityCall records use one schema family with required `owner: { kind: 'workspace', workspaceId } | { kind: 'server' }`. A top-level `workspaceId` is not a record ownership field. Missing owners, unknown owner kinds and incomplete or contradictory authority fail validation. A Turn and its Items MUST have the same owner. Server visibility applies exactly to Server Threads; private User audiences apply only within Workspace Threads.
-
-Workspace-scoped operation parameters and transport addressing retain their Workspace selectors. Addressing supplies no owner authority. Workspace-only consumers MUST refuse Server-owned records before disclosure or effects. Cross-owner references preserve lineage only; they grant no Workspace membership.
-
-This single retained owner shape admits no dual reader, converter or migration for the retired Workspace record shape. Storage locations and existing creation, update, termination, retry and recovery rules remain with their accepted owners.
-
-Threads support create, list, get, update, resume, and archive semantics. Workspace deletion removes its Threads under the Workspace lifecycle; there is no standalone Thread-delete command.
-
-Thread resume means re-entering an existing durable thread context so a client or channel can read history and submit new turns.
-
-Thread resume reads the original reporting run and its T1 admission. A native conversation can resume only after validation of the exact report, package and attachment.
-
-A client continues the Thread. Native placement may change between Turns.
+- Every Thread, Turn, Item and capability call record MUST have exactly one owner: one Workspace or the Server. A missing owner, an unknown owner kind, and incomplete or contradictory owner authority MUST fail validation. A Turn and its Items MUST have the same owner. (`A-PRT-17`; enforced by: `packages/protocol/src/thread-owner.test.ts` cases "refuses absent, unknown, User and incomplete owner authority on ${owner.kind} ${name}" and "refuses an embedded Item from a different owner in a ${owner.kind} Turn")
+- Server visibility MUST apply exactly to Server Threads, and a private User audience MUST apply only within a Workspace Thread. (`A-PRT-18`; enforced by: `packages/protocol/src/thread-owner.test.ts` case "keeps the Workspace private audience while refusing a private User audience on Server work")
+- Workspace-scoped operation parameters and transport addressing keep their Workspace selectors, but a selector or an address supplies no owner authority. A Workspace-only consumer MUST refuse Server-owned records before disclosure or effects. A cross-owner reference keeps lineage only and grants no Workspace membership. (`A-PRT-19`; enforced by: review)
+- The protocol supports create, list, get, update, resume and archive of a Thread. Deletion of a Workspace removes its Threads under the Workspace lifecycle; the protocol MUST NOT have a standalone Thread delete command. (`A-PRT-20`; enforced by: review)
+- A run report on a Thread MUST NOT supply live execution authority. (`A-PRT-21`; enforced by: review)
 
 ## Turn Semantics
 
-`docs/core/core-concepts.md` owns the `Turn` definition. `lifecycle-contract.json` owns the durable Turn lifecycle, and Core Workspace Runtime owns its transitions. This section projects that lifecycle into protocol commands, gates, streams, and public statuses.
+[Core Concepts](core-concepts.md#turn) owns the meaning of a Turn. The lifecycle contract owns the durable Turn states and their transitions, and Core Workspace Runtime performs those transitions. This section projects that lifecycle into commands, Gates, streams and public statuses.
 
-A Worker Turn can wait in the queue without a participant. T1 admits the exact run and records its exact launch and participant. Core-local service Turns do not use Worker membership.
+- The public Turn status MUST project the durable state as follows: Queued as `pending`; Running, Waiting and Cancelling as `running`; Completed as `completed`; Failed as `failed`; and Cancelled as `interrupted` when its recorded cancel reason is interrupted, otherwise as `cancelled`. The public values are projections, not more durable states, and the internal cancellation hold has no public status of its own. (`A-PRT-22`; enforced by: review)
+- Consumers MUST distinguish three sets of public Turn statuses. A single test for completion cannot replace them. The sealed terminals are `completed`, `interrupted`, `cancelled` and `failed`; a waiter that needs to know that nothing more will be written to the public status of a Turn uses this set. The checkpoint-collectable statuses are the sealed terminals except `interrupted`, because recovery can still own an interrupted Turn. The recovery-rewritable statuses are `pending` and `running` only. These sets are not a second durable state machine. (`A-PRT-23`; enforced by: `packages/protocol/src/models/turn-status-sets.test.ts` case "Turn status derived sets › %s membership matches docs/core/protocol.md Turn Semantics")
+- Adding a public Turn status value MUST fail the build until every derived predicate classifies it. A product projection that may differ from the sealed set MUST reuse that set, or declare its difference and list it explicitly. (`A-PRT-24`; enforced by: review)
+- Turn events and Turn reads MUST project the same Turn lifecycle. Acceptance of a command is not terminal proof: a client MUST treat a Turn as terminal only after the matching terminal Turn event or an authoritative read shows a terminal status. (`A-PRT-25`; enforced by: review)
+- A blocking Gate outcome MUST re-enter the same waiting Turn when the lifecycle contract returns that Turn to the queue. An outcome outside that transition MAY start the delivery Turn that [Pending Request Semantics](#pending-request-semantics) defines. Neither case grants authority carried forward from an earlier Turn. (`A-PRT-26`; enforced by: review)
+- Interrupt and cancellation commands request interruption asynchronously and MAY be accepted before the Turn is terminal. A producer owner MAY map caller cancellation, or cancellation before backend effects, to public `cancelled`. A Turn whose authorization is withdrawn before completion MAY also end as public `cancelled`; the withdrawing actor is the holder of the authorization of that Turn, including the owning workflow when it determines that the work is superseded, and an Item records the specific reason instead of another durable terminal state. Worker interruption after execution records Cancelled with the cancel reason interrupted, which projects as `interrupted`. (`A-PRT-27`; enforced by: review)
+- The terminal event of a `cancelled` or `interrupted` Turn MUST carry the stop reason `aborted`. The stop reason belongs to the terminal event, not to the durable Turn status. A client MAY show a local in-flight state while it waits for the next authoritative Turn event, but Core MUST emit only the public Turn statuses above. (`A-PRT-28`; enforced by: review)
+- New input SHOULD use the same core input semantics in the web UI, the desktop UI, chat channels and future transports. When a Thread has no active Turn, new user input starts a new Turn. (`A-PRT-29`; enforced by: review)
+- When a Thread has an active non-terminal Turn, Core MUST accept follow-up user input only through an owning active-work delivery contract, which may queue, apply, convert or reject input only as its accepted design defines. Without such a contract, Core MUST return the typed busy or unavailable error before any Item, queue, command, Turn or scheduler write. A client or channel adapter MUST NOT infer an active-Turn delivery outcome beyond the accepted delivery result that Core returns. (`A-PRT-30`; enforced by: review)
+- Core MUST treat a response as an answer to its pending request. It MUST NOT treat the response as follow-up input to the active Turn. The request owner accepts it under the Gate lifecycle. A blocking Gate outcome re-enters the same Turn when the transition returns that Turn to the queue. (`A-PRT-31`; enforced by: review)
+- A Turn is created after its command, Thread, trigger and required dependencies are accepted. Item appends and lifecycle transitions update it until exactly one terminal state is recorded. Missing dependencies MUST fail before creation, and a stale, replayed, conflicting or wrong-owner command MUST NOT create, retarget, duplicate or terminalize a Turn. After restart, Core MUST rebuild the current status and single-flight admission from the durable Turn and Item records; runtime memory and a transport close are not authority. (`A-PRT-32`; enforced by: review)
+- A terminal Turn MUST NOT be reopened; retry or recovery creates a new Turn under fresh admission and keeps the earlier terminal record. Only two categories of write are admitted against a terminal Turn, both judged by identity and content and never by elapsed time: completion of an already-decided publication, which covers Turn events as well as Items and includes the missing terminal event of an already-decided outcome; and a named field-limited refresh of a display projection that changes no decided content. These categories are not a general license to write after the terminal state, the same identity alone does not make content overwritable, and neither admits a publication whose rebinding belongs to another owner. (`A-PRT-33`; enforced by: review)
+- The two admitted categories MUST keep separate equality rules and MUST NOT be merged into one predicate. Exact repair of an already-decided publication requires deep equality with the bytes already recorded. A named field-limited display refresh returns the Item unchanged when its display fields already match, and updates only those display fields when they differ. Each admitting path declares its own equality rule. (`A-PRT-34`; enforced by: review)
 
-The security notification trigger is an admitted Core-local workflow: deterministic Core code raises report Items and requests, then a later Core-local Turn publishes their outcomes. It runs no agent, scheduler dispatch, Sandbox, Sandbox participant or Provider call. Its trigger source and Pending Request requester are `automation`; requests remain on their raising Turn. The security trigger owns its durable state, and Pending Requests owns request outcomes.
+### Core-Local Turns
 
-The deterministic Core containment consumer is separately admitted outside notification Turns under [Security](security.md#principles). It receives verified sensor-event references and uses a separately approved suspect-only grant for exact Policy restriction, run-credential revocation, Turn interruption and exclusively owned Sandbox control. It creates no Worker, synthetic Turn or Sandbox participant. Its durable outcome owner is the existing Server control journal, linked to the sensor event and each owning operation's receipt; Policy remains authoritative for the quarantine. The Execution Backend Port consumer contract records current authority, bounded admission and recovery. A crash or incomplete acknowledgement requires inspection of original Policy/receipts, never blind replay. Notification Turns keep their publication-only limits.
+A Core-local Turn is a service Turn that Core runs itself. Core-local service Turns do not use Worker membership.
 
-For sessionless agent work, the executing Turn MUST retain the conservative external-influence bit. Every Turn that continues that context MUST inherit it through rolling context, summaries, compaction, retention and reuse. Missing recorded influence counts as influenced. This fact supplies no authority ([Security](security.md)).
-
-This Core-local exception is scoped to its currently admitted workflows. A future sessionless Core-command workflow requires explicit owner admission and its own consumer contract at the Execution Backend Port. A missing participant binding grants no dispatch authority and MUST NOT be replaced by a fabricated Worker binding.
-
-A turn can be triggered by user input, system input, automation, retry, handoff, approval resolution, or running-work steering. A blocking Gate outcome re-enters the same waiting Turn when the lifecycle contract requeues it; an outcome outside that transition may start the delivery Turn defined in Pending Request Semantics. Neither case grants authority carried forward from an earlier Turn.
-
-The durable Turn state set is `Queued`, `Running`, `Waiting`, `Cancelling`, `Completed`, `Failed`, and `Cancelled`. The durable terminal states are `Completed`, `Failed`, and `Cancelled`.
-
-The public protocol projection uses lowercase status values. `Queued` projects as `pending`; `Running`, `Waiting`, and `Cancelling` project as `running`; `Completed` and `Failed` project as `completed` and `failed`; `Cancelled` projects as `interrupted` when its recorded `cancel_reason` is `interrupted` and otherwise as `cancelled`. These public values are projections, not additional durable states.
-
-When a step requests a human Gate, the Turn moves from `Running` to `Waiting`. Approval or a continuable denial returns it to `Queued`, expiry fails it, and cancellation cancels it. The Gate is a separate pending request record; it never becomes a Turn state.
-
-The three named derived sets, not one undifferentiated finished predicate, classify the public projection:
-
-- Sealed terminals: `completed`, `interrupted`, `cancelled`, and `failed`. A waiter that needs to know that nothing further will be written to a Turn's public status uses this set.
-- Checkpoint collectable: the sealed terminals minus `interrupted`, because the recovery path may still own those Turns.
-- Recovery rewritable: `pending` and `running` only.
-
-Those sets classify the public statuses above; they are not a second durable Turn state machine. Authority for the public sets lives in this section. Derived predicates MUST be written so that adding a public Turn status value fails compilation. A product projection that is allowed to differ from the sealed set MUST either import that set or declare the difference and list the difference explicitly. The inventory of projections that still need reconciling belongs to the change record. Where a constant physically lives is an implementation choice and is not owned here.
-
-The durable contract contains `Cancelling`. It is an internal cancellation hold and has no separate public status because it projects as `running`.
-
-Interrupt and cancellation commands asynchronously request interruption. A producer owner MAY map caller cancellation, or cancellation before backend effects, to public `cancelled`. A Turn whose authorization is withdrawn before completion MAY also terminate as public `cancelled`; the withdrawing actor is the holder of that Turn's authorization, which includes the owning workflow when it determines the work is superseded, and the specific reason is recorded in an Item rather than encoded as another durable terminal state. Worker interruption after execution records `Cancelled` with `cancel_reason` `interrupted`, which the public projection emits as `interrupted`. A canonical terminal envelope for `cancelled` or `interrupted` carries `stopReason=aborted`. That event reason is not a field of the durable Turn status. Clients MAY show a local in-flight UI state while waiting for the next authoritative Turn event, but Core emits only the stable public Turn statuses listed above.
-
-New input should use the same core input semantics across web UI, desktop UI, chat channels, and future transports.
-
-If a Thread has an active non-terminal Turn, follow-up user input is accepted only through an owning active-work delivery contract. A delivery contract may queue, apply, convert, or reject input only as its accepted specification defines; without one, Core returns the typed busy or unavailable error before Item, queue, command, Turn, or scheduler writes. A response to a pending request is not follow-up input to the active Turn: it addresses the request, its owner accepts it under the Gate lifecycle, and a blocking Gate outcome re-enters the same Turn when that transition requeues it.
-
-If a thread has no active turn, new user input starts a new turn.
-
-A Turn is created after its command, Thread, trigger, and required dependencies are accepted. Item appends and lifecycle transitions update it until exactly one terminal state is recorded. A terminal Turn is never reopened; retry or recovery creates a new Turn under fresh admission and preserves the earlier terminal record. Two categories of write are admitted against a terminal Turn, both judged by identity and content and never by elapsed time: completion of an already-decided publication, and a named field-limited refresh of a display projection that changes no decided content. Missing dependencies fail before creation, and stale, replayed, conflicting, or wrong-owner commands MUST NOT create, retarget, duplicate, or terminalize a Turn. After restart, Core reconstructs current status and single-flight admission from durable Turn and Item records; runtime memory or a transport close is not authority.
-
-Those two categories are not a general license to write after terminal, and same identity alone does not make content overwritable. A publication whose rebinding belongs to another owner remains unresolved here; neither category admits it.
-
-The two categories have deliberately different equality rules and MUST NOT be merged into one predicate. Exact repair of an already-decided publication requires deep equality of the already-recorded bytes. A named field-limited refresh of a display projection returns the Item unchanged when its display fields already match and updates only those display fields when they differ. Each admitting path declares its own equality rule; a single shared predicate would be wrong. Completion of an already-decided publication covers Turn events as well as Items; completing a missing terminal event of an already-decided outcome is that category, not a second one.
-
-[Evidence](evidence.md#capture-coverage) owns Capture Coverage and its admission-time fixing before governed Turn work starts.
+- The security notification trigger is an admitted Core-local workflow. Deterministic Core code raises report Items and requests, and a later Core-local Turn publishes their outcomes. It MUST run no agent, scheduler dispatch, Sandbox, Sandbox participant or Provider call. Its trigger source and its pending-request requester are automation, and its requests stay on the Turn that raised them. The security trigger owns its durable state, and the pending-request owner owns the request outcomes. (`A-PRT-35`; enforced by: review)
+- The deterministic Core containment consumer is admitted separately, outside notification Turns, under [Security](security.md#principles). It receives verified sensor-event references and uses a separately approved suspect-only grant for an exact Policy restriction, run-credential revocation, Turn interruption and control of a Sandbox that the suspect owns exclusively. It MUST create no Worker, no synthetic Turn and no Sandbox participant. The Server control journal is the durable owner of its outcome, linked to the sensor event and to the receipt of each owning operation, and Policy stays authoritative for the quarantine. Its consumer contract at the execution backend port records current authority, bounded admission and recovery. After a crash or an incomplete acknowledgement, Core MUST inspect the original Policy and receipts and MUST NOT replay blindly. Notification Turns keep their publication-only limits. (`A-PRT-36`; enforced by: review)
+- The Core-local exception covers only its admitted workflows. A future sessionless Core-command workflow MUST get explicit owner admission and its own consumer contract at the execution backend port. A missing participant binding grants no dispatch authority and MUST NOT be replaced by a fabricated Worker binding. (`A-PRT-37`; enforced by: review)
+- For sessionless agent work, the executing Turn MUST keep the conservative external-influence fact, and every Turn that continues that context MUST inherit it through rolling context, summaries, compaction, retention and reuse. A missing recorded influence fact counts as influenced. The fact supplies no authority ([Security](security.md)). (`A-PRT-38`; enforced by: review)
 
 ### Turn Interruption
 
-Interruption is append-only. Every finalized Item remains unchanged, the Turn is terminalized per its owning specification as `interrupted` or, when that owner maps caller cancellation, cancellation before backend effects, or withdrawn authorization to `cancelled`, as `cancelled`, and no Item or effect is rolled back, rewritten, or deleted. The Item in flight is finalized from content already accumulated by Core and marked truncated rather than discarded.
-
-For a media channel, truncation records what Core generated, not what the user heard, saw, or otherwise perceived. The durable record MUST NOT assert delivery beyond the channel's own authoritative evidence.
-
-An interrupt request conflicts with an already terminal Turn and MUST NOT alter it. Missing, stale, duplicated, or dependency-failed interrupt requests follow ordinary command idempotency and error semantics and MUST NOT manufacture a terminal outcome. After restart, Core may finish interruption only from the durable request and exact Turn lineage; otherwise it preserves the existing state or reports recovery required instead of inferring success. Observable completion requires the exact terminal Turn and finalized Item history, including the truncated marker when an Item was in flight.
+- Interruption MUST be append-only. Every finalized Item stays unchanged; the Turn ends as `interrupted`, or as `cancelled` where its owner maps caller cancellation, cancellation before backend effects or withdrawn authorization to `cancelled`; and no Item or effect is rolled back, rewritten or deleted. Core MUST finalize the Item in flight from the content that Core already accumulated and mark it truncated, not discard it. (`A-PRT-39`; enforced by: review)
+- For a media channel, truncation records what Core generated, not what the user heard, saw or otherwise perceived. The durable record MUST NOT assert delivery beyond the authoritative evidence of the channel. (`A-PRT-40`; enforced by: review)
+- An interrupt request conflicts with an already terminal Turn and MUST NOT change it. A missing, stale, duplicated or dependency-failed interrupt request follows ordinary command idempotency and error semantics and MUST NOT manufacture a terminal outcome. After restart, Core MAY finish an interruption only from the durable request and the exact Turn lineage; otherwise it MUST keep the existing state or report that recovery is required, and MUST NOT infer success. Observable completion requires the exact terminal Turn and the finalized Item history, including the truncated marker when an Item was in flight. (`A-PRT-41`; enforced by: review)
 
 ### Terminal Stream Failures
 
-Once a turn stream has started, the matching terminal Turn event defined by Stream Cursor And Replay MUST carry a `stopReason` in its `turn-completed` payload. `stopReason` is carried on that envelope, not as a field on the durable `Turn` record.
-
-Failures after stream start MUST be represented by that matching terminal Turn event or an equivalent terminal record with `stopReason: "error"` or `stopReason: "aborted"` as appropriate.
-
-Provider, parser, timeout, and adapter failures after stream start MUST NOT leave the caller with only a half-open stream, opaque transport close, or client-side stream error.
-
-When failure details are exposed through protocol records, they MUST be redacted and use existing stable error shapes such as `code` and `message`, or be carried on the terminal turn's existing error payload.
-
-Pre-stream validation failures, authentication failures, authorization failures, and malformed request failures MAY remain normal request errors because the turn stream has not started.
-
-Low-level provider clients MAY still throw provider-native or SDK-native errors.
-
-Core adapters MUST normalize provider, parser, timeout, and adapter throws into terminal state when the stream has already started.
+- Once a Turn stream has started, a failure MUST be represented by the matching terminal Turn event, or an equivalent terminal record, with the stop reason `error` or `aborted` as appropriate. A provider, parser, timeout or adapter failure after the stream started MUST NOT leave the caller with only a half-open stream, an opaque transport close or a client-side stream error. A low-level provider client MAY throw provider-native or SDK-native errors, and Core adapters MUST normalize those throws into the terminal state when the stream has already started. (`A-PRT-42`; enforced by: review)
+- Failure details that protocol records expose MUST be redacted and MUST use the existing stable error shape or the existing error payload of the terminal Turn. Validation, authentication, authorization and malformed-request failures before the stream starts MAY stay ordinary request errors. (`A-PRT-43`; enforced by: review)
 
 ## Item Semantics
 
-[Core Concepts](core-concepts.md#item) owns Item meaning. Protocol projects Items into lifecycle events, replay, and structural or causal references.
+[Core Concepts](core-concepts.md#item) owns the meaning of an Item. The protocol projects Items into lifecycle events, replay, and structural or causal references. The protocol schema package holds the Item types; the lifecycle contract holds the durable Item states, and each Item type keeps its own public status vocabulary.
 
-Item event names use this stream sequence:
-
-```text
-item.created -> item.delta* -> item.completed
-```
-
-These are stream event names, not durable Item states. The durable Item states are `Open`, `Complete`, and `Incomplete`; public item payloads keep their owning type-specific status vocabulary. Instant items may be created and completed without deltas.
-
-Item types may include:
-
-- `user-message`
-- `assistant-message`
-- `plan`
-- `reasoning`
-- `command-execution`
-- `file-change`
-- `tool-call`
-- `knowledge-injection`
-- `approval-request`
-- `approval-decision`
-- `user-input-request`
-- `user-input-response`
-- `agent-handoff`
-- `artifact-reference`
-- `status`
-
-Items MAY carry the closed `ingress` fact: `api`, `remote-mcp`, `channel`, `provider`, `tool`, `import` or `core`. Only Core at the receiving boundary writes it. It identifies where bytes entered, never authorship or trust. Authorization MUST NOT read it except to establish external influence. Remote MCP, Tool, import, absent or mixed ingress, non-owner channel input, and output from an influenced context MUST set that context's sticky influence bit. Reading influenced Knowledge or Memory also sets it. Owner API or own-channel input is intent; pasted content remains a stated limit ([Security](security.md)).
-
-Items MAY carry `parentItemId` when an item is structurally nested under or derived from another item.
-
-Items MAY carry `causationId` when an item was caused by a prior item, command, approval decision, handoff, retry, refinement, or capability call.
-
-`parentItemId` describes containment or lineage. `causationId` describes cause. They are intentionally separate.
-
-The item log is the stable replay source for user-visible and protocol-visible work.
-
-Approval and artifact records may be materialized for query and UI convenience, but their communication source should be item-backed.
+- An Item MUST stream as one creation event, zero or more delta events and one completion event. These are stream events, not durable Item states. An instant Item MAY be created and completed without deltas. (`A-PRT-44`; enforced by: review)
+- An Item MAY carry the closed ingress fact, which names where its bytes entered Core. Only Core at the receiving boundary writes it. It identifies the entry point, never authorship or trust, and authorization MUST NOT read it except to establish external influence. (`A-PRT-45`; enforced by: review)
+- Remote MCP, Tool, import, absent or mixed ingress, non-owner channel input, and output from an influenced context MUST set the sticky influence fact of that context. Reading influenced Knowledge or Memory also sets it. Owner API input and own-channel input count as intent; content that the owner pastes stays a stated limit ([Security](security.md)). (`A-PRT-46`; enforced by: review)
+- An Item MAY name a parent Item when it is structurally nested under or derived from that Item; the parent describes containment or lineage. An Item MAY name a cause when a prior Item, command, approval decision, handoff, retry, refinement or capability call caused it. Parent and cause MUST stay separate facts. (`A-PRT-47`; enforced by: review)
+- The Item log MUST be the stable replay source for user-visible and protocol-visible work. Approval and Artifact records MAY be materialized for queries and UI convenience, but their communication source SHOULD be item-backed. (`A-PRT-48`; enforced by: review)
 
 ## Item Delta Kinds
 
-A delta is an item-type-specific streaming update within an Item's lifecycle, separate from creation and completion. Each Item type MUST declare its supported delta kinds. The OpenKit delta taxonomy should be easy for runtime adapters to project from native event streams while remaining OpenKit-owned.
+A delta is a streaming update of one Item within its lifecycle, specific to the Item type and separate from creation and completion. The protocol schema package holds the closed set of delta kinds and the Item types that each kind admits. The delta taxonomy should be easy for runtime adapters to project from native event streams while it stays owned by OpenKit.
 
-Delta kinds form a closed enum. Typed payloads MUST select their meaning by delta kind; low-level append, replace, and patch operations are subordinate payload details. Agents and adapters MUST NOT hide vendor-specific streaming modes inside existing kinds. A new kind requires a protocol compatibility note and conformance fixtures.
-
-Deltas cover text and content parts, execution output, bounded snapshots, progress, pending requests, interactive content, Artifact projections, and context injection. Part and request correlation MUST remain exact and item-local unless an owning schema promotes those identities. Independent approvals and inline requests retain distinct scopes and SHOULD NOT duplicate the same human decision.
-
-Large content SHOULD use incremental updates or workspace/artifact-plane references rather than repeated full snapshots. Control-plane streams SHOULD NOT carry large binary blobs inline. Core-mediated context selections SHOULD fold into one knowledge-injection Item unless an explicit product need requires more.
-
-Core MUST validate each delta against the active protocol version's declared Item type and delta kind. An undeclared combination is a protocol violation. Core SHOULD drop it from the product Item log, record an audit event, and return a stable protocol error where feedback is available.
-
-Item completion is authoritative. Clients MAY render deltas optimistically but MUST reconcile with the completed payload. Artifact-reference Items anchor durable Artifact records in work history; a delta does not become a second durable authority.
+- Each Item type MUST declare the delta kinds that it supports. Core MUST validate each delta against the Item type and delta kind that the active protocol version declares; an undeclared combination is a protocol violation. Core SHOULD drop such a delta from the product Item log, record an audit event and return a stable protocol error where feedback is available. (`A-PRT-49`; enforced by: review)
+- Delta kinds form a closed enum, and a typed payload MUST select its meaning by its delta kind; low-level append, replace and patch operations are subordinate payload details. Agents and adapters MUST NOT hide vendor-specific streaming modes inside existing kinds. A new kind requires a protocol compatibility note and conformance fixtures. (`A-PRT-50`; enforced by: review)
+- Part and request correlation MUST stay exact and local to the Item unless an owning schema promotes those identities. Independent approvals and inline requests keep distinct scopes and SHOULD NOT duplicate the same human decision. (`A-PRT-51`; enforced by: review)
+- Large content SHOULD use incremental updates or Workspace or Artifact plane references instead of repeated full snapshots, and control-plane streams SHOULD NOT carry large binary content inline. Context selections that Core mediates SHOULD fold into one knowledge-injection Item unless an explicit product need requires more. (`A-PRT-52`; enforced by: review)
+- Item completion is authoritative. A client MAY render deltas optimistically but MUST reconcile with the completed payload. An artifact-reference Item anchors the durable Artifact record in work history, and a delta MUST NOT become a second durable authority. (`A-PRT-53`; enforced by: review)
 
 ## Pending Request Semantics
 
-A pending request is an approval request or a user-input request that waits for a person. An agent raises it through a governed tool call, or Core raises it for an actor's own governed command. It names its Thread, the Turn that raised it, its requester, and its responsible user. The responsible user or an actor with a currently usable administrator credential may resolve it under [Policy](policy.md). Core records the actual deciding actor separately from the requester. The request is not itself a Turn status. When a running Turn step requests a blocking human Gate, Core Workspace Runtime commits the pending Gate, its Gate reference Item, and the Turn's transition to `Waiting` in one transaction; closing or replacing the harness process does not end the request.
+A pending request is an approval request or a user-input request that waits for a person. An agent raises it through a governed tool call, or Core raises it for the own governed command of an actor. It names its Thread, the Turn that raised it, its requester and its responsible user. The closed requester set includes automation. A pending request is not a Turn status, and a product display projection never changes the lifecycle ownership of a Gate. Withdrawal by the requesting agent is defined but not enabled.
 
-A Gate raised by a Turn step is blocking for that Turn. Its resolution, expiry, or cancellation decides through the lifecycle contract whether the same Turn returns to `Queued`, fails, or is cancelled. A product display projection never changes that lifecycle ownership.
+- The responsible user, or an actor with a currently usable administrator credential, MAY resolve a pending request under [Policy](policy.md). Core MUST record the actual deciding actor separately from the requester. (`A-PRT-54`; enforced by: review)
+- When a running Turn step requests a blocking human Gate, Core Workspace Runtime MUST commit the pending Gate, its Gate reference Item and the move of the Turn to Waiting in one transaction. The resolution, expiry or cancellation of that Gate decides through the lifecycle contract whether the same Turn returns to the queue, fails or is cancelled: an approved or continuable denied outcome appends the decision or input Item and returns the Turn to the queue, expiry fails the Turn, and cancellation cancels it, each in the same transaction as the Gate decision. Closing or replacing the harness process does not end the request. (`A-PRT-55`; enforced by: `C-T4`, `C-T5`, `C-T6`, `C-T7`)
+- A request MUST be durable before the raising call returns its pending result, and the request Item is written on the Turn that raised it. (`A-PRT-56`; enforced by: review)
+- An eligible deciding actor grants or denies an approval, or answers a user-input request, and one response wins. An exact replay MUST return the recorded outcome, and a conflicting response MUST fail without writes. (`A-PRT-57`; enforced by: review)
+- For a granted approval that governs a call, Core MUST claim and execute the governed effect at most once and record its disposition: executed, denied and not executed, execution error, or outcome unknown. For a captured agent call other than a command-intent approval, the grant MUST be recorded in one write with either its claim or its non-execution, so that such a grant never waits unclaimed. (`A-PRT-58`; enforced by: review)
+- A command-intent grant, whether a person or the Coordinator requested it, MUST wait until its effect owner consumes it through the same boundary of re-evaluation and claim. An applicable invalidating event before consumption keeps the grant and records that it was not executed. (`A-PRT-59`; enforced by: review)
+- A claim excludes withdrawal and invalidation: a claimed request MUST NOT end, and an ended request MUST NOT be claimed. A claim whose execution did not finish before a restart becomes outcome unknown and MUST NOT be executed again. (`A-PRT-60`; enforced by: review)
+- A responsible user or eligible administrator may withdraw a pending request. Core MUST invalidate a pending request if its Thread is archived, its Workspace is deleted or its requester or responsible user loses membership or authority. Cancelling a Goal invalidates its pending Plan and completion requests. Proposing a newer Plan invalidates only pending Plan approvals for that Goal. Invalidation ends a pending request without resolution. Core projects an invalidated approval as expired. Core MUST record the reason, actor and time durably and MUST NOT resolve an ended request. (`A-PRT-61`; enforced by: review)
+- A Gate MUST carry an expiry bounded by the deadline of its owning Turn or workflow. Release or replacement of the harness process that raised it does not end it. (`A-PRT-62`; enforced by: review)
+- The number of outstanding requests on one Thread MUST be bounded; a request over the bound MUST be refused before it is recorded. (`A-PRT-63`; enforced by: review)
 
-Lifecycle:
-- **Raised.** The request is durable before the raising call returns its pending result. The request Item is written on the Turn that raised it.
-- **Resolved.** An eligible deciding actor grants or denies an approval, or answers a user-input request. One response wins. For a blocking Turn Gate, the Gate decision and the bound Turn transition commit in one transaction: an approved or continuable denied outcome appends the decision or input Item and returns the Turn to `Queued`; expiry fails the Turn; cancellation cancels it. An exact replay returns the recorded outcome, and a conflicting response fails without writes.
-- **Executed.** For a granted approval that governs a call, the governed effect is claimed and executed at most once, and its disposition is recorded: executed, denied and not executed, execution error, or outcome unknown. For an agent's captured call other than a command-intent approval, the grant is recorded in one write with either its claim or its non-execution, so such a grant never waits unclaimed. A command-intent grant, whether requested by a person or the Coordinator, waits for its effect owner to consume it through the same re-evaluation-and-claim boundary; an applicable invalidating event before consumption keeps the grant and records that it was not executed. The claim excludes withdrawal and invalidation: a claimed request can no longer end, and an ended request can no longer be claimed. A claim whose execution did not finish before a restart becomes outcome unknown and is never executed again.
-- **Ended.** A request ends without resolution when the responsible user or an eligible administrator withdraws it, or on an invalidating event: archive of its Thread, deletion of its Workspace, or loss of the requester's or responsible user's membership or authority. An agent may later be allowed to withdraw its own request; that path is defined but not enabled. Ending records its reason, actor, and time durably, after which the request cannot be resolved.
-- **Bounded deadline.** A Gate carries an expiry bounded by the deadline of its owning Turn or workflow. Release or replacement of the harness process that raised it does not end it.
-- **Bounded accumulation.** The number of outstanding requests on one Thread is bounded; a request over the bound is refused before it is recorded.
+### Delivery
 
-Delivery:
-- For a blocking Turn Gate, resolution is input to the same Turn when the lifecycle contract requeues it; no separate delivery Turn is needed. For an outcome not settled in that transaction, an outcome is ready when its result is final: an answer, a denial, an ending, a granted approval whose disposition is recorded, or a command-intent grant awaiting its effect owner's consumption. A granted approval whose execution has not finished is not ready.
-- A ready outcome is delivered to its requester by a later Turn on the same Thread. A Turn admitted for any cause freezes into its input the ready, undelivered outcomes whose requester is that Turn's executor, within the bound the owning specification defines, and keeps its own trigger. When ready outcomes wait and no Turn is being admitted, Core admits a Turn for them whose trigger is `approval-resolution` when it carries an approval outcome, and `user-input` otherwise.
-- Core attempts that admission when an outcome becomes ready while the Thread has no non-terminal Turn, when a Turn on the Thread terminates, and after restart. The one exception is the terminal barrier of an outcome-initiated worker Turn refused before native submission, whose released outcomes wait for another trigger so that a Thread whose agent cannot start does not loop. No background process polls for this. An outcome that becomes ready after a Turn's admission waits for the next Turn.
-- Delivery is proved by the executor's own boundary: native submission for a worker, the internal service's durable acceptance of the input for the Assistant or Coordinator, and the Turn's completion with its Items for a Core-local Turn. Only a worker delivery waits for worker scheduler capacity. A refusal proved before that boundary releases the frozen outcomes. When the boundary is unknown, those outcomes are marked delivery-unknown and are never resubmitted automatically; the Turn follows ordinary recovery.
-- The decision, answer, disposition, or ending is written as an Item on the delivering Turn, as its input, and records who decided and when. An outcome's Items are written once; a later delivery attempt after a refusal references them and writes none. The disposition of every granted approval that governs an agent's captured call other than a command-intent approval is delivered, whether or not the call was executed. A command-intent grant is delivered as a decision, and its consumption and result belong to its effect owner. It is never back-filled onto the Turn that raised the request.
-- When the requester is a person or `automation` rather than an agent, the delivering Turn is Core-local: it records the Items and runs no agent.
-- When no requester can receive an outcome, because its Thread is archived or its requesting Agent is removed or loses its authority, the outcome is closed out: its Items, if not yet written, are written on a completed Core-local Turn that runs no agent, never on the Turn that raised the request or on another run's Turn, and it is never delivered afterwards. Archive writes this before the Thread's archived status, so no Turn is admitted after archive; it is refused while a granted call on the Thread is still executing, and while the Thread has a non-terminal Turn and something to close out. Deleting a Workspace deletes its Threads' requests with their history and writes no Item.
+- The resolution of a blocking Turn Gate is input to the same Turn when the lifecycle contract returns it to the queue, and needs no separate delivery Turn. Any other outcome is ready when its result is final: an answer, a denial, an ending, a granted approval whose disposition is recorded, or a command-intent grant that waits for its effect owner. Core MUST NOT treat a granted approval as ready while execution is unfinished. (`A-PRT-64`; enforced by: review)
+- A ready outcome MUST be delivered to its requester by a later Turn on the same Thread. A Turn admitted for any cause freezes into its input the ready, undelivered outcomes whose requester is the executor of that Turn, within the bound that the owning design defines, and keeps its own trigger. When ready outcomes wait and no Turn is being admitted, Core MUST admit a Turn for them, with the trigger approval resolution when it carries an approval outcome and the trigger user input otherwise. (`A-PRT-65`; enforced by: review)
+- Core MUST attempt that admission when an outcome becomes ready while the Thread has no non-terminal Turn, when a Turn on the Thread terminates, and after restart. The only exception is the terminal barrier of an outcome-initiated worker Turn that was refused before native submission: its released outcomes wait for another trigger, so that a Thread whose agent cannot start does not loop. No background process polls for delivery. An outcome that becomes ready after the admission of a Turn waits for the next Turn. (`A-PRT-66`; enforced by: review)
+- For a Worker, Core MUST record delivery only when receiver read-back proves that the Worker processed the exact frozen batch on the target Turn. Native submission proves only intake. If contact was possible and proof is missing, Core MUST keep the outcome delivery-unknown and preserve the original bytes and the obligation on that attempt for inspection. Core MUST NOT resend the batch automatically. The batch MUST stay on the target Turn. Core MAY release the batch only after a proved refusal before any effect. Only Worker delivery waits for Worker scheduler capacity. For the Assistant or Coordinator, durable acceptance by the internal service proves delivery. For a Core-local Turn, completion of the Turn with its Items proves delivery. For these other executors, a proved refusal before delivery releases the outcomes. If delivery is uncertain, Core MUST mark the outcomes delivery-unknown and MUST NOT automatically resubmit them. The Turn follows ordinary recovery. Current Core records delivery on accepted submission before it has this proof. (`apps/nanocore/src/runtime/worker-governance-turn-executor.ts:4477–4507`, `apps/nanocore/src/runtime/pending-requests.ts:1396–1410`) (`A-PRT-67`; enforced by: review)
+- The decision, answer, disposition or ending MUST be written as an Item on the delivering Turn, as its input, and records who decided and when. The Items of an outcome are written once; a later delivery attempt after a refusal references them and writes none. The disposition of every granted approval that governs a captured agent call other than a command-intent approval MUST be delivered, whether or not the call was executed. A command-intent grant is delivered as a decision, and its consumption and result belong to its effect owner. An outcome MUST NOT be back-filled onto the Turn that raised the request. (`A-PRT-68`; enforced by: review)
+- When the requester is a person or automation, not an agent, the delivering Turn MUST be Core-local: it records the Items and runs no agent. (`A-PRT-69`; enforced by: review)
+- When no requester can receive an outcome, because its Thread is archived or its requesting Agent is removed or loses its authority, Core MUST close the outcome out: its Items, if not yet written, are written on a completed Core-local Turn that runs no agent, never on the Turn that raised the request or on the Turn of another run, and the outcome is never delivered afterwards. Archive writes this before the archived status of the Thread, so that no Turn is admitted after archive. Archive MUST be refused while a granted call on the Thread is still executing, and while the Thread has a non-terminal Turn and something to close out. Deleting a Workspace deletes the requests of its Threads with their history and writes no Item. (`A-PRT-70`; enforced by: review)
 
-Core's durable pending-request record holds the request, its resolution or ending, any captured call it governs with its claim and disposition, and its delivery association, and it is the source of the Approval status; the owning specification defines that record and the predicates that command admission and canonical load check against its Items and receipts. A record that fails them is inspect-only, and neither load nor a command picks a winner or reconstructs authority from Items. Items remain the communication record of the request and its outcome. Reload never denies or ends a request because the Turn that raised it has ended, and never reopens a terminal Turn. Missing, stale, or contradictory commands fail before they create or terminalize a Turn, and an incomplete receipt returns `recovery_required`.
+### Pending Request Record
+
+- The durable pending-request record of Core holds the request, its resolution or ending, any captured call that it governs with its claim and disposition, and its delivery association, and it is the source of the approval status. The owning design defines that record and the predicates that command admission and canonical load check against its Items and receipts. If the record fails these checks, Core MUST allow inspection only. Neither a reader nor a command may choose a winner or rebuild authority from Items. Items stay the communication record of the request and its outcome. (`A-PRT-71`; enforced by: review)
+- Reload MUST NOT deny or end a request because the Turn that raised it has ended, and MUST NOT reopen a terminal Turn. A missing, stale or contradictory command MUST fail before it creates or terminalizes a Turn, and an incomplete receipt returns the recovery-required error. (`A-PRT-72`; enforced by: review)
 
 ## Approval Semantics
 
-An approval request is represented by an item-backed `ApprovalRequest` record and follows Pending Request Semantics.
+An approval request is an item-backed record and follows [Pending Request Semantics](#pending-request-semantics). The approval status values mean:
 
-Approval flow:
+- pending: awaiting a decision.
+- granted: approved by the responsible user or an eligible administrator, or granted by an accepted automatic policy.
+- denied: refused by the responsible user or an eligible administrator.
+- expired: ended without an approving decision; bounded Gate expiry is one cause.
+- withdrawn: withdrawn by the responsible user or an eligible administrator, or by the requesting agent once that path is enabled.
+- superseded: reserved, with no current producer.
 
-```text
-governed call -> approval Gate, gate-reference item, and Turn Waiting
-Gate decision -> the bound Turn transition commits with the decision
-continuation -> for a grant, the governed effect is re-evaluated and executed at most once
-```
-
-An approval request that governs a tool call binds the exact captured call: the tool, its full arguments, and the originating authorization context. The requester never re-issues the call to use a grant. After a grant, the owning gateway re-evaluates current authority, credentials, policy, and schema against the captured call, executes it at most once, and records one disposition: executed, denied and not executed, execution error, or outcome unknown. A grant is not by itself authority to execute, and a denial or ended request never executes.
-
-Approval decisions should be explicit and auditable. For a blocking Turn Gate, the lifecycle contract commits the decision and its bound Turn transition atomically; protocol does not infer a separate resume, cancellation, or failure from the public approval status alone.
-
-Approval status values should include:
-
-- `pending`: awaiting a decision
-- `granted`: approved by the responsible user or an eligible administrator, or granted by an accepted automatic policy, which is recorded as a policy grant and never as a human decision
-- `denied`: refused by the responsible user or an eligible administrator
-- `expired`: ended without an approving decision; bounded Gate expiry is one cause, and this value does not encode a human refusal
-- `withdrawn`: withdrawn by the responsible user or an eligible administrator, or by the requesting agent once that path is enabled
-- `superseded`: reserved, with no current producer
-
-Implementations MAY support only a subset of approval statuses, but clients should tolerate the full status family once advertised by protocol version or capability flag.
-
+- An approval request that governs a tool call MUST bind the exact captured call: the tool, its full arguments and the originating authorization context. The requester never issues the call again to use a grant. After a grant, the owning gateway MUST re-evaluate current authority, credentials, Policy and schema against the captured call, execute it at most once, and record one disposition. A grant alone is not authority to execute, and a denied or ended request MUST NOT execute. (`A-PRT-73`; enforced by: review)
+- A call that requires approval MUST NOT execute before that approval is granted. A call that Policy allows without approval is not a pending request. (`A-PRT-74`; enforced by: review)
+- A grant by an accepted automatic policy MUST be recorded as a policy grant, never as a human decision. The expired status MUST NOT encode a human refusal. (`A-PRT-75`; enforced by: review)
+- Approval decisions SHOULD be explicit and auditable. The protocol MUST NOT infer a separate resume, cancellation or failure from the public approval status alone. (`A-PRT-76`; enforced by: review)
+- An implementation MAY support only a subset of the approval statuses, but a client SHOULD tolerate the full status family once a protocol version or a capability flag advertises it. (`A-PRT-77`; enforced by: review)
 
 ## User Input Semantics
 
-Agent questions and elicitations are represented by `user-input-request` items followed by `user-input-response` items, and follow Pending Request Semantics.
+Agent questions and elicitations are user-input request Items followed by user-input response Items, and they follow [Pending Request Semantics](#pending-request-semantics).
 
-Question flow:
-
-```text
-agent question -> user-input Gate, gate-reference item, and Turn Waiting
-answer -> the bound Turn transition commits with the input
-continuation -> user-input-response item in the resumed work history
-```
-
-A `user-input-response` Item references its request by id. For a blocking Turn Gate it is committed with the transition that requeues the same Turn; other owning workflows may place it on a later Turn of the same Thread. A retained response that sits on the Turn of its own request remains valid.
-
-Clients MUST choose approval UI or user-input UI from the request kind and the referenced item type, never from a Turn status.
+- A user-input response Item MUST reference its request by ID. For a blocking Turn Gate, it is committed with the transition that returns the same Turn to the queue; other owning workflows MAY place it on a later Turn of the same Thread. A retained response on the Turn of its own request stays valid. (`A-PRT-78`; enforced by: review)
+- A client MUST choose approval UI or user-input UI from the request kind and the referenced Item type, never from a Turn status, and MUST NOT infer a distinct public pause status from a pending request. (`A-PRT-79`; enforced by: review)
 
 ## Artifact Semantics
 
-Artifacts are durable user-visible outputs associated with a Workspace and, when produced or communicated through work, an exact Thread, Turn, and Item lineage.
+An Artifact is a durable user-visible output associated with a Workspace and, when work produces or communicates it, with an exact Thread, Turn and Item lineage.
 
-An Artifact produced in a private Thread retains that Thread's audience on independent lookup, communication and byte delivery. Workspace placement does not make it shared. Policy governs explicit broader publication and current audience admission; source lineage and an opaque reference never grant access. Shared-resource mutations keep their own effect visibility independently of private discussion.
-
-Work-produced Artifact creation, every work-produced mutation, and every Thread communication MUST be represented by the exact Item-backed lineage defined by the owning specification. A governed Workspace-only import or registration MAY initially keep Thread and Turn null only when the Artifact carries the explicit immutable provenance defined by that specification; it MUST NOT masquerade as user or agent work output.
-
-Artifact records may be fetched independently through app or protocol APIs. Workspace identity and immutable origin remain authoritative before communication, while the first Thread introduction and every later work-produced mutation create exact Item-backed lineage without rewriting the Workspace-only origin.
+- An Artifact produced in a private Thread MUST keep the audience of that Thread for independent lookup, communication and byte delivery; Workspace placement does not make it shared. Policy governs explicit broader publication and current audience admission, and source lineage or an opaque reference never grants access. Shared-resource mutations keep their own effect visibility independently of private discussion. (`A-PRT-80`; enforced by: review)
+- Creation of a work-produced Artifact, every work-produced mutation and every Thread communication MUST have the exact item-backed lineage that the owning design defines. A governed Workspace-only import or registration MAY keep a null Thread and Turn at first only when the Artifact carries the explicit immutable provenance that the owning design defines, and it MUST NOT pose as user or agent work output. (`A-PRT-81`; enforced by: review)
+- Artifact records MAY be fetched independently through app or protocol APIs. Workspace identity and immutable origin stay authoritative before communication. The first Thread introduction and every later work-produced mutation create exact item-backed lineage without rewriting the Workspace-only origin. (`A-PRT-82`; enforced by: review)
+- Artifact bytes MAY travel or be stored through a separate Artifact plane, but the product-visible event MUST stay item-backed. (`A-PRT-83`; enforced by: review)
 
 ## Event Envelope
 
-All live protocol events should use an explicit envelope for their ownership scope.
+The protocol schema package holds the envelope fields, the closed set of event family names and the payload schema of each family.
 
-Conceptual Workspace-scoped envelope:
-
-```ts
-{
-  protocolVersion: string;
-  event: string;
-  sequence: number;
-  timestamp: string;
-  workspaceId: string;
-  threadId?: string;
-  turnId?: string;
-  requestId: string | null;
-  data: unknown;
-}
-```
-
-Server-owned Turn events carry `owner: { kind: 'server' }`, `threadId`, and `turnId`, and omit `workspaceId`. A Workspace stream MUST NOT admit Server-owned events.
-
-`protocolVersion` is the core protocol version used by the envelope.
-
-`event` is the event family name.
-
-`sequence` is monotonic within the stream scope and is assigned by Core.
-
-`timestamp` is an RFC3339/ISO timestamp string.
-
-`requestId` links the event to the command that caused it when such a command exists. Command-caused events MUST carry the initiating UUID request ID, while system, replay, migration, or no-clear-cause events MUST carry `null`.
-
-`data` validates against the event-specific schema.
-
-Raw heterogeneous events without an envelope are not part of the core protocol.
-
-## Event Families
-
-Core event families include:
-
-- `workspace.updated`
-- `thread.created`
-- `thread.updated`
-- `turn.started`
-- `turn.updated`
-- `turn.completed`
-- `item.created`
-- `item.delta`
-- `item.completed`
-- `approval.requested`
-- `approval.resolved`
-- `artifact.created`
-- `artifact.updated`
-- `error`
-
-Approval and artifact changes should also remain visible through item history when they affect the user-facing turn narrative.
+- Every live protocol event MUST use the explicit envelope of its ownership scope in every transport binding. Raw heterogeneous events without the envelope are not part of the core protocol and MUST NOT replace the envelope for live product events. (`A-PRT-84`; enforced by: review)
+- Strict protocol schemas stay the conformance source. A browser or SDK live-stream parser MAY use a forward-compatible envelope parser that accepts unknown event names or unknown payloads as bounded inspectable data, so that additive stream extensions do not crash the client. (`A-PRT-85`; enforced by: review)
+- Core MUST assign the envelope sequence, and the sequence MUST be monotonic within the stream scope. (`A-PRT-86`; enforced by: review)
+- An event that a command caused MUST carry the request ID of the initiating command. A system, replay or migration event, or an event with no clear causing command, MUST carry a null request ID. (`A-PRT-87`; enforced by: review)
+- An event of Server-owned work names its Server owner, Thread and Turn and carries no Workspace ID. A Workspace stream MUST NOT admit events of Server-owned work. (`A-PRT-88`; enforced by: review)
+- Approval and Artifact changes SHOULD also stay visible through Item history when they affect the user-facing narrative of the Turn. (`A-PRT-89`; enforced by: review)
 
 ## Ordering Guarantees
 
-Event streams must define ordering scope.
-
-Minimum turn-stream guarantees:
-
-- every envelope has a monotonic `sequence` value for that stream
-- events are emitted in causal order
-- clients may ignore duplicate or stale events by sequence
-- only the matching terminal Turn event defined by Stream Cursor And Replay is terminal proof for the turn stream
+- Every event stream MUST define its ordering scope. A Turn stream MUST give at least these guarantees: every envelope has a monotonic sequence value for that stream; events are emitted in causal order; a client MAY ignore a duplicate or stale event by its sequence; and only the matching terminal Turn event that [Stream Cursor And Replay](#stream-cursor-and-replay) defines is terminal proof for the Turn stream. (`A-PRT-90`; enforced by: review)
 
 ## Stream Cursor And Replay
 
-Reconnect, replay, missed-event recovery, and backpressure rules are core protocol semantics.
+Reconnect, replay, missed-event recovery and backpressure rules are core protocol semantics. This section owns the classification, cursor, delivery, termination and recovery semantics of a Turn stream; [Communication](communication.md) and client contracts own only their concrete bindings and MUST keep these semantics.
 
-For a turn stream, a non-initial `since=N` cursor means the client has processed every event through sequence `N`. Core MUST replay retained events with `sequence > N`. An initial `since=0` requests the current retained window and makes no claim that earlier events remain available.
-
-If the first retained sequence is `F`, a non-initial cursor expires when `N < F - 1`. Core MUST return `core.stream.cursor_expired` for that cursor. `since=F-1` remains valid; the initial `since=0` is exempt from this comparison.
-
-A turn-stream envelope is a completion event when either its event marker is `turn.completed` or its payload discriminator is `turn-completed`.
-
-That classification and its disposition MUST NOT create a protocol schema, protocol record, durable state, or independent creation, update, recovery, or termination lifecycle; the existing Turn lifecycle remains authoritative, and this rule classifies only validation, cursor, delivery, and stream-processing behavior.
-
-A completion event is the matching terminal Turn event only when both markers are present, its embedded `Turn` passes the applicable protocol schema with public status `completed`, `interrupted`, `cancelled`, or `failed`, and both the envelope and embedded `Turn` match the subscribed Workspace, Thread, and Turn exactly. A matching terminal Turn event is authoritative proof that the turn stream is complete.
-
-A completion event is a candidate completion event when it passes the forward-compatible outer-envelope schema and every applicable embedded-record schema but does not satisfy every condition of the matching terminal Turn event. A client MUST validate the outer envelope and every applicable embedded record before advancing the cursor or deciding delivery.
-
-After validation, the existing sequence rule remains unchanged: a client MAY ignore a stale or duplicate envelope whose sequence is at or below the current cursor. A valid candidate completion event above the cursor MUST advance the cursor, MUST be withheld from consumer delivery, MUST NOT count as terminal proof, and MUST allow processing to continue or reconnect from the latest cursor so a later matching terminal Turn event can be delivered.
-
-An invalid outer envelope or applicable embedded record MUST NOT advance the cursor, be delivered, or be treated as a semantically withheld event. The validation failure MUST terminate the current subscription's active stream attempt and all automatic reconnect or further transport processing for that subscription, and it MUST NOT terminalize the Turn.
-
-After such a validation failure, the failed subscription exposes no private cursor as recovery authority, performs no automatic recovery, and adds no public recovery shape. A later caller-created subscription supplies only a caller-owned `since` value or no `since`, and it may fail again until an authoritative read establishes usable state or a compatible client-server upgrade is installed.
-
-Observable conformance branches are:
-
-- A matching terminal Turn event above the cursor advances the cursor, is delivered once as terminal proof, and ends subscription processing.
-- A valid candidate completion event above the cursor advances the cursor, produces no consumer event or terminal proof, and permits a later matching terminal Turn event through continued processing or replay from that advanced cursor.
-- An invalid outer envelope or applicable embedded record leaves the cursor unchanged, produces a validation failure rather than a delivered or silently withheld event, stops automatic reconnect and further processing, and leaves Turn terminality to an authoritative record.
-- A validated stale or duplicate envelope remains ignorable under the existing sequence rule and does not alter terminal proof.
-
-When the client cursor is already at or beyond a retained matching terminal Turn event, a transport MAY project terminal replay without sending another event, but only as an explicit status-aware confirmation. An opaque connection close, transport error, or callback is never terminal proof by itself. Core Protocol owns the classification, cursor, delivery, termination, and recovery semantics above; `docs/core/communication.md` and client contracts own only their concrete projections and MUST preserve them.
+- For a Turn stream, a non-initial cursor N means that the client has processed every event through sequence N, and Core MUST replay the retained events with a sequence greater than N. The initial cursor 0 requests the current retained window and makes no claim that earlier events stay available. (`A-PRT-91`; enforced by: review)
+- When the first retained sequence is F, a non-initial cursor N expires when N is less than F − 1, and Core MUST return the cursor-expired error (`core.stream.cursor_expired`) for it. The cursor F − 1 stays valid, and the initial cursor 0 is exempt from this comparison. (`A-PRT-92`; enforced by: review)
+- A Turn-stream envelope is a completion event when its event name or its payload type marks Turn completion (`turn.completed`, `turn-completed`). This classification and its disposition MUST NOT create a protocol schema, a protocol record, durable state, or an independent creation, update, recovery or termination lifecycle; the existing Turn lifecycle stays authoritative, and the classification applies only to validation, cursor, delivery and stream processing. (`A-PRT-93`; enforced by: review)
+- A client MUST accept a completion event as the matching terminal Turn event only when both markers are present, its embedded Turn passes the applicable protocol schema with the public status `completed`, `interrupted`, `cancelled` or `failed`, and both the envelope and the embedded Turn match the subscribed Workspace, Thread and Turn exactly. A matching terminal Turn event is authoritative proof that the Turn stream is complete. (`A-PRT-94`; enforced by: review)
+- A completion event is a candidate completion event when it passes the forward-compatible outer-envelope schema and every applicable embedded-record schema but does not meet every condition of the matching terminal Turn event. A client MUST validate the outer envelope and every applicable embedded record before it advances the cursor or decides delivery. After validation, the client MAY ignore a stale or duplicate envelope whose sequence is at or below the current cursor. A valid candidate completion event above the cursor MUST advance the cursor, MUST be withheld from consumer delivery, MUST NOT count as terminal proof, and MUST let processing continue or reconnect from the latest cursor, so that a later matching terminal Turn event can be delivered. (`A-PRT-95`; enforced by: review)
+- An invalid outer envelope or applicable embedded record MUST NOT advance the cursor, MUST NOT be delivered, and MUST NOT be treated as a withheld event. The subscriber MUST report the validation failure, end the active stream attempt and stop all automatic reconnection and transport processing for that subscription. The failure MUST NOT end the Turn. (`A-PRT-96`; enforced by: review)
+- After such a validation failure, the subscription MUST NOT expose a private cursor as recovery authority, attempt automatic recovery or add a public recovery format. A later subscription that the caller creates supplies only a cursor that the caller owns, or no cursor, and it may fail again until an authoritative read establishes a usable state or a compatible client and server upgrade is installed. (`A-PRT-97`; enforced by: review)
+- For a matching terminal Turn event above the cursor, the subscriber MUST advance the cursor, deliver terminal proof once and end processing. (`A-PRT-98`; enforced by: review)
+- When the client cursor is already at or beyond a retained matching terminal Turn event, a transport MAY project terminal replay without sending another event, but only as an explicit status-aware confirmation. An opaque connection close, a transport error or a callback is never terminal proof by itself. (`A-PRT-99`; enforced by: review)
 
 ## Commands
 
-Core commands are semantic operations, not transport-specific endpoints.
+Core commands are semantic operations, not transport-specific endpoints. [Mediation](mediation.md) owns operation definition and invocation. The operation catalog in the API schema package holds the supported commands and their input and output schemas, and HTTP endpoints, app-specific commands and SDK method names are projections of them; [Communication](communication.md) keeps transport semantics.
 
-Required command families include:
-
-- discover server capabilities
-- create or update workspace
-- list or read workspace resources
-- create, list, read, update, or archive threads
-- start a turn
-- submit input through an active-work delivery command defined by an accepted owning specification
-- interrupt or cancel a turn
-- respond to an approval request
-- answer a pending user-input request
-- withdraw a pending request
-- list or read artifacts
-- invoke an Artifact mutation command only where an accepted owning specification defines it
-- list or read item history
-
-Concrete HTTP endpoints, app-specific commands, and SDK method names belong to their accepted owning specifications and executable projections in shared schemas, route registrations, and generated clients. `docs/core/communication.md` retains transport semantics.
+- The protocol MUST include an active-work input delivery command and an Artifact mutation command only where an accepted owner defines them. (`A-PRT-100`; enforced by: review)
 
 ## Command Idempotency
 
-Mutating commands and asynchronous commands MUST carry a caller-provided `requestId`.
+- Mutating commands and asynchronous commands MUST carry a request ID that the caller provides. (`A-PRT-101`; enforced by: review)
+- Core MUST deduplicate commands by request ID within a documented deduplication scope and retention window. The deduplication key MUST include the command name, the request ID and the smallest stable non-secret resource scope that identifies where the command applies. The scope SHOULD include the Workspace ID when the command is bound to a Workspace, and SHOULD also include the Thread ID and the Turn ID for a Turn-scoped command when they are present. For Workspace creation, where no Workspace ID exists before the command is accepted, Core MAY use a server-local global scope. (`A-PRT-102`; enforced by: review)
+- When the same command, scope and request ID come again with different semantic input, Core MUST reject the request with the idempotency conflict error (`idempotency_key_conflict`). (`A-PRT-103`; enforced by: review)
+- A repeat of the same command with the same request ID, from an HTTP retry, a stream reconnect, a bridge retry, an agent retry or a client retry, MUST NOT create duplicate Turns, Items, approvals, Artifacts, knowledge records or Worker launches. A transport-specific retry is allowed only when the semantic result of the command stays idempotent. (`A-PRT-104`; enforced by: review)
+- A completed command receipt is the default replay authority. Replay projects the current state from the authoritative result owners instead of rebuilding an earlier response byte for byte, and callers may query those owners again. When a duplicate command arrives while an explicit accepted in-progress owner exists, Core MAY return the current status of that owner instead of creating duplicate Turns, approvals, Artifacts or Items; an in-progress owner does not authorize Core to infer a completed receipt. (`A-PRT-105`; enforced by: review)
+- When effects that a request owns exist without a completed receipt, Core MUST return the recovery-required error (`recovery_required`) and MUST NOT repeat an effect, infer a winner, synthesize a receipt, or add a settlement, repair or recovery workflow. An accepted owning contract MAY permit the identical request to resume only an explicit in-progress operation for which the complete immutable proof that the request owns, as that contract defines it, is present. Missing, partial or contradictory proof returns the recovery-required error. A bounded resume does not extend receipt metadata and sets no precedent for another command. (`A-PRT-106`; enforced by: review)
+- The idempotency ledger MUST store only the non-secret metadata needed to bind the immutable command identity and semantic input to the authoritative result owners. It MUST NOT store business content or a snapshot of the response body, drive a business transition, replace an owning record, or become a command lifecycle. (`A-PRT-107`; enforced by: review)
+- The baseline metadata of a completed receipt is a closed set: the command name, the request ID of the caller, the smallest stable non-secret scope identifiers, the canonical semantic-input hash, the kind and ID of the response resource, the creation time and the expiry time. It MUST NOT contain an arbitrary result, a request body or an HTTP response snapshot. An accepted command-specific owner MAY define only a closed, non-authoritative replay-metadata exception that sets no precedent for another command. (`A-PRT-108`; enforced by: review)
+- An ordinary client retry receipt MUST expire exactly seven days after creation by default. Only an accepted bounded exception may keep it valid while a specific operation remains in progress. When that operation ends, ordinary expiry and pruning resume. Outside that exception Core MUST treat the receipt as absent at or after expiry and MAY prune it. Expiry or the end of an exception MUST NOT justify inferring success or reconstructing a response. If effects exist without a valid completed receipt, recovery is required. Permanent storage and channel receipts follow their own retention rules. (`A-PRT-109`; enforced by: review)
 
-Required `requestId` command families include:
+### Turn Start Acknowledgement
 
-- create or update workspace
-- create, update, or archive thread
-- start turn
-- submit input through an accepted active-work delivery command
-- interrupt or cancel turn
-- respond to approval request
-- answer a pending user-input request
-- withdraw a pending request
-- create, update, or delete knowledge
-- invoke an Artifact mutation command only where an accepted owning specification defines it
+- The start-turn command MUST acknowledge acceptance once its exact request-bound pending Turn, its idempotent scheduler admission, its accepted immutable input and its entry-owned context facts are durable. The request scope and the canonical semantic-input hash bind that original Turn. Core MUST publish the ordinary receipt that points to the Turn before it responds and before the Turn becomes eligible for dispatch. Acknowledgement of queued work requires no execution attempt and no assigned Sandbox participant. (`A-PRT-110`; enforced by: review)
+- A pending worker Turn projects as queued with no completion, and a running or settled Turn projects its truthful current state. A second independent Thread may queue, but a Thread still has at most one non-terminal Turn. Admission proves neither backend startup nor terminal success, and a later preparation failure belongs to the same Turn. Execution and closeout MUST proceed independently of response delivery and connection loss and keep their database and process-local ownership until they finish. Existing Turn, Thread, dashboard, attention and exact replay reads expose progress; the protocol adds no polling operation, response snapshot or new product lifecycle for it. (`A-PRT-111`; enforced by: review)
+- Exact replay of the start-turn receipt for a live Turn MUST validate the same request, Turn and scheduler lineage and promptly project that owner, without waiting for completion and without launching another worker. An initiating input Item, when present, MUST agree with the admitted input; admission may come before that Item and requires no terminal stop reason. Missing or contradictory authority returns the recovery-required error without replacement effects. Terminal closeout, attempt closure, cleanup, recovery and their fail-closed predicates stay required, and an early receipt cannot prove an unfinished closeout complete. (`A-PRT-112`; enforced by: review)
 
-Core MUST deduplicate commands by request ID within a documented deduplication scope and retention window.
+### Worker Environment Preparation
 
-The deduplication key MUST include the command name, `requestId`, and the smallest stable non-secret resource scope that identifies where the command applies.
+The direct Worker environment preparation command accepts an authored environment candidate for preparation in a private administration Turn.
 
-The scope SHOULD include `workspaceId` when the command is workspace-bound.
-
-For turn-scoped commands, Core SHOULD also include `threadId` and `turnId` in the deduplication key when they are present.
-
-For workspace creation, where no workspace ID exists before the command is accepted, Core MAY use a server-local global scope.
-
-A completed command receipt is the default replay authority. Replay projects current state from the authoritative result owners rather than reconstructing an earlier response byte for byte, and callers may re-query those owners.
-
-If a duplicate command is received while an explicit accepted in-progress owner exists, Core MAY return that owner's current status rather than creating duplicate turns, approvals, artifacts, or items. An in-progress owner does not authorize Core to infer a completed receipt.
-
-If request-owned effects exist without a completed receipt, Core MUST return `recovery_required` without repeating an effect, inferring a winner, synthesizing a receipt, or adding a settlement, repair, or recovery workflow. An accepted owning contract MAY permit the identical request to resume only an explicit in-progress operation whose complete immutable request-owned proof that contract defines is present. Missing, partial, or contradictory proof returns `recovery_required`. A bounded resume does not extend receipt metadata or establish precedent for another command.
-
-Core `turn.start` returns HTTP 202 once its exact request-bound pending Turn, idempotent scheduler admission, accepted immutable input, and entry-owned context facts are durable. The request scope and canonical semantic-input hash bind that original Turn. Core publishes its ordinary Turn-pointer receipt before responding and before dispatch eligibility. An execution attempt or assigned Sandbox participant is not required to acknowledge queued work. A pending worker Turn projects queued, with no completion; a running or settled Turn projects its truthful current state. A second independent Thread may queue, but a Thread still has at most one nonterminal Turn. Admission proves neither backend startup nor terminal success. Later preparation failure belongs to that same Turn. Execution and closeout proceed independently of response delivery or connection loss, retaining database and process-local ownership until they finish. Existing Turn, Thread, dashboard, attention, and exact replay reads expose progress; no polling operation, response snapshot, or new product lifecycle is added. The queue and private attempt replace lease-based execution coordination.
-
-Exact `turn.start` receipt replay of a live Turn validates the same request, Turn, and scheduler lineage and promptly projects that owner without waiting for completion or launching another worker. An initiating input Item, when present, must agree with the admitted input; admission may precede that Item and requires no terminal StopReason. Missing or contradictory authority returns `recovery_required` without replacement effects. Terminal closeout, attempt closure, cleanup, recovery, and their existing fail-closed predicates remain required; an early receipt cannot prove an unfinished closeout complete.
-
-Public `worker-environment.prepare` returns HTTP 202 with `{workspaceId,turnId}` after authorized admission of one private administration Turn, the immutable authored candidate and its scoped Artifact receipt. Receipt publication precedes both image admission and acknowledgement. The same normalized input under the original actor, Workspace, Thread and request ID returns the same handle. The client supplies the original administration Thread ID to `turn.read`. After current private access and administrator checks, its App-only `preparation` projection reports `pending`, `resolved` with the exact candidate result, `failed`, or `recovery-required` with the authored candidate reference. Acceptance is not activation. The caller's own administration Turn remains caller-owned.
-
-For this command only, the original receipt, authorized Turn, exact authored candidate and normalized input hash identify the accepted work. Workspace receipt publication commits first. The desired image object ID is the hexadecimal command input hash of `{command:'worker_environment.prepare',workspaceId,requestId}`. On boot and on authorized observation, Core rechecks the receipt and current authority. It admits a missing want under that ID. The same spec is a no-op; a different spec conflicts. A present object supplies its own status and settlement. No Workspace Item proves delivery or authorizes a repeat effect. A lost acknowledgement is not a refusal. A committed resolved candidate needs only closeout. Separate recovery from another Turn requires a terminal source Turn, the exact authored reference and a different request ID; confirmation and activation remain separate.
-
-The idempotency ledger MUST store only non-secret metadata needed to bind the immutable command identity and semantic input to authoritative result owners. It MUST NOT store business content or a response-body snapshot, drive a business transition, replace an owning record, or become a command lifecycle.
-
-Baseline completed-receipt metadata is a closed set: command name, caller `requestId`, the smallest stable non-secret scope identifiers, canonical semantic-input hash, response resource kind and id, `createdAt`, and `expiresAt`. It MUST NOT contain an arbitrary result, request body, or HTTP response snapshot. An accepted command-specific owner MAY define only a closed non-authoritative replay-metadata exception that creates no precedent for another command.
-
-`worker_environment.prepare` is an accepted closed metadata exception only for direct preparation. Its Workspace receipt points to the original authored Artifact. Its sole extension, `credentialRef`, holds the non-secret original scheduler Token or Session reference, or explicit null for local mode. It is a lookup key, not authority. Recheck the original credential and current administrator authority before effects and publication. This exception creates no precedent for any other command and does not apply to the in-process tool or result-only recovery.
-
-Completed receipts provide replay authority within a bounded client retry window. Under the current default, `expiresAt` MUST be exactly seven days after `createdAt`. An accepted bounded exception MAY instead tie retention to an exact explicit in-progress owner. While that exact owner exists, the retained receipt remains valid replay authority. When no such exception is active, a receipt is replay authority only before expiry; at `referenceTime >= expiresAt`, it MUST be treated as absent and MAY be pruned. Ordinary expiry absence and pruning resume after the in-progress owner terminates. Expiry, or the end of the bounded exception, MUST NOT authorize inferred success or response reconstruction: existing request-owned effects without a valid completed receipt follow `recovery_required`.
-
-`worker_environment.prepare` is an accepted bounded retention exception only while the exact original direct publication Turn named by the authored Artifact commit remains nonterminal. It retains the original seven-day expiry timestamp, not a renewable lease. Another Turn cannot extend it. This exception creates no precedent for another command.
-
-If the same command, scope, and `requestId` are reused with different semantic input, Core MUST reject the request with `idempotency_key_conflict`.
+- The command MUST acknowledge acceptance with the Workspace ID and Turn ID after authorized admission of one private administration Turn, the immutable authored candidate and its scoped Artifact receipt. Publication of the receipt MUST come before both image admission and the acknowledgement. The same normalized input under the original actor, Workspace, Thread and request ID returns the same handle. Acceptance is not activation, and the administration Turn of the caller stays owned by the caller. (`A-PRT-113`; enforced by: review)
+- The client MUST read progress from the Turn in the original administration Thread. After current private access and administrator checks, its app-only preparation projection reports pending, resolved with the exact candidate result, failed, or recovery required with the authored candidate reference. (`A-PRT-114`; enforced by: review)
+- The original receipt, authorized Turn, exact authored candidate and normalized input hash identify the accepted preparation. The Workspace commits the receipt first. Boot, authorized observation and retry MUST locate the same desired image. Its object ID is the hexadecimal command input hash of `{command:'worker_environment.prepare',workspaceId,requestId}` without the `sha256:` prefix. At boot and on authorized observation Core MUST recheck the receipt and current authority. If the image is missing, Core MUST admit it under that ID. If the specifications match, Core leaves the image unchanged. A different specification conflicts. A present object supplies its own status and settlement. A Workspace Item cannot prove delivery or authorize a repeated effect. A lost acknowledgement does not prove refusal. A committed resolved candidate needs only closeout. Recovery from another Turn requires a terminal source Turn, the exact authored reference and a different request ID. Confirmation and activation remain separate. (`A-PRT-115`; enforced by: review)
+- Only direct Worker environment preparation may use the `credentialRef` receipt extension. Its Workspace receipt points to the original authored Artifact. Its sole extension holds the non-secret reference to the original scheduler Token or AuthSession, or explicit null for local mode. This reference serves only as a lookup key. Core MUST recheck the original credential and current administrator authority before effects and publication. Neither the in-process tool nor result-only recovery may use this exception. (`A-PRT-116`; enforced by: review)
+- This command has a bounded retention exception only while the exact original direct publication Turn, which the commit of the authored Artifact names, stays non-terminal. The receipt MUST keep its original seven-day expiry time. It cannot be renewed or extended by another Turn. This exception sets no precedent for another command. (`A-PRT-117`; enforced by: review)
 
 ## Capability Discovery
 
-Clients should discover server capabilities before enabling interactive features.
+Capability discovery is a protocol concern; its exact endpoint is a transport binding. The discovery response carries the protocol version, the capability flags, the supported event families, and optionally the supported Item types and delta kinds; the protocol schema package holds its shape. The currently defined capability flags are `core.approvals`, `core.artifacts`, `core.interrupt`, `core.knowledge.edit`, `core.questions` and `core.stream.replay`.
 
-Capability metadata may include:
-
-- `protocolVersion`
-- capability flags
-- supported event families
-- approval support
-- interrupt support
-- artifact support
-- workspace resource support
-- knowledge editing support
-- question or elicitation support
-- product-safe runtime availability support
-
-Capability discovery is a protocol concern; the exact endpoint is a transport binding.
-
-Capability flags SHOULD be stable strings grouped by namespace.
-
-Examples:
-
-- `core.approvals`
-- `core.artifacts`
-- `core.interrupt`
-- `core.knowledge.edit`
-- `core.questions`
-- `core.runtime.availability`
-- `core.stream.replay`
-- `core.item_delta.snapshot_updated`
-- `core.item_delta.request_started`
-- `core.item_delta.interaction_delta`
-- `capability.gateway`
-- `vault.references`
-
-The `core.item_delta.*`, `capability.gateway`, and `vault.references` entries are forward-looking namespace examples. Concrete implementations should advertise only the stable capability flags they actually support.
-
-Unknown capability flags MUST be ignored by clients that do not understand them.
-
-Conceptual discovery response:
-
-```ts
-{
-  protocolVersion: string;
-  capabilities: string[];
-  eventFamilies: string[];
-  itemTypes?: string[];
-  itemDeltaKinds?: string[];
-}
-```
+- A client SHOULD discover server capabilities before it enables interactive features. (`A-PRT-118`; enforced by: review)
+- Capability flags SHOULD be stable strings grouped by namespace. An implementation SHOULD advertise only the stable capability flags that it actually supports. A client MUST ignore a capability flag that it does not understand. (`A-PRT-119`; enforced by: review)
 
 ## Error Shape
 
-Errors must be first-class protocol records.
+Errors are first-class protocol records; the protocol schema package holds their fields. Namespaced error codes use reserved namespaces: `core.workspace.*`, `core.thread.*`, `core.turn.*`, `core.item.*`, `core.stream.*`, `core.permission.*`, `core.protocol.*`, `agent.session.*`, `capability.gateway.*`, `vault.*` and `storage.*`.
 
-Conceptual shape:
+- Error codes MUST be stable machine-readable strings. A Core command code MAY be a flat string, such as `recovery_required` or `idempotency_key_conflict`. A client MUST branch on the code, not on the message, and error messages SHOULD be readable. (`A-PRT-120`; enforced by: review)
+- Commands, streaming transports, agent control streams and bridge calls SHOULD normalize user-visible failures into the protocol error shape. A stream error does not terminate a Turn by itself; the Turn is terminal only when a terminal Turn event or an authoritative read says so. (`A-PRT-121`; enforced by: review)
+- Protocol errors MUST NOT contain secret values, raw credentials, provider-native sensitive payloads or Sandbox internals. (`A-PRT-122`; enforced by: review)
 
-```ts
-{
-  protocolVersion: string;
-  code: string;
-  message: string;
-  path?: string[];
-  details?: unknown;
-  requestId?: string;
-}
-```
+## Protocol Version
 
-Error codes MUST be stable machine-readable strings. Core command codes MAY be flat strings, including `recovery_required` and `idempotency_key_conflict`.
+The protocol version is a semantic version of the OpenKit core protocol, not an application release version.
 
-Reserved namespaces for namespaced codes include:
-
-- `core.workspace.*`
-- `core.thread.*`
-- `core.turn.*`
-- `core.item.*`
-- `core.stream.*`
-- `core.permission.*`
-- `core.protocol.*`
-- `agent.session.*`
-- `capability.gateway.*`
-- `vault.*`
-- `storage.*`
-
-Examples:
-
-- `core.turn.not_found`
-- `core.permission.denied`
-- `core.protocol.version_unsupported`
-- `agent.session.unavailable`
-- `capability.gateway.upstream_error`
-
-Error messages should be readable.
-
-Clients MUST branch on `code`, not on `message`.
-
-Secret values and provider-native sensitive payloads must not appear in protocol errors.
-
-## Invariants
-
-- Protocol messages that cross process, transport, storage replay, or package boundaries MUST carry `protocolVersion`.
-- Core-issued durable protocol IDs MUST conform to their owning schema and remain opaque to consumers.
-- Clients MUST NOT infer routing, storage paths, timestamps, ownership, or provider identity from ID shape.
-- Raw heterogeneous live events without the core event envelope MUST NOT be part of the core protocol.
-- Mutating and asynchronous commands MUST carry a caller-provided `requestId`.
-- Command replay MUST use the central receipt-and-current-owner policy; without a completed receipt, Core MUST NOT repeat completed effects or infer or synthesize success, and only an explicit accepted in-progress owner may resume its exact request. Every other incomplete or contradictory state MUST fail as `recovery_required`.
-- A Thread MUST NOT have more than one non-terminal Turn.
-- A pending request MUST NOT end because the Turn that raised it or its harness process ended. When a step requests a blocking Gate, Core Workspace Runtime moves that Turn to `Waiting` under the lifecycle contract, and an outcome not settled by that transition is delivered by a later Turn on the same Thread or closed out on a Core-local Turn when no requester can receive it.
-- A call that requires approval MUST NOT execute before that approval is granted, and a granted call MUST execute at most once, after current re-evaluation. A call that policy allows without approval is not a pending request.
-- A Turn MUST terminate only as durable `Completed`, `Failed`, or `Cancelled`, projected publicly as `completed`, `failed`, `cancelled`, or `interrupted` according to its `cancel_reason`, and a terminal Turn MUST NOT be reopened; the admitted writes against it are completion of an already-decided publication and a named field-limited refresh of a display projection that changes no decided content, both judged by identity and content and never by elapsed time.
-- Interruption MUST preserve finalized Items and finalize server-accumulated in-flight content as truncated without claiming unsupported media delivery.
-- Protocol errors MUST use stable machine-readable codes and MUST NOT leak secret values or provider-native sensitive payloads.
-
-## Schema Source Of Truth
-
-The active protocol schema package MUST hold the machine-readable protocol source of truth.
-
-Schema authoring rules:
-
-- use discriminated unions for major union types
-- use stable discriminator fields such as `type`, `kind`, `status`, or `event`
-- keep durable records, mutation requests, mutation responses, and event payloads as separate named schemas
-- use string timestamps on the wire
+- Capability discovery responses, command request envelopes, command response envelopes, event envelopes, error records and conformance fixtures MUST carry the protocol version. (`A-PRT-123`; enforced by: review)
+- A reader MUST reject an unsupported version and a missing required version field. A reader SHOULD keep unknown optional fields for the same major version only when the target schema explicitly supports forward-compatible parsing. (`A-PRT-124`; enforced by: review)
+- A patch version MUST NOT change schema semantics. A minor version MAY make a breaking schema change when an accepted decision records it; this openness is permanent and not limited to the time before the first release. A breaking change to a record family that OpenKit persists also keeps its retained records usable under [Retained Data Continuity](contract-evolution.md#retained-data-continuity). (`A-PRT-125`; enforced by: review)
 
 ## Compatibility
 
-First-party protocol producers and consumers ship together in each OpenKit release, so protocol evolution optimizes for a strict current contract instead of retaining old wire shapes. Retained protocol records are data: a breaking change carries them forward under Retained Data Continuity in `docs/core/contract-evolution.md` rather than through a legacy reader.
+First-party protocol producers and consumers ship together in each release, so the protocol keeps a strict current contract instead of old wire shapes. Retained protocol records are data: a breaking change carries them forward under Retained Data Continuity, not through a legacy reader. [Contract Evolution](contract-evolution.md#change-rules) owns the general change rules and [extension namespaces](contract-evolution.md#extension-namespaces); this section adds the protocol rules.
 
-Current protocol validators MUST reject removed wire shapes rather than silently accepting them. Concrete retired shapes belong in their owning specifications, change records, and conformance fixtures.
-
-Protocol changes that alter public records, events, commands, generated schemas, conformance fixtures, or client-facing semantics require an accepted spec and a protocol version bump.
-
-Provider-native and adapter-native fields must live under explicit extension namespaces.
-
-Unknown additive extension sections outside the closed core MUST be ignored by readers that do not understand them, without requiring a prior optional-namespace declaration. Required-extension rejection, unknown-core-value rejection, and preservation of ignored content follow `docs/core/contract-evolution.md`.
-
-Agent setup extension namespaces are runtime-config evolution concerns. They should be documented in agent setup specs unless a future core protocol revision promotes a stable protocol concept.
-
-## Evolution Rules
-
-| Change | Compatibility rule |
-| --- | --- |
-| Add optional field | Requires schema, fixture, and docs updates. |
-| Add required field | Breaking; requires an accepted spec and version bump. |
-| Add event family | Compatible only when advertised by capability discovery. |
-| Add command family | Compatible only when advertised by capability discovery. |
-| Add closed enum value | Breaking unless an accepted spec defines a current-client handling path. |
-| Rename field | Breaking change. |
-| Change field meaning | Breaking change. |
-| Change ID shape | Breaking change. |
-| Change timestamp semantics | Breaking change. |
-| Change event ordering | Breaking change. |
-| Add extension namespace | Allowed when optional and ignorable, or when an accepted spec makes it required. |
+- A protocol change that alters public records, events, commands, generated schemas, conformance fixtures or client-facing semantics MUST have an accepted decision and a protocol version bump. Current protocol validators MUST reject removed wire shapes and MUST NOT silently accept them. (`A-PRT-126`; enforced by: review)
+- A new event family or command family is compatible only when capability discovery advertises it. A new closed enum value is breaking unless an accepted decision defines how current clients handle it. A new required field, and any change to a field name, a field meaning, the ID shape, timestamp semantics or event ordering, is breaking. A new optional field MUST include schema, fixture and documentation updates. (`A-PRT-127`; enforced by: review)
+- A reader MUST ignore an unknown additive extension section outside the closed core without a prior declaration of an optional namespace. A new extension namespace is allowed when it is optional and ignorable, or when an accepted decision makes it required. (`A-PRT-128`; enforced by: review)
 
 ## Turn Reasoning Effort
 
-`turn.start` and `conversation.submit` MAY carry optional `reasoningEffort` from the ordered canonical reasoning-effort enum. It is an inference preference, not a permission, capability grant, model selector, or Provider identity. Admission MUST validate a supplied core value before effects and record the admitted effort on the existing canonical Turn; an omitted submission uses the composed Agent default when one exists. When neither supplies an explicit value, the Turn field remains absent rather than inventing a Provider level. Absence records no choice and does not promise that inference resets a native conversation or uses a Provider default.
+Reasoning effort is an inference preference from the ordered reasoning-effort vocabulary that the protocol schema package holds. It is not a permission, a capability grant, a model selector or a Provider identity.
 
-The canonical Turn is the unique durable authority for its admitted effort. The value is fixed at admission; later model metadata, Agent defaults, runtime per-request choices, or Provider fitting MUST NOT rewrite it. Termination preserves it with the Turn, and deletion follows the Turn's existing history lifecycle. Projection into an execution package is immutable evidence, not a second authority or effort record. Retained Turns without effort remain valid with no recorded value, without migration or a compatibility reader. Retained authored Agent files without effort remain valid, and omission during a new Turn admission follows the admission precedence above; replay and recovery do not recompute defaults for an existing Turn.
+- The start-turn and conversation-submit commands MAY carry an optional reasoning effort. Admission MUST validate a supplied value against the closed vocabulary before effects and MUST record the admitted effort on the canonical Turn. When the submission omits it, admission uses the default of the composed Agent when one exists. When neither supplies a value, the Turn field MUST stay absent instead of inventing a Provider level; absence records no choice and does not promise that inference resets a native conversation or uses a Provider default. (`A-PRT-129`; enforced by: review)
+- The canonical Turn is the only durable authority for its admitted effort. The value is fixed at admission, and later model metadata, Agent defaults, runtime per-request choices or Provider fitting MUST NOT rewrite it. Termination keeps it with the Turn, and deletion follows the existing history lifecycle of the Turn. Projection into an execution package is immutable evidence, not a second authority. A retained Turn without effort stays valid with no recorded value, without migration or a compatibility reader. A retained authored Agent file without effort stays valid, and its omission during a new Turn admission follows the precedence above. (`A-PRT-130`; enforced by: review)
+- Effort is part of the canonical command input identity: an identical replay keeps the admitted Turn and its effort without another Provider effect, and a changed effort under the same command identity MUST fail with the idempotency conflict error. Replay, recovery and restart MUST use the recorded Turn and MUST NOT recompute its effort from changed defaults. A newly admitted retry MAY resolve current defaults but never changes the earlier Turn. Missing, stale, conflicting or unavailable model or authority dependencies follow the existing admission and recovery semantics; no effort value repairs them, and dependency failure adds no effort-specific retry, repair or recovery lifecycle. (`A-PRT-131`; enforced by: review)
 
-Effort participates in canonical command input identity: identical replay preserves the admitted Turn and its effort without another Provider effect, while changed effort under the same command identity MUST fail as `idempotency_key_conflict`. Missing, stale, conflicting, or unavailable model/authority dependencies follow existing admission and recovery semantics; no effort value repairs them. Restart uses the recorded Turn for replay and recovery rather than recomputing its choice from changed defaults. A newly admitted retry may resolve current defaults but never mutates the earlier Turn. Dependency failure adds no effort-specific retry, repair, or recovery lifecycle.
+## Invariants
 
-Acceptance requires submission precedence and composed Agent-default fallthrough at new Turn admission, an absent recorded value when neither submission nor composed Agent default supplies effort, without inferring the effort of later native requests, refusal of unknown core values before effects, immutable admitted effort across metadata/default changes and restart, changed-effort replay conflict, and continued usability of retained Turns without the field.
-
-## Related Docs
-
-- `docs/core/core-concepts.md`
-- `docs/core/communication.md`
-- `docs/core/storage.md`
-- `docs/core/identity.md`
-- `docs/core/mediation.md`
-- `docs/core/evidence.md`
-- `docs/core/contract-evolution.md`
-- `docs/app-api.md`
+- A protocol message that crosses a process, transport, storage replay or package boundary MUST carry its protocol version. (`A-PRT-132`; enforced by: review)
+- Every transport binding MUST preserve the stable command semantics, event ordering, IDs, lifecycle states, error shape and redaction requirements of the protocol. (`A-PRT-133`; enforced by: review)

@@ -3,335 +3,177 @@ status: Accepted
 ---
 # Sandbox Model
 
-This document defines OpenKit sandbox semantics.
+This document owns execution isolation, Sandbox scope, the long-running Sandbox and its incarnation, draining, sleep and wake, runtime-environment constraints, Workspace input rules, snapshot and persistence boundaries, resource boundaries, Sandbox summaries, and backend containment.
 
-This document owns execution isolation, sandbox scope, the long-running Sandbox and its incarnation, draining, sleep and wake, environment constraints, workspace input rules, snapshot and persistence boundaries, resource limits, sandbox summaries, and backend containment projections.
+A Sandbox is a selectable retained Worker environment associated with its retained storage. It can host several Workers over time, sleep while idle, and wake on demand. A Sandbox incarnation is one replaceable physical realization of that environment, with its own Core-issued identity. Unless a rule says otherwise, containment, co-residency, cleanup and isolation concern the incarnation rather than the retained environment.
 
-This document does not own permission policy, technical capability declarations, runtime scheduling, agent supply declarations, vault secret storage, storage layout, deployment topology, or backend-native sandbox payloads.
+Sandbox constrains where work runs and what execution can reach. [Policy](policy.md) decides authority, [Runtime](runtime-model.md) owns scheduling and Sandbox participants, [Agent Supply](agent-supply.md) owns declared environment requirements, [Vault](vault.md) owns secret material, [Storage](storage.md) owns retained bytes, [Mediation](mediation.md) owns governed external operations, and [Fault Tolerance](fault-tolerance.md) owns effect uncertainty and recovery responsibility.
 
-The user-selectable Sandbox is the retained Worker environment identified by its Core storage association. It is long-running: several Workers work in it over a long time, it sleeps when it is idle, and it wakes on demand. Its physical Sandbox runtime instance is a Sandbox incarnation: a replaceable containment realization with its own Core-issued identity. Sandbox runtime semantics decide where work runs and what execution can reach. Selection constrains placement and grants no authority; equal static compatibility never substitutes a different selected association.
-
-Containment, co-residency, cleanup and isolation clauses below concern the physical Sandbox runtime instance unless they explicitly concern the selectable retained resource.
-
-Sandbox is separate from permission and capability.
-
-Unless a rule explicitly names conversation-context or Workspace-write isolation, a containment rule in this document concerns security and adjudication isolation between the execution environment and the host or another Sandbox. It never implies that co-resident Sandbox participants have security and adjudication isolation from each other.
+This document does not own those neighboring concerns, deployment topology, exact record fields, backend-native payloads, or backend-specific lifecycle mechanisms.
 
 ## Principles
 
-- Sandbox constrains what execution can actually reach; permission decides whether an action is allowed.
-- Product semantics must be owned by OpenKit records, not backend-native sandbox IDs, YAML, provider payloads, or supervisor logs.
-- Workspace inputs should be portable and workspace-relative where applicable.
-- Reusable Sandboxes SHOULD use launch-private static and Turn-dynamic slots; this supplies Workspace-write isolation only and is not a security boundary.
-- Secret values, temporary credentials, and ephemeral mounts must stay out of any future durable snapshot state.
-- Stronger backends may provide security and adjudication isolation beyond a shared Sandbox, but only when their OS-user, namespace, mount, process, credential, and traversal proofs support that named level; backend feature differences must be summarized as capabilities or clear launch failures rather than leaking raw backend state.
-- Runtime capacity must not be released until the owning backend teardown boundary has fenced every previously accepted effect; a resource-level delete or point-in-time empty probe is insufficient when the backend cannot prove that an older create has terminated.
-- An accepted Sandbox create or delete whose completion is not proved inside its original deadline MUST make the owning execution-substrate epoch draining and MUST then invalidate that epoch. The runtime MUST fence that epoch's capacity until the complete prior effect domain is terminated and a fresh epoch is proved ready and free of prior mutable execution state. With no other live Sandbox in the epoch, the invalidation is immediate.
-- A work slot is not a containment. An unproved stop inside a Sandbox is contained only by the Sandbox incarnation, which is the smallest unit whose absence an outside owner can prove.
-- A wake restores bytes on disk only. Processes, memory and live authority are never restored.
-- A worker has full permission inside its Sandbox, with storage and network restrictions at its boundary. Catalog and built-in MCP integrations, integrations using Gateway-held credentials, and external operations whose policy requires Gateway-mediated approval or audit use the MCP Gateway. An administrator-declared credential-free, non-LLM public endpoint, including a public MCP endpoint, may instead use an exact Sandbox network grant. The admitted public route does not grant managed capability authority. This is admission-time classification, not request-content inspection. Separately accepted credentialed non-LLM REST grants remain governed by their existing network and credential owners. Worker runtimes launch with full access and full permission inside the Sandbox so native permission prompts do not arise; a residual native permission prompt is answered allow once by default; neither disabling prompts nor answering one grants anything beyond what the Sandbox and the Gateway enforce. The Gateway cannot host a local MCP process on behalf of a Sandbox. Configuration, tools, and MCP servers inside the Sandbox, such as a code index configured for software development, are the worker's to use and are not restricted by OpenKit.
-- A Sandbox MAY permit broad ordinary process execution inside its boundary. That freedom MUST NOT relax host-to-Sandbox security and adjudication isolation for filesystem, network, credential, secret, or resource containment; network egress MUST be denied by default and opened only by explicit governed authority.
-- Confirmed loss or inability to prove the host-to-Sandbox security and adjudication isolation boundary has the same immediate fail-closed response. Core MUST deny the owning execution-substrate epoch's new admissions, external effects, and egress; interrupt every affected Turn and Sandbox participant; withhold unaccepted output; revoke runtime control handles; hold the complete epoch under its whole-Host fence and replacement boundary; route potentially exposed Vault material to its existing revocation or rotation owner; and retain only redacted audit evidence. Cleanup MUST terminate the complete effect-capable failure domain rather than delete one process or Sandbox or reuse the old environment. After cleanup, only inspection or a fresh authorized request is permitted, and reuse requires a fresh epoch with fresh containment proof at that level. This rule does not claim automatic escape detection or authorize an incident-response state machine.
+- Permission and reachability are different: Policy can allow an action that containment prevents, and reachability cannot grant authority.
+- Product state belongs to Core records. Backend-native identifiers, policy files, provider payloads, logs and file-transfer primitives remain private evidence and diagnostics.
+- A shared Sandbox provides a shared trust and failure domain. It does not imply security and adjudication isolation between its participants.
+- A retained environment and its physical incarnation have different lifetimes. A wake preserves retained bytes and replaces the incarnation.
+- An isolation claim is no stronger than the proof of the boundary that enforces it.
+
+- Core product state, user-visible workflow, review gates, Artifacts, audit lineage, Workspace change records and public operation meaning MUST remain authoritative when a backend changes. Backend-native records MUST remain evidence unless Core accepts and records them through the owning product boundary. (`A-SBX-1`; enforced by: review)
+- A backend MUST own its runtime effects, including incarnation lifecycle, process launch, filesystem and network enforcement, credential delivery, file transfer and teardown. When a required backend capability is absent, admission MUST fail before launch with an explainable result. (`A-SBX-2`; enforced by: review)
 
 ## Backend Ownership Principle
 
-The stable ownership rule is:
+Core decides desired state, admission, authority, product outcome and release. The backend realizes effects and reports what it observes. This split permits backend replacement without turning a backend's private model into the product model.
 
-- NanoCore owns product state, user-visible workflow, review gates, artifacts, audit lineage, workspace change records, and public API semantics.
-- Backend adapters own runtime effects such as Sandbox lifecycle, process launch, filesystem enforcement, network enforcement, credential injection and projection, file transfer, and teardown.
-- Backend-native records are evidence and diagnostics, not canonical product records unless NanoCore explicitly normalizes them into OpenKit records.
-
-This lets OpenKit depend on concrete runtime backends without turning backend-native policy files, gateway state, sandbox ids, provider payloads, supervisor logs, or file-transfer primitives into product contracts.
-
-Backend portability does not mean every backend has identical features.
-
-It means NanoCore can reason over stable OpenKit records and declared backend capabilities, then choose an implementation strategy or fail before launch when a required capability is missing.
-
-## Purpose
-
-Agents may execute code, inspect files, call tools, open browsers, use networks, and produce artifacts.
-
-The sandbox model gives Core a stable way to describe and reason about isolation without committing to one backend.
-
-Possible sandbox backend categories include containers, microVMs, remote agent services, managed sandbox providers, and custom controlled runtimes.
+- A backend substitution MUST preserve the Core/backend ownership split and every declared Sandbox promise. It MAY provide additional isolation, but it MUST NOT weaken or overstate the selected isolation level. (`A-SBX-3`; enforced by: review)
 
 ## Boundary
 
-Sandbox owns runtime containment and environment constraints.
-
-Permission owns authorization decisions.
-
-Capability owns declared or discovered abilities.
-
-The Sandbox participant owns membership. The Thread report owns continuity.
-
-Storage owns durable files and indexes.
-
-Sandbox does not decide whether an action should be allowed. It limits what execution can actually access.
+- A Worker MUST have full permission inside its Sandbox, and work inside the Sandbox MUST NOT require OpenKit approval. Its runtime MUST avoid native permission prompts; a residual prompt MUST receive allow once by default. Neither behavior grants authority beyond the Sandbox boundary or the applicable mediated route. (`A-SBX-4`; enforced by: review)
+- Catalog and built-in Model Context Protocol (MCP) integrations, integrations that use Gateway-held credentials, and external operations whose Policy requires mediated approval or audit MUST use the MCP Gateway. An administrator-declared credential-free, non-large-language-model (non-LLM) public endpoint MAY instead use an exact Sandbox network grant. The public route MUST NOT grant a platform credential, LLM authority, Gateway-route authority or managed capability authority. Its admission MUST classify the route before execution, and its network boundary MUST enforce the declared host, port, executable, method and path rather than inspect headers, query values, MCP Tool names or request bodies. Separately authorized credentialed non-LLM Representational State Transfer (REST) grants keep their own network and credential contracts. (`A-SBX-5`; enforced by: review)
+- The MCP Gateway MUST NOT host a local MCP process for a Sandbox. Configuration, tools and MCP servers inside the Sandbox MUST remain available to its Workers under the Sandbox boundary. (`A-SBX-6`; enforced by: review)
+- A Sandbox MAY permit broad ordinary process execution inside its boundary. Network egress MUST be denied by default and opened only by explicit governed authority, and that freedom MUST NOT weaken host-to-Sandbox filesystem, network, credential, secret or resource containment. (`A-SBX-7`; enforced by: review)
+- Confirmed loss, or inability to prove, host-to-Sandbox security and adjudication isolation MUST stop new admission, external effects and egress for the owning Runtime Epoch; interrupt every affected Turn and Sandbox participant; withhold unaccepted output; revoke runtime control handles; hold the complete epoch under its execution-host fence; protect potentially exposed Vault material through its revocation or rotation owner; and retain only redacted audit evidence. Cleanup MUST terminate the complete effect-capable failure domain rather than reuse the prior environment or remove only one process or Sandbox. Reuse MUST require a fresh Runtime Epoch with fresh containment proof, after which only inspection or a fresh authorized request MAY proceed. This promise MUST NOT be read as automatic escape detection or authority for a new incident-response lifecycle. (`A-SBX-8`; enforced by: review)
 
 ## Long-Running Sandbox
 
-A Sandbox is a physical isolation boundary that holds a complete working environment for a long time. Several Workers of different Harnesses can work in it together.
+A long-running Sandbox is the retained environment. A Sandbox incarnation is its physical containment and aggregate-resource boundary. A Worker incarnation is one process tree for one authorized Worker start. The Worker Shim is the control process inside an incarnation. The environment provider is the owner outside the Sandbox that keeps an incarnation present or absent, owns its edge and retained-volume attachment, and reports its inventory.
 
-- **Sandbox incarnation.** One physical realization of a Sandbox. Core issues its ID once and never reuses it. A wake makes a new incarnation. Every lifecycle operation is keyed by the incarnation ID. Only NanoHost maps the full `sbxi_` ID to the private OpenShell locator and the per-package backend binding. Its Create receipt reports both as evidence. Core never selects by either value. The [retained format register](retained-format-register.json) owns the v1 mapping and labels.
-- **Worker incarnation.** One process tree that the Worker Shim started for one authorized start order. It is the runtime host instance of a Harness handle in [Runtime Model](runtime-model.md#runtime-placement-boundaries). Where this document says "a Worker" in a Sandbox, it means a Worker incarnation. Core issues the Worker ID once, before it sends the order. The shim realizes that ID at most once. A stopped Worker never starts again under its ID; a restart is a new Worker. One harness process runs exactly one harness session of one Thread; a shared-process adapter is a later model change and is not admitted.
-- **Worker Shim.** The one control process of OpenKit inside a Sandbox incarnation. It starts once for an incarnation ID, and a second start is refused. It connects outbound to Core, converges on the desired set of Workers that Core sends, and reports a full inventory. It is inside the trust domain of the Sandbox, so its reports are evidence.
-- **Environment provider.** The owner outside the Sandbox that keeps an incarnation present or absent, reports its inventory, and owns its edge and its Volume. It declares its absence proof: exact inside an execution-substrate epoch, or by renewal of the epoch only.
-- **Stop value.** Each adapter declares how its Worker stops: exact, with a proof kind, or best effort. With an exact stop, the stop of one Worker is proved in place. With a best-effort stop, a stop that is not proved follows [Draining](#draining).
-
-Core keeps all authority as desired state. The provider and the Worker Shim converge on it and report what they observe. [Runtime Model](runtime-model.md) owns these roles, and [Fault Tolerance](fault-tolerance.md#fencing-release-and-replacement) owns the rules for fencing, release and replacement.
-
-A Sandbox incarnation is `accepting` or `draining`. Placement requires `accepting`.
+- Core MUST issue each Sandbox incarnation identity once and MUST NOT reuse it. Every lifecycle operation MUST address that incarnation, and backend-private locators MUST NOT select or replace the Core identity. The [retained format register](retained-format-register.json) owns the exact retained mapping. (`A-SBX-9`; enforced by: review)
+- Core MUST issue each Worker incarnation identity before its start order and MUST NOT reuse it. The Worker Shim MUST realize that identity at most once. A stopped Worker MUST NOT start again under the same identity, and one Worker process MUST run one Harness session for one Thread. (`A-SBX-10`; enforced by: review)
+- One Sandbox incarnation MUST have at most one Worker Shim start. The Shim MUST converge on Core's desired Worker set, connect outward to Core, and report a complete inventory as evidence rather than authority. (`A-SBX-11`; enforced by: review)
+- Each environment provider MUST declare the scope of its absence proof, and each Worker adapter MUST declare either an exact stop with its proof kind or a best-effort stop. An unproved best-effort stop MUST follow [Draining](#draining). An instance hold MAY end only through exact stop proof, qualified replacement of its Runtime Epoch on the same target, or a verified permanent physical fence. (`A-SBX-12`; enforced by: review)
+- Core MUST keep admission and lifecycle authority as desired state. A provider or Worker Shim report MUST NOT grant admission, release capacity or decide a product outcome. (`A-SBX-13`; enforced by: review)
+- A Sandbox incarnation MUST be either accepting or draining. Placement MUST require the accepting state. (`A-SBX-14`; enforced by: review)
 
 ## Sandbox Scope
 
-A sandbox may be scoped to:
+A Sandbox can be scoped to one Sandbox participant, Workspace, Thread, Turn, remote provider session or reusable runtime pool.
 
-- one Sandbox participant
-- one workspace
-- one thread
-- one turn
-- one remote provider session
-- one reusable runtime pool
+The base placement is a shared long-running Sandbox for compatible participants from distinct Threads. The restricted placement is one Worker in one Sandbox. A selected retained environment constrains placement but grants no authority, and static compatibility does not permit substitution for that selection.
 
-The base placement is the shared long-running Sandbox: Workers and Sandbox participants from distinct Threads occupy one Sandbox while each keeps its own Core identity, authority, Turn lineage, mutable Workspace slot, output staging, sequence, interruption, evidence, and terminal outcome. The restricted placement is one Worker in one Sandbox. It is required when security and adjudication isolation is required. It is also the choice of an owner who does not accept the shared failure domain of [Draining](#draining). The restricted placement is visible and enforced; no separate consent step exists. Historical Sandbox participants for one Thread MUST NOT retain a resident binding after a successor becomes current.
-
-Shared-Sandbox admission MUST use one static compatibility envelope that covers Workspace, admitted trust class, runtime image and declared Harness set, OS identity and process visibility, filesystem and mount posture, create-time native network policy and static Provider attachments, aggregate resource class, sensitivity class, and containment policy. A change to a create-time Provider attachment requires a new incarnation. Core-mediated permissions, MCP configuration, Vault grant choices, and runtime credential material are not part of this physical envelope. Co-resident Harnesses and Sandbox participants belong to distinct Threads in one Workspace and one admitted trust class. For a Workspace-shared retained environment, current eligible Workspace members form its admitted shared trust class. Different responsible users alone do not prohibit co-residency. No security or adjudication isolation is claimed between these members' executions; incompatible credential exposure, narrower source audiences, independent adjudication and other required stronger isolation still prevent sharing. Other trust-class expansion requires an accepted contract proving identical visibility and the required isolation level; spare capacity supplies no such proof.
-
-Turn payloads, Thread history, native conversation handles, raw secrets, temporary upload handles, output contents, worker-private caches, and short-lived effect authority MUST NOT enter the static compatibility envelope. They remain independently admitted and bound to the exact Sandbox participant and Turn.
-
-Multiple launch-scoped Sandboxes MAY also occupy one compatible execution-substrate epoch. Whether Sandbox participants share one Sandbox or use separate Sandboxes, the epoch remains one wider failure and cleanup domain and grants no shared Sandbox participant identity, permission scope, Workspace truth, or continuity record.
-
-Ordinary Sandbox participant termination in a shared Sandbox MUST close and clean only that Sandbox participant when exact local cleanup and continued sibling safety are proved. It MUST NOT delete the shared Sandbox or stop a healthy Harness merely because one Sandbox participant ends. If local cleanup cannot be proved, the Sandbox incarnation enters [Draining](#draining), and cleanup widens to the incarnation, or to the execution-substrate epoch when the incarnation cannot be proved absent.
+- Shared placement MUST keep each participant's Core identity, authority, Thread and Turn lineage, mutable Workspace slot, output staging, sequence, interruption, evidence and terminal outcome separate. (`A-SBX-15`; enforced by: review)
+- Restricted placement MUST be used when security and adjudication isolation is required, or when the owner does not accept the shared failure domain of Draining. The placement MUST be visible and enforced without a separate consent step. (`A-SBX-16`; enforced by: review)
+- A historical Sandbox participant for a Thread MUST NOT retain a resident binding after its successor becomes current. (`A-SBX-17`; enforced by: review)
+- Shared-Sandbox admission MUST use one static compatibility envelope covering the Workspace, admitted trust class, runtime image, declared Harness set, operating-system identity and process visibility, filesystem and mount posture, native network policy, static provider attachments, aggregate resource class, sensitivity class and containment policy. A change to a create-time provider attachment MUST require a new incarnation. (`A-SBX-18`; enforced by: review)
+- Core-mediated permission, MCP configuration, Vault grant choices, Turn payloads, Thread history, native conversation handles, raw secrets, runtime credentials, temporary upload handles, output content, Worker-private caches and short-lived effect authority MUST stay outside the static compatibility envelope. Each dynamic input MUST remain bound to its exact Sandbox participant and Turn. (`A-SBX-19`; enforced by: review)
+- Several launch-scoped Sandboxes MAY share one compatible Runtime Epoch. That shared epoch MUST remain a wider failure and cleanup domain and MUST NOT grant shared participant identity, permission, Workspace authority or continuity. (`A-SBX-20`; enforced by: review)
+- Ordinary participant termination in a shared Sandbox MUST clean only that participant when exact local cleanup and continued sibling safety are proved. It MUST NOT delete the shared Sandbox or stop a healthy Harness only because one participant ends. If local cleanup is not proved, the incarnation MUST enter [Draining](#draining) and remain held. Cleanup MAY widen to the Runtime Epoch only after an independently established whole-Host fault proves that the execution host or its shared containment or effect infrastructure is the failure domain. (`A-SBX-21`; enforced by: review)
 
 ## Isolation Levels
 
-Every Sandbox isolation claim MUST name exactly one of these levels:
+Every Sandbox isolation claim uses one of these levels:
 
-| Isolation level | Contract | Shared Sandbox posture |
-| --- | --- | --- |
-| Conversation-context isolation | Worker-native model history, prompts, tool state, sequence, interruption target, and transcript remain separately bound and routed. | Required through one harness process for each harness session; Harness multiplexing is not admitted. |
-| Workspace-write isolation | Mutable worktrees, Turn inputs, outputs, transcripts, control slots, and candidate changes use separately addressable namespaces and conflict-checked apply. | Permitted with launch-private mutable slots and no shared writable canonical Workspace tree. |
-| Security and adjudication isolation | One execution cannot inspect or influence another execution's memory, credentials, filesystem, model context, or decision evidence. | Not provided by shared-Sandbox co-residency by default; use proved stronger OS isolation or separate Sandboxes. |
+| Isolation level | Meaning |
+| --- | --- |
+| Conversation-context isolation | Model history, prompts, Tool state, sequence, interruption target and transcript remain bound and routed separately. |
+| Workspace-write isolation | Mutable work, Turn inputs, outputs, transcripts, control slots and candidate changes use separately addressable namespaces with conflict-checked application. |
+| Security and adjudication isolation | One execution cannot inspect or influence another execution's memory, credentials, filesystem, model context or decision evidence. |
 
-Filesystem namespacing under one OS identity provides Workspace-write isolation only. It is logical separation, not a security boundary, and MUST NOT be described as security and adjudication isolation. Shared-Sandbox Sandbox participants occupy one compromise domain unless stronger intra-Sandbox isolation is separately proved.
-
-Independent adjudication, adversarial work, incompatible credential visibility, incompatible admitted trust class, authorization-sensitive work, and strict-risk work MUST use separate ordinary Sandboxes whenever shared process memory, writable state, credentials, context, retained warm state, or model state could undermine security and adjudication isolation.
+- Every Sandbox isolation claim MUST name exactly one isolation level. (`A-SBX-22`; enforced by: review)
+- Conversation-context isolation in a shared Sandbox MUST use one Harness process for each Harness session. Harness multiplexing MUST NOT be admitted. (`A-SBX-23`; enforced by: review)
+- Reusable Sandboxes SHOULD use launch-private static slots and Turn-dynamic slots for Workspace-write isolation. Those slots MUST NOT expose a shared writable canonical Workspace tree and MUST NOT be described as a security boundary. (`A-SBX-24`; enforced by: review)
+- Shared-Sandbox co-residency MUST NOT claim security and adjudication isolation unless stronger operating-system isolation is proved. Filesystem namespacing under one operating-system identity MUST be described only as Workspace-write isolation. (`A-SBX-25`; enforced by: review)
+- Independent adjudication, adversarial work, incompatible credential visibility, incompatible trust classes, authorization-sensitive work and strict-risk work MUST use separate Sandboxes whenever shared process memory, writable state, credentials, context, warm state or model state could undermine security and adjudication isolation. (`A-SBX-26`; enforced by: review)
 
 ## Shared-Sandbox Lifecycle And Failure
 
-Shared-Sandbox creation admits the static compatibility envelope and bounded declared Harness set before any Sandbox participant opens. Sandbox participant admission rechecks the current Sandbox envelope, exact Harness compatibility key and capacity, one-current-per-Thread rule, required isolation level, and active NanoCore-private scheduling reservation; a missing or conflicting input blocks admission rather than selecting an approximately compatible Sandbox or Harness. A worker Turn excluded by an active private scheduling reservation uses another compatible ordinary Sandbox; if no remaining compatible ordinary Sandbox exists, its existing scheduler admission stays queued for normal dispatch retry and the work remains non-terminal. A worker Turn admitted for a Goal belongs to an ordinary Task and has no Goal pin. This creates no new denial, queue, or attention state.
-
-An update that changes a static compatibility input makes the resident Sandbox stale for new Sandbox participants and requires an ordinary drain and replacement. Existing non-security-sensitive Turns MAY finish under their pinned authority; credential compromise, permission revocation, containment uncertainty, or another security-sensitive change follows immediate interruption and the owning cleanup boundary.
-
-A normal Sandbox participant close releases only that Sandbox participant's open-session capacity after its native context, routes, mutable slots, outputs, and evidence staging satisfy their owners. In rc2, a warm successor uses the same authorized attachment after the Native owner disposes the exact predecessor member. Core must seal ingress, join admitted commands, and collect the predecessor's work before that turnover. Before the successor's first command, Core checks its new authority and the runtime clears or replaces any predecessor secret on the existing mount. A normal Turn close closes the Core execution attempt and releases exclusion after exact Turn-local quiescence, proved fencing, and closeout barriers; neither close requires Sandbox deletion. A normal Sandbox close drains new admission, settles or truthfully interrupts admitted work, revokes all resident route authority, collects required outputs and evidence, and deletes the complete Sandbox effect domain.
-
-Harness or Sandbox failure preserves, for every affected Turn, the truthful result its lifecycle owner determined from that Turn's own evidence. [Fault Tolerance](fault-tolerance.md#principles) owns effect uncertainty and recovery responsibility for affected Turns. Failure or cleanup uncertainty MUST NOT infer a common result, substitute one Sandbox participant for another, or return affected capacity before the wider proved boundary is fenced. Restart may adopt only exact surviving bindings under the runtime owner's proof contract; otherwise later work uses fresh admission and no automatic replay.
+- Shared-Sandbox creation MUST admit its static compatibility envelope and bounded Harness set before any participant opens. Participant admission MUST recheck the current envelope, exact Harness compatibility, capacity, the one-current-participant-per-Thread rule, required isolation level and active Core scheduling reservation. (`A-SBX-27`; enforced by: review)
+- A missing or conflicting admission input MUST block admission rather than select an approximate Sandbox or Harness. Work excluded by a private scheduling reservation MUST use another compatible ordinary Sandbox or remain queued for normal dispatch when none is available; it MUST remain non-terminal. Goal-dispatched work MUST remain an ordinary Task without a separate Goal placement pin. (`A-SBX-28`; enforced by: review)
+- A change to a static compatibility input MUST make the resident Sandbox stale for new participants and MUST require drain and replacement. Existing non-security-sensitive Turns MAY finish under their pinned authority; credential compromise, permission revocation, containment uncertainty and other security-sensitive changes MUST interrupt affected work and use the owning cleanup boundary immediately. (`A-SBX-29`; enforced by: review)
+- A normal participant close MUST release only that participant's capacity after its native context, routes, mutable slots, outputs and evidence staging satisfy their owners. Before a warm successor reuses the authorized attachment, Core MUST seal predecessor ingress, join admitted commands, collect required work, prove the predecessor member and its private state absent, and give the successor current authority without predecessor secret material. (`A-SBX-30`; enforced by: review)
+- A normal Turn close MUST close its Core execution attempt and release exclusion only after exact Turn-local quiescence, proved fencing and closeout barriers. It MUST NOT require Sandbox deletion. (`A-SBX-31`; enforced by: review)
+- A normal Sandbox close MUST stop new admission, settle or truthfully interrupt admitted work, revoke resident route authority, collect required output and evidence, and stop the complete Sandbox effect domain. Before it releases a claim, its proof MUST cover every original member and every admitted original effect carried for that incarnation, and Core MUST read back the durable Workspace cleanup for every covered member and original run package. A saved stop result alone MUST NOT finish release. (`A-SBX-32`; enforced by: review)
+- Harness or Sandbox failure MUST preserve the truthful result that each affected Turn's lifecycle owner decides from that Turn's own evidence. Failure or cleanup uncertainty MUST NOT infer a common result, substitute one participant for another, return affected capacity before the wider boundary is fenced, or replay work automatically. Restart MAY adopt only exact surviving bindings under the runtime owner's proof contract; otherwise later work requires fresh admission. (`A-SBX-33`; enforced by: review)
 
 ### Draining
 
-Draining is a degraded mode of a Sandbox incarnation. It is accepted explicitly, and it is visible to the members of the Sandbox. Core enters it when the stop of a Worker is not proved. The decision is durable and monotonic: a draining incarnation never becomes accepting again.
+Draining is the visible, explicitly accepted degraded mode of a Sandbox incarnation after a Worker stop is not proved. The decision is durable and monotonic.
 
-1. Core closes admission against a start that races with the decision. It fixes the set of admitted attempts and the cutoff, and both survive a Core restart. The cutoff is the latest deadline in that set.
-2. The incarnation admits no new attempt and no new Worker. No attempt and no prepared claim gets a new deadline during the drain.
-3. Sibling attempts in the admitted set may finish inside their own deadline.
-4. Core orders the recycle when the last admitted attempt ends, or at the cutoff even if a sibling hangs.
-5. The recycle stops the incarnation from outside and proves the absence of every process in it. Core settles each sibling by its own key from its own evidence.
-6. Queued Turns of the Threads in that Sandbox run after the wake.
-
-If no sibling attempt in the admitted set is eligible to finish, Core recycles at once. Core also recycles at once if the fence is ineffective for the unproved Worker or if the Sandbox owner or an administrator orders it. In a configuration with one Worker per Sandbox, Core orders recycle immediately on an unproved stop. When co-residency is enabled, eligible sibling attempts may finish before the drain cutoff. Acceptance distinguishes those profiles.
-
-The drain bounds the time until Core orders the recycle. It does not prove that sibling work completes. During the drain the unproved Worker still shares one OS user and one filesystem with its siblings, so it can change their work trees, caches and local services. An owner who does not accept this uses the restricted placement.
-
-Physical release needs its own proof. Claims stay charged until producers are closed and absence is proved, and a claim with an unknown outcome is retained. If the provider cannot be reached, the hold is visible and follows [Fault Tolerance](fault-tolerance.md#exit-of-every-hold).
-
-The same rule applies one level up. A Sandbox create or delete that stays unknown past its original deadline makes the execution-substrate epoch draining, with accepted creates and delegated work in its admitted set; then the epoch is renewed.
+- Core MUST decide and durably record Draining. The decision MUST be visible to every affected Task and to Users in the current admitted Workspace audience. It MUST close admission against a racing start, fix the admitted-attempt set and its cutoff, and preserve both across a Core restart. The cutoff MUST be the latest original deadline in that set. (`A-SBX-34`; enforced by: review)
+- A draining incarnation MUST admit no new attempt or Worker and MUST NOT give an admitted attempt or prepared claim a new deadline. It MUST NOT become accepting again. (`A-SBX-35`; enforced by: review)
+- A sibling attempt in the admitted set MAY finish only within its own deadline. (`A-SBX-36`; enforced by: review)
+- Core MUST order incarnation recycle when the last admitted attempt ends or at the cutoff, including when a sibling hangs. (`A-SBX-37`; enforced by: review)
+- Recycle MUST stop the incarnation from outside and prove the absence of every process, mount and accepted mutation in it. Core MUST settle each sibling by its own identity and evidence. Physical absence MUST NOT release a claim until full original membership and effect coverage and the durable Workspace cleanup of every covered member and run package are also proved. (`A-SBX-38`; enforced by: review)
+- Queued Turns from Threads in the recycled Sandbox MUST remain queued until the wake and resume dispatch only after it. (`A-SBX-39`; enforced by: review)
+- Only Core decides when to recycle the Sandbox. Core MUST order immediate recycle if no sibling is eligible to finish, the fence for the unproved Worker is ineffective or the placement has one Worker per Sandbox. Core MUST also evaluate an administrator’s order even while siblings are active and recycle immediately if the order is authorized. Creating the environment or belonging to the Workspace grants no such privilege. An idle stop still requires current Workspace write authority and access to the affected work. (`A-SBX-40`; enforced by: review)
+- Draining MUST bound when Core orders recycle but MUST NOT claim that sibling work completes. During the drain, participants sharing one operating-system identity and filesystem MAY change sibling work, caches and services. An admission that does not accept that shared failure risk MUST select restricted placement. (`A-SBX-41`; enforced by: review)
+- Physical capacity MUST remain charged until producers are closed, every carried effect is covered and absence is proved. A claim with an unknown outcome MUST remain held, and an unreachable provider MUST leave a visible hold under [Fault Tolerance](fault-tolerance.md#exit-of-every-hold). If the Sandbox can be released while its Volume cannot be inspected, the Volume MUST keep its original writer and generation as an independent hold until exact inspection settles it. (`A-SBX-42`; enforced by: review)
+- Uncertainty about a Sandbox create or delete MUST hold that Sandbox instance, its unresolved claims, its physical place and its Volume writer without affecting other Sandbox instances or invalidating the Runtime Epoch. Core MUST NOT repeat a create. [Fault Tolerance](fault-tolerance.md#exit-of-every-hold) defines when Core must repeat the original whole-Sandbox delete. Each repeat MUST use the same request identity and immutable target on the original Runtime Epoch. A repeat MUST NOT create a new delete or extend the original deadline. An unsupported or unqualified Host MUST receive no repeat. The hold MUST remain until exact stop proof, qualified Runtime Epoch replacement on the same target, or a verified permanent physical fence. (`A-SBX-43`; enforced by: review)
 
 ### Fence Effectiveness
 
-A Core fence gates mediated routes and future helper calls; it cannot recall material already delivered to a guest. A Worker that uses a native Login reaches its vendor directly. For an ordinary Login switch, the original member's acknowledged child stop and private-state wipe releases that Login locally without stopping the Sandbox. For-cause revocation and narrower-audience direct exposure require physical containment. A failed or unknown wipe or stop orders Draining at once. Such a Worker enters a shared Sandbox only by an explicit share from the owner of that Login. The share states that the route has no cap and no meter. On any doubt about the stop of such a Worker, Core recycles the Sandbox at once. [Vault](vault.md) and [Policy](policy.md) own the share and its metering consequence; this document owns the placement consequence. Credentials that were already issued and remote effects stay with their own revocation and expiry owners.
+- A Core fence MUST gate mediated routes and future helper calls, but it MUST NOT claim to recall material already delivered to a guest. Credentials and remote effects already issued MUST remain with their revocation, expiry and outcome owners. (`A-SBX-44`; enforced by: review)
+- An ordinary native Login switch MAY release that Login inside a shared Sandbox without stopping the Sandbox only after the original member's child stop and private-state wipe are acknowledged. A failed or unknown stop or wipe MUST order Draining immediately. (`A-SBX-45`; enforced by: review)
+- For-cause revocation and narrower-audience direct exposure MUST require physical containment rather than a mediated fence alone. (`A-SBX-46`; enforced by: review)
+- A Worker that reaches a vendor directly through a native Login MUST enter a shared Sandbox only through an explicit share from that Login's owner. The share MUST disclose that the route has no Core cap or meter, and any doubt about the Worker's stop MUST recycle the Sandbox immediately. (`A-SBX-47`; enforced by: review)
 
 ### Version Mismatch
 
-Core refuses a Worker Shim or a provider whose release differs from Core before any effect. For a mismatched Sandbox, Core recycles the incarnation once onto the current image. If the new incarnation is refused too, Core stops retries and shows a maintenance hold. An upgrade therefore costs one cold wake for each live Sandbox. A refused Host needs a compatible payload through authorized replacement before it renews its epoch. If that path is unavailable or the mismatch stays, Core stops retries and shows a maintenance hold. [Contract Evolution](contract-evolution.md#version-and-capability-discovery) owns the refusal rule.
+- Core MUST refuse a Worker Shim or environment provider whose release differs from Core before any effect. For a mismatched Sandbox, Core MUST order one recycle attempt onto the current image. If a replacement cannot be admitted or is also refused, Core MUST stop retries and show a maintenance hold. (`A-SBX-48`; enforced by: review)
+- A refused execution host MUST receive a compatible payload through authorized replacement before it renews its Runtime Epoch. If replacement is unavailable or the mismatch remains, Core MUST stop retries and show a maintenance hold. [Contract Evolution](contract-evolution.md#version-and-capability-discovery) owns release identity and refusal. (`A-SBX-49`; enforced by: review)
 
 ### Observable Conformance
 
-Observable conformance requires at least two Workers of different Harnesses, with Sandbox participants for two distinct Threads, to coexist in one Sandbox with separate conversation-context and Workspace-write isolation. It requires bounded concurrent Turns to keep independent authority and outcomes. It requires an exact local close to leave compatible siblings usable. It requires an unproved Worker stop to drain the incarnation: the sibling finishes, the queued Turn waits, Core recycles the incarnation, and both Threads continue after the wake. It requires the cutoff to hold with a hung sibling, with a start that races the decision, and across a Core restart. A claim of security and adjudication isolation requires separate proof of the stronger OS or Sandbox boundary; path names alone fail this predicate.
+- Shared-Sandbox conformance MUST demonstrate at least two Workers of different Harnesses, serving participants from distinct Threads in one Sandbox, with separate conversation-context and Workspace-write isolation. (`A-SBX-50`; enforced by: review)
+- Shared-Sandbox conformance MUST demonstrate bounded concurrent Turns with independent authority and outcomes, and an exact local close that leaves compatible siblings usable. (`A-SBX-51`; enforced by: review)
+- Draining conformance MUST demonstrate an unproved Worker stop, a sibling finishing, a queued Turn waiting, incarnation recycle, complete release proof and later fresh admission. It MUST also demonstrate the cutoff with a hung sibling, a racing start and a Core restart. (`A-SBX-52`; enforced by: review)
+- A security and adjudication isolation claim MUST have independent proof of its operating-system user, namespace, mount, process, credential and traversal boundaries, or of a separate-Sandbox boundary. Path names alone MUST fail conformance. (`A-SBX-53`; enforced by: review)
 
 ## Off-Peak Freshness Rebuild
 
-Off-peak rebuild is a freshness and latency control for a long-resident warm Sandbox, not a security control, correctness mechanism, availability promise, or substitute for per-Turn freshness admission. It is enabled only after measured residency traces establish fixed idleness and age thresholds; until then no schedule or guessed threshold is authorized.
+Off-peak rebuild is a freshness and latency control for a long-resident warm Sandbox. It is not a security control, correctness mechanism, availability promise, recovery dependency or substitute for fresh Turn admission.
 
-When both thresholds are met and no resident Sandbox participant holds an active Turn, NanoCore MAY mark the Sandbox draining, close it through the ordinary cleanup path, discard disposable Sandbox-local state, initialize a replacement through ordinary current setup and materialization, prove it ready, and then make it warm. An arriving request during the rebuild starts or selects another freshly admitted compatible Sandbox; it does not wait for the retiring Sandbox or reuse its stale state.
-
-The rebuild MUST NOT start while work is in flight and MUST NOT interrupt a Turn. If drain, close, initialization, materialization, or readiness fails, the old or partial Sandbox remains non-admitting, required cleanup follows the ordinary wider failure boundary, and the Workspace loses only warm latency; later work uses another fresh Sandbox or returns the existing typed unavailable or cleanup-required outcome.
-
-Off-peak rebuild MAY reduce the delta at the next freshness barrier, but it MUST NOT authorize stale reads, replace that barrier, prove credential revocation or security and adjudication isolation, discard retained working volumes, justify process snapshots or restore, widen warm-pool scope, or become a recovery dependency. Observable conformance requires the trigger to be the configured idleness-plus-age pair, zero active Turns at drain, ordinary re-initialization from current owners, and a failed rebuild to yield no admitted capacity or correctness claim.
-
-## Isolation Areas
-
-The areas below are enforcement surfaces, not isolation claims by themselves. A concrete profile must name conversation-context, Workspace-write, or security and adjudication isolation before claiming an outcome from them.
-
-Sandbox design may constrain:
-
-- filesystem access
-- process execution
-- network access
-- browser access
-- display access
-- environment variables
-- secret injection
-- CPU, memory, disk, and time usage
-- device access
-- mounted storage
-- outbound capability endpoints
-
-These constraints should be summarized for Core and product surfaces without exposing backend-private details as stable protocol fields.
+- Off-peak rebuild MUST remain disabled until measured residency traces establish its fixed idleness and age thresholds. A schedule or guessed threshold MUST NOT authorize it. (`A-SBX-54`; enforced by: review)
+- When both thresholds are met and no resident participant has an active Turn, Core MAY drain the Sandbox, discard disposable local state, initialize a replacement from current owners, prove it ready and make it warm. An arriving request MUST use another freshly admitted compatible Sandbox and MUST NOT wait for or reuse the retiring Sandbox. (`A-SBX-55`; enforced by: review)
+- Off-peak rebuild MUST NOT begin while work is in flight or interrupt a Turn. A failed drain, close, initialization, materialization or readiness check MUST leave the old or partial Sandbox non-admitting and follow the ordinary wider cleanup boundary. The failure MUST NOT lose retained work; it MAY lose only warm-start latency. Later work MUST use another fresh Sandbox or receive the existing unavailable or cleanup-required result. (`A-SBX-56`; enforced by: review)
+- Off-peak rebuild MUST NOT authorize stale reads, replace fresh admission, prove credential revocation or isolation, discard retained working volumes, justify process snapshots, widen warm-pool scope or become a recovery dependency. Conformance MUST prove the measured threshold pair, zero active Turns, ordinary re-initialization from current owners and no admitted capacity or correctness claim after a failed rebuild. (`A-SBX-57`; enforced by: review)
 
 ## Workspace Contract
 
-Sandbox workspace inputs should be portable and workspace-relative where applicable.
+Workspace inputs can include files, directories, repository checkouts, mounted directories, object-store mounts, generated task files, attachments and environment entries. The exact materialization mechanism is private to the runtime owner.
 
-Workspace inputs may include:
-
-- files
-- directories
-- repository checkout
-- mounted local directory
-- object-store mount
-- generated task files
-- attachments
-- environment entries
-
-Manifest workspace targets should not rely on absolute local paths or path traversal.
-
-Workspace inputs and environment values may be durable or ephemeral. Secret values, short-lived credentials, and ephemeral mounts must stay out of any future durable snapshot state.
-
-Agents must not receive writable access to Core-managed config or server-control areas unless the runtime is explicitly a trusted Core maintenance agent.
-
-For reusable container and managed-sandbox sessions, the sandbox should expose a stable workspace root and a fixed set of declared slots before worker execution begins.
-
-The slot paths and access envelope are sandbox constraints.
-
-Files in declared source/output slots follow their synchronization owners. Generic retained working volumes also contain arbitrary working data outside Git, Artifact or synchronization inventories; slot refresh MUST NOT erase that data.
-
-Core replaces the incarnation on a change to mount paths, working directories, provider-visible process environment or static filesystem policy unless the provider declares that exact change live and proves application to the original incarnation. A gateway configuration update or provider attach API alone proves no change to a running Worker. The stock profile keeps these inputs static.
-
-Live native egress update is post-rc2; a native policy change recycles the Sandbox.
-
-The sandbox summary may describe stable slot refs and access classes, but it must not expose raw host paths, backend mount handles, upload handles, temporary object-store keys, or provider credential material.
+- Workspace input references SHOULD be portable and Workspace-relative when applicable. A portable input MUST NOT depend on a host-local path or traverse outside its declared source root. The configuration schema owns the syntax of a mount target inside the Sandbox. (`A-SBX-58`; enforced by: review)
+- Secret values, short-lived credentials and ephemeral mounts MUST stay outside every durable Sandbox snapshot. (`A-SBX-59`; enforced by: review)
+- A Worker MUST NOT receive writable access to Core-managed configuration, server data roots, Vault storage, server-control areas or backend controls. (`A-SBX-60`; enforced by: review)
+- A reusable container or managed Sandbox SHOULD expose a stable Workspace root and its declared slots before Worker execution. Slot refresh MUST follow each slot's synchronization owner and MUST NOT erase arbitrary working data outside Git, Artifact or synchronization inventories. (`A-SBX-61`; enforced by: review)
+- A change to mount paths, working directories, provider-visible process environment or static filesystem policy MUST replace the incarnation unless the provider declares that exact change live and proves its application to the original incarnation. A native network policy change MUST replace the incarnation. An admitted grant, configuration update or provider attachment call alone MUST NOT prove a running Worker changed. (`A-SBX-62`; enforced by: review)
 
 ## Retained Working Volumes
 
-[Storage](storage.md) owns generic whole-volume retention. Sandbox owns only the admission and containment of their attachment. A replacement may attach the same retained storage after all previous writers are fenced and the image's inherited storage layout, access audience, mount policy and ownership remain compatible. A volume is not an execution identity or an authority cache. Contents need no per-file-format support to survive.
+[Storage](storage.md) owns generic whole-volume retention. Sandbox owns admission and containment for attaching that storage.
 
-One retained association has at most one current writable physical attachment; concurrent members share that attachment only through an admitted group with separately owned mutable work slots. No second attachment, competing assigned writer for the same slot, or transfer from an unfenced predecessor is authorized. Full shared-volume access is not protection against deliberate sibling modification.
-
-A storage association MUST NOT grant access to another Sandbox's retained files merely because Workspace, user, image or backend matches. Sharing remains exactly the existing explicitly admitted Sandbox trust boundary; independent adjudication receives separate storage and only its authorized candidate inputs. Static mount changes require replacement when the backend cannot apply them safely in place. Containers derived from the same compatible base SHOULD reuse storage without copying only Git files or registered Artifacts. Root filesystem and process snapshots are separate features.
+- A replacement MAY attach the same retained storage only after every previous writer is fenced and the image's inherited storage layout, access audience, mount policy and ownership remain compatible. A retained volume MUST NOT become an execution identity or an authority cache, and its arbitrary working bytes MUST be able to survive without per-file-format support. (`A-SBX-63`; enforced by: review)
+- One retained association MUST have at most one current writable physical attachment. Concurrent members MAY share that attachment only through an admitted group with separately owned mutable work slots. A competing writer, second attachment or transfer from an unfenced predecessor MUST be refused. Full shared-volume access MUST NOT be described as protection from deliberate sibling modification. (`A-SBX-64`; enforced by: review)
+- A matching Workspace, User, image or backend MUST NOT grant access to another Sandbox's retained files. Sharing MUST remain inside the explicitly admitted Sandbox trust boundary, and independent adjudication MUST use separate storage with only its authorized candidate inputs. (`A-SBX-65`; enforced by: review)
+- A static mount change MUST replace the Sandbox when the backend cannot apply it safely in place. Containers derived from the same compatible base SHOULD reuse retained storage without copying only Git files or registered Artifacts. Root-filesystem and process snapshots MUST remain separate features. (`A-SBX-66`; enforced by: review)
 
 ## Sleep And Wake
 
-An idle Sandbox sleeps. Core orders its incarnation absent after no attempt is admitted and required collection is complete. The retained Volume stays.
-
-A wake is a new incarnation on the same retained Volume, attached only after the previous writer is proved absent. Bytes on disk are complete, including dirty and untracked working files, and Workers continue on them. Processes, memory and live authority are not restored. A wake authorizes again before work is admitted: it uses current Policy, current grants, current credentials and the current image. A Worker may resume its retained native conversation from the Volume under the rules of [Sandbox participant](runtime-model.md).
-
-A provider snapshot may shorten a wake. It is an optimization and never continuity truth.
-
-Observable conformance requires that dirty and untracked bytes are present after a wake, that authority from before the sleep is refused, and that the first Turn after the wake runs under fresh authority.
+- Core MUST put an idle Sandbox to sleep after no attempt remains admitted and required collection is complete. Sleep MUST make the incarnation absent and retain the Volume. (`A-SBX-67`; enforced by: review)
+- A wake MUST create a new incarnation on the same retained Volume and attach it only after the previous writer is proved absent. It MUST preserve dirty and untracked bytes, MUST NOT restore processes, memory or live authority, and MUST authorize current Policy, grants, credentials and image before admitting work. A Worker MAY claim native continuity only when Runtime proves and resumes the exact retained native conversation. When no native resume is available, the next Turn MAY start a fresh session on the existing Thread from authorized Core records and MUST NOT present that session as native continuity. (`A-SBX-68`; enforced by: review)
+- A provider snapshot MAY shorten a wake, but it MUST remain an optimization and MUST NOT become continuity authority. (`A-SBX-69`; enforced by: review)
+- Sleep-and-wake conformance MUST prove that dirty and untracked bytes remain, pre-sleep authority is refused, and the first Turn after wake uses fresh authority. (`A-SBX-70`; enforced by: review)
 
 ## Deferred Backend Snapshot Boundary
 
-Backend snapshot of processes or memory, suspend and resume of live processes, rollback, and clone have no current OpenKit record, lifecycle, or behavior contract. [Sleep And Wake](#sleep-and-wake) owns the one current behavior, which keeps the Volume only. They are future and non-authorizing. Any later owning specification must distinguish:
-
-- materialized files that should be preserved
-- mounted external data that should not be copied into snapshots
-- runtime cache that can be discarded
-- secrets that must not be persisted
-- artifacts that should be registered separately
-
-No current workflow may use a backend snapshot as Sandbox participant continuity or Workspace truth. Knowledge is never Sandbox state.
-
-## Resource Limits
-
-Sandbox may enforce resource limits.
-
-Examples:
-
-- CPU
-- memory
-- disk
-- wall-clock time
-- concurrent processes
-- network egress
-- token or model usage through agent capability gateways
-
-Resource limits may also appear in agent setup config and runtime policy. Permission policy may require approval before using more expensive or risky limits.
-
-## Deployment Modes
-
-Sandbox semantics should work across:
-
-- container mode
-- microVM mode
-- remote agent mode
-- managed sandbox provider mode
-
-Container, microVM, and managed-provider modes can provide stronger security and adjudication isolation when separately proved, but each has different startup, filesystem, network, snapshot, and tool-compatibility trade-offs.
-
-## Sandbox Summary
-
-Core may expose a sandbox summary for product surfaces and audit.
-
-A product-safe sandbox summary may carry:
-
-- access (`none`, `read-only`, `read-write`)
-- workspaceRootRefs (Core-relative workspace input references, not absolute local paths)
-- summary (a short nullable label)
-
-Backend type, health, and version should remain separate from the sandbox summary unless a future core model intentionally promotes them into sandbox semantics.
-
-The summary should not expose sensitive paths, raw provider handles, secret values, or backend-private payloads.
+- A future process-snapshot design MUST distinguish retained files, mounted external data, disposable runtime cache, secret material and separately registered Artifacts. Until that design is accepted, a backend snapshot MUST remain non-authorizing. (`A-SBX-71`; enforced by: review)
+- A workflow MUST NOT use a backend process or memory snapshot as Sandbox participant continuity or Workspace authority. Knowledge MUST NOT be treated as Sandbox state. (`A-SBX-72`; enforced by: review)
 
 ## Must Not Expose
 
-Sandbox summaries, protocol records, audit records, and product surfaces must not expose:
+The protocol schema owns the exact fields of a product-safe Sandbox summary. A summary is a projection, not runtime authority.
 
-- absolute local paths
-- raw provider handles
-- container IDs
-- VM IDs
-- process IDs
-- raw environment variables
-- secret values
-- temporary credential material
-- private network topology
-- backend-private sandbox payloads
-- unrestricted mount details
-
-Implementations may expose stable summaries, redacted labels, or Core-issued IDs when users need to understand where work ran.
+- A Sandbox summary, protocol record, audit record or product surface MUST NOT expose an absolute local path, raw provider or mount handle, container or virtual-machine identity, process identity, raw environment value, secret value, temporary credential or upload handle, temporary object-store key, private network topology, unrestricted mount detail or backend-private payload. (`A-SBX-73`; enforced by: review)
+- A product surface MAY expose stable summaries, redacted labels, Core-relative slot references, access classes and Core-issued identities when users need to understand where work ran. A restricted administrator projection of admitted non-secret defaults and overrides MAY remain separate from the Sandbox summary, but it MUST require current administrative authority and MUST exclude secrets, unclassified image values and live process dumps. (`A-SBX-74`; enforced by: review)
 
 ## Invariants
 
-- Sandbox MUST remain separate from permission and capability.
-- Work inside the Sandbox MUST NOT require OpenKit approval. External traffic follows its owning route: Gateway-required integrations remain mediated; admitted public non-LLM grants and separately authorized non-LLM REST grants use their exact network and credential contracts. A public-class grant supplies no platform credential and no LLM or Gateway-route authority. The boundary enforces its existing host, port, binary, method and path rules, not headers, query values, MCP tool names or bodies; network reachability never substitutes for a required Gateway decision..
-- Sandbox summaries MUST NOT expose absolute local paths, raw provider handles, container IDs, process IDs, environment variables, secret values, temporary credentials, private network topology, or backend-private payloads. A restricted administrator configuration projection of admitted non-secret native defaults and overrides is not a Sandbox summary or a live process dump. It retains current administrative authorization and excludes secrets and unclassified image values.
-- Workspace inputs SHOULD be workspace-relative or Core-issued references rather than absolute local paths.
-- Secret values MUST NOT be persisted in sandbox snapshots.
-- Runtime backends MUST NOT become the source of truth for product workflow, artifact lineage, audit lineage, or public API semantics.
-- Reusable sandboxes MUST NOT treat dynamic slot contents as canonical workspace truth until NanoCore imports and records them through the owning storage and workspace synchronization contracts.
-- Static sandbox layout changes that the backend cannot apply safely MUST require a replacement sandbox or a blocked launch diagnostic.
-- Runtime capacity MUST remain cleanup-owned when the backend cannot prove that every accepted create path has been terminated.
-- An accepted Sandbox create or delete that is not proved inside its original deadline, or failure of the epoch's own containment or effect infrastructure, MUST invalidate the complete owning epoch. Loss of the epoch's own containment requires immediate invalidation. Capacity MUST stay fenced until the prior effect domain is terminated and a fresh epoch passes readiness and absence-of-prior-state proof.
-- launch-scoped Sandbox deletion MUST NOT force replacement of a compatible shared execution-substrate epoch when exact deletion and continued host-to-Sandbox security and adjudication isolation are proved.
-- Shared-Sandbox co-residency MUST name its conversation-context, Workspace-write, or security and adjudication isolation level and MUST NOT derive security and adjudication isolation from logical namespacing.
-- Ordinary Sandbox participant close in a shared Sandbox MUST preserve compatible siblings after exact local cleanup; uncertainty MUST stop admission and widen cleanup before capacity returns.
-- Off-peak rebuild MUST remain a zero-active-Turn freshness optimization with measured idleness and age triggers, ordinary replacement, and no security, correctness, recovery, or stale-read authority.
-- Confirmed or unexcluded loss of host-to-Sandbox security and adjudication isolation MUST trigger the fail-closed epoch invalidation, interruption, non-publication, credential-protection, audit, and fresh-request boundary above; partial process or Sandbox cleanup and prior environment reuse are prohibited.
-- Core MUST issue a Sandbox incarnation ID and a Worker ID once and MUST NOT reuse either. A stopped Worker MUST NOT start again under its ID.
-- One Sandbox incarnation MUST have at most one Worker Shim start.
-- A work slot MUST NOT be described or used as a containment for an unproved stop.
-- A draining incarnation MUST NOT admit a new attempt or a new Worker and MUST NOT become accepting again.
-- A drain MUST NOT extend an attempt deadline. Core MUST order the recycle at the cutoff even if a sibling hangs.
-- A wake MUST NOT restore processes, memory or live authority, and MUST authorize again before it admits work.
-- A Worker whose fence is not effective MUST NOT enter a shared Sandbox without the explicit share of the Login owner.
+- A selected Sandbox association MUST constrain placement and MUST NOT grant authority. Equal compatibility MUST NOT substitute another retained association. (`A-SBX-75`; enforced by: review)
+- A work slot MUST NOT be described or used as containment for an unproved stop. The Sandbox incarnation MUST remain the smallest containment unit whose absence an outside owner can prove. (`A-SBX-76`; enforced by: review)
+- Reusable Sandbox slot content MUST NOT become canonical Workspace authority until Core accepts it through the owning storage and synchronization contracts. (`A-SBX-77`; enforced by: review)
+- Runtime capacity MUST remain owned by cleanup until the backend teardown boundary proves that every previously accepted effect and create path terminated. A resource deletion, saved stop result or point-in-time empty probe MUST NOT supply complete release proof. Only an independently established whole-Host fault in the execution host's shared containment, runtime member, receipt store or effect infrastructure MUST invalidate the complete Runtime Epoch; an instance-scoped stop timeout or unknown result MUST NOT. After that whole-Host fault, capacity MUST stay fenced until every carried effect is covered, the prior effect domain is terminated and a fresh Runtime Epoch is ready and free of prior mutable execution state. (`A-SBX-78`; enforced by: review)
+- Deleting a launch-scoped Sandbox MUST NOT force replacement of a compatible shared Runtime Epoch when exact deletion and continued host-to-Sandbox security and adjudication isolation are proved. (`A-SBX-79`; enforced by: review)
+- Co-resident participants and Harnesses in a shared Sandbox MUST belong to distinct Threads in one Workspace and one admitted trust class. Current eligible Workspace members MAY form the trust class of a Workspace-shared retained environment, and different responsible Users alone MUST NOT prohibit co-residency. Narrower source audiences, incompatible credential exposure and independent adjudication MUST still prevent sharing. Any other trust-class expansion MUST require an accepted contract that proves identical visibility and the required isolation level; spare capacity MUST NOT supply that proof. (`A-SBX-80`; enforced by: review)
+- Sandbox MUST remain separate from permission and technical capability. It MUST constrain reachability without making an authorization decision or claiming that reachability grants authority. (`A-SBX-81`; enforced by: review)

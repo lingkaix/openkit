@@ -3,268 +3,196 @@ status: Accepted
 ---
 # Contract Evolution Model
 
-This document owns how OpenKit classifies contract stability, promotes contract surfaces, evolves breaking contracts, and judges implementations against the promoted core model.
+This document owns how OpenKit classifies the stability of a contract surface, how a contract surface is stabilized, promoted, changed and removed, when the retained-data continuity obligation starts and which exceptions it has, the closed core and open extension of every owned data shape, the semantic promise of a settled operation, and how an implementation is judged for conformance.
 
-This document does not own core-document authoring rules, canonical object definitions, protocol record semantics, transport behavior, storage layout, App API endpoints, the current release baseline, or implementation migration plans.
+Retained data and durable promises must stay usable across releases. First-party interfaces and implementations that ship together can change together. [Engineering doctrine](../engineering-doctrine.md) explains the data continuity principle.
 
-## Purpose
-
-OpenKit needs durable product truth without turning every user-facing projection into a long-lived compatibility promise.
-
-This model separates how long a contract must remain meaningful from the mechanism used to stabilize that contract. It lets Core semantics, persisted data, authority boundaries, and portable records mature deliberately while release-coupled APIs, clients, Skills, and user interfaces continue to evolve together.
+This document does not own the rules for writing Core documents ([Core README](README.md)), the meaning of shared objects such as Workspace, Thread, Turn and Item ([Core Concepts](core-concepts.md)), protocol records, envelopes, error shapes and protocol version semantics ([Protocol](protocol.md)), command, event and transport bindings ([Communication](communication.md)), storage layout, retained volumes and backup coverage ([Storage](storage.md)), the two planes of the execution environment and the maintenance hold ([Fault Tolerance](fault-tolerance.md)), the recycle of a Sandbox after a version refusal ([Sandbox](sandbox.md)), operation definition and invocation ([Mediation](mediation.md)), the permission that keeps users from an operation ([Policy](policy.md)), App API endpoints, the current release baseline, implementation migration plans, the class of each individual contract family (the owner of that family), or exact schemas, feature identifiers and version markers (their structured contracts).
 
 ## Principles
 
-- Stability is an explicit property of a contract surface, not a consequence of being public, typed, documented, or implemented.
-- Compatibility obligations rest on retained data. From the first stable release, retained canonical data and authored configuration stay usable while features and implementation change, as Retained Data Continuity below states. First-party surfaces that ship with each release carry no compatibility obligation unless a separately accepted contract creates one, so refactoring deletes obsolete implementation instead of adding compatibility layers, deprecated shims, or dual writes.
-- Durable does not mean immutable. A durable contract may change through an explicit design, version transition, data migration when needed, and matching verification.
-- Release-coupled surfaces may break between coordinated OpenKit releases without deprecation windows, aliases, or compatibility adapters.
-- Experimental and private shapes must not become authority-bearing or persistent dependencies by accident.
-- Product projections must preserve promoted Core meaning without becoming the owner of that meaning.
-- Unknown semantics that affect authority, safety, retention, billing, or security must fail closed, as must an extension that changes how a core field is read. Closed Core, Open Extension below states that rule.
-- Settled mechanisms stay stable, and extension stays open under Closed Core, Open Extension below. Deleting obsolete implementation does not license rewriting a settled mechanism, and it does not conflict with a reader ignoring an unknown additive extension.
-
-## Closed Core, Open Extension
-
-Every owned data shape separates a closed core from an open extension. The shapes are storage records and file formats, directory layouts, configuration, and interface and protocol messages.
-
-A shape that instructs its receiver to perform an effect or carries authority is authority-bearing and MUST refuse unknown fields; a descriptive shape MUST ignore unknown keys outside its closed core.
-
-Each core field's values are a closed set with one owner. An unknown core value fails closed at admission and is never coerced, defaulted, or passed on.
-
-Everything outside the core is open. A reader ignores unknown additive fields, members, files, and entries without an owner first declaring a tolerant location. Ignoring means the reader does not act on the content. Ignored content from a producer outside the reader's trust boundary is not persisted, forwarded, or displayed unless its owner defines that use. Hand-Written Configuration below adds a warning for an unknown key in operator- or user-authored configuration, and that warning does not apply the key.
-
-An extension that changes how a core field is read, or that carries authority or security meaning, is not safely ignorable. Its owner MUST mark it required through the shape's required-feature or equivalent contract gate. A reader that does not understand a required extension MUST fail closed. The rule governs data shapes and their readers. It does not authorize a code extension point before a second variant exists.
+- Stability is an explicit property of a contract surface. A surface does not become stable because it is public, typed, documented or implemented.
+- Compatibility obligations rest on retained data. Retained canonical data and authored configuration stay usable while features and implementation change, as [Retained Data Continuity](#retained-data-continuity) states. A first-party surface that ships with each release carries no compatibility obligation unless a separately accepted contract creates one, so a refactor deletes obsolete implementation instead of adding a compatibility layer, a deprecated shim or a dual write.
+- Durable does not mean immutable. A durable contract changes through an explicit design, a version transition, a data migration when one is needed, and matching verification.
+- Release-coupled surfaces may break between coordinated OpenKit releases without deprecation windows, aliases or compatibility adapters.
+- Experimental and private shapes do not become authority-bearing or persistent dependencies by accident.
+- A product projection preserves promoted Core meaning and does not become the owner of that meaning.
+- Unknown semantics that affect authority, safety, retention, billing or security fail closed, and so does an extension that changes how a core field is read ([Closed Core, Open Extension](#closed-core-open-extension)).
+- Settled mechanisms stay stable, and extension stays open. Deleting obsolete implementation does not license rewriting a settled mechanism, and it does not conflict with a reader that ignores an unknown additive extension.
 
 ## Canonical Terms
 
-`Contract surface` means a named set of semantics, schemas, persisted records, operations, events, manifests, identifiers, or validation behavior that a consumer may depend on.
-
-`Stability class` means the intended lifetime and change discipline of a contract surface.
-
-`Stabilization mechanism` means the concrete method used to preserve and verify a contract, such as an owning document, schema version, conformance fixture, migration, required feature, or exact release identity.
-
-`Current contract` means the accepted contract for the current OpenKit release and every durable contract it consumes.
-
-`Contract evolution` means changing a current contract through the documentation, schema, implementation, migration, and verification required by its stability class and contract kind.
-
-`Breaking change` means a change that removes, renames, tightens, or reinterprets a field, enum value, operation, event, stored shape, capability, authority rule, or validation rule that a supported consumer could depend on.
-
-`Compatibility shim` means code or schema behavior that accepts an obsolete shape only to preserve an old client, old data shape, old alias, or old route after the current contract has moved on.
-
-`Promotion` means intentionally moving a surface into a stronger stability class after its owner, boundaries, verification, and change mechanism are defined.
-
-`Conformance` means an implementation, projection, adapter, or package preserves the OpenKit contracts it claims to support.
-
-`Conformance fixture` means a machine-readable example used to prove that schemas, parsers, generated projections, and implementation behavior agree with a named contract version.
-
-`Required feature` means a declared capability or semantic requirement that a reader must understand before it can safely process a record, manifest, or storage family.
+- `Contract surface` is a named set of semantics, schemas, persisted records, operations, events, manifests, identifiers or validation behavior that a consumer may depend on.
+- `Stability class` is the intended lifetime and change discipline of a contract surface.
+- `Stabilization mechanism` is the concrete method that preserves and verifies a contract, for example an owning document, a schema version, a conformance fixture, a migration, a required feature or an exact release identity.
+- `Current contract` is the accepted contract for the current OpenKit release and every durable contract that it consumes.
+- `Contract evolution` is a change to a current contract through the documentation, schema, implementation, migration and verification that its stability class and its contract kind require.
+- `Breaking change` is a change that removes, renames, tightens or reinterprets a field, an enum value, an operation, an event, a stored shape, a capability, an authority rule or a validation rule that a supported consumer could depend on.
+- `Compatibility shim` is code or schema behavior that accepts an obsolete shape only to keep an old client, an old data shape, an old alias or an old route working after the current contract has moved on.
+- `Promotion` is an intentional move of a surface into a stronger stability class after its owner, boundaries, verification and change mechanism are defined.
+- `Conformance` means that an implementation, a projection, an adapter or a package preserves the OpenKit contracts that it claims to support.
+- `Conformance fixture` is a machine-readable example that proves that schemas, parsers, generated projections and implementation behavior agree with a named contract version.
+- `Required feature` is a declared capability or semantic requirement that a reader must understand before it can safely process a record, a manifest or a storage family.
 
 ## Two-Axis Stability Model
 
-Every intentional contract surface is classified on two independent axes:
+Every intentional contract surface has a place on two independent axes:
 
-1. A stability class states how long consumers may depend on its meaning.
-2. A stabilization mechanism states how that meaning is represented, changed, and verified.
+1. Its stability class states how long consumers may depend on its meaning.
+2. Its stabilization mechanism states how that meaning is represented, changed and verified.
 
-A schema is not automatically durable, and a durable semantic contract does not require one universal schema mechanism. The owning baseline or aspect must state both axes when the classification is not obvious from the defaults in this document.
+A schema is not automatically durable, and a durable semantic contract does not need one universal schema mechanism.
+
+- When the defaults in [Default Classification](#default-classification) leave either axis unclear, the owning Core aspect or the family's accepted structured contract MUST state both axes. An archived clause counts as a structured contract while it remains binding under the repository's archive rule (DM-8). (`A-EVO-1`; enforced by: review)
 
 ## Stability Classes
 
-| Class | Consumer promise | Breaking-change rule |
-| --- | --- | --- |
-| `Durable` | Meaning remains coherent across ordinary OpenKit releases and persisted or portable history remains processable. | Requires an accepted design, explicit version or feature transition where applicable, migration for affected persisted truth, and matching conformance evidence. No compatibility layer, deprecated shim, or dual write is added, except to satisfy a separately accepted contract obligation. A bounded accepted one-way migration is not a shim. |
-| `Release-coupled` | Supported components work only as one exact OpenKit release set. Cross-release compatibility is not promised. | May break in the next coordinated release when all first-party producers and consumers change together, old shapes are removed, and version mismatch fails with a typed diagnostic. |
-| `Experimental` | The surface is available for bounded learning and may change or disappear without migration or deprecation. | May break or be removed, but must remain visibly marked and must not carry authority or become the only representation of durable product truth. |
-| `Private` | The surface is an implementation detail with no consumer contract. | May change freely inside its owner, but boundary checks must prevent it from leaking into durable, release-coupled, persisted, exported, or user-visible contracts. |
+- `Durable`: the meaning stays coherent across ordinary OpenKit releases, and persisted or portable history stays processable. It is the only class that promises cross-release semantic continuity.
+- `Release-coupled`: supported components work only as one exact OpenKit release set. It promises correctness inside the same release, not a support window, and no compatibility across releases.
+- `Experimental`: the surface is available for bounded learning and may change or disappear without migration or deprecation. It is an intentional learning surface.
+- `Private`: the surface is an implementation detail with no consumer contract. It is the default for implementation details that nobody deliberately exposed.
 
-`Durable` is the only class that promises cross-release semantic continuity. `Release-coupled` promises same-release correctness, not a support window. `Experimental` is an intentional learning surface. `Private` is the default for implementation details that have not been deliberately exposed.
+Each class has its own breaking-change rule:
+
+- A breaking change to a `Durable` surface MUST have an accepted design, an explicit version or feature transition where one applies, a migration for the affected persisted data, and matching conformance evidence. It MUST NOT add a compatibility layer, a deprecated shim or a dual write, except to satisfy a separately accepted contract obligation. A bounded, accepted one-way migration is not a shim. (`A-EVO-2`; enforced by: review)
+- A `Release-coupled` surface MAY break in the next coordinated release when all first-party producers and consumers change together, the old shapes are removed, and a version mismatch fails with a typed diagnostic. (`A-EVO-3`; enforced by: review)
+- An `Experimental` surface MAY break or be removed, but it MUST stay visibly marked, and it MUST NOT carry authority or become the only representation of a durable source of truth. (`A-EVO-4`; enforced by: review)
+- A `Private` surface MAY change freely inside its owner, but boundary checks MUST stop it from leaking into a durable, release-coupled, persisted, exported or user-visible contract. (`A-EVO-5`; enforced by: review)
 
 ## Default Classification
 
-- Accepted Core semantics and invariants are `Durable`.
-- From the first stable release, retained canonical data and authored configuration are `Durable` representations under Retained Data Continuity below. Portable formats, authority boundaries, and cross-release protocol families are `Durable` only when an owning document or accepted baseline explicitly identifies them and defines their evolution mechanism.
-- App APIs, generated API projections, first-party clients, bundled CLIs, unified Skills, Web projections, and other presentation or operation surfaces are `Release-coupled` by default.
-- Operation semantic contracts stay `Release-coupled` until the launch boundary in Operation Semantic Promise. At the launch boundary, settled operation semantic contracts become `Durable`, with Operation Semantic Promise as their evolution rule; their transport, packaging and user-interface projections remain at their existing stability classes.
-- A surface explicitly labeled experimental is `Experimental` until promotion.
-- Package layout, database engine details, provider-native payloads, adapter-native events, backend handles, local paths, process commands, caches, and diagnostics internals are `Private` unless deliberately promoted.
-- A surface without an intentional owner and classification must not be treated as a contract merely because a consumer can currently observe it.
+These defaults decide the class of a surface when its owner states no explicit exception.
+
+- Accepted Core semantics and invariants MUST be `Durable`. (`A-EVO-6`; enforced by: review)
+- From the first stable release, retained canonical data and authored configuration MUST be `Durable` representations under [Retained Data Continuity](#retained-data-continuity). A portable format, authority boundary or cross-release protocol family MUST be classified as `Durable` only if the owning Core aspect or the family's accepted structured contract explicitly identifies it as such and defines how it evolves. This includes archived clauses that remain binding under the repository's archive rule (DM-8). (`A-EVO-7`; enforced by: review)
+- App APIs, generated API projections, first-party clients, bundled CLIs, unified Skills, Web projections, and other presentation or operation surfaces MUST be `Release-coupled` by default. (`A-EVO-8`; enforced by: review)
+- A surface that is explicitly labeled experimental MUST be `Experimental` until promotion. (`A-EVO-9`; enforced by: review)
+- Package layout, database engine details, provider-native payloads, adapter-native events, backend handles, local paths, process commands, caches and diagnostics internals MUST be `Private` unless deliberately promoted. Implementation-private payloads, native runtime logs, provider-native events, backend diagnostics, launch commands, absolute local paths and environment variables MUST NOT become supported contracts by accident. (`A-EVO-10`; enforced by: review)
+- A surface without an intentional owner and classification MUST NOT be treated as a contract only because a consumer can observe it now. (`A-EVO-11`; enforced by: review)
+- A compatibility promise to an independently versioned third-party client MUST come from a separately accepted support policy and an explicit promotion of the relevant API surface. (`A-EVO-12`; enforced by: review)
+
+Operation semantic contracts follow [Operation Semantic Promise](#operation-semantic-promise).
+
+## Closed Core, Open Extension
+
+Every owned data shape separates a closed core from an open extension. Owned data shapes are storage records and file formats, directory layouts, configuration, and interface and protocol messages. A shape that instructs its receiver to perform an effect, or that carries authority, is authority-bearing; another shape is descriptive. A reader that ignores content does not act on it.
+
+- An authority-bearing shape MUST refuse unknown fields. A descriptive shape MUST ignore unknown keys outside its closed core. (`A-EVO-13`; enforced by: review)
+- The values of each core field are a closed set with one owner. An unknown core value MUST fail closed at admission and MUST NOT be coerced, defaulted or passed on. (`A-EVO-14`; enforced by: review)
+- A reader MUST ignore unknown additive fields, members, files and entries outside the closed core, and MUST NOT require an owner to declare a tolerant location first. (`A-EVO-15`; enforced by: review)
+- Ignored content from a producer outside the reader's trust boundary MUST NOT be persisted, forwarded or displayed unless its owner defines that use. (`A-EVO-16`; enforced by: review)
+- An extension that changes how a core field is read, or that carries authority or security meaning, is not safely ignorable. Its owner MUST mark it required through the shape's required-feature gate or an equivalent contract gate, and a reader that does not understand it MUST fail closed and MUST NOT ignore or infer it. (`A-EVO-17`; enforced by: review)
+
+This rule governs data shapes and their readers. It does not authorize a code extension point before a second variant exists. [Hand-Written Configuration](#hand-written-configuration) adds a warning for an unknown key in authored configuration, and the warning does not apply the key.
 
 ## Retained Data Continuity
 
-OpenKit's data-continuity obligation starts with the first stable release, `v0.1.0`. Before that release, a change MAY reset deployment data instead of migrating it. A prerelease does not start the obligation. Teams MUST already design owned shapes for stable storage and file formats and safe retention and reading after release. Closed Core, Open Extension applies now. This rule applies the engineer's interpretation of root AGENTS.md clauses NONNEG-001 and COMPAT-001 for versions before `v0.1.0`. NONNEG-001 remains unchanged. COMPAT-001 removes duplicated text; its conditional carry-forward instruction retains the accepted migration rule.
+Retained canonical data includes file-backed records, persisted protocol records, retained evidence (including non-authorizing and diagnostic evidence), and source-of-truth database records.
 
-One accepted storage-cutover exception to continuity applies. The storage cutover verifies a cold archive and reinstalls on a fresh root. At v0.2.0 release each journal contains one frozen baseline and OpenKit-owned retained version tags start at 1. Subsequent owner migrations follow their normal update rules. External protocol version owners retain their existing authority. The v0.2.0 binary MUST refuse roots without its baseline identity, and the in-platform updater MUST refuse the 0.1.x to 0.2.0 transition. Rollback MUST restore the predecessor image and verified whole-root archive as a pair with its protected bindings. Ordinary carried-forward continuity applies after this cutover.
+- The first stable release starts the continuity obligation. A prerelease does not start it. From that release onward, retained canonical data and authored configuration MUST stay usable as features, implementations and projections change. Before that release, a deployment MAY reset its data instead of migrating it. (`A-EVO-18`; enforced by: review)
+- Once the obligation applies, a change MUST extend a retained format additively or carry it forward through an accepted one-way migration. A temporary migration path MUST have that accepted design. A permanent legacy reader or a dual write MUST NOT exist. Removing retained data MUST have an explicit data-retirement decision. (`A-EVO-19`; enforced by: review)
+- The owning implementation of retained data MAY stay `Private`. App API responses and execution contracts delivered to Workers stay `Release-coupled` unless separately promoted. A reset permission changes no semantic owner, and Core semantics stay `Durable`. (`A-EVO-20`; enforced by: review)
+- Opaque Worker volumes, native agent history and retained images MUST follow the same continuity start condition under [Storage](storage.md), without an OpenKit format promise. Rebuildable derivatives, caches, disposable diagnostics and operational telemetry keep the classifications of their owners. (`A-EVO-21`; enforced by: review)
+- If a release cannot read the retained data of the previous release, its release record and its operator procedure MUST state that limit. (`A-EVO-22`; enforced by: review)
+- An explicit operator reset MUST preserve the protected deployment accounts under their deployment-operation owner. Startup MUST NOT reset data automatically. A reset permission MUST NOT waive authorization, effect-domain fencing, credential handling or another safety baseline rule, and retention holds, revocation, authorization and unresolved effects stay binding during a reset. (`A-EVO-23`; enforced by: review)
+- A reset MUST NOT serve as boot-time rewriting, migration failure recovery, an external-effect replay, or permission to widen an existing automated update grant. Completed cutovers stand. (`A-EVO-24`; enforced by: review)
+- The [storage cutover](#storage-cutover) is the sole exception after the first stable release. All other stable updates MUST preserve retained data. (`A-EVO-25`; enforced by: review)
 
-v0.2.0 is authorized as an explicit reset for dev, a1 and a2 only. For those deployments, v0.2.0 MUST be installed fresh without retained 0.1 data. v0.2.0 MUST NOT include a reader for 0.1 retained data, a migration path from 0.1, or a general user reset procedure. The v0.2.0 in-place window ends at the v0.2.0 tag. Inside that window, a settled App API operation MAY change in place. The breaking list is the `### Breaking operation changes` section under `## Changes since the previous candidate` in `release-notes/v0.2.0.md`, not a separate file. Each such landing MUST replace the recorded digest and add one line for that change to the breaking list. The line MUST use the form ``- `operation id` `old digest` → `new digest` — non-empty reason``.
+### Storage Cutover
 
-If a release cannot read the previous release's retained data, its release record and operator procedure MUST state that limit. An explicit operator reset MUST preserve the protected deployment accounts under their deployment-operation owner. Startup MUST NOT reset data automatically. The reset permission does not waive authorization, effect-domain fencing, credential handling, or other safety baseline rules.
+The storage cutover establishes a new baseline once. It requires a verified offline archive and a fresh installation. Later migrations follow the normal continuity rules. External protocols keep their own versions. The [retained format register](retained-format-register.json) identifies the exact release boundary, deployments and starting versions.
 
-From `v0.1.0`, retained canonical data and authored configuration are `Durable` representations. Their processing contract keeps them usable while features, implementation, and projections change. The owning implementation may remain `Private`. App API responses and execution contracts delivered to Workers remain `Release-coupled` unless separately promoted. Core semantics remain Durable; the pre-stable reset permission changes no semantic owner.
-
-- Retained canonical data includes file-backed records, persisted protocol records, retained evidence, and SQLite source-of-truth records. Retained evidence includes non-authorizing and diagnostic evidence. The obligation starts at `v0.1.0` for all of them.
-- Once the obligation applies, changes MUST extend retained formats additively or carry them forward through an accepted one-way migration. A temporary migration path requires that accepted design. Permanent legacy readers and dual writes are forbidden. Removing retained data requires an explicit data-retirement decision.
-- Readers ignore unknown additive content outside the closed core. Generated configuration, execution contracts, and record schemas follow Closed Core, Open Extension. Unknown core values and unsupported required or authority-bearing semantics fail closed.
-- Opaque Worker volumes, native agent history, and retained images follow the same continuity start condition under Core Storage, without an OpenKit format promise. Rebuildable derivatives, caches, disposable diagnostics, and operational telemetry keep their owners' classifications.
-- Completed cutovers stand. After v0.1.0 the sole authorized reset is the v0.2.0 fresh-root cutover for dev, a1 and a2 described above. All other stable-release updates follow retained-data continuity. Retention holds, revocation, authorization, and unresolved effects remain binding during a reset. A reset is not boot-time rewriting, migration failure recovery, an external-effect replay, or permission to widen an existing automated update grant.
+- Only the deployments explicitly authorized for this cutover MAY reset. They MUST install on a fresh root without predecessor data. The cutover release MUST NOT include a reader or migration path for predecessor data or offer users a general reset procedure. (`A-EVO-26`; enforced by: review)
+- The cutover release MUST refuse a root without its baseline identity. The in-platform updater MUST refuse the transition from the predecessor series to this release. (`A-EVO-27`; enforced by: review)
+- A rollback MUST restore the predecessor image and the verified whole-root archive as a pair, with its protected bindings. (`A-EVO-28`; enforced by: review)
+- Until the cutover release is tagged, a settled App API operation MAY change its semantic contract in place and keep its identifier. Each change MUST replace the recorded semantic digest and add one entry to the single list of breaking operation changes published in the release notes. Each entry MUST give the operation identifier, both digests and a reason. (`A-EVO-29`; enforced by: check:scripts/validate-operation-stability.mjs, review)
 
 ### Retained Records And Views
 
-From the v0.2.0 baseline, one test decides whether a stored record of the execution environment is retained. [Fault Tolerance](fault-tolerance.md#planes) owns the two planes that the test uses.
+From the cutover baseline, one test decides whether a stored record of the execution environment is retained. [Fault Tolerance](fault-tolerance.md#planes) owns the Decision Plane and the Observation Plane that the test uses.
 
-1. The meaning of an identifier, a hash input, a key input, a proof value and a receipt value is final at the v0.2.0 baseline.
-2. Every record of the Decision Plane is retained: a decision with its desired state, its draining state and its latches; an exclusion claim; an effect; a receipt. Each reference that recovery follows after a lifetime ended is retained too: a join to a previous execution-substrate epoch, an open operation key, a fingerprint, an attachment generation. A retained record changes only by an additive forward migration.
-3. A record of the Observation Plane is a view: observed state, readiness, heartbeat, counts, the capacity view, and private runtime directories of a Host. The test for a view is this: when every such record is dropped at any moment, the result is a new report and never a decision. A release MAY drop views when it opens a root. A private runtime directory is dropped only after its writer is fenced.
-4. An observation that a decision cites as its proof is retained with that decision.
-5. For a record in doubt, name its last durable reader. A reader that runs after the lifetime of the writer ended makes the record retained. The lifetime of an execution-substrate epoch is not an exemption: recovery reads records of a previous epoch.
-6. A reader of a retained record handles several rows where the model allows several units. A limit on the number of units is configuration and is not part of a format.
+- The meaning of an identifier, a hash input, a key input, a proof value and a receipt value MUST be final at the cutover baseline. (`A-EVO-30`; enforced by: review)
+- Every record of the Decision Plane MUST be retained: a decision with its desired state, its draining state and its latches; an exclusion claim; an effect; a receipt. Each reference that recovery follows after a lifetime ended MUST be retained too: a join to a previous epoch of the execution environment, an open operation key, a fingerprint, an attachment generation. A retained record MUST change only by an additive forward migration. (`A-EVO-31`; enforced by: review)
+- A record of the Observation Plane is a view: observed state, readiness, heartbeat, counts, the capacity view, and the private runtime directories of a Host. The test for a view is this: when every such record is dropped at any moment, the result is a new report and never a decision. A release MAY drop views when it opens a root. A private runtime directory MUST be dropped only after its writer is fenced. (`A-EVO-32`; enforced by: review)
+- An observation that a decision cites as its proof MUST be retained with that decision. (`A-EVO-33`; enforced by: review)
+- If a durable reader needs a record after its writer has stopped, the record MUST be retained. This includes records of previous execution environments that recovery still reads. (`A-EVO-34`; enforced by: review)
+- A reader of a retained record MUST handle several rows where the model allows several units. A limit on the number of units is configuration and MUST NOT be part of a format. (`A-EVO-35`; enforced by: review)
 
 ## Operation Semantic Promise
 
-Before the launch boundary, an operation's semantic contract is `Release-coupled` and may change with the coordinated release under the release-coupled rules in this document. The launch boundary is publication of the first stable `v0.1.0` release. Publication starts the promise below.
+The launch boundary is the publication of the first stable release. Publication starts the promise below. An operation has one of three stability markers: settled, release-coupled or experimental. An experimental operation is an unsettled feature that carries no authority. The marker is release metadata, and the semantic promise starts at publication, independently of the marker of each retained format.
 
-Every shipped operation definition MUST carry a `stability` marker: `settled`, `release-coupled`, or `experimental`. Discovery MUST expose that marker. Classify operations by these rules:
+- Before the launch boundary, an operation semantic contract MUST stay `Release-coupled` and changes with the coordinated release under the release-coupled rules. At the launch boundary, a settled operation semantic contract MUST become `Durable`, with this section as its evolution rule, and its transport, packaging and user-interface projections MUST stay at their existing stability classes. (`A-EVO-36`; enforced by: review)
+- Every shipped operation definition MUST carry a stability marker, and discovery MUST expose that marker. (`A-EVO-37`; enforced by: check:scripts/validate-operation-stability.mjs, review)
+- An operation MUST be settled when any actual retained authored reference, delivered-Skill dependency or accepted real-use invocation qualifies it. Concrete bindings, including user-authored bindings, are actual references; a schema that could name any operation is not. A delivered Skill qualifies an operation only when it depends on the operation; a literal ID alone does not prove that dependency. Dynamic discovery dependencies MUST be inventoried, and unknown evidence MUST stay unknown. (`A-EVO-38`; enforced by: review)
+- Every other operation that first-party clients or runtime discovery need, including authority-bearing operations such as bootstrap and administration, MUST be release-coupled. A release-coupled operation MUST require an exact release identity, same-release conformance and a typed mismatch failure; its retained outputs and bindings keep their own continuity. (`A-EVO-39`; enforced by: review)
+- Only a feature that is deliberately not shipped MAY be excluded from discovery and dispatch. (`A-EVO-40`; enforced by: review)
+- After the launch boundary, a settled operation semantic contract is frozen and MUST NOT be modified in place, except for a settled App API operation inside the [period before the cutover release is tagged](#storage-cutover). The frozen contract is the operation's input and output meaning, its effects and its declared authority requirements. Transport placement, packaging and user-interface details are not frozen and stay with their owners at their existing stability class. (`A-EVO-41`; enforced by: check:scripts/validate-operation-stability.mjs)
+- Outside that exception, a later release MAY only add, deprecate or retire a settled operation, and an operation ID MUST NOT be reused. (`A-EVO-42`; enforced by: check:scripts/validate-operation-stability.mjs)
+- Deprecation MUST keep the same operation invocable under its existing semantic contract. It MAY name an optional replacement, and it MUST NOT redirect the call or add a second shape. (`A-EVO-43`; enforced by: review)
+- Retirement in a later release MUST remove the operation from discovery and execution, and a call MUST then fail with a typed error, not through a compatibility adapter. (`A-EVO-44`; enforced by: review)
+- An implementation repair that restores the accepted semantic contract is not a new meaning. Current policy, resource state, revocation and effect preconditions MAY still deny an unchanged operation. (`A-EVO-45`; enforced by: review)
+- An operation change alone MUST NOT authorize discarding retained records or captured bindings. They follow [Retained Data Continuity](#retained-data-continuity) at its stated release boundary, including the single storage cutover exception, also when an operation changes before launch. (`A-EVO-46`; enforced by: review)
 
-- `settled`: any actual retained authored reference, delivered-Skill dependency, or accepted real-use invocation qualifies the operation. Concrete bindings include user-authored bindings. A schema that could name any operation is not an actual reference. A delivered Skill must depend on the operation; a literal id alone does not prove that dependency. Inventory dynamic discovery dependencies; unknown evidence stays unknown.
-- `release-coupled`: everything else that first-party clients or runtime discovery need, including authority-bearing operations such as bootstrap and administration. These operations require exact release identity, same-release conformance and typed mismatch failure. Their retained outputs and bindings keep their own continuity.
-- `experimental`: unsettled non-authority features.
-
-Only features deliberately not shipped may be excluded from discovery and dispatch. The marker is release metadata; the existing semantic promise starts at publication, independently of each retained format's marker.
-
-Except for a settled App API operation inside the v0.2.0 in-place window, a settled operation's semantic contract is frozen after that boundary. The frozen contract is the operation's input and output meaning, its effects, and its declared authority requirements. At the launch boundary, settled operation semantic contracts become `Durable`, with Operation Semantic Promise as their evolution rule; their transport, packaging and user-interface projections remain at their existing stability classes. This promise is that evolution rule. Transport placement, packaging, and user-interface details are not frozen by this promise and stay with their owners at their existing stability class. Outside that exception, a settled operation is not modified in place. Outside that exception, a later release may only add an operation, deprecate an operation, or retire an operation, and an operation id is never reused. Deprecation keeps that same operation invocable under its existing semantic contract, may name an optional replacement, and does not redirect the call or add a second shape. Retirement in a later release removes the operation from discovery and execution, and a call fails with a typed error rather than through a compatibility adapter. An implementation repair that restores the accepted semantic contract is not a new meaning. Current policy, resource state, revocation, and effect preconditions may still deny an unchanged operation.
-
-Retained Data Continuity applies at its stated release boundary. An operation change alone does not authorize discarding retained records or captured bindings. Retained bindings and records follow Retained Data Continuity, including its single named v0.2.0 exception. Deprecation and retirement, stated above, remain release decisions. Blocking is a deployment decision and is not a change to the operation definition. An operation the deployment cannot support is an availability condition its owner already reports, and that condition is not policy. An owner's or administrator's choice to keep users from an operation is a permission, deferred to the Policy Kernel implementation and later user-configurable. This document does not define that permission. The architecture keeps room for it by making the canonical operation id usable as a policy resource and by admitting every invocation once through its primary policy operation, and this document does not own those mechanisms.
-
-The release-coupled break rule in Principles still applies to operation semantic contracts before the launch boundary. It still applies to transport, packaging, and user-interface surfaces after that boundary.
+Deprecation and retirement are release decisions. Blocking an operation is a deployment decision and does not change the operation definition. An operation that the deployment cannot support is an availability condition that its owner already reports, and it is not policy. An owner's or an administrator's choice to keep users from an operation is a permission that [Policy](policy.md) owns; this document does not define it.
 
 ## Stabilization Mechanisms
 
-| Contract kind | Required stabilization mechanism |
-| --- | --- |
-| Core semantics and lifecycle invariants | One canonical Core owner, normative invariants, explicit promotion, and conformance coverage at every claimed projection. |
-| Durable protocol or schema family | Explicit version identity, strict schemas as the source of truth for the known core, generated schema drift checks where applicable, valid and invalid fixtures, and capability or required-feature discovery for an extension that changes how a core field is read or carries authority or security meaning. Readers do not reject unknown additive content. |
-| Persisted data and storage ownership | Schema or layout version, source-of-truth declaration, and recovery behavior. Retained Data Continuity determines when breaking changes require a one-way migration, migration report, and continuity verification, or permit an explicit pre-stable reset. |
-| Export and portable manifests | Format version, exact inventory and integrity validation, required-feature handling, and import fixtures and explicit identity or authority rebinding rules for any import an owner accepts. Lossless re-import into OpenKit is not an export requirement. |
-| Backup and restore | A mechanism separate from export: consistency and integrity validation, restore round-trip tests, identity handling, and recovery behavior for retained data. |
-| Identity, permission, vault, audit, retention, or other authority-bearing semantics | Strict validation, deny-by-default behavior, required-feature or minimum-contract gating for new authority, redaction, durable attribution, and fail-closed handling for unsupported semantics. |
-| Release-coupled operation and presentation surfaces | One source of truth, exact contract identity or digest, same-release contract coverage, typed incompatibility, and removal of superseded aliases or parallel shapes. |
-| Experimental surfaces | Visible experimental marker, bounded owner and purpose, no authority-bearing use, no exclusive ownership of durable truth, and an explicit promotion or removal decision before release. |
-| Private implementation surfaces | Cohesive local ownership and boundary tests that prevent accidental projection into supported contracts. |
+Each contract kind uses its own stabilization mechanism:
+
+- Core semantics and lifecycle invariants MUST have one canonical Core owner, normative invariants, explicit promotion, and conformance coverage at every claimed projection. (`A-EVO-47`; enforced by: review)
+- A durable protocol or schema family MUST have an explicit version identity, strict schemas as the source of truth for the known core, generated schema drift checks where they apply, valid and invalid fixtures, and capability or required-feature discovery for an extension that changes how a core field is read or that carries authority or security meaning. Its readers MUST NOT reject unknown additive content. (`A-EVO-48`; enforced by: review)
+- Persisted data and storage ownership MUST have a schema or layout version, a source-of-truth declaration and recovery behavior. [Retained Data Continuity](#retained-data-continuity) decides when a breaking change needs a one-way migration, a migration report and continuity verification, or when it MAY use an explicit pre-stable reset. (`A-EVO-49`; enforced by: review)
+- An export or a portable manifest MUST have a format version, exact inventory and integrity validation, and required-feature handling, and, for any import that an owner accepts, import fixtures and explicit identity or authority rebinding rules. Lossless re-import into OpenKit is not an export requirement. (`A-EVO-50`; enforced by: review)
+- Backup and restore MUST be a mechanism separate from export, with consistency and integrity validation, restore round-trip tests, identity handling, and recovery behavior for retained data. (`A-EVO-51`; enforced by: review)
+- Identity, permission, Vault, audit, retention and other authority-bearing semantics MUST have strict validation, deny-by-default behavior, required-feature or minimum-contract gating for new authority, redaction, durable attribution, and fail-closed handling for unsupported semantics. (`A-EVO-52`; enforced by: review)
+- A release-coupled operation or presentation surface MUST have one source of truth, an exact contract identity or digest, same-release contract coverage, a typed incompatibility, and removal of superseded aliases and parallel shapes. Its consumers MUST fail with a typed incompatibility instead of guessing across an unknown contract identity. (`A-EVO-53`; enforced by: review)
+- An experimental surface MUST have a visible experimental marker, a bounded owner and purpose, no authority-bearing use, no exclusive ownership of a durable source of truth, and an explicit promotion or removal decision before release. (`A-EVO-54`; enforced by: review)
+- A private implementation surface MUST have cohesive local ownership and boundary tests that prevent its accidental projection into supported contracts. (`A-EVO-55`; enforced by: review)
 
 ## Promotion Rules
 
-A surface may be promoted only when all of the following are true:
-
-- its owner and non-owner boundaries are explicit
-- its intended consumers and stability class are explicit
-- its semantic invariants are settled
-- its schema, version, feature, migration, or release-identity mechanism is defined as applicable
-- its valid, invalid, mismatch, and failure behavior is verifiable
-- for each owned data shape, its closed core and open extension are explicit, and an unknown core value fails closed at admission
-- authority-bearing unknowns fail closed
-- all existing first-party projections agree with the promoted meaning or are explicitly outside the claim
-
-Promotion from `Experimental` or `Private` is a contract change. Existing accidental consumers do not force promotion and do not create a compatibility obligation.
+- A surface MAY be promoted only when all of these are true: its owner and non-owner boundaries are explicit; its intended consumers and stability class are explicit; its semantic invariants are settled; its schema, version, feature, migration or release-identity mechanism is defined as it applies; its valid, invalid, mismatch and failure behavior is verifiable; for each owned data shape, its closed core and open extension are explicit and an unknown core value fails closed at admission; authority-bearing unknowns fail closed; and every existing first-party projection agrees with the promoted meaning or is explicitly outside the claim. (`A-EVO-56`; enforced by: review)
+- Promotion from `Experimental` or `Private` is a contract change. Existing accidental consumers MUST NOT force a promotion and MUST NOT create a compatibility obligation. (`A-EVO-57`; enforced by: review)
 
 ## Demotion And Removal
 
-- A `Durable` surface may be removed or reinterpreted only through an accepted design and a versioned transition that preserves or explicitly migrates affected durable truth.
-- A `Release-coupled` surface may be replaced in the next coordinated release without a deprecation period, but old producers, consumers, aliases, routes, schemas, and tests must be removed together.
-- An `Experimental` surface may be removed directly after its bounded evidence and any accepted conclusions are retained.
-- A `Private` surface may be changed or deleted inside its owner without a contract process.
-- A surface must not be relabeled to a weaker class merely to avoid an applicable migration or verification obligation. The accepted pre-stable reset boundary does not demote Core semantics.
+- A `Durable` surface MAY be removed or reinterpreted only through an accepted design and a versioned transition that preserves or explicitly migrates the affected durable data. (`A-EVO-58`; enforced by: review)
+- A `Release-coupled` surface MAY be replaced in the next coordinated release without a deprecation period, but its old producers, consumers, aliases, routes, schemas and tests MUST be removed together. (`A-EVO-59`; enforced by: review)
+- An `Experimental` surface MAY be removed directly after its bounded evidence and any accepted conclusions are retained. (`A-EVO-60`; enforced by: review)
+- A `Private` surface MAY be changed or deleted inside its owner without a contract process. (`A-EVO-61`; enforced by: review)
+- A surface MUST NOT be relabeled to a weaker class only to avoid an applicable migration or verification obligation. The accepted pre-stable reset boundary does not demote Core semantics. (`A-EVO-62`; enforced by: review)
 
-After the launch boundary, replacement of a settled operation's semantic contract follows Operation Semantic Promise. The release-coupled demotion rule still applies before that boundary, and it still applies to transport, packaging, and user-interface surfaces.
-
-## Boundaries And Non-Goals
-
-This document owns stability classes, stabilization mechanisms, retained data continuity, the closed core and open extension of every owned data shape, promotion and demotion rules, strictness expectations, conformance dimensions, the lifecycle of breaking changes, and the post-launch operation semantic promise.
-
-This document does not classify the current release's individual contract families. A baseline specification owns that inventory because implementation readiness and current scope change more frequently than Core doctrine.
-
-This document does not define the canonical meaning of `Workspace`, `Thread`, `Turn`, `Item`, protocol envelopes, storage records, permission decisions, capability calls, usage records, audit events, knowledge records, or deployment shapes.
-
-This document does not require migration shims for old data. A one-time migration preserves durable truth without keeping an obsolete runtime reader.
-
-This document does not create a compatibility promise for independently versioned third-party clients. Such a promise requires a separately accepted support policy and an explicit promotion of the relevant API surface.
-
-This document does not promote transport placement, packaging, or user-interface details into the operation semantic promise, and that promise does not change Retained Data Continuity. It does not define the blocking permission or an availability report. Blocking remains the deployment decision stated in Operation Semantic Promise. An operation the deployment cannot support is an availability condition its owner already reports, and an owner's or administrator's choice to keep users from an operation is a permission deferred to the Policy Kernel. Neither case changes the operation definition.
-
-## Invariants
-
-- Every supported surface MUST follow its declared stability class and stabilization mechanism.
-- Refactoring MUST remove obsolete implementations rather than add compatibility layers, deprecated shims, or dual writes. A breaking change to retained data MUST follow Retained Data Continuity, including its stable-release boundary and explicit pre-stable reset conditions. A temporary migration path exists only when the accepted design defines one. Any transition that a separately accepted contract requires MUST follow that contract's lifecycle; it is not an exception for preserving obsolete code.
-- Product projections, App APIs, adapters, storage layers, runtime bridges, Skills, CLIs, and UI read models MUST NOT redefine Core concepts they only project.
-- Implementation-private payloads, native runtime logs, provider-native events, backend diagnostics, launch commands, absolute local paths, and environment variables MUST NOT become supported contracts by accident.
-- Newly introduced external dependencies MUST use official unmodified releases. Missing stock capability MUST be handled through a bounded local guard, upstream change, or design reconsideration rather than a dependency fork, patch, or monkey-patch; previously authorized vendor snapshots retain their existing governed status.
-- Any change to a promoted aspect MUST update the owning document, matching schemas or fixtures, affected migrations, and the implementation tests that enforce the behavior.
-- A reader MUST ignore unknown additive fields, members, files, and entries outside the closed core and MUST NOT require a tolerant location before doing so. A writer SHOULD preserve those fields when it rewrites the same canonical record. An unknown core value MUST fail closed at admission and MUST NOT be coerced, defaulted, or passed on. An extension that changes how a core field is read, or that carries authority or security meaning, MUST be marked required by its owner, and a reader that does not understand it MUST fail closed rather than ignore or infer it. Ignored content from a producer outside the reader's trust boundary MUST NOT be persisted, forwarded, or displayed unless its owner defines that use.
-- Release-coupled consumers MUST fail with a typed incompatibility instead of guessing across an unknown contract identity.
-- Before the launch boundary, an operation semantic contract MUST remain `Release-coupled`. At the launch boundary, a settled operation semantic contract MUST become `Durable`, with Operation Semantic Promise as its evolution rule, and its transport, packaging, and user-interface projections MUST remain at their existing stability classes. After that boundary, a settled operation's semantic contract MUST change only by addition, deprecation, or retirement, except that before the v0.2.0 tag a settled App API operation MAY keep its id and change its digest in place when the `### Breaking operation changes` section of `release-notes/v0.2.0.md` lists the exact old digest, the new digest, and a reason. An operation id MUST NOT be reused, and the freeze MUST cover input and output meaning, effects, and declared authority requirements. Retained records and captured bindings MUST follow Retained Data Continuity at its stated release boundary, including when an operation changes before launch.
-
-## Conformance Dimensions
-
-`Core model conformance` means an implementation preserves the Core object boundaries, naming rules, ownership hierarchy, and contract-evolution rules.
-
-`Protocol conformance` means an implementation preserves the claimed protocol version, IDs, request IDs, event envelopes, error shapes, ordering rules, item lifecycle, and schema rules.
-
-`Product projection conformance` means an App API, client, Skill, CLI, UI, adapter, storage layer, or external bridge projects the Core model without redefining it.
-
-`Boundary conformance` means an implementation does not expose private runtime config, provider state, OAuth state, diagnostics, backend paths, worker-private handles, launch commands, or environment variables as promoted Core contracts.
-
-Conformance dimensions describe what is being verified. They are not stability levels and must not be used as substitutes for `Durable`, `Release-coupled`, `Experimental`, or `Private`.
-
-## Partial Conformance
-
-An implementation may claim conformance only for the contract families it actually supports.
-
-Deferring implementation does not permit redefining a promoted concept, using conflicting names, emitting shapes that block later implementation, or claiming a complete surface when required producers or enforcement points are absent.
-
-## Schema And Fixture Conformance
-
-Strict schemas are the source of truth for the known core of protocol and release-coupled payloads. Readers do not reject unknown additive content; they ignore it under Closed Core, Open Extension. Forward-compatible live stream readers may preserve unknown optional event or payload families, and fixtures for known records, commands, and events must continue to use strict schemas for that known core.
-
-Conformance coverage should include, where relevant:
-
-- IDs, timestamps, and request correlation
-- event envelope shape and stream ordering
-- item lifecycle and item-delta compatibility
-- valid and invalid schema examples
-- exact contract or protocol identity
-- additive optional field handling, including that readers ignore unknown additive content and do not reject it
-- unsupported required-feature handling
-- unknown core values failing closed without coercion, defaulting, or passing on
-- authority-bearing fail-closed behavior
-- export boundaries for private schemas
-- migration and data-continuity evidence for durable persisted changes
-
-Every fixture file that targets a versioned family MUST identify the version or contract identity it targets.
+After the launch boundary, the replacement of a settled operation semantic contract follows [Operation Semantic Promise](#operation-semantic-promise).
 
 ## Change Rules
 
-| Change | Rule |
-| --- | --- |
-| Add optional descriptive field | Requires schema, fixture or test, and documentation updates for the owner. Readers that do not understand it ignore it when it stays outside the closed core and is not required. An extension that changes how a core field is read, or carries authority or security meaning, MUST be marked required by its owner. An authority- or security-bearing extension follows the authority-bearing row. |
-| Add required field | Breaking; requires the transition mechanism of the surface's stability class and a version or exact release identity change. |
-| Add authority-bearing field | Requires an accepted design, a registered required feature or equivalent contract gate, strict validation, and fail-closed behavior. |
-| Remove or rename field | Breaking; update all current consumers and remove aliases in the same release. Once the data-continuity obligation applies, persisted durable data requires a one-way migration. Before then, Retained Data Continuity permits an explicit deployment reset. |
-| Add event or command family | Requires schema, discovery where relevant, fixture or test, documentation, and an explicit stability classification. |
-| Add closed enum value | Requires consumer handling, documentation, tests, and storage or index updates when relevant. |
-| Add extension namespace | Allowed when optional and safely ignorable outside the closed core; readers that do not understand it ignore it. Otherwise its owner MUST mark it required, and a reader that does not understand it MUST fail closed. |
-| Change release-coupled operation shape | Update all first-party producers and consumers together, advance exact contract identity, and remove the old shape. |
-| Remove persisted durable shape | Once the obligation applies, requires a one-way migration or an explicit data-retirement decision with a migration report. Before then, Retained Data Continuity permits an explicit deployment reset. No permanent legacy reader is required. |
-| Change private implementation detail | Remains inside its owner and must continue to satisfy boundary tests. |
+These rules add to the class rules above for common changes.
 
-Breaking changes to surfaces that ship with each release do not require deprecation windows or compatibility adapters unless a separately accepted contract explicitly creates that obligation. Retained data follows Retained Data Continuity. A change to a settled operation's semantic contract after the launch boundary follows Operation Semantic Promise instead of an in-place reshape. Before that boundary, the release-coupled operation-shape row applies.
+- Adding an optional descriptive field MUST update the owner's schema, a fixture or test, and its documentation. (`A-EVO-63`; enforced by: review)
+- Adding a required field is a breaking change: it MUST use the transition mechanism of the surface's stability class and MUST change the version or the exact release identity. (`A-EVO-64`; enforced by: review)
+- Adding an authority-bearing field MUST have an accepted design, a registered required feature or an equivalent contract gate, strict validation, and fail-closed behavior. (`A-EVO-65`; enforced by: review)
+- Removing or renaming a field is a breaking change: every current consumer MUST be updated and aliases MUST be removed in the same release. (`A-EVO-66`; enforced by: review)
+- Adding an event or command family MUST add its schema, discovery where it applies, a fixture or test, documentation, and an explicit stability classification. (`A-EVO-67`; enforced by: review)
+- Adding a closed enum value MUST add consumer handling, documentation and tests, and storage or index updates where they apply. (`A-EVO-68`; enforced by: review)
+- Once the continuity obligation applies, removing a persisted durable shape MUST use a one-way migration, or an explicit data-retirement decision with a migration report. Before then, [Retained Data Continuity](#retained-data-continuity) permits an explicit deployment reset. No permanent legacy reader is required. (`A-EVO-69`; enforced by: review)
 
 ## Required Feature Registry
 
-- `requiredFeatures` values MUST be lowercase dot-separated identifiers of the form `<domain>.<area>.<feature>`.
-- All feature identifiers MUST be defined in `REQUIRED_FEATURE_REGISTRY` in `@openkit/config-schema` (`packages/config-schema/src/schema-evolution.ts`). Writers MUST NOT invent unregistered identifiers.
-- Readers advertise the feature set they support from the same registry; rejection diagnostics MUST name the unsupported identifier.
-- Feature identifiers are never removed after an externally supported release; a withdrawn feature stays listed with `withdrawn` status so older records produce a meaningful diagnostic.
+One shared registry in the configuration schema package holds every required-feature identifier, with its status (active or withdrawn) and its description.
 
-The table mirrors `REQUIRED_FEATURE_REGISTRY` and the package test keeps them aligned.
+- A required-feature identifier MUST be a lowercase, dot-separated name of the form domain.area.feature. (`A-EVO-70`; enforced by: review)
+- Every required-feature identifier MUST be defined in the shared registry, and a writer MUST NOT invent an unregistered identifier. (`A-EVO-71`; enforced by: packages/config-schema/src/schema-evolution.test.ts "refuses the pre-release unnamespaced recurring closure feature", review)
+- A reader MUST advertise the feature set that it supports from the same registry, and a rejection diagnostic MUST name the unsupported identifier. (`A-EVO-72`; enforced by: packages/config-schema/src/schema-evolution.test.ts "registers the evidence writer feature %s and requires explicit reader support", review)
+- A feature identifier MUST NOT be removed after an externally supported release. A withdrawn feature MUST stay listed with withdrawn status, so that older records produce a meaningful diagnostic. (`A-EVO-73`; enforced by: review)
+- A writer SHOULD express a reader requirement as a required feature, and MAY use a minimum Core version only when the requirement cannot be named as a feature. A reader MUST enforce a minimum Core version when one is present. (`A-EVO-74`; enforced by: review)
+- Registering the harness Login required feature (`worker.harness-login.v1`) MUST NOT enable a Worker capability or certify native activation. Retained setup evidence for it MUST keep only its visibility discriminator, requirement identity, grant identity and fixed consumer, and MUST NOT carry credential material or a live declaration identifier. An unknown captured feature name MUST stay evidence and MUST NOT count as current launch support. (`A-EVO-75`; enforced by: review)
+- The concurrent Turns required feature (`session.concurrent-turns`) describes a Harness capability and MUST NOT authorize more than one active Turn in one Sandbox participant or one Thread. (`A-EVO-76`; enforced by: review)
+- A writer MUST emit the Generative Kernel and native Generative UI required features (`workspace.generative-kernel.v1`, `workspace.generative-ui.native-v1`) only when the corresponding portable families are present. The native Generative UI feature MUST NOT admit HTML delegates, saved-view lifecycles or executable Plugin resources. (`A-EVO-77`; enforced by: review)
+- A writer MUST emit the recurring trigger and recurring history required features (`workspace.recurring-triggers.v1`, `workspace.recurring-history.v1`) for inert recurring definitions and for exact occurrence and expired-range history. Unknown required recurring semantics MUST fail closed and MUST NOT import active execution or silently omit history. (`A-EVO-78`; enforced by: review)
+- A writer MUST emit the Thread visibility, Knowledge owner scope and Knowledge Git notebook required features (`openkit.thread-visibility.v1`, `openkit.knowledge-owner-scope.v1`, `openkit.knowledge-git-notebook.v1`) on the covered record families and on their dependent export manifests, so that a reader without support refuses before it discloses private content or weakens a mutation guard. (`A-EVO-79`; enforced by: review)
+
+The following table mirrors the required features in the shared registry. The registry check compares the identifier, status and description of each entry.
 
 | Feature | Status | Description |
 | --- | --- | --- |
@@ -292,74 +220,56 @@ The table mirrors `REQUIRED_FEATURE_REGISTRY` and the package test keeps them al
 | `workspace.mount.fuse` | active | Workspace input requires a FUSE-style mount implementation. |
 | `workspace.writeback.external` | active | Workspace writes are committed through an external writeback mechanism. |
 
-`requiredFeatures` is the preferred gate. `minCoreVersion` is a discouraged escape hatch: writers SHOULD express requirements as features and MAY use `minCoreVersion` only when a requirement genuinely cannot be named as a feature. Readers MUST enforce `minCoreVersion` when present; no current common-envelope writer admits a version-coupled requirement, and `RecordEnvelopeSchema` (`packages/config-schema/src/schema-evolution.ts`) fails closed by refusing any present `minCoreVersion` value rather than ignoring it as an optional descriptive key.
-
-The `worker.harness-login.v1` marker gates the closed Workspace-bound `runtime-token`/`codex-login` requirement and the corresponding current-version harness Login semantics. Retained setup evidence preserves only its visibility discriminator, requirement identity, grant identity, and fixed consumer; it carries no credential material or live declaration identifier. Unknown captured feature names remain evidence, not current launch support. Registering this marker neither enables a Worker capability nor certifies native activation.
-
-The `session.concurrent-turns` identifier describes a Harness capability and never authorizes more than one active Turn in one Sandbox participant or Thread. The current scheduler does not grant this capability.
-
-Writers emit `workspace.generative-kernel.v1` and `workspace.generative-ui.native-v1` only when the corresponding portable families are present. The native UI marker does not admit HTML delegates, saved-view lifecycles, or executable Plugin resources.
-
-Writers emit `workspace.recurring-triggers.v1` and `workspace.recurring-history.v1` for inert recurring definitions and exact occurrence and expired-range history. Unknown required recurring semantics MUST fail closed rather than importing active execution or silently omitting history.
-
-Writers emit `openkit.thread-visibility.v1`, `openkit.knowledge-owner-scope.v1`, and `openkit.knowledge-git-notebook.v1` on the covered record families and dependent export manifests so unsupported readers reject before disclosing private content or weakening mutation guards. Registration does not establish complete User or Server Memory lifecycle implementation.
-
 ## Extension Namespaces
 
-Provider-native, adapter-native, and experimental fields must live under explicit extension namespaces when they cross an intentional boundary.
-
-A reader ignores an unknown additive extension namespace outside the closed core. A writer preserves that namespace when rewriting the same canonical record only when preservation is safe and practical. Content from a producer outside the reader's trust boundary is not persisted, forwarded, or displayed unless its owner defines that use.
-
-Unknown required extension namespaces MUST block readiness with an explainable error. Their owners mark extensions required under [Closed Core, Open Extension](#closed-core-open-extension).
+- Provider-native, adapter-native and experimental fields MUST live under explicit extension namespaces when they cross an intentional boundary. (`A-EVO-80`; enforced by: review)
+- An unknown required extension namespace MUST block readiness with an explainable error. (`A-EVO-81`; enforced by: review)
 
 ## Version And Capability Discovery
 
-Every versioned contract family must expose enough identity for consumers to decide whether they can process it safely.
+- Every versioned contract family MUST expose enough identity for a consumer to decide whether it can process the family safely. (`A-EVO-82`; enforced by: review)
+- The wire shapes between Core, an environment provider and a Worker Shim are `Release-coupled`: they are not retained formats, and OpenKit promises no compatibility for them between releases. Each peer MUST send its exact release identity, and a peer with a different version MUST be refused before any effect. A message from a refused peer MUST NOT authorize anything. (`A-EVO-83`; enforced by: review)
 
-Discovery may include:
-
-- protocol or contract version
-- exact release-coupled contract identity or digest
-- supported feature flags
-- supported event, item, delta, and command families
-- required features
-- permission, sandbox, or authority summary support
-
-The exact endpoint or transport shape belongs to the owning projection.
-
-The wire shapes between Core, an environment provider and a Worker Shim are `Release-coupled`. They are not retained formats, and OpenKit promises no compatibility for them between releases. Each peer sends its exact release identity, and a peer with a different version MUST be refused before any effect. The exit after a refusal belongs to the unit, not to the wire: Core recycles the refused Sandbox incarnation once onto the current image, and a refused Host needs a compatible payload through an authorized replacement before it opens a new execution-substrate epoch. If the mismatch stays, retries stop and a maintenance hold is shown. A message from a refused peer authorizes nothing. [Sandbox](sandbox.md#version-mismatch) owns the recycle and [Fault Tolerance](fault-tolerance.md#exit-of-every-hold) owns the hold.
+Discovery may include the protocol or contract version, the exact release-coupled contract identity or digest, supported feature flags, the supported event, item, delta and command families, required features, and support for permission, sandbox or authority summaries. The owning projection owns the exact endpoint or transport shape. The exit after a version refusal belongs to the refused unit, not to the wire: [Sandbox](sandbox.md#version-mismatch) owns the recycle of a refused Sandbox incarnation and the replacement of a refused Host, and [Fault Tolerance](fault-tolerance.md#exit-of-every-hold) owns the maintenance hold.
 
 ## Storage Strictness Versus Live Projection Strictness
 
-Durable storage and manifest readers MUST ignore unknown additive fields, members, files, and entries outside the closed core, without an owner first declaring a tolerant location. Writers SHOULD preserve those fields when rewriting the same canonical record whenever preservation is safe and practical; an owning record contract MAY require stronger preservation for referenced content. Ignored content from a producer outside the reader's trust boundary is not persisted unless its owner defines that use.
-
-Open extension does not relax protocol, App API, CLI, Skill, or UI projection strictness. A projection MUST emit a strictly valid payload for its exact claimed contract identity and MUST drop safely ignorable storage extensions rather than forwarding unknown fields. Ignored content from a producer outside the reader's trust boundary MUST NOT be persisted, forwarded, or displayed unless its owner defines that use. An owner-defined use still MUST satisfy the projection's claimed contract.
-
-Unsupported authority-bearing semantics, required features, unknown core values, canonical record families, or major format versions MUST fail closed or enter the quarantine behavior defined by their owner.
+- A writer SHOULD preserve ignored fields when it rewrites the same canonical record, whenever preservation is safe and practical. An owning record contract MAY require stronger preservation for referenced content. (`A-EVO-84`; enforced by: packages/config-schema/src/schema-evolution.test.ts "preserves unknown optional fields during same-record rewrites", review)
+- Open extension does not relax the strictness of a protocol, App API, CLI, Skill or UI projection. A projection MUST emit a strictly valid payload for its exact claimed contract identity, and it MUST drop safely ignorable storage extensions instead of forwarding unknown fields. An owner-defined use of ignored content MUST still satisfy the projection's claimed contract. (`A-EVO-85`; enforced by: review)
+- Unsupported authority-bearing semantics, unsupported required features, unknown core values, unknown canonical record families and unsupported major format versions MUST fail closed or enter the quarantine behavior that their owner defines. (`A-EVO-86`; enforced by: review)
 
 ## Hand-Written Configuration
 
-A reader of operator- or user-authored configuration ignores an unknown key as an open extension, and it reports a warning diagnostic that names the key and its location, so that a configuration written for a newer release does not stop an older one and a misspelled key is not silent. The warning reaches the operator through the same channel as other configuration errors. An unknown value of a closed-core field fails closed at admission and is never coerced, defaulted, or passed on. An unknown key inside an authority-bearing section, and a feature the file declares as required, fail closed. Generated and machine-written configuration follows the storage rules above.
+- A reader of operator- or user-authored configuration MUST ignore an unknown key as an open extension and MUST report a warning diagnostic that names the key and its location, through the same channel as other configuration errors, so that a configuration written for a newer release does not stop an older one and a misspelled key is not silent. (`A-EVO-87`; enforced by: review)
+- In authored configuration, an unknown value of a closed-core field, an unknown key inside an authority-bearing section, and a feature that the file declares as required MUST fail closed. (`A-EVO-88`; enforced by: review)
 
-## Relationships To Other Core Aspects
+Generated and machine-written configuration follows the storage rules above.
 
-`core-concepts.md` owns shared object boundaries and naming rules.
+## Conformance Dimensions
 
-`protocol.md` owns protocol records, commands, events, envelopes, lifecycle states, error shapes, item delta kinds, and protocol version semantics.
+- `Core model conformance` means that an implementation preserves the Core object boundaries, naming rules, ownership hierarchy and contract-evolution rules.
+- `Protocol conformance` means that an implementation preserves the claimed protocol version, IDs, request IDs, event envelopes, error shapes, ordering rules, item lifecycle and schema rules.
+- `Product projection conformance` means that an App API, a client, a Skill, a CLI, a UI, an adapter, a storage layer or an external bridge projects the Core model without redefining it.
+- `Boundary conformance` means that an implementation does not expose private runtime configuration, provider state, OAuth state, diagnostics, backend paths, worker-private handles, launch commands or environment variables as promoted Core contracts.
 
-`communication.md` owns command, event, streaming, and transport bindings.
+A conformance dimension describes what is verified. It is not a stability class and MUST NOT be used as a substitute for `Durable`, `Release-coupled`, `Experimental` or `Private`.
 
-`storage.md`, `identity.md`, `vault.md`, `policy.md`, `sandbox.md`, `mediation.md`, and `evidence.md` own their aspect-specific semantics and invariants.
+## Partial Conformance
 
-This document owns the cross-aspect rule for how those contracts are classified, changed, promoted, and judged for conformance.
+- An implementation MAY claim conformance only for the contract families that it actually supports. (`A-EVO-89`; enforced by: review)
+- Deferred implementation MUST NOT redefine a promoted concept, use conflicting names, emit shapes that block later implementation, or claim a complete surface when required producers or enforcement points are absent. (`A-EVO-90`; enforced by: review)
 
-## Related Docs
+## Schema And Fixture Conformance
 
-- `docs/core/README.md`
-- `docs/core/core-concepts.md`
-- `docs/core/protocol.md`
-- `docs/core/communication.md`
-- `docs/core/storage.md`
-- `docs/core/identity.md`
-- `docs/core/policy.md`
-- `docs/core/evidence.md`
+- Strict schemas MUST be the source of truth for the known core of protocol and release-coupled payloads, and fixtures for known records, commands and events MUST use strict schemas for that known core. A forward-compatible live stream reader MAY preserve unknown optional event or payload families. (`A-EVO-91`; enforced by: review)
+- Every fixture file that targets a versioned family MUST identify the version or the contract identity that it targets. (`A-EVO-92`; enforced by: review)
+
+Conformance coverage should include, where relevant: IDs, timestamps and request correlation; event envelope shape and stream ordering; item lifecycle and item-delta compatibility; valid and invalid schema examples; exact contract or protocol identity; additive optional field handling, including that readers ignore unknown additive content and do not reject it; unsupported required-feature handling; unknown core values that fail closed without coercion, defaulting or passing on; authority-bearing fail-closed behavior; export boundaries for private schemas; and migration and data-continuity evidence for durable persisted changes.
+
+## Invariants
+
+- Every supported surface MUST follow its declared stability class and stabilization mechanism. (`A-EVO-93`; enforced by: review)
+- A refactor MUST remove an obsolete implementation instead of adding a compatibility layer, a deprecated shim or a dual write. A breaking change to retained data MUST follow [Retained Data Continuity](#retained-data-continuity). A temporary migration path exists only when the accepted design defines one. A transition that a separately accepted contract requires MUST follow that contract's lifecycle; it is not an exception for keeping obsolete code. (`A-EVO-94`; enforced by: review)
+- Product projections, App APIs, adapters, storage layers, runtime bridges, Skills, CLIs and UI read models MUST NOT redefine the Core concepts that they only project. (`A-EVO-95`; enforced by: review)
+- A newly introduced external dependency MUST use an official, unmodified release. A missing stock capability MUST be handled through a bounded local guard, an upstream change or a design reconsideration, not through a dependency fork, patch or monkey-patch. A previously authorized vendor snapshot keeps its existing governed status. (`A-EVO-96`; enforced by: review)
+- A change to a promoted aspect MUST update the owning document, the matching schemas or fixtures, the affected migrations, and the implementation tests that enforce the behavior. (`A-EVO-97`; enforced by: review)

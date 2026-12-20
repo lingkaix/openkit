@@ -851,8 +851,8 @@
       "spec": {
         "heading": "Command Idempotency",
         "path": "docs/core/protocol.md",
-        "lineStart": 530,
-        "lineEnd": 530
+        "lineStart": 228,
+        "lineEnd": 228
       },
       "schemaTypes": [
         {
@@ -1660,8 +1660,8 @@
         {
           "label": "Protocol Turn semantics",
           "path": "docs/core/protocol.md",
-          "lineStart": 205,
-          "lineEnd": 205
+          "lineStart": 72,
+          "lineEnd": 72
         }
       ]
     },
@@ -1673,8 +1673,8 @@
         {
           "label": "Core shared-Sandbox lifecycle",
           "path": "docs/core/sandbox.md",
-          "lineStart": 121,
-          "lineEnd": 121
+          "lineStart": 80,
+          "lineEnd": 80
         },
         {
           "label": "Runtime guide cleanup prose",
@@ -1759,8 +1759,8 @@
         {
           "label": "docs/core/contract-evolution.md",
           "path": "docs/core/contract-evolution.md",
-          "lineStart": 134,
-          "lineEnd": 134
+          "lineStart": 130,
+          "lineEnd": 130
         }
       ]
     },
@@ -1811,24 +1811,6 @@
   ],
   "stale": [
     {
-      "id": "stale-breaking-list-location",
-      "conceptId": "idempotency_requests",
-      "summary": "Contract evolution and the engineer decision require the breaking operation list inside release-notes/v0.2.0.md, while the validator and release-notes guide use the separate release-notes/v0.2.0-breaking-list.txt draft as an input to validation.",
-      "doc": {
-        "label": "contract evolution breaking-list rule",
-        "path": "docs/core/contract-evolution.md",
-        "lineStart": 99,
-        "lineEnd": 99
-      },
-      "code": {
-        "label": "validator reads breaking list",
-        "path": "scripts/validate-operation-stability.mjs",
-        "lineStart": 12,
-        "lineEnd": 12
-      },
-      "codeDefect": true
-    },
-    {
       "id": "docsmap-stale-07-draft-compute-neutrality",
       "conceptId": "sandbox_runtime_records",
       "summary": "Accepted runtime and scheduler documents still cite Draft compute-neutrality text as a normative owner.",
@@ -1862,7 +1844,7 @@
   "orphans": [],
   "counts": {
     "duplicates": 8,
-    "stale": 4,
+    "stale": 3,
     "orphans": 0,
     "conceptsWithoutTest": 1
   }
