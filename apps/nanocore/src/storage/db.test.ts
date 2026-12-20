@@ -586,6 +586,7 @@ describe('scoped storage databases', () => {
       ]);
       expect(listMigrationIds(workspaceDb.sqlite, 'workspace')).toEqual([
         'workspace_0000_baseline',
+        'workspace_0001_external_agent_requester_kind',
       ]);
     } finally {
       workspaceDb.sqlite.close();
@@ -801,6 +802,7 @@ describe('scoped storage databases', () => {
     try {
       expect(listMigrationIds(workspaceDb.sqlite, 'workspace')).toEqual([
         'workspace_0000_baseline',
+        'workspace_0001_external_agent_requester_kind',
       ]);
       expect(listMigrationIds(migratedUserDb.sqlite, 'user')).toEqual(['user_0000_baseline']);
     } finally {
@@ -1129,6 +1131,7 @@ process.kill(process.pid, 'SIGKILL');`,
       expect(listMigrationIds(userDb.sqlite, 'user')).toEqual(['user_0000_baseline']);
       expect(listMigrationIds(workspaceDb.sqlite, 'workspace')).toEqual([
         'workspace_0000_baseline',
+        'workspace_0001_external_agent_requester_kind',
       ]);
     } finally {
       userDb.sqlite.close();

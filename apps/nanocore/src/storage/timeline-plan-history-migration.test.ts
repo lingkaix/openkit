@@ -155,6 +155,7 @@ it('reads genuine current Workspace plan history through its covering index and 
     assertSupportedNativeLedger(target.sqlite, 'workspace');
     expect(listAppliedNativeMigrationIds(target.sqlite, 'workspace')).toEqual([
       'workspace_0000_baseline',
+      'workspace_0001_external_agent_requester_kind',
     ]);
     applyNativeScopeMigrations(target.sqlite, 'workspace');
     expect(stableRows()).toEqual(before);

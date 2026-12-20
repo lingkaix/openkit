@@ -268,7 +268,10 @@ it('G2 restores a cold baseline Workspace with the interrupted Turn intact', asy
     }
   };
   const original = readWorkspace(source);
-  expect(original.migrations).toEqual(['workspace_0000_baseline']);
+  expect(original.migrations).toEqual([
+    'workspace_0000_baseline',
+    'workspace_0001_external_agent_requester_kind',
+  ]);
   expect(original.turn).toMatchObject({
     id: interrupted.id,
     thread_id: threadId,
@@ -300,7 +303,11 @@ it('G2 restores the frozen User and Workspace ledgers and a byte-exact App snaps
   ] as const) {
     const sqlite = new Database(f.paths[kind], { readonly: true, fileMustExist: true });
     try {
-      expect(listAppliedNativeMigrationIds(sqlite, scope)).toEqual([`${scope}_0000_baseline`]);
+      expect(listAppliedNativeMigrationIds(sqlite, scope)).toEqual(
+        scope === 'workspace'
+          ? ['workspace_0000_baseline', 'workspace_0001_external_agent_requester_kind']
+          : [`${scope}_0000_baseline`]
+      );
     } finally {
       sqlite.close();
     }

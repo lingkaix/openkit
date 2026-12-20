@@ -85,7 +85,7 @@ vi.mock('node:worker_threads', async (load) => {
 
 const journalTags = {
   core: ['0000_baseline'],
-  workspace: ['0000_baseline'],
+  workspace: ['0000_baseline', '0001_external_agent_requester_kind'],
   user: ['0000_baseline'],
   app: ['0000_baseline'],
   'extensions/nanohost': ['0000_baseline'],

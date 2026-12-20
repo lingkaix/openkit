@@ -652,7 +652,7 @@ Deployment administrators can manage Workspace secrets through `POST /api/app/op
 
 Authored `server.jsonc.policy.workspaceApprovalModes` entries for `repo.push`, including `require_human_approval` and `auto_allow`, remain parseable for configuration loadability only. They have no grant or execution consumer and do not control vendor MCP approval. Selected vendor tools retain their per-tool approval rules under [Worker MCP Tool Supply](legacy:docs/specs/20260704-worker_mcp_tool_supply.md) and [Pending Requests](legacy:docs/specs/20260930-pending_requests.md).
 
-At boot, pending requests on terminal raising Turns remain pending. Recovery settles unfinished claims as unknown and completes only missing Items on their named publication Turns after scheduler fencing. Contradictory records remain inspect-only.
+At boot, pending requests on terminal raising Turns remain pending. Recovery settles unfinished claims as unknown and completes only missing Items on their named publication Turns after scheduler fencing. Contradictory records remain inspect-only. The retained data shape admits the closed `external-agent` requester kind through the appended Workspace migration `0001_external_agent_requester_kind` (ENG-FORMAT-OCP-1220); no runtime issuer, producer or consumer accepts the value yet. A retained row carrying a requester kind outside the runtime's closed core set fails closed in the owning reader — `closedValue` at `src/runtime/pending-requests.ts` — with `recovery_required` rather than routing through a default branch; `src/storage/prefreeze-format-admission.test.ts` pins that refusal against the owning reader and the widened data shape.
 
 ## Per-Turn Vault Runtime Environment
 

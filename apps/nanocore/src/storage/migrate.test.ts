@@ -32,6 +32,7 @@ import {
   applyNativeScopeMigrations,
   applyScopedMigrations,
   applyServerOwnerJournal,
+  assertPortableNativeLedger,
   listAppliedMigrationIds,
   listAppliedNativeMigrationIds,
   type StorageMigrationScope,
@@ -218,7 +219,10 @@ describe('database setup', () => {
         ['control_execution_steps', 'control_executions'].includes(name)
       );
       expect(tables).toEqual(['control_execution_steps', 'control_executions']);
-      expect(listMigrationIds(db, 'workspace')).toEqual(['workspace_0000_baseline']);
+      expect(listMigrationIds(db, 'workspace')).toEqual([
+        'workspace_0000_baseline',
+        'workspace_0001_external_agent_requester_kind',
+      ]);
       const ledger = db.sqlite.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all();
       const before = db.sqlite.serialize();
       applyScopedMigrations(db);
@@ -834,7 +838,10 @@ describe('database setup', () => {
           'other-schema-approval'
         )
       ).not.toThrow();
-      expect(listMigrationIds(workspaceDb, 'workspace')).toEqual(['workspace_0000_baseline']);
+      expect(listMigrationIds(workspaceDb, 'workspace')).toEqual([
+        'workspace_0000_baseline',
+        'workspace_0001_external_agent_requester_kind',
+      ]);
       expect(listTableNames(workspaceDb)).toEqual(WORKSPACE_TABLES);
       // These are present-schema defaults, independent of the retired Review and usage upgrades.
       expect(workspaceDb.sqlite.pragma('table_info(artifact_reviews)')).toEqual(
@@ -1800,3 +1807,125 @@ function countNativeLedgerRows(sqlite: Database.Database): number {
   }
   return Number(sqlite.prepare('SELECT COUNT(*) FROM __drizzle_migrations').pluck().get());
 }
+
+describe('portable native ledger validation', () => {
+  function migratedWorkspace() {
+    const root = createDataRoot();
+    const db = openWorkspaceDb(root, testEntityId('ws', 'portable-ledger-workspace'));
+    applyScopedMigrations(db);
+    return { root, db };
+  }
+
+  function ledgerWhens(db: { sqlite: Database.Database }): number[] {
+    return (
+      db.sqlite.prepare('SELECT created_at FROM __drizzle_migrations').all() as {
+        created_at: number;
+      }[]
+    ).map((row) => Number(row.created_at));
+  }
+
+  it('accepts the full current Workspace migration sequence', () => {
+    const { root, db } = migratedWorkspace();
+    try {
+      expect(ledgerWhens(db).length).toBe(2);
+      expect(() => assertPortableNativeLedger(db.sqlite, 'workspace')).not.toThrow();
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an incomplete sequence missing the newest migration', () => {
+    const { root, db } = migratedWorkspace();
+    try {
+      const whens = ledgerWhens(db).sort((left, right) => left - right);
+      db.sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at = ?').run(whens[1]);
+      expect(ledgerWhens(db).length).toBe(1);
+      expect(() => assertPortableNativeLedger(db.sqlite, 'workspace')).toThrow(
+        /migration_unsupported_workspace|Unsupported workspace/
+      );
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an unknown ledger row', () => {
+    const { root, db } = migratedWorkspace();
+    try {
+      db.sqlite
+        .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
+        .run('0'.repeat(64), Date.now() + 86_400_000);
+      expect(() => assertPortableNativeLedger(db.sqlite, 'workspace')).toThrow(
+        /migration_unsupported_workspace|Unsupported workspace/
+      );
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a sequence missing the baseline row', () => {
+    const { root, db } = migratedWorkspace();
+    try {
+      const whens = ledgerWhens(db).sort((left, right) => left - right);
+      db.sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at = ?').run(whens[0]);
+      expect(() => assertPortableNativeLedger(db.sqlite, 'workspace')).toThrow(
+        /migration_unsupported_workspace|Unsupported workspace/
+      );
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['TEXT', (when: number) => `0x${when.toString(16)}`],
+    ['BLOB', (when: number) => Buffer.from(String(when))],
+  ])('refuses a coerced %s representation of the newest migration timestamp', (kind, malformed) => {
+    const { root, db } = migratedWorkspace();
+    try {
+      const whens = ledgerWhens(db).sort((left, right) => left - right);
+      const newest = whens[1]!;
+      db.sqlite
+        .prepare('UPDATE __drizzle_migrations SET created_at = ? WHERE created_at = ?')
+        .run(malformed(newest), newest);
+      expect(
+        db.sqlite
+          .prepare('SELECT count(*) FROM __drizzle_migrations WHERE created_at = ?')
+          .pluck()
+          .get(newest)
+      ).toBe(0);
+      expect(
+        db.sqlite
+          .prepare(
+            'SELECT typeof(created_at) FROM __drizzle_migrations ORDER BY rowid DESC LIMIT 1'
+          )
+          .pluck()
+          .get()
+      ).toBe(kind.toLowerCase());
+      expect(() => assertPortableNativeLedger(db.sqlite, 'workspace')).toThrow(
+        /migration_unsupported_workspace|Unsupported workspace/
+      );
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a ledger row whose hash does not match the shipped migration', () => {
+    const { root, db } = migratedWorkspace();
+    try {
+      const whens = ledgerWhens(db).sort((left, right) => left - right);
+      db.sqlite
+        .prepare('UPDATE __drizzle_migrations SET hash = ? WHERE created_at = ?')
+        .run('0'.repeat(64), whens[1]);
+      expect(() => assertPortableNativeLedger(db.sqlite, 'workspace')).toThrow(
+        /migration_unsupported_workspace|Unsupported workspace/
+      );
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

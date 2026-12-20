@@ -115,11 +115,19 @@ describe('storage cutover baseline', () => {
 
   it.each(journals.map((folder) => [relative(drizzleRoot, folder), folder] as const))(
     '%s has one baseline at index zero and v1 retained SQL tags',
-    (_journal, folder) => {
-      const files = readdirSync(folder).filter((name) => name.endsWith('.sql'));
-      expect(files).toEqual(['0000_baseline.sql']);
+    (journal, folder) => {
+      const files = readdirSync(folder)
+        .filter((name) => name.endsWith('.sql'))
+        .sort();
+      const expectedTags =
+        journal === 'workspace'
+          ? ['0000_baseline', '0001_external_agent_requester_kind']
+          : ['0000_baseline'];
+      expect(files).toEqual(expectedTags.map((tag) => `${tag}.sql`));
       const metadata = JSON.parse(readFileSync(join(folder, 'meta', '_journal.json'), 'utf8'));
-      expect(metadata.entries).toEqual([expect.objectContaining({ idx: 0, tag: '0000_baseline' })]);
+      expect(metadata.entries).toEqual(
+        expectedTags.map((tag, idx) => expect.objectContaining({ idx, tag }))
+      );
 
       const sqlite = new DatabaseSync(':memory:');
       try {

@@ -308,9 +308,18 @@ describe.each(scopes)('G1 %s supported ledger', (scope) => {
   it('admits the single frozen baseline without rewriting the retained database', async () => {
     const f = await fixture(scope);
     const entries = journal(scope);
-    expect(entries).toEqual([expect.objectContaining({ idx: 0, tag: '0000_baseline' })]);
+    expect(entries).toEqual(
+      scope === 'workspace'
+        ? [
+            expect.objectContaining({ idx: 0, tag: '0000_baseline' }),
+            expect.objectContaining({ idx: 1, tag: '0001_external_agent_requester_kind' }),
+          ]
+        : [expect.objectContaining({ idx: 0, tag: '0000_baseline' })]
+    );
     const before = retained(f);
-    expect(before.ledger).toEqual([expect.objectContaining({ created_at: entries[0]!.when })]);
+    expect(before.ledger).toEqual(
+      entries.map((entry) => expect.objectContaining({ created_at: entry.when }))
+    );
     const apply = new Database(f.path, { fileMustExist: true });
     try {
       applyNativeScopeMigrations(apply, scope);

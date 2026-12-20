@@ -143,7 +143,7 @@ import {
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
-import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
+import { assertPortableNativeLedger } from './migrate.js';
 
 import {
   exportRecurringPortableHistory,
@@ -973,16 +973,13 @@ function database(path: string): Database.Database {
   }
 }
 
-/** Verifies that a portable database carries the single exact v0.2.0 journal row. */
+/** Verifies that a portable database carries exactly the shipped journal sequence. */
 function assertPortableLedger(
   db: Database.Database,
   scope: 'workspace' | 'app'
 ): readonly string[] {
   try {
-    assertSupportedNativeLedger(db, scope);
-    const baselineTables = assertNativeBaseline(db, scope);
-    if (db.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get() === 1)
-      return baselineTables;
+    return assertPortableNativeLedger(db, scope);
   } catch {
     refuse('unsupported-format');
   }

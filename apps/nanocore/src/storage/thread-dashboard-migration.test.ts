@@ -109,6 +109,7 @@ it.each(['server-work', 'workspace'] as const)(
       } else {
         expect(listAppliedNativeMigrationIds(target, 'workspace')).toEqual([
           'workspace_0000_baseline',
+          'workspace_0001_external_agent_requester_kind',
         ]);
       }
       const rows = target

@@ -57,6 +57,7 @@ const shippedLedgerCache = new Map<
     readonly baselineTag: string | undefined;
     readonly baselineHash: string | undefined;
     readonly baselineTables: readonly string[];
+    readonly sequence: readonly { readonly when: number; readonly hash: string | undefined }[];
   }
 >();
 
@@ -80,9 +81,8 @@ function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
   const folder = findMigrationsFolder(scope);
   const journal = readJournal(folder);
   const baseline = journal.entries[0];
-  const baselineMigration = baseline
-    ? readMigrationFiles({ migrationsFolder: folder })[0]
-    : undefined;
+  const migrations = readMigrationFiles({ migrationsFolder: folder });
+  const baselineMigration = baseline ? migrations[0] : undefined;
   const entry = {
     folder,
     journal,
@@ -91,6 +91,10 @@ function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
     baselineTag: baseline?.tag,
     baselineHash: baselineMigration?.hash,
     baselineTables: parseBaselineTableNames(baselineMigration?.sql),
+    sequence: migrations.map((migration) => ({
+      when: migration.folderMillis,
+      hash: migration.hash,
+    })),
   };
   shippedLedgerCache.set(key, entry);
   return entry;
@@ -185,6 +189,42 @@ export function assertSupportedNativeLedger(
   }
   if (retainedRows === 0) return;
   assertNativeBaseline(sqlite, scope, migrationsFolder);
+}
+
+/**
+ * Verifies that one portable database's ledger carries exactly the shipped migration sequence:
+ * every shipped migration in order, nothing unknown, nothing out of order, and no migration
+ * missing. Each row must carry the migration's exact stored integer timestamp and hash —
+ * no coerced TEXT or BLOB representation stands in for a shipped identity. Portable capture
+ * never upgrades source data, so an incomplete sequence is refused.
+ * Returns the baseline table names.
+ */
+/** Reads the exact stored native ledger rows in shipped order; no coercion, no interpretation. */
+function readNativeLedgerRows(sqlite: Database.Database): { created_at: unknown; hash: unknown }[] {
+  return sqlite
+    .prepare(`SELECT created_at, hash FROM ${NATIVE_LEDGER_TABLE} ORDER BY created_at`)
+    .all() as { created_at: unknown; hash: unknown }[];
+}
+
+export function assertPortableNativeLedger(
+  sqlite: Database.Database,
+  scope: NativeMigrationScope
+): readonly string[] {
+  assertSupportedNativeLedger(sqlite, scope);
+  const baselineTables = assertNativeBaseline(sqlite, scope);
+  const sequence = readShippedNativeLedgerMetadata(scope).sequence;
+  const rows = readNativeLedgerRows(sqlite);
+  if (
+    rows.length !== sequence.length ||
+    rows.some(
+      (row, index) => row.created_at !== sequence[index]?.when || row.hash !== sequence[index]?.hash
+    )
+  )
+    throw new BootConfigError(
+      `migration_unsupported_${scope}`,
+      `Unsupported ${scope} portable ledger sequence.`
+    );
+  return baselineTables;
 }
 
 /** Requires the selected journal's index-zero row before portable storage replaces live authority. */
@@ -492,9 +532,7 @@ export function readServerOwnerJournal(
   }
   if (hasSqliteTable(sqlite, 'schema_migrations') || !hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE))
     throw new ServerOwnerAdmissionError('unsupported');
-  const applied = sqlite
-    .prepare(`SELECT created_at, hash FROM ${NATIVE_LEDGER_TABLE} ORDER BY created_at`)
-    .all() as { created_at: number; hash: string }[];
+  const applied = readNativeLedgerRows(sqlite) as { created_at: number; hash: string }[];
   if (
     !applied.length ||
     applied.some(
