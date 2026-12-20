@@ -1106,129 +1106,160 @@ async function runPublicWorkerMcpTurn(input: {
   let bridgeClosed = false;
   let sandboxDeleted = false;
   let memberCloseSettled = false;
-  const closeDeadline = Date.now() + 30_000;
-  while (
-    (reusableHandle
-      ? task.state !== 'completed' || !memberCloseSettled
-      : !sandboxDeleted || task.state !== 'completed') &&
-    Date.now() < closeDeadline
-  ) {
-    throwIfFailed(taskFailure);
-    const exported = await pollEffect(h2, 'file.export');
-    if (exported.status === 200) {
-      const command = parseJson(exported, 'file.export command');
-      exports.push({ presence: command.presence, relativePath: command.relativePath });
-      if (command.relativePath.endsWith('/runtime/observations/5.jsonl')) {
-        await settleFileExport(h2, command, observationSource);
-      } else if (command.presence === 'optional') {
-        await settleJsonEffect(h2, 'file.export', {
-          requestId: command.requestId,
-          state: 'absent',
-        });
-      } else {
-        assert.equal(command.presence, 'required');
-        const bytes = String(command.relativePath).endsWith('events.jsonl')
-          ? terminalBytes
-          : Buffer.alloc(0);
-        await settleFileExport(h2, command, bytes);
-      }
-      continue;
-    }
-    assert.equal(exported.status, 204, responseFailure('file.export poll', exported));
-    const collection = await pollEffect(h2, 'workspace.collect');
-    if (collection.status === 200) {
-      collections.push(await settleEmptyWorkspaceCollection(h2, collection));
-      continue;
-    }
-    assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
-    // lifecycle-contract.json K5 and docs/core/sandbox.md: closeout disposes the exact
-    // predecessor member through its own session.close before the Task completes; the warm
-    // Sandbox attachment stays for the successor. Under rc2 N=1, non-reusable terminal
-    // inspection takes whole Stop instead of local session.close.
-    const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
-    if (nextHarness.status === 200) {
-      const command = parseJson(nextHarness, 'closeout session.close command');
-      assert.equal(command.operation, 'session.close');
-      assert.equal(
-        reusableHandle,
-        true,
-        'Non-reusable closeout must not dispatch a local member close.'
+  const closeBudgetMs = 30_000;
+  const closeDeadline = Date.now() + closeBudgetMs;
+  const stopReplay = new AbortController();
+  const replaySignal = AbortSignal.any([stopReplay.signal, AbortSignal.timeout(closeBudgetMs)]);
+  let replayInFlight: Promise<void> | undefined;
+
+  // A terminal replay joins the closeout that only this peer can settle. Observe the
+  // acknowledgement at response arrival, even if it changes while reading the body.
+  const replayTask = async () => {
+    const replay = await fetchWhenCaptureAllows(`${app.baseUrl}/api/app/operations/task.start`, {
+      body: JSON.stringify(taskInput),
+      headers: {
+        authorization: `Bearer ${app.administratorToken}`,
+        'content-type': 'application/json',
+        'x-openkit-request-id': requestId,
+      },
+      method: 'POST',
+      signal: replaySignal,
+    });
+    assert.equal(replay.status, 202, `Task replay returned ${replay.status}.`);
+    const settledAtResponse = memberCloseSettled;
+    const replayBody = StartTaskModeResponseSchema.parse(await replay.json());
+    assert.equal(replayBody.turn?.id, admitted.turn.id);
+    task = replayBody;
+    if (reusableHandle && task.state === 'completed')
+      assert.ok(
+        settledAtResponse,
+        'The Task completed before its exact member close acknowledgement settled (K5).'
       );
-      assert.equal(command.body.launchId, environmentPackage.scope.launchId);
-      harnessOperations.push(command.operation);
-      await settleHarness(h2, integrationBindingRef, command, {
-        childState: 'absent',
-        privateState: 'absent',
-        state: 'closed',
-      });
-      memberCloseSettled = true;
-      continue;
-    }
-    assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
-    if (!reusableHandle && !bridgeClosed) {
-      const closing = await pollEffect(h2, 'bridge.close');
-      if (closing.status === 200) {
-        const command = parseJson(closing, 'closeout bridge.close command');
-        assert.equal(command.sandboxId, sandboxId);
-        await settleJsonEffect(h2, 'bridge.close', {
-          requestId: command.requestId,
-          sandboxId: command.sandboxId,
+  };
+
+  try {
+    while (
+      (reusableHandle
+        ? task.state !== 'completed' || !memberCloseSettled
+        : !sandboxDeleted || task.state !== 'completed') &&
+      Date.now() < closeDeadline
+    ) {
+      throwIfFailed(taskFailure);
+      if (!replayInFlight && task.state !== 'completed') {
+        assert.notEqual(task.turn?.status, 'failed', 'The admitted Task failed before closeout.');
+        replayInFlight = replayTask().then(
+          () => {
+            replayInFlight = undefined;
+          },
+          (error) => {
+            taskFailure = error;
+          }
+        );
+      }
+      const exported = await pollEffect(h2, 'file.export');
+      if (exported.status === 200) {
+        const command = parseJson(exported, 'file.export command');
+        exports.push({ presence: command.presence, relativePath: command.relativePath });
+        if (command.relativePath.endsWith('/runtime/observations/5.jsonl')) {
+          await settleFileExport(h2, command, observationSource);
+        } else if (command.presence === 'optional') {
+          await settleJsonEffect(h2, 'file.export', {
+            requestId: command.requestId,
+            state: 'absent',
+          });
+        } else {
+          assert.equal(command.presence, 'required');
+          const bytes = String(command.relativePath).endsWith('events.jsonl')
+            ? terminalBytes
+            : Buffer.alloc(0);
+          await settleFileExport(h2, command, bytes);
+        }
+        continue;
+      }
+      assert.equal(exported.status, 204, responseFailure('file.export poll', exported));
+      const collection = await pollEffect(h2, 'workspace.collect');
+      if (collection.status === 200) {
+        collections.push(await settleEmptyWorkspaceCollection(h2, collection));
+        continue;
+      }
+      assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
+      // lifecycle-contract.json K5 and docs/core/sandbox.md: closeout disposes the exact
+      // predecessor member through its own session.close before the Task completes; the warm
+      // Sandbox attachment stays for the successor. Under rc2 N=1, non-reusable terminal
+      // inspection takes whole Stop instead of local session.close.
+      const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
+      if (nextHarness.status === 200) {
+        const command = parseJson(nextHarness, 'closeout session.close command');
+        assert.equal(command.operation, 'session.close');
+        assert.equal(
+          reusableHandle,
+          true,
+          'Non-reusable closeout must not dispatch a local member close.'
+        );
+        assert.equal(command.body.launchId, environmentPackage.scope.launchId);
+        harnessOperations.push(command.operation);
+        await settleHarness(h2, integrationBindingRef, command, {
+          childState: 'absent',
+          privateState: 'absent',
           state: 'closed',
         });
-        bridgeClosed = true;
+        memberCloseSettled = true;
         continue;
       }
-      assert.equal(closing.status, 204, responseFailure('closeout bridge.close poll', closing));
-    }
-    if (!reusableHandle && bridgeClosed && !sandboxDeleted) {
-      const deleting = await pollEffect(h2, 'sandbox.delete');
-      if (deleting.status === 200) {
-        const command = parseJson(deleting, 'closeout sandbox.delete command');
-        assert.equal(command.sandboxId, sandboxId);
-        assert.equal(command.incarnationId, incarnationId);
-        await settleJsonEffect(h2, 'sandbox.delete', {
-          requestId: command.requestId,
-          sandboxId: command.sandboxId,
-          incarnationId: command.incarnationId,
-          state: 'deleted',
-          proofKind: 'exact',
-          originPhysicalEpoch: input.physicalEpoch,
-          observingPhysicalEpoch: input.physicalEpoch,
-        });
-        sandboxDeleted = true;
-        continue;
+      assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
+      if (!reusableHandle && !bridgeClosed) {
+        const closing = await pollEffect(h2, 'bridge.close');
+        if (closing.status === 200) {
+          const command = parseJson(closing, 'closeout bridge.close command');
+          assert.equal(command.sandboxId, sandboxId);
+          await settleJsonEffect(h2, 'bridge.close', {
+            requestId: command.requestId,
+            sandboxId: command.sandboxId,
+            state: 'closed',
+          });
+          bridgeClosed = true;
+          continue;
+        }
+        assert.equal(closing.status, 204, responseFailure('closeout bridge.close poll', closing));
       }
-      assert.equal(deleting.status, 204, responseFailure('closeout sandbox.delete poll', deleting));
-    }
-    if (task.state !== 'completed') {
-      assert.notEqual(task.turn?.status, 'failed', 'The admitted Task failed before closeout.');
-      const replay = await fetchWhenCaptureAllows(`${app.baseUrl}/api/app/operations/task.start`, {
-        body: JSON.stringify(taskInput),
-        headers: {
-          authorization: `Bearer ${app.administratorToken}`,
-          'content-type': 'application/json',
-          'x-openkit-request-id': requestId,
-        },
-        method: 'POST',
-      });
-      assert.equal(replay.status, 202, `Task replay returned ${replay.status}.`);
-      const replayBody = StartTaskModeResponseSchema.parse(await replay.json());
-      assert.equal(replayBody.turn?.id, admitted.turn.id);
-      task = replayBody;
-      if (reusableHandle && task.state === 'completed')
-        assert.ok(
-          memberCloseSettled,
-          'The Task completed before its exact member close acknowledgement settled (K5).'
+      if (!reusableHandle && bridgeClosed && !sandboxDeleted) {
+        const deleting = await pollEffect(h2, 'sandbox.delete');
+        if (deleting.status === 200) {
+          const command = parseJson(deleting, 'closeout sandbox.delete command');
+          assert.equal(command.sandboxId, sandboxId);
+          assert.equal(command.incarnationId, incarnationId);
+          await settleJsonEffect(h2, 'sandbox.delete', {
+            requestId: command.requestId,
+            sandboxId: command.sandboxId,
+            incarnationId: command.incarnationId,
+            state: 'deleted',
+            proofKind: 'exact',
+            originPhysicalEpoch: input.physicalEpoch,
+            observingPhysicalEpoch: input.physicalEpoch,
+          });
+          sandboxDeleted = true;
+          continue;
+        }
+        assert.equal(
+          deleting.status,
+          204,
+          responseFailure('closeout sandbox.delete poll', deleting)
         );
+      }
+
+      if (
+        reusableHandle
+          ? task.state !== 'completed' || !memberCloseSettled
+          : !sandboxDeleted || task.state !== 'completed'
+      ) {
+        await sleep(10);
+      }
     }
-    if (
-      reusableHandle
-        ? task.state !== 'completed' || !memberCloseSettled
-        : !sandboxDeleted || task.state !== 'completed'
-    ) {
-      await sleep(10);
-    }
+  } finally {
+    stopReplay.abort();
+    await replayInFlight;
   }
+  throwIfFailed(taskFailure);
   if (!reusableHandle) {
     assert.ok(bridgeClosed, 'NanoHost N=1 whole Stop bridge.close was not dispatched.');
     assert.ok(sandboxDeleted, 'NanoHost N=1 whole Stop sandbox.delete was not dispatched.');
