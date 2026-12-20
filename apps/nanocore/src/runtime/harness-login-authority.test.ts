@@ -1,29 +1,57 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { getRequestListener } from '@hono/node-server';
+import { AuthoredAgentConfigSchema, WorkspaceConfigSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { Hono } from 'hono';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { requireResolvedAgentSetup } from '../agents/setup-ledger-records.js';
+import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { createDefaultWorkerControlGateway } from '../app.js';
+import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { resolveHarnessLogicalModelCatalog } from '../llm/logical-models.js';
+import { createOperationInvocation } from '../operation-composition.js';
+import { TurnStartValidationError } from '../operation-error.js';
+import { PolicyInterception } from '../policy/interception.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { createVaultProviderCredentialResolver } from '../providers/vault-credential-resolver.js';
+import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import * as attemptActionOwners from '../scheduler-records.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
+import { openWorkspaceReleaseReadDb } from '../storage/control-store-read-metadata.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
+import {
+  readPublishedTurnRun,
+  readThreadResumeProof,
+} from '../storage/work-turn-admission-read.js';
 import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
-import { readTestEvidence, reopenAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  currentAdmittedTestNanoHostStorage,
+  readAdmittedBackendSession,
+  readAdmittedNanoHostNamed,
+  readAdmittedResidentWorker,
+  readTestEvidence,
+  reopenAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import {
   prepareTestNanoHostHarnessOperation,
   recordTestExecutionAttempt,
@@ -34,6 +62,7 @@ import {
   queueNanoHostHarnessOperation,
   testHarnessJoin,
 } from '../test-support/nanohost-harness.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   retainPreparedTestNanoHostSubmission,
   seedTestNanoHostCompletedWorkspaceHandoff,
@@ -42,23 +71,35 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
+  postStockNanoHost,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
+import {
+  closeTestCoreDb,
   createTestCoreDb,
   createTestStore,
+  createTestUserDb,
   createTestWorkspaceDb,
   disposeTestStore,
   setTestWorkspaceRevision,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
-import { createVaultGrant } from '../vault/vault-grants.js';
+import { createVaultGrant, getVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference, getVaultReference } from '../vault/vault-references.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
+import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import {
+  recordAgentEnvironmentPackageSnapshot,
+  requireAgentEnvironmentPackageSnapshot,
+} from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import {
   closeSchedulerExecutionAttemptWithoutEffects,
@@ -69,8 +110,21 @@ import {
   type HarnessLoginContext,
   requireHarnessLoginBinding,
 } from './harness-login-authority.js';
-import { fenceNanoHostSandboxRuntime, openNanoHostHarnessHandle } from './nanohost-harness.js';
-import type { NanoHostHarnessLoginPhysical } from './nanohost-session-dispatch.js';
+import { createHarnessLoginExchange } from './harness-login-exchange.js';
+import { runIdempotentCommand } from './idempotent-command.js';
+import {
+  deriveNanoHostBindingCompatibilityKey,
+  fenceNanoHostSandboxRuntime,
+  type NanoHostHarnessCommand,
+  openNanoHostHarnessHandle,
+} from './nanohost-harness.js';
+import {
+  createNanoHostSessionDispatch,
+  type NanoHostHarnessLoginPhysical,
+  type NanoHostSessionDispatch,
+  registerNanoHostSessionEffectRoutes,
+} from './nanohost-session-dispatch.js';
+import * as productOwners from './product-turn-start.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import {
   getWorkerBackendSession,
@@ -78,7 +132,10 @@ import {
   workerBackendLineageFromRuntimeImage,
 } from './worker-backend-sessions.js';
 import { projectWorkerBinding } from './worker-control-gateway.js';
-import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
+import {
+  sessionCompatibilityKeyFromPackage,
+  WorkerGovernanceTurnExecutor,
+} from './worker-governance-turn-executor.js';
 
 const timestamp = '2098-08-21T00:00:00.000Z';
 
@@ -1139,6 +1196,837 @@ describe('private Harness Login request authentication', () => {
       expect(listVaultUseRecords(f.workspaceDb)).toEqual([]);
       expect(listVaultInjectionReceipts(f.coreDb)).toEqual([]);
       expect(f.noMaterialEffects()).toBe(true);
+    }
+  );
+});
+
+describe('inert initial private Login exchange through the concrete backend session', () => {
+  it.each(['product-feature-propagation', 'product-login-alternate-composition'] as const)(
+    'joins authenticated acquire and complete without completing startup (%s)',
+    { timeout: 70_000 },
+    async (ending) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), `openkit-login-exchange-${ending}-`));
+      const coreDb = createTestCoreDb(dataRoot);
+      const ownerUserId = ensureLocalUser(coreDb);
+      const store = await createDemoStore({ dataRoot });
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+      const interception = new PolicyInterception();
+      const vault = createVaultUnlockState({
+        backendKind: 'encrypted-file',
+        storeDir: join(dataRoot, 'vault'),
+      });
+      vault.unlock({
+        masterKey: Buffer.from(
+          randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', ''),
+          'hex'
+        ),
+      });
+      const accountId = randomUUID();
+      const refreshMaterials = [randomUUID(), randomUUID(), randomUUID()];
+      const accessMaterials = refreshMaterials.map((_, generation) =>
+        [
+          Buffer.from('{}').toString('base64'),
+          Buffer.from(
+            JSON.stringify({
+              generation,
+              'https://api.openai.com/auth': { chatgpt_account_id: accountId },
+            })
+          ).toString('base64'),
+          'synthetic-signature',
+        ].join('.')
+      );
+      const startEntered = Promise.withResolvers<NanoHostHarnessCommand>();
+      const stopStart = Promise.withResolvers<void>();
+      const startDeliveryFailed = Promise.withResolvers<void>();
+      let heldStart: NanoHostHarnessCommand | undefined;
+      let startupSettled = false;
+      let startup: Promise<void> | undefined;
+      let native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> | undefined;
+      let acceptStart: { mockRestore(): void } | undefined;
+      let observeDeliveryFailure: { mockRestore(): void } | undefined;
+      let client: ReturnType<typeof connect> | undefined;
+      let stockPhysical: object | undefined;
+      let refreshCalls = 0;
+      const authority = createNanoHostTransportSessionAuthority();
+      const connected = Promise.withResolvers<object>();
+      let effectListener: ReturnType<typeof getRequestListener> | undefined;
+      const server = createServer((request, response) => {
+        if (request.url !== '/' && effectListener) {
+          void effectListener(request, response);
+          return;
+        }
+        const physical = readNanoHostPhysicalConnectionContext(request);
+        if (!physical) connected.reject(new Error('Actual native H2 identity is unavailable.'));
+        else connected.resolve(physical);
+        response.writeHead(204).end();
+      });
+      const stockTransport = (dispatch: NanoHostSessionDispatch) => {
+        const app = new Hono<{ Variables: AuthVariables }>();
+        registerNanoHostSessionEffectRoutes({ app, dispatch });
+        effectListener = getRequestListener(app.fetch);
+        return {
+          dispatch,
+          post: (path: string, body: Readonly<Record<string, unknown>>) =>
+            postStockNanoHost(client, path, body),
+        };
+      };
+      const readyStock = async (dispatch: NanoHostSessionDispatch) => {
+        const owner = currentAdmittedTestNanoHostOwner(coreDb);
+        const currentTarget = owner ? await owner.readRuntimeTarget('target_local') : undefined;
+        const target =
+          currentTarget?.state === 'ready' && currentTarget.value?.physicalEpoch
+            ? currentTarget.value
+            : await recordTestNativeRuntimeTarget(coreDb);
+        if (!client) {
+          server.listen(0, '127.0.0.1');
+          await once(server, 'listening');
+          const address = server.address();
+          if (!address || typeof address === 'string')
+            throw new Error('H2 fixture has no address.');
+          client = connect(`http://127.0.0.1:${address.port}`);
+          const stream = client.request({ ':method': 'POST', ':path': '/' });
+          const ended = once(stream, 'end');
+          stream.resume();
+          stream.end();
+          const physical = await connected.promise;
+          await ended;
+          authority.admit({
+            identityId: target.identityId,
+            connectionGeneration: target.connectionGeneration,
+            physicalConnection: physical,
+          });
+        }
+        const physical = await connected.promise;
+        stockPhysical = physical;
+        if (!dispatch.readiness) throw new Error('Actual dispatcher readiness is unavailable.');
+        const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+        await dispatch.readiness(
+          physical,
+          Buffer.from(
+            JSON.stringify(
+              testNanoHostReadiness(
+                target.physicalEpoch!,
+                target.connectionGeneration + 1,
+                TEST_CREATE_RECEIPT_STORE_ID
+              )
+            )
+          ),
+          {
+            coreDb,
+            targetId: target.targetId,
+            deploymentId: target.deploymentId,
+            identityId: target.identityId,
+            ...(nativeStorage ? { nativeStorage } : {}),
+          }
+        );
+        return { target, physical };
+      };
+      const handles: ReturnType<typeof createTestWorkspaceDb>[] = [];
+      const userHandles: ReturnType<typeof createTestUserDb>[] = [];
+      let alternateBootstrap:
+        | { inputRefresh: string; outputRefresh: string; outputAccess: string }
+        | undefined;
+      const upstream = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const request = new Request(input, init);
+        expect(request.url === 'https://auth.openai.com/oauth/token').toBe(true);
+        expect(request.method).toBe('POST');
+        const body = await request.text();
+        const form = new URLSearchParams(body);
+        expect(form.get('grant_type') === 'refresh_token').toBe(true);
+        if (alternateBootstrap && form.get('refresh_token') === alternateBootstrap.inputRefresh) {
+          const alternate = alternateBootstrap;
+          alternateBootstrap = undefined;
+          refreshCalls += 1;
+          return Response.json({
+            access_token: alternate.outputAccess,
+            refresh_token: alternate.outputRefresh,
+            expires_in: 3600,
+          });
+        }
+        expect(form.get('refresh_token') === refreshMaterials[refreshCalls]).toBe(true);
+        refreshCalls += 1;
+        return Response.json({
+          access_token: accessMaterials[refreshCalls],
+          refresh_token: refreshMaterials[refreshCalls],
+          expires_in: 3600,
+        });
+      });
+      try {
+        const repositoryWorkspaceDb = (workspaceId: string) => {
+          const db = createTestWorkspaceDb(dataRoot, workspaceId);
+          handles.push(db);
+          return db;
+        };
+        const repositoryUserDb = (userId: string) => {
+          const handle = createTestUserDb(dataRoot, userId);
+          userHandles.push(handle);
+          return handle.userDb;
+        };
+        const readThreadProof = (scope: { workspaceId: string; threadId: string }) => {
+          const wsDb = openWorkspaceReleaseReadDb(dataRoot, scope.workspaceId);
+          try {
+            return readThreadResumeProof(wsDb, scope.workspaceId, scope.threadId);
+          } finally {
+            closeTestCoreDb(wsDb);
+          }
+        };
+        const readOriginalLaunch = (scope: {
+          workspaceId: string;
+          threadId: string;
+          turnId: string;
+        }) => {
+          const run = readPublishedTurnRun(workspaceDbPath(dataRoot, scope.workspaceId), scope);
+          if (!run) throw new Error('Expected an original Worker T1.');
+          return run.launch;
+        };
+
+        // Single RuntimeConfigManager for this Core opening (reloaded rather than replaced).
+        const manager = createRuntimeConfigManager({ dataRoot });
+        await manager.bindNativePolicyPublication(coreDb);
+        const inflightCommands = new WeakMap();
+        const operations = {
+          coreDb,
+          dataRoot,
+          store,
+          repositoryWorkspaceDb,
+          repositoryUserDb,
+          runtimeConfigManager: manager,
+          policyInterception: interception,
+          vaultUnlockState: vault,
+          inflightCommands,
+          pendingRequestServices: { coreDb, repositoryWorkspaceDb, inflightCommands },
+        };
+        const invoke = createOperationInvocation(operations);
+        const entry = {
+          kind: 'public' as const,
+          actor: { kind: 'local' as const, userId: ownerUserId },
+        };
+        const login = await invoke(
+          'vault.bootstrap-codex-auth',
+          {
+            authJsonBase64: Buffer.from(
+              JSON.stringify({
+                tokens: {
+                  access_token: accessMaterials[0],
+                  refresh_token: refreshMaterials[0],
+                  account_id: accountId,
+                },
+              })
+            ).toString('base64'),
+          },
+          entry
+        );
+        expect(refreshCalls).toBe(1);
+        expect(getVaultReference(coreDb, login.referenceId)).toMatchObject({
+          ownerScope: 'user',
+          userId: ownerUserId,
+          currentVersion: 1,
+        });
+        const consent = await store.createThread(DEMO_WORKSPACE_ID, 'Review private Login consent');
+        const requested = await invoke(
+          'vault.grant-request',
+          {
+            workspaceId: DEMO_WORKSPACE_ID,
+            threadId: consent.id,
+            requestId: randomUUID(),
+            terms: {
+              referenceId: login.referenceId,
+              ownerScope: 'workspace',
+              lifetime: 'workspace',
+              injectionPath: 'runtime-token',
+              expiresAt: '2099-01-01T00:00:00.000Z',
+            },
+          },
+          entry
+        );
+        await invoke(
+          'approval.respond',
+          {
+            workspaceId: DEMO_WORKSPACE_ID,
+            threadId: requested.threadId,
+            turnId: requested.raisingTurnId,
+            approvalRequestId: requested.approvalRequestId,
+            decision: 'granted',
+            requestId: randomUUID(),
+          },
+          entry
+        );
+        const issued = await invoke(
+          'vault.grant-issue',
+          {
+            workspaceId: DEMO_WORKSPACE_ID,
+            threadId: requested.threadId,
+            approvalRequestId: requested.approvalRequestId,
+          },
+          entry
+        );
+        expect(getVaultGrant(coreDb, issued.grantId)).toMatchObject({
+          vaultReferenceId: login.referenceId,
+          issuance: 'target',
+          allowedInjectionPaths: ['runtime-token'],
+          status: 'active',
+        });
+        const privateRoute = {
+          providerProfileId: 'native-login-metadata',
+          providerModel: 'gpt-5.1-codex',
+        };
+        const setup = createTestAgentSetup({
+          requiredCapabilities: ['trusted-worker-inference-relay'],
+          privateRoute,
+          credentialDeclarations: [
+            {
+              id: 'reviewed-login',
+              requirementId: 'reviewed-login',
+              vaultGrantId: issued.grantId,
+              visibility: 'runtime-token',
+              consumer: 'codex-login',
+            },
+          ],
+        });
+        const providerRegistry = new ProviderRegistry([
+          {
+            id: privateRoute.providerProfileId,
+            displayName: 'Module-only Codex model metadata',
+            kind: 'oauth',
+            vendor: 'openai-codex',
+            models: [privateRoute.providerModel],
+            modelMetadata: {
+              [privateRoute.providerModel]: {
+                limit: { context: 128_000, output: 16_000 },
+                modalities: { input: ['text', 'image'], output: ['text'] },
+                reasoning: true,
+                tool_call: true,
+              },
+            },
+          },
+        ]);
+        setup.logicalModels.allowed = resolveHarnessLogicalModelCatalog(
+          createTestGatewayConfig({ privateRoute }),
+          providerRegistry,
+          setup.logicalModels.allowed.map((model) => model.id)
+        );
+        await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+
+        const feature = 'worker.harness-login.v1';
+        const authored = AuthoredAgentConfigSchema.parse({
+          ...setup.manifest,
+          requiredFeatures: [feature],
+          sandbox: {
+            ...setup.manifest.sandbox,
+            credentialDeclarations: [
+              {
+                id: 'reviewed-login',
+                requirementId: 'reviewed-login',
+                purpose: 'Use the reviewed synthetic Codex Login.',
+                required: true,
+                visibility: 'runtime-token',
+                consumer: 'codex-login',
+              },
+            ],
+          },
+        });
+        const workspace = manager
+          .current()
+          .workspaceConfigs.find((record) => record.workspaceId === DEMO_WORKSPACE_ID);
+        const provider = providerRegistry.get(privateRoute.providerProfileId);
+        if (!workspace || !provider) throw new Error('Canonical cold-config inputs are absent.');
+        const writeConfig = (path: string, value: unknown) => {
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, JSON.stringify(value));
+        };
+        writeConfig(join(dataRoot, 'config/agents/codex.agent.jsonc'), authored);
+        writeConfig(join(dataRoot, 'config/providers/login.provider.jsonc'), {
+          ...provider,
+          schemaVersion: 1,
+          extensions: {
+            openkit: { subscriptionAccount: { accountSlotId: 'synthetic-unconfigured' } },
+          },
+        });
+        writeConfig(
+          join(dataRoot, 'config/gateway.jsonc'),
+          createTestGatewayConfig({ privateRoute })
+        );
+        writeConfig(
+          workspace.path,
+          WorkspaceConfigSchema.parse({
+            ...workspace.config,
+            workspace: {
+              ...workspace.config.workspace,
+              agents: [
+                {
+                  agentId: authored.id,
+                  credentialBindings: [
+                    { requirementId: 'reviewed-login', vaultGrantId: issued.grantId },
+                  ],
+                },
+              ],
+            },
+          })
+        );
+        const reloaded = await manager.reload({ mode: 'safe', dryRun: false });
+        expect(reloaded.status).toBe('applied');
+        const snapshot = manager.current();
+        const manifest = snapshot.agentManifests.find((candidate) => candidate.id === authored.id);
+        const workspaceConfig = snapshot.workspaceConfigs.find(
+          (record) => record.workspaceId === DEMO_WORKSPACE_ID
+        )?.config;
+        if (!manifest || !workspaceConfig) throw new Error('Reloaded setup was not loaded.');
+        expect(manifest.requiredFeatures).toEqual([feature]);
+
+        await recordTestNativeRuntimeTarget(coreDb);
+        const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+        if (!nativeStorage) throw new Error('Missing admitted NanoHost storage.');
+        const dispatch = createNanoHostSessionDispatch({
+          coreDb,
+          nativeStorage: { state: 'ready', value: nativeStorage },
+          sessionAuthority: authority,
+        });
+        native = await createNativeTaskAdmissionFixture(coreDb, store, {
+          readRuntimeConfig: () => manager.current(),
+          vaultBackend: () => vault.backend(),
+          policyInterception: () => interception,
+          stockCreateTransport: stockTransport(dispatch),
+          readIdlePeer: () => {
+            if (!client || !stockPhysical) throw new Error('The stock physical peer is not ready.');
+            const connectionId = authority.connectionId?.(stockPhysical);
+            if (!connectionId) throw new Error('The stock physical peer lost its admission.');
+            return { dispatch, client, connectionId };
+          },
+        });
+        expect(native.sessionDispatch.bindHarnessLogin).toBe(dispatch.bindHarnessLogin);
+        const runtime = native.runtime;
+        const executor = native.executor;
+        expect(executor).toBe(runtime.turnExecutor);
+        expect(executor.executionBackend?.id).toBe('nanohost');
+        const thread = await store.createThread(
+          DEMO_WORKSPACE_ID,
+          'Cold Login feature propagation'
+        );
+        const input = {
+          workspaceId: DEMO_WORKSPACE_ID,
+          threadId: thread.id,
+          requestId: randomUUID(),
+          input: 'Prepare the exact cold Login configuration',
+          agentId: manifest.id,
+        };
+        const admissions: ReturnType<typeof createSchedulerAdmissionEntry>[] = [];
+        const providerCredentialResolver = createVaultProviderCredentialResolver({
+          coreDb,
+          vaultBackend: () => vault.backend(),
+        });
+        const featureSupply = () => ({
+          supportedRequiredFeatures: dispatch.supportsHarnessLogin?.() === true ? [feature] : [],
+        });
+        const start = () => {
+          const supplied = {
+            ...featureSupply(),
+            coreDb,
+            store,
+            snapshot,
+            turnExecutor: executor,
+            providerCredentialResolver,
+            workerPlacement: 'remote' as const,
+            input,
+            requestActor: entry.actor,
+            triggerActor: { kind: 'user' as const, id: ownerUserId },
+            onAdmissionCommitted: (record: ReturnType<typeof createSchedulerAdmissionEntry>) => {
+              admissions.push(record);
+            },
+          };
+          return runIdempotentCommand({
+            store,
+            inflightCommands,
+            command: 'turn.start',
+            requestId: input.requestId,
+            scope: { workspaceId: input.workspaceId, threadId: input.threadId },
+            input,
+            responseKind: 'turn',
+            execute: (commandReceipt) =>
+              productOwners.startProductTurn({ ...supplied, commandReceipt }),
+            replay: () => {
+              throw new Error('The fresh Product Turn must not replay.');
+            },
+            responseId: (result) => result.turn.id,
+          });
+        };
+        expect(dispatch.supportsHarnessLogin?.()).toBe(false);
+        await expect(start()).rejects.toMatchObject({
+          name: 'TurnStartValidationError',
+          code: 'agent_not_ready',
+          status: 409,
+          message: expect.stringContaining(feature),
+        });
+        expect(admissions).toHaveLength(0);
+        expect(store.listThreadTurns(input.workspaceId, input.threadId)).toHaveLength(0);
+        expect(
+          attemptActionOwners
+            .listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+              workspaceId: input.workspaceId,
+              statuses: ['queued', 'admitted', 'denied', 'cancelled', 'expired'],
+            })
+            .some((record) => record.requestId === input.requestId)
+        ).toBe(false);
+        expect(native.effects).toHaveLength(0);
+
+        if (!dispatch.bindHarnessLogin) throw new Error('Actual private Login binder is absent.');
+        dispatch.bindHarnessLogin(
+          createHarnessLoginExchange({
+            operations,
+            gateway: native.workerControlGateway,
+            runtime,
+          })
+        );
+        expect(dispatch.supportsHarnessLogin?.()).toBe(true);
+        const ready = resolveAgentSetup(manifest, {
+          ...featureSupply(),
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+          workspaceId: input.workspaceId,
+          workspaceConfig,
+        });
+        expect(ready.diagnostics).toEqual([]);
+        expect(ready.setup?.manifest.sandbox?.credentialDeclarations).toEqual(
+          setup.manifest.sandbox?.credentialDeclarations
+        );
+
+        let alternate:
+          | {
+              grantId: string;
+              referenceId: string;
+              authoredWorkspace: string;
+              stockEntries: number;
+              uses: ReturnType<typeof listVaultUseRecords>;
+            }
+          | undefined;
+        if (ending === 'product-login-alternate-composition') {
+          const alternateAccount = randomUUID();
+          const alternateAccess = (generation: number) =>
+            [
+              Buffer.from('{}').toString('base64'),
+              Buffer.from(
+                JSON.stringify({
+                  generation,
+                  'https://api.openai.com/auth': { chatgpt_account_id: alternateAccount },
+                })
+              ).toString('base64'),
+              'synthetic-signature',
+            ].join('.');
+          const alternateSeed = randomUUID();
+          alternateBootstrap = {
+            inputRefresh: alternateSeed,
+            outputRefresh: randomUUID(),
+            outputAccess: alternateAccess(1),
+          };
+          const secondLogin = await invoke(
+            'vault.bootstrap-codex-auth',
+            {
+              authJsonBase64: Buffer.from(
+                JSON.stringify({
+                  tokens: {
+                    access_token: alternateAccess(0),
+                    refresh_token: alternateSeed,
+                    account_id: alternateAccount,
+                  },
+                })
+              ).toString('base64'),
+            },
+            entry
+          );
+          expect(refreshCalls).toBe(2);
+          expect(secondLogin.referenceId === login.referenceId).toBe(false);
+          expect(getVaultReference(coreDb, secondLogin.referenceId)).toMatchObject({
+            ownerScope: 'user',
+            userId: ownerUserId,
+            currentVersion: 1,
+            status: 'active',
+          });
+          const secondConsent = await store.createThread(
+            DEMO_WORKSPACE_ID,
+            'Review the alternate Login grant'
+          );
+          const secondRequest = await invoke(
+            'vault.grant-request',
+            {
+              workspaceId: input.workspaceId,
+              threadId: secondConsent.id,
+              requestId: randomUUID(),
+              terms: {
+                referenceId: secondLogin.referenceId,
+                ownerScope: 'workspace',
+                lifetime: 'workspace',
+                injectionPath: 'runtime-token',
+                expiresAt: '2099-01-01T00:00:00.000Z',
+              },
+            },
+            entry
+          );
+          await invoke(
+            'approval.respond',
+            {
+              workspaceId: input.workspaceId,
+              threadId: secondRequest.threadId,
+              turnId: secondRequest.raisingTurnId,
+              approvalRequestId: secondRequest.approvalRequestId,
+              decision: 'granted',
+              requestId: randomUUID(),
+            },
+            entry
+          );
+          const secondGrant = await invoke(
+            'vault.grant-issue',
+            {
+              workspaceId: input.workspaceId,
+              threadId: secondRequest.threadId,
+              approvalRequestId: secondRequest.approvalRequestId,
+            },
+            entry
+          );
+          expect(getVaultGrant(coreDb, secondGrant.grantId)).toMatchObject({
+            vaultReferenceId: secondLogin.referenceId,
+            ownerScope: 'workspace',
+            workspaceId: input.workspaceId,
+            issuance: 'target',
+            lifetime: 'workspace',
+            targetAgentId: null,
+            targetLaunchId: null,
+            targetCapabilityId: null,
+            allowedInjectionPaths: ['runtime-token'],
+            approvalId: secondRequest.approvalRequestId,
+            policyDecisionId: expect.any(String),
+            status: 'active',
+          });
+          await invoke(
+            'vault.grant-withdraw',
+            { workspaceId: input.workspaceId, grantId: issued.grantId },
+            entry
+          );
+          expect(getVaultGrant(coreDb, issued.grantId)?.status).toBe('revoked');
+          expect(getVaultGrant(coreDb, secondGrant.grantId)?.status).toBe('active');
+          expect(
+            await readAdmittedResidentWorker(coreDb, {
+              workspaceId: input.workspaceId,
+              threadId: input.threadId,
+            })
+          ).toBeNull();
+          expect(readThreadProof(input)).toBeNull();
+          expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
+          alternate = {
+            grantId: secondGrant.grantId,
+            referenceId: secondLogin.referenceId,
+            authoredWorkspace: readFileSync(workspace.path, 'utf8'),
+            stockEntries: upstream.mock.calls.length,
+            uses: listVaultUseRecords(repositoryWorkspaceDb(input.workspaceId)),
+          };
+        }
+
+        const accept = runtime.acceptNanoHostHarnessCommand.bind(runtime);
+        const failDelivery = runtime.failNanoHostHarnessDelivery.bind(runtime);
+        observeDeliveryFailure = vi
+          .spyOn(runtime, 'failNanoHostHarnessDelivery')
+          .mockImplementation((...args) => {
+            failDelivery(...args);
+            if (
+              heldStart?.harnessInstanceId === args[0].harnessInstanceId &&
+              heldStart.operationId === args[0].operationId
+            )
+              startDeliveryFailed.resolve();
+          });
+        acceptStart = vi
+          .spyOn(runtime, 'acceptNanoHostHarnessCommand')
+          .mockImplementation(async (command) => {
+            const wire = await accept(command);
+            if (wire?.operation === 'turn.start' && wire.body.threadId === thread.id) {
+              heldStart = wire;
+              startEntered.resolve(wire);
+              await stopStart.promise;
+              throw new Error('Module peer did not complete the original pending startup.');
+            }
+            return wire;
+          });
+        await readyStock(dispatch);
+        const product = start();
+        startup = product
+          .then(() => undefined)
+          .finally(() => {
+            startupSettled = true;
+          });
+        void startup.catch(() => undefined);
+        const crossing = await Promise.race([
+          startEntered.promise.then(() => ({ stage: 'pending-start' })),
+          product.then(
+            () => ({ stage: 'returned' }),
+            (error: unknown) => ({
+              stage: 'refused',
+              code: error instanceof TurnStartValidationError ? error.code : null,
+              requiredFeature: error instanceof Error && error.message.includes(feature),
+              admissionPublished: admissions.length > 0,
+              message: error instanceof Error ? error.message : String(error),
+            })
+          ),
+        ]);
+        expect(crossing).toEqual({ stage: 'pending-start' });
+        const wire = heldStart;
+        const admission = admissions[0];
+        if (!wire || !admission) throw new Error('Actual Product admission or start is absent.');
+        expect(admissions).toHaveLength(1);
+        expect(admission).toMatchObject({
+          backendId: 'nanohost',
+          requestId: input.requestId,
+          threadId: input.threadId,
+          turnId: wire.body.turnId,
+        });
+        const attempt = requireSchedulerExecutionAttempt(coreDb, String(wire.body.leaseId));
+        expect(attempt).toMatchObject({
+          phase: 'open',
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          turnId: admission.turnId,
+          launchId: wire.body.launchId,
+          inputRef: wire.body.packageSnapshotId,
+        });
+        const db = repositoryWorkspaceDb(input.workspaceId);
+        expect(
+          requireResolvedAgentSetup(db, input.workspaceId, `ras_${admission.turnId}`)
+        ).toMatchObject({
+          turnId: admission.turnId,
+          requestId: input.requestId,
+          agentId: manifest.id,
+          requiredFeatures: [feature],
+        });
+        const pkg = requireAgentEnvironmentPackageSnapshot(
+          db,
+          input.workspaceId,
+          String(wire.body.packageSnapshotId)
+        ).snapshot;
+        const backendAnchor = await readAdmittedBackendSession(coreDb, attempt.attemptId);
+        const incarnationId = backendAnchor?.originalPlacement?.incarnationId;
+        if (!incarnationId) throw new Error('The held start lost its original Sandbox placement.');
+        const harnessOperations = await readAdmittedNanoHostNamed(
+          coreDb,
+          'nanohost.absent-operations',
+          [incarnationId]
+        );
+        expect(harnessOperations).toEqual([
+          expect.objectContaining({ operationId: wire.operationId, operationState: 'dispatched' }),
+        ]);
+        if (alternate) {
+          const declaration = {
+            id: 'reviewed-login',
+            requirementId: 'reviewed-login',
+            visibility: 'runtime-token',
+            consumer: 'codex-login',
+            vaultGrantId: alternate.grantId,
+          };
+          expect(pkg).toMatchObject({
+            schemaVersion: 1,
+            scope: {
+              workspaceId: input.workspaceId,
+              threadId: input.threadId,
+              turnId: admission.turnId,
+              launchId: attempt.launchId,
+            },
+            llm: { mode: 'harness' },
+          });
+          expect(pkg.credentials.declarations).toEqual([declaration]);
+          expect(pkg.vault.grants.map((grant) => [grant.id, grant.vaultRefId])).toEqual([
+            [alternate.grantId, alternate.referenceId],
+          ]);
+          expect(pkg.vault.references.map((reference) => reference.id)).toEqual([
+            alternate.referenceId,
+          ]);
+          expect(
+            requireResolvedAgentSetup(db, input.workspaceId, `ras_${admission.turnId}`).setup
+              .manifest.sandbox.credentialDeclarations
+          ).toEqual([
+            {
+              requirementId: declaration.requirementId,
+              visibility: declaration.visibility,
+              consumer: declaration.consumer,
+              vaultGrantId: declaration.vaultGrantId,
+            },
+          ]);
+          expect(listVaultInjectionPlans(coreDb)).toEqual([
+            expect.objectContaining({
+              planId: `plan_${pkg.snapshotId}_${declaration.id}`,
+              grantId: alternate.grantId,
+              injectionVisibility: 'runtime-token',
+            }),
+          ]);
+          expect(!startupSettled && runtime.isTurnExecutionActive(admission.turnId)).toBe(true);
+          expect(readOriginalLaunch(pkg.scope)).toMatchObject({
+            launchId: pkg.scope.launchId,
+            packageSnapshotId: pkg.snapshotId,
+          });
+          const provenance = await readAdmittedNanoHostNamed(coreDb, 'nanohost.core-provenance', [
+            attempt.attemptId,
+            pkg.scope.launchId,
+          ]);
+          expect(provenance).toMatchObject({
+            anchor: { attemptId: attempt.attemptId, launchId: pkg.scope.launchId },
+            durableReservation: { attemptId: attempt.attemptId },
+            attachment: {
+              harnessInstanceId: wire.harnessInstanceId,
+              workspaceId: input.workspaceId,
+              threadId: input.threadId,
+            },
+          });
+          const attachment = provenance.attachment;
+          expect(attachment?.bindingCompatibilityKey).toBe(
+            deriveNanoHostBindingCompatibilityKey({
+              adapterId: pkg.agent.runtimeKind,
+              adapterVersion: pkg.agent.runtimeVersion,
+              harnessCompatibilityKey: attachment!.harnessCompatibilityKey,
+              sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg),
+              threadId: input.threadId,
+            })
+          );
+          for (const referenceId of [login.referenceId, alternate.referenceId]) {
+            expect(getVaultReference(coreDb, referenceId)?.currentVersion).toBe(1);
+            expect(vault.backend().listReferences({ referenceId })[0]?.currentVersion).toBe(1);
+          }
+          expect(readFileSync(workspace.path, 'utf8') === alternate.authoredWorkspace).toBe(true);
+          expect(upstream.mock.calls.length).toBe(alternate.stockEntries);
+          expect(isDeepStrictEqual(listVaultUseRecords(db), alternate.uses)).toBe(true);
+          expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
+          expect(
+            (store.getThread(input.workspaceId, input.threadId) as Record<string, unknown>).login
+          ).toBeUndefined();
+          return;
+        }
+        expect(pkg).toMatchObject({
+          schemaVersion: 1,
+          scope: {
+            workspaceId: input.workspaceId,
+            threadId: input.threadId,
+            turnId: admission.turnId,
+            launchId: attempt.launchId,
+          },
+          llm: { mode: 'harness' },
+          credentials: { declarations: setup.manifest.sandbox?.credentialDeclarations },
+        });
+        expect(!startupSettled && runtime.isTurnExecutionActive(admission.turnId)).toBe(true);
+        expect(refreshCalls).toBe(1);
+        expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
+      } finally {
+        stopStart.resolve();
+        if (heldStart && startup)
+          await Promise.race([startDeliveryFailed.promise, startup.catch(() => undefined)]);
+        await startup?.catch(() => undefined);
+        await native?.restore().catch(() => undefined);
+        acceptStart?.mockRestore();
+        observeDeliveryFailure?.mockRestore();
+        upstream.mockRestore();
+        client?.destroy();
+        await authority.closeAllPhysicalConnections();
+        if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+        for (const db of handles) closeTestCoreDb(db);
+        vault.lock();
+        try {
+          await disposeTestStore(dataRoot, coreDb);
+        } finally {
+          for (const handle of userHandles) handle.close();
+        }
+      }
     }
   );
 });

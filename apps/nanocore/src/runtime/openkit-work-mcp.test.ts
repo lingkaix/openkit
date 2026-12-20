@@ -38,9 +38,15 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testHarnessJoin } from '../test-support/nanohost-harness.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { observeRetainedItemBodies } from '../test-support/retained-body-observation.js';
+import { sandboxFixture } from '../test-support/sandbox-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import {
+  TEST_CREATE_RECEIPT_STORE_ID,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+} from '../test-support/stock-nanohost-peer.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { publishTestWorkspaceNotebook } from '../test-support/workspace-notebook-publication.js';
@@ -1106,15 +1112,17 @@ function recordCurrentWorkAdmission(fixture: Awaited<ReturnType<typeof submissio
     inputRef: schedulerFixtureInput(scope.workspaceId, scope.turnId, 'Read source'),
     requestedAgentId: fixture.environmentPackage.agent.agentId,
   });
+  const attemptId = allocateEntityId('attempt');
   recordTestExecutionAttempt(fixture.coreDb, {
     entry,
-    attemptId: allocateEntityId('attempt'),
+    attemptId,
     launchId: scope.launchId,
     inputRef: fixture.environmentPackage.snapshotId,
     bindingRef: 'binding_source_read',
     sessionCompatibilityKey: 'fixture-compatibility',
     now: () => new Date().toISOString(),
   });
+  return attemptId;
 }
 
 /** Captures an actual Artifact, processes and publishes its real snapshot bytes, and supplies only S39's independently verified trace result. Current scheduler, actor, source and receiving-audience checks stay real. */
@@ -1678,6 +1686,254 @@ it('withholds a vision image after same-size canonical original corruption', asy
   expect(result.structuredContent).toMatchObject({ status: 'unavailable' });
   expect(result.content.some((block) => block.type === 'image')).toBe(false);
   expect(JSON.stringify(result)).not.toContain(f.source.originalDigest);
+});
+
+it('projects only current same-Sandbox peers through nanohost.worker-peers without changing peer records', async () => {
+  const f = await submissionFixture();
+  const callerAttemptId = recordCurrentWorkAdmission(f);
+  const workspaceId = workspaceIdForOwner(f.turn.owner);
+  const actor = f.environmentPackage.scope.triggerActor;
+  const timestamp = f.environmentPackage.createdAt;
+  const peerThread = await f.store.createThread(
+    workspaceId,
+    'same-sandbox-peer',
+    undefined,
+    'conversation',
+    {
+      visibility: 'workspace',
+    }
+  );
+  const foreignThread = await f.store.createThread(
+    workspaceId,
+    'foreign-sandbox-peer',
+    undefined,
+    'conversation',
+    {
+      visibility: 'workspace',
+    }
+  );
+  const peerTurn = await f.store.createTurn(workspaceId, peerThread.id, 'Peer turn', actor, null, {
+    startedAt: timestamp,
+    triggerSource: { kind: 'user-input', summary: 'Peer turn' },
+  });
+  await f.store.updateTurn(peerTurn.id, { agentId: f.environmentPackage.agent.agentId });
+  for (let index = 0; index < 3; index += 1) {
+    await f.store.createItem({
+      id: testEntityId('it', `work_peer_msg_${index}`),
+      owner: peerTurn.owner,
+      threadId: peerTurn.threadId,
+      turnId: peerTurn.id,
+      status: 'completed',
+      createdAt: `2026-10-05T00:00:0${index}.000Z`,
+      completedAt: timestamp,
+      type: 'assistant-message',
+      text: `Peer message ${index}`,
+    });
+  }
+  await f.store.createItem({
+    id: testEntityId('it', 'work_peer_reasoning'),
+    owner: peerTurn.owner,
+    threadId: peerTurn.threadId,
+    turnId: peerTurn.id,
+    status: 'completed',
+    createdAt: timestamp,
+    completedAt: timestamp,
+    type: 'reasoning',
+    summary: [],
+    content: ['work-peer-reasoning-canary'],
+  });
+  const foreignTurn = await f.store.createTurn(
+    workspaceId,
+    foreignThread.id,
+    'Foreign turn',
+    actor,
+    null,
+    {
+      startedAt: timestamp,
+    }
+  );
+
+  const targetId = 'target_work_peers';
+  const sameSandboxId = testEntityId('sbxi', 'work_peers_same');
+  const foreignSandboxId = testEntityId('sbxi', 'work_peers_foreign');
+  const peerLaunchId = testEntityId('launch', 'work_peers_same_launch');
+  const foreignLaunchId = testEntityId('launch', 'work_peers_foreign_launch');
+  const callerHandle = {
+    bindingCompatibilityKey: 'c'.repeat(64),
+    launchId: f.environmentPackage.scope.launchId,
+    harnessHandleId: 'handle_work_peers_caller',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_work_peers_same',
+    workspaceId,
+    threadId: f.turn.threadId,
+    timestamp,
+  };
+  const peerHandle = {
+    bindingCompatibilityKey: 'c'.repeat(64),
+    launchId: peerLaunchId,
+    harnessHandleId: 'handle_work_peers_same',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_work_peers_same',
+    workspaceId,
+    threadId: peerThread.id,
+    timestamp,
+  };
+  const foreignHandle = {
+    bindingCompatibilityKey: 'c'.repeat(64),
+    launchId: foreignLaunchId,
+    harnessHandleId: 'handle_work_peers_foreign',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_work_peers_foreign',
+    workspaceId,
+    threadId: foreignThread.id,
+    timestamp,
+  };
+  await shutdownControlStoreWorkerClient();
+  const fixtureWrite = sandboxFixture(f.coreDb);
+  const allocatedTarget = fixtureWrite('allocateTarget', {
+    deploymentId: 'dep_work_peers',
+    identityId: 'id_work_peers',
+    targetId,
+    observedAt: timestamp,
+  });
+  fixtureWrite('publishTarget', {
+    ...allocatedTarget,
+    slotCount: 2,
+    freshEmpty: true,
+    physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    predecessorFenced: true,
+    ready: true,
+  });
+  fixtureWrite('register', {
+    runtimes: [
+      {
+        adapterId: 'codex',
+        adapterVersion: '0.153.4',
+        harnessBindingRef: 'harness_binding_work_peers_same',
+        harnessCompatibilityKey: 'b'.repeat(64),
+        harnessInstanceId: 'harness_work_peers_same',
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        maxActiveTurns: 4,
+        originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+        sandboxBindingRef: 'sandbox_binding_work_peers_same',
+        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxIntegrationBindingRef: 'integration_work_peers_same',
+        sandboxRuntimeId: sameSandboxId,
+        runtimeTargetId: targetId,
+        timestamp,
+      },
+      {
+        adapterId: 'codex',
+        adapterVersion: '0.153.4',
+        harnessBindingRef: 'harness_binding_work_peers_foreign',
+        harnessCompatibilityKey: 'd'.repeat(64),
+        harnessInstanceId: 'harness_work_peers_foreign',
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+        sandboxBindingRef: 'sandbox_binding_work_peers_foreign',
+        sandboxCompatibilityKey: 'e'.repeat(64),
+        sandboxIntegrationBindingRef: 'integration_work_peers_foreign',
+        sandboxRuntimeId: foreignSandboxId,
+        runtimeTargetId: targetId,
+        timestamp,
+      },
+    ],
+    handles: [callerHandle, peerHandle, foreignHandle],
+  });
+  fixtureWrite('claimRun', {
+    claim: testHarnessJoin({
+      ...callerHandle,
+      turnId: f.turn.id,
+      sandboxRuntimeId: sameSandboxId,
+      attemptId: callerAttemptId,
+      agentId: f.environmentPackage.agent.agentId,
+      harnessSequence: 1,
+      originalLaunchRef: callerHandle.launchId,
+    }),
+    run: {
+      incarnationId: sameSandboxId,
+      timestamp,
+      originalKey: `run-start:${callerAttemptId}`,
+      harnessId: callerHandle.harnessInstanceId,
+      handleId: callerHandle.harnessHandleId,
+      sequence: 1,
+      result: { operation: 'turn.start', turnId: f.turn.id, attemptId: callerAttemptId },
+    },
+  });
+  fixtureWrite('peers', [
+    testHarnessJoin({
+      ...peerHandle,
+      turnId: peerTurn.id,
+      sandboxRuntimeId: sameSandboxId,
+      attemptId: testEntityId('attempt', peerLaunchId),
+      agentId: f.environmentPackage.agent.agentId,
+      harnessSequence: 1,
+      originalLaunchRef: peerLaunchId,
+    }),
+    testHarnessJoin({
+      ...foreignHandle,
+      turnId: foreignTurn.id,
+      sandboxRuntimeId: foreignSandboxId,
+      attemptId: testEntityId('attempt', foreignLaunchId),
+      agentId: f.environmentPackage.agent.agentId,
+      harnessSequence: 1,
+      originalLaunchRef: foreignLaunchId,
+    }),
+  ]);
+  await openAdmittedTestNanoHost(f.coreDb);
+
+  const before = {
+    peerTurns: f.store.listThreadTurns(workspaceId, peerThread.id),
+    peerItems: f.store.listThreadItems(workspaceId, peerThread.id),
+    foreignTurns: f.store.listThreadTurns(workspaceId, foreignThread.id),
+  };
+  const listed = await dispatchOpenkitWorkTool(f.input, 'work_peer_list', {
+    future: 'additive-canary',
+  });
+  expect(listed.isError).toBe(false);
+  const peers = listed.structuredContent!.peers as Array<Record<string, unknown>>;
+  expect(peers).toHaveLength(1);
+  expect(peers[0]).toMatchObject({
+    agentId: f.environmentPackage.agent.agentId,
+    runtime: 'codex',
+    title: 'same-sandbox-peer',
+    activeTurn: true,
+  });
+  expect(JSON.stringify(listed)).not.toMatch(
+    /handle_work_peers_|work_peers_same_launch|additive-canary|foreign-sandbox-peer/
+  );
+
+  const page1 = await dispatchOpenkitWorkTool(f.input, 'work_peer_read', {
+    handle: peers[0]!.handle,
+    limit: 2,
+  });
+  expect(page1.structuredContent).toMatchObject({
+    turns: [{ id: peerTurn.id, status: 'running', triggerSource: { kind: 'user-input' } }],
+    items: [
+      { id: testEntityId('it', 'work_peer_msg_2') },
+      { id: testEntityId('it', 'work_peer_msg_1') },
+    ],
+    nextCursor: '2',
+  });
+  const page2 = await dispatchOpenkitWorkTool(f.input, 'work_peer_read', {
+    handle: peers[0]!.handle,
+    cursor: '2',
+    limit: 10,
+  });
+  expect(page2.structuredContent).toMatchObject({
+    items: [{ id: testEntityId('it', 'work_peer_msg_0') }],
+    nextCursor: null,
+  });
+  expect(JSON.stringify([page1, page2])).not.toContain('work-peer-reasoning-canary');
+  await expect(
+    dispatchOpenkitWorkTool(f.input, 'work_peer_read', { handle: foreignLaunchId })
+  ).rejects.toMatchObject({ code: 'peer_not_found' });
+  expect({
+    peerTurns: f.store.listThreadTurns(workspaceId, peerThread.id),
+    peerItems: f.store.listThreadItems(workspaceId, peerThread.id),
+    foreignTurns: f.store.listThreadTurns(workspaceId, foreignThread.id),
+  }).toEqual(before);
 });
 
 // Drain and stop the native fixture owner before the next test can remove or reuse its roots.

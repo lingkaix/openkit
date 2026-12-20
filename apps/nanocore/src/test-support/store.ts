@@ -396,6 +396,23 @@ export async function openTestNativeWorkspace(workspaceDb: WorkspaceDb): Promise
 }
 
 /**
+ * Opens the existing native owner for an already migrated Core fixture root.
+ * Callers must drain the shared client before they close handles or remove fixture roots.
+ */
+export async function openTestNativeCore(coreDb: CoreDb): Promise<void> {
+  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
+  await getControlStoreWorkerClient().open({
+    database: `core:${scope.path}`,
+    path: scope.path,
+    dataRoot: coreDb.dataRoot,
+    create: false,
+    initialize: 'core',
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
+  });
+}
+
+/**
  * Observes one actual record COUNT in a valid private app, without exposing SQL or a handle.
  * The callback can run a genuine native writer between count and selected rows; results stay unchanged.
  * The caller restores the observer in finally after draining any callback work.

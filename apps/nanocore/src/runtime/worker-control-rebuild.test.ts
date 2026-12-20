@@ -12,6 +12,12 @@ import { canonicalNativeEnvironment } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createDefaultWorkerControlGateway } from '../app.js';
 import { refuseScope } from '../bootstrap/readiness.js';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
+import { ProviderRegistry } from '../providers/registry.js';
+import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
   type CoreWriteReadQueryMap,
@@ -24,15 +30,26 @@ import { readWorkerControlRebuildEvidence } from '../storage/test-support/worker
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedBackendSession,
+  readAdmittedResidentWorker,
+  reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
-import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import {
+  createTestAgentSetup,
+  createTestGatewayConfig,
+} from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
+import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import {
+  createNativeCommandTurn,
+  createNativeTaskAdmissionFixture,
+} from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { disposeTestStore } from '../test-support/store.js';
+import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
@@ -45,6 +62,7 @@ import {
 } from './execution-attempt-records.js';
 import { ExecutionReconciler } from './execution-reconciler.js';
 import { commandInputHash } from './idempotent-command.js';
+import { runSchedulerDispatchLoop } from './scheduler-dispatch-loop.js';
 import {
   hashWorkerRouteToken,
   projectWorkerBinding,
@@ -53,6 +71,7 @@ import {
 } from './worker-control-gateway.js';
 import { rebuildWorkerControlGatewaySessions } from './worker-control-rebuild.js';
 import { writeWorkerControlAcceptedRecord } from './worker-control-records.js';
+import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import {
   admitWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
@@ -988,5 +1007,188 @@ describe('closed predecessor restore isolation', () => {
     const f = await createClosedPredecessorFixture('shared-final-record');
 
     await expectSharedHold(f, await f.hydrate());
+  });
+
+  describe.each([
+    { held: false, label: 'unheld control proceeds' },
+    { held: true, label: 'held Worker Control requeues without effects' },
+  ])('scheduler admission of a queued Worker ($label)', ({ held }) => {
+    it('goes through the normal pre-submit attempt on a ready RuntimeTarget', async () => {
+      const dataRoot = mkdtempSync(join(tmpdir(), `openkit-control-restore-hold-${held}-`));
+      const coreDb = createTestCoreDb(dataRoot);
+      onTestFinished(() => disposeTestStore(dataRoot, coreDb));
+      const store = await createDemoStore({ dataRoot });
+      const ownerUserId = ensureLocalUser(coreDb);
+      const workspaceId = DEMO_WORKSPACE_ID;
+      recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+      const threadId = testEntityId('th', `held-restore-${held}`);
+      await store.createThread(workspaceId, 'Held restore admission', threadId);
+      const agentSetup = createTestAgentSetup({
+        imageRef: `sha256:${'a'.repeat(64)}`,
+        requiredCapabilities: ['trusted-worker-inference-relay'],
+      });
+      const manifest = agentSetup.manifest;
+      await admitTestNativeEnvironmentForRoot(coreDb, manifest);
+      const config = loadRuntimeConfig(dataRoot);
+      const configuration = createInMemoryRuntimeConfigSnapshot({
+        ...config,
+        agentManifests: [manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([
+          {
+            id: 'agent-openrouter',
+            displayName: 'Held restore admission',
+            kind: 'local',
+            models: ['openai/gpt-5.2'],
+          },
+        ]),
+      });
+
+      let bootHeld: ReturnType<typeof createDefaultWorkerControlGateway> | undefined;
+      if (held) {
+        const probeThread = await store.createThread(
+          workspaceId,
+          'Pre-restore control probe thread'
+        );
+        const priorTurn = await store.createTurn(
+          workspaceId,
+          probeThread.id,
+          'Pre-restore control probe',
+          { kind: 'user', id: ownerUserId },
+          null,
+          { status: 'pending', executorKind: 'worker' }
+        );
+        const storage = await reopenAdmittedTestNanoHost(coreDb);
+        const packageBeforeRestore = await resolveAgentEnvironmentPackage({
+          captureCoverage: { scope: 'server', value: 'off' },
+          agentSetup,
+          coreDb,
+          readNanoHostEnvironment: storage.value.owner.readSnapshot,
+          launchId: testEntityId('launch', 'before-held-restore'),
+          backend: { kind: 'openshell' },
+          requestId: '00000000-0000-4000-8000-000000000291',
+          triggerActor: { kind: 'user', id: ownerUserId },
+          turn: priorTurn,
+          workspaceRoots: [],
+        });
+        const { token } = new WorkerControlGateway().registerSession(packageBeforeRestore);
+        const read = vi
+          .spyOn(storage.value.owner, 'readSnapshot')
+          .mockImplementationOnce(() =>
+            Promise.reject(new Error('Fixture cannot read its original restore plan.'))
+          );
+        try {
+          expect(() => {
+            bootHeld = createDefaultWorkerControlGateway(coreDb, undefined, storage);
+          }, 'boot returns a Worker Control gateway after the admitted read throws').not.toThrow();
+          await bootHeld!.waitForRestore();
+        } finally {
+          read.mockRestore();
+        }
+        expect(bootHeld?.restoreHeld()).toBe(true);
+        expect(() => bootHeld!.registerSession(packageBeforeRestore)).toThrow(
+          expect.objectContaining({ code: 'worker_observation_storage_unavailable', status: 503 })
+        );
+        await expect(bootHeld!.authenticatePackageToken(`Bearer ${token}`)).rejects.toThrow(
+          expect.objectContaining({ code: 'worker_control_unauthorized', status: 401 })
+        );
+      }
+
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => configuration,
+        ...(bootHeld ? { workerControlGateway: bootHeld } : {}),
+      });
+      const registration = vi.spyOn(native.workerControlGateway, 'registerSession');
+      const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
+      const requestId = testEntityId('tu', `held-restore-request-${held}`).slice(3);
+      const attemptId = testEntityId('attempt', `held-restore-${held}`);
+      const sessionId = testEntityId('launch', `held-restore-${held}`);
+      let admitted: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
+      try {
+        const { turn } = await createNativeCommandTurn(
+          store,
+          { requestId, agentId: manifest.id },
+          workspaceId,
+          threadId,
+          'Admit a new Worker.',
+          { kind: 'user', id: ownerUserId },
+          null,
+          { status: 'pending', executorKind: 'worker' }
+        );
+        const entry = await createTestQueueEntry(coreDb, {
+          backendId: 'nanohost',
+          queueEntryId: `queue:held-restore-${held}`,
+          requestId,
+          requestedAgentId: manifest.id,
+          workspaceId,
+          threadId,
+          turnId: turn.id,
+          text: 'Admit a new Worker.',
+          triggerActor: { kind: 'user', id: ownerUserId },
+        });
+        const backend = native.executor.executionBackend as WorkerGovernanceBackend;
+        if (!held) {
+          admitted = await native.admitTurn(entry, {
+            attemptId,
+            launchId: sessionId,
+            candidateLaunchId: sessionId,
+          });
+          expect(native.effects.length).toBeGreaterThan(0);
+          expect(registration).toHaveBeenCalled();
+          expect(store.getTurnById(turn.id).status).toBe('running');
+          expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe(
+            'capacity-saturated'
+          );
+          await admitted.complete();
+          expect(requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
+          expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe('available');
+          const hold = vi.spyOn(native.workerControlGateway, 'restoreHeld').mockReturnValue(true);
+          try {
+            expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe(
+              'capacity-saturated'
+            );
+          } finally {
+            hold.mockRestore();
+          }
+          return;
+        }
+
+        const before = requireSchedulerAdmissionEntry(coreDb, entry.queueEntryId);
+        const dispatch = await runSchedulerDispatchLoop({
+          coreDb,
+          store,
+          turnExecutor: native.executor,
+          executionBackend: backend,
+          agentManifests: configuration.agentManifests,
+          gatewayConfig: configuration.gatewayConfig,
+          providerRegistry: configuration.providerRegistry,
+          workspaceConfigs: configuration.workspaceConfigs,
+          workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
+          maxDispatches: 1,
+          createAttemptId: () => attemptId,
+          createLaunchId: () => sessionId,
+        }).catch((error: unknown) => error);
+        expect(native.effects).toHaveLength(0);
+        expect(commands).not.toHaveBeenCalled();
+        expect(registration).not.toHaveBeenCalled();
+        expect(await readAdmittedResidentWorker(coreDb, { workspaceId, threadId })).toBeNull();
+        expect(await readAdmittedBackendSession(coreDb, attemptId)).toBeNull();
+        expect(dispatch).toMatchObject({
+          startedTurns: [],
+          terminalResult: { status: 'queued', reason: 'backend-busy' },
+        });
+        expect(store.getTurnById(turn.id)).toMatchObject({ id: turn.id, status: 'pending' });
+        expect(store.getTurnLineage(store.getTurnById(turn.id))?.launchId).toBeNull();
+        expect(requireSchedulerAdmissionEntry(coreDb, entry.queueEntryId)).toEqual(before);
+        expect(requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+          phase: 'closed',
+          terminalCause: 'backend-busy',
+        });
+      } finally {
+        await admitted?.cleanup();
+        const peer = native.restore();
+        await (held ? Promise.resolve(peer).catch(() => undefined) : peer);
+      }
+    });
   });
 });

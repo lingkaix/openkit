@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { WorkerGovernanceBackendCapabilities } from '@openkit/config-schema';
 import {
   ProductTurnSchema,
   SseEventEnvelopeSchema,
@@ -8,15 +9,33 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { FsStore } from '../lib/store.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { publishedTurnState, turnRowJson } from '../storage/retained-work-metadata-v1.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
+import {
+  ensureLocalUser,
+  FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
+} from '../test-support/local-user.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { closeTestCoreDb, createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
+import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 
 /** Persist a governed Turn and its original T1 launch. */
@@ -589,6 +608,162 @@ describe('governed worker turn failure projection', () => {
             event.data.stopReason === 'error'
         )
     ).toHaveLength(1);
+  });
+
+  it('terminalizes setup failures after the turn and worker session exist', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-governance-setup-fail-'));
+    const coreDb = createTestCoreDb(dataRoot);
+    onTestFinished(() => disposeTestStore(dataRoot, coreDb));
+    ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot });
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const threadId = 'th_00000000-0000-7000-8000-000000000001';
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId: LOCAL_USER_ID, workspaceId });
+    const createdTurn = await store.createTurn(
+      workspaceId,
+      threadId,
+      'Fail worker setup',
+      { kind: 'user', id: LOCAL_USER_ID },
+      null
+    );
+    const turn = await store.updateTurn(createdTurn.id, { agentId: 'agent_codex_host' });
+    const launchId = testEntityId('launch', 'as_setup_fail_1');
+    const attemptId = testEntityId('attempt', `lease_${turn.id}`);
+    const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
+    const sandboxBindingRef = `lease-binding:${turn.id}`;
+    const requestId = '00000000-0000-4000-8000-000000000106';
+    const queueEntry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:setup-fail:${turn.id}`,
+      requestId,
+      requestedAgentId: 'agent_codex_host',
+      workspaceId,
+      threadId,
+      turnId: turn.id,
+      text: 'Fail worker setup',
+      triggerActor: turn.triggerActor,
+    });
+    await withWorkerWorkspaceMembership(
+      coreDb,
+      { mode: 'workspace', workspaceId, listMembers: true },
+      () =>
+        recordTestExecutionAttempt(coreDb, {
+          entry: queueEntry,
+          attemptId,
+          bindingRef: sandboxBindingRef,
+          inputRef: packageSnapshotId,
+          launchId,
+        })
+    );
+
+    const minimalBackend: WorkerGovernanceBackend = {
+      id: 'nanohost',
+      async describeCapabilities(): Promise<WorkerGovernanceBackendCapabilities> {
+        return {
+          capabilities: ['container', 'transcript-sink', 'worker-control'],
+          dynamicCapabilities: [],
+          kind: 'openshell',
+          version: '0.0.63',
+        };
+      },
+      async validatePackage() {
+        return [];
+      },
+      planSession(environmentPackage) {
+        return {
+          launchId: environmentPackage.scope.launchId,
+          backendKind: 'openshell',
+          backendSessionId: testEntityId('sbxi', launchId),
+          deploymentId: 'deployment_setup_fail',
+          packageSnapshotId: environmentPackage.snapshotId,
+          runtimeTargetId: 'target_setup_fail',
+          stagingDirectoryRef: `server/runtime/worker-backend-sessions/${environmentPackage.snapshotId}`,
+          transientProviderInstanceId: null,
+        };
+      },
+      async materialize(_environmentPackage, context) {
+        await context?.beforeMaterialization?.();
+        throw new Error('worker setup failed after session creation');
+      },
+      async prepareLaunch() {},
+      async submit() {
+        throw new Error('Submit must not run after materialization failure.');
+      },
+      async inspect() {
+        throw new Error('Inspect must not run after materialization failure.');
+      },
+      async collectEvidence() {
+        return [];
+      },
+      async collectWorkspaceChanges() {
+        return [];
+      },
+      async collectTranscript() {
+        return { eventsJsonl: '' };
+      },
+      async cleanupSession() {},
+      async cancel(input) {
+        return {
+          ...input,
+          disposition: 'accepted',
+          execution: 'unknown',
+          fenceRef: null,
+          outcomeRef: null,
+        };
+      },
+    };
+    const agentSetup = createTestAgentSetup();
+    const nativeStorage = await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
+    await recordTestNativeRuntimeTarget(coreDb, 'target_setup_fail', {
+      deploymentId: 'deployment_setup_fail',
+      identityId: 'identity_setup_fail',
+      allocationAt: '2026-07-15T00:00:00.000Z',
+      readyAt: '2026-07-15T00:00:01.000Z',
+    });
+    const executor = new WorkerGovernanceTurnExecutor({
+      now: () => new Date().toISOString(),
+      fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
+      coreDb,
+      backend: minimalBackend,
+      createLaunchId: () => launchId,
+      environmentBackend: { kind: 'openshell' },
+      readNanoHostEnvironment: nativeStorage.value.owner.readSnapshot,
+      commitNanoHostCloseout: nativeStorage.value.owner.classifyRecovery,
+    });
+    let failure: unknown = null;
+    try {
+      await executor.startTurn(store, turn.id, 'Fail worker setup', {
+        attemptId,
+        launchId,
+        sandboxBindingRef,
+        agentSetup,
+        requestId,
+        triggerActor: turn.triggerActor,
+        workspaceRoots: [],
+      });
+    } catch (error) {
+      failure = error;
+    } finally {
+      closeTestCoreDb(coreDb);
+    }
+
+    const durableStore = new FsStore({ dataRoot });
+    const durableTurn = durableStore.getTurnById(turn.id);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('worker setup failed after session creation');
+    expect(durableTurn).toMatchObject({
+      agentId: 'agent_codex_host',
+      agentProfileId: 'default',
+      status: 'failed',
+    });
+    expect(durableStore.getTurnLineage(durableTurn)?.launchId).toBe(launchId);
+    expect(
+      durableStore.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
+    ).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({ stopReason: 'error' }),
+      }),
+    ]);
   });
 });
 

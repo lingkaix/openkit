@@ -6,16 +6,22 @@ import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads'
 import { isRecord, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import {
   isWorkspaceOperationAuthorized,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  createRuntimeConfigManager,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import {
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
@@ -31,14 +37,26 @@ import {
   serverStoragePath,
 } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  openAdmittedTestNanoHost,
+  testWorkerExecutorNanoHostJoins,
+} from '../test-support/admitted-nanohost.js';
+import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
+import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { requireTestNanoHostOwner } from '../test-support/tail-port-a.js';
+import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
@@ -49,9 +67,16 @@ import {
   createSchedulerExecutionAttempt as createSchedulerExecutionAttemptAsync,
   finalizeSchedulerExecutionAttemptInput,
 } from './execution-attempts.js';
+import type { NanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 import { admitCoreScheduler } from './scheduler-admission-operations.js';
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
-import { workerStorageWorkSlotRef } from './worker-governance-turn-executor.js';
+import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
+import { WorkerControlGateway } from './worker-control-gateway.js';
+import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
+import {
+  WorkerGovernanceTurnExecutor,
+  workerStorageWorkSlotRef,
+} from './worker-governance-turn-executor.js';
 import {
   activateWorkerStorageAttachment as seedAttachedStorage,
   releaseWorkerStorageAttachment as seedReleasedStorage,
@@ -76,6 +101,7 @@ import {
   type WorkerStorageAudienceSelection,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
+  workerStorageDefaultWorkSlotRef,
   workerStorageLayoutDigest,
   workerStorageScopeDigest,
 } from './worker-storage-bindings.js';
@@ -253,6 +279,13 @@ function fixtureLaunchId(seed: string): string {
   return testEntityId('launch', seed);
 }
 
+function ensureActiveTestUser(coreDb: CoreDb, userId: string): void {
+  coreDb.sqlite
+    .prepare(`INSERT INTO users (id,kind,display_name,email,email_verified,created_at,updated_at,status)
+      VALUES (?,'human','Storage contributor',?,0,0,0,'active') ON CONFLICT(id) DO NOTHING`)
+    .run(userId, `${userId}@example.invalid`);
+}
+
 /** Gives the attachment operation a real pending Core attempt, acknowledged Workspace, and active native Policy publication. */
 async function admitAttachmentFixture(
   coreDb: CoreDb,
@@ -268,12 +301,7 @@ async function admitAttachmentFixture(
   const contributors = [
     ...new Set([input.responsibleUserId, reservation().responsibleUserId]),
   ].filter((id) => id !== ownerUserId);
-  for (const userId of contributors) {
-    coreDb.sqlite
-      .prepare(`INSERT INTO users (id,kind,display_name,email,email_verified,created_at,updated_at,status)
-      VALUES (?,'human','Storage contributor',?,0,0,0,'active') ON CONFLICT(id) DO NOTHING`)
-      .run(userId, `${userId}@example.invalid`);
-  }
+  for (const userId of contributors) ensureActiveTestUser(coreDb, userId);
   const existingContributors = input.storageRef
     ? (getWorkerStorageBinding(bindingDb(coreDb), { storageRef: input.storageRef })?.contributors ??
       [])
@@ -2034,6 +2062,594 @@ describe('Worker storage bindings', () => {
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
       ).toEqual(settled);
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  it.each([false, true])(
+    'reconstructs the same proof source and nondefault slot after restart without rebasing caller revision: explicit=%s',
+    async (explicit) => {
+      const coreDb = await createCoreDb();
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const threadId = 'th_00000000-0000-7000-8000-000000000001';
+      const donorThreadId = fixtureThreadId(`donor_retained_${explicit}`);
+      try {
+        const ownerUserId = ensureLocalUser(coreDb);
+        const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          workspaceId,
+          ownerUserId,
+        });
+        await store.createThread(
+          workspaceId,
+          'Prior explicit slot owner',
+          donorThreadId,
+          'conversation',
+          { visibility: 'workspace' }
+        );
+        const configManager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
+        await configManager.bindNativePolicyPublication(coreDb);
+        const { value: native } = await openAdmittedTestNanoHost(coreDb);
+        const target = await native.owner.readRuntimeTarget('target_1');
+        if (target.state !== 'ready' || !target.value)
+          throw new Error('Fixture target is unavailable.');
+
+        const admitAttempt = async (opts: {
+          readonly threadId: string;
+          readonly launchId: string;
+          readonly seed: string;
+        }) => {
+          const turnId = testEntityId('tu', `retained_${explicit}_${opts.seed}`);
+          const requestId = randomUUID();
+          const triggerActor = { kind: 'user' as const, id: ownerUserId };
+          const inputRef = await stageSchedulerStartInput(
+            coreDb.dataRoot,
+            { workspaceId, threadId: opts.threadId, turnId },
+            requestId,
+            'Prepare retained storage attachment'
+          );
+          const queued = await admitCoreScheduler(coreDb, {
+            mode: 'create',
+            entry: {
+              backendId: 'nanohost',
+              queueEntryId: `queue_retained_${explicit}_${opts.seed}`,
+              requestId,
+              requestedAgentId: 'agent_codex_host',
+              timestamp: new Date().toISOString(),
+              triggerActor,
+              workspaceId,
+              threadId: opts.threadId,
+              turnId,
+              inputRef,
+            },
+          });
+          if (queued.kind !== 'queue') throw new Error('Expected queued admission.');
+          const created = await createSchedulerExecutionAttemptAsync(coreDb, {
+            entry: queued.entry,
+            preparationInput: { admission: queued.entry },
+            now: () => new Date().toISOString(),
+          });
+          await bindSchedulerExecutionAttemptSession(coreDb, {
+            attemptId: created.attemptId,
+            launchId: opts.launchId,
+            now: () => new Date().toISOString(),
+          });
+          const packageSnapshotId = `aepsnap_${turnId}_${opts.launchId}`;
+          await finalizeSchedulerExecutionAttemptInput(coreDb, {
+            attemptId: created.attemptId,
+            inputRef: packageSnapshotId,
+            bindingRef: `attempt-binding:${created.attemptId}`,
+            now: () => new Date().toISOString(),
+          });
+          const lineage = {
+            workspaceId,
+            threadId: opts.threadId,
+            turnId,
+            triggerActor,
+            launchId: opts.launchId,
+            packageSnapshotId,
+            agentId: 'agent_codex_host',
+          };
+          const owner: AdmittedWorkerStorageAttachment = {
+            attemptId: created.attemptId,
+            target: target.value!,
+            readSnapshot: native.owner.readSnapshot,
+            write: native.owner.writeStorageAttachment,
+            expectedAttempt: { expectedAttemptBackendId: 'nanohost' },
+          };
+          const authorizeContributors: WorkerStorageAudienceSelection['authorizeContributors'] =
+            async (listed) => {
+              const policy =
+                configManager
+                  .current()
+                  .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config
+                  .workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT;
+              const result = await native.owner.readSnapshot(
+                'nanohost.core-workspace-storage-audience',
+                [
+                  workspaceId,
+                  lineage,
+                  policy,
+                  listed.map((c) => ({
+                    workspaceId: c.workspaceId,
+                    threadId: c.threadId,
+                    contributorRef: c.contributorRef,
+                  })),
+                ]
+              );
+              if (result.state !== 'ready')
+                throw new Error(`NanoHost audience read: ${result.reason}`);
+              return result.value;
+            };
+          return { attemptId: created.attemptId, owner, authorizeContributors };
+        };
+
+        const donorAttempt = await admitAttempt({
+          threadId: donorThreadId,
+          launchId: fixtureLaunchId(`retained_donor_${explicit}`),
+          seed: 'donor',
+        });
+        const baseReservation = reservation(workspaceId, `retained_${explicit}`);
+        const created = await createAndReserveWorkerStorageAttachment(
+          coreDb,
+          {
+            ...baseReservation,
+            launchId: fixtureLaunchId(`retained_donor_${explicit}`),
+            responsibleUserId: ownerUserId,
+            threadId: donorThreadId,
+            runtimeTargetId: 'target_1',
+            ...testVolumeAllocation(target.value.physicalEpoch!, NOW),
+            authorizeContributors: donorAttempt.authorizeContributors,
+          },
+          donorAttempt.owner
+        );
+        const active = await activateWorkerStorageAttachment(
+          coreDb,
+          {
+            storageRef: created.storageRef,
+            createOriginPhysicalEpoch: target.value.physicalEpoch!,
+            expectedRevision: created.revision,
+            attachmentGeneration: created.attachmentGeneration,
+            sandboxBindingRef: created.currentSandboxBindingRef!,
+            targets: created.targets.map((entry) => ({ ...entry, initialized: true })),
+          },
+          donorAttempt.owner
+        );
+        await requireTestNanoHostOwner(coreDb).harnessLifecycle({
+          kind: 'sandbox.fence',
+          sandboxBindingRef: active.currentSandboxBindingRef!,
+          timestamp: NOW,
+        });
+        const binding = await releaseWorkerStorageAttachment(
+          coreDb,
+          {
+            storageRef: active.storageRef,
+            expectedRevision: active.revision,
+            attachmentGeneration: active.attachmentGeneration,
+            sandboxBindingRef: active.currentSandboxBindingRef!,
+            cleanupProved: true,
+            proofKind: 'stopped_ack',
+            workspaceCleanupReadbackVerified: true,
+          },
+          requireTestNanoHostOwner(coreDb).releaseIdleSandboxStorage
+        );
+        await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+          attemptId: donorAttempt.attemptId,
+          noOutstandingEffects: true,
+          cause: 'turn-completed',
+        });
+        const slot = workerStorageDefaultWorkSlotRef(workspaceId, donorThreadId);
+        const retainedStorage = { storageRef: binding.storageRef, workSlotRef: slot };
+        const actor = { kind: 'user' as const, id: ownerUserId };
+
+        const recordPriorRun = async (
+          launchId: string,
+          opts: { digest?: string; storage: { storageRef: string; workSlotRef: string } }
+        ) => {
+          const priorTurn = await store.createTurn(
+            workspaceId,
+            threadId,
+            'Earlier native conversation',
+            actor,
+            null,
+            { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
+          );
+          const pkg = await resolveAgentEnvironmentPackage({
+            coreDb,
+            captureCoverage: { scope: 'server', value: 'off' },
+            agentSetup: createTestAgentSetup(),
+            launchId,
+            backend: { kind: 'openshell' },
+            createdAt: priorTurn.startedAt!,
+            triggerActor: actor,
+            turn: priorTurn,
+            turnInput: 'Earlier native conversation',
+            workspaceCwd: null,
+            workspaceRoots: [],
+          });
+          const wsDb = createTestWorkspaceDb(coreDb.dataRoot, workspaceId);
+          try {
+            await recordAgentEnvironmentPackageSnapshot(wsDb, {
+              environmentPackage: pkg,
+              createdAt: priorTurn.startedAt!,
+            });
+            const run = admitTestThreadRun(wsDb, threadId, priorTurn.id, launchId, {
+              harnessKind: 'codex',
+              attemptId: testEntityId('attempt', priorTurn.id),
+              environmentPackageSnapshotId: pkg.snapshotId,
+              retainedStorage: { attachmentGeneration: 1, ...opts.storage },
+            });
+            if (opts.digest) run.report(opts.digest);
+            run.finish();
+          } finally {
+            closeTestCoreDb(wsDb);
+          }
+        };
+
+        await recordPriorRun(fixtureLaunchId('retained_proof'), {
+          digest: 'a'.repeat(64),
+          storage: retainedStorage,
+        });
+        await recordPriorRun(fixtureLaunchId('failed_unproved'), {
+          storage: {
+            storageRef: 'wst_00000000-0000-7dc4-a75a-7367680a3134',
+            workSlotRef: 'unproved-slot',
+          },
+        });
+
+        const restarted = new FsStore({ dataRoot: coreDb.dataRoot });
+        const inspect = vi.fn(async () => 'absent' as const);
+        const backend: WorkerGovernanceBackend = {
+          id: 'nanohost',
+          describeCapabilities: async () => ({
+            capabilities: ['container', 'transcript-sink', 'worker-control'],
+            dynamicCapabilities: [],
+            kind: 'openshell',
+            version: '0.0.63',
+          }),
+          validatePackage: async () => [],
+          planSession: (pkg) => ({
+            launchId: pkg.scope.launchId,
+            backendKind: 'openshell',
+            backendSessionId: testEntityId('sbxi', pkg.scope.launchId),
+            deploymentId: 'deployment_1',
+            packageSnapshotId: pkg.snapshotId,
+            runtimeTargetId: 'target_1',
+            stagingDirectoryRef: `server/runtime/worker-backend-sessions/${pkg.snapshotId}`,
+            transientProviderInstanceId: null,
+          }),
+          materialize: async () => {
+            throw new Error('prepareLaunchForTurn must not materialize.');
+          },
+          prepareLaunch: async () => {},
+          submit: async () => {
+            throw new Error('prepareLaunchForTurn must not submit.');
+          },
+          inspect: async () => null,
+          cancel: async () => {
+            throw new Error('prepareLaunchForTurn must not cancel.');
+          },
+          collectEvidence: async () => [],
+          collectTranscript: async () => ({ itemsJsonl: '' }),
+          collectWorkspaceChanges: async () => [],
+          release: async () => {
+            throw new Error('prepareLaunchForTurn must not release.');
+          },
+          cleanupSession: async () => {},
+          prepareHarnessContinuity: inspect,
+        };
+        const nativeStorage = await admitTestNativeEnvironmentForRoot(
+          coreDb,
+          createTestAgentSetup().manifest
+        );
+        const executor = new WorkerGovernanceTurnExecutor({
+          now: () => new Date().toISOString(),
+          fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
+          backend,
+          coreDb,
+          ...testWorkerExecutorNanoHostJoins(nativeStorage),
+        });
+        const turn = await restarted.createTurn(workspaceId, threadId, 'Continue', actor, null, {
+          agentId: 'agent_codex_host',
+          executorKind: 'worker',
+        });
+        const callerChoice = {
+          kind: 'selected' as const,
+          purpose: 'work' as const,
+          storageRef: binding.storageRef,
+          expectedRevision: 1,
+          goalId: null,
+          taskId: null,
+        };
+        const prepared = await executor.prepareLaunchForTurn(restarted, {
+          agentSetup: createTestAgentSetup(),
+          freshLaunchId: fixtureLaunchId('retained_next'),
+          requestId: null,
+          turn,
+          turnInput: 'Continue',
+          workspaceCwd: null,
+          workspaceRoots: [],
+          ...(explicit ? { workerStorageChoice: callerChoice } : {}),
+        });
+        expect(prepared.workerStorageChoice).toEqual({
+          kind: 'selected',
+          purpose: 'work',
+          storageRef: binding.storageRef,
+          expectedRevision: explicit ? 1 : binding.revision,
+          goalId: null,
+          taskId: null,
+          reuseWorkSlotRef: slot,
+        });
+        expect(inspect).toHaveBeenCalledWith(
+          expect.objectContaining({
+            environmentPackage: expect.objectContaining({
+              extensions: expect.objectContaining({
+                openkit: expect.objectContaining({ workerStorage: { workSlotRef: slot } }),
+              }),
+            }),
+          })
+        );
+        const nextAttempt = await admitAttempt({
+          threadId,
+          launchId: fixtureLaunchId('retained_next'),
+          seed: 'next',
+        });
+        if (explicit) {
+          await expect(
+            reserveWorkerStorageAttachment(
+              coreDb,
+              {
+                ...callerChoice,
+                reuseWorkSlotRef: slot,
+                layout: binding.layout,
+                responsibleUserId: ownerUserId,
+                threadId,
+                workspaceId,
+                authorizeContributors: nextAttempt.authorizeContributors,
+                launchId: fixtureLaunchId('retained_next'),
+                runtimeTargetId: 'target_1',
+                ...testVolumeAllocation(target.value.physicalEpoch!, new Date().toISOString()),
+              },
+              nextAttempt.owner
+            )
+          ).rejects.toThrow('revision changed');
+        }
+        const occupied = await reserveWorkerStorageAttachment(
+          coreDb,
+          {
+            storageRef: binding.storageRef,
+            expectedRevision: binding.revision,
+            reuseWorkSlotRef: slot,
+            layout: binding.layout,
+            purpose: 'work',
+            responsibleUserId: ownerUserId,
+            threadId,
+            workspaceId,
+            authorizeContributors: nextAttempt.authorizeContributors,
+            launchId: fixtureLaunchId('retained_next'),
+            runtimeTargetId: 'target_1',
+            ...testVolumeAllocation(target.value.physicalEpoch!, new Date().toISOString()),
+          },
+          nextAttempt.owner
+        );
+        await expect(
+          reserveWorkerStorageAttachment(
+            coreDb,
+            {
+              storageRef: binding.storageRef,
+              expectedRevision: occupied.revision,
+              reuseWorkSlotRef: slot,
+              layout: binding.layout,
+              purpose: 'work',
+              responsibleUserId: ownerUserId,
+              threadId,
+              workspaceId,
+              authorizeContributors: nextAttempt.authorizeContributors,
+              launchId: fixtureLaunchId('retained_next'),
+              runtimeTargetId: 'target_1',
+              ...testVolumeAllocation(target.value.physicalEpoch!, new Date().toISOString()),
+            },
+            nextAttempt.owner
+          )
+        ).rejects.toThrow('already has an attachment');
+
+        const wsDb = createTestWorkspaceDb(coreDb.dataRoot, workspaceId);
+        try {
+          expect(
+            readThreadResumeProof(wsDb.sqlite, workspaceId, threadId)?.retainedStorage
+          ).toMatchObject(retainedStorage);
+        } finally {
+          closeTestCoreDb(wsDb);
+        }
+      } finally {
+        await closeCoreDb(coreDb);
+      }
+    }
+  );
+
+  it('denies storage admission after the exact lease is no longer live', async () => {
+    const coreDb = await createCoreDb();
+    const workspaceId = testEntityId('ws', 'workspace_admin_expired');
+    const threadId = testEntityId('th', 'thread_admin_expired');
+    const turnId = testEntityId('tu', 'turn_admin_expired');
+    const launchId = testEntityId('launch', 'as_admin_expired');
+    const tokenId = 'token_admin_expired';
+    const ownerUserId = testEntityId('usr', 'owner_admin_expired');
+    try {
+      // Nonmember deployment administrator: never granted Workspace membership.
+      const adminUserId = ensureLocalUser(coreDb);
+      ensureActiveTestUser(coreDb, ownerUserId);
+      const bootstrapStore = new FsStore({ dataRoot: coreDb.dataRoot });
+      await bootstrapStore.importWorkspaceSnapshot({
+        workspace: {
+          id: workspaceId,
+          name: 'Nonmember admin storage fixture',
+          kind: 'code',
+          status: 'active',
+          counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+        threads: [
+          {
+            id: threadId,
+            owner: { kind: 'workspace', workspaceId },
+            name: 'Nonmember admin thread',
+            preview: 'Storage admission fixture thread.',
+            status: 'active',
+            entryPath: 'conversation',
+            visibility: 'workspace',
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ],
+        knowledge: [],
+        turns: [],
+        itemRevisions: [],
+        artifacts: [],
+        turnEvents: [],
+        notebookInitialization: {
+          requestId: randomUUID(),
+          producer: { kind: 'user', id: ownerUserId },
+          instructionReference: 'test-fixture:nonmember-admin-expired',
+        },
+        initialNotebookFiles: {},
+      });
+      await shutdownControlStoreWorkerClient();
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        workspaceId,
+        ownerUserId,
+      });
+      await shutdownControlStoreWorkerClient();
+      expect(
+        isWorkspaceOperationAuthorized(
+          coreDb,
+          { kind: 'user', id: adminUserId },
+          workspaceId,
+          'runtime.launch'
+        )
+      ).toBe(false);
+      await admitTestNativeEnvironmentForRoot(coreDb, createTestAgentSetup().manifest);
+      createOpenKitAccessTokenRecord(coreDb, {
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        ownerUserId: adminUserId,
+        scope: 'server-admin',
+        tokenId,
+        workspaceIds: [],
+      });
+      const requestId = randomUUID();
+      const inputRef = await stageSchedulerStartInput(
+        coreDb.dataRoot,
+        { workspaceId, threadId, turnId },
+        requestId,
+        'Nonmember admin storage admission'
+      );
+      const queued = await admitCoreScheduler(coreDb, {
+        mode: 'create',
+        entry: {
+          backendId: 'nanohost',
+          queueEntryId: 'queue_admin_expired',
+          requestId,
+          requestedAgentId: 'agent_codex_host',
+          serverAdminTokenId: tokenId,
+          timestamp: new Date().toISOString(),
+          triggerActor: { kind: 'user', id: adminUserId },
+          workspaceId,
+          threadId,
+          turnId,
+          inputRef,
+        },
+      });
+      if (queued.kind !== 'queue') throw new Error('Expected queued admission.');
+      const attempt = await createSchedulerExecutionAttemptAsync(coreDb, {
+        entry: queued.entry,
+        preparationInput: { admission: queued.entry },
+        now: () => new Date().toISOString(),
+      });
+      await bindSchedulerExecutionAttemptSession(coreDb, {
+        attemptId: attempt.attemptId,
+        launchId,
+        now: () => new Date().toISOString(),
+      });
+      const store = new FsStore({ dataRoot: coreDb.dataRoot });
+      const turn = await store.createTurn(
+        workspaceId,
+        threadId,
+        'Nonmember admin storage admission',
+        { kind: 'user', id: adminUserId },
+        null,
+        { turnId, status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
+      );
+      const environmentPackage = await resolveAgentEnvironmentPackage({
+        coreDb,
+        captureCoverage: { scope: 'server', value: 'off' },
+        agentSetup: createTestAgentSetup(),
+        launchId,
+        backend: { kind: 'openshell' },
+        createdAt: turn.startedAt!,
+        requestId,
+        triggerActor: { kind: 'user', id: adminUserId },
+        turn,
+        turnInput: 'Nonmember admin storage admission',
+        workspaceCwd: null,
+        workspaceRoots: [],
+      });
+      const sandboxBindingRef = `lease-binding:${attempt.attemptId}`;
+      await finalizeSchedulerExecutionAttemptInput(coreDb, {
+        attemptId: attempt.attemptId,
+        inputRef: environmentPackage.snapshotId,
+        bindingRef: sandboxBindingRef,
+        now: () => new Date().toISOString(),
+      });
+
+      // Close the exact real attempt through the owner closure operation before materialization.
+      const closed = await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+        attemptId: attempt.attemptId,
+        noOutstandingEffects: true,
+        cause: 'execution-failed',
+        requeue: false,
+      });
+      expect(closed.phase).toBe('closed');
+      expect(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase).toBe('closed');
+
+      const effects: unknown[] = [];
+      const currentConfiguration = createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot),
+        dataRoot: coreDb.dataRoot,
+      });
+      const dispatch = {
+        sendEffect: vi.fn(async (req: unknown) => {
+          effects.push(req);
+          throw new Error('Closed attempt must not dispatch NanoHost effects.');
+        }),
+      } as unknown as NanoHostSessionDispatch;
+      const runtime = createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        readRuntimeConfig: () => currentConfiguration,
+        coreDb,
+        env: {},
+        nanoHostSessionDispatch: dispatch,
+        workerControlGateway: new WorkerControlGateway(),
+      });
+      const backend = (
+        runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend }
+      ).backend;
+
+      await expect(
+        backend.materialize(environmentPackage, {
+          attemptId: attempt.attemptId,
+          sandboxBindingRef,
+          workspaceRoots: [],
+        })
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+        name: 'WorkerStorageBindingError',
+      });
+      expect(effects).toEqual([]);
+      expect(listWorkerStorageBindings(bindingDb(coreDb), { workspaceId })).toEqual([]);
     } finally {
       await closeCoreDb(coreDb);
     }

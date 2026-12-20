@@ -25,8 +25,9 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { requireTestNanoHostOwner } from '../test-support/tail-port-a.js';
+import { admitSupplyResident } from '../test-support/worker-supply-resident.js';
+import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import {
-  readAdmittedWorkerImageEnvironment,
   WorkerImageSettlementConflict,
   WorkerImageSettlementIdentitySchema,
   WorkerImageSettlementSchema,
@@ -34,6 +35,7 @@ import {
 import {
   admitWorkerImageEnvironment as admitNativeWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
+  readAdmittedWorkerImageEnvironment,
   readWorkerImageSettlement,
   type WorkerImageSettlement,
   type WorkerImageSettlementIdentity,
@@ -308,4 +310,39 @@ it('reopens exact NanoHost image records and refuses changed replays and default
   expect(changes.get()).toBe(0);
   expect(readWorkerImageSettlement({ sqlite }, acquisition.requestId)).toEqual(acquisition);
   expect(readAdmittedWorkerImageEnvironment({ sqlite }, imageDigest)).toEqual(canonical);
+});
+
+describe('confirmed measured image reuse and inspection refusal', () => {
+  it.each(['unavailable', 'stale'] as const)(
+    'refuses %s confirmed default inspection before Sandbox creation without repeating the authored build',
+    async (inspection) => {
+      const effects: NanoHostSessionEffectRequest[] = [];
+      await expect(
+        admitSupplyResident(`native_${inspection}`, { nativeValues: {}, inspection, effects })
+      ).rejects.toThrow('different digest');
+      expect(effects.filter((effect) => effect.kind === 'image.acquire')).toHaveLength(1);
+      expect(effects.map((effect) => effect.kind)).not.toContain('image.build');
+      expect(effects.map((effect) => effect.kind)).not.toContain('sandbox.create');
+    }
+  );
+
+  it('materializes the confirmed measured image instead of repeating its authored build', async () => {
+    const effects: NanoHostSessionEffectRequest[] = [];
+    const admitted = await admitSupplyResident('native_confirmed_build', {
+      nativeValues: {},
+      effects,
+    });
+    try {
+      expect(effects.filter((effect) => effect.kind === 'image.acquire')).toEqual([
+        expect.objectContaining({
+          input: expect.objectContaining({
+            imageReference: `sha256:${'a'.repeat(64)}`,
+          }),
+        }),
+      ]);
+      expect(effects.map((effect) => effect.kind)).not.toContain('image.build');
+    } finally {
+      await admitted.cleanup();
+    }
+  });
 });

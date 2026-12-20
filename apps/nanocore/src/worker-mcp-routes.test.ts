@@ -18,11 +18,11 @@ import type { OpeningGeneration } from './storage/core-write-lifecycle.js';
 import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
 import { serverStoragePath } from './storage/db.js';
 import * as observations from './storage/nanohost-observation.js';
-import { joinSandboxParticipantInTransaction } from './storage/sandbox-participant-native.js';
 import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { mcpEchoTool } from './test-support/mcp-echo-tool.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
+import { sandboxFixture } from './test-support/sandbox-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
 import { signInTestUser } from './test-support/user-session.js';
@@ -151,10 +151,7 @@ import {
   readRetainedMcpToolSchemaSnapshot,
   recordMcpToolSchemaSnapshot,
 } from './runtime/mcp-tool-schema-snapshots.js';
-import {
-  openNanoHostHarnessHandle,
-  type readNanoHostThreadHandleLaunch,
-} from './runtime/nanohost-harness.js';
+import type { readNanoHostThreadHandleLaunch } from './runtime/nanohost-harness.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
 import {
@@ -196,7 +193,6 @@ import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-tran
 import { acceptedOccurrence } from './storage/recurring-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedNanoHostNamed,
   readTestEvidence,
@@ -224,11 +220,8 @@ import {
 } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
-import {
-  createTestHarnessOnReadySandbox,
-  setTestNanoHostSandboxSlots,
-} from './test-support/sandbox-volume-fixture.js';
-import { openTestNativeWorkspace } from './test-support/store.js';
+import { setTestNanoHostSandboxSlots } from './test-support/sandbox-volume-fixture.js';
+import { openTestNativeCore, openTestNativeWorkspace } from './test-support/store.js';
 import { admitTestThreadRun } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
@@ -2316,9 +2309,9 @@ describe('worker MCP routes', () => {
       });
       const manager = createRuntimeConfigManager({ dataRoot, initialSnapshot: snapshot });
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
-        readRuntimeConfig: () => snapshot,
+        readRuntimeConfig: () => manager.current(),
       });
-      const nativeStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+      await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
       const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
       const taskAdmissions = vi.spyOn(productTurnStart, 'observeTurnAdmission');
       const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
@@ -2345,7 +2338,7 @@ describe('worker MCP routes', () => {
         store,
         workerMcpGateway,
         workerControlGateway: native.workerControlGateway,
-        runtimeConfig: () => snapshot,
+        runtimeConfig: () => manager.current(),
       });
       const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
       const client = new Client({ name: 'work-peers', version: '1.0.0' });
@@ -2451,8 +2444,23 @@ describe('worker MCP routes', () => {
           threadId: threads[index]!.id,
           timestamp,
         }));
-        for (const binding of bindingInputs.slice(0, 3))
-          await openNanoHostHarnessHandle(nativeStorage.value.owner, binding);
+        let foreignRuntime:
+          | {
+              readonly adapterId: 'codex';
+              readonly adapterVersion: string;
+              readonly harnessBindingRef: string;
+              readonly harnessCompatibilityKey: string;
+              readonly harnessInstanceId: string;
+              readonly imageDigest: string;
+              readonly originPhysicalEpoch: string;
+              readonly sandboxBindingRef: string;
+              readonly sandboxCompatibilityKey: string;
+              readonly sandboxIntegrationBindingRef: string;
+              readonly sandboxRuntimeId: string;
+              readonly runtimeTargetId: string;
+              readonly timestamp: string;
+            }
+          | undefined;
         const [peerSession, , , foreignSession] = sessions as [
           (typeof sessions)[number],
           (typeof sessions)[number],
@@ -2589,14 +2597,18 @@ describe('worker MCP routes', () => {
             live.close();
             writeFileSync(snapshotPath, bytes, { flag: 'wx' });
             const snapshot = new Database(snapshotPath, { fileMustExist: true });
+            const activeHandles = Array.from(peersByIndex.keys(), (index) => bindingInputs[index]!);
             const claims = Array.from(peersByIndex, ([index, turnId]) => {
               const binding = bindingInputs[index]!;
-              const sandboxRuntimeId = snapshot
-                .prepare(
-                  'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
-                )
-                .pluck()
-                .get(binding.harnessInstanceId) as string;
+              const sandboxRuntimeId =
+                index === 3 && foreignRuntime
+                  ? foreignRuntime.sandboxRuntimeId
+                  : (snapshot
+                      .prepare(
+                        'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
+                      )
+                      .pluck()
+                      .get(binding.harnessInstanceId) as string);
               return testHarnessJoin({
                 ...binding,
                 turnId,
@@ -2607,8 +2619,14 @@ describe('worker MCP routes', () => {
                 originalLaunchRef: binding.launchId,
               });
             });
-            for (const claim of claims) joinSandboxParticipantInTransaction(snapshot, claim);
+            if (foreignRuntime)
+              setTestNanoHostSandboxSlots(snapshot, foreignRuntime.runtimeTargetId, 2);
             snapshot.close();
+            sandboxFixture(snapshotPath)('register', {
+              runtimes: foreignRuntime ? [foreignRuntime] : [],
+              handles: activeHandles,
+            });
+            sandboxFixture(snapshotPath)('peers', claims);
             const stat = lstatSync(snapshotPath, { bigint: true });
             const readWorker = createCoreWriteReadWorkerState();
             const openingGeneration = 1 as OpeningGeneration;
@@ -2718,9 +2736,7 @@ describe('worker MCP routes', () => {
           effects: native.effects.length,
         };
         expect(before.requests).toHaveLength(1);
-        expect(before.bindings).toEqual(
-          sessions.map((session, index) => (index === 3 ? null : { launchId: session.id }))
-        );
+        expect(before.bindings).toEqual([null, null, null, null]);
         const tools = (await client.listTools()).tools;
         expect(tools.map((tool) => tool.name)).toEqual([
           operationToolName('automation.event-admit'),
@@ -2911,14 +2927,10 @@ describe('worker MCP routes', () => {
           binding.harnessInstanceId = nextCommand.harnessInstanceId;
           binding.launchId = testEntityId('launch', `successor-${turn.id}`);
           binding.harnessHandleId = `next_${binding.harnessHandleId}`;
-          await openNanoHostHarnessHandle(nativeStorage.value.owner, binding);
           claimPeer(index, turn.id);
         }
         const target = await recordTestNativeRuntimeTarget(coreDb);
-        await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-          setTestNanoHostSandboxSlots(sqlite, target.targetId, 2)
-        );
-        await createTestHarnessOnReadySandbox(coreDb, nativeStorage.value.owner, {
+        foreignRuntime = {
           adapterId: 'codex',
           adapterVersion: 'test',
           harnessBindingRef: 'harness_binding_foreign',
@@ -2932,14 +2944,7 @@ describe('worker MCP routes', () => {
           sandboxRuntimeId: testEntityId('sbxi', 'sandbox_foreign'),
           runtimeTargetId: target.targetId,
           timestamp,
-        });
-        await openNanoHostHarnessHandle(nativeStorage.value.owner, bindingInputs[3]!);
-        expect(
-          await readFixtureThreadBinding(coreDb, {
-            workspaceId,
-            threadId: threads[3]!.id,
-          })
-        ).toEqual({ launchId: foreignSession.id });
+        };
         claimPeer(3, testEntityId('tu', 'foreign-peer'));
         const beforeAudience = {
           ...before,
@@ -3106,27 +3111,6 @@ describe('worker MCP routes', () => {
           ).structuredContent!.turns
         ).toEqual([expect.objectContaining({ id: queued.id, status: 'pending' })]);
         peersByIndex.delete(2);
-        // Lose only the valid, unstarted binding; the fixture claims no physical close.
-        await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const { changes } = sqlite
-            .prepare(`DELETE FROM harness_handles
-            WHERE harness_handle_id = ? AND launch_id = ?
-              AND workspace_id = ? AND thread_id = ?
-              AND native_handle_state = 'pending' AND native_environment_applied = 0
-              AND next_turn_sequence = 0 AND NOT EXISTS (
-                SELECT 1 FROM harness_residency r WHERE r.harness_handle_id=harness_handles.harness_handle_id
-                  AND (r.occupied_attempt_id IS NOT NULL OR r.occupied_turn_id IS NOT NULL))`)
-            .run(
-              bindingInputs[2]!.harnessHandleId,
-              bindingInputs[2]!.launchId,
-              workspaceId,
-              threads[2]!.id
-            );
-          expect(changes).toBe(1);
-        });
-        expect(
-          await readFixtureThreadBinding(coreDb, { workspaceId, threadId: threads[2]!.id })
-        ).toBeNull();
         await expect(
           laterClient.callTool({ name: 'work_peer_read', arguments: { handle: withdrawnHandle } })
         ).rejects.toMatchObject({ data: { code: 'peer_not_found' } });
@@ -11025,6 +11009,7 @@ describe('MCP current permission at commit acknowledgement', () => {
             }
           });
         } else {
+          await openTestNativeCore(f.coreDb);
           f.trace.afterPermissionCommitBeforeAck(async () => {
             revoked = true;
             const userId = f.environmentPackage.scope.triggerActor.id;
