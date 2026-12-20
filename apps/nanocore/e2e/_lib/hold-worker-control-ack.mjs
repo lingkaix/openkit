@@ -12,9 +12,10 @@ if (isMainThread && directory) {
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (request, ...args) {
       if (
-        request?.operation === 'nanohost-owner' &&
-        request.mutation.kind === 'runtime-target' &&
-        request.mutation.input.input.kind === 'allocate'
+        request?.kind === 'core-write-command' &&
+        request.operation === 'nanohost-owner' &&
+        request.command.mutation.kind === 'runtime-target' &&
+        request.command.mutation.input.input.kind === 'allocate'
       )
         allocation.set(this, request.id);
       return post.call(this, request, ...args);
