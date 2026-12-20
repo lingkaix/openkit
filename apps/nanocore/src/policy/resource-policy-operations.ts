@@ -263,7 +263,7 @@ export function createResourcePolicyOperationImplementations(
         if (context.kind === 'worker')
           throw new OperationError(
             'workspace_access_denied',
-            'A current human administrator is required.',
+            'A human with current workspace.configure authority must confirm the approved request.',
             403
           );
         const result = await applyResourcePolicyRequest(

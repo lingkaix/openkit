@@ -789,7 +789,7 @@ Selected PDF text-layer extraction uses the packaged `pdfjs-dist` dependency in 
 
 The built-in Work source Tools resolve exact selected owner/version references under current source and destination authority. Original, complete representation and delivered preview keep separate digests; only actual delivered bytes are retained in Context history. Missing or changed originals are unavailable, without newer substitution or historical reconstruction. Current PDF processing uses disposable bounded staging and no parser in the Core parent or Kernel. The [Context guide](src/context/README.md) documents bounds and the complete affected checks.
 
-Skill candidate admission and completion Audit events record the acting principal and the credential used for the command. The candidate keeps its submitting User and source provenance separately.
+Skill candidate admission and completion Audit events record the acting principal and the credential used for the command. When a client rotates its credential, both events keep the original client and responsible User and identify the credential presented for that submission. The candidate keeps its submitting User and source provenance separately.
 
 `skill-candidate-artifact.ts` admits exact current JSON Artifacts from retained inline content or file-backed `application/json` originals. Native parsing reads the verified no-follow original within the existing 64 MiB JSON framing bound, then applies the separate 16 MiB Skill tree bound. It preserves the retained version, digest, producer and current source/destination checks without copying original bytes into model context. Material text processing retains its independent 16 MiB cap.
 

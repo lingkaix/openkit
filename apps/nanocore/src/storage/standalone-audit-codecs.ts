@@ -4,6 +4,7 @@ import {
   ExecutionAttemptIdSchema,
   PROTOCOL_VERSION,
   RequestIdSchema,
+  UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { WorkerLineageSchema } from '@openkit/worker-protocol';
@@ -92,6 +93,14 @@ export const ControlStandaloneAuditInputSchema = z
   .strictObject({
     workspaceId: WorkspaceIdSchema.optional(),
     stage: z.enum(STANDALONE_AUDIT_STAGES),
+    /** Non-secret binding captured once for both Skill submission events. Never retained. */
+    submissionClient: z
+      .strictObject({
+        tokenId: AccessTokenIdSchema,
+        principalId: AccessTokenIdSchema,
+        ownerUserId: UserIdSchema,
+      })
+      .optional(),
     /** Original non-secret worker lineage; native resolves its retained owners, never a permission. */
     canaryLineage: WorkerLineageSchema.optional(),
     canaryObservation: SecurityCanaryAuditObservationSchema.optional(),
@@ -100,12 +109,21 @@ export const ControlStandaloneAuditInputSchema = z
       occurredAt: z.string().datetime(),
     }),
   })
-  .refine(({ workspaceId, stage, event, canaryLineage, canaryObservation }) => {
+  .refine(({ workspaceId, stage, event, canaryLineage, canaryObservation, submissionClient }) => {
+    const submission =
+      stage === 'catalog.skill-candidate-submit.admit' ||
+      stage === 'catalog.skill-candidate-submit';
+    if (submissionClient && (!submission || event.actor?.kind !== 'integration')) return false;
     const attributedIntegration =
       event.actor?.kind === 'integration' &&
       event.authentication?.credentialKind === 'token' &&
-      event.authentication.credentialId === event.actor.id &&
-      !!event.actor.responsibleUserId;
+      !!event.actor.responsibleUserId &&
+      (submission
+        ? submissionClient !== undefined &&
+          submissionClient.tokenId === event.authentication.credentialId &&
+          submissionClient.principalId === event.actor.id &&
+          submissionClient.ownerUserId === event.actor.responsibleUserId
+        : event.authentication.credentialId === event.actor.id);
     if (event.action !== stage || event.notebookAdmission !== undefined) return false;
     if (
       stage !== 'security.canary' &&

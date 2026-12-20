@@ -9,7 +9,10 @@ import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { prepareWorkspaceAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
-import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
+import {
+  currentAccessTokenActor,
+  isWorkspaceOperationAuthorized,
+} from '../auth/operation-authorizer.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
@@ -318,6 +321,32 @@ export function createCatalogOperationImplementations(
       throw new CatalogConflictError();
     }
   };
+  // Capture the authenticated record before publication. Rotation preserves the principal,
+  // and completion describes this invocation even if the caller subsequently loses authority.
+  const submissionBinding = (context: AdmittedOperationContext) => {
+    if (context.actorRef.kind !== 'integration') return undefined;
+    const actor = publicOperationActor(context);
+    if (
+      actor.kind !== 'token' ||
+      !actor.tokenId ||
+      context.authentication?.credentialKind !== 'token' ||
+      context.authentication.credentialId !== actor.tokenId ||
+      !dependencies.coreDb
+    )
+      throw new CatalogForbiddenError('Skill submission requires its authenticated client.');
+    const principal = currentAccessTokenActor(dependencies.coreDb, actor);
+    if (
+      principal.kind !== 'integration' ||
+      principal.id !== context.actorRef.id ||
+      principal.responsibleUserId !== context.actorRef.responsibleUserId
+    )
+      throw new CatalogForbiddenError('Skill submission requires its authenticated client.');
+    return {
+      tokenId: actor.tokenId,
+      principalId: principal.id,
+      ownerUserId: principal.responsibleUserId,
+    };
+  };
   /** Publishes the original post-file completion evidence before reload and the separate receipt. */
   const auditResult = (
     workspaceDb: WorkspaceDb,
@@ -328,11 +357,13 @@ export function createCatalogOperationImplementations(
     input: { workspaceId: string; requestId: string },
     context: AdmittedOperationContext,
     candidateId: string,
-    revision: number
+    revision: number,
+    submissionClient?: ReturnType<typeof submissionBinding>
   ) =>
     getControlStoreWorkerClient().standaloneAudit(workspaceDb, {
       workspaceId: input.workspaceId,
       stage: operation,
+      submissionClient,
       event: prepareWorkspaceAuditEvent({
         workspaceDb,
         workspaceId: input.workspaceId,
@@ -755,6 +786,7 @@ export function createCatalogOperationImplementations(
           execute: async (receipt) => {
             let admitted = source();
             refuseInterrupted(owners.workspaceDb, 'catalog.skill-candidate-submit', input, context);
+            const submissionClient = submissionBinding(context);
             const event = prepareWorkspaceAuditEvent({
               workspaceDb: owners.workspaceDb,
               workspaceId: input.workspaceId,
@@ -777,6 +809,7 @@ export function createCatalogOperationImplementations(
             await getControlStoreWorkerClient().standaloneAudit(owners.workspaceDb, {
               workspaceId: input.workspaceId,
               stage: 'catalog.skill-candidate-submit.admit',
+              submissionClient,
               event,
             });
             // Audit is historical evidence, not authority for the later physical publication.
@@ -804,7 +837,8 @@ export function createCatalogOperationImplementations(
               input,
               context,
               result.candidate.id,
-              result.catalog.revision
+              result.catalog.revision,
+              submissionClient
             );
             await afterMutation();
             await getControlStoreWorkerClient().recordCommandReceipt(owners.workspaceDb, {
