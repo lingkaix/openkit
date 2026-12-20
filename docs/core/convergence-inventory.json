@@ -1652,41 +1652,11 @@
       ]
     }
   ],
-  "duplicates": [
-    {
-      "id": "duplicate-worker-control-receipts",
-      "conceptIds": [
-        "worker_control_records",
-        "worker_control_record_receipt",
-        "worker_shim_inventory_receipts"
-      ],
-      "summary": "Worker-control receipt truth is split across the private wire package, NanoCore admission codecs, and NanoHost SQLite receipt tables.",
-      "places": [
-        {
-          "label": "Worker protocol inventory codec",
-          "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 670,
-          "lineEnd": 670
-        },
-        {
-          "label": "NanoCore record payload codec",
-          "path": "apps/nanocore/src/storage/worker-control-record-codecs.ts",
-          "lineStart": 54,
-          "lineEnd": 54
-        },
-        {
-          "label": "NanoHost receipt table",
-          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 168,
-          "lineEnd": 168
-        }
-      ]
-    }
-  ],
+  "duplicates": [],
   "stale": [],
   "orphans": [],
   "counts": {
-    "duplicates": 1,
+    "duplicates": 0,
     "stale": 0,
     "orphans": 0,
     "conceptsWithoutTest": 0

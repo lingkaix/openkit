@@ -28,6 +28,7 @@ import {
   resolveFinalStatusBindingOnEvidence,
 } from '../storage/test-support/worker-control-records.fixture.js';
 import { readThreadRuntimeActivity, readWorkObservations } from '../storage/work-observations.js';
+import { ControlWorkerRecordPayloadSchema } from '../storage/worker-control-record-codecs.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -397,6 +398,57 @@ describe('worker control accepted event records', () => {
       expect(() => listWorkerControlAcceptedEvents(native, lineage)).toThrow();
       coreDb.sqlite.close();
     }
+  });
+});
+
+describe('record receipt codec and table agreement', () => {
+  it('keeps the record admission codec and the receipt table in exact agreement', () => {
+    const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-control-agreement-')));
+    applyMigrations(coreDb);
+    const native = openNanoHostTestOwner();
+    const artifact = {
+      artifactId: 'art_agreement_1',
+      sequence: 7,
+      title: 'Agreement artifact',
+      path: 'out/agreement.txt',
+      mediaType: null,
+      noticedAt: '2026-07-15T00:00:07.000Z',
+    };
+    const payload = ControlWorkerRecordPayloadSchema.parse({
+      kind: 'record',
+      operation: 'artifact_notice',
+      record: artifact,
+      recordKey: '7',
+      sequence: 7,
+      acceptedAt: '2026-07-15T00:00:07.500Z',
+    });
+    if (payload.kind !== 'record' || payload.operation !== 'artifact_notice')
+      throw new Error('Artifact notice payload did not parse as its own operation.');
+    writeNativeReceipt(native, {
+      acceptedAt: payload.acceptedAt,
+      lineage,
+      operation: payload.operation,
+      record: payload.record,
+      recordKey: payload.recordKey,
+      sequence: payload.sequence,
+    });
+    const row = native.sqlite
+      .prepare(
+        `SELECT record_key AS recordKey, sequence AS sequence, accepted_at AS acceptedAt,
+         record_json AS recordJson
+         FROM worker_control_records
+         WHERE launch_id = ? AND package_snapshot_id = ? AND operation = ? AND record_key = ?`
+      )
+      .get(lineage.launchId, lineage.packageSnapshotId, 'artifact_notice', '7') as
+      | { recordKey: unknown; sequence: unknown; acceptedAt: unknown; recordJson: string }
+      | undefined;
+    expect(row).toMatchObject({
+      recordKey: payload.recordKey,
+      sequence: payload.sequence,
+      acceptedAt: payload.acceptedAt,
+    });
+    expect(JSON.parse(row?.recordJson ?? 'null')).toEqual(artifact);
+    coreDb.sqlite.close();
   });
 });
 

@@ -17,7 +17,7 @@ The [NanoHost physical address register](retained-format-register.json) links th
 
 | Count | Value | Meaning |
 | --- | ---: | --- |
-| `duplicates` | 1 | Entries in the explicit duplicate-source findings list. |
+| `duplicates` | 0 | Entries in the explicit duplicate-source findings list. |
 | `stale` | 0 | Entries in the explicit stale or contradictory-source findings list. |
 | `orphans` | 0 | Explicit missing spec, schema, owner, or test findings. |
 | `conceptsWithoutTest` | 0 | Concept rows with no named test. |
@@ -90,7 +90,7 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 
 ## Duplicate Sources
 
-- `duplicate-worker-control-receipts` — Worker-control receipt truth is split across the private wire package, NanoCore admission codecs, and NanoHost SQLite receipt tables. Places: Worker protocol inventory codec `packages/worker-protocol/src/harness-control.ts:670`; NanoCore record payload codec `apps/nanocore/src/storage/worker-control-record-codecs.ts:54`; NanoHost receipt table `apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql:168`.
+- None.
 
 ## Stale Or Contradictory Sources
 
