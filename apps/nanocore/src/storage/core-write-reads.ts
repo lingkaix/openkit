@@ -194,7 +194,6 @@ import type {
 import {
   hasClosedNanoHostImageRefusalRelease,
   inspectAcceptedNanoHostFinalInDb,
-  readOriginalWorkerRetirementCover,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
 import type { OwnerReadQueries } from './core-write-c2a-read-worker.js';
@@ -241,7 +240,10 @@ import {
   readUnenqueuedNanoHostCleanup,
   verifyNanoHostPreparationCleanupPlacement,
 } from './nanohost-recovery-native.js';
-import { readIdleReleaseAuthorization } from './nanohost-retirement-native.js';
+import {
+  readIdleReleaseAuthorization,
+  readOriginalWorkerRetirementCover,
+} from './nanohost-retirement-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import {
   inspectNanoHostWorkerBinding,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   ActorRefSchema,
   ExecutionAttemptIdSchema,
@@ -18,6 +19,7 @@ import {
   CoreIdleDeleteReceiptSchema,
   type ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
+import type { NanoHostRetirementProof } from '../runtime/nanohost-create-journal.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-codecs.js';
 import {
   KernelExecutionGrantSchema,
@@ -842,4 +844,20 @@ export interface CoreJournalDesiredBridge {
       readonly settleInspectionResult: (...args: never[]) => unknown;
     }
   ) => void;
+}
+
+/** Replays positive receipts and permits failure replay only on a later generation. */
+export function requireNanoHostJournalResultReplay(
+  original: { result: object; observer: NanoHostRetirementProof['observer'] },
+  received: { result: object; observer: NanoHostRetirementProof['observer'] }
+): void {
+  const { connectionGeneration, ...target } = original.observer;
+  const { connectionGeneration: current, ...observed } = received.observer;
+  if (
+    !isDeepStrictEqual(target, observed) ||
+    !isDeepStrictEqual(original.result, received.result) ||
+    current < connectionGeneration ||
+    ('failureCode' in original.result && current === connectionGeneration)
+  )
+    throw new CoreJournalRefusal('NanoHost effect receipt replay conflicts.');
 }

@@ -425,6 +425,7 @@
             "tryBorrowWorkspaceGenerationSqliteOnMain",
             "WorkspaceDb",
             "openCoreReadDb",
+            "openAdmittedWorkspaceReadDb",
             "finishCoreBoot",
             "readWorkspaceRegistryStatus"
           ]
@@ -1461,7 +1462,6 @@
         "apps/nanocore/src/storage/harness-lifecycle-codecs.ts",
         "apps/nanocore/src/storage/harness-lifecycle-native.ts",
         "apps/nanocore/src/storage/host-desired-obligations.ts",
-        "apps/nanocore/src/storage/nanohost-core-reads-factory.ts",
         "apps/nanocore/src/storage/nanohost-core-reads.ts",
         "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
         "apps/nanocore/src/storage/nanohost-recovery-native.ts",
@@ -1720,6 +1720,17 @@
           ]
         },
         {
+          "id": "P180",
+          "path": "apps/nanocore/src/storage/nanohost-retirement-native.ts",
+          "exports": [
+            "admitRetirementInspectionInDb",
+            "applyOriginalNanoHostRetirement",
+            "readOriginalWorkerRetirementCover",
+            "readRetirementInspectionScope",
+            "receiveRetirementInspectionInDb"
+          ]
+        },
+        {
           "id": "P149",
           "path": "apps/nanocore/src/storage/host-desired-obligations.ts",
           "exports": [
@@ -1973,7 +1984,6 @@
         "apps/nanocore/src/runtime/action-http.ts",
         "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts",
         "apps/nanocore/src/runtime/worker-control-gateway.ts",
-        "apps/nanocore/src/runtime/worker-mcp-capture.ts",
         "apps/nanocore/src/runtime/worker-mcp-decision.ts",
         "apps/nanocore/src/runtime/worker-mcp-discovery.ts",
         "apps/nanocore/src/runtime/worker-mcp-gateway.ts",
@@ -2033,10 +2043,7 @@
         "apps/nanocore/src/external-trigger-operations.ts",
         "apps/nanocore/src/notifications/**",
         "apps/nanocore/src/runtime/recurring-turn-publication.ts",
-        "apps/nanocore/src/storage/attention-attempt-claim-codecs.ts",
-        "apps/nanocore/src/storage/attention-attempt-claim-native.ts",
         "apps/nanocore/src/storage/attention-attempt-completion-codecs.ts",
-        "apps/nanocore/src/storage/attention-attempt-completion-native.ts",
         "apps/nanocore/src/storage/communication-attention-native.ts",
         "apps/nanocore/src/storage/communication-attention.ts",
         "apps/nanocore/src/storage/communication-disclosure-native.ts",
@@ -2620,6 +2627,12 @@
         "apps/nanocore/src/storage/sandbox-participant-native.ts",
         "apps/nanocore/src/storage/task-execution-census.ts"
       ]
+    },
+    {
+      "from": "Database",
+      "to": "Execution",
+      "importers": ["apps/nanocore/src/storage/control-store-worker.ts"],
+      "targets": ["apps/nanocore/src/storage/nanohost-retirement-native.ts"]
     },
     {
       "from": "Identity",

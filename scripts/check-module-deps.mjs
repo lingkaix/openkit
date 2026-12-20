@@ -265,6 +265,18 @@ export function assignOwners(root, mapPath = join(root, MAP_REL)) {
   for (const base of map.perimeter.roots) walk(root, base, files);
   const perimeter = files.filter((file) => !excludes.some((pattern) => pattern.test(file)));
   const selectors = compileSelectors(map.modules);
+  for (const module of map.modules) {
+    for (const selector of module.pathGlobs) {
+      if (/[*?]/.test(selector)) {
+        const pattern = compileGlob(selector);
+        if (!perimeter.some((file) => pattern.test(file))) {
+          errors.push(`module ${module.id} pathGlob ${selector} matches no perimeter path`);
+        }
+      } else if (!existsSync(join(root, selector))) {
+        errors.push(`module ${module.id} pathGlob ${selector} does not exist`);
+      }
+    }
+  }
   const owners = new Map();
   for (const file of perimeter) {
     const found = ownerOf(file, selectors);

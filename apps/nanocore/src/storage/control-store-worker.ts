@@ -375,12 +375,10 @@ import {
 import {
   admitNanoHostFirstSubmissionInDb,
   admitNanoHostWorkerFinalInDb,
-  admitRetirementInspectionInDb,
   applyControlCoreJournal,
   applyCoreIdleDeleteResult,
   applyCoreNanoHostAttemptAbandonmentInDb,
   applyCoreNanoHostRecoveryReleaseInDb,
-  applyOriginalNanoHostRetirement,
   applyUndeliveredRefusalSuccessorInDb,
   captureSecurityCanaryAuditObservation,
   decideUndeliveredRefusalSuccessorInDb,
@@ -390,9 +388,6 @@ import {
   observeAcceptedNanoHostFinalInDb,
   readCoreIdleDeleteScope,
   readNanoHostFinalCloseDecision,
-  readOriginalWorkerRetirementCover,
-  readRetirementInspectionScope,
-  receiveRetirementInspectionInDb,
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
   retainOriginalNanoHostStopInWorkspace,
@@ -578,6 +573,13 @@ import {
   readUnenqueuedNanoHostCleanup,
   verifyNanoHostTerminalDrainAndRevocation,
 } from './nanohost-recovery-native.js';
+import {
+  admitRetirementInspectionInDb,
+  applyOriginalNanoHostRetirement,
+  readOriginalWorkerRetirementCover,
+  readRetirementInspectionScope,
+  receiveRetirementInspectionInDb,
+} from './nanohost-retirement-native.js';
 import { applyNanoHostSimulatorFinalStatus } from './nanohost-simulator-final.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import {

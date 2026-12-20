@@ -34,11 +34,11 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
 import { deadlineFromTimeoutMs, formatCloseOccurrenceKey } from '../storage/core-write-ports.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { ensureLayout } from '../storage/fs-layout.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import { readOriginalWorkerRetirementMemberClaim } from '../storage/nanohost-retirement-native.js';
 import { getVaultGrant } from '../storage/vault-native-codecs.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {

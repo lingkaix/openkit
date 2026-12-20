@@ -11,17 +11,18 @@ const nanoCore = 'apps/nanocore/src/';
 const executionJournal = `${nanoCore}runtime/execution-journal.ts`;
 const coreJournalRecords = `${nanoCore}runtime/core-journal-records.ts`;
 const coreJournalWriter = `${nanoCore}storage/core-journal-native.ts`;
+const retirementNative = `${nanoCore}storage/nanohost-retirement-native.ts`;
 const storeWorker = `${nanoCore}storage/control-store-worker.ts`;
 const storeClient = `${nanoCore}storage/control-store-worker-client.ts`;
 const transportDispatch = `${nanoCore}runtime/nanohost-session-dispatch.ts`;
 const protectedCoreJournalOwners = new Map([
   ['applyCoreIdleDeleteResult', [coreJournalWriter, storeWorker]],
-  ['settleCoreIdleDeleteReceipt', [coreJournalRecords, coreJournalWriter]],
+  ['settleCoreIdleDeleteReceipt', [coreJournalRecords, coreJournalWriter, retirementNative]],
   ['writeCoreIdleDeleteConsumption', [executionJournal, coreJournalRecords]],
-  ['admitRetirementInspectionInDb', [coreJournalWriter, storeWorker]],
-  ['receiveRetirementInspectionInDb', [coreJournalWriter, storeWorker]],
-  ['writeRetirementInspectionStep', [executionJournal, coreJournalWriter]],
-  ['settleRetirementInspectionResult', [executionJournal, coreJournalWriter]],
+  ['admitRetirementInspectionInDb', [retirementNative, storeWorker]],
+  ['receiveRetirementInspectionInDb', [retirementNative, storeWorker]],
+  ['writeRetirementInspectionStep', [executionJournal, coreJournalWriter, retirementNative]],
+  ['settleRetirementInspectionResult', [executionJournal, coreJournalWriter, retirementNative]],
   ['applyOriginalWorkspaceStop', [executionJournal, coreJournalWriter]],
   ['retainOriginalNanoHostStopInWorkspace', [coreJournalWriter, storeWorker]],
   ['settleSealedInspectionInWorkspace', [coreJournalWriter, storeWorker]],
@@ -427,7 +428,7 @@ export function checkWorkspaceLifecycleWriters(
         )
           owner = owner.parent;
         if (
-          name !== 'apps/nanocore/src/storage/core-journal-native.ts' ||
+          name !== retirementNative ||
           !owner ||
           !/^INSERT\s+INTO$/i.test(command) ||
           (coverageInsert && coverageInsert !== node)

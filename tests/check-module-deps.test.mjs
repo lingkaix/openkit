@@ -102,6 +102,24 @@ test('every perimeter path needs exactly one owner', (t) => {
 
   const buildLog = fixture(t, { files: { 'apps/nanocore/src/.turbo/turbo-build.log': 'built\n' } });
   assert.equal(buildLog.run('--seed').status, 0);
+
+  const missingExactMap = baseMap();
+  missingExactMap.modules[0].pathGlobs.push('apps/nanocore/src/low/deleted.ts');
+  const missingExact = fixture(t, { map: missingExactMap }).run('--seed');
+  assert.equal(missingExact.status, 1);
+  assert.match(
+    missingExact.stderr,
+    /module Low pathGlob apps\/nanocore\/src\/low\/deleted\.ts does not exist/
+  );
+
+  const emptyGlobMap = baseMap();
+  emptyGlobMap.modules[0].pathGlobs.push('apps/nanocore/src/empty/**');
+  const emptyGlob = fixture(t, { map: emptyGlobMap }).run('--seed');
+  assert.equal(emptyGlob.status, 1);
+  assert.match(
+    emptyGlob.stderr,
+    /module Low pathGlob apps\/nanocore\/src\/empty\/\*\* matches no perimeter path/
+  );
 });
 
 test('an exact path beats a glob and the longest glob prefix wins', (t) => {
