@@ -1324,7 +1324,7 @@ describe('OpenAI-compatible agent gateway', () => {
 
     try {
       recordLocalGatewayAuthority(coreDb, workspace.id);
-      const baseRuntimeConfigManager = createRuntimeConfigManager({
+      const runtimeConfigManager = createRuntimeConfigManager({
         dataRoot,
         initialSnapshot: createInMemoryRuntimeConfigSnapshot({
           dataRoot,
@@ -1332,19 +1332,6 @@ describe('OpenAI-compatible agent gateway', () => {
           providerRegistry: providerOptions.providerRegistry,
         }),
       });
-      let revokeOnNextConfigRead = false;
-      const runtimeConfigManager = {
-        ...baseRuntimeConfigManager,
-        current: () => {
-          if (revokeOnNextConfigRead) {
-            revokeOnNextConfigRead = false;
-            coreDb.sqlite.transaction(() => {
-              disableCanonicalUser(coreDb, 'usr_00000000-0000-7000-8000-000000000001');
-            })();
-          }
-          return baseRuntimeConfigManager.current();
-        },
-      };
       const app = createApp({
         coreDb,
         dataRoot,
@@ -1365,9 +1352,7 @@ describe('OpenAI-compatible agent gateway', () => {
           },
         }),
       });
-      revokeOnNextConfigRead = true;
-
-      const response = await app.request('/v1/chat/completions', {
+      const request = new Request('http://localhost/v1/chat/completions', {
         body: JSON.stringify({
           messages: [{ content: 'Do not dispatch', role: 'user' }],
           metadata: { openkit: { workspaceId: workspace.id } },
@@ -1377,6 +1362,17 @@ describe('OpenAI-compatible agent gateway', () => {
         method: 'POST',
       });
 
+      // Config is also read before authentication. Revoke as the authenticated route reads its input.
+      const readBody = request.text.bind(request);
+      const bodyRead = vi.spyOn(request, 'text').mockImplementationOnce(async () => {
+        const body = await readBody();
+        coreDb.sqlite.transaction(() => {
+          disableCanonicalUser(coreDb, 'usr_00000000-0000-7000-8000-000000000001');
+        })();
+        return body;
+      });
+      const response = await app.request(request);
+      expect(bodyRead).toHaveBeenCalledOnce();
       expect(response.status).toBe(403);
       await expect(response.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
       expect(upstreamCalls).toBe(0);

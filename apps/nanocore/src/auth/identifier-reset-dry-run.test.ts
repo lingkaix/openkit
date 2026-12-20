@@ -37,6 +37,7 @@ function deployment(root = mkdtempSync(join(tmpdir(), 'openkit-id-reset-dry-run-
   const store = new FsStore({ dataRoot: root });
   const auth = createBetterAuth(coreDb, {
     mode: 'server',
+    openKitConfig: { auth: { signup: { enabled: true } } },
     env: {
       BETTER_AUTH_URL: baseUrl,
       BETTER_AUTH_SECRET: 'isolated-synthetic-reset-test-secret-at-least-32-characters',

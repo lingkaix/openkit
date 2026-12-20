@@ -226,7 +226,11 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
       } satisfies ExternalTriggerServiceInput);
     },
     async ordinaryCoreCommand() {
-      const auth = createBetterAuth(coreDb, { mode: 'local', env: {} });
+      const auth = createBetterAuth(coreDb, {
+        mode: 'local',
+        env: {},
+        openKitConfig: { auth: { signup: { enabled: true } } },
+      });
       await auth.api.signUpEmail({
         body: {
           name: 'Event fixture',
