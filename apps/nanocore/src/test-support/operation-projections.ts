@@ -3,9 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
-import { type KernelOperationId, operationToolName } from '@openkit/app-api-schemas';
-import { createCoreClient } from '@openkit/core-client';
-import { ApiErrorSchema, deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
+import { deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { expect, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
@@ -19,7 +17,7 @@ import { createDefaultWorkerMcpGateway } from '../runtime/worker-mcp-gateway.js'
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { createTestAgentSetup } from './agent-environment.js';
-import { type CreateAppOptions, createApp, createLoopbackAppFetch } from './app.js';
+import { type CreateAppOptions, createApp } from './app.js';
 import { createDemoStore } from './demo-store.js';
 import { testEntityId } from './entity-ids.js';
 import { recordTestExecutionAttempt } from './execution-attempt.js';
@@ -94,14 +92,8 @@ export async function operationFixture(
   }
 }
 
-/** Reuses the real projection assembly over one isolated Kernel authority and exact Worker admission. */
-export async function operationProjections(f: Awaited<ReturnType<typeof operationFixture>>) {
-  const cliModule = new URL('../../../../skills/openkit-operations.mjs', import.meta.url).href;
-  const { operationCatalog } = await import(cliModule);
-  const client = createCoreClient({
-    baseUrl: 'http://nanocore.test',
-    fetch: createLoopbackAppFetch(f.app),
-  });
+/** Admit the Worker Turn and bind the real MCP routes used by both suites. */
+export async function workerProjection(f: Awaited<ReturnType<typeof operationFixture>>) {
   const requestId = randomUUID();
   const scope = {
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -205,56 +197,7 @@ export async function operationProjections(f: Awaited<ReturnType<typeof operatio
       authenticatePackageToken: () => environmentPackage,
     } as unknown as WorkerControlGateway,
   });
-  const projections: Record<
-    string,
-    (id: KernelOperationId, args: Record<string, unknown>) => Promise<unknown>
-  > = {
-    http: async (id, args) => {
-      const { requestId, ...body } = args;
-      const response = await f.app.request(`/api/app/operations/${id}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(requestId ? { 'x-openkit-request-id': String(requestId) } : {}),
-        },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) throw ApiErrorSchema.parse(await response.json());
-      expect(response.status).toBe(200);
-      return response.json();
-    },
-    client: (id, args) => client.operations[id](args as never),
-    worker: async (id, args) => {
-      const { requestId, workspaceId: _workspaceId, ...modelInput } = args;
-      const response = await mcp.request('/api/worker-capabilities/mcp/openkit-generative', {
-        method: 'POST',
-        headers: {
-          accept: 'application/json, text/event-stream',
-          authorization: 'Bearer private-test-capability',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: requestId ?? randomUUID(),
-          method: 'tools/call',
-          params: { name: operationToolName(id), arguments: modelInput },
-        }),
-      });
-      expect(response.status).toBe(200);
-      const envelope = (await response.json()) as {
-        result?: { structuredContent: unknown };
-        error?: { message: string; data?: { code: string } };
-      };
-      if (envelope.error) throw { ...envelope.error.data, message: envelope.error.message };
-      return envelope.result!.structuredContent;
-    },
-    cli: async (id, args) => {
-      const operation = operationCatalog.find((entry: { id: string }) => entry.id === id);
-      expect(operation, 'CLI must derive canonical ids from the definition').toBeDefined();
-      return operation.handler({ client }, operation.inputSchema.parse(args));
-    },
-  };
-  return { projections, mcp, workerAuthorityTokenId: workerAuthority.record.tokenId };
+  return { mcp, workerAuthorityTokenId: workerAuthority.record.tokenId };
 }
 
 export function generativeRequest(mcp: Hono<{ Variables: AuthVariables }>) {

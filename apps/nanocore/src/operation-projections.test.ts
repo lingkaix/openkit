@@ -57,13 +57,74 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import {
   generativeRequest,
   operationFixture,
-  operationProjections,
+  workerProjection,
 } from './test-support/operation-projections.js';
 import { createTestUserClient } from './test-support/operations-delegation.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
+
+/** Reuses the real projection assembly over one isolated Kernel authority and exact Worker admission. */
+async function operationProjections(f: Awaited<ReturnType<typeof operationFixture>>) {
+  const cliModule = new URL('../../../skills/openkit-operations.mjs', import.meta.url).href;
+  const { operationCatalog } = await import(cliModule);
+  const client = createCoreClient({
+    baseUrl: 'http://nanocore.test',
+    fetch: createLoopbackAppFetch(f.app),
+  });
+  const { mcp, workerAuthorityTokenId } = await workerProjection(f);
+  const projections: Record<
+    string,
+    (id: KernelOperationId, args: Record<string, unknown>) => Promise<unknown>
+  > = {
+    http: async (id, args) => {
+      const { requestId, ...body } = args;
+      const response = await f.app.request(`/api/app/operations/${id}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(requestId ? { 'x-openkit-request-id': String(requestId) } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw ApiErrorSchema.parse(await response.json());
+      expect(response.status).toBe(200);
+      return response.json();
+    },
+    client: (id, args) => client.operations[id](args as never),
+    worker: async (id, args) => {
+      const { requestId, workspaceId: _workspaceId, ...modelInput } = args;
+      const response = await mcp.request('/api/worker-capabilities/mcp/openkit-generative', {
+        method: 'POST',
+        headers: {
+          accept: 'application/json, text/event-stream',
+          authorization: 'Bearer private-test-capability',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: requestId ?? randomUUID(),
+          method: 'tools/call',
+          params: { name: operationToolName(id), arguments: modelInput },
+        }),
+      });
+      expect(response.status).toBe(200);
+      const envelope = (await response.json()) as {
+        result?: { structuredContent: unknown };
+        error?: { message: string; data?: { code: string } };
+      };
+      if (envelope.error) throw { ...envelope.error.data, message: envelope.error.message };
+      return envelope.result!.structuredContent;
+    },
+    cli: async (id, args) => {
+      const operation = operationCatalog.find((entry: { id: string }) => entry.id === id);
+      expect(operation, 'CLI must derive canonical ids from the definition').toBeDefined();
+      return operation.handler({ client }, operation.inputSchema.parse(args));
+    },
+  };
+  return { projections, mcp, workerAuthorityTokenId };
+}
 
 // kernel.records.create calls lightAppsPort.createRecord. The port freezes the function it was built with, so a fault has to replace that port function.
 type LightAppsCreateRecord = typeof import('./generative-kernel/commands.js').createRecord;

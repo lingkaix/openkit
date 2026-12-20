@@ -5,7 +5,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import {
   generativeRequest,
   operationFixture,
-  operationProjections,
+  workerProjection,
 } from './test-support/operation-projections.js';
 import { closeTestCoreDb, shutdownTestStoreWorker } from './test-support/store.js';
 
@@ -14,7 +14,7 @@ describe('operation projection cutover', () => {
   it('supplies four fixed Worker Action tools and discovers a pinned export through the relay', async () => {
     const f = await operationFixture();
     try {
-      const { mcp } = await operationProjections(f);
+      const { mcp } = await workerProjection(f);
       const request = generativeRequest(mcp);
       const tools = async () => {
         const reply = await request('tools/list', {});
