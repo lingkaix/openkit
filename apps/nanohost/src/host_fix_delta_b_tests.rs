@@ -478,7 +478,7 @@ mod transfers {
             identity_id: "identity".into(),
             deployment_id: "deployment".into(),
         };
-        let open = || {
+        let try_open = || {
             ReceiptStore::open(
                 &root,
                 &dir.0.join("unused"),
@@ -486,7 +486,24 @@ mod transfers {
                 &context,
                 "hepoch_019af584-0000-7abc-8123-456789abcdef",
             )
-            .unwrap()
+        };
+        let open = || try_open().unwrap();
+        // Dropping `SharedReceiptStore` releases `.lock` on the detached writer thread;
+        // wait only for `WouldBlock`, matching `host_receipt_lifetime_tests::reopen`.
+        let reopen = || {
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                match try_open() {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "writer did not release its store lock"
+                        );
+                        std::thread::yield_now();
+                    }
+                    result => break result.unwrap(),
+                }
+            }
         };
         let key = ReceiptKey::Stop {
             delete_request_id: "12".repeat(32),
@@ -508,7 +525,7 @@ mod transfers {
                 )
                 .unwrap();
         }
-        let store = open();
+        let store = reopen();
         fs::rename(&root, &moved).unwrap();
         let start = SharedReceiptStore::try_new(store);
         fs::rename(&moved, &root).unwrap();
