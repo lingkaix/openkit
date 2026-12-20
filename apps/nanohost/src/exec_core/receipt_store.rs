@@ -1985,9 +1985,10 @@ mod snapshot_view {
             }
         }
 
-        /// Guard for a read-only identity recheck when `identity_healthy` is already `true`
-        /// (avoids flickering `identity_healthy = false` for concurrent readers during a healthy
-        /// `CheckIdentity` or same-generation `RecordReadiness`; flips `false` immediately on `Err`).
+        /// Guard for a healthy identity recheck or generation-only `RecordReadiness` when
+        /// `identity_healthy` is already `true` (avoids flickering `identity_healthy = false` for
+        /// concurrent readers; flips `false` immediately on `Err`, and `WriterExitGuard::drop`
+        /// publishes stopped before `.lock` release on unwind).
         pub(super) fn begin_identity_recheck(
             root: &'a ArcSwap<ReceiptStoreFrame>,
             frame: &'a mut ReceiptStoreFrame,
@@ -2414,9 +2415,37 @@ impl ReceiptIndexSnapshot {
         incarnation_id: &str,
         storage_ref: &str,
         attachment_generation: u64,
-    ) -> Option<StorageEvidence> {
+    ) -> Result<Option<StorageEvidence>, String> {
+        self.settled_unmaterialized_create_evidence_typed(
+            request_id,
+            origin_physical_epoch,
+            lease_id,
+            sandbox_id,
+            incarnation_id,
+            storage_ref,
+            attachment_generation,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settled_unmaterialized_create_evidence_typed(
+        &self,
+        request_id: &str,
+        origin_physical_epoch: &str,
+        lease_id: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> Result<Option<StorageEvidence>, ReadbackError> {
         let frame = self.root.load();
         match frame.resolve_key(request_id) {
+            ResolvedKey::InvalidKey => Err(ReadbackError::InvalidKey),
+            ResolvedKey::InProgress => Err(ReadbackError::InProgress),
+            ResolvedKey::Quarantined(reason) => Err(ReadbackError::Quarantined(reason)),
+            ResolvedKey::IdentityUncertain => Err(ReadbackError::IdentityUncertain),
+            ResolvedKey::Absent(_) | ResolvedKey::Retired => Ok(None),
             ResolvedKey::Committed(record)
                 if record.operation == "sandbox.create"
                     && record.origin_physical_epoch == origin_physical_epoch
@@ -2434,11 +2463,11 @@ impl ReceiptIndexSnapshot {
                             | StorageEvidence::PriorAvailable
                             | StorageEvidence::DetachedAvailable),
                         ..
-                    }) => Some(ev),
-                    _ => None,
+                    }) => Ok(Some(ev)),
+                    _ => Ok(None),
                 }
             }
-            _ => None,
+            ResolvedKey::Committed(_) => Ok(None),
         }
     }
 }
@@ -3363,8 +3392,10 @@ impl SharedReceiptStore {
                             reply.send(Ok(()));
                             continue;
                         }
-                        let mut guard =
-                            WriterMutationGuard::begin_identity(&writer.root, &mut writer.frame);
+                        let mut guard = WriterMutationGuard::begin_identity_recheck(
+                            &writer.root,
+                            &mut writer.frame,
+                        );
                         let res = writer.store.record_readiness(generation).and_then(|()| {
                             let post_id = guard.verify_identity(&writer.store)?;
                             writer
@@ -3605,7 +3636,7 @@ impl SharedReceiptStore {
         incarnation_id: &str,
         storage_ref: &str,
         attachment_generation: u64,
-    ) -> Option<StorageEvidence> {
+    ) -> Result<Option<StorageEvidence>, String> {
         self.index.settled_unmaterialized_create_evidence(
             request_id,
             origin_physical_epoch,

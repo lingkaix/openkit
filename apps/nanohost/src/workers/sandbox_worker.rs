@@ -3053,7 +3053,7 @@ async fn issue_sandbox_stop(
             .await;
     }
     if native_id.is_none() {
-        let settled_evidence = deps.receipts.settled_unmaterialized_create_evidence(
+        let settled_evidence = match deps.receipts.settled_unmaterialized_create_evidence(
             &spec.create_request_id,
             &spec.origin_physical_epoch,
             &spec.lease_id,
@@ -3061,7 +3061,15 @@ async fn issue_sandbox_stop(
             &spec.incarnation_id,
             &spec.storage.storage_ref,
             spec.storage.attachment_generation,
-        );
+        ) {
+            Ok(ev) => ev,
+            Err(_) => {
+                return IssueResult::Uncertain {
+                    what: "sandbox_stop_create_evidence_uncertain".to_owned(),
+                    inspection: "original_key_recovery_required".to_owned(),
+                };
+            }
+        };
         match settled_evidence {
             Some(StorageEvidence::NotTouched | StorageEvidence::PriorAvailable) => {
                 return build_exact_stop_issue_result(

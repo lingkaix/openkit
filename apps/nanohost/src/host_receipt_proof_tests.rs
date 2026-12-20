@@ -2,7 +2,9 @@
 //! on disk alone is insufficient when its final identity read fails.
 use super::*;
 use crate::contract::HostObjectWant::Run;
-use crate::exec_core::{SharedReceiptStore, test_points as points};
+use crate::exec_core::{
+    ReadbackEvidence, SharedReceiptStore, StorageEvidence, test_points as points,
+};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,4 +360,110 @@ async fn r3_fix2_owner_release_is_not_an_identity_proof() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn r3_healthy_advance_keeps_concurrent_readers_live() {
+    if run_in_child() {
+        return;
+    }
+    const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
+    let dir = root("healthy-advance");
+    let files = dir.0.join("receipts");
+    let store = super::super::writer(&dir);
+    let reader = store.snapshot();
+    let (ctx, _cancel, _clock) = context();
+    let create_key = original();
+    let stop_key = t18_stop_key();
+
+    store.seed_admitted_for_test(&create_key).unwrap();
+    store
+        .seed_settled_for_test(
+            &create_key,
+            GuardedReceiptSettlement::CreatePreDispatchFailed {
+                storage_evidence: StorageEvidence::DetachedAvailable,
+                outcome_digest: digest(),
+            },
+        )
+        .unwrap();
+    admit_without_settlement(&ctx, &store, stop_key.clone()).await;
+    store.record_readiness_async(1).await.unwrap();
+
+    assert_eq!(
+        reader.readback(&stop_key),
+        Ok(ReadbackEvidence::PendingAdmitted)
+    );
+    assert_eq!(store.lookup_receipt(request(&create_key)).0, "settled");
+    assert_eq!(
+        store.settled_unmaterialized_create_evidence(
+            request(&create_key),
+            EPOCH,
+            "collection-fixture",
+            ID,
+            ID,
+            "storage-one",
+            1,
+        ),
+        Ok(Some(StorageEvidence::DetachedAvailable))
+    );
+
+    let (_pause_guard, pause) =
+        points::arm_pause_before_second_record_read(&files.join(".store-identity.json"));
+    let (advance_res, observed) = tokio::join!(store.record_readiness_async(2), async {
+        timeout(LIMIT, pause.wait_arrived())
+            .await
+            .expect("second identity read");
+        let hits = pause.hits();
+        let stop_readback = reader.readback(&stop_key);
+        let create_lookup = store.lookup_receipt(request(&create_key)).0;
+        let create_evidence = store.settled_unmaterialized_create_evidence(
+            request(&create_key),
+            EPOCH,
+            "collection-fixture",
+            ID,
+            ID,
+            "storage-one",
+            1,
+        );
+        pause.release();
+        (hits, stop_readback, create_lookup, create_evidence)
+    });
+    drop(_pause_guard);
+    advance_res.unwrap();
+
+    let (hits, stop_readback, create_lookup, create_evidence) = observed;
+    assert_eq!(hits, 2);
+    assert_eq!(
+        stop_readback,
+        Ok(ReadbackEvidence::PendingAdmitted),
+        "healthy RecordReadiness(2) masked Stop readback mid-guard; lookup={create_lookup}, create_evidence={create_evidence:?}"
+    );
+    assert_eq!(
+        create_lookup, "settled",
+        "healthy RecordReadiness(2) masked Create lookup mid-guard"
+    );
+    assert_eq!(
+        create_evidence,
+        Ok(Some(StorageEvidence::DetachedAvailable)),
+        "healthy RecordReadiness(2) dropped Create DetachedAvailable evidence mid-guard"
+    );
+
+    // Negative control: real post-rename EIO on generation 3 MUST mask readers.
+    let generation = lose_identity(&files, &store, Proof::Advance).await;
+    assert_eq!(generation, 3);
+    assert!(reader.readback(&stop_key).is_err());
+    assert_eq!(store.lookup_receipt(request(&create_key)).0, "unknown");
+    assert!(
+        store
+            .settled_unmaterialized_create_evidence(
+                request(&create_key),
+                EPOCH,
+                "collection-fixture",
+                ID,
+                ID,
+                "storage-one",
+                1,
+            )
+            .is_err()
+    );
 }

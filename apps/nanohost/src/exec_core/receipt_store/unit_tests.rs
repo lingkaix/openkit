@@ -677,10 +677,33 @@ fn shared_receipt_store_exposes_identity_readiness_and_unmaterialized_create_che
             },
         )
         .unwrap();
-    assert!(store.is_settled_unmaterialized_create(
-        &req_id, EPOCH_1, "lease-9", sandbox_id, sandbox_id, "vol-9", 1
-    ));
+    assert_eq!(
+        store.is_settled_unmaterialized_create(
+            &req_id, EPOCH_1, "lease-9", sandbox_id, sandbox_id, "vol-9", 1
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        store.is_settled_unmaterialized_create(
+            "not-a-hex-id",
+            EPOCH_1,
+            "lease-9",
+            sandbox_id,
+            sandbox_id,
+            "vol-9",
+            1,
+        ),
+        Err(ReadbackError::InvalidKey)
+    );
     assert!(store.confirm_live_creates(&[]).unwrap().is_empty());
+    fs::remove_file(fixture.0.join("receipts").join(".store-identity.json")).unwrap();
+    assert!(store.check_identity().is_err());
+    assert_eq!(
+        store.is_settled_unmaterialized_create(
+            &req_id, EPOCH_1, "lease-9", sandbox_id, sandbox_id, "vol-9", 1
+        ),
+        Err(ReadbackError::IdentityUncertain)
+    );
 }
 
 #[test]

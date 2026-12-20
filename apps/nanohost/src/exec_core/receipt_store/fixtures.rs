@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use super::{
     AdmitReply, CreateAdmission, CreateOutcome, GuardedReceiptAdmission, GuardedReceiptSettlement,
-    RETAINED_PAGE_SIZE, ReadbackEvidence, ReceiptIndexSnapshot, ReceiptKey, ReceiptRecord,
-    ReceiptRetirePermit, ReceiptStore, ReceiptStoreFrame, ReceiptWriterCmd,
+    RETAINED_PAGE_SIZE, ReadbackError, ReadbackEvidence, ReceiptIndexSnapshot, ReceiptKey,
+    ReceiptRecord, ReceiptRetirePermit, ReceiptStore, ReceiptStoreFrame, ReceiptWriterCmd,
     STOP_PENDING_STORAGE_REF, STOP_STORAGE_PENDING_EXT, SettlePermit, SettleReply,
     SettledReceiptEvidence, SettlementPermit, SharedReceiptStore, StopAdmission, StoreIdentity,
     WriterReply, create_request_id, invalid, receipt_key_request_id, required_id, valid_id,
@@ -144,17 +144,18 @@ impl SharedReceiptStore {
         incarnation_id: &str,
         storage_ref: &str,
         attachment_generation: u64,
-    ) -> bool {
-        self.settled_unmaterialized_create_evidence(
-            request_id,
-            origin_physical_epoch,
-            lease_id,
-            sandbox_id,
-            incarnation_id,
-            storage_ref,
-            attachment_generation,
-        )
-        .is_some()
+    ) -> Result<bool, ReadbackError> {
+        self.index
+            .settled_unmaterialized_create_evidence_typed(
+                request_id,
+                origin_physical_epoch,
+                lease_id,
+                sandbox_id,
+                incarnation_id,
+                storage_ref,
+                attachment_generation,
+            )
+            .map(|ev| ev.is_some())
     }
 }
 
