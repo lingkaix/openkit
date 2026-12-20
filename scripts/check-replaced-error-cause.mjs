@@ -170,7 +170,7 @@ context/vision-view-child.ts d6cdf406e1c44e16 d6cdf406e1c44e16 | The vision chil
 context/weavon-document-text.ts 20505bb98ea25afb | The document processor exposes closed dependency and cleanup classifications across the processing boundary.
 context/worker-context-projection.ts d5d762f5270c44b0 | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
 conversation-file-body.ts dc0959f269478675 | Conversation file decoding maps malformed input to the framing refusal.
-conversation-file-routes.ts 9b2868818a73a22a 2eb03e8c21b76fc1 9b2868818a73a22a 0f5b6736c3dde4ef c10b3aec968a3a0d | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
+conversation-file-routes.ts 9b2868818a73a22a 0f5b6736c3dde4ef c10b3aec968a3a0d | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 conversation-file-routes.ts 886671f08a696729 | File submission maps abort and admission errors before projecting a public response.
 evaluation-candidates.ts 3a7dc8f61e0a5946 | Candidate lookup returns the same missing result for unavailable authority.
 evaluation-candidates.ts 9a7da09f0c8d4b09 | The owner translates missing or contradictory evidence into a recovery refusal.
@@ -296,7 +296,6 @@ runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a
 server-thread-operations.ts 2143ee27fc97fd88 6a59d1b8ea4c5028 | The operation adapter translates a domain refusal into its public code, status and message. Preserve the existing error projection.
 skill-candidate-artifact.ts 5a70b7b9b3cec906 24707c526e899ed4 24707c526e899ed4 5a70b7b9b3cec906 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 storage/artifacts/artifact-version-records.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/artifacts/file-admission.ts ec3d7ebb4ce54d77 ec3d7ebb4ce54d77 | File admission maps native failures to bounded capacity and input refusals.
 storage/artifacts/zip-snapshot.ts e2bef7a026a05b7c 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
 storage/control-store-capability.ts 5227d4c8a3399e34 | The capability boundary reconstructs its typed refusal from the published message.
 storage/control-store-checkpoints.ts 4dc437dec7dbe212 | Interrupted Worker retry preserves the checkpoint recovery classification.

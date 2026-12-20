@@ -102,6 +102,13 @@ export async function submitConversationFiles(
         'workspaces',
         metadata.workspaceId
       );
+      const stagingParent = resolveDataRootPath(dependencies.dataRoot, 'workspaces', '.staging');
+      const publicationRoot = resolveDataRootPath(
+        workspaceRoot,
+        'threads',
+        metadata.threadId,
+        'turns'
+      );
       const assertAuthorized = () => {
         if (
           !dependencies.coreDb ||
@@ -126,6 +133,20 @@ export async function submitConversationFiles(
           );
         context.req.raw.signal.throwIfAborted();
       };
+      const mapAdmissionError = (error: unknown): never => {
+        if (context.req.raw.signal.aborted)
+          throw new TurnStartValidationError(
+            'file_submission_aborted',
+            'Conversation file transfer was aborted.',
+            499,
+            { cause: error }
+          );
+        if (error instanceof OperationError)
+          throw new TurnStartValidationError(error.code, error.message, error.status);
+        if (error instanceof FileAdmissionError)
+          throw new TurnStartValidationError(error.code, error.message, 507);
+        throw error;
+      };
       const result = await dependencies.conversationService.submit(
         store,
         metadata,
@@ -136,22 +157,20 @@ export async function submitConversationFiles(
           assertCurrent: () => {
             try {
               assertAuthorized();
-              reservation?.assertAvailable();
             } catch (error) {
-              if (context.req.raw.signal.aborted)
-                throw new TurnStartValidationError(
-                  'file_submission_aborted',
-                  'Conversation file transfer was aborted.',
-                  499,
-                  { cause: error }
-                );
-              if (error instanceof OperationError)
-                throw new TurnStartValidationError(error.code, error.message, error.status);
-              if (error instanceof FileAdmissionError)
-                throw new TurnStartValidationError(error.code, error.message, 507);
-              throw error;
+              mapAdmissionError(error);
             }
           },
+          assertCapacityAvailable: async () => {
+            try {
+              assertAuthorized();
+              await reservation?.assertAvailableAsync();
+              assertAuthorized();
+            } catch (error) {
+              mapAdmissionError(error);
+            }
+          },
+          preparedCapacity: () => reservation,
           prepare: async () => {
             try {
               assertAuthorized();
@@ -159,18 +178,37 @@ export async function submitConversationFiles(
                 (total, input) => total + input.sizeBytes,
                 0
               );
-              reservation = dependencies.fileAdmission.reserve({
-                stagingBytes: BigInt(totalBytes),
-                extractionBytes: 0n,
-                derivativeBytes: 0n,
-                // Directory forecast includes empty originals. The synchronous canonical writer separately reserves exact serialized metadata, including retained additive fields.
-                publicationBytes: BigInt(metadata.fileInputs!.length) * 65_536n,
-              });
+              reservation = await dependencies.fileAdmission.reserveTargetsAsync(
+                [
+                  {
+                    path: stagingParent,
+                    writes: {
+                      stagingBytes: BigInt(totalBytes),
+                      extractionBytes: 0n,
+                      derivativeBytes: 0n,
+                      publicationBytes: 0n,
+                    },
+                  },
+                  {
+                    path: publicationRoot,
+                    writes: {
+                      stagingBytes: 0n,
+                      extractionBytes: 0n,
+                      derivativeBytes: 0n,
+                      // Directory forecast includes empty originals. The synchronous canonical writer separately reserves exact serialized metadata, including retained additive fields.
+                      publicationBytes: BigInt(metadata.fileInputs!.length) * 65_536n,
+                    },
+                  },
+                ],
+                { sameDevice: true, signal: context.req.raw.signal }
+              );
+              assertAuthorized();
               const submission = new FileByteAdmission();
               for (const input of metadata.fileInputs!) {
                 staged.push(
                   await stageArtifactPayload({
                     workspaceRoot,
+                    stagingParent,
                     source: frame.payload(input.sizeBytes),
                     expectedByteLength: input.sizeBytes,
                     expectedDigest: input.contentDigest,
@@ -182,7 +220,8 @@ export async function submitConversationFiles(
               }
               await frame.assertEnd();
               assertAuthorized();
-              reservation.assertAvailable();
+              await reservation.assertAvailableAsync();
+              assertAuthorized();
               return staged.map((payload) => payload.path);
             } catch (error) {
               cleanupUnproved ||= error instanceof ArtifactPayloadCleanupError;

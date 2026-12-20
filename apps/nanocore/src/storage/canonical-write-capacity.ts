@@ -3,14 +3,22 @@ import { FileStorageAdmission, type FileStorageReservation } from './artifacts/f
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 
 let activeAdmission: FileStorageAdmission | undefined;
+let activePreparedReservation: FileStorageReservation | undefined;
 
-/** Uses the existing disk-capacity owner during one synchronous canonical mutation, including compensation and event appends. No asynchronous work may escape this scope. */
+/** Uses the existing disk-capacity owner or an already-admitted reservation during one synchronous canonical mutation, including compensation and event appends. No asynchronous work may escape this scope. */
 export function withCanonicalFileWriteAdmission<T>(
-  admission: FileStorageAdmission,
+  admission: FileStorageAdmission | FileStorageReservation | undefined,
   write: () => T
 ): T {
-  const previous = activeAdmission;
-  activeAdmission = admission;
+  const previousAdmission = activeAdmission;
+  const previousPrepared = activePreparedReservation;
+  if (admission && 'reserve' in admission) {
+    activeAdmission = admission;
+    activePreparedReservation = undefined;
+  } else {
+    activeAdmission = undefined;
+    activePreparedReservation = admission;
+  }
   try {
     const result = write();
     if (result && typeof (result as { then?: unknown }).then === 'function') {
@@ -18,7 +26,8 @@ export function withCanonicalFileWriteAdmission<T>(
     }
     return result;
   } finally {
-    activeAdmission = previous;
+    activeAdmission = previousAdmission;
+    activePreparedReservation = previousPrepared;
   }
 }
 
@@ -45,6 +54,9 @@ export function reserveCanonicalFileWrite(
       },
       'control'
     );
+  if (activePreparedReservation?.consumePrepared) {
+    return activePreparedReservation.consumePrepared(byteLength);
+  }
   return activeAdmission?.reserve({
     stagingBytes: BigInt(byteLength),
     extractionBytes: 0n,

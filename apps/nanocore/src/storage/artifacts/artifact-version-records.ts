@@ -382,6 +382,7 @@ type VersionPublication = {
   commit: ArtifactVersionCommit;
   payloadPath?: string;
   fileAdmission?: FileStorageAdmission;
+  preparedReservation?: ReturnType<FileStorageAdmission['reserve']>;
   beforeCommit?: () => void;
   accept: () => Promise<void>;
   readAccepted: () => ArtifactVersionCommit | undefined;
@@ -393,6 +394,7 @@ async function commitAndPublishArtifactVersion(
   const key = artifactRequestStageRoot(input.workspaceRoot, input.commit);
   const prior = requestPublications.get(key);
   if (prior) {
+    input.preparedReservation?.release();
     if (prior.inputHash !== input.commit.inputHash)
       throw new ArtifactAuthorityError(
         'conflict',
@@ -412,17 +414,56 @@ async function commitAndPublishArtifactVersion(
 async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersionRecord> {
   const { workspaceRoot, record, commit, payloadPath, fileAdmission } = input;
   const stage = artifactRequestStageRoot(workspaceRoot, commit);
+  const stageParent = dirname(stage);
+  const artifactsDir = join(workspaceRoot, 'artifacts');
+  const artifactDir = join(artifactsDir, commit.artifactId);
+  const versionsDir = join(artifactDir, 'versions');
   const content = record.artifact.content;
+  const filesDir = content.format === 'file' ? undefined : join(artifactDir, 'files');
+  const receivingDirs = filesDir
+    ? [artifactDir, versionsDir, filesDir]
+    : [artifactDir, versionsDir];
   const payloadBytes =
-    content.format === 'file' ? content.byteLength : Buffer.byteLength(content.body);
-  const metadata = JSON.stringify(descriptor(record, commit));
+    content.format === 'file' ? content.byteLength : Buffer.byteLength(content.body, 'utf8');
+  const headBodyBytes = content.format === 'file' ? 0 : payloadBytes;
+  const versionDescriptor = descriptor(record, commit);
+  const metadata = JSON.stringify(versionDescriptor);
+  const metadataBytes = Buffer.byteLength(metadata, 'utf8');
+  const headMetadataBytes = Buffer.byteLength(
+    JSON.stringify(writeRetainedV1(versionDescriptor.artifact)),
+    'utf8'
+  );
   const marker = JSON.stringify(commit);
-  const reservation = fileAdmission?.reserve({
-    stagingBytes: BigInt(payloadBytes),
-    extractionBytes: 0n,
-    derivativeBytes: 0n,
-    publicationBytes: BigInt(marker.length + Buffer.byteLength(metadata) * 2 + 65_536),
-  });
+  const markerBytes = Buffer.byteLength(marker, 'utf8');
+  const reservation =
+    input.preparedReservation ??
+    (fileAdmission
+      ? await fileAdmission.reserveTargetsAsync(
+          [
+            {
+              path: stageParent,
+              writes: {
+                stagingBytes: BigInt(payloadBytes),
+                extractionBytes: 0n,
+                derivativeBytes: 0n,
+                publicationBytes: BigInt(
+                  headBodyBytes + metadataBytes + headMetadataBytes + markerBytes + 65_536
+                ),
+              },
+            },
+            ...receivingDirs.map((path) => ({
+              path,
+              writes: {
+                stagingBytes: 0n,
+                extractionBytes: 0n,
+                derivativeBytes: 0n,
+                publicationBytes: 0n,
+              },
+            })),
+          ],
+          { sameDevice: true }
+        )
+      : undefined);
   let candidate: string | undefined;
   let installed = false;
   let submitting = false;
@@ -448,9 +489,7 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
         );
       return await publishCommittedArtifactVersion(workspaceRoot, existing);
     }
-    const artifacts = join(workspaceRoot, 'artifacts');
-    const artifact = join(artifacts, commit.artifactId);
-    for (const path of [workspaceRoot, artifacts, artifact, join(artifact, 'versions')]) {
+    for (const path of [workspaceRoot, artifactsDir, artifactDir]) {
       const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') return undefined;
         throw error;
@@ -460,9 +499,24 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
         throw new Error(`Canonical path must not be a symbolic link: ${path}.`);
       if (!entry.isDirectory()) throw new Error(`Canonical path must be a directory: ${path}.`);
     }
-    await ensureTreeDirectory(dirname(stage));
+    for (const path of [versionsDir, ...(filesDir ? [filesDir] : [])]) {
+      const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!entry) continue;
+      if (entry.isSymbolicLink())
+        throw new Error(`Canonical path must not be a symbolic link: ${path}.`);
+      if (!entry.isDirectory()) throw new Error(`Canonical path must be a directory: ${path}.`);
+    }
+    await reservation?.assertReceivingDevice?.(stageParent);
+    for (const dir of receivingDirs) {
+      await reservation?.assertReceivingDevice?.(dir);
+    }
+    await ensureTreeDirectory(stageParent);
+    await reservation?.assertReceivingDevice?.(stageParent);
     if (!(await readCanonicalPathIdentity(stage))) {
-      candidate = await createPrivateTree(dirname(stage), 'stage-');
+      candidate = await createPrivateTree(stageParent, 'stage-');
       const version = join(candidate, 'version');
       await ensureTreeDirectory(version);
       const payload = join(version, 'payload');
@@ -482,7 +536,9 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
         destinationPath: join(version, 'version-record.json'),
         bytes: metadata,
       });
+      reservation?.recordWritten(metadataBytes);
       await publishDurableFile({ destinationPath: join(candidate, 'commit.json'), bytes: marker });
+      reservation?.recordWritten(markerBytes);
       try {
         await publishCanonicalPathAsync(candidate, stage);
         installed = true;
@@ -500,7 +556,11 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
         'Artifact staging has an unresolved command outcome.'
       );
     }
-    reservation?.assertAvailable();
+    await reservation?.assertAvailableAsync();
+    await reservation?.assertReceivingDevice?.(stageParent);
+    for (const dir of receivingDirs) {
+      await reservation?.assertReceivingDevice?.(dir);
+    }
     input.beforeCommit?.();
     submitting = true;
     await input.accept();

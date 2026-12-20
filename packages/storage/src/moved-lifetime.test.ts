@@ -373,6 +373,49 @@ describe('durable private file lifetime', () => {
       await Promise.allSettled([work]);
     }
   });
+
+  it('verifies receiving device and awaits assertAvailableAsync inside the cleanup boundary', async () => {
+    const root = await temporaryRoot();
+    const bytes = Buffer.from('async-device-check');
+    const deviceChecks: Array<{ path: string; openedDevice: bigint | undefined }> = [];
+    const assertAvailable = vi.fn();
+    const assertAvailableAsync = vi.fn(async () => {});
+    const staged = await capture(root, {
+      source: Readable.from([bytes]),
+      expectedByteLength: bytes.length,
+      expectedDigest: digest(bytes),
+      reservation: {
+        assertAvailable,
+        assertAvailableAsync,
+        assertReceivingDevice: async (path, openedDevice) => {
+          deviceChecks.push({ path, openedDevice });
+        },
+        recordWritten: vi.fn(),
+      },
+    });
+    expect(assertAvailable).not.toHaveBeenCalled();
+    expect(assertAvailableAsync).toHaveBeenCalledOnce();
+    expect(deviceChecks.length).toBe(3);
+    expect(typeof deviceChecks[2]?.openedDevice).toBe('bigint');
+    await staged.remove();
+
+    const capacityRefusal = new Error('async capacity exhausted');
+    await expect(
+      capture(root, {
+        source: Readable.from([bytes]),
+        expectedByteLength: bytes.length,
+        expectedDigest: digest(bytes),
+        reservation: {
+          assertAvailable,
+          assertAvailableAsync: async () => {
+            throw capacityRefusal;
+          },
+          recordWritten: vi.fn(),
+        },
+      })
+    ).rejects.toBe(capacityRefusal);
+    expect(await readdir(root)).toEqual([]);
+  });
 });
 
 /** Concrete supplied media capacity records writes and proves deletion before release. */

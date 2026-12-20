@@ -39,6 +39,7 @@ export class ArtifactPayloadIntegrityError extends Error {
 /** Captures exact bytes with stream backpressure and no text decoding. The caller holds the capacity reservation through publication or proved cleanup. Existing boot staging cleanup handles abandoned requests without claiming acceptance. */
 export async function stageArtifactPayload(input: {
   readonly workspaceRoot: string;
+  readonly stagingParent?: string;
   readonly source: Readable;
   readonly expectedByteLength: number;
   readonly expectedDigest: string;
@@ -58,8 +59,9 @@ export async function stageArtifactPayload(input: {
     throw new FileAdmissionError('invalid_file_size');
   }
   input.signal?.throwIfAborted();
-  input.reservation.assertAvailable();
-  const stagingParent = join(dirname(input.workspaceRoot), '.staging');
+  await input.reservation.assertAvailableAsync();
+  input.signal?.throwIfAborted();
+  const stagingParent = input.stagingParent ?? join(dirname(input.workspaceRoot), '.staging');
   return stagePrivateFile(
     stagingParent,
     input,

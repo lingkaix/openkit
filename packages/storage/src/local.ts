@@ -1750,7 +1750,9 @@ export async function stagePrivateFile(
     readonly expectedByteLength: number;
     readonly expectedDigest: string;
     readonly reservation: {
-      assertAvailable(): void;
+      assertAvailable(): void | Promise<void>;
+      assertAvailableAsync?: () => Promise<void>;
+      assertReceivingDevice?: (path: string, openedDevice?: bigint) => Promise<void>;
       recordWritten(byteLength: number): void;
     };
     readonly submission?: { consume(byteLength: number): void };
@@ -1769,7 +1771,9 @@ export async function stagePrivateFile(
   readonly contentDigest: string;
   remove(): Promise<void>;
 }> {
+  await input.reservation.assertReceivingDevice?.(stagingParent);
   await ensureTreeDirectory(stagingParent);
+  await input.reservation.assertReceivingDevice?.(stagingParent);
   const requestRoot = await mkdtemp(join(stagingParent, 'artifact-'));
   const path = join(requestRoot, 'payload');
   const counter = new FileByteAdmission();
@@ -1782,6 +1786,10 @@ export async function stagePrivateFile(
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
       0o600
     );
+    if (input.reservation.assertReceivingDevice) {
+      const opened = await descriptor.stat({ bigint: true });
+      await input.reservation.assertReceivingDevice(stagingParent, opened.dev);
+    }
     const count = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         try {
@@ -1830,7 +1838,12 @@ export async function stagePrivateFile(
     descriptor = undefined;
     await syncTreeDirectory(requestRoot);
     input.signal?.throwIfAborted();
-    input.reservation.assertAvailable();
+    if (input.reservation.assertAvailableAsync) {
+      await input.reservation.assertAvailableAsync();
+    } else {
+      await input.reservation.assertAvailable();
+    }
+    input.signal?.throwIfAborted();
     return {
       path,
       byteLength: counter.byteLength,

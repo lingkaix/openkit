@@ -3020,8 +3020,11 @@ export function createConversationService({
     readonly fileInputs?: z.infer<typeof TurnSchema>['fileInputs'];
     readonly filePayloadPaths?: readonly string[];
     readonly fileWriteAdmission?: FileStorageAdmission;
+    readonly fileWriteReservation?: ReturnType<FileStorageAdmission['reserve']>;
     /** Final synchronous request and source admission, never persisted. */
     readonly assertFileInputAdmission?: () => void;
+    /** Awaitable off-loop capacity recheck paired with a post-await authority check. */
+    readonly assertFileInputCapacity?: () => Promise<void>;
     readonly onTurnCreated?: (
       turn: z.infer<typeof TurnSchema>,
       launchId: string | null
@@ -3457,8 +3460,12 @@ export function createConversationService({
     files?: {
       readonly fileAdmission: FileStorageAdmission;
       readonly prepare: () => Promise<readonly string[]>;
-      /** Rechecks the live request, authority and shared capacity before actual publication. */
+      /** Immediate synchronous authority and abort check. */
       readonly assertCurrent: () => void;
+      /** Awaitable off-loop capacity recheck before publication. */
+      readonly assertCapacityAvailable?: () => Promise<void>;
+      /** Prepared reservation for zero-probe synchronous canonical file publication. */
+      readonly preparedCapacity?: () => ReturnType<FileStorageAdmission['reserve']> | undefined;
     }
   ): Promise<{ body: z.infer<typeof SubmitConversationResponseSchema>; status: 200 | 202 }> {
     assertAgentWorkNotPaused(runtimeConfig().openKitConfig.security?.pauseAgentWork);
@@ -3664,7 +3671,13 @@ export function createConversationService({
             fileInputs: chatInput.fileInputs,
             filePayloadPaths,
             fileWriteAdmission: files!.fileAdmission,
+            ...(files!.preparedCapacity?.()
+              ? { fileWriteReservation: files!.preparedCapacity() }
+              : {}),
             assertFileInputAdmission: files!.assertCurrent,
+            ...(files!.assertCapacityAvailable
+              ? { assertFileInputCapacity: files!.assertCapacityAvailable }
+              : {}),
           }
         : {};
       if (filePayloadPaths) {
@@ -3678,6 +3691,8 @@ export function createConversationService({
               'The selected Worker changed during file transfer.',
               409
             );
+          files!.assertCurrent();
+          await files!.assertCapacityAvailable?.();
           files!.assertCurrent();
           store.assertThreadIdle(workspaceId, threadId);
         }
@@ -4405,7 +4420,11 @@ export function createConversationService({
                 query: chatInput.input,
               });
               assertPendingClaim();
-              if (filePayloadPaths) files!.assertCurrent();
+              if (filePayloadPaths) {
+                files!.assertCurrent();
+                await files!.assertCapacityAvailable?.();
+                files!.assertCurrent();
+              }
               return {
                 delegationRequest: workerRequest,
                 contextPackageDigest: commandInputHash(workerRequest),

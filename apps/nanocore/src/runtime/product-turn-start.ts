@@ -107,8 +107,12 @@ interface StartProductTurnInput
   readonly filePayloadPaths?: readonly string[];
   /** Shared runtime disk owner; never persisted or projected. */
   readonly fileWriteAdmission?: FileStorageAdmission;
+  /** Prepared asynchronous reservation for zero-probe synchronous file publication. */
+  readonly fileWriteReservation?: ReturnType<FileStorageAdmission['reserve']>;
   /** Synchronous live file-input admission immediately before publication. */
   readonly assertFileInputAdmission?: () => void;
+  /** Awaitable off-loop capacity recheck before publication. */
+  readonly assertFileInputCapacity?: () => Promise<void>;
   /** Exact external source consumed in the same native queue savepoint. */
   readonly stagedInput?: WorkInputRef;
   readonly externalAdmission?: z.infer<typeof ExternalSourceSchema>;
@@ -348,7 +352,11 @@ export async function startProductTurn(input: StartProductTurnInput) {
   assertRunSkillSelectionsIncluded(setup.setup.manifest.skills ?? [], input.input.skillSelections);
   const reasoningEffort =
     input.input.reasoningEffort ?? setup.setup.manifest.models.reasoningEffort;
-  if (input.fileInputs?.length) input.assertFileInputAdmission?.();
+  if (input.fileInputs?.length) {
+    input.assertFileInputAdmission?.();
+    await input.assertFileInputCapacity?.();
+    input.assertFileInputAdmission?.();
+  }
   try {
     const inputScope = {
       workspaceId: input.input.workspaceId,
@@ -460,7 +468,11 @@ export async function startProductTurn(input: StartProductTurnInput) {
         input.store.getWorkspace(input.input.workspaceId);
         assertAgentWorkNotPaused(paused());
         requireAvailableThread();
-        if (input.fileInputs?.length) input.assertFileInputAdmission?.();
+        if (input.fileInputs?.length) {
+          input.assertFileInputAdmission?.();
+          await input.assertFileInputCapacity?.();
+          input.assertFileInputAdmission?.();
+        }
         return request;
       },
       input.schedulerPublicationGuard
@@ -518,7 +530,13 @@ export async function startProductTurn(input: StartProductTurnInput) {
               fileInputs: input.fileInputs,
               filePayloadPaths: input.filePayloadPaths,
               fileWriteAdmission: input.fileWriteAdmission,
+              ...(input.fileWriteReservation
+                ? { fileWriteReservation: input.fileWriteReservation }
+                : {}),
               assertFileInputAdmission: input.assertFileInputAdmission,
+              ...(input.assertFileInputCapacity
+                ? { assertFileInputCapacity: input.assertFileInputCapacity }
+                : {}),
             }
           : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),

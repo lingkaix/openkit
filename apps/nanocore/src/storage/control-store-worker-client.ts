@@ -1314,6 +1314,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     active: boolean;
   }>();
   readonly #fileAdmissions = new Map<string, FileStorageAdmission>();
+  readonly #fileAdmissionRetirers = new Map<string, () => void>();
   readonly #explicitFileAdmissionRoots = new Set<string>();
   readonly #walCapacity = new Map<string, { reservation: FileStorageReservation; users: number }>();
 
@@ -1697,7 +1698,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   /** Binds the existing live file policy before native admission, including cold scope opens. */
   setFileStorageAdmission(dataRoot: string, admission: FileStorageAdmission): void {
     const root = resolve(dataRoot);
-    this.#fileAdmissions.set(root, admission);
+    const previous = this.#fileAdmissions.get(root);
+    if (previous !== admission) {
+      this.#fileAdmissionRetirers.get(root)?.();
+      this.#fileAdmissionRetirers.delete(root);
+      this.#fileAdmissions.set(root, admission);
+      this.#fileAdmissionRetirers.set(root, admission.bindRoot(root));
+    } else if (!this.#fileAdmissionRetirers.has(root)) {
+      this.#fileAdmissionRetirers.set(root, admission.bindRoot(root));
+    }
     this.#explicitFileAdmissionRoots.add(root);
   }
 
@@ -1731,6 +1740,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         ? BigInt(DEFAULT_FILE_RESERVE_BYTES)
         : 0n;
     });
+    this.#fileAdmissionRetirers.get(root)?.();
+    this.#fileAdmissions.set(root, admission);
+    this.#fileAdmissionRetirers.set(root, admission.bindRoot(root));
     return admission;
   }
 
@@ -1766,7 +1778,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         : this.#fileAdmissions.get(resolve(root));
     if (!admission) {
       admission = this.#compatibilityFileAdmission(root);
-      this.#fileAdmissions.set(resolve(root), admission);
     }
     const entries: ControlProductEntry[] = [];
     let planBytes = 0n;
@@ -7212,7 +7223,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     let admission = this.#fileAdmissions.get(root);
     if (!admission) {
       admission = this.#compatibilityFileAdmission(root);
-      this.#fileAdmissions.set(root, admission);
     }
     return admission.forPath(opening.path).reserve({
       stagingBytes: BigInt(bytes),
@@ -8312,7 +8322,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     let admission = this.#fileAdmissions.get(root);
     if (!admission) {
       admission = this.#compatibilityFileAdmission(root);
-      this.#fileAdmissions.set(root, admission);
     }
     const stagedCapacity = admission.forPath(staging).reserve({
       stagingBytes: BigInt(byteLength),
@@ -10847,6 +10856,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           );
         }
       } finally {
+        for (const retire of this.#fileAdmissionRetirers.values()) retire();
+        this.#fileAdmissionRetirers.clear();
+        this.#fileAdmissions.clear();
+        this.#explicitFileAdmissionRoots.clear();
         this.#closed = true;
       }
     })();

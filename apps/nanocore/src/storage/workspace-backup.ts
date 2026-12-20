@@ -1664,6 +1664,9 @@ export async function runWorkspaceCaptureWorker(
             assertAvailable: () => {
               control({ kind: 'capacity', action: 'assert', reservation });
             },
+            assertAvailableAsync: async () => {
+              control({ kind: 'capacity', action: 'assert', reservation });
+            },
             release: () => {
               control({ kind: 'capacity', action: 'release', reservation });
             },

@@ -647,8 +647,12 @@ interface CreateTurnOptions {
   filePayloadPaths?: readonly string[];
   /** Shared runtime disk owner for exact serialized writes of a fresh file Turn. */
   fileWriteAdmission?: FileStorageAdmission;
-  /** Entry-owned final synchronous request, authority and capacity check. */
+  /** Prepared asynchronous reservation for zero-probe synchronous file Turn publication. */
+  fileWriteReservation?: ReturnType<FileStorageAdmission['reserve']>;
+  /** Entry-owned final synchronous request and authority check. */
   assertFileInputAdmission?: () => void;
+  /** Entry-owned awaitable off-loop capacity recheck before publication. */
+  assertFileInputCapacity?: () => Promise<void>;
   /** Scheduler-owned turn id when external coordination already reserved lineage. */
   turnId?: string;
   /** Immutable explicit or composed effort captured when the Turn is admitted. */
@@ -5810,14 +5814,23 @@ export class FsStore {
       timestamp,
       turnId
     );
-    if (options.fileInputs?.length) options.assertFileInputAdmission?.();
+    if (options.fileInputs?.length) {
+      options.assertFileInputAdmission?.();
+      await options.assertFileInputCapacity?.();
+      if (this.dataRoot && options.fileWriteReservation?.assertReceivingDevice) {
+        await options.fileWriteReservation.assertReceivingDevice(
+          join(this.workspaceRootPath(workspaceId), 'threads', threadId, 'turns')
+        );
+      }
+      options.assertFileInputAdmission?.();
+    }
     if (this.dataRoot) {
       const scope = this.nativeScope({ kind: 'workspace', workspaceId });
       const previousThread = readNativeProduct(scope, 'thread', threadId)!;
       if (options.fileInputs?.length) {
-        if (!options.fileWriteAdmission)
-          throw new Error('File Turn publication admission is unavailable.');
-        withCanonicalFileWriteAdmission(options.fileWriteAdmission, () =>
+        const capacityOwner = options.fileWriteReservation ?? options.fileWriteAdmission;
+        if (!capacityOwner) throw new Error('File Turn publication admission is unavailable.');
+        withCanonicalFileWriteAdmission(capacityOwner, () =>
           publishTurnFileInputs(this.workspaceRootPath(workspaceId), turn, options.filePayloadPaths)
         );
       }
@@ -8650,7 +8663,11 @@ export class FsStore {
     payload?: StagedArtifactPayload,
     fileAdmission?: FileStorageAdmission,
     originalReceipt?: IdempotentCommandReceipt,
-    beforeCommit?: () => void
+    beforeCommit?: () => void,
+    preparedPublication?: {
+      readonly reservation: ReturnType<FileStorageAdmission['reserve']>;
+      readonly onAdopt: () => void;
+    }
   ): Promise<ReadArtifactVersionResponse>;
   public async commitArtifactVersion(
     input:
@@ -8669,7 +8686,11 @@ export class FsStore {
     payload?: StagedArtifactPayload,
     fileAdmission?: FileStorageAdmission,
     originalReceipt?: IdempotentCommandReceipt,
-    beforeCommit?: () => void
+    beforeCommit?: () => void,
+    preparedPublication?: {
+      readonly reservation: ReturnType<FileStorageAdmission['reserve']>;
+      readonly onAdopt: () => void;
+    }
   ): Promise<ReadArtifactVersionResponse | undefined> {
     if ('replay' in input) {
       const request = input.replay;
@@ -8832,12 +8853,14 @@ export class FsStore {
           turnId,
           referenceId: itemId,
         };
+        preparedPublication?.onAdopt();
         const committed = await publishWorkspaceArtifactVersion({
           workspaceRoot: this.workspaceRootPath(input.workspaceId),
           record,
           commit,
           ...(payload && { payloadPath: payload.path }),
           ...(fileAdmission && { fileAdmission }),
+          ...(preparedPublication && { preparedReservation: preparedPublication.reservation }),
           ...(beforeCommit && { beforeCommit }),
           readAccepted,
           accept: async () => {
