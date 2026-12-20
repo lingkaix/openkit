@@ -879,7 +879,14 @@ Exact retained candidate.\r\n`;
     f.workspaceDb.sqlite.exec(
       "CREATE TRIGGER reject_admission BEFORE INSERT ON audit_events WHEN NEW.action = 'knowledge.notebook.admit' BEGIN SELECT RAISE(ABORT, 'test fault'); END"
     );
-    await expect(f.publish()).rejects.toThrow();
+    await expect(f.publish()).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'constraint',
+      commit: 'not-committed',
+      classified: {
+        stages: [{ stage: 'workspace-sql', disposition: 'proved-not-committed' }],
+      },
+    });
     expect(currentFixtureRevision(f)).toBe(f.initial);
     f.workspaceDb.sqlite.exec('DROP TRIGGER reject_admission');
     expect((await f.publish()).outcome).toBe('published');
@@ -912,7 +919,14 @@ Exact retained candidate.\r\n`;
           ? "CREATE TRIGGER reject_completion BEFORE INSERT ON idempotency_requests BEGIN SELECT RAISE(ABORT, 'test receipt fault'); END"
           : "CREATE TRIGGER reject_completion BEFORE INSERT ON audit_events WHEN NEW.action = 'knowledge.notebook.update' BEGIN SELECT RAISE(ABORT, 'test completion fault'); END"
       );
-      await expect(f.publish()).rejects.toThrow();
+      await expect(f.publish()).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'constraint',
+        commit: 'not-committed',
+        classified: {
+          stages: [{ stage: 'workspace-sql', disposition: 'proved-not-committed' }],
+        },
+      });
       expect(currentFixtureRevision(f)).toBe(f.initial);
       expect(
         f.workspaceDb.sqlite.prepare('SELECT count(*) AS count FROM audit_events').get()
