@@ -1,7 +1,7 @@
 import { allocateEntityId } from '@openkit/protocol';
+import { InjectionVisibilitySchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import {
-  InjectionVisibilitySchema,
   ListWorkspaceVaultGrantsResponseSchema,
   ListWorkspaceVaultInjectionPlansResponseSchema,
   ListWorkspaceVaultInjectionReceiptsResponseSchema,

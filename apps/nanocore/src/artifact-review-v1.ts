@@ -1,4 +1,3 @@
-import { JudgementRecordReaderSchema } from '@openkit/app-api-schemas';
 import {
   ArtifactIdSchema,
   ArtifactReviewIdSchema,
@@ -9,6 +8,7 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { JudgementRecordReaderSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Frozen v1 digest, actor and decision meanings; wire schema changes do not select retained history. */

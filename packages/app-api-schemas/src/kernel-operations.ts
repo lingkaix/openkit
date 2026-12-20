@@ -1,10 +1,7 @@
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { GetLightAppResponseSchema, LightAppRecordSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import {
-  CreateLightAppRecordRequestSchema,
-  GetLightAppResponseSchema,
-  LightAppRecordSchema,
-} from './light-apps.js';
+import { CreateLightAppRecordRequestSchema } from './light-apps.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 const credentials = [

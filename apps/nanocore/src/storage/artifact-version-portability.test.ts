@@ -2,12 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  CandidateSetRecordSchema,
-  type JsonOperationId,
-  WorkspaceExportResponseSchema,
-} from '@openkit/app-api-schemas';
+import { type JsonOperationId, WorkspaceExportResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import { CandidateSetRecordSchema } from '@openkit/protocol/retained';
 import { expect, it, onTestFinished } from 'vitest';
 import { createArtifactReview } from '../artifact-reviews.js';
 import { FsStore } from '../lib/store.js';

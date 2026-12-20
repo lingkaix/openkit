@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import type {
   KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS,
   OperationId,
-  PreviewKnowledgeSchemaRequest,
 } from '@openkit/app-api-schemas';
 import {
   KNOWLEDGE_OPERATION_DEFINITIONS,
@@ -13,7 +12,6 @@ import {
   KnowledgeManagerHealthCheckResponseSchema,
   KnowledgeManagerPrepareContextResponseSchema,
   KnowledgeManagerSuggestRepairResponseSchema,
-  KnowledgeRetrievalResponseSchema,
   ListKnowledgeNotebookResponseSchema,
   ListKnowledgeSourcesResponseSchema,
   ReadKnowledgeSourceResponseSchema,
@@ -29,6 +27,10 @@ import {
   parseReferenceUri,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  KnowledgeRetrievalResponseSchema,
+  type PreviewKnowledgeSchemaRequest,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from './api-errors.js';
 import { listWorkspaceAuditEvents, prepareAuditEvent } from './audit-events.js';

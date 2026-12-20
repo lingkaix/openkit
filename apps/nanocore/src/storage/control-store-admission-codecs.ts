@@ -1,10 +1,4 @@
 import {
-  CreateAutomationRequestSchema,
-  MaterializedWorkspaceRootSchema,
-  OpenKitAccessTokenScopeSchema,
-  UpdateAutomationRequestSchema,
-} from '@openkit/app-api-schemas';
-import {
   ActorRefSchema,
   ApprovalRequestIdSchema,
   ArtifactIdSchema,
@@ -22,6 +16,12 @@ import {
   WorkerStorageTargetIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  CreateAutomationRequestSchema,
+  MaterializedWorkspaceRootSchema,
+  OpenKitAccessTokenScopeSchema,
+  UpdateAutomationRequestSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   StoredGoalCardV1Schema,

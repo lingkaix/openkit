@@ -11,12 +11,12 @@ import {
   KnowledgeManagerHealthCheckResponseSchema,
   KnowledgeManagerPrepareContextResponseSchema,
   KnowledgeManagerSuggestRepairResponseSchema,
-  KnowledgeRetrievalResponseSchema,
   ListKnowledgeSourcesResponseSchema,
   ReadKnowledgeSourceResponseSchema,
   RegisterKnowledgeSourceResponseSchema,
 } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
+import { KnowledgeRetrievalResponseSchema } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { createInMemoryRuntimeConfigSnapshot } from './config/runtime-config.js';

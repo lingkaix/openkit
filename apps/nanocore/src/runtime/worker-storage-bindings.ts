@@ -1,6 +1,6 @@
 import { lstat } from 'node:fs/promises';
-import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreWriteReadQueryMap } from '../storage/core-write-reads.js';

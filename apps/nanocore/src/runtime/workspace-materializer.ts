@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   type StagedWorkspaceReview,
   StagedWorkspaceReviewSchema,
@@ -10,8 +11,7 @@ import {
   type WorkspaceSynchronizationBackendKind,
   type WorkspaceSyncReviewPatchPayload,
   workspaceSyncReviewPatchBytes,
-} from '@openkit/app-api-schemas';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+} from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 
 /** Options for building workspace input snapshots from one package. */

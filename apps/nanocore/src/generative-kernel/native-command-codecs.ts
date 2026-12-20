@@ -1,4 +1,10 @@
 import {
+  ActorRefSchema,
+  RequestIdSchema,
+  TimestampSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import {
   CreateLightAppResponseSchema,
   LightAppAdmittedSchemaSchema,
   LightAppBatchRequestSchema,
@@ -8,13 +14,7 @@ import {
   LightAppRecordSchema,
   LightAppSchemaInputSchema,
   UpdateLightAppRecordRequestSchema,
-} from '@openkit/app-api-schemas';
-import {
-  ActorRefSchema,
-  RequestIdSchema,
-  TimestampSchema,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Existing App command identities; the worker owns their business, Audit and original receipt tuple. */

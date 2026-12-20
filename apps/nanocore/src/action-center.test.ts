@@ -6,9 +6,9 @@ import {
   HumanAttentionActionKindSchema,
   HumanAttentionKindSchema,
   ListHumanAttentionResponseSchema,
-  type WorkspaceSyncReviewItem,
 } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
+import type { WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { readHumanAttention } from './action-center.js';

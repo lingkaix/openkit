@@ -1,8 +1,8 @@
+import { SandboxIncarnationIdSchema } from '@openkit/protocol';
 import {
   BackendWorkspaceHandleSchema,
   RuntimeEvidenceRecordSchema,
-} from '@openkit/app-api-schemas';
-import { SandboxIncarnationIdSchema } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { ProjectWorkerBackendCleanupInput } from './worker-backend-cleanup-projection.js';
 

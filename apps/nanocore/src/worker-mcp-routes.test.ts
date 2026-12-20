@@ -1,4 +1,8 @@
 import { createRequire } from 'node:module';
+import {
+  GENERATIVE_UI_NATIVE_CATALOG_ID,
+  GENERATIVE_UI_PROTOCOL_VERSION,
+} from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
 import { createGoalTaskPolicyService } from './policy/goal-task-policy.js';
@@ -48,8 +52,6 @@ import { format } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import {
-  GENERATIVE_UI_NATIVE_CATALOG_ID,
-  GENERATIVE_UI_PROTOCOL_VERSION,
   KnowledgeAskResponseSchema,
   operationToolName,
   StartTaskModeResponseSchema,

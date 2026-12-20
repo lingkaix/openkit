@@ -1720,13 +1720,13 @@ describe('Goal definition projections', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         requestId: randomUUID(),
         intent: 'Review design',
-      })) as import('@openkit/app-api-schemas').GoalView;
+      })) as import('@openkit/protocol/retained').GoalView;
       const goal = created.goal!;
       const scope = { workspaceId: goal.workspaceId, threadId: goal.threadId, goalId: goal.goalId };
       for (const project of Object.values(projections))
         expect(
-          ((await project('goal.read', scope)) as import('@openkit/app-api-schemas').GoalView).goal!
-            .goalId
+          ((await project('goal.read', scope)) as import('@openkit/protocol/retained').GoalView)
+            .goal!.goalId
         ).toBe(goal.goalId);
       const db = openWorkspaceDb(f.command.dataRoot, goal.workspaceId);
       applyScopedMigrations(db);
@@ -1821,7 +1821,7 @@ describe('Goal definition projections', () => {
               requestId: randomUUID(),
               description: 'Verify API',
               priority: 0,
-            })) as import('@openkit/app-api-schemas').GoalView
+            })) as import('@openkit/protocol/retained').GoalView
           ).cards
         ).toHaveLength(1);
         release.resolve();
@@ -1980,7 +1980,7 @@ it('discloses and grants a Coordinator proposal to the current administrator wit
     const disclosed = (await admin.client(
       'goal.read',
       scope
-    )) as import('@openkit/app-api-schemas').GoalView;
+    )) as import('@openkit/protocol/retained').GoalView;
     expect(disclosed.requests[0]).toMatchObject({
       requestId: request.requestId,
       exactIntent: request.exactIntent,
@@ -1990,7 +1990,7 @@ it('discloses and grants a Coordinator proposal to the current administrator wit
       requestId: randomUUID(),
       pendingRequestId: request.requestId,
       decision: 'granted',
-    })) as import('@openkit/app-api-schemas').GoalView;
+    })) as import('@openkit/protocol/retained').GoalView;
     expect(resolved.requests[0]).toMatchObject({
       decidingActorId: administrator.id,
       claim: 'unclaimed',

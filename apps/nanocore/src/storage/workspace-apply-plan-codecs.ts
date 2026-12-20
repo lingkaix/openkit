@@ -1,4 +1,4 @@
-import { type WorkspaceApplyPlan, WorkspaceApplyPlanSchema } from '@openkit/app-api-schemas';
+import { type WorkspaceApplyPlan, WorkspaceApplyPlanSchema } from '@openkit/protocol/retained';
 
 /** Closed current Plan input; retained readers keep the original v1 owner separately. */
 export const ControlWorkspaceApplyPlanSchema = WorkspaceApplyPlanSchema;

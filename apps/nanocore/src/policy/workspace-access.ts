@@ -1,5 +1,3 @@
-import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
-import { OPERATION_DEFINITIONS, type OperationTarget } from '@openkit/app-api-schemas';
 import {
   PRODUCT_OPERATION_ACCESS_RIGHTS,
   type ProductOperation,
@@ -26,12 +24,24 @@ import {
   UserIdSchema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import { OPERATION_METADATA, type OperationTarget } from '@openkit/protocol/operations';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
 import { credentialPresets } from '../auth/operation-access.js';
 import type { GoalDomainStatement } from './goal-domains.js';
-import { policyScopeContains } from './statements.js';
+
+/** Exact finite selectors make disclosure containment decidable without a wildcard language. */
+export function policyScopeContains(
+  scope: PolicyBindingV1['scope'],
+  disclosure: PolicyBindingV1['inputDisclosure']
+): boolean {
+  return (['subjects', 'actions', 'resources'] as const).every((key) => {
+    const admitted = new Set(scope[key].map((value) => policyDigest(value)));
+    return disclosure[key].every((value) => admitted.has(policyDigest(value)));
+  });
+}
 
 /** Trusted native input after current Goal-domain read and exact scheduler admission readback. */
 export interface GoalTaskAccessInput {
@@ -854,9 +864,10 @@ export function compilePolicyGraph(
       binding.token.tokenId.length > 0 &&
       binding.principalOwnerUserId.length > 0 &&
       binding.principalOwnerUserId === binding.token.ownerUserId;
-    const definition = Object.hasOwn(OPERATION_DEFINITIONS, input.operation)
-      ? OPERATION_DEFINITIONS[input.operation as keyof typeof OPERATION_DEFINITIONS]
+    const candidate = Object.hasOwn(OPERATION_METADATA, input.operation)
+      ? OPERATION_METADATA[input.operation as keyof typeof OPERATION_METADATA]
       : null;
+    const definition = candidate && candidate.binding !== 'native' ? candidate : null;
     const right = input.native
       ? Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, input.operation)
         ? PRODUCT_OPERATION_ACCESS_RIGHTS[input.operation as ProductOperation]

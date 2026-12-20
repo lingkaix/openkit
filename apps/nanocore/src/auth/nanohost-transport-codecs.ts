@@ -1,4 +1,4 @@
-import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from './identity.js';
 import type {

@@ -1,9 +1,7 @@
 import { existsSync } from 'node:fs';
-import type {
-  CreateLightAppResponse,
-  LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
-} from '@openkit/app-api-schemas';
+import type { LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { CatalogProducerSchema } from '@openkit/config-schema';
+import type { CreateLightAppResponse } from '@openkit/protocol/retained';
 import { prepareWorkspaceAuditEvent } from './audit-events.js';
 import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import { catalogFailure } from './catalog/catalog-operations.js';

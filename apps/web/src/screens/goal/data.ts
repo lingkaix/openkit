@@ -1,10 +1,7 @@
-import type {
-  GOAL_OPERATION_DEFINITIONS,
-  GoalView,
-  OperationInput,
-} from '@openkit/app-api-schemas';
+import type { GOAL_OPERATION_DEFINITIONS, OperationInput } from '@openkit/app-api-schemas';
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
+import type { GoalView } from '@openkit/protocol/retained';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';

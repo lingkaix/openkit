@@ -23,32 +23,6 @@ export const RuntimeConfigFileKindSchema = z.enum([
   'data-source',
 ]);
 
-/** Materialized workspace root projection captured for worker sessions. */
-export const MaterializedWorkspaceRootSchema = z.discriminatedUnion('sourceKind', [
-  z
-    .object({
-      id: z.string().min(1),
-      sourceKind: z.enum(['host-dir', 'materialized-dir']),
-      sourcePath: z.string().min(1),
-      sourceCommit: z
-        .string()
-        .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
-        .optional(),
-      workerPath: z.string().min(1),
-      access: z.enum(['read-only', 'read-write']),
-    })
-    .strict(),
-  z
-    .object({
-      id: z.string().min(1),
-      sourceKind: z.literal('remote-git'),
-      sourceCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-      workerPath: z.string().min(1),
-      access: z.enum(['read-only', 'read-write']),
-    })
-    .strict(),
-]);
-
 /** Runtime config change category assigned by NanoCore diffing. */
 export const RuntimeConfigChangeCategorySchema = z.enum([
   'hot-swappable',
@@ -234,8 +208,6 @@ export const RuntimeConfigSchemaCatalogResponseSchema = z.object({
 export type RuntimeConfigReloadMode = z.infer<typeof RuntimeConfigReloadModeSchema>;
 /** Runtime config file kind exposed to the admin UI. */
 export type RuntimeConfigFileKind = z.infer<typeof RuntimeConfigFileKindSchema>;
-/** Materialized workspace root projection captured for worker sessions. */
-export type MaterializedWorkspaceRoot = z.infer<typeof MaterializedWorkspaceRootSchema>;
 /** Runtime config change summary. */
 export type RuntimeConfigChange = z.infer<typeof RuntimeConfigChangeSchema>;
 /** Runtime config file diagnostic. */

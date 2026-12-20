@@ -1,11 +1,11 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
-import { z } from 'zod';
 import {
+  CorrectMaterialRangeRequestSchema,
   EvaluationExtensionsSchema,
   EvaluationNoteSchema,
   JudgementRecordSchema,
-  MaterialJudgementTargetSchema,
-} from './evaluation.js';
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
 const [accept, reject, , , rate] = JudgementRecordSchema.options;
@@ -34,18 +34,6 @@ export const RecordEvaluationJudgementRequestSchema = z
     workspaceId: WorkspaceIdSchema,
     requestId: z.string().min(1),
     judgement: assessment,
-  })
-  .strict();
-
-/** One exact-range correction requests an existing Material revision effect or explicit rejection. */
-export const CorrectMaterialRangeRequestSchema = z
-  .object({
-    workspaceId: WorkspaceIdSchema,
-    requestId: z.string().min(1),
-    target: MaterialJudgementTargetSchema,
-    replacementText: z.string(),
-    decision: z.enum(['apply', 'reject']),
-    ...optionalDescriptions,
   })
   .strict();
 
@@ -97,8 +85,6 @@ export const EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS = {
 export type RecordEvaluationJudgementRequest = z.infer<
   typeof RecordEvaluationJudgementRequestSchema
 >;
-/** Exact source and replacement selected by a human. */
-export type CorrectMaterialRangeRequest = z.infer<typeof CorrectMaterialRangeRequestSchema>;
 /** Immutable assessment returned from its target owner. */
 export type RecordEvaluationJudgementResponse = z.infer<
   typeof RecordEvaluationJudgementResponseSchema

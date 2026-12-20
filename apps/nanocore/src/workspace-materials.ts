@@ -1,40 +1,10 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type {
-  ArtifactReviewRangeFeedback,
-  BindThreadMaterialRequest,
-  BindThreadMaterialResponse,
-  CreateWorkspaceMaterialRequest,
-  CreateWorkspaceMaterialResponse,
-  ExcludeThreadMaterialRequest,
-  ExcludeThreadMaterialResponse,
-  RestoreThreadMaterialRequest,
-  RestoreThreadMaterialResponse,
-  SaveWorkspaceMaterialRevisionRequest,
-  SaveWorkspaceMaterialRevisionResponse,
   ThreadMaterialView,
-  UnbindThreadMaterialRequest,
-  UnbindThreadMaterialResponse,
   WorkspaceMaterialRevisionSummary,
   WorkspaceMaterialRevisionView,
   WorkspaceMaterialView,
-} from '@openkit/app-api-schemas';
-import {
-  BindThreadMaterialRequestSchema,
-  BindThreadMaterialResponseSchema,
-  CorrectMaterialRangeRequestSchema,
-  CreateWorkspaceMaterialRequestSchema,
-  CreateWorkspaceMaterialResponseSchema,
-  ExcludeThreadMaterialRequestSchema,
-  ExcludeThreadMaterialResponseSchema,
-  JudgementRecordReaderSchema,
-  JudgementRecordSchema,
-  RestoreThreadMaterialRequestSchema,
-  RestoreThreadMaterialResponseSchema,
-  SaveWorkspaceMaterialRevisionRequestSchema,
-  SaveWorkspaceMaterialRevisionResponseSchema,
-  UnbindThreadMaterialRequestSchema,
-  UnbindThreadMaterialResponseSchema,
 } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
@@ -46,6 +16,36 @@ import {
   ThreadIdSchema,
   UserActorRefSchema,
 } from '@openkit/protocol';
+import {
+  type ArtifactReviewRangeFeedback,
+  type BindThreadMaterialRequest,
+  BindThreadMaterialRequestSchema,
+  type BindThreadMaterialResponse,
+  BindThreadMaterialResponseSchema,
+  CorrectMaterialRangeRequestSchema,
+  type CreateWorkspaceMaterialRequest,
+  CreateWorkspaceMaterialRequestSchema,
+  type CreateWorkspaceMaterialResponse,
+  CreateWorkspaceMaterialResponseSchema,
+  type ExcludeThreadMaterialRequest,
+  ExcludeThreadMaterialRequestSchema,
+  type ExcludeThreadMaterialResponse,
+  ExcludeThreadMaterialResponseSchema,
+  JudgementRecordReaderSchema,
+  JudgementRecordSchema,
+  type RestoreThreadMaterialRequest,
+  RestoreThreadMaterialRequestSchema,
+  type RestoreThreadMaterialResponse,
+  RestoreThreadMaterialResponseSchema,
+  type SaveWorkspaceMaterialRevisionRequest,
+  SaveWorkspaceMaterialRevisionRequestSchema,
+  type SaveWorkspaceMaterialRevisionResponse,
+  SaveWorkspaceMaterialRevisionResponseSchema,
+  type UnbindThreadMaterialRequest,
+  UnbindThreadMaterialRequestSchema,
+  type UnbindThreadMaterialResponse,
+  UnbindThreadMaterialResponseSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 import {

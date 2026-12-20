@@ -9,13 +9,14 @@ import {
   statSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { LIGHT_APP_KERNEL_FORMAT_VERSION, type LightAppSnapshot } from '@openkit/app-api-schemas';
+import type { LightAppSnapshot } from '@openkit/app-api-schemas';
 import {
   compareCodeUnits,
   readRetainedV1,
   TimestampSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import {
   ensureCanonicalDirectoryAsync,
   publishDurableFile,

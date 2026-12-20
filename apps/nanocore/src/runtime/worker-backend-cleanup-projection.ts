@@ -1,5 +1,5 @@
-import type { BackendWorkspaceHandle, RuntimeEvidenceRecord } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import type { BackendWorkspaceHandle, RuntimeEvidenceRecord } from '@openkit/protocol/retained';
 import type { WorkspaceDb } from '../storage/db.js';
 import {
   type RecordWorkerBackendTeardownEvidenceInput,

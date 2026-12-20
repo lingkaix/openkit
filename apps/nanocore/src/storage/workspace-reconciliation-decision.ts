@@ -2,7 +2,7 @@ import type {
   WorkerOutputManifest,
   WorkspaceReconciliationRecord,
   WorkspaceRecoveryDecision,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error-core.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';

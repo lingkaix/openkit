@@ -1,5 +1,5 @@
-import type { EvaluationCandidate } from '@openkit/app-api-schemas';
 import { createRequestId } from '@openkit/core-client';
+import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useEffect, useRef, useState } from 'react';
 import { Link as AriaLink } from 'react-aria-components';
 import { Link, useNavigate } from 'react-router-dom';

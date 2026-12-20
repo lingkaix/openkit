@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
-import {
-  KnowledgeAskResponseSchema,
-  type KnowledgeRetrievalCandidate,
-  RetrieveKnowledgeRequestSchema,
-} from '@openkit/app-api-schemas';
+import { KnowledgeAskResponseSchema } from '@openkit/app-api-schemas';
 import {
   formatReferenceUri,
   type Item,
   parseReferenceScope,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
+import {
+  type KnowledgeRetrievalCandidate,
+  RetrieveKnowledgeRequestSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { createAssistantHistory } from '../internal-agents/assistant-history.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';

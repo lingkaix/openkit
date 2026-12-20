@@ -1,8 +1,6 @@
-import {
-  OpenKitAccessTokenScopeSchema,
-  WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema,
-} from '@openkit/app-api-schemas';
+import { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
 import { verifyObjectFactGate, workspaceIdForOwner } from '@openkit/protocol';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 
 export { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';

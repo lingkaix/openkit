@@ -1,7 +1,8 @@
 import type { ReactComponentImplementation } from '@a2ui/react/v0_9';
 import { A2uiSurface } from '@a2ui/react/v0_9';
 import { MessageProcessor } from '@a2ui/web_core/v0_9';
-import { GENERATIVE_UI_NATIVE_CATALOG_ID } from '@openkit/app-api-schemas';
+import { GENERATIVE_UI_NATIVE_CATALOG_ID } from '@openkit/protocol/retained';
+
 import { useMemo } from 'react';
 import { Specimen, SpecimenGroup } from '../primitives';
 import { nativeGenerativeCatalog } from './native-catalog';

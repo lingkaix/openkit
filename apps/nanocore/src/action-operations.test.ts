@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import * as policyKernel from '@openkit/policy-kernel';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createLightApp,

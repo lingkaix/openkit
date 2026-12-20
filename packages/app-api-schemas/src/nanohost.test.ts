@@ -1,6 +1,5 @@
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
-
-import { OpenKitAccessTokenScopeSchema } from './auth.js';
 import {
   EnrollNanoHostRequestSchema,
   EnrollNanoHostResponseSchema,

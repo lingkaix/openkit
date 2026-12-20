@@ -1,4 +1,4 @@
-import { GoalCompletionCandidateSchema, GoalViewSchema } from '@openkit/app-api-schemas';
+import { GoalCompletionCandidateSchema, GoalViewSchema } from '@openkit/protocol/retained';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';

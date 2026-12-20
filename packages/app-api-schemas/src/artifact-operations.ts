@@ -5,6 +5,11 @@ import {
   ThreadIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  SelectArtifactReviewCandidateRequestSchema,
+  SubmitArtifactReviewDecisionRequestSchema,
+  SubmitArtifactReviewDecisionResponseSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   ArtifactFolderSnapshotResponseSchema,
@@ -18,10 +23,7 @@ import {
   ListArtifactReviewsResponseSchema,
   ListArtifactVersionsResponseSchema,
   ReadArtifactVersionResponseSchema,
-  SelectArtifactReviewCandidateRequestSchema,
   SelectArtifactReviewCandidateResponseSchema,
-  SubmitArtifactReviewDecisionRequestSchema,
-  SubmitArtifactReviewDecisionResponseSchema,
 } from './material.js';
 import type { OperationDefinition } from './operation-contract.js';
 

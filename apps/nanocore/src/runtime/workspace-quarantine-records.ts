@@ -1,8 +1,8 @@
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   type WorkspaceQuarantineRecord,
   WorkspaceQuarantineRecordSchema,
-} from '@openkit/app-api-schemas';
-import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import type { WorkspaceDb } from '../storage/db.js';
 import { StoredWorkspaceQuarantineRecordV1Schema } from './workspace-sync-outcomes-v1.js';
 

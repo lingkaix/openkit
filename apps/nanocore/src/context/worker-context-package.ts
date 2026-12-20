@@ -3,11 +3,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:f
 import { dirname, join } from 'node:path';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  KnowledgeProposalPageIdSchema,
-  WorkspaceInputSnapshotSchema,
-  WorkspaceMaterializationRecordSchema,
-} from '@openkit/app-api-schemas';
+
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   type ActorRef,
@@ -30,6 +26,11 @@ import {
   WorkspaceIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import {
+  KnowledgeProposalPageIdSchema,
+  WorkspaceInputSnapshotSchema,
+  WorkspaceMaterializationRecordSchema,
+} from '@openkit/protocol/retained';
 import {
   assertContextPackageFileProof,
   createDirectoryExclusive,

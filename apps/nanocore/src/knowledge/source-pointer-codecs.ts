@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { KnowledgeSourceSchema } from '@openkit/app-api-schemas';
 import { KnowledgeContentReferenceSchema } from '@openkit/protocol';
+import { KnowledgeSourceSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { NotebookError } from './notebook-error.js';
 import { parseOkfDocument } from './okf.js';

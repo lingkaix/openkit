@@ -20,6 +20,10 @@ import {
   WorkspaceIdSchema,
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
+import {
+  THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES,
+  THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { type HumanAttentionRow, HumanAttentionRowSchema } from './action-center.js';
 import { ApprovalEffectPreviewSchema } from './pending-request.js';
@@ -153,12 +157,6 @@ export const RetryInterruptedWorkerCheckpointRequestSchema = z
   })
   .strict();
 
-/** Response payload returned after retrying one interrupted worker checkpoint. */
-export const RetryInterruptedWorkerCheckpointResponseSchema = z.object({
-  outcome: z.literal('released_for_retry'),
-  turnId: TurnIdSchema,
-});
-
 /** Response payload returned after retrying one denied scheduler admission. */
 export const RetrySchedulerAdmissionResponseSchema = z.object({
   retried: z.boolean(),
@@ -236,12 +234,6 @@ export const WorkspaceDashboardResponseSchema = z.object({
   recentCompletions: z.array(WorkspaceCompletionSchema).default([]),
   attentionNeeded: z.array(WorkspaceAttentionSchema).default([]),
 });
-
-/** Maximum outward runtime activity entries projected for one Turn. */
-export const THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES = 50;
-
-/** Maximum outward text characters per activity entry; retained bodies remain complete. */
-export const THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS = 1000;
 
 // Named output boundaries keep the operation registry declaration finite without changing either runtime reader.
 const DashboardAttentionRowSchema: z.ZodType<HumanAttentionRow> = HumanAttentionRowSchema;
@@ -407,10 +399,6 @@ export type ListInterruptedWorkerStatesResponse = z.infer<
 /** Request body for releasing one authoritatively interrupted worker attempt for later retry. */
 export type RetryInterruptedWorkerCheckpointRequest = z.infer<
   typeof RetryInterruptedWorkerCheckpointRequestSchema
->;
-/** Stable result returned after releasing one authoritatively interrupted worker attempt. */
-export type RetryInterruptedWorkerCheckpointResponse = z.infer<
-  typeof RetryInterruptedWorkerCheckpointResponseSchema
 >;
 
 /** Response payload returned after retrying one denied scheduler admission. */

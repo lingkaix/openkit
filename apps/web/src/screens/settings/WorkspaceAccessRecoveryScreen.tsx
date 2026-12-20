@@ -1,5 +1,5 @@
-import type { RecoverWorkspaceAccessRequest } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
+import type { RecoverWorkspaceAccessRequest } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';

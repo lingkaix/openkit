@@ -1,10 +1,10 @@
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import type {
   WorkspaceAccessRecoveryState,
   WorkspaceInvitation,
   WorkspaceMember,
   WorkspaceRegistryStatus,
-} from '@openkit/app-api-schemas';
-import type { PolicyDecision } from '@openkit/policy-kernel';
+} from '@openkit/protocol/retained';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import {
   invalidateWorkspaceMembershipSnapshot,

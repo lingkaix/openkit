@@ -1,7 +1,7 @@
 import type {
   WorkspaceInputSnapshot,
   WorkspaceMaterializationRecord,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { ControlWorkspaceBackendHandoffSchema } from '../storage/workspace-backend-handoff-codecs.js';

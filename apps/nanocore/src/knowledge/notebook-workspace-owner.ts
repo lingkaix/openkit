@@ -13,6 +13,7 @@ import {
   verifyKnowledgeProposalWorkHistory,
   verifyKnowledgeProposalWorkHistorySteps,
 } from '../knowledge-source-authority.js';
+import type { NativeProductReads } from '../lib/native-product-reads.js';
 import type { FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
@@ -41,7 +42,7 @@ import { assertSourcePointerEdit, readSourcePointers } from './source-pointers.j
 
 /** Current native owners needed at the final direct-human Workspace publication boundary. */
 interface WorkspacePublicationAuthority {
-  readonly store: FsStore;
+  readonly store: NativeProductReads;
   readonly coreDb: CoreDb;
   readonly workspaceDb: WorkspaceDb;
   readonly requestActor?: Actor;
@@ -92,15 +93,26 @@ export function assertWorkspaceNotebookWrite(
 
 /** Rechecks the original authorization and disclosure owners; native callers carry Main's current non-retained Review facts. */
 export function readWorkspaceNotebookPublicationFacts(
-  input: WorkspacePublicationAuthority &
-    (
+  input: Omit<WorkspacePublicationAuthority, 'store'> & { readonly store: FsStore } & (
       | {
           readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
         }
       | { readonly reviewRequiredPageIds: readonly string[] }
     )
 ): ReturnType<NotebookPublicationDependencies['revalidate']> {
-  const steps = readWorkspaceNotebookPublicationSteps(input, true);
+  const steps = readWorkspaceNotebookPublicationWithOwners(
+    input,
+    // biome-ignore lint/correctness/useYield: Synchronous host publication path returns without yielding.
+    function* (sourceReferences) {
+      return verifyKnowledgeProposalWorkHistory({
+        coreDb: input.coreDb,
+        workspaceDb: input.workspaceDb,
+        store: input.store,
+        workspaceId: input.request.workspaceId,
+        sourceReferences,
+      });
+    }
+  );
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;
@@ -120,8 +132,31 @@ export function* readWorkspaceNotebookPublicationSteps(
       readonly readNativeBackendHandoff?: Parameters<
         typeof verifyKnowledgeProposalWorkHistorySteps
       >[0]['readNativeBackendHandoff'];
-    },
-  synchronousLeafReads = false
+    }
+): Generator<void, ReturnType<NotebookPublicationDependencies['revalidate']>, void> {
+  return yield* readWorkspaceNotebookPublicationWithOwners(input, (sourceReferences) =>
+    verifyKnowledgeProposalWorkHistorySteps({
+      coreDb: input.coreDb,
+      workspaceDb: input.workspaceDb,
+      store: input.store,
+      workspaceId: input.request.workspaceId,
+      sourceReferences,
+      readNativeBackendHandoff: input.readNativeBackendHandoff,
+    })
+  );
+}
+
+function* readWorkspaceNotebookPublicationWithOwners(
+  input: WorkspacePublicationAuthority &
+    (
+      | {
+          readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
+        }
+      | { readonly reviewRequiredPageIds: readonly string[] }
+    ),
+  verifyWorkHistory: (
+    sourceReferences: readonly string[]
+  ) => Generator<void, ReturnType<typeof verifyKnowledgeProposalWorkHistory>, void>
 ): Generator<void, ReturnType<NotebookPublicationDependencies['revalidate']>, void> {
   const { workspaceId } = input.request;
   assertWorkspaceNotebookWrite(input);
@@ -205,19 +240,7 @@ export function* readWorkspaceNotebookPublicationSteps(
     if (references === null && !parsed.document.reserved)
       throw new NotebookError('invalid_request');
     const refs = references ?? [];
-    const workInput = {
-      coreDb: input.coreDb,
-      workspaceDb: input.workspaceDb,
-      store: input.store,
-      workspaceId,
-      sourceReferences: refs,
-    };
-    const work = synchronousLeafReads
-      ? verifyKnowledgeProposalWorkHistory(workInput)
-      : yield* verifyKnowledgeProposalWorkHistorySteps({
-          ...workInput,
-          readNativeBackendHandoff: input.readNativeBackendHandoff,
-        });
+    const work = yield* verifyWorkHistory(refs);
     const external = work.verifiedExternalReferences;
     const resolved = new Set(external);
     for (const reference of refs) {

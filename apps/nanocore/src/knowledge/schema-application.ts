@@ -3,13 +3,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
-import {
-  type ApplyKnowledgeSchemaRequest,
-  type ApplyKnowledgeSchemaResponse,
-  type PreviewKnowledgeSchemaResponse,
-  PreviewKnowledgeSchemaResponseSchema,
-} from '@openkit/app-api-schemas';
+import type { ApplyKnowledgeSchemaResponse } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   canonicalJsonText,
@@ -18,6 +12,12 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  type ApplyKnowledgeSchemaRequest,
+  type KnowledgeSchemaReviewReport,
+  KnowledgeSchemaReviewReportSchema,
+  type OpenKitAccessTokenScope,
+} from '@openkit/protocol/retained';
 import {
   ensureCanonicalDirectory,
   listCanonicalDirectoryNames,
@@ -30,7 +30,7 @@ import { readCurrentWorkspacePolicy } from '../auth/operation-authorizer.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import { workerContextPackageTraceIdentity } from '../context/worker-context-package.js';
-import { FsStore } from '../lib/store.js';
+import { createNativeProductReads } from '../lib/native-product-reads.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   admitKnowledgeRetrieval,
@@ -110,11 +110,12 @@ import {
 } from './notebook-workspace-owner.js';
 import { readWorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 import { previewWorkspaceSchemaSteps } from './schema-dependency-preview.js';
+import { readSourcePointers } from './source-pointers.js';
 
 /** Retains exact reviewed and applied snapshots independently of the original receipt's expiry. */
 export function schemaReportBytes(
-  reviewedReport: PreviewKnowledgeSchemaResponse,
-  actualReport: PreviewKnowledgeSchemaResponse
+  reviewedReport: KnowledgeSchemaReviewReport,
+  actualReport: KnowledgeSchemaReviewReport
 ): string {
   if (
     reviewedReport.workspaceId !== actualReport.workspaceId ||
@@ -127,8 +128,8 @@ export function schemaReportBytes(
 
 /** Reconstructs the original applied result from its exact report pair, never current projections. */
 export function schemaApplicationResult(
-  reviewedReport: PreviewKnowledgeSchemaResponse,
-  actualReport: PreviewKnowledgeSchemaResponse
+  reviewedReport: KnowledgeSchemaReviewReport,
+  actualReport: KnowledgeSchemaReviewReport
 ): ApplyKnowledgeSchemaResponse {
   const reportDigest = `sha256:${sha256Hex(schemaReportBytes(reviewedReport, actualReport))}`;
   return {
@@ -145,8 +146,8 @@ export function prepareSchemaApplicationHistory(input: {
   readonly workspaceRoot: string;
   readonly previousSchemaText: string;
   readonly candidateSchemaText: string;
-  readonly report: PreviewKnowledgeSchemaResponse;
-  readonly actualReport: PreviewKnowledgeSchemaResponse;
+  readonly report: KnowledgeSchemaReviewReport;
+  readonly actualReport: KnowledgeSchemaReviewReport;
 }): ApplyKnowledgeSchemaResponse {
   const result = schemaApplicationResult(input.report, input.actualReport);
   if (
@@ -206,8 +207,8 @@ export function readSchemaApplicationHistory(
         )
           throw new Error('Unsupported required schema report semantics.');
         return {
-          reviewedReport: PreviewKnowledgeSchemaResponseSchema.parse(record.reviewedReport),
-          actualReport: PreviewKnowledgeSchemaResponseSchema.parse(record.actualReport),
+          reviewedReport: KnowledgeSchemaReviewReportSchema.parse(record.reviewedReport),
+          actualReport: KnowledgeSchemaReviewReportSchema.parse(record.actualReport),
         };
       }
     );
@@ -549,17 +550,48 @@ function* nativeSchemaApplicationSteps(
         openNativeHandoff
       );
     yield;
-    const store = new FsStore({
+    const store = createNativeProductReads({
       dataRoot,
       nativeProductScope: {
         ...nativeProductScope(dataRoot, { kind: 'workspace', workspaceId }),
         sqlite: workspaceDb.sqlite,
       },
       scopeRefusals: facts.scopeRefusals,
-    });
-    store.setWorkspaceResourcePolicyProjection((id) => {
-      if (id !== workspaceId) throw new NotebookError('recovery_required');
-      return readCurrentWorkspacePolicy({ coreDb, workspaceId, policy: facts.effectivePolicy });
+      readWorkspaceResourceAccess: (id) => {
+        if (id !== workspaceId) throw new NotebookError('recovery_required');
+        return readCurrentWorkspacePolicy({ coreDb, workspaceId, policy: facts.effectivePolicy });
+      },
+      readWorkspaceKnowledgeSources: ({
+        dataRoot: targetDataRoot,
+        workspaceId: targetWorkspaceId,
+        workspaceRoot: targetWorkspaceRoot,
+        sqlite: targetSqlite,
+      }) => {
+        const targetKnowledgeBaseId = readDefaultKnowledgeBaseId({
+          dataRoot: targetDataRoot,
+          scope: { kind: 'workspace', workspaceId: targetWorkspaceId },
+        });
+        const targetSelection = readWorkspaceNotebookSelection({
+          workspaceDb: {
+            scope: 'workspace',
+            workspaceId: targetWorkspaceId,
+            sqlite: targetSqlite,
+          },
+          workspaceRoot: targetWorkspaceRoot,
+          knowledgeBaseId: targetKnowledgeBaseId,
+        });
+        return [
+          ...readSourcePointers(
+            {
+              dataRoot: targetDataRoot,
+              ownerScope: { kind: 'workspace', workspaceId: targetWorkspaceId },
+            },
+            undefined,
+            targetSelection
+          ).values(),
+        ].map(({ source }) => ({ ...source, workspaceId: targetWorkspaceId }));
+      },
+      createRecoveryRequiredError: () => new NotebookError('recovery_required'),
     });
     const knowledgeBaseId = readDefaultKnowledgeBaseId({
       dataRoot,
@@ -661,7 +693,7 @@ function* nativeSchemaApplicationSteps(
         close,
       };
     }
-    const fullyValid = (report: PreviewKnowledgeSchemaResponse) =>
+    const fullyValid = (report: KnowledgeSchemaReviewReport) =>
       report.inventoryComplete &&
       !report.schemaDiagnostics.length &&
       report.records.every((row) => row.status === 'valid' && !row.diagnostics.length) &&

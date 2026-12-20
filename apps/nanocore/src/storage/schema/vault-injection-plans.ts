@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable injection visibility classes derived from the shared schema. */
-export type InjectionVisibility = import('@openkit/app-api-schemas').InjectionVisibility;
+export type InjectionVisibility = import('@openkit/protocol/retained').InjectionVisibility;
 
 /** Durable injection plan lifecycle statuses. */
 export type VaultInjectionPlanStatus = 'active' | 'revoked' | 'expired';

@@ -8,7 +8,7 @@ import {
   type LightAppBatchResponse,
   LightAppDefinitionSourceSchema,
   type LightAppRecord,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import type { AppDb } from '../storage/app-db.js';
 import { isSqliteBusy } from '../storage/app-db.js';
 import { KernelCommandError } from './errors.js';

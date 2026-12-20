@@ -1,4 +1,7 @@
-import type { LightAppAdmittedCollection, LightAppAdmittedSchema } from '@openkit/app-api-schemas';
+import type {
+  LightAppAdmittedCollection,
+  LightAppAdmittedSchema,
+} from '@openkit/protocol/retained';
 
 /**
  * Quotes one SQLite identifier generated from a stable UUID.

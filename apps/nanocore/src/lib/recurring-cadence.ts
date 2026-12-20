@@ -1,4 +1,4 @@
-import type { AutomationCadence, MonthlyUtcSchedule } from '@openkit/app-api-schemas';
+import type { AutomationCadence, MonthlyUtcSchedule } from '@openkit/protocol/retained';
 import { StoredAutomationCadenceV1Schema } from '../storage/recurring-retained-v1.js';
 
 /** Exact inclusive nominal coverage through one cutoff, with its immediate successor. */

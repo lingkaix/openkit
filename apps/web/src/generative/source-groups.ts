@@ -1,5 +1,5 @@
-import type { GenerativePresentation } from '@openkit/app-api-schemas';
 import type { WorkOwner } from '@openkit/protocol';
+import type { GenerativePresentation } from '@openkit/protocol/retained';
 import { useQueries } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useCoreClient } from '../app/core-client';

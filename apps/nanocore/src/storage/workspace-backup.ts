@@ -29,12 +29,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { createZstdCompress } from 'node:zlib';
 import {
-  LightAppAdmittedSchemaSchema,
   type WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS,
   type WorkspaceBlocker,
   WorkspaceBlockerSchema,
   type WorkspaceFreezeRefusal,
-  WorkspaceSnapshotReportSchema,
 } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
@@ -43,6 +41,10 @@ import {
   SEALED_TURN_TERMINALS,
   TurnSchema,
 } from '@openkit/protocol';
+import {
+  LightAppAdmittedSchemaSchema,
+  WorkspaceSnapshotReportSchema,
+} from '@openkit/protocol/retained';
 import {
   assertCanonicalRegularFile,
   copyFileForCut,

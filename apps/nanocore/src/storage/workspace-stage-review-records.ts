@@ -1,3 +1,4 @@
+import { type AuditEvent, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   StagedWorkspaceReviewSchema,
   type WorkerOutputManifest,
@@ -11,8 +12,7 @@ import {
   type WorkspaceMaterializationRecord,
   WorkspaceMaterializationRecordReaderSchema,
   type WorkspaceSyncReviewItem,
-} from '@openkit/app-api-schemas';
-import { type AuditEvent, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import type { WorkspaceDb } from './db.js';
 import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';

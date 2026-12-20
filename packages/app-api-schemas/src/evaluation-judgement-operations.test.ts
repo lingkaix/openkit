@@ -1,8 +1,6 @@
+import { CorrectMaterialRangeRequestSchema } from '@openkit/protocol/retained';
 import { expect, it } from 'vitest';
-import {
-  CorrectMaterialRangeRequestSchema,
-  RecordEvaluationJudgementRequestSchema,
-} from './evaluation-judgement-operations.js';
+import { RecordEvaluationJudgementRequestSchema } from './evaluation-judgement-operations.js';
 
 it('keeps caller assessment separate from trusted attribution and applied revision authority', () => {
   const input = {

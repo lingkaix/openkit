@@ -1,4 +1,4 @@
-import type { WorkspaceSyncReviewItem } from '@openkit/app-api-schemas';
+import type { WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
 import {
   recordWorkspaceInputSnapshots,
   recordWorkspaceMaterializationRecords,

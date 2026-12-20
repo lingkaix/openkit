@@ -2,12 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  CreateLightAppResponseSchema,
-  OPERATION_REGISTRY,
-  type OperationId,
-} from '@openkit/app-api-schemas';
+import { OPERATION_REGISTRY, type OperationId } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import { CreateLightAppResponseSchema } from '@openkit/protocol/retained';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { createBetterAuth } from './auth/better-auth.js';

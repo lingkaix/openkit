@@ -1,10 +1,4 @@
 import {
-  type CreateAutomationRequest,
-  CreateAutomationRequestSchema,
-  type UpdateAutomationRequest,
-  UpdateAutomationRequestSchema,
-} from '@openkit/app-api-schemas';
-import {
   type ActorRef,
   type AuditEvent,
   allocateEntityId,
@@ -13,6 +7,12 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  type CreateAutomationRequest,
+  CreateAutomationRequestSchema,
+  type UpdateAutomationRequest,
+  UpdateAutomationRequestSchema,
+} from '@openkit/protocol/retained';
 import { sql } from 'drizzle-orm';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import {

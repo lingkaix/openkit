@@ -4,8 +4,6 @@ import {
   type KnowledgeManagerHealthCheckRequest,
   type KnowledgeManagerPrepareContextRequest,
   type KnowledgeManagerSuggestRepairRequest,
-  type RegisterKnowledgeSourceRequest,
-  type RetrieveKnowledgeRequest,
   type ReverseKnowledgeProposalRequest,
   type SubmitKnowledgeProposalDecisionRequest,
   type VaultAdminBootstrapCodexAuthJsonRequest,
@@ -14,6 +12,10 @@ import {
   WorkspaceSharingErrorSchema,
 } from '@openkit/app-api-schemas';
 import { PROTOCOL_VERSION } from '@openkit/protocol';
+import type {
+  RegisterKnowledgeSourceRequest,
+  RetrieveKnowledgeRequest,
+} from '@openkit/protocol/retained';
 import { ApiCallError } from './errors.js';
 import type { ClientRequestOptions, ClientTransport } from './transport.js';
 

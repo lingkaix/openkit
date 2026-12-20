@@ -1,5 +1,9 @@
 import { AuditEventIdSchema, ItemDeltaEventSchema, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import {
+  type KnowledgeProposalReview,
+  KnowledgeProposalReviewSchema,
+} from '@openkit/protocol/retained';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
   contextInfluenceWasCleared,
@@ -119,14 +123,12 @@ import type {
   KnowledgeManagerDraftProposalRequest,
   KnowledgeManagerDraftProposalResponse,
   KnowledgeProposalApplication,
-  KnowledgeProposalReview,
   ReadArtifactVersionResponse,
   SubmitKnowledgeProposalDecisionRequest,
   SubmitKnowledgeProposalDecisionResponse,
 } from '@openkit/app-api-schemas';
 import {
   KnowledgeManagerDraftProposalRequestSchema,
-  KnowledgeProposalReviewSchema,
   SubmitKnowledgeProposalDecisionRequestSchema,
   SubmitKnowledgeProposalDecisionResponseSchema,
 } from '@openkit/app-api-schemas';
@@ -303,7 +305,7 @@ import {
   openControlStoreProductReadHandle,
   readActiveTurnId,
   readArtifactVersionCommit,
-  readProductSelector,
+  type readProductSelector,
   workspaceHistoryWrites,
 } from '../storage/control-store-product-records.js';
 import {
@@ -341,7 +343,6 @@ import {
   userDbPath,
   workspaceDbPath,
   workspaceGenerationPath,
-  workspaceProductStatus,
 } from '../storage/fs-layout.js';
 import {
   pendingPlanStagePath,
@@ -379,7 +380,6 @@ import { storageRequestId } from '../storage/storage-owner.js';
 import type { UserScope } from '../storage/user-memory-records.js';
 import {
   assertCanonicalDirectory,
-  assertCanonicalRegularFile,
   assertImmutableItemAttribution,
   assertSafeWorkspacePathSegment,
   assertTurnEventPayloadLineage,
@@ -405,14 +405,11 @@ import {
   readNativeItemLineage,
   readNativeProduct,
   readNativeProductEntries,
-  readNativeProductPages,
   readNativeThreadItem,
   readNativeThreadNavigationFacts,
-  readNativeThreadTurnPages,
   readNativeTurnEvents,
   readNativeTurnEventWindow,
   readNativeTurnHistory,
-  readNativeTurnHistorySteps,
   readNativeTurnItemCounts,
   type readNativeTurnWriteHead,
   readWorkspaceArtifacts,
@@ -437,8 +434,18 @@ import {
 } from '../storage/workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { publishNativeTerminalTurn } from '../storage/workspace-terminal-publication.js';
-import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
+import {
+  findNativeProductOwnerSteps,
+  getNativeTurnByIdSteps,
+  getNativeTurnSteps,
+  listNativeThreadsSteps,
+  listNativeThreadTurnsSteps,
+  listNativeWorkspacesSteps,
+  readNativeThreadRecord,
+  readNativeWorkspaceMetadata,
+  validateBorrowedNativeProductScope,
+} from './native-product-reads.js';
 
 type WorkspaceRecord = import('zod').infer<typeof WorkspaceRecordSchema>;
 type ProtocolWorkspaceResources = import('zod').infer<typeof WorkspaceResourcesSchema>;
@@ -1074,22 +1081,11 @@ export class FsStore {
     this.serverWorkProducts = options.serverWorkProducts;
     this.serverWork = options.serverWork;
     if (options.nativeProductScope) {
-      const scope = options.nativeProductScope;
-      if (
-        !this.dataRoot ||
-        scope.owner.kind !== 'workspace' ||
-        !scope.sqlite ||
-        resolve(scope.path) !== resolve(workspaceDbPath(this.dataRoot, scope.owner.workspaceId)) ||
-        !isDeepStrictEqual(
-          scope.contentMount,
-          nativeProductScope(this.dataRoot, scope.owner).contentMount
-        )
-      )
-        throw new NotebookError('recovery_required');
-      // The physical owner admitted the scope and retains its connection and transaction.
-      const reader = openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
-      reader.close();
-      this.borrowedProductScope = scope;
+      this.borrowedProductScope = validateBorrowedNativeProductScope(
+        this.dataRoot,
+        options.nativeProductScope,
+        () => new NotebookError('recovery_required')
+      );
       return;
     }
     if (this.dataRoot) {
@@ -2353,20 +2349,16 @@ export class FsStore {
 
   /** Shares the original owner read in released page/proof contributions for one admitted call. */
   public *listWorkspacesSteps(): Generator<void, WorkspaceRecord[], void> {
-    const ids = this.dataRoot
-      ? listDirectoryNames(join(this.dataRoot, 'workspaces')).filter((id) => id !== '.staging')
-      : [...this.workspaces.keys()];
-    const admittedIds: string[] = [];
-    for (const id of ids) {
-      if (
-        !this.dataRoot ||
-        isScopeAdmitted(this.dataRoot, 'workspace', id, this.suppliedScopeRefusals)
-      )
-        admittedIds.push(id);
-      yield;
+    if (this.dataRoot) {
+      return yield* listNativeWorkspacesSteps(
+        { dataRoot: this.dataRoot, suppliedScopeRefusals: this.suppliedScopeRefusals },
+        (id) => this.getWorkspace(id)
+      );
     }
+    const ids = [...this.workspaces.keys()];
+    for (const _id of ids) yield;
     const records: WorkspaceRecord[] = [];
-    for (const id of admittedIds) {
+    for (const id of ids) {
       records.push(this.getWorkspace(id));
       yield;
     }
@@ -2907,41 +2899,18 @@ export class FsStore {
     const counts = projection && 'threadCount' in projection ? projection : undefined;
     this.assertWorkspacePublicationAcknowledged(workspaceId);
     if (this.dataRoot) {
-      const root = this.workspaceRootPath(workspaceId);
-      if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) {
-        // An unpublished target has no Workspace authority; known identity still requires recovery.
-        const core = openCoreReadDb(this.dataRoot);
-        try {
-          if (
-            this.workspaces.has(workspaceId) ||
-            getWorkspaceRegistryLifecycleFact(core, workspaceId)
-          ) {
-            refuseScope(this.dataRoot, { scope: 'workspace', id: workspaceId, check: 'database' });
-            this.assertWorkspacePublicationAcknowledged(workspaceId);
-          }
-        } finally {
-          core.sqlite.close();
-        }
-        throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
-      }
+      const metadata = readNativeWorkspaceMetadata(
+        {
+          dataRoot: this.dataRoot,
+          borrowedProductScope: this.borrowedProductScope,
+          suppliedScopeRefusals: this.suppliedScopeRefusals,
+          assertWorkspaceAdmitted: (id) => this.assertWorkspacePublicationAcknowledged(id),
+          resolveWorkspaceScope: (id) => this.nativeScope({ kind: 'workspace', workspaceId: id }),
+          hasKnownWorkspace: (id) => this.workspaces.has(id),
+        },
+        workspaceId
+      );
       const scope = this.nativeScope({ kind: 'workspace', workspaceId });
-      const native = readNativeProduct(
-        scope,
-        'workspace',
-        workspaceId,
-        scope.sqlite
-          ? undefined
-          : getWorkspaceProductReadHandle(scope.path, { kind: 'workspace', workspaceId })
-      );
-      if (!native) throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
-      const system = WorkspaceSystemRecordSchema.parse(native.record);
-      const config = WorkspaceConfigSchema.parse(
-        parseJsonc(
-          readCanonicalTextFile(
-            join(this.workspaceRootPath(workspaceId), 'config', 'workspace.jsonc')
-          )
-        )
-      );
       // Counts are a disposable projection. Metadata-only authority reads must not decode unrelated Notebook bodies.
       // Each access still reads current committed products and validates the exact current Knowledge pages.
       const readCounts = () => {
@@ -2960,11 +2929,6 @@ export class FsStore {
               this.workspaceKnowledgeSelection(workspaceId)
             ).length,
         };
-      };
-      const metadata = {
-        ...system,
-        status: workspaceProductStatus(root, workspaceId),
-        name: config.workspace.name,
       };
       if (counts) return { ...metadata, counts };
       return {
@@ -4759,84 +4723,18 @@ export class FsStore {
     void
   > {
     if (!this.dataRoot) return undefined;
-    const owners = listDirectoryNames(join(this.dataRoot, 'workspaces'))
-      // Match startup readers: refused scopes cannot participate in another owner's discovery.
-      .filter(
-        (id) =>
-          id !== '.staging' &&
-          id !== excludedWorkspaceId &&
-          // The creating Workspace answers for itself through its own scoped read.
-          id !== creatingWorkspaceId &&
-          isScopeAdmitted(this.dataRoot!, 'workspace', id, this.suppliedScopeRefusals)
-      )
-      .map((workspaceId) => ({ kind: 'workspace' as const, workspaceId }));
-    let result:
-      | { owner: ControlProductOwner; threadId: string | null; turnId?: string }
-      | undefined = server && { owner: { kind: 'server' }, ...server };
-    for (const owner of owners) {
-      const root = join(this.dataRoot, 'workspaces', owner.workspaceId);
-      const path = workspaceDbPath(this.dataRoot, owner.workspaceId);
-      let reader: ReturnType<typeof getWorkspaceProductReadHandle>;
-      try {
-        assertCanonicalDirectory(root);
-        assertCanonicalDirectory(dirname(path));
-        assertCanonicalRegularFile(path);
-        reader = getWorkspaceProductReadHandle(
-          path,
-          owner,
-          this.borrowedProductScope && isDeepStrictEqual(owner, this.borrowedProductScope.owner)
-            ? this.borrowedProductScope.sqlite
-            : undefined
-        );
-        if (!reader.get('workspace', owner.workspaceId))
-          throw new Error('The native Workspace identity is unavailable.');
-      } catch {
-        closeWorkspaceProductReadHandles(path);
-        refuseScope(this.dataRoot, {
-          scope: 'workspace',
-          id: owner.workspaceId,
-          check: 'database',
-        });
-        yield;
-        continue;
-      }
-      try {
-        let selector: ReturnType<typeof readProductSelector>;
-        try {
-          selector = readProductSelector(reader.sqlite, kind, id);
-        } catch (error) {
-          if (!creatingWorkspaceId) throw error;
-          closeWorkspaceProductReadHandles(path);
-          refuseScope(this.dataRoot, {
-            scope: 'workspace',
-            id: owner.workspaceId,
-            check: 'database',
-          });
-        }
-        if (selector) {
-          if (result) {
-            if (excludedWorkspaceId) {
-              const identity = `${kind}:${id}`;
-              const claims: Array<readonly [string, readonly string[]]> = [
-                [excludedWorkspaceId, [identity]],
-              ];
-              for (const peer of [result.owner, owner])
-                if (peer.kind === 'workspace') claims.push([peer.workspaceId, [identity]]);
-              refuseWorkspaceIdentityConflicts(this.dataRoot, claims);
-            }
-            throw new Error('Conflicting native product owner; recovery_required.');
-          }
-          result = { owner, ...selector };
-        }
-      } catch (error) {
-        closeWorkspaceProductReadHandles(path);
-        throw error;
-      } finally {
-        if (reader.sqlite === this.borrowedProductScope?.sqlite) reader.close();
-      }
-      yield;
-    }
-    return result;
+    return yield* findNativeProductOwnerSteps(
+      {
+        dataRoot: this.dataRoot,
+        borrowedProductScope: this.borrowedProductScope,
+        suppliedScopeRefusals: this.suppliedScopeRefusals,
+      },
+      kind,
+      id,
+      excludedWorkspaceId,
+      creatingWorkspaceId,
+      server
+    );
   }
 
   /** Retains process-local listeners for native Turns admitted by another owner. */
@@ -5445,15 +5343,16 @@ export class FsStore {
           (thread) => workspaceIdForOwner(thread.owner) === workspaceId
         )
       );
-    const result: Thread[] = [];
-    for (const page of readNativeProductPages(
-      this.nativeScope({ kind: 'workspace', workspaceId }),
-      'thread'
-    )) {
-      result.push(...page.map((row) => ThreadSchema.parse(row.record)));
-      yield;
-    }
-    return result;
+    return yield* listNativeThreadsSteps(
+      {
+        dataRoot: this.dataRoot,
+        borrowedProductScope: this.borrowedProductScope,
+        suppliedScopeRefusals: this.suppliedScopeRefusals,
+        assertWorkspaceAdmitted: (id) => this.assertWorkspacePublicationAcknowledged(id),
+        resolveWorkspaceScope: (id) => this.nativeScope({ kind: 'workspace', workspaceId: id }),
+      },
+      workspaceId
+    );
   }
 
   /** Creates formal shared work by default; conversation entrypoints supply the authenticated private audience explicitly. */
@@ -5716,35 +5615,21 @@ export class FsStore {
   /** Reads current Thread metadata with its unchanged native admission, owner and physical refusal checks. */
   private readThreadRecord(workspaceId: string, threadId: string): Thread {
     this.assertWorkspacePublicationAcknowledged(workspaceId);
-    let thread = this.threads.get(threadId);
     if (this.dataRoot) {
-      try {
-        const scope = this.nativeScope({ kind: 'workspace', workspaceId });
-        thread = readNativeProduct(
-          scope,
-          'thread',
-          threadId,
-          scope.sqlite
-            ? undefined
-            : getWorkspaceProductReadHandle(scope.path, { kind: 'workspace', workspaceId })
-        )?.record as Thread | undefined;
-      } catch (error) {
-        if (
-          !lstatSync(this.workspaceRootPath(workspaceId), { throwIfNoEntry: false })?.isDirectory()
-        ) {
-          // Only an unpublished parent is absence; missing registered authority still refuses recovery.
-          try {
-            this.getWorkspace(workspaceId);
-          } catch (workspaceError) {
-            if (!(workspaceError instanceof StoreRecordNotFoundError)) throw workspaceError;
-            throw new StoreRecordNotFoundError(`Thread not found: ${threadId}`, {
-              cause: workspaceError,
-            });
-          }
-        }
-        throw error;
-      }
+      return readNativeThreadRecord(
+        {
+          dataRoot: this.dataRoot,
+          borrowedProductScope: this.borrowedProductScope,
+          suppliedScopeRefusals: this.suppliedScopeRefusals,
+          assertWorkspaceAdmitted: (id) => this.assertWorkspacePublicationAcknowledged(id),
+          resolveWorkspaceScope: (id) => this.nativeScope({ kind: 'workspace', workspaceId: id }),
+        },
+        workspaceId,
+        threadId,
+        (id) => this.getWorkspace(id)
+      );
     }
+    const thread = this.threads.get(threadId);
     if (!thread || thread.owner.kind !== 'workspace' || thread.owner.workspaceId !== workspaceId)
       throw new StoreRecordNotFoundError(`Thread not found: ${threadId}`);
     return thread;
@@ -6180,17 +6065,22 @@ export class FsStore {
     threadId: string,
     turnId: string
   ): Generator<void, Turn, void> {
+    if (this.dataRoot) {
+      return yield* getNativeTurnSteps(
+        {
+          dataRoot: this.dataRoot,
+          borrowedProductScope: this.borrowedProductScope,
+          suppliedScopeRefusals: this.suppliedScopeRefusals,
+          assertWorkspaceAdmitted: (id) => this.assertWorkspacePublicationAcknowledged(id),
+          resolveWorkspaceScope: (id) => this.nativeScope({ kind: 'workspace', workspaceId: id }),
+        },
+        workspaceId,
+        threadId,
+        turnId
+      );
+    }
     this.assertWorkspacePublicationAcknowledged(workspaceId);
-    const owner = { kind: 'workspace', workspaceId } as const;
-    const scope = this.dataRoot ? this.nativeScope(owner) : undefined;
-    // Borrow only the existing connection; every native snapshot and immutable proof still ends normally.
-    const readScope =
-      scope && !scope.sqlite
-        ? { ...scope, sqlite: getWorkspaceProductReadHandle(scope.path, owner).sqlite }
-        : scope;
-    const turn = readScope
-      ? (yield* readNativeTurnHistorySteps(readScope, turnId))?.turn
-      : this.turns.get(turnId);
+    const turn = this.turns.get(turnId);
     if (
       !turn ||
       turn.owner.kind !== 'workspace' ||
@@ -6265,20 +6155,16 @@ export class FsStore {
   /** Shares the original owner read in released page/proof contributions for one admitted call. */
   public *getTurnByIdSteps(turnId: string): Generator<void, Turn, void> {
     if (this.dataRoot) {
-      const selected = yield* this.findNativeOwnerSteps('turn', turnId);
-      const lineage =
-        selected?.owner.kind === 'workspace' && selected.threadId
-          ? { workspaceId: selected.owner.workspaceId, threadId: selected.threadId }
-          : null;
-      if (!lineage) {
-        // An opaque miss cannot prove absence while part of its search domain is quarantined.
-        // Never open that authority to distinguish absence; known healthy owners still resolve above.
-        for (const failure of this.suppliedScopeRefusals ?? scopeAdmissionFailures(this.dataRoot))
-          if (failure.scope === 'workspace')
-            assertScopeAdmitted(this.dataRoot, 'workspace', failure.id, this.suppliedScopeRefusals);
-        throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
-      }
-      return yield* this.getTurnSteps(lineage.workspaceId, lineage.threadId, turnId);
+      return yield* getNativeTurnByIdSteps(
+        {
+          dataRoot: this.dataRoot,
+          borrowedProductScope: this.borrowedProductScope,
+          suppliedScopeRefusals: this.suppliedScopeRefusals,
+          assertWorkspaceAdmitted: (id) => this.assertWorkspacePublicationAcknowledged(id),
+          resolveWorkspaceScope: (id) => this.nativeScope({ kind: 'workspace', workspaceId: id }),
+        },
+        turnId
+      );
     }
     const turn = this.turns.get(turnId);
     if (!turn) throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`);
@@ -6301,25 +6187,24 @@ export class FsStore {
     workspaceId: string,
     threadId: string
   ): Generator<void, Turn[], void> {
-    this.getThread(workspaceId, threadId);
-    const turns: Turn[] = [];
     if (this.dataRoot) {
-      const selected: string[] = [];
-      for (const page of readNativeThreadTurnPages(
-        this.nativeScope({ kind: 'workspace', workspaceId }),
-        threadId
-      )) {
-        for (const row of page) selected.push(row.record.id as string);
-        yield;
-      }
-      for (const id of selected) turns.push(yield* this.getTurnSteps(workspaceId, threadId, id));
-    } else
-      turns.push(
-        ...[...this.turns.values()].filter(
-          (turn) => workspaceIdForOwner(turn.owner) === workspaceId && turn.threadId === threadId
-        )
+      return yield* listNativeThreadTurnsSteps(
+        {
+          dataRoot: this.dataRoot,
+          borrowedProductScope: this.borrowedProductScope,
+          suppliedScopeRefusals: this.suppliedScopeRefusals,
+          assertWorkspaceAdmitted: (id) => this.assertWorkspacePublicationAcknowledged(id),
+          resolveWorkspaceScope: (id) => this.nativeScope({ kind: 'workspace', workspaceId: id }),
+        },
+        workspaceId,
+        threadId,
+        (targetWorkspaceId, targetThreadId) => this.getThread(targetWorkspaceId, targetThreadId)
       );
-    return turns;
+    }
+    this.getThread(workspaceId, threadId);
+    return [...this.turns.values()].filter(
+      (turn) => workspaceIdForOwner(turn.owner) === workspaceId && turn.threadId === threadId
+    );
   }
 
   /**

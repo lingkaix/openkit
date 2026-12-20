@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { KnowledgeQueryContextSchema } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ReferenceScopeIdSchema,
@@ -10,6 +9,7 @@ import {
   WorkspaceIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { KnowledgeQueryContextSchema } from '@openkit/protocol/retained';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import { parseDocument } from 'yaml';
 import type { Actor, ThreadPolicyActor } from './auth/identity.js';
@@ -63,6 +63,7 @@ import {
   resolveWorkspaceKnowledgeReferenceProofsSteps,
   verifyKnowledgeProposalWorkHistorySteps,
 } from './knowledge-source-authority.js';
+import type { NativeProductReads } from './lib/native-product-reads.js';
 import type { FsStore } from './lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import type { RetrievalDocument, RetrievalScope } from './retrieval-service.js';
@@ -75,9 +76,9 @@ import {
 import { readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './storage/fs-layout.js';
 import type { MemoryUser } from './storage/user-memory-records.js';
 
-/** Current source and destination authority supplied by trusted operation assembly. */
-export interface KnowledgeRetrievalAccess {
-  store: FsStore;
+/** Current borrowed-read source and destination authority supplied by native operation assembly. */
+export interface NativeKnowledgeRetrievalAccess {
+  store: NativeProductReads;
   coreDb?: CoreDb | undefined;
   actor: ActorRef;
   requestActor?: Actor | undefined;
@@ -95,9 +96,14 @@ export interface KnowledgeRetrievalAccess {
   /** Prepared Git objects for this Memory query only. */
   memoryRead?: Awaited<ReturnType<typeof prepareAuthorizedMemoryRead>> | undefined;
 }
+
+/** Current source and destination authority supplied by trusted host operation assembly. */
+export interface KnowledgeRetrievalAccess extends Omit<NativeKnowledgeRetrievalAccess, 'store'> {
+  store: FsStore;
+}
 /** Checks the existing Server owner without opening a notebook, Source or derived index. */
 export function canReadServerKnowledge(input: {
-  readonly access: KnowledgeRetrievalAccess;
+  readonly access: NativeKnowledgeRetrievalAccess;
 }): boolean {
   const actor = input.access.serverKnowledgeActor ?? input.access.requestActor;
   return Boolean(
@@ -109,7 +115,7 @@ export function canReadServerKnowledge(input: {
 }
 
 /** Rechecks Server admission alongside the actual querying Workspace and output audience. */
-export function admitServerKnowledgeRetrieval(input: Target): void {
+export function admitServerKnowledgeRetrieval(input: NativeTarget): void {
   admitKnowledgeRetrieval(input);
   if (
     !canReadServerKnowledge(input) ||
@@ -121,7 +127,7 @@ export function admitServerKnowledgeRetrieval(input: Target): void {
 }
 
 /** Reads exact Server Git pages and their same-scope literal/page Source closure under current authority. */
-export function readAuthorizedServerNotebookPages(input: Target) {
+export function readAuthorizedServerNotebookPages(input: NativeTarget) {
   admitServerKnowledgeRetrieval(input);
   const context = {
     coreDb: input.access.coreDb!,
@@ -321,14 +327,14 @@ export type UserMemoryRetrievalAccess = KnowledgeRetrievalAccess & {
   requestActor: Actor;
   outputThreadId: string;
 };
-interface Target {
+interface NativeTarget {
   /** Content loaded for this synchronous disclosure boundary only; never a retained permission. */
   notebookRead?: WorkspaceNotebookRead | undefined;
   /** Refuses a changed head instead of doing synchronous Git work on an asynchronous list path. */
   requirePreparedMatch?: boolean;
   dataRoot: string;
   workspaceId: string;
-  access: KnowledgeRetrievalAccess;
+  access: NativeKnowledgeRetrievalAccess;
   /** Exact already selected published commit; omitted only at initial request admission. */
   notebookRevision?: string | undefined;
   /** Restricts proof reads to exact selected identities when the caller already has a selection. */
@@ -339,8 +345,12 @@ interface Target {
   >[0]['readNativeBackendHandoff'];
 }
 
+interface Target extends Omit<NativeTarget, 'access'> {
+  access: KnowledgeRetrievalAccess;
+}
+
 /** Checks current self and private output authority without requiring an existing User notebook. */
-export function admitUserMemoryCaller(input: Target): void {
+export function admitUserMemoryCaller(input: NativeTarget): void {
   const { access } = input;
   try {
     if (
@@ -382,7 +392,7 @@ export function admitUserMemoryCaller(input: Target): void {
 }
 
 /** Read admission also requires the established User KB; reads never create a notebook or identity. */
-export function admitUserMemoryRetrieval(input: Target): void {
+export function admitUserMemoryRetrieval(input: NativeTarget): void {
   admitUserMemoryCaller(input);
   try {
     ReferenceScopeIdSchema.parse(
@@ -464,7 +474,7 @@ async function prepareAuthorizedMemoryRead(input: Target, pinned: boolean) {
 }
 
 /** Reads exact published User pages after current self, private audience, schema, Source integrity and page-id suppression admission. */
-export function readAuthorizedUserMemoryPages(input: Target) {
+export function readAuthorizedUserMemoryPages(input: NativeTarget) {
   admitUserMemoryRetrieval(input);
   const coreDb = input.access.coreDb!;
   const actor = input.access.requestActor!;
@@ -602,7 +612,7 @@ export function readAuthorizedUserMemoryPages(input: Target) {
   }
 }
 /** Resolves trusted query lineage before any source inventory or kernel access. */
-export function resolveKnowledgeQueryContext(input: Target) {
+export function resolveKnowledgeQueryContext(input: NativeTarget) {
   const steps = resolveKnowledgeQueryContextSteps(input);
   for (;;) {
     const step = steps.next();
@@ -612,7 +622,7 @@ export function resolveKnowledgeQueryContext(input: Target) {
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* resolveKnowledgeQueryContextSteps(
-  input: Target
+  input: NativeTarget
 ): Generator<void, ReturnType<typeof KnowledgeQueryContextSchema.parse>, void> {
   const { access, workspaceId } = input;
   try {
@@ -654,7 +664,7 @@ export function* resolveKnowledgeQueryContextSteps(
   }
 }
 /** Rechecks live membership, credentials and Policy before opening a named generation; missing Core is unavailable and current-fact failures propagate. */
-export function admitKnowledgeRetrieval(input: Pick<Target, 'workspaceId' | 'access'>): void {
+export function admitKnowledgeRetrieval(input: Pick<NativeTarget, 'workspaceId' | 'access'>): void {
   const { access, workspaceId } = input;
   if (!access.coreDb)
     throw new OperationError('recovery_required', 'Knowledge authority is unavailable.', 503);
@@ -679,7 +689,7 @@ export function admitKnowledgeRetrieval(input: Pick<Target, 'workspaceId' | 'acc
 }
 /** Checks Thread source/destination audience after current Workspace and credential admission. */
 export function threadReadable(
-  input: Pick<Target, 'workspaceId' | 'access'>,
+  input: Pick<NativeTarget, 'workspaceId' | 'access'>,
   threadId: string
 ): boolean {
   const { access, workspaceId } = input;
@@ -716,7 +726,7 @@ export function threadReadable(
  * This predicate admits identity disclosure only; it grants no publication permission or byte-integrity proof.
  */
 export function knowledgeSourceAudienceReadable(
-  input: Pick<Target, 'workspaceId' | 'access'>,
+  input: Pick<NativeTarget, 'workspaceId' | 'access'>,
   sourceId: string
 ): boolean {
   const steps = knowledgeSourceAudienceReadableSteps(input, sourceId);
@@ -728,7 +738,7 @@ export function knowledgeSourceAudienceReadable(
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* knowledgeSourceAudienceReadableSteps(
-  input: Pick<Target, 'workspaceId' | 'access'>,
+  input: Pick<NativeTarget, 'workspaceId' | 'access'>,
   sourceId: string
 ): Generator<void, boolean, void> {
   admitKnowledgeRetrieval(input);
@@ -742,7 +752,7 @@ export function* knowledgeSourceAudienceReadableSteps(
 
 /** Applies the same current audience checks to canonical SourceSummary metadata and Store projections. */
 export function knowledgeSourceLineageReadable(
-  input: Pick<Target, 'workspaceId' | 'access'>,
+  input: Pick<NativeTarget, 'workspaceId' | 'access'>,
   source: { readonly originatingThreadId: string | null; readonly originatingTurnId: string | null }
 ): boolean {
   const steps = knowledgeSourceLineageReadableSteps(input, source);
@@ -754,7 +764,7 @@ export function knowledgeSourceLineageReadable(
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* knowledgeSourceLineageReadableSteps(
-  input: Pick<Target, 'workspaceId' | 'access'>,
+  input: Pick<NativeTarget, 'workspaceId' | 'access'>,
   source: { readonly originatingThreadId: string | null; readonly originatingTurnId: string | null }
 ): Generator<void, boolean, void> {
   admitKnowledgeRetrieval(input);
@@ -779,7 +789,10 @@ export function* knowledgeSourceLineageReadableSteps(
 
 /** Exact published bytes and external work owners establish source proof, never a human Review. */
 export function currentKnowledgeReferenceProofs(
-  input: Pick<Target, 'workspaceId' | 'access' | 'notebookRevision' | 'pageIds' | 'notebookRead'>
+  input: Pick<
+    NativeTarget,
+    'workspaceId' | 'access' | 'notebookRevision' | 'pageIds' | 'notebookRead'
+  >
 ): ReadonlyMap<string, KnowledgePageReferenceProof> {
   const steps = currentKnowledgeReferenceProofsSteps(input);
   for (;;) {
@@ -791,7 +804,7 @@ export function currentKnowledgeReferenceProofs(
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* currentKnowledgeReferenceProofsSteps(
   input: Pick<
-    Target,
+    NativeTarget,
     | 'workspaceId'
     | 'access'
     | 'notebookRevision'
@@ -830,7 +843,7 @@ export function* currentKnowledgeReferenceProofsSteps(
   }
 }
 /** Request-local immutable content selection; this object contains no retained authorization grant. */
-interface PinnedNotebookTarget extends Target {
+interface PinnedNotebookTarget extends NativeTarget {
   readonly knowledgeBaseId: string;
   readonly pageScopeId: string;
   readonly notebook: KnowledgeNotebook;
@@ -917,7 +930,7 @@ export function readCurrentWorkspaceNotebookSelection(input: {
 }
 
 /** Checks the physical owner before content I/O; neither a pin nor an index supplies authority. */
-function admitWorkspaceNotebookTarget(input: Target): string {
+function admitWorkspaceNotebookTarget(input: NativeTarget): string {
   admitKnowledgeRetrieval(input);
   const dataRoot = input.access.store.getDataRoot();
   if (
@@ -931,7 +944,7 @@ function admitWorkspaceNotebookTarget(input: Target): string {
 }
 
 /** Derives the physical root from the Store and admits only current published ancestry. */
-function pinNotebook(input: Target): PinnedNotebookTarget {
+function pinNotebook(input: NativeTarget): PinnedNotebookTarget {
   const dataRoot = admitWorkspaceNotebookTarget(input);
   const knowledgeBaseId = readDefaultKnowledgeBaseId({
     dataRoot,
@@ -1130,7 +1143,7 @@ function* pinnedKnowledgeSourceReadableSteps(
 
 /** Verifies exact selected source bytes and current audience, including recursive pinned references. */
 export function knowledgePageReadable(
-  input: Target,
+  input: NativeTarget,
   pageId: string,
   content: string,
   visiting = new Set<string>()
@@ -1144,7 +1157,7 @@ export function knowledgePageReadable(
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* knowledgePageReadableSteps(
-  input: Target,
+  input: NativeTarget,
   pageId: string,
   content: string,
   visiting = new Set<string>()
@@ -1154,7 +1167,7 @@ export function* knowledgePageReadableSteps(
 
 /** Rechecks retained trace references against current authority and the same selected notebook commit. */
 export function knowledgeSourceReferencesReadable(
-  input: Target,
+  input: NativeTarget,
   pageId: string,
   refs: readonly string[],
   visiting = new Set<string>([pageId])
@@ -1168,7 +1181,7 @@ export function knowledgeSourceReferencesReadable(
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* knowledgeSourceReferencesReadableSteps(
-  input: Target,
+  input: NativeTarget,
   pageId: string,
   refs: readonly string[],
   visiting = new Set<string>([pageId])
@@ -1189,7 +1202,7 @@ export interface AuthorizedWorkspaceNotebookPage {
  * Inventory filters denied identities; explicitly requested denied or absent pages fail uniformly.
  * The returned commit and bytes never follow a later publication during this request.
  */
-export function readAuthorizedWorkspaceNotebookPages(input: Target): {
+export function readAuthorizedWorkspaceNotebookPages(input: NativeTarget): {
   readonly knowledgeBaseId: string;
   readonly notebookRevision: string;
   readonly externallyInfluenced: boolean | undefined;
@@ -1205,7 +1218,7 @@ export function readAuthorizedWorkspaceNotebookPages(input: Target): {
 }
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
-export function* readAuthorizedWorkspaceNotebookPagesSteps(input: Target): Generator<
+export function* readAuthorizedWorkspaceNotebookPagesSteps(input: NativeTarget): Generator<
   void,
   {
     readonly knowledgeBaseId: string;
@@ -1272,7 +1285,10 @@ export function* readAuthorizedWorkspaceNotebookPagesSteps(input: Target): Gener
   };
 }
 /** Admits the physical owner before async query inventory loading; live checks still follow I/O. */
-export async function prepareAuthorizedWorkspaceNotebookRead(input: Target, mode?: 'inventory') {
+export async function prepareAuthorizedWorkspaceNotebookRead(
+  input: NativeTarget,
+  mode?: 'inventory'
+) {
   const dataRoot = admitWorkspaceNotebookTarget(input);
   const knowledgeBaseId = readDefaultKnowledgeBaseId({
     dataRoot,

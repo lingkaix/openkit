@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { testEntityId } from '../../../apps/nanocore/src/test-support/entity-ids.js';
 import {
   AutomationCadenceSchema,
   CreateAutomationRequestSchema,
   MonthlyUtcScheduleSchema,
   UpdateAutomationRequestSchema,
-} from './automation.js';
+} from '@openkit/protocol/retained';
+import { describe, expect, it } from 'vitest';
+import { testEntityId } from '../../../apps/nanocore/src/test-support/entity-ids.js';
+
 import { AUTOMATION_OPERATION_DEFINITIONS } from './automation-operations.js';
 
 const definition = {

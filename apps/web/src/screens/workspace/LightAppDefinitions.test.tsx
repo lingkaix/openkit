@@ -1,10 +1,10 @@
+import { createCoreClient } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
 import {
   LIGHT_APP_CAPABILITIES,
   LIGHT_APP_KERNEL_FORMAT_VERSION,
   LightAppSchemaInputSchema,
-} from '@openkit/app-api-schemas';
-import { createCoreClient } from '@openkit/core-client';
-import { allocateEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';

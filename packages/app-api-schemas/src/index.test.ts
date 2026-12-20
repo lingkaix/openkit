@@ -1,8 +1,44 @@
 import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import * as protocolRetained from '@openkit/protocol/retained';
+import * as retainedSchemas from '@openkit/protocol/retained';
+import {
+  BackendWorkspaceHandleSchema,
+  BindThreadMaterialRequestSchema,
+  BindThreadMaterialResponseSchema,
+  ConsumeOpenKitBootstrapTokenRequestSchema,
+  CreateOpenKitAccessTokenRequestSchema,
+  CreateWorkspaceMaterialRequestSchema,
+  CreateWorkspaceMaterialResponseSchema,
+  ExcludeThreadMaterialRequestSchema,
+  ExcludeThreadMaterialResponseSchema,
+  KnowledgeRetrievalResponseSchema,
+  KnowledgeRetrievalTraceSchema,
+  KnowledgeSourceSchema,
+  RegisterKnowledgeSourceRequestSchema,
+  RestoreThreadMaterialRequestSchema,
+  RestoreThreadMaterialResponseSchema,
+  RetrieveKnowledgeRequestSchema,
+  RetryInterruptedWorkerCheckpointResponseSchema,
+  RuntimeEvidenceRecordSchema,
+  SaveWorkspaceMaterialRevisionRequestSchema,
+  SaveWorkspaceMaterialRevisionResponseSchema,
+  StagedWorkspaceReviewSchema,
+  SubmitArtifactReviewDecisionRequestSchema,
+  SubmitArtifactReviewDecisionResponseSchema,
+  UnbindThreadMaterialRequestSchema,
+  UnbindThreadMaterialResponseSchema,
+  WorkerOutputManifestSchema,
+  WorkspaceApplyPlanSchema,
+  WorkspaceChangeSetSchema,
+  WorkspaceInputSnapshotSchema,
+  WorkspaceMaterializationRecordSchema,
+  WorkspaceQuarantineRecordSchema,
+  WorkspaceReconciliationRecordSchema,
+  WorkspaceRecoveryDecisionSchema,
+} from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-
 import * as appApiSchemas from './index.js';
 import {
   AppDiagnosticsClientResponseSchema,
@@ -15,23 +51,14 @@ import {
   AuthSignOutResponseSchema,
   AuthSignUpEmailResponseSchema,
   AutomationRecordSchema,
-  BackendWorkspaceHandleSchema,
-  BindThreadMaterialRequestSchema,
-  BindThreadMaterialResponseSchema,
   CancelSchedulerAdmissionResponseSchema,
   CapabilityUsageResponseSchema,
   ChatModeOutcomeSchema,
-  ConsumeOpenKitBootstrapTokenRequestSchema,
   ConsumeOpenKitBootstrapTokenResponseSchema,
-  CreateOpenKitAccessTokenRequestSchema,
   CreateOpenKitAccessTokenResponseSchema,
-  CreateWorkspaceMaterialRequestSchema,
-  CreateWorkspaceMaterialResponseSchema,
   DataRootBackupCreateResponseSchema,
   DataRootBackupVerifyRequestSchema,
   DataRootBackupVerifyResponseSchema,
-  ExcludeThreadMaterialRequestSchema,
-  ExcludeThreadMaterialResponseSchema,
   GatewayUsageSummarySchema,
   GetAgentEnvironmentPackageSnapshotResponseSchema,
   GetThreadMaterialResponseSchema,
@@ -53,9 +80,6 @@ import {
   KnowledgeManagerPrepareContextResponseSchema,
   KnowledgeManagerSuggestRepairRequestSchema,
   KnowledgeManagerSuggestRepairResponseSchema,
-  KnowledgeRetrievalResponseSchema,
-  KnowledgeRetrievalTraceSchema,
-  KnowledgeSourceSchema,
   ListAgentCatalogResponseSchema,
   ListAgentEnvironmentPackageSnapshotsResponseSchema,
   ListArtifactReviewsResponseSchema,
@@ -89,13 +113,8 @@ import {
   ProviderApiKeyProfileIdSchema,
   ProviderRegistryEntrySchema,
   ReadKnowledgeSourceResponseSchema,
-  RegisterKnowledgeSourceRequestSchema,
   RegisterKnowledgeSourceResponseSchema,
-  RestoreThreadMaterialRequestSchema,
-  RestoreThreadMaterialResponseSchema,
-  RetrieveKnowledgeRequestSchema,
   RetryInterruptedWorkerCheckpointRequestSchema,
-  RetryInterruptedWorkerCheckpointResponseSchema,
   RetrySchedulerAdmissionResponseSchema,
   ReverseKnowledgeProposalRequestSchema,
   ReverseKnowledgeProposalResponseSchema,
@@ -108,19 +127,13 @@ import {
   RuntimeConfigSchemaCatalogResponseSchema,
   RuntimeConfigStatusSchema,
   RuntimeConfigValidationResponseSchema,
-  RuntimeEvidenceRecordSchema,
-  SaveWorkspaceMaterialRevisionRequestSchema,
-  SaveWorkspaceMaterialRevisionResponseSchema,
   SetMyAdminAccessTokenDefaultRequestSchema,
   SetProviderApiKeyRequestSchema,
   SetProviderApiKeyResponseSchema,
   SetupDiagnosticsResponseSchema,
-  StagedWorkspaceReviewSchema,
   StartTaskModeRequestSchema,
   StartTaskModeResponseSchema,
   StorageLayoutReportResponseSchema,
-  SubmitArtifactReviewDecisionRequestSchema,
-  SubmitArtifactReviewDecisionResponseSchema,
   SubmitConversationRequestSchema,
   SubmitConversationResponseSchema,
   SubmitKnowledgeProposalDecisionRequestSchema,
@@ -133,8 +146,6 @@ import {
   TaskModeAttemptStateSchema,
   TaskModeWorkerTargetSchema,
   TurnFeedbackResponseSchema,
-  UnbindThreadMaterialRequestSchema,
-  UnbindThreadMaterialResponseSchema,
   VaultAdminBootstrapCodexAuthJsonRequestSchema,
   VaultAdminBootstrapCodexAuthJsonResponseSchema,
   VaultAdminListWorkspaceReferencesResponseSchema,
@@ -144,17 +155,9 @@ import {
   VaultAdminStatusResponseSchema,
   VaultAdminUnlockRequestSchema,
   VaultAdminUnlockResponseSchema,
-  WorkerOutputManifestSchema,
   WorkerRecoveryStageSchema,
-  WorkspaceApplyPlanSchema,
-  WorkspaceChangeSetSchema,
   WorkspaceDashboardResponseSchema,
   WorkspaceExportResponseSchema,
-  WorkspaceInputSnapshotSchema,
-  WorkspaceMaterializationRecordSchema,
-  WorkspaceQuarantineRecordSchema,
-  WorkspaceReconciliationRecordSchema,
-  WorkspaceRecoveryDecisionSchema,
 } from './index.js';
 import { TASK_OPERATION_DEFINITIONS } from './operation-definitions.js';
 
@@ -1389,7 +1392,7 @@ describe('app api schemas', () => {
   });
 
   it('keeps semantic Knowledge callers server-owned', () => {
-    expect(appApiSchemas.KnowledgeManagerCallerSchema.options).toEqual([
+    expect(protocolRetained.KnowledgeManagerCallerSchema.options).toEqual([
       'assistant',
       'task-mode',
       'app-api',
@@ -2639,13 +2642,15 @@ describe('app api schemas', () => {
         const read = ListWorkspaceSyncReviewsResponseSchema.parse({ items: [retained] }).items[0]!;
         expect(read).toEqual(retained);
         expect(
-          new TextDecoder().decode(appApiSchemas.workspaceSyncReviewPatchBytes(read.patchPayload!))
+          new TextDecoder().decode(
+            retainedSchemas.workspaceSyncReviewPatchBytes(read.patchPayload!)
+          )
         ).toBe(text);
       }
     }
     for (const text of ['%%%', 'Zg', 'Zh==']) {
       expect(
-        appApiSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse({
+        retainedSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse({
           ...item.patchPayload!,
           encoding: 'base64',
           text,
@@ -5440,7 +5445,7 @@ describe('WP5 Workspace sharing schemas', () => {
         workspace: authorizedWorkspace,
       }).workspace.registryRevision
     ).toBe(4);
-    expect(appApiSchemas.WorkspaceAccessRecoveryStateSchema.parse(accessRecovery)).toEqual(
+    expect(retainedSchemas.WorkspaceAccessRecoveryStateSchema.parse(accessRecovery)).toEqual(
       accessRecovery
     );
     expect(
@@ -5461,21 +5466,23 @@ describe('WP5 Workspace sharing schemas', () => {
       disabledAt: timestamp,
     } as const;
 
-    expect(appApiSchemas.UserLifecycleSummarySchema.parse(disabledUser)).toEqual(disabledUser);
-    expect(appApiSchemas.DisableUserRequestSchema.parse({ requestId })).toEqual({ requestId });
-    expect(appApiSchemas.DisableUserResponseSchema.parse({ user: disabledUser }).user).toEqual(
+    expect(retainedSchemas.UserLifecycleSummarySchema.parse(disabledUser)).toEqual(disabledUser);
+    expect(protocolRetained.DisableUserRequestSchema.parse({ requestId })).toEqual({ requestId });
+    expect(retainedSchemas.DisableUserResponseSchema.parse({ user: disabledUser }).user).toEqual(
       disabledUser
     );
     expect(
-      appApiSchemas.UserLifecycleSummarySchema.safeParse({ ...disabledUser, status: 'active' })
+      retainedSchemas.UserLifecycleSummarySchema.safeParse({ ...disabledUser, status: 'active' })
         .success
     ).toBe(false);
     expect(
-      appApiSchemas.DisableUserRequestSchema.safeParse({ requestId, userId: disabledUser.userId })
-        .success
+      protocolRetained.DisableUserRequestSchema.safeParse({
+        requestId,
+        userId: disabledUser.userId,
+      }).success
     ).toBe(false);
     expect(
-      appApiSchemas.DisableUserResponseSchema.safeParse({
+      retainedSchemas.DisableUserResponseSchema.safeParse({
         user: { ...disabledUser, email: 'disabled@example.com' },
       }).success
     ).toBe(false);
@@ -5494,18 +5501,18 @@ describe('WP5 Workspace sharing schemas', () => {
 
   it('requires one request identity and the documented CAS field for every mutation', () => {
     expect(
-      appApiSchemas.CreateWorkspaceInvitationRequestSchema.parse({
+      protocolRetained.CreateWorkspaceInvitationRequestSchema.parse({
         requestId,
         inviteeEmail: 'invitee@example.com',
       }).inviteeEmail
     ).toBe('invitee@example.com');
 
     for (const schema of [
-      appApiSchemas.AcceptWorkspaceInvitationRequestSchema,
-      appApiSchemas.DeclineWorkspaceInvitationRequestSchema,
-      appApiSchemas.RevokeWorkspaceInvitationRequestSchema,
-      appApiSchemas.RemoveWorkspaceMemberRequestSchema,
-      appApiSchemas.LeaveWorkspaceRequestSchema,
+      protocolRetained.AcceptWorkspaceInvitationRequestSchema,
+      protocolRetained.DeclineWorkspaceInvitationRequestSchema,
+      protocolRetained.RevokeWorkspaceInvitationRequestSchema,
+      protocolRetained.RemoveWorkspaceMemberRequestSchema,
+      protocolRetained.LeaveWorkspaceRequestSchema,
     ]) {
       expect(schema.safeParse({ requestId, expectedRevision: 1 }).success).toBe(true);
       expect(schema.safeParse({ requestId }).success).toBe(false);
@@ -5517,7 +5524,7 @@ describe('WP5 Workspace sharing schemas', () => {
       Object.hasOwn(appApiSchemas.OPERATION_DEFINITIONS, 'workspace.member-access-change')
     ).toBe(false);
     expect(
-      appApiSchemas.TransferWorkspaceOwnershipRequestSchema.safeParse({
+      protocolRetained.TransferWorkspaceOwnershipRequestSchema.safeParse({
         requestId,
         targetUserId: 'usr_00000000-0000-78d4-ac7e-58c6c985f80a',
         expectedRegistryRevision: 4,
@@ -5525,7 +5532,7 @@ describe('WP5 Workspace sharing schemas', () => {
     ).toBe(true);
     for (const action of ['add-self-as-member', 'transfer-ownership-to-self']) {
       expect(
-        appApiSchemas.RecoverWorkspaceAccessRequestSchema.safeParse({
+        protocolRetained.RecoverWorkspaceAccessRequestSchema.safeParse({
           action,
           requestId,
           expectedRegistryRevision: 4,
@@ -5547,7 +5554,7 @@ describe('WP5 Workspace sharing schemas', () => {
     } as const;
 
     expect(
-      appApiSchemas.DeleteWorkspaceRequestSchema.parse({
+      protocolRetained.DeleteWorkspaceRequestSchema.parse({
         requestId,
         expectedRegistryRevision: 4,
         confirmation: `permanently-delete-workspace:${workspace.id}:4`,
@@ -5555,7 +5562,7 @@ describe('WP5 Workspace sharing schemas', () => {
     ).toBe(4);
     for (const confirmation of ['yes', `permanently-delete-workspace:${workspace.id}:3`]) {
       expect(
-        appApiSchemas.DeleteWorkspaceRequestSchema.safeParse({
+        protocolRetained.DeleteWorkspaceRequestSchema.safeParse({
           requestId,
           expectedRegistryRevision: 4,
           confirmation,
@@ -5600,13 +5607,13 @@ describe('WP5 Workspace sharing schemas', () => {
   });
 
   it('refuses obsolete access tiers on the closed authorized Workspace summary', () => {
-    expect(appApiSchemas.AuthorizedWorkspaceSummarySchema.parse(authorizedWorkspace)).toEqual(
+    expect(retainedSchemas.AuthorizedWorkspaceSummarySchema.parse(authorizedWorkspace)).toEqual(
       authorizedWorkspace
     );
     for (const accessLevel of ['editor', 'viewer'] as const) {
       expect
         .soft(
-          appApiSchemas.AuthorizedWorkspaceSummarySchema.safeParse({
+          retainedSchemas.AuthorizedWorkspaceSummarySchema.safeParse({
             ...authorizedWorkspace,
             accessLevel,
           }).success
@@ -5617,32 +5624,32 @@ describe('WP5 Workspace sharing schemas', () => {
 
   it('rejects incoherent lifecycle projections and forbidden authority fields', () => {
     expect(
-      appApiSchemas.AuthorizedWorkspaceSummarySchema.safeParse({
+      retainedSchemas.AuthorizedWorkspaceSummarySchema.safeParse({
         ...authorizedWorkspace,
         membershipRevision: 0,
       }).success
     ).toBe(false);
     expect(
-      appApiSchemas.WorkspaceAccessRecoveryStateSchema.safeParse({
+      retainedSchemas.WorkspaceAccessRecoveryStateSchema.safeParse({
         ...accessRecovery,
         administratorMembershipStatus: 'administrator',
       }).success
     ).toBe(false);
     expect(
-      appApiSchemas.WorkspaceAccessRecoveryStateSchema.safeParse({
+      retainedSchemas.WorkspaceAccessRecoveryStateSchema.safeParse({
         ...accessRecovery,
         workspace,
       }).success
     ).toBe(false);
     expect(
-      appApiSchemas.WorkspaceMemberSchema.safeParse({
+      retainedSchemas.WorkspaceMemberSchema.safeParse({
         ...activeOwner,
         status: 'removed',
         removedAt: timestamp,
       }).success
     ).toBe(false);
     expect(
-      appApiSchemas.WorkspaceMemberSchema.safeParse({
+      retainedSchemas.WorkspaceMemberSchema.safeParse({
         ...activeOwner,
         isOwner: 'owner',
       }).success
@@ -5652,7 +5659,7 @@ describe('WP5 Workspace sharing schemas', () => {
       { accessLevel: 'editor', isOwner: false },
     ] as const) {
       expect(
-        appApiSchemas.WorkspaceMemberSchema.safeParse({
+        retainedSchemas.WorkspaceMemberSchema.safeParse({
           ...activeOwner,
           userId: 'usr_00000000-0000-7d56-82f8-ec994b63859b',
           ...mismatch,
@@ -5660,13 +5667,13 @@ describe('WP5 Workspace sharing schemas', () => {
       ).toBe(false);
     }
     expect(
-      appApiSchemas.WorkspaceInvitationSchema.safeParse({
+      retainedSchemas.WorkspaceInvitationSchema.safeParse({
         ...pendingInvitation,
         effectiveStatus: 'accepted',
       }).success
     ).toBe(false);
     expect(
-      appApiSchemas.WorkspaceInvitationSchema.safeParse({
+      retainedSchemas.WorkspaceInvitationSchema.safeParse({
         ...pendingInvitation,
         effectiveStatus: 'accepted',
         acceptedAt: timestamp,
@@ -5682,7 +5689,7 @@ describe('WP5 Workspace sharing schemas', () => {
       'effectiveRole',
     ]) {
       expect(
-        appApiSchemas.CreateWorkspaceInvitationRequestSchema.safeParse({
+        protocolRetained.CreateWorkspaceInvitationRequestSchema.safeParse({
           requestId,
           inviteeEmail: 'invitee@example.com',
 
@@ -5831,21 +5838,23 @@ it('preserves non-UTF8 patch bytes with canonical encoding and closed encoding a
     digest: 'sha256:payload',
     mediaType: 'text/x-diff',
   };
-  expect(appApiSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse(payload).success).toBe(true);
+  expect(retainedSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse(payload).success).toBe(
+    true
+  );
   expect(
     Buffer.from(
-      appApiSchemas.workspaceSyncReviewPatchBytes({ text: payload.text, encoding: 'base64' })
+      retainedSchemas.workspaceSyncReviewPatchBytes({ text: payload.text, encoding: 'base64' })
     )
   ).toEqual(raw);
   expect(
-    appApiSchemas.WorkspaceSyncReviewPatchPayloadSchema.parse({
+    retainedSchemas.WorkspaceSyncReviewPatchPayloadSchema.parse({
       ...payload,
       futureDescription: 'harmless',
     })
   ).toEqual(payload);
   const fixtureLiteral = `sk-proj-${'x'.repeat(48)}`;
   expect(
-    appApiSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse({
+    retainedSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse({
       ...payload,
       text: Buffer.from(fixtureLiteral).toString('base64'),
     }).success
@@ -5855,7 +5864,9 @@ it('preserves non-UTF8 patch bytes with canonical encoding and closed encoding a
     { ...payload, text: 'Zh==' },
     { ...payload, text: '***' },
   ]) {
-    expect(appApiSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse(bad).success).toBe(false);
+    expect(retainedSchemas.WorkspaceSyncReviewPatchPayloadSchema.safeParse(bad).success).toBe(
+      false
+    );
   }
 });
 
@@ -5870,14 +5881,14 @@ describe('exact Artifact Review feedback and candidate choice', () => {
       originalText: '😀e\u0301',
     };
     expect(
-      appApiSchemas.SubmitArtifactReviewDecisionRequestSchema.parse({
+      protocolRetained.SubmitArtifactReviewDecisionRequestSchema.parse({
         requestId: 'range',
         decision: 'rejected',
         rangeFeedback: range,
       })
     ).toMatchObject({ rangeFeedback: range });
     expect(
-      appApiSchemas.SubmitArtifactReviewDecisionRequestSchema.safeParse({
+      protocolRetained.SubmitArtifactReviewDecisionRequestSchema.safeParse({
         requestId: 'range',
         decision: 'rejected',
         rangeFeedback: { ...range, end: 3 },

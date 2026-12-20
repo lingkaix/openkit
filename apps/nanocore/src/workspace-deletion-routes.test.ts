@@ -385,6 +385,7 @@ it('keeps every durable legal-hold schema in the deletion-owner inventory', () =
   const schemaRoots = [
     join(repositoryRoot, 'apps', 'nanocore', 'src', 'storage', 'schema'),
     join(repositoryRoot, 'packages', 'app-api-schemas', 'src'),
+    join(repositoryRoot, 'packages', 'protocol', 'src'),
   ];
   const carriers = schemaRoots
     .flatMap((root) =>
@@ -397,8 +398,8 @@ it('keeps every durable legal-hold schema in the deletion-owner inventory', () =
 
   expect(carriers).toEqual([
     'apps/nanocore/src/storage/schema/evidence-bundles.ts',
-    'packages/app-api-schemas/src/evidence-bundles.ts',
-    'packages/app-api-schemas/src/workspace-sync.ts',
+    'packages/protocol/src/models/runtime-evidence.ts',
+    'packages/protocol/src/models/workspace-sync.ts',
   ]);
   expect(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS).toEqual([
     'evidence-bundle',

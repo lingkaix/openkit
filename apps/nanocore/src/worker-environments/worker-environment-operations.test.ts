@@ -1898,7 +1898,6 @@ import {
   createWorkerEnvironmentOperations,
 } from './src/worker-environments/worker-environment-operations.ts';
 
-
 const { cut, dataRoot, actor, workspaceId, storageRef, expectedRevision, requestId, expireDelete } =
   JSON.parse(readFileSync(0, 'utf8'));
 const coreDb = openCoreDb(dataRoot);

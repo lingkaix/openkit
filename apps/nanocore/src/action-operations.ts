@@ -1,13 +1,15 @@
 import {
   ACTION_OPERATION_DEFINITIONS,
-  LIGHT_APP_CAPABILITIES,
-  LightAppNumberFieldOptionsSchema,
-  LightAppSelectFieldOptionsSchema,
-  LightAppTextFieldOptionsSchema,
   type OperationInput,
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import type { ActionField } from '@openkit/config-schema/action-declaration';
+import {
+  LIGHT_APP_CAPABILITIES,
+  LightAppNumberFieldOptionsSchema,
+  LightAppSelectFieldOptionsSchema,
+  LightAppTextFieldOptionsSchema,
+} from '@openkit/protocol/retained';
 import { actionDiscovery } from './administration/server-mcp-operations.js';
 import { type LightAppAction, lightAppsPort } from './generative-kernel/commands.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';

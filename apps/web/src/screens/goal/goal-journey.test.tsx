@@ -1,5 +1,5 @@
-import type { GoalView } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
+import type { GoalView } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';

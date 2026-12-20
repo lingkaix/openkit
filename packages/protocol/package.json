@@ -15,6 +15,14 @@
     "./operator-cause-log": {
       "types": "./dist/operator-cause-log.d.ts",
       "default": "./dist/operator-cause-log.js"
+    },
+    "./operations": {
+      "types": "./dist/operations.d.ts",
+      "default": "./dist/operations.js"
+    },
+    "./retained": {
+      "types": "./dist/retained.d.ts",
+      "default": "./dist/retained.js"
     }
   },
   "scripts": {

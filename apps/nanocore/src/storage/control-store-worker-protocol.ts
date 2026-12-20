@@ -1,12 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { types } from 'node:util';
-import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
-import {
-  ApplyKnowledgeSchemaRequestSchema,
-  type ApplyKnowledgeSchemaResponse,
-  PreviewKnowledgeSchemaResponseSchema,
-  type ServerEvidenceBundleRecord,
-} from '@openkit/app-api-schemas';
+import type { ApplyKnowledgeSchemaResponse } from '@openkit/app-api-schemas';
 import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import {
   ActorRefSchema,
@@ -19,6 +13,12 @@ import {
   type UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  ApplyKnowledgeSchemaRequestSchema,
+  KnowledgeSchemaReviewReportSchema,
+  type OpenKitAccessTokenScope,
+  type ServerEvidenceBundleRecord,
+} from '@openkit/protocol/retained';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type {
@@ -1983,8 +1983,8 @@ export const ControlSchemaApplicationRefusalSchema = z
           .strict(),
         z
           .object({
-            reviewedReport: PreviewKnowledgeSchemaResponseSchema,
-            actualReport: PreviewKnowledgeSchemaResponseSchema,
+            reviewedReport: KnowledgeSchemaReviewReportSchema,
+            actualReport: KnowledgeSchemaReviewReportSchema,
           })
           .strict(),
       ])
@@ -2109,7 +2109,7 @@ export type ControlWorkerReply = {
   | {
       readonly status: 'ok';
       readonly operation: 'evaluation-candidate';
-      readonly result: import('@openkit/app-api-schemas').CandidateSetRecord;
+      readonly result: import('@openkit/protocol/retained').CandidateSetRecord;
     }
   | {
       readonly status: 'ok';
@@ -2152,7 +2152,7 @@ export type ControlWorkerReply = {
   | {
       readonly status: 'ok';
       readonly operation: 'workspace-review-decision';
-      readonly result: import('@openkit/app-api-schemas').WorkspaceSyncReviewItem;
+      readonly result: import('@openkit/protocol/retained').WorkspaceSyncReviewItem;
     }
   | {
       readonly status: 'ok';

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { canonicalJsonText, RETAINED_FORMAT_VERSION, readRetainedV1 } from '@openkit/protocol';
 import {
   THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES,
   THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS,
-} from '@openkit/app-api-schemas';
-import { canonicalJsonText, RETAINED_FORMAT_VERSION, readRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { WorkerObservationDataSchema } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';

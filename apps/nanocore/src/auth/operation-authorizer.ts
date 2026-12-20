@@ -1,9 +1,13 @@
-import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
-import { OPERATION_DEFINITIONS, type OperationId } from '@openkit/app-api-schemas';
 import type { ProductOperation } from '@openkit/config-schema';
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
+import {
+  type ApiOperationId,
+  OPERATION_METADATA,
+  type OperationMetadata,
+} from '@openkit/protocol/operations';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { HTTPException } from 'hono/http-exception';
 import { asApiError } from '../api-errors.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
@@ -1436,10 +1440,7 @@ function permitsCredential(
 /** An unclassified entry still requires its ordinary resource decision. */
 export function permitsEntry(facts: EntryFacts) {
   const ceilings = entryClasses(facts);
-  return (
-    !ceilings.length ||
-    permitsCredential(facts.principal, facts.definition.policyOperation, ceilings)
-  );
+  return !ceilings.length || permitsCredential(facts.principal, facts.policyOperation, ceilings);
 }
 
 /** No tool list, negotiation or operation dispatch precedes this decision. */
@@ -1464,16 +1465,21 @@ export function currentAccessTokenActor(coreDb: CoreDb, actor: Actor) {
 export function permitsNativeEntry(
   coreDb: CoreDb,
   actor: Actor,
-  operation: OperationId,
+  operation: ApiOperationId,
   input: Readonly<Record<string, unknown>> = {},
   ceremony?: { owner: boolean; bootstrap: boolean }
 ) {
+  const metadata = Object.hasOwn(OPERATION_METADATA, operation)
+    ? (OPERATION_METADATA as Readonly<Record<string, OperationMetadata>>)[operation]
+    : null;
+  if (!metadata || metadata.binding === 'native') return false;
   const source =
     actor.kind === 'token' && actor.tokenId
       ? getOpenKitAccessTokenRecord(coreDb, actor.tokenId)
       : null;
   return permitsEntry({
-    definition: OPERATION_DEFINITIONS[operation],
+    operationId: operation,
+    policyOperation: metadata.policyOperation,
     input,
     actor,
     modelRole: null,

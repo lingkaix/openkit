@@ -1,12 +1,6 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  type ConversationRetrievalTrace,
-  type KnowledgeRetrievalTrace,
-  type ProductRetrievalTrace,
-  ProductRetrievalTraceSchema,
-} from '@openkit/app-api-schemas';
-import {
   allocateEntityId,
   parseReferenceScope,
   type RetrievalTraceReference,
@@ -14,6 +8,12 @@ import {
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
+import {
+  type ConversationRetrievalTrace,
+  type KnowledgeRetrievalTrace,
+  type ProductRetrievalTrace,
+  ProductRetrievalTraceSchema,
+} from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   ensureCanonicalDirectory,

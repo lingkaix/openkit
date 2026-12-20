@@ -1,7 +1,7 @@
 import {
   HumanDisplayNameInputLimitSchema,
   HumanEmailInputLimitSchema,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 

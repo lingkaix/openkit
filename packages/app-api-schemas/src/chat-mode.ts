@@ -1,5 +1,4 @@
 import {
-  ArtifactIdSchema,
   ItemIdSchema,
   ItemSchema,
   ProductTurnSchema,
@@ -9,6 +8,7 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { ConversationArtifactReferenceSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { RouteUnavailableReasonSchema } from './diagnostics.js';
 import { WorkerEnvironmentStorageChoiceSchema } from './worker-environment.js';
@@ -17,14 +17,6 @@ import { WorkerEnvironmentStorageChoiceSchema } from './worker-environment.js';
 export const CONVERSATION_FILE_MEDIA_TYPE = 'application/vnd.openkit.conversation-files';
 /** Maximum strict UTF-8 operation metadata bytes before original file streaming begins. */
 export const MAX_CONVERSATION_FILE_METADATA_BYTES = 1_048_576;
-
-/** One immutable Artifact version referenced by a conversation submission. */
-export const ConversationArtifactReferenceSchema = z
-  .object({
-    artifactId: ArtifactIdSchema,
-    artifactVersion: z.number().int().positive(),
-  })
-  .strict();
 
 /** Product-safe logical model choice published for one conversation target. */
 export const ConversationModelChoiceSchema = z

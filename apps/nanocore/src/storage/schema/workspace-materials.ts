@@ -1,4 +1,4 @@
-import type { JudgementRecord } from '@openkit/app-api-schemas';
+import type { JudgementRecord } from '@openkit/protocol/retained';
 import { sql } from 'drizzle-orm';
 import { check, index, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 

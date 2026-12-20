@@ -1,9 +1,9 @@
 import type {
   InboundCredentialRecord,
   NanoHostTransportTokenRecord,
-  OpenKitAccessTokenScope,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';

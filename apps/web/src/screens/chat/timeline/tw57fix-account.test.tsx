@@ -1,4 +1,4 @@
-import { GoalViewSchema } from '@openkit/app-api-schemas';
+import { GoalViewSchema } from '@openkit/protocol/retained';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';

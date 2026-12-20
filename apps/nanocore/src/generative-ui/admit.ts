@@ -8,13 +8,13 @@ import {
   TextApi,
   TextFieldApi,
 } from '@a2ui/web_core/v0_9/basic_catalog';
+import type { PublishGenerativePresentationRequest } from '@openkit/app-api-schemas';
 import {
   GENERATIVE_UI_NATIVE_CATALOG_ID,
   GENERATIVE_UI_PROTOCOL_VERSION,
   type GenerativeUiAction,
   type GenerativeUiKernelRecordsSource,
-  type PublishGenerativePresentationRequest,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import { filterConstrainsRecordId } from '../generative-kernel/filter.js';

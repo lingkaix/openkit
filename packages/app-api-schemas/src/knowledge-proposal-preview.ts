@@ -1,6 +1,7 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
+import { KnowledgeManagerDraftedProposalSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { KnowledgeManagerDraftedProposalSchema } from './knowledge-manager.js';
+
 import { KnowledgeNotebookEditPathSchema } from './knowledge-notebook.js';
 
 /** Maximum exact UTF-16 text per version in one Proposal preview response. */

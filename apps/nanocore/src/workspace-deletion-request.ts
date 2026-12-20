@@ -15,7 +15,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { WorkspaceBackupIdSchema, WorkspaceDeletionPhaseSchema } from '@openkit/app-api-schemas';
 import {
   AuditEventIdSchema,
   allocateEntityId,
@@ -25,6 +24,7 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { WorkspaceBackupIdSchema, WorkspaceDeletionPhaseSchema } from '@openkit/protocol/retained';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import { z } from 'zod';
 import type { CoreDb } from './storage/db.js';

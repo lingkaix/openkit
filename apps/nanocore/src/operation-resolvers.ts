@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type {
   OperationDefinition,
+  OperationId,
   OperationMutationTarget,
   OperationTarget,
 } from '@openkit/app-api-schemas';
@@ -81,6 +82,19 @@ export interface OperationAdmissionDependencies {
     import('./config/runtime-config.js').RuntimeConfigManager,
     'current'
   >;
+}
+
+const canonicalOperationIdByDefinition = new WeakMap<OperationDefinition, OperationId>(
+  (Object.entries(OPERATION_DEFINITIONS) as [OperationId, OperationDefinition][]).map(
+    ([id, definition]) => [definition, id]
+  )
+);
+
+/** Derives canonical operation identity by reference from OPERATION_DEFINITIONS; nonmembers return null. */
+export function canonicalOperationIdForDefinition(
+  definition: OperationDefinition
+): OperationId | null {
+  return canonicalOperationIdByDefinition.get(definition) ?? null;
 }
 
 /** E1 covers new Agent execution; reads, response recording, cancellation and Core-local administration stay available. */
@@ -655,7 +669,8 @@ export async function admitOperation(
   // Preserve the resource owner's refusal before applying additional credential ceilings.
   if (
     !permitsEntry({
-      definition,
+      operationId: canonicalOperationIdForDefinition(definition),
+      policyOperation: definition.policyOperation,
       input: {
         scope: input.scope,
         forMcpClient: input.forMcpClient,

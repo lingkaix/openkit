@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
+
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { importWorkspaceLightAppDefinition } from '../catalog/light-app-catalog.js';

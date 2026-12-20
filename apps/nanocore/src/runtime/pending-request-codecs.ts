@@ -1,4 +1,3 @@
-import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   AssistantHandoffSchema,
   ItemIdSchema,
@@ -7,6 +6,7 @@ import {
   UserInputQuestionSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import type { RaisePendingRequestInput } from './pending-requests.js';

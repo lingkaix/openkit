@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { type ActorRef, type AuditEvent, readRetainedV1 } from '@openkit/protocol';
 import {
   StagedWorkspaceReviewReaderSchema,
   StagedWorkspaceReviewSchema,
@@ -9,8 +10,7 @@ import {
   WorkspaceSyncReviewItemSchema,
   WorkspaceSyncReviewPatchPayloadSchema,
   workspaceSyncReviewPatchBytes,
-} from '@openkit/app-api-schemas';
-import { type ActorRef, type AuditEvent, readRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';

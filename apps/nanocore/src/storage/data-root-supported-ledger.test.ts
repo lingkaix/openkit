@@ -11,8 +11,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { parseDataRootBackupManifest } from '@openkit/config-schema';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import { BootConfigError } from '../config/mode.js';

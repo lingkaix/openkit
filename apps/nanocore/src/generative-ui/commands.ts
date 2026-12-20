@@ -1,20 +1,9 @@
 import { createHash } from 'node:crypto';
 import type {
-  GenerativePresentation,
   GenerativePresentationDataModelResponse,
   GenerativePresentationResourceResponse,
   GenerativeUiA2uiAction,
-  GenerativeUiAction,
-  GenerativeUiItemSource,
-  GenerativeUiKernelRecordsSource,
-  LightAppAdmittedField,
-  LightAppRecord,
   PublishGenerativePresentationRequest,
-} from '@openkit/app-api-schemas';
-import {
-  GENERATIVE_UI_NATIVE_CATALOG_ID,
-  GENERATIVE_UI_PROTOCOL_VERSION,
-  GenerativeUiSourceSchema,
 } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
@@ -27,6 +16,17 @@ import {
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
+import {
+  GENERATIVE_UI_NATIVE_CATALOG_ID,
+  GENERATIVE_UI_PROTOCOL_VERSION,
+  type GenerativePresentation,
+  type GenerativeUiAction,
+  type GenerativeUiItemSource,
+  type GenerativeUiKernelRecordsSource,
+  GenerativeUiSourceSchema,
+  type LightAppAdmittedField,
+  type LightAppRecord,
+} from '@openkit/protocol/retained';
 import {
   canDiscloseThreadToAudience,
   isThreadIdVisible,

@@ -1,4 +1,4 @@
-import type { EvaluationCandidate } from '@openkit/app-api-schemas';
+import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TextField as AriaTextField, FileTrigger, Label, TextArea } from 'react-aria-components';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';

@@ -5,15 +5,14 @@ import { lstat, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
-import type {
-  ApplyKnowledgeSchemaResponse,
-  OpenKitAccessTokenScope,
-  ServerEvidenceBundleRecord,
-  WorkspaceBlocker,
-  WorkspaceReconciliationRecord,
-} from '@openkit/app-api-schemas';
+import type { ApplyKnowledgeSchemaResponse, WorkspaceBlocker } from '@openkit/app-api-schemas';
 import { UserIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import type {
+  OpenKitAccessTokenScope,
+  ServerEvidenceBundleRecord,
+  WorkspaceReconciliationRecord,
+} from '@openkit/protocol/retained';
 import {
   createPrivateTreeSync,
   ensureCanonicalDirectory,
@@ -5210,7 +5209,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     if (kernelStatus.state !== 'ready') return kernelStatus;
     const owner = 'communication';
     let claimedOpening: Opening | undefined;
-    let bound = false;
+    let _bound = false;
     try {
       const {
         observeAuthority,
@@ -5524,7 +5523,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const reconciled = await attention.reconcile();
       if (reconciled.state !== 'ready') return reconciled;
       opening.communicationRelayWake = tryStartRelay;
-      bound = true;
+      _bound = true;
       return {
         state: 'ready',
         value: {
@@ -9797,7 +9796,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     input: ControlWorkspaceReviewDecision,
     changeSetId: string
-  ): Promise<import('@openkit/app-api-schemas').WorkspaceSyncReviewItem> {
+  ): Promise<import('@openkit/protocol/retained').WorkspaceSyncReviewItem> {
     input = freezeEntry(input);
     try {
       const reply = await this.#entry.execute({
@@ -10392,7 +10391,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async evaluationCandidate(
     database: string,
     input: ControlEvaluationCandidate
-  ): Promise<import('@openkit/app-api-schemas').CandidateSetRecord> {
+  ): Promise<import('@openkit/protocol/retained').CandidateSetRecord> {
     input = freezeEntry(input);
     try {
       const reply = await this.#entry.execute({

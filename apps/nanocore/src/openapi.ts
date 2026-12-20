@@ -1,17 +1,10 @@
 import { createHash } from 'node:crypto';
 
 import {
-  AcceptWorkspaceInvitationRequestSchema,
   AppUpdateStatusResponseSchema,
-  CreateWorkspaceInvitationRequestSchema,
   CreateWorkspaceVaultGrantRequestSchema,
   CreateWorkspaceVaultSecretRequestSchema,
-  DeclineWorkspaceInvitationRequestSchema,
-  DeleteWorkspaceRequestSchema,
-  DisableUserRequestSchema,
-  DisableUserResponseSchema,
   type JsonOperationId,
-  LeaveWorkspaceRequestSchema,
   ListPluginCatalogResponseSchema,
   ListSkillCatalogResponseSchema,
   ListWorkspaceInvitationsResponseSchema,
@@ -25,12 +18,8 @@ import {
   operationUsesBootstrapSecret,
   RecoverDeletedWorkspaceRequestSchema,
   RecoverDeletedWorkspaceResponseSchema,
-  RecoverWorkspaceAccessRequestSchema,
-  RemoveWorkspaceMemberRequestSchema,
-  RevokeWorkspaceInvitationRequestSchema,
   RotateWorkspaceVaultSecretRequestSchema,
   SetProviderApiKeyRequestSchema,
-  TransferWorkspaceOwnershipRequestSchema,
   VaultAdminBootstrapCodexAuthJsonRequestSchema,
   VaultAdminRebindWorkspaceReferenceRequestSchema,
   VaultAdminUnlockRequestSchema,
@@ -51,6 +40,19 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  AcceptWorkspaceInvitationRequestSchema,
+  CreateWorkspaceInvitationRequestSchema,
+  DeclineWorkspaceInvitationRequestSchema,
+  DeleteWorkspaceRequestSchema,
+  DisableUserRequestSchema,
+  DisableUserResponseSchema,
+  LeaveWorkspaceRequestSchema,
+  RecoverWorkspaceAccessRequestSchema,
+  RemoveWorkspaceMemberRequestSchema,
+  RevokeWorkspaceInvitationRequestSchema,
+  TransferWorkspaceOwnershipRequestSchema,
+} from '@openkit/protocol/retained';
 import type { Env, Handler, Hono } from 'hono';
 import { z } from 'zod';
 

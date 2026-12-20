@@ -1,4 +1,4 @@
-import type { WorkspaceSyncReviewItem } from '@openkit/app-api-schemas';
+import type { WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { WorkspaceDb } from './db.js';
 import { nativeProductScope } from './workspace-file-records.js';

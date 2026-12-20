@@ -1,7 +1,7 @@
 import {
   type ServerEvidenceBundleRecord,
   ServerEvidenceBundleRecordSchema,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import type Database from 'better-sqlite3';
 import { assertControlProductWriter } from './control-product-writer.js';
 import type { StorageResult } from './core-write-ports.js';

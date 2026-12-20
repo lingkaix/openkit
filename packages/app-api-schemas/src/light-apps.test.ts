@@ -1,6 +1,9 @@
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
+import {
+  LightAppAdmittedSchemaSchema,
+  LightAppSchemaInputSchema,
+} from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
-import { LightAppAdmittedSchemaSchema, LightAppSchemaInputSchema } from './light-apps.js';
 
 const workspaceId = allocateEntityId('ws');
 const knowledgeBaseId = allocateEntityId('kb');

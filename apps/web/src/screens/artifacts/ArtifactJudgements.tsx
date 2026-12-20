@@ -1,5 +1,5 @@
-import type { JudgementRecord } from '@openkit/app-api-schemas';
 import { createRequestId } from '@openkit/core-client';
+import type { JudgementRecord } from '@openkit/protocol/retained';
 import { useState } from 'react';
 import { Button, InlineAlert, Skeleton, TextField } from '../../primitives';
 import {

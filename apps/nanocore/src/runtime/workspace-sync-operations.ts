@@ -15,9 +15,8 @@ import {
   ListWorkspaceSyncReviewsResponseSchema,
   SubmitWorkspaceRecoveryDecisionResponseSchema,
   SubmitWorkspaceSyncReviewDecisionResponseSchema,
-  type WorkspaceApplyResult,
-  type WorkspaceSyncReviewItem,
 } from '@openkit/app-api-schemas';
+import type { WorkspaceApplyResult, WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { listArtifactReviews } from '../artifact-reviews.js';

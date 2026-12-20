@@ -1,7 +1,7 @@
 import {
   WorkspaceInputSnapshotSchema,
   WorkspaceMaterializationRecordSchema,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Exact original handoff facts; no authority boolean, SQL or callback crosses the wire. */

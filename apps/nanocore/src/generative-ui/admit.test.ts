@@ -3,7 +3,8 @@ import { ButtonApi, ListApi, TextApi, TextFieldApi } from '@a2ui/web_core/v0_9/b
 import {
   GENERATIVE_UI_NATIVE_CATALOG_ID,
   GENERATIVE_UI_PROTOCOL_VERSION,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
+
 import { describe, expect, it } from 'vitest';
 
 import { KernelCommandError } from '../generative-kernel/errors.js';

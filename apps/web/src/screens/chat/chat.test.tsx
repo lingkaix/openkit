@@ -1,4 +1,4 @@
-import type { AuthorizedWorkspaceSummary, ThreadDashboardResponse } from '@openkit/app-api-schemas';
+import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import {
   ArtifactReferenceItemSchema,
@@ -7,6 +7,7 @@ import {
   TurnSchema,
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
+import type { AuthorizedWorkspaceSummary } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';

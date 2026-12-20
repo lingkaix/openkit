@@ -1,3 +1,7 @@
+import {
+  GENERATIVE_UI_NATIVE_CATALOG_ID,
+  GENERATIVE_UI_PROTOCOL_VERSION,
+} from '@openkit/protocol/retained';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 // openkit-test-platform: posix
 
@@ -5,10 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  GENERATIVE_UI_NATIVE_CATALOG_ID,
-  GENERATIVE_UI_PROTOCOL_VERSION,
-} from '@openkit/app-api-schemas';
+
 import { PresentationIdSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';

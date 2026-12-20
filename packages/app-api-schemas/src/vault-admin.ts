@@ -4,9 +4,10 @@ import {
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { InjectionVisibilitySchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
-import { InjectionVisibilitySchema, WorkspaceVaultGrantSchema } from './vault-injection.js';
+import { WorkspaceVaultGrantSchema } from './vault-injection.js';
 
 /** Vault admin backend kinds exposed through the App API. */
 export const VaultAdminBackendKindSchema = z.enum(['encrypted-file']);

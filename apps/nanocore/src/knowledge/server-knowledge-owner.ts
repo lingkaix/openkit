@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { RegisterKnowledgeSourceRequestSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, KnowledgeSourceIdSchema, RequestIdSchema } from '@openkit/protocol';
+import { RegisterKnowledgeSourceRequestSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {

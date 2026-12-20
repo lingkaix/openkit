@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { WorkspaceSnapshotReportSchema } from '@openkit/app-api-schemas';
 import { RequestIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { WorkspaceSnapshotReportSchema } from '@openkit/protocol/retained';
 import {
   copyVerifiedFile,
   readCanonicalPathIdentity,

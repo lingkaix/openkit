@@ -2,12 +2,6 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import type {
-  WorkspaceInputSnapshot,
-  WorkspaceMaterializationRecord,
-  WorkspaceSynchronizationBackendKind,
-} from '@openkit/app-api-schemas';
-import { workspaceSyncReviewPatchBytes } from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
   type SessionWorkspaceMaterializationPlan,
@@ -26,6 +20,12 @@ import {
   type StopReason,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import type {
+  WorkspaceInputSnapshot,
+  WorkspaceMaterializationRecord,
+  WorkspaceSynchronizationBackendKind,
+} from '@openkit/protocol/retained';
+import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { readSupportedAgentSetupFeatures } from '../agents/setup-resolver.js';
 import { publishedErrorMessage } from '../api-errors.js';

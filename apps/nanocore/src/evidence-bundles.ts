@@ -13,13 +13,13 @@ import { createHash } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readRetainedV1 } from '@openkit/protocol';
 import {
   type EvidenceBundleRecord,
   EvidenceBundleRecordSchema,
   type ServerEvidenceBundleRecord,
   ServerEvidenceBundleRecordSchema,
-} from '@openkit/app-api-schemas';
-import { readRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   ensureCanonicalDirectory,

@@ -1,9 +1,9 @@
+import { ActorRefSchema, AuditEventSchema } from '@openkit/protocol';
 import {
   StagedWorkspaceReviewSchema,
   WorkspaceApplyResultSchema,
   WorkspaceSyncReviewItemSchema,
-} from '@openkit/app-api-schemas';
-import { ActorRefSchema, AuditEventSchema } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Exact original nonaccepted decision facts; no SQL, callback or authority decision crosses the wire. */

@@ -1,4 +1,3 @@
-import { GenerativePresentationSchema } from '@openkit/app-api-schemas';
 import {
   ItemSchema,
   RequestIdSchema,
@@ -6,6 +5,7 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { GenerativePresentationSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Exact domain tuple; immutable bodies use the existing native binary reservation, not JSON-envelope capacity. */

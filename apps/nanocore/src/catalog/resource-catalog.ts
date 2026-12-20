@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { LightAppSchemaInputSchema } from '@openkit/app-api-schemas';
 import {
   type CatalogProducer,
   digestMcpConfig,
@@ -37,6 +36,7 @@ import {
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
+import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   directoryContainsFiles,

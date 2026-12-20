@@ -2,12 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import {
   GENERATIVE_UI_NATIVE_CATALOG_ID,
   GENERATIVE_UI_PROTOCOL_VERSION,
   type LightAppSchemaInput,
-} from '@openkit/app-api-schemas';
-import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createLightApp,

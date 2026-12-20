@@ -1,8 +1,13 @@
 // openkit-test-platform: posix
+
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { ConversationRetrievalTrace, KnowledgeRetrievalTrace } from '@openkit/app-api-schemas';
+import type {
+  ConversationRetrievalTrace,
+  KnowledgeRetrievalTrace,
+} from '@openkit/protocol/retained';
+
 import { describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
 

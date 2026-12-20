@@ -1,11 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
+import { EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { UserActorRefSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
-  EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS,
   type EvaluationCandidate,
   type JudgementRecord,
   JudgementRecordSchema,
-} from '@openkit/app-api-schemas';
-import { UserActorRefSchema, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { ArtifactAuthorityError } from './artifact-authority.js';
 import { ArtifactReviewError } from './artifact-review-codecs.js';
 import { executeControlReviewCommand, getArtifactReview } from './artifact-reviews.js';

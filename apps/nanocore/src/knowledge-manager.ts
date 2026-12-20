@@ -1,5 +1,4 @@
 import type {
-  KnowledgeManagerCallerSchema,
   KnowledgeManagerDraftProposalResponse,
   KnowledgeManagerHealthCheckResponse,
   KnowledgeManagerPrepareContextResponse,
@@ -7,6 +6,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { KnowledgeNotebookPageSchema, RetrievalTraceReference } from '@openkit/protocol';
 import { allocateEntityId } from '@openkit/protocol';
+import type { KnowledgeManagerCallerSchema } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { parseOkfDocument, stringFrontmatterField } from './knowledge/okf.js';
 import type { KnowledgeProposalRecord } from './lib/store.js';

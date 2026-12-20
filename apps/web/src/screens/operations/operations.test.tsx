@@ -3,7 +3,6 @@ import {
   CancelSchedulerAdmissionResponseSchema,
   ConversationNavigationResponseSchema,
   InterruptedWorkerStateSchema,
-  RetryInterruptedWorkerCheckpointResponseSchema,
   RetrySchedulerAdmissionResponseSchema,
   SchedulerAdmissionReadModelSchema,
   ThreadDashboardResponseSchema,
@@ -16,6 +15,7 @@ import {
   ProductTurnSchema,
   ThreadSchema,
 } from '@openkit/protocol';
+import { RetryInterruptedWorkerCheckpointResponseSchema } from '@openkit/protocol/retained';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';

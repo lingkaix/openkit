@@ -1,10 +1,10 @@
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   type EvidenceBundleRecord,
   EvidenceBundleRecordSchema,
   type ServerEvidenceBundleRecord,
   ServerEvidenceBundleRecordSchema,
-} from '@openkit/app-api-schemas';
-import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 

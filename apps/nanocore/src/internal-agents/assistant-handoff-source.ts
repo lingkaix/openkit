@@ -1,4 +1,10 @@
-import { type ActorRef, responsibleUserIdForActor, workspaceIdForOwner } from '@openkit/protocol';
+import {
+  type ActorRef,
+  responsibleUserIdForActor,
+  type Turn,
+  workspaceIdForOwner,
+} from '@openkit/protocol';
+import type { NativeProductReads, NativeWorkspaceMetadata } from '../lib/native-product-reads.js';
 import type { FsStore } from '../lib/store.js';
 import {
   assistantPendingHandoffIds,
@@ -28,7 +34,24 @@ export function readAssistantTaskHandoffSource(
     readonly turnInput?: string;
   }
 ) {
-  const steps = assistantHandoffSourceSteps(store, workspaceDb, receiving, true);
+  const steps = assistantHandoffSourceSteps(
+    store,
+    workspaceDb,
+    receiving,
+    true,
+    function* (sourceDb, requestId, sourceWorkspaceId, parentThreadId) {
+      requireUsablePendingRequest(
+        sourceDb.sqlite,
+        requestId,
+        sourceWorkspaceId,
+        parentThreadId,
+        () =>
+          store
+            .listThreads(sourceWorkspaceId)
+            .flatMap((thread) => store.listThreadTurns(sourceWorkspaceId, thread.id))
+      );
+    }
+  );
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;
@@ -37,7 +60,7 @@ export function readAssistantTaskHandoffSource(
 
 /** Shares the exact original live Assistant proof, yielding only after released owner contributions. */
 export function* readAssistantTaskHandoffSourceSteps(
-  store: FsStore,
+  store: NativeProductReads,
   workspaceDb: WorkspaceDb,
   receiving: Parameters<typeof readAssistantTaskHandoffSource>[2]
 ): Generator<
@@ -45,15 +68,40 @@ export function* readAssistantTaskHandoffSourceSteps(
   { readonly sourceInputHash: string; readonly sourceTurnId: string } | null,
   void
 > {
-  return yield* assistantHandoffSourceSteps(store, workspaceDb, receiving, false);
+  return yield* assistantHandoffSourceSteps(
+    store,
+    workspaceDb,
+    receiving,
+    false,
+    function* (sourceDb, requestId, sourceWorkspaceId, parentThreadId) {
+      yield* requireUsablePendingRequestSteps(
+        sourceDb.sqlite,
+        requestId,
+        sourceWorkspaceId,
+        parentThreadId,
+        function* () {
+          const turns: Turn[] = [];
+          for (const thread of yield* store.listThreadsSteps(sourceWorkspaceId))
+            turns.push(...(yield* store.listThreadTurnsSteps(sourceWorkspaceId, thread.id)));
+          return turns;
+        }
+      );
+    }
+  );
 }
 
 /** Keeps original synchronous Pending and receipt cuts local to their owning reads. */
 function* assistantHandoffSourceSteps(
-  store: FsStore,
+  store: NativeProductReads,
   workspaceDb: WorkspaceDb,
   receiving: Parameters<typeof readAssistantTaskHandoffSource>[2],
-  synchronousLeafReads: boolean
+  synchronousLeafReads: boolean,
+  requireUsableRequest: (
+    sourceDb: WorkspaceDb,
+    requestId: string,
+    sourceWorkspaceId: string,
+    parentThreadId: string
+  ) => Generator<void, void, void>
 ): Generator<
   void,
   { readonly sourceInputHash: string; readonly sourceTurnId: string } | null,
@@ -76,7 +124,7 @@ function* assistantHandoffSourceSteps(
         commandInputHash(receiving.triggerActor) !== commandInputHash(worker.triggerActor))
     )
       return null;
-    let sourceWorkspace: ReturnType<FsStore['listWorkspaces']>[number] | undefined;
+    let sourceWorkspace: NativeWorkspaceMetadata | undefined;
     for (const workspace of yield* store.listWorkspacesSteps()) {
       const threads = yield* store.listThreadsSteps(workspace.id);
       if (threads.some((candidate) => candidate.id === thread.parentThreadId)) {
@@ -137,31 +185,12 @@ function* assistantHandoffSourceSteps(
           candidate.deliveryTurnId === source.id && candidate.requesterKind === 'assistant'
       );
       for (const candidate of associated) {
-        if (synchronousLeafReads) {
-          requireUsablePendingRequest(
-            sourceDb.sqlite,
-            candidate.requestId,
-            sourceWorkspace.id,
-            thread.parentThreadId,
-            () =>
-              store
-                .listThreads(sourceWorkspace!.id)
-                .flatMap((thread) => store.listThreadTurns(sourceWorkspace!.id, thread.id))
-          );
-        } else {
-          yield* requireUsablePendingRequestSteps(
-            sourceDb.sqlite,
-            candidate.requestId,
-            sourceWorkspace.id,
-            thread.parentThreadId,
-            function* () {
-              const turns: ReturnType<FsStore['listThreadTurns']> = [];
-              for (const thread of yield* store.listThreadsSteps(sourceWorkspace!.id))
-                turns.push(...(yield* store.listThreadTurnsSteps(sourceWorkspace!.id, thread.id)));
-              return turns;
-            }
-          );
-        }
+        yield* requireUsableRequest(
+          sourceDb,
+          candidate.requestId,
+          sourceWorkspace.id,
+          thread.parentThreadId
+        );
       }
       const sourceInputHash = assistantPendingOutcomeSourceHash(source, associated, userId);
       const ids = assistantPendingHandoffIds(

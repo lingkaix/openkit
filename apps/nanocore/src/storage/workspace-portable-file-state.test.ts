@@ -3,11 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  KnowledgeRetrievalResponseSchema,
-  WorkspaceExportResponseSchema,
-} from '@openkit/app-api-schemas';
+import { WorkspaceExportResponseSchema } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
+import { KnowledgeRetrievalResponseSchema } from '@openkit/protocol/retained';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { createApp } from '../app.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';

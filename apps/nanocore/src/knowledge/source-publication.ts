@@ -24,6 +24,7 @@ import {
   readKnowledgeMounts,
 } from '../config/knowledge-base.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import type { KnowledgeRetrievalAccess } from '../retrieval-knowledge-adapter.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import { notebookWriteInfluence } from '../security/notebook-influence.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
@@ -52,7 +53,9 @@ export interface SourcePublication {
   readonly sourceTurnId?: string | null;
   readonly owner: SourcePointerOwner;
   readonly database: NotebookPublicationOwner;
-  readonly access: Parameters<typeof deriveManagedSourceAccess>[0]['access'];
+  readonly access: Omit<KnowledgeRetrievalAccess, 'store'> & {
+    readonly store?: KnowledgeRetrievalAccess['store'];
+  };
   readonly producer: ActorRef & { readonly kind: 'user' | 'agent' };
   readonly requestId: string;
   readonly commandInput: unknown;

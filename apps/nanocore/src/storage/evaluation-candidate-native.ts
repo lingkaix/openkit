@@ -4,7 +4,8 @@ import {
   CandidateSetRecordReaderSchema,
   CandidateSetRecordSchema,
   EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
+
 import { IdempotencyKeyConflictError } from '../operation-error.js';
 import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
 import {

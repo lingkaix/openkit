@@ -1,6 +1,6 @@
-import type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 
-export type { OpenKitAccessTokenScope } from '@openkit/app-api-schemas';
+export type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 

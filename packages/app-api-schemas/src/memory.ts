@@ -6,10 +6,18 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  KnowledgeManagerDraftedProposalSchema,
+  KnowledgeProposalReviewSchema,
+  KnowledgeRetrievalResponseSchema,
+  KnowledgeSourceSchema,
+  RegisterKnowledgeSourceRequestSchema,
+  RetrieveKnowledgeRequestSchema,
+  validKnowledgeProposalShape,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   KnowledgeProposalApplicationSchema,
-  KnowledgeProposalReviewSchema,
   SubmitKnowledgeProposalDecisionRequestSchema,
 } from './action-center.js';
 import {
@@ -19,14 +27,7 @@ import {
   KnowledgeMaintenanceResponseSchema,
   KnowledgeTellRequestSchema,
 } from './knowledge-agent.js';
-import {
-  KnowledgeManagerDraftedProposalSchema,
-  KnowledgeRetrievalResponseSchema,
-  KnowledgeSourceSchema,
-  RegisterKnowledgeSourceRequestSchema,
-  RetrieveKnowledgeRequestSchema,
-  validKnowledgeProposalShape,
-} from './knowledge-manager.js';
+
 import {
   KnowledgeNotebookPageIdSchema,
   KnowledgeNotebookPathSchema,

@@ -42,10 +42,10 @@ import {
   EMPTY_POLICY_DOCUMENT,
   policyResourceUser,
   policyResourceWorkspace,
-  policyScopeContains,
   preparePolicyDocument,
   validatePolicyDocument,
 } from './statements.js';
+import { policyScopeContains } from './workspace-access.js';
 
 /** A statement from the single admitted Policy collection. */
 type PolicyStatement = PolicyDocumentV1['statements'][number];

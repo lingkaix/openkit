@@ -1,10 +1,11 @@
-import type { WorkspaceDeletionState, WorkspaceSnapshotReport } from '@openkit/app-api-schemas';
+import type { WorkspaceDeletionState } from '@openkit/app-api-schemas';
 import {
   ApiCallError,
   createRequestId,
   parseWorkspaceSharingError,
   type WorkspaceRecord,
 } from '@openkit/core-client';
+import type { WorkspaceSnapshotReport } from '@openkit/protocol/retained';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';

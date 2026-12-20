@@ -4,7 +4,6 @@ import {
   ThreadIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { z } from 'zod';
 import {
   BindThreadMaterialRequestSchema,
   BindThreadMaterialResponseSchema,
@@ -12,17 +11,20 @@ import {
   CreateWorkspaceMaterialResponseSchema,
   ExcludeThreadMaterialRequestSchema,
   ExcludeThreadMaterialResponseSchema,
-  GetThreadMaterialResponseSchema,
-  GetWorkspaceMaterialResponseSchema,
-  GetWorkspaceMaterialRevisionResponseSchema,
-  ListWorkspaceMaterialRevisionsResponseSchema,
-  ListWorkspaceMaterialsResponseSchema,
   RestoreThreadMaterialRequestSchema,
   RestoreThreadMaterialResponseSchema,
   SaveWorkspaceMaterialRevisionRequestSchema,
   SaveWorkspaceMaterialRevisionResponseSchema,
   UnbindThreadMaterialRequestSchema,
   UnbindThreadMaterialResponseSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+import {
+  GetThreadMaterialResponseSchema,
+  GetWorkspaceMaterialResponseSchema,
+  GetWorkspaceMaterialRevisionResponseSchema,
+  ListWorkspaceMaterialRevisionsResponseSchema,
+  ListWorkspaceMaterialsResponseSchema,
 } from './material.js';
 import type { OperationDefinition } from './operation-contract.js';
 

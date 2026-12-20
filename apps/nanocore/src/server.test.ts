@@ -17,7 +17,6 @@ import { setImmediate } from 'node:timers/promises';
 import {
   CancelSchedulerAdmissionResponseSchema,
   DataRootBackupVerifyResponseSchema,
-  KnowledgeRetrievalTraceSchema,
   ListHumanAttentionResponseSchema,
   ListSchedulerAdmissionsResponseSchema,
   ListServerAuditEventsResponseSchema,
@@ -48,6 +47,7 @@ import {
   ThreadSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { KnowledgeRetrievalTraceSchema } from '@openkit/protocol/retained';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { CreateAppOptions, createApp as createNanoCoreApp } from './app.js';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from './audit-events.js';

@@ -1,7 +1,4 @@
 import { InvitationIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
-import { z } from 'zod';
-import { HumanDisplayNameInputLimitSchema, HumanEmailInputLimitSchema } from './auth.js';
-import type { OperationDefinition } from './operation-contract.js';
 import {
   AcceptWorkspaceInvitationRequestSchema,
   CreateWorkspaceInvitationRequestSchema,
@@ -9,22 +6,29 @@ import {
   DeleteWorkspaceRequestSchema,
   DisableUserRequestSchema,
   DisableUserResponseSchema,
+  HumanDisplayNameInputLimitSchema,
+  HumanEmailInputLimitSchema,
   LeaveWorkspaceRequestSchema,
-  ListWorkspaceInvitationsResponseSchema,
-  ListWorkspaceMembersResponseSchema,
-  RecoverDeletedWorkspaceRequestSchema,
-  RecoverDeletedWorkspaceResponseSchema,
   RecoverWorkspaceAccessRequestSchema,
   RemoveWorkspaceMemberRequestSchema,
   RetireQuarantinedWorkspaceRequestSchema,
   RevokeWorkspaceInvitationRequestSchema,
   TransferWorkspaceOwnershipRequestSchema,
+  WorkspaceRetirementResponseSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+
+import type { OperationDefinition } from './operation-contract.js';
+import {
+  ListWorkspaceInvitationsResponseSchema,
+  ListWorkspaceMembersResponseSchema,
+  RecoverDeletedWorkspaceRequestSchema,
+  RecoverDeletedWorkspaceResponseSchema,
   WorkspaceAccessRecoveryResponseSchema,
   WorkspaceDeletionResponseSchema,
   WorkspaceInvitationMutationResponseSchema,
   WorkspaceMemberMutationResponseSchema,
   WorkspaceOwnershipMutationResponseSchema,
-  WorkspaceRetirementResponseSchema,
 } from './workspace-sharing.js';
 
 /** Canonical Workspace lifecycle contracts; Core receipts, authority and deletion phases retain their existing owners. */

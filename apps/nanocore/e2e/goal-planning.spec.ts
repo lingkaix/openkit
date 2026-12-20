@@ -1,10 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import {
-  type GoalView,
-  GoalViewSchema,
-  type ThreadDashboardResponse,
-} from '@openkit/app-api-schemas';
+import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal } from '@openkit/protocol';
+import { type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
 import { testGoalDomainProposal } from '../dist/test-support/goal-domain.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';

@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -10,6 +9,7 @@ import {
   UserIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { WorkInputRef } from './storage/control-kernel-port.js';
 import { commandInputHash } from './storage/control-store-input.js';

@@ -1,9 +1,6 @@
-import {
-  LightAppDefinitionExportSchema,
-  LightAppSchemaInputSchema,
-  type OperationOutput,
-} from '@openkit/app-api-schemas';
+import { LightAppDefinitionExportSchema, type OperationOutput } from '@openkit/app-api-schemas';
 import { createRequestId } from '@openkit/core-client';
+import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';

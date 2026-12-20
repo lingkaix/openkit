@@ -1,85 +1,17 @@
 import {
-  ActorRefSchema,
-  CollectionIdSchema,
-  FieldIdSchema,
-  ItemIdSchema,
   PresentationIdSchema,
-  RequestIdSchema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
-  WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { z } from 'zod';
-
-/** Native OpenKit A2UI catalog identity. */
-export const GENERATIVE_UI_NATIVE_CATALOG_ID = 'urn:openkit:a2ui:catalog:native:v1' as const;
-
-/** A2UI protocol version retained by the initial native contract. */
-export const GENERATIVE_UI_PROTOCOL_VERSION = 'v0.9' as const;
-
-/** Kernel list query retained with one kernel-records source. */
-export const GenerativeUiKernelQuerySchema = z
-  .object({
-    page: z.number().int().positive().max(100).optional(),
-    perPage: z.number().int().positive().max(100).optional(),
-    filter: z.string().max(2048).optional(),
-    sort: z.string().max(256).optional(),
-    fields: z.string().max(2048).optional(),
-  })
-  .strict();
-
-/** Source bound to one Kernel collection query. */
-export const GenerativeUiKernelRecordsSourceSchema = z
-  .object({
-    kind: z.literal('kernel-records'),
-    appId: z.string().uuid(),
-    collectionId: CollectionIdSchema,
-    schemaRevision: z.number().int().positive(),
-    query: GenerativeUiKernelQuerySchema,
-  })
-  .strict();
-
-/** Source bound to exact retained text from a completed assistant-message or tool-call Item. */
-export const GenerativeUiItemSourceSchema = z
-  .object({
-    kind: z.literal('item'),
-    itemId: ItemIdSchema,
-    contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  })
-  .strict();
-
-/** Closed initial source bindings. */
-export const GenerativeUiSourceSchema = z.discriminatedUnion('kind', [
-  GenerativeUiKernelRecordsSourceSchema,
+import {
+  GENERATIVE_UI_PROTOCOL_VERSION,
+  GenerativePresentationSchema,
+  GenerativeUiActionSchema,
   GenerativeUiItemSourceSchema,
-]);
-
-/** Explicit refresh action with no extra fields. */
-export const GenerativeUiRefreshActionSchema = z
-  .object({
-    name: z.string().min(1).max(64),
-    componentId: z.string().min(1).max(128),
-    kind: z.literal('refresh'),
-  })
-  .strict();
-
-/** Exact-record Kernel update action. */
-export const GenerativeUiKernelRecordUpdateActionSchema = z
-  .object({
-    name: z.string().min(1).max(64),
-    componentId: z.string().min(1).max(128),
-    kind: z.literal('kernel-record-update'),
-    recordId: z.string().uuid(),
-    writableFieldIds: z.array(FieldIdSchema).min(1).max(16),
-  })
-  .strict();
-
-/** Closed initial action bindings. */
-export const GenerativeUiActionSchema = z.discriminatedUnion('kind', [
-  GenerativeUiRefreshActionSchema,
-  GenerativeUiKernelRecordUpdateActionSchema,
-]);
+  GenerativeUiKernelRecordsSourceSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
 
 /** Native A2UI client action event. */
 export const GenerativeUiA2uiActionSchema = z
@@ -136,39 +68,6 @@ export const PublishGenerativePresentationRequestSchema = z
     path: ['actions'],
   });
 
-/** Derived Item publication condition. */
-export const GenerativePresentationPublicationSchema = z.enum([
-  'published',
-  'unpublished',
-  'inconsistent',
-]);
-
-/** Immutable retained presentation. */
-export const GenerativePresentationSchema = z
-  .object({
-    id: PresentationIdSchema,
-    workspaceId: WorkspaceIdSchema,
-    threadId: ThreadIdSchema,
-    turnId: TurnIdSchema,
-    itemId: ItemIdSchema,
-    createdAt: TimestampSchema,
-    actor: ActorRefSchema,
-    requestId: RequestIdSchema.nullable(),
-    originRequestId: RequestIdSchema.nullable(),
-    semanticInputHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    title: z.string().min(1),
-    fallbackText: z.string().min(1),
-    protocolVersion: z.literal(GENERATIVE_UI_PROTOCOL_VERSION),
-    catalogId: z.literal(GENERATIVE_UI_NATIVE_CATALOG_ID),
-    messages: z.array(z.unknown()).min(3).max(3),
-    contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    source: GenerativeUiSourceSchema,
-    actions: z.array(GenerativeUiActionSchema).max(8),
-    observedAt: TimestampSchema,
-    publication: GenerativePresentationPublicationSchema,
-  })
-  .strict();
-
 /** Publish result. */
 export const PublishGenerativePresentationResponseSchema = GenerativePresentationSchema;
 
@@ -221,16 +120,6 @@ export type RefreshGenerativePresentationRequest = z.infer<
 export type SubmitGenerativePresentationActionRequest = z.infer<
   typeof SubmitGenerativePresentationActionRequestSchema
 >;
-/** Retained presentation. */
-export type GenerativePresentation = z.infer<typeof GenerativePresentationSchema>;
-/** Kernel-records source. */
-export type GenerativeUiKernelRecordsSource = z.infer<typeof GenerativeUiKernelRecordsSourceSchema>;
-/** Item source. */
-export type GenerativeUiItemSource = z.infer<typeof GenerativeUiItemSourceSchema>;
-/** Source union. */
-export type GenerativeUiSource = z.infer<typeof GenerativeUiSourceSchema>;
-/** Action union. */
-export type GenerativeUiAction = z.infer<typeof GenerativeUiActionSchema>;
 /** Native A2UI action. */
 export type GenerativeUiA2uiAction = z.infer<typeof GenerativeUiA2uiActionSchema>;
 /** Data-model response. */

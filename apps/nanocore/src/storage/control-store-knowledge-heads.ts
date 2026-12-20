@@ -1,5 +1,4 @@
 import { isDeepStrictEqual } from 'node:util';
-import { KnowledgeProposalPageIdSchema } from '@openkit/app-api-schemas';
 import {
   KnowledgeBaseIdSchema,
   KnowledgeContentReferenceSchema,
@@ -7,6 +6,7 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { KnowledgeProposalPageIdSchema } from '@openkit/protocol/retained';
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import type { KnowledgeProposalReviewRecord } from '../lib/store.js';

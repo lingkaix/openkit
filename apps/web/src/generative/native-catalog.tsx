@@ -14,7 +14,8 @@ import {
   TextApi,
   TextFieldApi,
 } from '@a2ui/web_core/v0_9/basic_catalog';
-import { GENERATIVE_UI_NATIVE_CATALOG_ID } from '@openkit/app-api-schemas';
+import { GENERATIVE_UI_NATIVE_CATALOG_ID } from '@openkit/protocol/retained';
+
 import type { FC, ReactNode } from 'react';
 import { Button, Card, Switch, TextField } from '../primitives';
 

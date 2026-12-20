@@ -1,5 +1,5 @@
-import { type WorkspaceApplyResult, WorkspaceApplyResultSchema } from '@openkit/app-api-schemas';
 import { type ActorRef, type AuditEvent, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { type WorkspaceApplyResult, WorkspaceApplyResultSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import { recordWorkspaceEvidenceBundle } from '../evidence-bundles.js';

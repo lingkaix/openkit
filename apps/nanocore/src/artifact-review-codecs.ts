@@ -1,13 +1,4 @@
 import {
-  ArtifactMaterialProposalSchema,
-  ArtifactReviewRangeFeedbackSchema,
-  ArtifactReviewViewSchema,
-  JudgementRecordSchema,
-  SelectArtifactReviewCandidateRequestSchema,
-  SubmitArtifactReviewDecisionRequestSchema,
-  SubmitArtifactReviewDecisionResponseSchema,
-} from '@openkit/app-api-schemas';
-import {
   ActorRefSchema,
   ArtifactIdSchema,
   ArtifactSchema,
@@ -15,6 +6,15 @@ import {
   TimestampSchema,
   TurnIdSchema,
 } from '@openkit/protocol';
+import {
+  ArtifactMaterialProposalSchema,
+  ArtifactReviewRangeFeedbackSchema,
+  ArtifactReviewViewSchema,
+  JudgementRecordSchema,
+  SelectArtifactReviewCandidateRequestSchema,
+  SubmitArtifactReviewDecisionRequestSchema,
+  SubmitArtifactReviewDecisionResponseSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { ControlProductTransitionSchema } from './storage/control-store-product-records.js';
 

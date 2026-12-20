@@ -1,5 +1,4 @@
 import {
-  OpenKitAccessTokenScopeSchema,
   type VaultGrantRequestTerms,
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
@@ -19,6 +18,7 @@ import {
   WorkspaceIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {

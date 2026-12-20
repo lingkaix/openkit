@@ -1,4 +1,4 @@
-import type { CandidateSetRecord } from '@openkit/app-api-schemas';
+import type { CandidateSetRecord } from '@openkit/protocol/retained';
 import { sql } from 'drizzle-orm';
 import { check, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 

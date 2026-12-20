@@ -1,7 +1,8 @@
 import { AgentHealthSchema, AgentIdSchema } from '@openkit/protocol';
+import { GoalViewSchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import { AgentHealthRefreshResponseSchema, WorkspaceDashboardResponseSchema } from './dashboard.js';
-import { GoalViewSchema } from './goal.js';
+
 import { UpdateKnowledgeNotebookResponseSchema } from './knowledge-notebook.js';
 import { MemoryPublicationSchema } from './memory.js';
 

@@ -1,10 +1,10 @@
-import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   AccessTokenIdSchema,
   ThreadIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 // SQL owns each row's marker. These fixed payload schemas run only after native marker admission.

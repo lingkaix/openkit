@@ -11,7 +11,7 @@ export { assertCurrentWorkerCredentialAuthority } from './worker-credential-auth
 import { existsSync } from 'node:fs';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { GoalTaskLinkSchema, type MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
+
 import {
   type AgentEnvironmentCaptureCoverage,
   AgentEnvironmentCaptureCoverageSchema,
@@ -40,6 +40,7 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { GoalTaskLinkSchema, type MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import {
   WORKER_ADAPTER_SUPPLY_FORMS,
   workerSessionInputPaths,

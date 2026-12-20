@@ -2,13 +2,6 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import {
-  type KnowledgeRetrievalResponse,
-  KnowledgeRetrievalResponseSchema,
-  type KnowledgeRetrievalTrace,
-  KnowledgeRetrievalTraceSchema,
-  RetrieveKnowledgeRequestSchema,
-} from '@openkit/app-api-schemas';
-import {
   allocateEntityId,
   formatReferenceUri,
   isRecord,
@@ -17,6 +10,13 @@ import {
   type RetrievalTraceReference,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  type KnowledgeRetrievalResponse,
+  KnowledgeRetrievalResponseSchema,
+  type KnowledgeRetrievalTrace,
+  KnowledgeRetrievalTraceSchema,
+  RetrieveKnowledgeRequestSchema,
+} from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   clearDerivedIndexDirectory,
@@ -1193,7 +1193,11 @@ async function retrieveNotebookSelection(
 
 /** Resolves only the retained default collection after its caller admits the current owner. */
 function currentKnowledgePageScope(
-  input: { dataRoot: string; workspaceId: string; access?: KnowledgeRetrievalAccess },
+  input: {
+    dataRoot: string;
+    workspaceId: string;
+    access?: Parameters<typeof knowledgePageReadableSteps>[0]['access'];
+  },
   kind: 'workspace' | 'server' | 'user'
 ): string {
   if (kind === 'user') {
@@ -1224,7 +1228,7 @@ interface KnowledgeTraceReadInput extends KnowledgeTraceNativeRead {
   notebookRead?: WorkspaceNotebookRead | undefined;
   dataRoot: string;
   workspaceId: string;
-  access: KnowledgeRetrievalAccess;
+  access: Parameters<typeof knowledgePageReadableSteps>[0]['access'];
   retrievalTraceRef: RetrievalTraceReference;
 }
 
@@ -1333,7 +1337,7 @@ function* currentKnowledgeReferenceContentSteps(
   input: {
     dataRoot: string;
     workspaceId: string;
-    access: KnowledgeRetrievalAccess;
+    access: Parameters<typeof knowledgePageReadableSteps>[0]['access'];
     notebookRevision?: string | undefined;
     notebookRead?: WorkspaceNotebookRead | undefined;
   } & KnowledgeTraceNativeRead,

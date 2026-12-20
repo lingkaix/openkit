@@ -1,4 +1,4 @@
-import { LIGHT_APP_CAPABILITIES } from '@openkit/app-api-schemas';
+import { LIGHT_APP_CAPABILITIES } from '@openkit/protocol/retained';
 import { KernelCommandError } from './errors.js';
 
 const FILTER_BYTE_LIMIT = LIGHT_APP_CAPABILITIES.maxFilterBytes;

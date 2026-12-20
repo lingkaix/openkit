@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { readRetainedV1 } from '@openkit/protocol';
 import {
   type BackendWorkspaceHandle,
   BackendWorkspaceHandleReaderSchema,
@@ -9,9 +11,7 @@ import {
   type WorkspaceMaterializationRecord,
   WorkspaceMaterializationRecordReaderSchema,
   WorkspaceSynchronizationBackendKindSchema,
-} from '@openkit/app-api-schemas';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { readRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import {
   buildWorkspaceInputSnapshots,
   buildWorkspaceMaterializationRecords,

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { allocateEntityId } from '@openkit/protocol';
 import {
   LIGHT_APP_CAPABILITIES,
   LightAppAdmittedDefinitionSchema,
@@ -6,8 +7,7 @@ import {
   LightAppAdmittedSchemaSchema,
   type LightAppSchemaInput,
   LightAppSchemaInputSchema,
-} from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 
 import { KernelCommandError } from './errors.js';
 import { parseStrictJsonObject } from './json.js';

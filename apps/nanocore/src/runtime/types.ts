@@ -1,4 +1,3 @@
-import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import type { WorkspaceDataSourceCatalog, WorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import type {
   ActorRef,
@@ -7,6 +6,7 @@ import type {
   TurnSchema,
   UserInputResponseItemSchema,
 } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';

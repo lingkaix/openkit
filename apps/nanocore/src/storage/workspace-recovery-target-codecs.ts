@@ -1,5 +1,5 @@
-import { WorkspaceBackupIdSchema, WorkspaceSnapshotReportSchema } from '@openkit/app-api-schemas';
 import { RequestIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { WorkspaceBackupIdSchema, WorkspaceSnapshotReportSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { fileContentSchema } from './control-store-product-records.js';
 import { ControlCoreSharingActorSchema } from './workspace-sharing-codecs.js';

@@ -1,6 +1,5 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import type { ProductRetrievalTrace } from '@openkit/app-api-schemas';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   compareCodeUnits,
@@ -9,6 +8,7 @@ import {
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
+import type { ProductRetrievalTrace } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   readCanonicalTextFile,

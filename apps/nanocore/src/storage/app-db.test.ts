@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { KernelCommandContext } from '../generative-kernel/commands.js';

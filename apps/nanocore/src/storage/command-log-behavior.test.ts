@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
+
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createBetterAuth } from '../auth/better-auth.js';
 import { FsStore } from '../lib/store.js';

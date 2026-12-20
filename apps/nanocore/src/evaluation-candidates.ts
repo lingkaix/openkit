@@ -1,20 +1,22 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  type CandidateSetRecord,
-  CandidateSetRecordReaderSchema,
-  CandidateSetRecordSchema,
   type CreateCandidateSetRequest,
   CreateCandidateSetRequestSchema,
   EVALUATION_OPERATION_DEFINITIONS,
+  type SelectCandidateSetRequest,
+  SelectCandidateSetRequestSchema,
+} from '@openkit/app-api-schemas';
+import { UserActorRefSchema, writeRetainedV1 } from '@openkit/protocol';
+import {
+  type CandidateSetRecord,
+  CandidateSetRecordReaderSchema,
+  CandidateSetRecordSchema,
   type EvaluationCandidate,
   EvaluationExtensionsSchema,
   EvaluationNoteSchema,
   type JudgementRecord,
   JudgementRecordSchema,
-  type SelectCandidateSetRequest,
-  SelectCandidateSetRequestSchema,
-} from '@openkit/app-api-schemas';
-import { UserActorRefSchema, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { ArtifactAuthorityError } from './artifact-authority.js';
 import type { Actor } from './auth/identity.js';
 import {

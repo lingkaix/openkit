@@ -1,12 +1,14 @@
 import { AutomationIdSchema } from '@openkit/protocol';
+import {
+  CreateAutomationRequestSchema,
+  UpdateAutomationRequestSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   AutomationHistoryRequestSchema,
   AutomationHistoryResponseSchema,
   AutomationRecordSchema,
-  CreateAutomationRequestSchema,
   ListAutomationsResponseSchema,
-  UpdateAutomationRequestSchema,
 } from './automation.js';
 import type { OperationDefinition } from './operation-contract.js';
 

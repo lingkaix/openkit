@@ -1,12 +1,12 @@
-import { describe, expect, it } from 'vitest';
 import {
-  KnowledgeManagerDraftProposalRequestSchema,
   KnowledgePageReferenceSchema,
   KnowledgeRetrievalCandidateSchema,
   KnowledgeRetrievalTraceReaderSchema,
   KnowledgeRetrievalTraceSchema,
   RetrieveKnowledgeRequestSchema,
-} from './knowledge-manager.js';
+} from '@openkit/protocol/retained';
+import { describe, expect, it } from 'vitest';
+import { KnowledgeManagerDraftProposalRequestSchema } from './knowledge-manager.js';
 
 const knowledgeBaseId = 'kb_00000000-0000-7000-8000-000000000001';
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';

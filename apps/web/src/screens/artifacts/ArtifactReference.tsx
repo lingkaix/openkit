@@ -1,9 +1,9 @@
+import { ApiCallError } from '@openkit/core-client';
+import type { Item } from '@openkit/protocol';
 import {
   WorkspaceSyncReviewItemSchema,
   workspaceSyncReviewPatchBytes,
-} from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
-import type { Item } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { Link } from 'react-router-dom';
 import {
   ActionButton,

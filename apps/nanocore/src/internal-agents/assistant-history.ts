@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import {
-  AssistantHistoryQuerySchema,
-  type ConversationRetrievalTrace,
-} from '@openkit/app-api-schemas';
-import {
   type ActorRef,
   type Item,
   type RetrievalTraceReference,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
+import {
+  AssistantHistoryQuerySchema,
+  type ConversationRetrievalTrace,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {

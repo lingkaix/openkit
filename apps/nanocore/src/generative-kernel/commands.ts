@@ -1,4 +1,19 @@
 import {
+  type CreateLightAppResponse,
+  type GetLightAppResponse,
+  LIGHT_APP_CAPABILITIES,
+  type LightAppAdmittedCollection,
+  type LightAppBatchRequest,
+  type LightAppBatchResponse,
+  type LightAppCatalogItem,
+  LightAppCatalogItemSchema,
+  type LightAppDefinitionSource,
+  LightAppDefinitionSourceSchema,
+  type LightAppRecord,
+  type LightAppSchemaInput,
+  type UpdateLightAppRecordRequest,
+} from '@openkit/protocol/retained';
+import {
   copyVerifiedFile,
   createDirectoryExclusive,
   removeDurableFile,
@@ -40,22 +55,9 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   CreateLightAppRecordRequestSchema,
-  type CreateLightAppResponse,
-  type GetLightAppResponse,
-  LIGHT_APP_CAPABILITIES,
-  type LightAppAdmittedCollection,
-  type LightAppBatchRequest,
-  type LightAppBatchResponse,
-  type LightAppCatalogItem,
-  LightAppCatalogItemSchema,
-  type LightAppDefinitionSource,
-  LightAppDefinitionSourceSchema,
-  type LightAppRecord,
-  type LightAppSchemaInput,
   type LightAppSnapshot,
   type ListLightAppRecordsResponse,
   type ListLightAppsResponse,
-  type UpdateLightAppRecordRequest,
 } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
 import { compareCodeUnits } from '@openkit/protocol';

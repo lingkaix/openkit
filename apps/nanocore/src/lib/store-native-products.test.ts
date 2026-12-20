@@ -63,6 +63,7 @@ import {
 import { createTestCoreDb, shutdownTestStoreWorker } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { createThread as createThreadCommand } from '../thread-routes.js';
+import { createNativeProductReads } from './native-product-reads.js';
 import { commandRequestKey, FsStore } from './store.js';
 
 const roots: string[] = [];
@@ -1641,5 +1642,122 @@ describe('FsStore borrowed native owner binding', () => {
     expect(f.store.getWorkspace(f.workspace.id)).toEqual(liveWorkspace);
     expect(f.store.getThread(f.workspace.id, f.thread.id)).toEqual(liveThreadBefore);
     expect(f.store.getTurn(f.workspace.id, f.thread.id, f.turn.id)).toEqual(liveTurnBefore);
+  });
+
+  it('MOD-U12 createNativeProductReads enforces borrowed scope, policy, refusal, and transaction visibility', async () => {
+    const f = await workspaceFixture();
+    const peer = await f.store.createWorkspace('Peer Workspace');
+    const peerThread = await f.store.createThread(peer.id, 'Peer Thread');
+    const peerTurn = await f.store.createTurn(peer.id, peerThread.id, 'Peer Input', actor, null);
+    const first = await f.store.createItem(message(f.turn, 'First borrowed item'));
+
+    const completeSteps = <T>(gen: Generator<void, T, void>): T => {
+      for (;;) {
+        const next = gen.next();
+        if (next.done) return next.value;
+      }
+    };
+
+    const db = openWorkspaceDb(f.root, f.workspace.id);
+    try {
+      // Malformed contentMount is refused before any metadata read, keeping handle open.
+      expect(() =>
+        createNativeProductReads({
+          dataRoot: f.root,
+          nativeProductScope: {
+            ...f.scope,
+            contentMount: { ...f.scope.contentMount, mount: 'tampered' },
+            sqlite: db.sqlite,
+          },
+          readWorkspaceResourceAccess: () => ({ schemaVersion: 1, statements: [] }),
+          readWorkspaceKnowledgeSources: () => [],
+        })
+      ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+      expect(db.sqlite.open).toBe(true);
+
+      // Pin a read transaction on the borrowed SQLite connection before later commits.
+      db.sqlite.exec('BEGIN');
+      db.sqlite.prepare('SELECT id FROM control_turns WHERE id=?').get(f.turn.id);
+
+      let policyAvailable = true;
+      const reads = createNativeProductReads({
+        dataRoot: f.root,
+        nativeProductScope: { ...f.scope, sqlite: db.sqlite },
+        readWorkspaceResourceAccess: (id) => {
+          if (!policyAvailable) {
+            throw Object.assign(new Error('policy unavailable'), { code: 'recovery_required' });
+          }
+          if (id !== f.workspace.id) {
+            throw Object.assign(new Error('wrong workspace'), { code: 'recovery_required' });
+          }
+          return { schemaVersion: 1, statements: [] };
+        },
+        readWorkspaceKnowledgeSources: () => [],
+      });
+
+      expect(reads.getDataRoot()).toBe(f.root);
+      expect(reads.getWorkspace(f.workspace.id).id).toBe(f.workspace.id);
+      expect('counts' in reads.getWorkspace(f.workspace.id)).toBe(false);
+      expect(reads.getWorkspaceResourceAccess(f.workspace.id)).toEqual({
+        schemaVersion: 1,
+        statements: [],
+      });
+      expect(() => reads.getWorkspaceResourceAccess(peer.id)).toThrow(
+        expect.objectContaining({ code: 'recovery_required' })
+      );
+      policyAvailable = false;
+      expect(() => reads.getWorkspaceResourceAccess(f.workspace.id)).toThrow(
+        expect.objectContaining({ code: 'recovery_required' })
+      );
+      policyAvailable = true;
+
+      // Commit new items & thread rename after borrowed snapshot started.
+      await f.store.createItem(message(f.turn, 'Second item after BEGIN'));
+      await f.store.updateThread(f.workspace.id, f.thread.id, { name: 'Renamed after BEGIN' });
+
+      // Borrowed handle sees pinned transaction view; peer discovery still sees peer commits.
+      expect(reads.getThread(f.workspace.id, f.thread.id).name).toBe(f.thread.name);
+      expect(completeSteps(reads.getTurnByIdSteps(f.turn.id)).items).toEqual([first]);
+      expect(
+        completeSteps(reads.getTurnSteps(f.workspace.id, f.thread.id, f.turn.id)).items
+      ).toEqual([first]);
+      expect(
+        completeSteps(reads.listThreadTurnsSteps(f.workspace.id, f.thread.id))[0]!.items
+      ).toEqual([first]);
+      expect(
+        completeSteps(reads.listWorkspacesSteps())
+          .map((w) => w.id)
+          .sort()
+      ).toEqual([f.workspace.id, peer.id].sort());
+      expect(completeSteps(reads.listThreadsSteps(peer.id)).map((t) => t.id)).toEqual([
+        peerThread.id,
+      ]);
+      expect(completeSteps(reads.getTurnByIdSteps(peerTurn.id)).id).toBe(peerTurn.id);
+      expect(reads.listKnowledgeSources(f.workspace.id)).toEqual([]);
+      expect(() => reads.getKnowledgeSource(f.workspace.id, 'ks_missing')).toThrow(
+        /Knowledge source not found/
+      );
+
+      // Supplied refusal precedence blocks peer reads and unprovable opaque misses.
+      const refusedReads = createNativeProductReads({
+        dataRoot: f.root,
+        nativeProductScope: { ...f.scope, sqlite: db.sqlite },
+        scopeRefusals: [{ scope: 'workspace', id: peer.id, check: 'recovery' }],
+        readWorkspaceResourceAccess: () => ({ schemaVersion: 1, statements: [] }),
+        readWorkspaceKnowledgeSources: () => [],
+      });
+      expect(() => refusedReads.getWorkspace(peer.id)).toThrow(
+        expect.objectContaining({ code: 'recovery_required' })
+      );
+      expect(() => completeSteps(refusedReads.getTurnByIdSteps(allocateEntityId('tu')))).toThrow(
+        expect.objectContaining({ code: 'recovery_required' })
+      );
+      expect(db.sqlite.inTransaction).toBe(true);
+      db.sqlite.exec('ROLLBACK');
+      expect(db.sqlite.open).toBe(true);
+    } finally {
+      if (db.sqlite.inTransaction) db.sqlite.exec('ROLLBACK');
+      db.sqlite.close();
+    }
   });
 });

@@ -1,5 +1,4 @@
 import { join } from 'node:path';
-import type { ProductRetrievalTrace } from '@openkit/app-api-schemas';
 import {
   compareCodeUnits,
   type Item,
@@ -7,6 +6,7 @@ import {
   type RetrievalTraceReference,
   RetrievalTraceReferenceSchema,
 } from '@openkit/protocol';
+import type { ProductRetrievalTrace } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import type { WorkspaceNotebookRead } from '../knowledge/notebook-index-source.js';
 import type { FsStore } from '../lib/store.js';

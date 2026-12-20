@@ -3,12 +3,14 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  BindThreadMaterialResponseSchema,
-  CreateWorkspaceMaterialResponseSchema,
   GetThreadMaterialResponseSchema,
   GetWorkspaceMaterialResponseSchema,
-  SaveWorkspaceMaterialRevisionResponseSchema,
 } from '@openkit/app-api-schemas';
+import {
+  BindThreadMaterialResponseSchema,
+  CreateWorkspaceMaterialResponseSchema,
+  SaveWorkspaceMaterialRevisionResponseSchema,
+} from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
 import { commandInputHash } from './runtime/idempotent-command.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';

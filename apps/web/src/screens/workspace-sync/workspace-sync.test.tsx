@@ -1,3 +1,5 @@
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ArtifactSchema } from '@openkit/protocol';
 import {
   BackendWorkspaceHandleSchema,
   StagedWorkspaceReviewSchema,
@@ -10,9 +12,7 @@ import {
   WorkspaceQuarantineRecordSchema,
   WorkspaceReconciliationRecordSchema,
   WorkspaceSyncReviewItemSchema,
-} from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { ArtifactSchema } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';

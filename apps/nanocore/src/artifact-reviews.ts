@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import type { ActorRef } from '@openkit/protocol';
+import {
+  type ArtifactSchema,
+  deriveEntityId,
+  readRetainedV1,
+  TimestampSchema,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import {
   type ArtifactMaterialProposal,
   type ArtifactReviewRangeFeedback,
@@ -11,15 +19,7 @@ import {
   SelectArtifactReviewCandidateRequestSchema,
   SubmitArtifactReviewDecisionRequestSchema,
   type SubmitArtifactReviewDecisionResponse,
-} from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
-import {
-  type ArtifactSchema,
-  deriveEntityId,
-  readRetainedV1,
-  TimestampSchema,
-  writeRetainedV1,
-} from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import {
   ArtifactReviewError,

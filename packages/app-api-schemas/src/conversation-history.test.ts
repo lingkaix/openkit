@@ -1,5 +1,4 @@
 import { allocateEntityId } from '@openkit/protocol';
-import { describe, expect, it } from 'vitest';
 import {
   AssistantHistoryQuerySchema,
   AssistantHistoryRangeSchema,
@@ -8,7 +7,8 @@ import {
   ConversationRetrievalTraceReaderSchema,
   ConversationRetrievalTraceSchema,
   ProductRetrievalTraceReaderSchema,
-} from './index.js';
+} from '@openkit/protocol/retained';
+import { describe, expect, it } from 'vitest';
 
 const workspaceId = allocateEntityId('ws');
 const threadId = allocateEntityId('th');

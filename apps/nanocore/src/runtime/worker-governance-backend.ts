@@ -3,12 +3,6 @@ import { type BigIntStats, constants } from 'node:fs';
 import { lstat, open, readdir, readFile } from 'node:fs/promises';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type {
-  MaterializedWorkspaceRoot,
-  StagedWorkspaceReview,
-  WorkspaceChangeSet,
-  WorkspaceSyncReviewPatchPayload,
-} from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
@@ -19,6 +13,12 @@ import {
   type WorkerGovernanceBackendCapabilities,
 } from '@openkit/config-schema';
 import { compareCodeUnits, isRecord } from '@openkit/protocol';
+import type {
+  MaterializedWorkspaceRoot,
+  StagedWorkspaceReview,
+  WorkspaceChangeSet,
+  WorkspaceSyncReviewPatchPayload,
+} from '@openkit/protocol/retained';
 import { removePrivateTree } from '@openkit/storage';
 import { workerSessionInputPaths, workerTurnCapturePaths } from '@openkit/worker-protocol';
 import { z } from 'zod';

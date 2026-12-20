@@ -6,11 +6,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { createZstdCompress } from 'node:zlib';
-import {
-  type CandidateSetRecord,
-  CandidateSetRecordReaderSchema,
-  WorkspaceExportResponseSchema,
-} from '@openkit/app-api-schemas';
+import { WorkspaceExportResponseSchema } from '@openkit/app-api-schemas';
 import { parseWorkspaceDataSourceCatalog, WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
@@ -22,6 +18,10 @@ import {
   readRetainedV1,
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import {
+  type CandidateSetRecord,
+  CandidateSetRecordReaderSchema,
+} from '@openkit/protocol/retained';
 import { resolvePortableDirectory } from '@openkit/storage';
 import type { Context, Hono } from 'hono';
 import { listExportableResolvedAgentSetups } from '../agents/setup-ledger.js';

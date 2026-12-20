@@ -1,5 +1,5 @@
-import type { GoalRecord } from '@openkit/app-api-schemas';
 import { readRetainedV1, verifyLifecycleGate, writeRetainedV1 } from '@openkit/protocol';
+import type { GoalRecord } from '@openkit/protocol/retained';
 import type Database from 'better-sqlite3';
 import { eq, getTableColumns, gt, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';

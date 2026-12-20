@@ -5,11 +5,6 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  KnowledgePageReferenceSchema,
-  KnowledgeRetrievalTraceSchema,
-  RetrieveKnowledgeRequestSchema,
-} from '@openkit/app-api-schemas';
-import {
   type ActorRef,
   formatReferenceUri,
   PageReferenceSchema,
@@ -19,6 +14,11 @@ import {
   WorkspaceRecordSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import {
+  KnowledgePageReferenceSchema,
+  KnowledgeRetrievalTraceSchema,
+  RetrieveKnowledgeRequestSchema,
+} from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import type { KnowledgeNotebook } from './knowledge/notebook.js';

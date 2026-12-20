@@ -1,4 +1,10 @@
 import { PresentationIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  CreateLightAppResponseSchema,
+  LightAppBatchRequestSchema,
+  LightAppBatchResponseSchema,
+  UpdateLightAppRecordRequestSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   GenerativePresentationDataModelResponseSchema,
@@ -11,15 +17,11 @@ import {
 } from './generative-ui.js';
 import {
   CreateLightAppRequestSchema,
-  CreateLightAppResponseSchema,
   GetLightAppRecordResponseSchema,
-  LightAppBatchRequestSchema,
-  LightAppBatchResponseSchema,
   ListLightAppRecordsResponseSchema,
   ListLightAppsResponseSchema,
   RetireLightAppRequestSchema,
   RetireLightAppResponseSchema,
-  UpdateLightAppRecordRequestSchema,
   UpdateLightAppRecordResponseSchema,
   UpdateLightAppSchemaRequestSchema,
   UpdateLightAppSchemaResponseSchema,

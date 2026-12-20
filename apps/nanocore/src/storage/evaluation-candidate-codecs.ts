@@ -1,9 +1,9 @@
+import { TimestampSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
   CandidateSetRecordReaderSchema,
   CandidateSetRecordSchema,
   JudgementRecordSchema,
-} from '@openkit/app-api-schemas';
-import { TimestampSchema, WorkspaceIdSchema } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 const receipt = z

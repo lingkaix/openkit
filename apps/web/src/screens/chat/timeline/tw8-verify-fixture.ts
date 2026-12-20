@@ -1,11 +1,11 @@
 import {
-  ArtifactReviewViewSchema,
   ListHumanAttentionResponseSchema,
   ThreadTimelineResponseSchema,
   type TimelineItem,
   type TimelineRunEntry,
 } from '@openkit/app-api-schemas';
 import { ArtifactSchema, allocateEntityId, type Item, ItemSchema } from '@openkit/protocol';
+import { ArtifactReviewViewSchema } from '@openkit/protocol/retained';
 
 /** Schema-checked API read projections. These fixtures do not write durable records. */
 export function tw8Fixture(

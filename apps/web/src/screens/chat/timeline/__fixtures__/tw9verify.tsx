@@ -1,11 +1,11 @@
 import {
-  GoalViewSchema,
   ThreadTimelineResponseSchema,
   type TimelineItem,
   type TimelineRunEntry,
 } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
+import { GoalViewSchema } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';

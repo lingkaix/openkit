@@ -1,6 +1,5 @@
 import { Buffer } from 'node:buffer';
 import { allocateEntityId } from '@openkit/protocol';
-import { describe, expect, it } from 'vitest';
 import {
   ADMINISTRATOR_CLEANUP_MAX_BYTES,
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
@@ -10,14 +9,17 @@ import {
   AdministratorCleanupExecutionAttemptItemSchema,
   AdministratorCleanupHarnessHandleItemSchema,
   AdministratorCleanupItemSchema,
-  AdministratorCleanupReadResponseSchema,
   AdministratorCleanupSandboxRuntimeItemSchema,
   type AdministratorCleanupSource,
-  AdministratorCleanupSourceObservationSchema,
   AdministratorCleanupSourceSchema,
   AdministratorCleanupWorkerStorageItemSchema,
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
+} from '@openkit/protocol/retained';
+import { describe, expect, it } from 'vitest';
+import {
+  AdministratorCleanupReadResponseSchema,
+  AdministratorCleanupSourceObservationSchema,
 } from './administrator-cleanup.js';
 
 const OBSERVED_AT = '2026-10-16T00:00:00.000Z';

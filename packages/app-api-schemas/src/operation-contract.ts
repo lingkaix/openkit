@@ -1,5 +1,25 @@
-import type { PolicyModeV1Schema, PolicyStageV1Schema } from '@openkit/protocol';
+import type {
+  OperationCrossing,
+  OperationExposure,
+  OperationInsertionPoints,
+  OperationParticipationMode,
+  OperationPolicy,
+  OperationScope,
+  OperationStage,
+  OperationTarget,
+} from '@openkit/protocol/operations';
 import type { z } from 'zod';
+
+export type {
+  OperationCrossing,
+  OperationExposure,
+  OperationInsertionPoints,
+  OperationParticipationMode,
+  OperationPolicy,
+  OperationScope,
+  OperationStage,
+  OperationTarget,
+};
 
 /** Release-coupled authentication procedures; actual authority remains server-owned. */
 export type OperationCredential =
@@ -10,107 +30,6 @@ export type OperationCredential =
   | 'deployment-administrator'
   | 'worker-package'
   | 'coordinator';
-/** Existing policy vocabulary consumed by the server authorizer. */
-export type OperationPolicy =
-  | 'action.discover'
-  | 'action.execute'
-  | 'action.read'
-  | 'api.call'
-  | 'deployment.recover'
-  | 'invitation.respond'
-  | 'approval.respond'
-  | 'artifact.read'
-  | 'artifact.write'
-  | 'audit.read'
-  | 'knowledge.propose'
-  | 'knowledge.read'
-  | 'knowledge.write'
-  | 'llm.gateway.use'
-  | 'membership.manage'
-  | 'network.egress'
-  | 'review.apply'
-  | 'runtime.launch'
-  | 'thread.read'
-  | 'tool.grant'
-  | 'tool.use'
-  | 'turn.run'
-  | 'vault.admin'
-  | 'vault.delegate-refresh'
-  | 'vault.use'
-  | 'workspace.configure'
-  | 'workspace.export'
-  | 'workspace.leave'
-  | 'workspace.lifecycle'
-  | 'workspace.read'
-  | 'workspace.write';
-/** Scope selection never infers a record owner from an input field or operation name. */
-export type OperationScope =
-  | { readonly kind: 'server' | 'user' | 'authorized-workspace-set' | 'actor-quick-chat-workspace' }
-  | { readonly kind: 'body-workspace'; readonly field: string }
-  | {
-      readonly kind: 'opaque-child-workspace';
-      readonly childOwner: 'automation';
-      readonly childField: string;
-    }
-  | {
-      readonly kind: 'opaque-child-workspace';
-      readonly childOwner: 'pending-request';
-      readonly field: string;
-      readonly childField: string;
-    }
-  | {
-      readonly kind: 'opaque-child-workspace';
-      readonly childOwner: 'turn';
-      readonly childField: string;
-    }
-  | {
-      readonly kind: 'opaque-child-workspace';
-      readonly childOwner: 'scheduler-attempt';
-      readonly childField: string;
-    };
-/** Closed target strategies; record availability and effects remain with each owner. */
-export type OperationTarget =
-  | {
-      readonly kind:
-        | 'workspace'
-        | 'authorized-workspaces'
-        | 'automation'
-        | 'workspace-deletion'
-        | 'workspace-schema'
-        | 'deleted-workspace'
-        | 'deployment'
-        | 'configured-runtime-target';
-    }
-  | {
-      readonly kind: 'server';
-      readonly field?: string;
-      /** Primary Server Policy family; omission selects ordinary administration. */
-      readonly family?: 'administration' | 'mcp' | 'knowledge';
-    }
-  | { readonly kind: 'user'; readonly field?: string }
-  | {
-      readonly kind:
-        | 'workspace-light-app'
-        | 'invitation'
-        | 'workspace-invitation'
-        | 'workspace-member'
-        | 'scheduler-admission';
-      readonly field: string;
-    }
-  | {
-      readonly kind: 'addressed-thread';
-      readonly threadField: string;
-      readonly missing?: 'not-found';
-    }
-  | { readonly kind: 'optional-addressed-thread'; readonly threadField: string }
-  | ({
-      readonly kind: 'addressed-turn';
-      readonly threadField: string;
-      readonly turnField: string;
-    } & (
-      | { readonly lineage: 'turn'; readonly missing?: 'not-found' | 'interrupt-failed' }
-      | { readonly lineage: 'recovery-checkpoint'; readonly missing?: 'not-found' }
-    ));
 /** Mutation admission is separate from primary authorization scope. */
 export type OperationMutationTarget = {
   readonly kind: 'body-workspace' | 'invitation-workspace';
@@ -119,9 +38,7 @@ export type OperationMutationTarget = {
 /** Closed response framing facts with current JSON and MCP consumers. */
 export interface OperationProjectionFacts {
   /** Source-only resource availability; never a caller grant or transport binding. */
-  readonly exposure?:
-    | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
-    | { readonly kind: 'independent'; readonly owner: string };
+  readonly exposure?: OperationExposure;
   readonly binding: 'json' | 'streaming';
   /** Owner-declared binary framing accepted alongside the operation's JSON input. */
   readonly binaryRequestBody?: {
@@ -132,29 +49,6 @@ export interface OperationProjectionFacts {
   readonly successStatus: 200 | 201 | 202 | 204;
   readonly successStatuses?: readonly (200 | 201 | 202 | 204)[];
   readonly invalidInputCode?: string;
-}
-/** Stages of one Core-held operation; completion cannot undo a released effect. */
-export type OperationStage = z.infer<typeof PolicyStageV1Schema>;
-/** Crossing attributes classify boundaries without supplying access rights. */
-export type OperationCrossing =
-  | 'admission'
-  | 'disclosure'
-  | 'dispatch'
-  | 'ingress'
-  | 'mutation'
-  | 'administration'
-  | 'decision';
-/** Closed modes accepted by the native owner's participant contract. */
-export type OperationParticipationMode = z.infer<typeof PolicyModeV1Schema>;
-/** Core-mediated native contracts have no implicit HTTP, CLI or model projection. */
-export interface OperationInsertionPoints {
-  readonly crossings: readonly OperationCrossing[];
-  readonly stages: readonly OperationStage[];
-  readonly modes: readonly OperationParticipationMode[];
-  readonly participantKinds: readonly ('deterministic' | 'agent')[];
-  /** Supported deciding outputs and failure dispositions at this operation's actual owner. */
-  readonly gateResults: readonly ('allow' | 'deny' | 'escalate')[];
-  readonly gateFailures: readonly ('error' | 'escalate-to-human')[];
 }
 
 /** Declared operation promise; metadata never grants invocation or authority. */

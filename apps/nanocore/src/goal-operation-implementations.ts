@@ -19,8 +19,27 @@ import { GoalCommandError } from './runtime/goal-error.js';
 import {
   executeGoalOperation,
   type GoalOperationId,
+  type GoalOperationInput,
   requireCoordinatorGoal,
 } from './runtime/goal-owner.js';
+
+type AssertBidirectional<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const _assertGoalOperationInputEquivalence: {
+  [K in GoalOperationId]: AssertBidirectional<OperationInput<K>, GoalOperationInput<K>>;
+} = {
+  'goal.create': true,
+  'goal.intent.revise': true,
+  'goal.card.create': true,
+  'goal.card.edit': true,
+  'goal.card.cancel': true,
+  'goal.plan.propose': true,
+  'goal.plan.approve': true,
+  'goal.cancel': true,
+  'goal.completion.accept': true,
+  'goal.read': true,
+};
+void _assertGoalOperationInputEquivalence;
+
 import { IdempotencyKeyConflictError } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
@@ -105,12 +124,12 @@ export function createGoalOperationImplementations(
     id: K,
     input: OperationInput<K>,
     context: OperationInvocationContext
-  ): Promise<import('@openkit/app-api-schemas').GoalView> => {
+  ): Promise<import('@openkit/protocol/retained').GoalView> => {
     const db = dependencies.repositoryWorkspaceDb!(input.workspaceId);
     try {
       return await executeGoalOperation(
         id,
-        input,
+        input as GoalOperationInput<K>,
         {
           actor: publicOperationActor(context),
           ...(context.kind === 'coordinator' ? { coordinatorTurnId: context.turnId } : {}),

@@ -1,22 +1,146 @@
-import {
-  GOAL_OPERATION_DEFINITIONS,
-  type GoalView,
-  OpenKitAccessTokenScopeSchema,
-} from '@openkit/app-api-schemas';
+import { ProductOperationSchema } from '@openkit/config-schema/product-policy';
 import {
   ActorRefSchema,
+  PolicyDelegationV1Schema,
   PolicyDocumentV1Schema,
+  PolicyResourceV1Schema,
   RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  GoalCommitmentSchema,
+  GoalCompletionCandidateSchema,
+  type GoalView,
+  OpenKitAccessTokenScopeSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { ControlProductEntrySchema } from '../storage/control-store-product-records.js';
 import type { GoalOwnerContext } from './goal-owner.js';
 import { ControlPendingCommandInputSchema } from './pending-request-codecs.js';
+
+const goalId = z.string().min(1).max(160);
+const goalRevision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const goalText = z.string().trim().min(1).max(16_000);
+const goalScoped = { workspaceId: WorkspaceIdSchema, threadId: ThreadIdSchema, goalId };
+const goalCommand = { ...goalScoped, requestId: RequestIdSchema };
+
+/** Native Goal domain proposal input; composed directly from Core retained shapes and ProductOperationSchema. */
+const GoalDomainProposalInputSchema = z
+  .object({
+    id: PolicyDelegationV1Schema.shape.id,
+    scope: PolicyDelegationV1Schema.shape.scope.extend({
+      actions: z.array(ProductOperationSchema).min(1),
+      resources: z
+        .array(
+          z.union([
+            z
+              .object({
+                kind: z.literal('container'),
+                container: z.discriminatedUnion('kind', [
+                  z
+                    .object({
+                      kind: z.literal('goal'),
+                      id: goalId,
+                      owner: z
+                        .object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema })
+                        .strict(),
+                    })
+                    .strict(),
+                  z
+                    .object({
+                      kind: z.literal('workspace'),
+                      id: WorkspaceIdSchema,
+                      owner: z
+                        .object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema })
+                        .strict(),
+                    })
+                    .strict(),
+                  z
+                    .object({
+                      kind: z.literal('thread'),
+                      id: ThreadIdSchema,
+                      owner: z
+                        .object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema })
+                        .strict(),
+                    })
+                    .strict(),
+                  z
+                    .object({
+                      kind: z.literal('turn'),
+                      id: TurnIdSchema,
+                      owner: z
+                        .object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema })
+                        .strict(),
+                    })
+                    .strict(),
+                ]),
+              })
+              .strict(),
+            PolicyResourceV1Schema.options[1],
+          ])
+        )
+        .min(1),
+    }),
+    lifetime: PolicyDelegationV1Schema.shape.lifetime,
+  })
+  .strict();
+
+/** Native input validators for the ten Goal operations, without depending on the App API registry. */
+export const GOAL_NATIVE_COMMAND_INPUT_SCHEMAS = {
+  'goal.create': z
+    .object({
+      workspaceId: WorkspaceIdSchema,
+      requestId: RequestIdSchema,
+      intent: goalText,
+      originThreadId: ThreadIdSchema.optional(),
+    })
+    .strict(),
+  'goal.intent.revise': z
+    .object({ ...goalCommand, expectedRevision: goalRevision, intent: goalText })
+    .strict(),
+  'goal.card.create': z
+    .object({ ...goalCommand, description: goalText, priority: z.number().int().default(0) })
+    .strict(),
+  'goal.card.edit': z
+    .object({
+      ...goalCommand,
+      cardId: goalId,
+      expectedRevision: goalRevision,
+      description: goalText,
+      priority: z.number().int(),
+    })
+    .strict(),
+  'goal.card.cancel': z
+    .object({ ...goalCommand, cardId: goalId, expectedRevision: goalRevision, reason: goalText })
+    .strict(),
+  'goal.plan.propose': z
+    .object({
+      ...goalCommand,
+      expectedRevision: goalRevision,
+      commitment: GoalCommitmentSchema,
+      goalDomain: GoalDomainProposalInputSchema,
+    })
+    .strict(),
+  'goal.plan.approve': z
+    .object({ ...goalCommand, pendingRequestId: goalId, decision: z.enum(['granted', 'denied']) })
+    .strict(),
+  'goal.cancel': z
+    .object({ ...goalCommand, expectedRevision: goalRevision, reason: goalText })
+    .strict(),
+  'goal.completion.accept': z
+    .object({
+      ...goalCommand,
+      candidate: GoalCompletionCandidateSchema.optional(),
+      pendingRequestId: goalId.optional(),
+      decision: z.enum(['granted', 'denied']).optional(),
+    })
+    .strict(),
+  'goal.read': z.object({ ...goalScoped, goalId: goalId.optional() }).strict(),
+} as const;
 
 const GoalActorSchema: z.ZodType<Actor> = z
   .object({
@@ -103,55 +227,55 @@ const GoalCommandSchema = z.discriminatedUnion('operation', [
   z
     .object({
       operation: z.literal('goal.create'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.create'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.create'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.intent.revise'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.intent.revise'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.intent.revise'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.card.create'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.card.create'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.card.create'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.card.edit'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.card.edit'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.card.edit'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.card.cancel'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.card.cancel'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.card.cancel'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.plan.propose'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.plan.propose'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.plan.propose'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.plan.approve'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.plan.approve'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.plan.approve'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.cancel'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.cancel'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.cancel'],
     })
     .strict(),
   z
     .object({
       operation: z.literal('goal.completion.accept'),
-      arguments: GOAL_OPERATION_DEFINITIONS['goal.completion.accept'].inputSchema.strict(),
+      arguments: GOAL_NATIVE_COMMAND_INPUT_SCHEMAS['goal.completion.accept'],
     })
     .strict(),
 ]);

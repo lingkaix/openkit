@@ -1,3 +1,4 @@
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   type BackendWorkspaceHandle,
   BackendWorkspaceHandleReaderSchema,
@@ -8,8 +9,7 @@ import {
   type WorkspaceMaterializationRecord,
   WorkspaceMaterializationRecordReaderSchema,
   WorkspaceMaterializationRecordSchema,
-} from '@openkit/app-api-schemas';
-import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { recordMaterializationRuntimeEvidence } from '../runtime/runtime-evidence.js';
 import type { WorkspaceDb } from './db.js';
 import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';

@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import {
   GENERATIVE_UI_NATIVE_CATALOG_ID,
   GENERATIVE_UI_PROTOCOL_VERSION,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
+
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { openCoreDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';

@@ -1,17 +1,19 @@
 import { Buffer } from 'node:buffer';
 import {
-  ADMINISTRATOR_CLEANUP_MAX_BYTES,
-  ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
   type ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS,
-  ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
-  ADMINISTRATOR_CLEANUP_SOURCES,
   type AdministratorCleanupReadResponse,
   AdministratorCleanupReadResponseSchema,
   type AdministratorCleanupSourceObservation,
-  AdministratorCleanupWorkspaceDeletionItemSchema,
-  AdministratorCleanupWorkspaceRegistryItemSchema,
 } from '@openkit/app-api-schemas';
 import { isEntityId, RequestIdSchema } from '@openkit/protocol';
+import {
+  ADMINISTRATOR_CLEANUP_MAX_BYTES,
+  ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
+  ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
+  ADMINISTRATOR_CLEANUP_SOURCES,
+  AdministratorCleanupWorkspaceDeletionItemSchema,
+  AdministratorCleanupWorkspaceRegistryItemSchema,
+} from '@openkit/protocol/retained';
 import { listServerAuditEvents } from './audit-events.js';
 import { requireCurrentDeploymentAdmin } from './auth/access-token-store.js';
 import type { Actor } from './auth/identity.js';

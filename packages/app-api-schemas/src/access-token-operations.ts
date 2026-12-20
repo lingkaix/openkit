@@ -1,11 +1,13 @@
 import { AccessTokenIdSchema } from '@openkit/protocol';
-import { z } from 'zod';
 import {
   ConsumeOpenKitBootstrapTokenRequestSchema,
-  ConsumeOpenKitBootstrapTokenResponseSchema,
   CreateOpenKitAccessTokenRequestSchema,
-  CreateOpenKitAccessTokenResponseSchema,
   HumanEmailInputLimitSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+import {
+  ConsumeOpenKitBootstrapTokenResponseSchema,
+  CreateOpenKitAccessTokenResponseSchema,
   ListMyAdminAccessTokensResponseSchema,
   RegistrationCodeSchema,
   RotateOpenKitAccessTokenRequestSchema,

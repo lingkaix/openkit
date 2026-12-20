@@ -1,7 +1,8 @@
 /// <reference types="node" />
+
 import { createHash, webcrypto } from 'node:crypto';
-import type { GenerativePresentation } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
+import type { GenerativePresentation } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';

@@ -4,9 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CreateWorkspaceMaterialResponseSchema,
   GetThreadMaterialResponseSchema,
-  SaveWorkspaceMaterialRevisionResponseSchema,
   StartTaskModeResponseSchema,
   ThreadDashboardResponseSchema,
 } from '@openkit/app-api-schemas';
@@ -17,6 +15,10 @@ import {
   LaunchIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import {
+  CreateWorkspaceMaterialResponseSchema,
+  SaveWorkspaceMaterialRevisionResponseSchema,
+} from '@openkit/protocol/retained';
 import type { WorkerContextPackageTrace } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { getArtifactReview } from '../artifact-reviews.js';

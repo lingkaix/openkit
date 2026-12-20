@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as schemas from '@openkit/app-api-schemas';
+import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FsStore } from '../lib/store.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
@@ -197,7 +198,7 @@ describe('workspace sync records', () => {
       );
       expect(parseWorkspaceSyncReviewArtifact(artifact)).toEqual(item);
 
-      const patchBytes = schemas.workspaceSyncReviewPatchBytes(item.patchPayload!);
+      const patchBytes = workspaceSyncReviewPatchBytes(item.patchPayload!);
       expect(Buffer.from(patchBytes).toString()).toBe(text);
       expect(`sha256:${createHash('sha256').update(patchBytes).digest('hex')}`).toBe(digest);
     } finally {

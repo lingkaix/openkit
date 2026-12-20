@@ -1,9 +1,9 @@
+import { GENERATIVE_UI_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
   GENERATIVE_UI_NATIVE_CATALOG_ID,
-  GENERATIVE_UI_OPERATION_DEFINITIONS,
   GENERATIVE_UI_PROTOCOL_VERSION,
   GenerativeUiRefreshActionSchema,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import { describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { createAssistantGenerativeTools } from './internal-tools.js';

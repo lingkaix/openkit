@@ -1,5 +1,5 @@
-import type { EvaluationCandidate } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useEffect, useState } from 'react';
 import {
   Link as AriaLink,

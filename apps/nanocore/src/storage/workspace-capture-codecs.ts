@@ -1,4 +1,4 @@
-import { WorkspaceReconciliationRecordSchema } from '@openkit/app-api-schemas';
+import { WorkspaceReconciliationRecordSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { WorkspaceCollectionRecoveryCauseSchema } from '../runtime/workspace-collect-wire.js';
 import {

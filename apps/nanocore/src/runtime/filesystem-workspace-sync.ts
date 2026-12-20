@@ -15,13 +15,13 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
+import { compareCodeUnits } from '@openkit/protocol';
 import {
   type WorkspaceApplyResult,
   WorkspaceApplyResultSchema,
   type WorkspaceChangeSet,
   WorkspaceChangeSetSchema,
-} from '@openkit/app-api-schemas';
-import { compareCodeUnits } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import {
   prepareFilesystemParent,
   removePrivateTree,

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { RuntimeEvidenceRecord } from '@openkit/app-api-schemas';
+import type { RuntimeEvidenceRecord } from '@openkit/protocol/retained';
 import { describe, expect, it, onTestFinished } from 'vitest';
 
 import { openWorkspaceDb } from '../storage/db.js';

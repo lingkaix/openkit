@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { WorkspaceBackupIdSchema, WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
   LIFECYCLE_EDGE_CONTRACTS,
@@ -10,6 +9,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { WorkspaceBackupIdSchema, WorkspaceMoveW1ReceiptSchema } from '@openkit/protocol/retained';
 import {
   copyVerifiedFile,
   removeIdentifiedCanonicalEntry,

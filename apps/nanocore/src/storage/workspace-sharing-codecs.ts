@@ -1,3 +1,4 @@
+import { UserIdSchema, WorkspaceIdSchema, WorkspaceRecordSchema } from '@openkit/protocol';
 import {
   AcceptWorkspaceInvitationRequestSchema,
   AuthorizedWorkspaceSummarySchema,
@@ -15,8 +16,7 @@ import {
   WorkspaceInvitationSchema,
   WorkspaceMemberSchema,
   WorkspaceRetirementResponseSchema,
-} from '@openkit/app-api-schemas';
-import { UserIdSchema, WorkspaceIdSchema, WorkspaceRecordSchema } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 const actor = z

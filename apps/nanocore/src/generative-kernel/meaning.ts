@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
-import type { LightAppMeaningResolution } from '@openkit/app-api-schemas';
 import { parseReferenceScope, parseReferenceUri } from '@openkit/protocol';
+import type { LightAppMeaningResolution } from '@openkit/protocol/retained';
 import { readWorkspaceSkillContent } from '../catalog/skill-inspection.js';
 import { resolveKnowledgeMeaningReference } from '../knowledge/knowledge-meaning-reference.js';
 import type { KnowledgeRetrievalAccess } from '../retrieval-knowledge-adapter.js';

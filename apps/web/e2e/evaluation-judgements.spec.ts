@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { JudgementRecordSchema } from '@openkit/app-api-schemas';
 import { createCoreClient, createRequestId } from '@openkit/core-client';
+import { JudgementRecordSchema } from '@openkit/protocol/retained';
 import { expect, test } from '@playwright/test';
 import { startIsolatedWebStack } from './_lib/servers.js';
 

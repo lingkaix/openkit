@@ -18,11 +18,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { zstdDecompressSync } from 'node:zlib';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import {
   type WorkspaceQuarantineRecord,
   WorkspaceSnapshotReportSchema,
-} from '@openkit/app-api-schemas';
-import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';

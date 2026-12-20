@@ -1,10 +1,10 @@
+import { ApiCallError } from '@openkit/core-client';
 import {
   type GoalCard,
   GoalCompletionCandidateSchema,
   type GoalRecord,
   type GoalView,
-} from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+} from '@openkit/protocol/retained';
 import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';

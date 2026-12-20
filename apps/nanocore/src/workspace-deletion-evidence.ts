@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
-import { EvidenceBundleRecordSchema, WorkspaceBackupIdSchema } from '@openkit/app-api-schemas';
 import {
   compareCodeUnits,
   DeploymentIdSchema,
@@ -10,6 +9,7 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { EvidenceBundleRecordSchema, WorkspaceBackupIdSchema } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   copyRetainedEvidenceTree as copyRetainedEvidence,

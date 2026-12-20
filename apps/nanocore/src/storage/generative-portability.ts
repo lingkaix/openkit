@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { LightAppAdmittedSchema } from '@openkit/app-api-schemas';
-import { LightAppAdmittedSchemaSchema } from '@openkit/app-api-schemas';
+import {
+  type LightAppAdmittedSchema,
+  LightAppAdmittedSchemaSchema,
+} from '@openkit/protocol/retained';
+
 import type Database from 'better-sqlite3';
 
 import { listSqliteAuditEvents } from '../audit-events.js';

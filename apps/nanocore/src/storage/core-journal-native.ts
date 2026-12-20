@@ -1,9 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  type ServerEvidenceBundleRecord,
-  ServerEvidenceBundleRecordSchema,
-} from '@openkit/app-api-schemas';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import {
   type ActorRef,
@@ -15,6 +11,10 @@ import {
   readRetainedV1,
 } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import {
+  type ServerEvidenceBundleRecord,
+  ServerEvidenceBundleRecordSchema,
+} from '@openkit/protocol/retained';
 import {
   buildWorkerCanonicalTerminalEventRecord,
   WorkerCanonicalTerminalEventDataSchema,

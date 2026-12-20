@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
+
 import { afterEach, expect, it } from 'vitest';
 import { listSqliteAuditEvents } from '../audit-events.js';
 import { importWorkspaceLightAppDefinition } from '../catalog/light-app-catalog.js';

@@ -1,5 +1,5 @@
-import { ConsumeOpenKitBootstrapTokenRequestSchema } from '@openkit/app-api-schemas';
 import { AccessTokenIdSchema } from '@openkit/protocol';
+import { ConsumeOpenKitBootstrapTokenRequestSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   ControlAccessTokenVerificationResultSchema,

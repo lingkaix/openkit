@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { allocateEntityId, canonicalJsonText, formatReferenceUri } from '@openkit/protocol';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT } from '../knowledge/okf.js';
 import {

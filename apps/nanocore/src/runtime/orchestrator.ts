@@ -6,7 +6,6 @@ import {
 
 export { TurnStartValidationError } from '../operation-error.js';
 
-import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import {
   type GatewayConfig,
   resolveWorkspaceDataSourceReference,
@@ -14,6 +13,7 @@ import {
   type WorkspaceConfig,
 } from '@openkit/config-schema';
 import type { ActorRef, TurnSchema } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { AgentManifest } from '../agents/manifest.js';
 import {

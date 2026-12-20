@@ -1,8 +1,8 @@
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import {
   ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
   ADMINISTRATOR_CLEANUP_SOURCES,
-} from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+} from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';

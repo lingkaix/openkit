@@ -2,12 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  type WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS,
-  WorkspaceSnapshotReportSchema,
-} from '@openkit/app-api-schemas';
+import type { WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { WorkspaceSnapshotReportSchema } from '@openkit/protocol/retained';
 import {
   createPrivateMetadataDirectory,
   ensureCanonicalDirectory,

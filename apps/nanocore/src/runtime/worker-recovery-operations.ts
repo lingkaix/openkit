@@ -1,8 +1,8 @@
 import {
   ListInterruptedWorkerStatesResponseSchema,
   RECOVERY_OPERATION_DEFINITIONS,
-  type RetryInterruptedWorkerCheckpointResponse,
 } from '@openkit/app-api-schemas';
+import type { RetryInterruptedWorkerCheckpointResponse } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import {

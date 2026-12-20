@@ -2,13 +2,12 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  CandidateSetRecordSchema,
-  JudgementRecordSchema,
   ListAuthorizedWorkspacesResponseSchema,
   SubmitConversationResponseSchema,
 } from '@openkit/app-api-schemas';
 import { createCoreClient, createRequestId } from '@openkit/core-client';
 import { ThreadSchema, workspaceIdForOwner } from '@openkit/protocol';
+import { CandidateSetRecordSchema, JudgementRecordSchema } from '@openkit/protocol/retained';
 import { expect, type Page, test } from '@playwright/test';
 import { importRetainedArtifact } from './_lib/capture-fence.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';

@@ -3,12 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ActorRefSchema, allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import type {
   CreateLightAppResponse,
   LightAppRecord,
   LightAppSchemaInput,
-} from '@openkit/app-api-schemas';
-import { ActorRefSchema, allocateEntityId, deriveEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { expect, test } from '@playwright/test';
 import { shutdownControlStoreWorkerClient } from '../../nanocore/dist/storage/control-store-worker-client.js';
 import {

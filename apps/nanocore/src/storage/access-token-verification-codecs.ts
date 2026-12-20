@@ -1,4 +1,4 @@
-import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 

@@ -1,5 +1,5 @@
-import type { CandidateSetRecord, EvaluationCandidate } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CandidateSetRecord, EvaluationCandidate } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 

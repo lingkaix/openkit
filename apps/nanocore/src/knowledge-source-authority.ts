@@ -25,6 +25,7 @@ import {
   resolveRegisteredKnowledgeSourceReference,
   stringListFrontmatterField,
 } from './knowledge/okf.js';
+import type { NativeProductReads } from './lib/native-product-reads.js';
 import type { FsStore } from './lib/store.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
@@ -48,21 +49,52 @@ type CompletedWorkNativeRead = Pick<
  * @returns Exact references safe to pass through the Knowledge Store boundary.
  * @throws KnowledgePageValidationError when any claimed completed-work owner is absent or changed.
  */
-export function verifyKnowledgeProposalWorkHistory(input: {
+/** Narrow borrowed-read input for cooperative completed-work verification. */
+export interface VerifyKnowledgeProposalWorkHistoryStepsInput extends CompletedWorkNativeRead {
   /** Allows imported-history proof only while reading an already accepted imported Page. */
   readonly allowImportedHistory?: boolean | undefined;
   /** Core scheduler and worker-session authority when available. */
   readonly coreDb: CoreDb | undefined;
   /** Closed normalized references carried by the Knowledge record. */
   readonly sourceReferences: readonly string[];
-  /** Product Turn and Item owner. */
-  readonly store: FsStore;
+  /** Product Turn and Item read capability. */
+  readonly store: NativeProductReads;
   /** Workspace S39 authority when available. */
   readonly workspaceDb: WorkspaceDb | undefined;
   /** Workspace that must own every completed-work record. */
   readonly workspaceId: string;
-}): KnowledgeProposalWorkHistoryVerification {
-  const steps = verifyKnowledgeProposalWorkHistoryWithOwners(input, true);
+}
+
+export function verifyKnowledgeProposalWorkHistory(
+  input: Omit<
+    VerifyKnowledgeProposalWorkHistoryStepsInput,
+    'store' | 'readNativeBackendHandoff'
+  > & {
+    /** Product Turn and Item owner. */
+    readonly store: FsStore;
+  }
+): KnowledgeProposalWorkHistoryVerification {
+  const steps = verifyKnowledgeProposalWorkHistoryWithOwners(input, {
+    // biome-ignore lint/correctness/useYield: Synchronous host leaf reads return without yielding.
+    *readTurnById(turnId) {
+      return input.store.getTurnById(turnId);
+    },
+    // biome-ignore lint/correctness/useYield: Synchronous host leaf reads return without yielding.
+    *readThreadTurns(workspaceId, threadId) {
+      return input.store.listThreadTurns(workspaceId, threadId);
+    },
+    // biome-ignore lint/correctness/useYield: Synchronous host leaf reads return without yielding.
+    *readTrace(traceInput, coreDb, workspaceDb) {
+      return readPortableWorkerContextPackageTrace({
+        ...traceInput,
+        authorities: createWorkerContextPackageAuthorityReader({
+          coreDb,
+          store: input.store,
+          workspaceDb,
+        }),
+      });
+    },
+  });
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;
@@ -71,15 +103,47 @@ export function verifyKnowledgeProposalWorkHistory(input: {
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* verifyKnowledgeProposalWorkHistorySteps(
-  input: Parameters<typeof verifyKnowledgeProposalWorkHistory>[0] & CompletedWorkNativeRead
+  input: VerifyKnowledgeProposalWorkHistoryStepsInput
 ): Generator<void, KnowledgeProposalWorkHistoryVerification, void> {
-  return yield* verifyKnowledgeProposalWorkHistoryWithOwners(input, false);
+  return yield* verifyKnowledgeProposalWorkHistoryWithOwners(input, {
+    readTurnById: (turnId) => input.store.getTurnByIdSteps(turnId),
+    readThreadTurns: (workspaceId, threadId) =>
+      input.store.listThreadTurnsSteps(workspaceId, threadId),
+    readTrace: (traceInput, coreDb, workspaceDb) =>
+      readPortableWorkerContextPackageTraceSteps({
+        ...traceInput,
+        authorities: createWorkerContextPackageAuthorityStepReader({
+          coreDb,
+          store: input.store,
+          workspaceDb,
+          readNativeBackendHandoff: input.readNativeBackendHandoff,
+        }),
+      }),
+  });
 }
 
 /** Preserve ordinary owner selections without enclosing filesystem or S39 verification in SQL. */
 function* verifyKnowledgeProposalWorkHistoryWithOwners(
-  input: Parameters<typeof verifyKnowledgeProposalWorkHistorySteps>[0],
-  synchronousLeafReads: boolean
+  input: VerifyKnowledgeProposalWorkHistoryStepsInput,
+  leaves: {
+    readonly readTurnById: (
+      turnId: string
+    ) => Generator<void, ReturnType<FsStore['getTurnById']>, void>;
+    readonly readThreadTurns: (
+      workspaceId: string,
+      threadId: string
+    ) => Generator<void, ReturnType<FsStore['listThreadTurns']>, void>;
+    readonly readTrace: (
+      traceInput: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly workspaceRoot: string;
+      },
+      coreDb: CoreDb,
+      workspaceDb: WorkspaceDb
+    ) => Generator<void, ReturnType<typeof readPortableWorkerContextPackageTrace>, void>;
+  }
 ): Generator<void, KnowledgeProposalWorkHistoryVerification, void> {
   const workReferences = input.sourceReferences.filter((reference) =>
     /^(?:turn|item|context-package):/.test(reference)
@@ -115,16 +179,12 @@ function* verifyKnowledgeProposalWorkHistoryWithOwners(
     if (!contextMatch || contextMatch[1] !== turnId) {
       throw new Error('Completed-work reference lineage does not match.');
     }
-    const turn = synchronousLeafReads
-      ? input.store.getTurnById(turnId)
-      : yield* input.store.getTurnByIdSteps(turnId);
+    const turn = yield* leaves.readTurnById(turnId);
     if (workspaceIdForOwner(turn.owner) !== input.workspaceId || turn.status !== 'completed') {
       throw new Error('Completed-work Turn is not eligible.');
     }
 
-    const threadTurns = synchronousLeafReads
-      ? input.store.listThreadTurns(input.workspaceId, turn.threadId)
-      : yield* input.store.listThreadTurnsSteps(input.workspaceId, turn.threadId);
+    const threadTurns = yield* leaves.readThreadTurns(input.workspaceId, turn.threadId);
     const finalAssistantItem = threadTurns
       .flatMap((turn) => turn.items)
       .filter(
@@ -138,12 +198,6 @@ function* verifyKnowledgeProposalWorkHistoryWithOwners(
       throw new Error('Completed-work Item is not the final assistant result.');
     }
 
-    const authorityInput = {
-      coreDb: input.coreDb,
-      store: input.store,
-      workspaceDb: input.workspaceDb,
-      readNativeBackendHandoff: input.readNativeBackendHandoff,
-    };
     const traceInput = {
       workspaceId: input.workspaceId,
       threadId: turn.threadId,
@@ -154,15 +208,11 @@ function* verifyKnowledgeProposalWorkHistoryWithOwners(
         input.workspaceId
       ),
     };
-    const { trace, verification } = synchronousLeafReads
-      ? readPortableWorkerContextPackageTrace({
-          ...traceInput,
-          authorities: createWorkerContextPackageAuthorityReader(authorityInput),
-        })
-      : yield* readPortableWorkerContextPackageTraceSteps({
-          ...traceInput,
-          authorities: createWorkerContextPackageAuthorityStepReader(authorityInput),
-        });
+    const { trace, verification } = yield* leaves.readTrace(
+      traceInput,
+      input.coreDb,
+      input.workspaceDb
+    );
     if (
       (verification !== 'strict' && !input.allowImportedHistory) ||
       trace.goalId !== null ||
@@ -187,11 +237,13 @@ function* verifyKnowledgeProposalWorkHistoryWithOwners(
  * @param input Exact notebook selection and current Source, Turn, Item, and S39 authorities.
  * @returns Exact Page and digest keyed source proofs; these never grant a human Review.
  */
-export function resolveWorkspaceKnowledgeReferenceProofs(input: {
+/** Narrow borrowed-read input for cooperative Workspace Knowledge reference proof resolution. */
+export interface ResolveWorkspaceKnowledgeReferenceProofsStepsInput
+  extends CompletedWorkNativeRead {
   /** Core scheduler and worker-session authority when available. */
   readonly coreDb: CoreDb | undefined;
-  /** Product Page, Source, Turn, and Item owner. */
-  readonly store: FsStore;
+  /** Product Page, Source, Turn, and Item read capability. */
+  readonly store: NativeProductReads;
   /** Workspace S39 authority when available. */
   readonly workspaceDb: WorkspaceDb | undefined;
   /** Workspace that must own every referenced record. */
@@ -203,8 +255,28 @@ export function resolveWorkspaceKnowledgeReferenceProofs(input: {
   /** Exact content from this already loaded synchronous boundary, with no authority grant. */
   readonly notebookRead?: WorkspaceNotebookRead | undefined;
   readonly requirePreparedMatch?: boolean | undefined;
-}): ReadonlyMap<string, KnowledgePageReferenceProof> {
-  const steps = resolveWorkspaceKnowledgeReferenceProofsWithOwners(input, true);
+}
+
+export function resolveWorkspaceKnowledgeReferenceProofs(
+  input: Omit<
+    ResolveWorkspaceKnowledgeReferenceProofsStepsInput,
+    'store' | 'readNativeBackendHandoff'
+  > & {
+    /** Product Page, Source, Turn, and Item owner. */
+    readonly store: FsStore;
+  }
+): ReadonlyMap<string, KnowledgePageReferenceProof> {
+  const steps = resolveWorkspaceKnowledgeReferenceProofsWithOwners(
+    input,
+    // biome-ignore lint/correctness/useYield: Synchronous host leaf reads return without yielding.
+    function* (sourceReferences, allowImportedHistory) {
+      return verifyKnowledgeProposalWorkHistory({
+        ...input,
+        sourceReferences,
+        allowImportedHistory,
+      });
+    }
+  );
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;
@@ -213,15 +285,26 @@ export function resolveWorkspaceKnowledgeReferenceProofs(input: {
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* resolveWorkspaceKnowledgeReferenceProofsSteps(
-  input: Parameters<typeof resolveWorkspaceKnowledgeReferenceProofs>[0] & CompletedWorkNativeRead
+  input: ResolveWorkspaceKnowledgeReferenceProofsStepsInput
 ): Generator<void, ReadonlyMap<string, KnowledgePageReferenceProof>, void> {
-  return yield* resolveWorkspaceKnowledgeReferenceProofsWithOwners(input, false);
+  return yield* resolveWorkspaceKnowledgeReferenceProofsWithOwners(
+    input,
+    (sourceReferences, allowImportedHistory) =>
+      verifyKnowledgeProposalWorkHistorySteps({
+        ...input,
+        sourceReferences,
+        allowImportedHistory,
+      })
+  );
 }
 
 /** Carries the ordinary-versus-released boundary through nested work-history proof. */
 function* resolveWorkspaceKnowledgeReferenceProofsWithOwners(
-  input: Parameters<typeof resolveWorkspaceKnowledgeReferenceProofsSteps>[0],
-  synchronousLeafReads: boolean
+  input: ResolveWorkspaceKnowledgeReferenceProofsStepsInput,
+  verifyWorkHistory: (
+    sourceReferences: readonly string[],
+    allowImportedHistory: boolean
+  ) => Generator<void, KnowledgeProposalWorkHistoryVerification, void>
 ): Generator<void, ReadonlyMap<string, KnowledgePageReferenceProof>, void> {
   const referenceProofs = new Map<string, KnowledgePageReferenceProof>();
   const dataRoot = input.store.getDataRoot();
@@ -272,15 +355,11 @@ function* resolveWorkspaceKnowledgeReferenceProofsWithOwners(
       Buffer.compare(Buffer.from(left), Buffer.from(right))
     );
     try {
-      const workInput = {
-        ...input,
+      const work = yield* verifyWorkHistory(
         sourceReferences,
         // Import evidence remains read-only history, never a decision for another publication.
-        allowImportedHistory: Boolean(input.store.getWorkspace(input.workspaceId).importedFrom),
-      };
-      const work = synchronousLeafReads
-        ? verifyKnowledgeProposalWorkHistory(workInput)
-        : yield* verifyKnowledgeProposalWorkHistorySteps(workInput);
+        Boolean(input.store.getWorkspace(input.workspaceId).importedFrom)
+      );
       const verified = new Set(work.verifiedExternalReferences);
       for (const reference of sourceReferences) {
         if (reference.startsWith('source:')) {

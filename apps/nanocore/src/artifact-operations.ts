@@ -1,10 +1,8 @@
 import {
   ARTIFACT_OPERATION_DEFINITIONS,
   type ArtifactFolderSnapshotResponse,
-  type ArtifactReviewView,
   IntroduceWorkspaceArtifactResponseSchema,
   ListArtifactReviewsResponseSchema,
-  type SubmitArtifactReviewDecisionResponse,
 } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
@@ -15,6 +13,10 @@ import {
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import type {
+  ArtifactReviewView,
+  SubmitArtifactReviewDecisionResponse,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from './api-errors.js';
 import { ArtifactAuthorityError } from './artifact-authority.js';

@@ -1,5 +1,5 @@
-import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import { deriveEntityId } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';

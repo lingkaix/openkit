@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
+
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { KnowledgeRetrievalTraceSchema } from '@openkit/app-api-schemas';
+import { KnowledgeRetrievalTraceSchema } from '@openkit/protocol/retained';
+
 import { expect, it } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {

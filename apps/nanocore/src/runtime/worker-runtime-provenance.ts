@@ -3,10 +3,9 @@ import { createReadStream } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-
-import type { RuntimeEvidenceRecord } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText, compareCodeUnits, isRecord, writeRetainedV1 } from '@openkit/protocol';
+import type { RuntimeEvidenceRecord } from '@openkit/protocol/retained';
 import {
   copyVerifiedFile,
   createDirectoryExclusive,

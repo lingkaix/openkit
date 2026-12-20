@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { RuntimeEvidenceRecordSchema } from '@openkit/app-api-schemas';
 import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import {
   ArtifactSchema,
@@ -11,6 +10,7 @@ import {
   PROTOCOL_VERSION,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { RuntimeEvidenceRecordSchema } from '@openkit/protocol/retained';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { serializeArtifactReviewFollowUpRequest } from '../artifact-review-follow-up.js';
 import {

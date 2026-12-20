@@ -1,4 +1,4 @@
-import { workspaceSyncReviewPatchBytes } from '@openkit/app-api-schemas';
+import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';

@@ -1,9 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  type RetryInterruptedWorkerCheckpointResponse,
-  RetryInterruptedWorkerCheckpointResponseSchema,
-} from '@openkit/app-api-schemas';
-import {
   type ActorRef,
   ActorRefSchema,
   LaunchIdSchema,
@@ -15,6 +11,10 @@ import {
   WorkspaceIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import {
+  type RetryInterruptedWorkerCheckpointResponse,
+  RetryInterruptedWorkerCheckpointResponseSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { IdempotencyKeyConflictError, TurnStartValidationError } from '../operation-error.js';
 import { recordWorkerTurnLaunchDecision } from '../policy/permission-decisions.js';

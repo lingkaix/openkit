@@ -1,8 +1,10 @@
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
-import { z } from 'zod';
 import {
   CreateLightAppResponseSchema,
   LightAppSchemaInputSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+import {
   ListLightAppSnapshotsResponseSchema,
   RollbackLightAppSnapshotResponseSchema,
   UpdateLightAppSchemaResponseSchema,

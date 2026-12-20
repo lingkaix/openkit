@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WorkspaceApplyPlanSchema } from '@openkit/app-api-schemas';
+import { WorkspaceApplyPlanSchema } from '@openkit/protocol/retained';
 import { afterEach, expect, it } from 'vitest';
 import {
   listExportableWorkspaceApplyPlans,

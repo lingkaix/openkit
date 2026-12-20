@@ -1,3 +1,4 @@
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 // openkit-test-platform: posix
@@ -22,7 +23,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
+
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';

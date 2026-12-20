@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { writeRetainedV1 } from '@openkit/protocol';
 import {
   type CorrectMaterialRangeRequest,
   type JudgementRecord,
   JudgementRecordReaderSchema,
   JudgementRecordSchema,
-} from '@openkit/app-api-schemas';
-import { writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { OperationError } from './operation-error.js';
 import type { WorkspaceDb } from './storage/db.js';
 import {

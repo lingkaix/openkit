@@ -42,7 +42,7 @@ import {
   type WorkspaceInputSnapshot,
   type WorkspaceMaterializationRecord,
   type WorkspaceSyncReviewPatchPayload,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import type { WorkspaceDb } from '../storage/db.js';
 
 /** Exported staged review row without duplicating its backing change set. */

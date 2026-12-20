@@ -1,5 +1,5 @@
-import { DeleteWorkspaceRequestSchema } from '@openkit/app-api-schemas';
 import { UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { DeleteWorkspaceRequestSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { ControlCoreSharingActorSchema } from './workspace-sharing-codecs.js';
 

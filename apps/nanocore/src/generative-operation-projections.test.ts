@@ -843,7 +843,7 @@ it('refuses an oversized mutation before records, Audit or receipts change', asy
   const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
   let appDb: ReturnType<typeof openExistingAppDb> | undefined;
   try {
-    const definition = (await import('@openkit/app-api-schemas')).LightAppSchemaInputSchema.parse(
+    const definition = (await import('@openkit/protocol/retained')).LightAppSchemaInputSchema.parse(
       schema
     );
     const created = await client.operations['kernel.apps.create']({

@@ -1,11 +1,12 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
-import { z } from 'zod';
 import {
   CandidateSetRecordSchema,
   EVALUATION_CANDIDATE_SET_MAX_CANDIDATES,
   EvaluationCandidateSchema,
   EvaluationNoteSchema,
-} from './evaluation.js';
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+
 import type { OperationDefinition } from './operation-contract.js';
 
 const credentials = [

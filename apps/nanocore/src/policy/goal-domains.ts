@@ -44,11 +44,8 @@ import {
   readPolicyStatementUseCount,
   recordProductPermissionDecision,
 } from './permission-decisions.js';
-import {
-  EMPTY_POLICY_DOCUMENT,
-  policyScopeContains,
-  validatePolicyDocument,
-} from './statements.js';
+import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from './statements.js';
+import { policyScopeContains } from './workspace-access.js';
 
 /** Existing delegation format with the Goal lineage required by its native consumer. */
 export type GoalDomainStatement = z.infer<typeof PolicyDelegationV1Schema>;

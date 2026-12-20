@@ -1,5 +1,5 @@
-import { WorkspaceBackupIdSchema } from '@openkit/app-api-schemas';
 import { WorkspaceIdSchema } from '@openkit/protocol';
+import { WorkspaceBackupIdSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Finite selection for the three original stopped-reactivation SQL stages; proof bytes remain in Core. */

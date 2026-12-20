@@ -1,141 +1,20 @@
+import { RequestIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
-  DataRootBackupIdSchema,
-  DeploymentIdSchema,
-  entityIdPattern,
-  KnowledgeBaseIdSchema,
-  RequestIdSchema,
-  TurnIdSchema,
-  UserIdSchema,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+  WorkspaceBackupIdSchema,
+  WorkspaceMoveTargetSchema,
+  WorkspaceMoveW1ReceiptSchema,
+  WorkspaceSnapshotReportSchema,
+  WorkspaceSnapshotSelectionSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
-/** Existing operational backup identity; allocation remains with the capture caller. */
-export const WorkspaceBackupIdSchema = z.string().regex(entityIdPattern('wsbak'));
-
-/** Existing capture or target-admission owner, never a server filesystem selector. */
-export const WorkspaceSnapshotSelectionSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('capture'), backupId: WorkspaceBackupIdSchema }),
-  z.strictObject({ kind: z.literal('admission'), requestId: RequestIdSchema }),
-]);
-
-const text = z.string().min(1);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const digest = z.string().regex(/^sha256:[0-9a-f]{64}(?![\s\S])/);
 const localBackup = { workspaceId: WorkspaceIdSchema, backupId: WorkspaceBackupIdSchema };
 const ownedRecovery = {
   workspaceId: WorkspaceIdSchema,
   selection: WorkspaceSnapshotSelectionSchema,
 };
-
-/** Operator-pinned Ed25519 SPKI key and original MOVE target request, not a deployment PKI. */
-export const WorkspaceMoveTargetSchema = z.strictObject({
-  deploymentId: DeploymentIdSchema,
-  requestId: RequestIdSchema,
-  publicKey: z.string().regex(/^[A-Za-z0-9+/]{59}=$/),
-});
-
-/** Detached proof signed only after the target reads its original committed W1 receipt. */
-export const WorkspaceMoveW1ReceiptSchema = z.strictObject({
-  deploymentId: DeploymentIdSchema,
-  requestId: RequestIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  manifestDigest: digest,
-  generation: z.literal(1),
-  signature: z.string().regex(/^[A-Za-z0-9+/]{86}==$/),
-});
-
-/** Path-free report projection; original operational bundle verification stays with its owner. */
-export const WorkspaceSnapshotReportSchema = z.strictObject({
-  command: z.enum([
-    'capture',
-    'verify',
-    'restore',
-    'move-out',
-    'move-in',
-    'inspect',
-    'finish',
-    'abandon',
-    'reactivate',
-  ]),
-  // The existing CLI's "imported" disposition denotes operational MOVE-in, not portable import.
-  disposition: z.enum([
-    'sealed',
-    'prepared',
-    'verified',
-    'restored',
-    'moved-out',
-    'imported',
-    'reactivated',
-    'abandoned',
-    'pending',
-    'quarantined',
-  ]),
-  workspaceId: WorkspaceIdSchema,
-  currentRevision: count.optional(),
-  selection: WorkspaceSnapshotSelectionSchema.optional(),
-  moveTarget: WorkspaceMoveTargetSchema.optional(),
-  targetW1Receipt: WorkspaceMoveW1ReceiptSchema.optional(),
-  capture: z
-    .strictObject({
-      ...localBackup,
-      sourceDeploymentId: DeploymentIdSchema,
-      knowledgeBaseIds: z.array(KnowledgeBaseIdSchema),
-      capturedRevision: count,
-      manifestDigest: digest,
-      fileCount: count,
-      totalBytes: count,
-      coverage: z.strictObject({
-        includedAuthorities: z.array(text),
-        snapshotRoots: z.array(text),
-        omittedProjections: z.array(text),
-        omittedVolumes: z.array(text),
-        externalDependencies: z.array(
-          z.strictObject({
-            kind: z.enum([
-              'vault',
-              'worker-volume',
-              'native-session',
-              'server-knowledge',
-              'external-source',
-              'agent',
-              'configuration',
-              'catalog',
-              'repository',
-              'mount',
-            ]),
-            reference: text,
-            availability: z.enum(['available', 'unavailable', 'omitted']),
-          })
-        ),
-      }),
-      source: z
-        .discriminatedUnion('kind', [
-          z.strictObject({ kind: z.literal('live-workspace') }),
-          z.strictObject({ kind: z.literal('stopped-data-root') }),
-          z.strictObject({
-            kind: z.literal('data-root-backup'),
-            dataRootBackupId: DataRootBackupIdSchema,
-            consistency: z.enum(['clean', 'crash-consistent']),
-          }),
-        ])
-        .optional(),
-      interruptedTurnIds: z.array(TurnIdSchema),
-      unknownEffectTurnIds: z.array(TurnIdSchema),
-    })
-    .optional(),
-  droppedSourceMemberIds: z.array(UserIdSchema),
-  restrictedRecovery: z.union([
-    z.literal(false),
-    z.strictObject({
-      backupId: WorkspaceBackupIdSchema,
-      captureStartedAt: z.iso.datetime(),
-      lossDetectedAt: z.iso.datetime(),
-    }),
-  ]),
-  nextAction: z.enum(['none', 'inspect', 'finish', 'abandon', 'reactivate']),
-});
 
 const administration = {
   returnsOneTimeSecret: false,

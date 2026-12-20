@@ -1,12 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isProduction as betterAuthProduction } from '@better-auth/core/env';
+import { CompleteRegistrationRequestSchema } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import {
-  CompleteRegistrationRequestSchema,
   HumanCreationPasswordInputLimitSchema,
   HumanDisplayNameInputLimitSchema,
   HumanEmailInputLimitSchema,
-} from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { betterAuth } from 'better-auth';
 import { APIError, createAuthEndpoint, createAuthMiddleware } from 'better-auth/api';
 

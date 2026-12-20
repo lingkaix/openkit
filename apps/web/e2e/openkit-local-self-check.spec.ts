@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import {
-  type ArtifactReviewView,
   StartTaskModeResponseSchema,
   SubmitConversationResponseSchema,
   ThreadDashboardResponseSchema,
@@ -14,6 +13,7 @@ import {
   TurnStatusSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import type { ArtifactReviewView } from '@openkit/protocol/retained';
 import { expect, type Page, type TestInfo, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
 import { isQuestionAnswerResponse } from './_lib/question-answer-response.js';

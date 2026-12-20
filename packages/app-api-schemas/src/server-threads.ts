@@ -6,13 +6,15 @@ import {
   TurnIdSchema,
   TurnSchema,
 } from '@openkit/protocol';
-import { z } from 'zod';
-import { KnowledgeProposalReviewSchema } from './action-center.js';
-import { KnowledgeMaintainRequestSchema, KnowledgeTellRequestSchema } from './knowledge-agent.js';
 import {
   KnowledgeManagerDraftedProposalSchema,
+  KnowledgeProposalReviewSchema,
   validKnowledgeProposalShape,
-} from './knowledge-manager.js';
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+
+import { KnowledgeMaintainRequestSchema, KnowledgeTellRequestSchema } from './knowledge-agent.js';
+
 import {
   ReadKnowledgeProposalRequestSchema,
   ReadKnowledgeProposalResponseSchema,

@@ -12,7 +12,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { LightAppAdmittedSchemaSchema, type LightAppSchemaInput } from '@openkit/app-api-schemas';
+import { LightAppAdmittedSchemaSchema, type LightAppSchemaInput } from '@openkit/protocol/retained';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lightAppDbPath, lightAppRoot } from '../storage/app-db.js';

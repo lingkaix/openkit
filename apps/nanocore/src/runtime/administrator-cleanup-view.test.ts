@@ -4,10 +4,8 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import {
-  AdministratorCleanupItemSchema,
-  AdministratorCleanupSourceObservationSchema,
-} from '@openkit/app-api-schemas';
+import { AdministratorCleanupSourceObservationSchema } from '@openkit/app-api-schemas';
+import { AdministratorCleanupItemSchema } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {

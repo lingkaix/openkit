@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  type WorkspaceReconciliationRecord,
-  WorkspaceReconciliationRecordSchema,
-} from '@openkit/app-api-schemas';
-import {
   nanoHostIncarnationIdFromBackendSessionId,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
+import {
+  type WorkspaceReconciliationRecord,
+  WorkspaceReconciliationRecordSchema,
+} from '@openkit/protocol/retained';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import { workerStorageScopeDigest } from '../runtime/worker-storage-binding-records.js';
 import {

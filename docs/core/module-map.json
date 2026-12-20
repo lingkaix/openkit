@@ -1770,6 +1770,7 @@
       "pathGlobs": [
         "apps/nanocore/src/bootstrap/boot-workspace-walk.ts",
         "apps/nanocore/src/bootstrap/workspace-recovery.ts",
+        "apps/nanocore/src/lib/native-product-reads.ts",
         "apps/nanocore/src/lib/store.ts",
         "apps/nanocore/src/openkit-restore.ts",
         "apps/nanocore/src/storage/private-workspace-codecs.ts",
@@ -1872,6 +1873,11 @@
           "id": "P165",
           "path": "apps/nanocore/src/bootstrap/workspace-recovery.ts",
           "exports": ["evaluateLiveWorkspaceCaptureAbandonState"]
+        },
+        {
+          "id": "P183",
+          "path": "apps/nanocore/src/lib/native-product-reads.ts",
+          "exports": ["NativeProductReads", "NativeWorkspaceMetadata", "createNativeProductReads"]
         }
       ]
     },
@@ -2553,7 +2559,13 @@
         {
           "id": "P98",
           "path": "apps/nanocore/src/bootstrap/readiness.ts",
-          "exports": ["assertScopeAdmitted"]
+          "exports": [
+            "assertScopeAdmitted",
+            "isScopeAdmitted",
+            "refuseScope",
+            "scopeAdmissionFailures",
+            "ScopeAdmissionFailure"
+          ]
         },
         {
           "id": "P107",
@@ -3243,6 +3255,45 @@
       "to": "Workspace",
       "importers": ["apps/nanocore/src/storage/control-store-admission.ts"],
       "targets": ["apps/nanocore/src/storage/workspace-lifecycle-receipts.ts"]
+    },
+    {
+      "from": "Knowledge",
+      "to": "Workspace",
+      "importers": [
+        "apps/nanocore/src/knowledge-source-authority.ts",
+        "apps/nanocore/src/knowledge/notebook-workspace-owner.ts",
+        "apps/nanocore/src/knowledge/schema-application.ts",
+        "apps/nanocore/src/knowledge/schema-dependency-preview.ts",
+        "apps/nanocore/src/retrieval-knowledge-adapter.ts"
+      ],
+      "targets": ["apps/nanocore/src/lib/native-product-reads.ts"]
+    },
+    {
+      "from": "Supply",
+      "to": "Workspace",
+      "importers": [
+        "apps/nanocore/src/context/worker-context-authorities.ts",
+        "apps/nanocore/src/context/worker-context-projection.ts"
+      ],
+      "targets": ["apps/nanocore/src/lib/native-product-reads.ts"]
+    },
+    {
+      "from": "History",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/internal-agents/assistant-handoff-source.ts"],
+      "targets": ["apps/nanocore/src/lib/native-product-reads.ts"]
+    },
+    {
+      "from": "Workspace",
+      "to": "History",
+      "importers": ["apps/nanocore/src/lib/native-product-reads.ts"],
+      "targets": ["apps/nanocore/src/storage/control-store-product-records.ts"]
+    },
+    {
+      "from": "Workspace",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/lib/native-product-reads.ts"],
+      "targets": ["apps/nanocore/src/bootstrap/readiness.ts"]
     }
   ],
   "bridgeFiles": [

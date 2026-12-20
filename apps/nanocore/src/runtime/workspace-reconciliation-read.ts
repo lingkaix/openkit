@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { WorkspaceReconciliationRecord } from '@openkit/app-api-schemas';
 import { readRetainedV1 } from '@openkit/protocol';
+import type { WorkspaceReconciliationRecord } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { WorkspaceDb } from '../storage/db.js';
 import {

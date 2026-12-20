@@ -1,9 +1,3 @@
-import {
-  type NativeOperationDefinition,
-  NON_API_EXPOSURE_DEFINITIONS,
-  OPERATION_REGISTRY,
-  type OperationDefinition,
-} from '@openkit/app-api-schemas';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import {
   compareCodeUnits,
@@ -17,9 +11,16 @@ import {
   type PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import {
+  NON_API_EXPOSURE_METADATA,
+  OPERATION_METADATA,
+  type OperationInsertionPoints,
+  type OperationMetadata,
+  type OperationPolicy,
+} from '@openkit/protocol/operations';
 import type { z } from 'zod';
 import { SECURITY_CONTAINMENT_LIMITS } from '../storage/core-journal-codecs.js';
-import { evaluatePolicyKernel } from './workspace-access.js';
+import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
 
 /** Safe current references supplied by each native operation owner, never caller material. */
 export interface PolicyProposal {
@@ -36,15 +37,15 @@ export interface PolicyProposal {
 
 /** Derives supported points from the same operation definition, without another registry. */
 export function policyOperationDefinition(operation: string): {
-  readonly policyOperation: NativeOperationDefinition['policyOperation'];
+  readonly policyOperation: OperationPolicy;
   readonly points: Pick<
-    NativeOperationDefinition,
+    OperationInsertionPoints,
     'stages' | 'modes' | 'participantKinds' | 'gateResults' | 'gateFailures'
   >;
 } {
   if (operation === 'mcp.definition.approve')
     return {
-      policyOperation: OPERATION_REGISTRY['approval.respond'].policyOperation,
+      policyOperation: OPERATION_METADATA['approval.respond'].policyOperation,
       points: {
         ...policyOperationDefinition('mcp.call-tool').points,
         stages: ['decide'],
@@ -53,12 +54,12 @@ export function policyOperationDefinition(operation: string): {
         gateFailures: ['escalate-to-human'],
       },
     };
-  if (!Object.hasOwn(OPERATION_REGISTRY, operation))
+  if (!Object.hasOwn(OPERATION_METADATA, operation))
     throw new Error('Policy operation is unavailable.');
-  const definition = (
-    OPERATION_REGISTRY as Readonly<Record<string, OperationDefinition | NativeOperationDefinition>>
-  )[operation]!;
-  const points = definition.binding === 'native' ? definition : definition.insertionPoints;
+  const definition = (OPERATION_METADATA as Readonly<Record<string, OperationMetadata>>)[
+    operation
+  ]!;
+  const points = definition.insertionPoints;
   if (!points) throw new Error('Policy insertion points are unavailable.');
   return { policyOperation: definition.policyOperation, points };
 }
@@ -192,7 +193,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
     if (!['owner-direct', 'workspace-members', 'agent-initiated'].includes(id))
       throw new Error('Context preset is unavailable.');
   } else if (
-    ![...Object.values(OPERATION_REGISTRY), ...Object.values(NON_API_EXPOSURE_DEFINITIONS)].some(
+    ![...Object.values(OPERATION_METADATA), ...Object.values(NON_API_EXPOSURE_METADATA)].some(
       (descriptor) =>
         descriptor.exposure.kind === 'switchable' &&
         descriptor.exposure.owner.length > 0 &&
@@ -850,17 +851,6 @@ export function selectPolicyBindings(input: {
       return policyScopeIncludesProposal(statement.scope, proposal, statement.mode === 'gate');
     })
     .sort((a, b) => a.order - b.order || compareCodeUnits(a.id, b.id));
-}
-
-/** Exact finite selectors make disclosure containment decidable without a wildcard language. */
-export function policyScopeContains(
-  scope: PolicyBindingV1['scope'],
-  disclosure: PolicyBindingV1['inputDisclosure']
-): boolean {
-  return (['subjects', 'actions', 'resources'] as const).every((key) => {
-    const admitted = new Set(scope[key].map((value) => policyDigest(value)));
-    return disclosure[key].every((value) => admitted.has(policyDigest(value)));
-  });
 }
 
 /** Resolves the current accountable agent and its explicit domain through the existing Kernel. */

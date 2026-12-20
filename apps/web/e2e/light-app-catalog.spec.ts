@@ -1,10 +1,9 @@
 import {
-  GetLightAppResponseSchema,
   LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
-  LightAppSchemaInputSchema,
   OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import { createCoreClient, createRequestId } from '@openkit/core-client';
+import { GetLightAppResponseSchema, LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { expect, test } from '@playwright/test';
 import {
   type IsolatedWebStack,

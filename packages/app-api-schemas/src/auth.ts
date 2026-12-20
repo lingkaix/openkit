@@ -1,39 +1,12 @@
 import { AccessTokenIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  HumanCreationPasswordInputLimitSchema,
+  HumanDisplayNameInputLimitSchema,
+  HumanEmailInputLimitSchema,
+  OpenKitAccessTokenScopeSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
-
-/** Public Human name upper bound only; each entry retains its existing minimum and type policy. */
-export const HumanDisplayNameInputLimitSchema = z
-  .string()
-  .max(256, 'Display name must contain at most 256 Unicode code points.')
-  .describe('Human display name: at most 256 Unicode code points.');
-
-/** Public Human email byte bound only; each entry retains its existing email grammar. */
-export const HumanEmailInputLimitSchema = z
-  .string()
-  .max(254, 'Email must contain at most 254 UTF-8 bytes.')
-  .refine(
-    (value) => value.length <= 254 && new TextEncoder().encode(value).byteLength <= 254,
-    'Email must contain at most 254 UTF-8 bytes.'
-  )
-  .describe('Human email: at most 254 UTF-8 bytes.');
-
-/** New password upper bound only; verification and retained credentials remain uncapped. */
-export const HumanCreationPasswordInputLimitSchema = z
-  .string()
-  .refine(
-    (value) => value.length <= 128,
-    'New password must contain at most 128 UTF-16 code units.'
-  )
-  .meta({ maxLength: 128, description: 'New password: at most 128 UTF-16 code units.' });
-
-/** OpenKit access-token scope. */
-export const OpenKitAccessTokenScopeSchema = z.enum([
-  'server-admin',
-  'user',
-  'workspace',
-  'workspace-readonly',
-]);
 
 /** OpenKit access-token lifecycle status. */
 export const OpenKitAccessTokenStatusSchema = z.enum(['active', 'expired', 'revoked', 'rotated']);
@@ -59,23 +32,6 @@ export const OpenKitAccessTokenRecordSchema = z
   .superRefine((value, ctx) => {
     addRawSecretIssues(value, ctx, []);
   });
-
-/** OpenKit access-token issue request. */
-export const CreateOpenKitAccessTokenRequestSchema = z
-  .object({
-    scope: OpenKitAccessTokenScopeSchema,
-    workspaceIds: z
-      .array(WorkspaceIdSchema)
-      .max(1000, 'Workspace bindings must contain at most 1,000 entries before normalization.')
-      .default([]),
-    expiresAt: z
-      .string()
-      .datetime()
-      .max(64, 'Token expiration must contain at most 64 ISO-text characters.'),
-    ownerUserId: UserIdSchema.optional(),
-    forMcpClient: z.boolean().optional(),
-  })
-  .strict();
 
 /** OpenKit access-token issue response with the one-time plaintext token. */
 export const CreateOpenKitAccessTokenResponseSchema = z
@@ -125,21 +81,6 @@ export const SetMyAdminAccessTokenDefaultRequestSchema = z
 
 /** Response after selecting the signed-in user's effective default server-admin token. */
 export const SetMyAdminAccessTokenDefaultResponseSchema = ListMyAdminAccessTokensResponseSchema;
-
-/** OpenKit server bootstrap token consumption request. */
-export const ConsumeOpenKitBootstrapTokenRequestSchema = z
-  .object({
-    token: z
-      .string()
-      .regex(/^okt_[A-Za-z0-9_-]+$/)
-      .max(256),
-    ownerUserId: UserIdSchema,
-    displayName: HumanDisplayNameInputLimitSchema.min(1),
-    email: HumanEmailInputLimitSchema.email(),
-    password: HumanCreationPasswordInputLimitSchema.min(8),
-    tokenExpiresAt: z.string().datetime().max(64),
-  })
-  .strict();
 
 /** OpenKit server bootstrap token consumption response. */
 export const ConsumeOpenKitBootstrapTokenResponseSchema = CreateOpenKitAccessTokenResponseSchema;
@@ -224,14 +165,10 @@ export const AuthGetSessionResultSchema = z.union([AuthGetSessionResponseSchema,
 export type AuthEmailRequest = z.infer<typeof AuthEmailRequestSchema>;
 /** Email/password sign-up request body. */
 export type AuthSignUpEmailRequest = z.infer<typeof AuthSignUpEmailRequestSchema>;
-/** OpenKit access-token scope. */
-export type OpenKitAccessTokenScope = z.infer<typeof OpenKitAccessTokenScopeSchema>;
 /** OpenKit access-token lifecycle status. */
 export type OpenKitAccessTokenStatus = z.infer<typeof OpenKitAccessTokenStatusSchema>;
 /** Redacted OpenKit access-token read model. */
 export type OpenKitAccessTokenRecord = z.infer<typeof OpenKitAccessTokenRecordSchema>;
-/** OpenKit access-token issue request. */
-export type CreateOpenKitAccessTokenRequest = z.infer<typeof CreateOpenKitAccessTokenRequestSchema>;
 /** OpenKit access-token issue response. */
 export type CreateOpenKitAccessTokenResponse = z.infer<
   typeof CreateOpenKitAccessTokenResponseSchema
@@ -251,10 +188,6 @@ export type SetMyAdminAccessTokenDefaultRequest = z.infer<
 /** Response after selecting the signed-in user's default server-admin token. */
 export type SetMyAdminAccessTokenDefaultResponse = z.infer<
   typeof SetMyAdminAccessTokenDefaultResponseSchema
->;
-/** OpenKit server bootstrap token consumption request. */
-export type ConsumeOpenKitBootstrapTokenRequest = z.infer<
-  typeof ConsumeOpenKitBootstrapTokenRequestSchema
 >;
 /** OpenKit server bootstrap token consumption response. */
 export type ConsumeOpenKitBootstrapTokenResponse = z.infer<

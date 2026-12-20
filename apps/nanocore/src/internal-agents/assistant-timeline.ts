@@ -1,5 +1,14 @@
+import type { Thread } from '@openkit/protocol';
 import type { FsStore } from '../lib/store.js';
 import type { ControlAdmission } from '../storage/control-store-admission-codecs.js';
+import { threadSegmentHead } from '../storage/thread-segmentation.js';
+
+function completeThreadList(steps: Generator<void, Thread[], void>): Thread[] {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
 
 /**
  * Resolves the user's single ordinary Assistant Timeline from canonical Threads.
@@ -11,9 +20,19 @@ import type { ControlAdmission } from '../storage/control-store-admission-codecs
  * @param userId Authenticated Timeline owner.
  * @returns The existing Timeline, including its archived state, or undefined.
  */
-export function findAssistantTimeline(store: FsStore, workspaceId: string, userId: string) {
-  const initial = store
-    .listThreads(workspaceId)
+export function findAssistantTimeline(
+  store: {
+    listThreads?(workspaceId: string): Thread[];
+    getThreadSegmentHead?(workspaceId: string, threadId: string): Thread;
+    listThreadsSteps(workspaceId: string): Generator<void, Thread[], void>;
+  },
+  workspaceId: string,
+  userId: string
+) {
+  const threads = store.listThreads
+    ? store.listThreads(workspaceId)
+    : completeThreadList(store.listThreadsSteps(workspaceId));
+  const initial = threads
     .filter(
       (thread) =>
         thread.entryPath === 'conversation' &&
@@ -24,7 +43,10 @@ export function findAssistantTimeline(store: FsStore, workspaceId: string, userI
       const chronological = Date.parse(left.createdAt) - Date.parse(right.createdAt);
       return chronological || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
     })[0];
-  return initial ? store.getThreadSegmentHead(workspaceId, initial.id) : undefined;
+  if (!initial) return undefined;
+  return store.getThreadSegmentHead
+    ? store.getThreadSegmentHead(workspaceId, initial.id)
+    : threadSegmentHead(threads, initial);
 }
 
 /**

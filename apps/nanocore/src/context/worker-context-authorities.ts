@@ -5,6 +5,7 @@ import {
   readAssistantTaskHandoffSource,
   readAssistantTaskHandoffSourceSteps,
 } from '../internal-agents/assistant-handoff-source.js';
+import type { NativeProductReads } from '../lib/native-product-reads.js';
 import type { FsStore } from '../lib/store.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
@@ -39,16 +40,23 @@ export type HandoffRead = (
   attemptId: string
 ) => BackendSession | Generator<void, BackendSession, void>;
 
-/** Dependencies for the shared read-only S39 authority map. */
-export interface WorkerContextPackageAuthorityReaderInput {
+/** Narrow borrowed-read dependencies for the cooperative S39 authority step reader. */
+export interface WorkerContextPackageAuthorityStepReaderInput {
   /** Core database that owns scheduler and backend-session authority. */
   readonly coreDb: CoreDb;
-  /** Product store that owns Turn and Item authority. */
-  readonly store: FsStore;
+  /** Product read capability that owns Turn and Item authority. */
+  readonly store: NativeProductReads;
   /** Workspace database that owns package, Goal, Material, and handoff authority. */
   readonly workspaceDb: WorkspaceDb;
   /** Schema apply supplies its pinned peer; Main supplies a lazy named snapshot step. */
   readonly readNativeBackendHandoff?: HandoffRead | undefined;
+}
+
+/** Dependencies for the synchronous live S39 authority map. */
+export interface WorkerContextPackageAuthorityReaderInput
+  extends Omit<WorkerContextPackageAuthorityStepReaderInput, 'store'> {
+  /** Product store that owns Turn, Item, and synchronous original-source authority. */
+  readonly store: FsStore;
 }
 
 /**
@@ -68,6 +76,10 @@ export function createWorkerContextPackageAuthorityReader(
     store,
     workspaceDb,
     true,
+    // biome-ignore lint/correctness/useYield: Synchronous live host authority reader completes without yielding.
+    function* (source) {
+      return readAssistantTaskHandoffSource(store, workspaceDb, source);
+    },
     input.readNativeBackendHandoff
   );
   return {
@@ -167,7 +179,7 @@ export function createWorkerContextPackageAuthorityReader(
  * @throws Error when the original construction-time scope check fails.
  */
 export function createWorkerContextPackageAuthorityStepReader(
-  input: WorkerContextPackageAuthorityReaderInput
+  input: WorkerContextPackageAuthorityStepReaderInput
 ): WorkerContextPackageAuthorityStepReader {
   const { coreDb, store, workspaceDb } = input;
   return workerContextAuthoritySteps(
@@ -175,6 +187,7 @@ export function createWorkerContextPackageAuthorityStepReader(
     store,
     workspaceDb,
     false,
+    (source) => readAssistantTaskHandoffSourceSteps(store, workspaceDb, source),
     input.readNativeBackendHandoff
   );
 }
@@ -182,10 +195,13 @@ export function createWorkerContextPackageAuthorityStepReader(
 /** Shares the original scope check and callback bodies without capturing any collection at creation. */
 function workerContextAuthoritySteps(
   coreDb: CoreDb,
-  store: FsStore,
+  store: NativeProductReads,
   workspaceDb: WorkspaceDb,
   synchronousLeafReads: boolean,
-  readNativeBackendHandoff?: WorkerContextPackageAuthorityReaderInput['readNativeBackendHandoff']
+  readAssistantHandoff: (
+    source: Parameters<typeof readAssistantTaskHandoffSource>[2]
+  ) => Generator<void, ReturnType<typeof readAssistantTaskHandoffSource>, void>,
+  readNativeBackendHandoff?: WorkerContextPackageAuthorityStepReaderInput['readNativeBackendHandoff']
 ): WorkerContextPackageAuthorityStepReader {
   const workspace = readOrNull(() => store.getWorkspace(workspaceDb.workspaceId));
   if (
@@ -218,9 +234,7 @@ function workerContextAuthoritySteps(
         requestId: receiving.requestId,
         turnInput: receiving.workerRequest,
       };
-      return synchronousLeafReads
-        ? readAssistantTaskHandoffSource(store, workspaceDb, source)
-        : yield* readAssistantTaskHandoffSourceSteps(store, workspaceDb, source);
+      return yield* readAssistantHandoff(source);
     },
     *readAdmission(workspaceId, threadId, turnId) {
       const entries: CoreSchedulerQueueEntry[] = [];

@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS,
-  JudgementRecordSchema,
   type RecordEvaluationJudgementRequest,
 } from '@openkit/app-api-schemas';
 import { UserActorRefSchema, writeRetainedV1 } from '@openkit/protocol';
+import { JudgementRecordSchema } from '@openkit/protocol/retained';
 import { appendArtifactJudgement, readArtifactJudgement } from './artifact-judgements.js';
 import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { WorkspaceReconciliationRecord } from '@openkit/app-api-schemas';
+import type { WorkspaceReconciliationRecord } from '@openkit/protocol/retained';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {

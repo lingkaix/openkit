@@ -1,9 +1,9 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type WorkspaceMoveTargetSchema,
   WorkspaceMoveW1ReceiptSchema,
-} from '@openkit/app-api-schemas';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+} from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 

@@ -1,11 +1,8 @@
 import { createHash } from 'node:crypto';
-import {
-  CandidateSetRecordSchema,
-  JudgementRecordSchema,
-  SubmitConversationResponseSchema,
-} from '@openkit/app-api-schemas';
+import { SubmitConversationResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient, createRequestId } from '@openkit/core-client';
 import { ThreadSchema } from '@openkit/protocol';
+import { CandidateSetRecordSchema, JudgementRecordSchema } from '@openkit/protocol/retained';
 import { expect, test } from '@playwright/test';
 import { importRetainedArtifact } from './_lib/capture-fence.js';
 import { startIsolatedWebStack } from './_lib/servers.js';

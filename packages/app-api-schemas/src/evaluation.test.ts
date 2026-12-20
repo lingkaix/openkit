@@ -1,10 +1,11 @@
 import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
-import { describe, expect, it } from 'vitest';
-import { CandidateSetRecordSchema, JudgementRecordSchema } from './evaluation.js';
 import {
   CandidateSetRecordReaderSchema,
+  CandidateSetRecordSchema,
   JudgementRecordReaderSchema,
-} from './evaluation-readers.js';
+  JudgementRecordSchema,
+} from '@openkit/protocol/retained';
+import { describe, expect, it } from 'vitest';
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const actor = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' };

@@ -1,4 +1,4 @@
-import { type WorkspaceApplyPlan, WorkspaceApplyPlanSchema } from '@openkit/app-api-schemas';
+import { type WorkspaceApplyPlan, WorkspaceApplyPlanSchema } from '@openkit/protocol/retained';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';

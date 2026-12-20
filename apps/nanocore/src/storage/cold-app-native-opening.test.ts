@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
@@ -17,8 +18,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { type Worker as NativeWorker, Worker } from 'node:worker_threads';
-import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import type { LightAppSchemaInput } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { KernelCommandContext } from '../generative-kernel/commands.js';

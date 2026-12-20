@@ -3,7 +3,7 @@ import {
   type RetireQuarantinedWorkspaceRequest,
   type WorkspaceRetirementResponse,
   WorkspaceRetirementResponseSchema,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { auditEventFromRow, recordServerAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity-port.js';

@@ -1,10 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  KnowledgeManagerDraftedProposalSchema,
-  KnowledgeProposalReviewSchema,
-  validKnowledgeProposalShape,
-} from '@openkit/app-api-schemas';
-import {
   ActorRefSchema,
   deriveEntityId,
   entityIdPattern,
@@ -12,6 +7,11 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import {
+  KnowledgeManagerDraftedProposalSchema,
+  KnowledgeProposalReviewSchema,
+  validKnowledgeProposalShape,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { KnowledgeProposalRecord } from '../lib/store.js';
 

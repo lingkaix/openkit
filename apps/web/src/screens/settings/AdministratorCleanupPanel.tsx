@@ -1,9 +1,9 @@
-import {
-  type AdministratorCleanupItem,
-  AdministratorCleanupReadResponseSchema,
-  type AdministratorCleanupSource,
-} from '@openkit/app-api-schemas';
+import { AdministratorCleanupReadResponseSchema } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
+import type {
+  AdministratorCleanupItem,
+  AdministratorCleanupSource,
+} from '@openkit/protocol/retained';
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, useId } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';

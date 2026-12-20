@@ -1,11 +1,11 @@
+import type { AdministratorCleanupReadResponse } from '@openkit/app-api-schemas';
 import {
   ADMINISTRATOR_CLEANUP_MAX_BYTES,
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
   ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
   AdministratorCleanupItemSchema,
-  type AdministratorCleanupReadResponse,
   type AdministratorCleanupRuntimeItem,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import {
   DeploymentAdminRequiredError,

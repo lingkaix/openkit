@@ -1,11 +1,4 @@
 import {
-  InjectionVisibilitySchema,
-  OpenKitAccessTokenScopeSchema,
-  VAULT_OPERATION_DEFINITIONS,
-  type VaultCredentialExposureClass,
-  VaultCredentialExposureClassSchema,
-} from '@openkit/app-api-schemas';
-import {
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
@@ -18,6 +11,13 @@ import {
   RequestIdSchema,
   readRetainedV1,
 } from '@openkit/protocol';
+import { VAULT_OPERATION_IDS } from '@openkit/protocol/operations';
+import {
+  InjectionVisibilitySchema,
+  OpenKitAccessTokenScopeSchema,
+  type VaultCredentialExposureClass,
+  VaultCredentialExposureClassSchema,
+} from '@openkit/protocol/retained';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   NanoHostEpochInvalidationSchema,
@@ -1863,7 +1863,7 @@ export const VAULT_SERVER_MCP_COMMANDS = [
   'vault.server-mcp-grant-narrow',
 ] as const;
 const vaultAuditActions = new Set<string>([
-  ...Object.keys(VAULT_OPERATION_DEFINITIONS),
+  ...VAULT_OPERATION_IDS,
   ...VAULT_ADMIN_ACTIONS,
   ...VAULT_SERVER_MCP_COMMANDS,
   'vault.resolve',

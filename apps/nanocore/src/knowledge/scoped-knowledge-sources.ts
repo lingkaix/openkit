@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { RegisterKnowledgeSourceRequestSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, KnowledgeSourceIdSchema, RequestIdSchema } from '@openkit/protocol';
+import { RegisterKnowledgeSourceRequestSchema } from '@openkit/protocol/retained';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import { z } from 'zod';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';

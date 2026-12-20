@@ -1,5 +1,14 @@
 import type { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
+  ListAuthorizedWorkspacesResponseSchema,
+  ListWorkspaceInvitationsResponseSchema,
+  ListWorkspaceMembersResponseSchema,
+  WorkspaceAccessRecoveryResponseSchema,
+  WorkspaceInvitationMutationResponseSchema,
+  WorkspaceMemberMutationResponseSchema,
+  WorkspaceOwnershipMutationResponseSchema,
+} from '@openkit/app-api-schemas';
+import {
   AcceptWorkspaceInvitationRequestSchema,
   type AuthorizedWorkspaceSummary,
   AuthorizedWorkspaceSummarySchema,
@@ -8,25 +17,18 @@ import {
   DisableUserRequestSchema,
   DisableUserResponseSchema,
   LeaveWorkspaceRequestSchema,
-  ListAuthorizedWorkspacesResponseSchema,
-  ListWorkspaceInvitationsResponseSchema,
-  ListWorkspaceMembersResponseSchema,
   RecoverWorkspaceAccessRequestSchema,
   RemoveWorkspaceMemberRequestSchema,
   type RetireQuarantinedWorkspaceRequest,
   RetireQuarantinedWorkspaceRequestSchema,
   RevokeWorkspaceInvitationRequestSchema,
   TransferWorkspaceOwnershipRequestSchema,
-  WorkspaceAccessRecoveryResponseSchema,
   type WorkspaceAccessRecoveryState,
   type WorkspaceInvitation,
-  WorkspaceInvitationMutationResponseSchema,
   type WorkspaceMember,
-  WorkspaceMemberMutationResponseSchema,
-  WorkspaceOwnershipMutationResponseSchema,
   type WorkspaceRetirementResponse,
   WorkspaceRetirementResponseSchema,
-} from '@openkit/app-api-schemas';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { Actor } from './auth/identity.js';
 import { lookupCanonicalUser } from './auth/identity-port.js';

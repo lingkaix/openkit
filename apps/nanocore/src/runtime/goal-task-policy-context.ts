@@ -1,5 +1,4 @@
 import { isDeepStrictEqual } from 'node:util';
-import { GoalTaskLinkSchema } from '@openkit/app-api-schemas';
 import {
   compareCodeUnits,
   deriveEntityId,
@@ -10,6 +9,7 @@ import {
   TurnSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { GoalTaskLinkSchema } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import {
   deriveArtifactReviewFollowUpTurnId,

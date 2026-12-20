@@ -1,12 +1,11 @@
-import {
-  OPERATION_DEFINITIONS,
-  type OpenKitAccessTokenScope,
-  type OperationDefinition,
-  type OperationId,
-  operationUsesBootstrapSecret,
-} from '@openkit/app-api-schemas';
 import type { ProductOperation } from '@openkit/config-schema';
 import type { AuditEvent } from '@openkit/protocol';
+import {
+  type ApiOperationId,
+  OPERATION_METADATA,
+  type OperationPolicy,
+} from '@openkit/protocol/operations';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 
 /** Public authorization scope declared by one canonical operation. */
 export type PublicOperationScope = 'server' | 'user' | 'workspace';
@@ -132,15 +131,14 @@ registerOperations(catalog, ['GET /api/workspaces/:workspaceId/threads/:threadId
 });
 
 // Migrated declarations are projections, never a second contract or admission path.
-for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
+for (const [id, definition] of Object.entries(OPERATION_METADATA)) {
+  if (definition.binding === 'native') continue;
   registerOperations(
     catalog,
     [id],
     definition.scope.kind === 'server'
       ? {
-          authentication: operationUsesBootstrapSecret(definition)
-            ? 'bootstrap-secret'
-            : 'deployment-admin',
+          authentication: definition.usesBootstrapSecret ? 'bootstrap-secret' : 'deployment-admin',
           mutating: definition.mutating,
           policyOperation: definition.policyOperation,
           scope: 'server',
@@ -167,8 +165,8 @@ export const PUBLIC_OPERATION_ACCESS: Readonly<Record<string, PublicOperationAcc
 
 // These are defaults on the original operation, including its non-HTTP projections.
 // A request for approval is deliberately separate from a response to it.
-function definitions(...ids: OperationId[]) {
-  return new Set<OperationDefinition>(ids.map((id) => OPERATION_DEFINITIONS[id]));
+function definitions(...ids: ApiOperationId[]) {
+  return new Set<ApiOperationId>(ids);
 }
 
 const decisions = definitions(
@@ -307,7 +305,9 @@ export function credentialLimits(actor: PresentedCredential, workspaceId?: strin
 }
 
 export interface EntryFacts {
-  readonly definition: OperationDefinition;
+  /** Canonical operation ID derived by reference at the host seam or held natively; null for nonmembers. */
+  readonly operationId: ApiOperationId | null;
+  readonly policyOperation: OperationPolicy;
   readonly input: Readonly<Record<string, unknown>>;
   readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
   readonly delegated: boolean;
@@ -319,7 +319,7 @@ export interface EntryFacts {
 
 /** Independent associations for the client, role and credential ceilings. Resource authority is still required. */
 export function entryClasses({
-  definition,
+  operationId,
   input,
   modelRole,
   delegated,
@@ -332,57 +332,56 @@ export function entryClasses({
     !model && actor?.kind === 'token' && actor.tokenScope === 'server-admin';
   const authorizedAgent = administratorBearer && delegated;
   const classes: [string, boolean][] = [];
-  const runtimeSupply =
-    (definition === OPERATION_DEFINITIONS['runtime.file-create'] ||
-      definition === OPERATION_DEFINITIONS['runtime.file-update'] ||
-      definition === OPERATION_DEFINITIONS['runtime.file-delete']) &&
-    (input.kind === 'gateway' || input.kind === 'provider');
-  if (supply.has(definition) || runtimeSupply) {
-    classes.push(['administrator', administratorBearer], ['supply', delegated]);
+  if (operationId !== null) {
+    const runtimeSupply =
+      (operationId === 'runtime.file-create' ||
+        operationId === 'runtime.file-update' ||
+        operationId === 'runtime.file-delete') &&
+      (input.kind === 'gateway' || input.kind === 'provider');
+    if (supply.has(operationId) || runtimeSupply) {
+      classes.push(['administrator', administratorBearer], ['supply', delegated]);
+    }
+    if (identity.has(operationId)) {
+      const bootstrapEnrollment =
+        operationId === 'nanohost.enroll' &&
+        administratorBearer &&
+        !delegated &&
+        ceremony?.bootstrap === true;
+      classes.push(['identity', human || bootstrapEnrollment]);
+    }
+    // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
+    if (operationId === 'vault.binding-deliver')
+      classes.push(['delivery', human || modelRole === 'worker']);
+    // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
+    if (operationId === 'goal.plan.approve' || operationId === 'goal.completion.accept') {
+      classes.push(['decision', human || modelRole === 'coordinator']);
+    }
+    if (decisions.has(operationId)) classes.push(['decision', human]);
+    if (operationId === 'workspace.my-invitation-accept') {
+      // The invitation owner independently verifies the exact invitee for User credentials.
+      classes.push([
+        'invitation',
+        human || authorizedAgent || (actor?.kind === 'token' && actor.tokenScope === 'user'),
+      ]);
+    }
+    if (delegable.has(operationId)) classes.push(['delegation', human || authorizedAgent]);
+    if (
+      operationId === 'vault.grant-create' ||
+      operationId === 'vault.grant-narrow' ||
+      operationId === 'vault.grant-revoke'
+    ) {
+      classes.push([
+        'supply-grant',
+        human || input.injectionPath === undefined || input.injectionPath === 'gateway-only',
+      ]);
+    }
+    if (operationId === 'token.create') {
+      classes.push(['issuance', human || (authorizedAgent && input.scope !== 'server-admin')]);
+      classes.push(['client-scope', input.forMcpClient !== true || input.scope !== 'server-admin']);
+    }
+    if (operationId === 'token.set-delegation')
+      classes.push(['owner-entry', !model && (actor?.kind === 'session' || administratorBearer)]);
   }
-  if (identity.has(definition)) {
-    const bootstrapEnrollment =
-      definition === OPERATION_DEFINITIONS['nanohost.enroll'] &&
-      administratorBearer &&
-      !delegated &&
-      ceremony?.bootstrap === true;
-    classes.push(['identity', human || bootstrapEnrollment]);
-  }
-  // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
-  if (definition === OPERATION_DEFINITIONS['vault.binding-deliver'])
-    classes.push(['delivery', human || modelRole === 'worker']);
-  // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
-  if (
-    definition === OPERATION_DEFINITIONS['goal.plan.approve'] ||
-    definition === OPERATION_DEFINITIONS['goal.completion.accept']
-  ) {
-    classes.push(['decision', human || modelRole === 'coordinator']);
-  }
-  if (decisions.has(definition)) classes.push(['decision', human]);
-  if (definition === OPERATION_DEFINITIONS['workspace.my-invitation-accept']) {
-    // The invitation owner independently verifies the exact invitee for User credentials.
-    classes.push([
-      'invitation',
-      human || authorizedAgent || (actor?.kind === 'token' && actor.tokenScope === 'user'),
-    ]);
-  }
-  if (delegable.has(definition)) classes.push(['delegation', human || authorizedAgent]);
-  if (
-    definition === OPERATION_DEFINITIONS['vault.grant-create'] ||
-    definition === OPERATION_DEFINITIONS['vault.grant-narrow'] ||
-    definition === OPERATION_DEFINITIONS['vault.grant-revoke']
-  ) {
-    classes.push([
-      'supply-grant',
-      human || input.injectionPath === undefined || input.injectionPath === 'gateway-only',
-    ]);
-  }
-  if (definition === OPERATION_DEFINITIONS['token.create']) {
-    classes.push(['issuance', human || (authorizedAgent && input.scope !== 'server-admin')]);
-    classes.push(['client-scope', input.forMcpClient !== true || input.scope !== 'server-admin']);
-  }
-  if (definition === OPERATION_DEFINITIONS['token.set-delegation'])
-    classes.push(['owner-entry', !model && (actor?.kind === 'session' || administratorBearer)]);
   if (ceremony)
     classes.push([
       'server-owner',

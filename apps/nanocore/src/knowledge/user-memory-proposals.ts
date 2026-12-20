@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import type { ActorRef } from '@openkit/protocol';
 import {
   KnowledgeManagerDraftedProposalSchema,
   KnowledgeProposalReviewSchema,
-} from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';

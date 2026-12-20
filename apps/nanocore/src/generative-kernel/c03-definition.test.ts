@@ -1,5 +1,5 @@
-import { LightAppAdmittedSchemaSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
+import { LightAppAdmittedSchemaSchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import { KernelCommandError } from './errors.js';
 import { admitLightAppDefinition, admitLightAppSchema } from './schema.js';

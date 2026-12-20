@@ -1,4 +1,4 @@
-import type { VaultCredentialExposureClass } from '@openkit/app-api-schemas';
+import type { VaultCredentialExposureClass } from '@openkit/protocol/retained';
 import { sql } from 'drizzle-orm';
 import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 

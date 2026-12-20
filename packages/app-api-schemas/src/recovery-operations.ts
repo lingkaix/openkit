@@ -1,9 +1,9 @@
 import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { RetryInterruptedWorkerCheckpointResponseSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   ListInterruptedWorkerStatesResponseSchema,
   RetryInterruptedWorkerCheckpointRequestSchema,
-  RetryInterruptedWorkerCheckpointResponseSchema,
 } from './dashboard.js';
 import type { OperationDefinition } from './operation-contract.js';
 

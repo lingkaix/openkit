@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
+import { WorkspaceMoveW1ReceiptSchema } from '@openkit/protocol/retained';
 import { RELEASE_IDENTITY_PATH, readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { ConvergenceRemovedError } from '../operation-error-core.js';
 import { configuredFileStorageAdmission } from './configured-file-admission.js';

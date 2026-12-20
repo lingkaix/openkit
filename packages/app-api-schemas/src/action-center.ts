@@ -4,7 +4,6 @@ import {
   ArtifactReviewIdSchema,
   ExecutionAttemptIdSchema,
   ItemIdSchema,
-  KnowledgeOwnerScopeSchema,
   KnowledgeReviewIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -12,12 +11,14 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { z } from 'zod';
 import {
   KnowledgeProposalContentDigestSchema,
+  KnowledgeProposalDecisionSchema,
   KnowledgeProposalPageIdSchema,
-} from './knowledge-manager.js';
-import { WorkspaceSyncReviewDecisionSchema } from './workspace-sync.js';
+  KnowledgeProposalReviewSchema,
+  WorkspaceSyncReviewDecisionSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
 
 /** Human attention row kinds projected by the product Action Center. */
 export const HumanAttentionKindSchema = z.enum([
@@ -322,18 +323,6 @@ export type HumanAttentionRow = z.infer<typeof HumanAttentionRowSchema>;
 /** Unified Human Attention Action Center response payload. */
 export type ListHumanAttentionResponse = z.infer<typeof ListHumanAttentionResponseSchema>;
 
-/** Artifact review decisions accepted by the app-local Action Center workflow. */
-export const ArtifactReviewDecisionSchema = z.enum([
-  'accepted',
-  'needs_refinement',
-  'redo',
-  'rejected',
-  'deferred',
-]);
-
-/** Knowledge proposal decisions accepted by the app-local Action Center workflow. */
-export const KnowledgeProposalDecisionSchema = z.enum(['accepted', 'rejected', 'deferred']);
-
 /** Request payload for recording one knowledge proposal decision. */
 export const SubmitKnowledgeProposalDecisionRequestSchema = z
   .object({
@@ -344,31 +333,6 @@ export const SubmitKnowledgeProposalDecisionRequestSchema = z
     candidateRevision: z.string().min(1),
   })
   .strict();
-
-/** Append-only human Knowledge Review row projected after one decision. */
-export const KnowledgeProposalReviewSchema = z
-  .object({
-    proposalId: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    ownerScope: KnowledgeOwnerScopeSchema,
-    baseRevision: z.string().min(1),
-    candidateRevision: z.string().min(1),
-    reviewId: KnowledgeReviewIdSchema,
-    requestId: RequestIdSchema,
-    decision: KnowledgeProposalDecisionSchema,
-    actor: ActorRefSchema,
-    proposalDigest: KnowledgeProposalContentDigestSchema,
-    knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
-    changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
-    contentDigest: KnowledgeProposalContentDigestSchema,
-    targetAbsentAtDecision: z.boolean().nullable(),
-    decidedAt: TimestampSchema,
-  })
-  .strict()
-  .refine(
-    (value) => (value.knowledgePageId !== undefined) !== (value.changedPageIds !== undefined),
-    'Knowledge Proposal result must identify one complete candidate.'
-  );
 
 /** Knowledge Page result at the exact published commit named by its command. */
 export const KnowledgeProposalApplicationSchema = z
@@ -440,16 +404,10 @@ export const ReverseKnowledgeProposalResponseSchema = z
   })
   .strict();
 
-/** Artifact review decision accepted by the app-local Action Center workflow. */
-export type ArtifactReviewDecision = z.infer<typeof ArtifactReviewDecisionSchema>;
-/** Knowledge proposal decision accepted by the app-local Action Center workflow. */
-export type KnowledgeProposalDecision = z.infer<typeof KnowledgeProposalDecisionSchema>;
 /** Request payload for recording one knowledge proposal decision. */
 export type SubmitKnowledgeProposalDecisionRequest = z.infer<
   typeof SubmitKnowledgeProposalDecisionRequestSchema
 >;
-/** Append-only human Knowledge Review row projected after one decision. */
-export type KnowledgeProposalReview = z.infer<typeof KnowledgeProposalReviewSchema>;
 /** Knowledge Page result at the exact published commit named by its command. */
 export type KnowledgeProposalApplication = z.infer<typeof KnowledgeProposalApplicationSchema>;
 /** Response payload after recording one knowledge proposal decision. */

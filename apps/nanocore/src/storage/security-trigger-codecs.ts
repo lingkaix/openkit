@@ -1,4 +1,3 @@
-import { OpenKitAccessTokenScopeSchema } from '@openkit/app-api-schemas';
 import {
   AccessTokenIdSchema,
   ActorRefSchema,
@@ -9,6 +8,7 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { AttentionDeliverySchema } from '../notifications/attention-codecs.js';
 import { SecurityThreadDestinationSchema } from './security-thread-destination-codecs.js';

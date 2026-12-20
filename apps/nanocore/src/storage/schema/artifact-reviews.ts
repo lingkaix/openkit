@@ -1,5 +1,5 @@
-import type { ArtifactReviewRangeFeedback, JudgementRecord } from '@openkit/app-api-schemas';
 import { writeRetainedV1 } from '@openkit/protocol';
+import type { ArtifactReviewRangeFeedback, JudgementRecord } from '@openkit/protocol/retained';
 import { sql } from 'drizzle-orm';
 import {
   check,

@@ -2,18 +2,6 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  GOAL_OPERATION_DEFINITIONS,
-  type GoalCard,
-  GoalCardSchema,
-  type GoalPlanVersion,
-  GoalPlanVersionSchema,
-  type GoalRecord,
-  GoalRecordSchema,
-  GoalTaskLinkSchema,
-  type GoalView,
-  type OperationInput,
-} from '@openkit/app-api-schemas';
-import {
   allocateEntityId,
   type CapabilityCall,
   canonicalIdentifierName,
@@ -29,6 +17,16 @@ import {
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
+import {
+  type GoalCard,
+  GoalCardSchema,
+  type GoalPlanVersion,
+  GoalPlanVersionSchema,
+  type GoalRecord,
+  GoalRecordSchema,
+  GoalTaskLinkSchema,
+  type GoalView,
+} from '@openkit/protocol/retained';
 import { ZodError, type z } from 'zod';
 import { goalDomainSupportError } from '../auth/goal-domain-support.js';
 import type { Actor } from '../auth/identity.js';
@@ -93,6 +91,7 @@ import {
   type ControlGoalCommandResult,
   type ControlGoalInput,
   ControlGoalInputSchema,
+  GOAL_NATIVE_COMMAND_INPUT_SCHEMAS,
 } from './goal-codecs.js';
 import { GoalCommandError } from './goal-error.js';
 import {
@@ -146,10 +145,14 @@ type Intersect<U> = (U extends unknown ? (value: U) => void : never) extends (
 ) => void
   ? I
   : never;
-type GoalArguments = Intersect<{ [K in GoalOperationId]: OperationInput<K> }[GoalOperationId]>;
+/** Exact input shape for one Goal operation, derived from native command schemas. */
+export type GoalOperationInput<K extends GoalOperationId> = z.infer<
+  (typeof GOAL_NATIVE_COMMAND_INPUT_SCHEMAS)[K]
+>;
+type GoalArguments = Intersect<{ [K in GoalOperationId]: GoalOperationInput<K> }[GoalOperationId]>;
 
 /** Exact Goal family ids. */
-export type GoalOperationId = keyof typeof GOAL_OPERATION_DEFINITIONS;
+export type GoalOperationId = keyof typeof GOAL_NATIVE_COMMAND_INPUT_SCHEMAS;
 /** Trusted authenticated context; the Coordinator identity is bound to its ordinary Turn. */
 export interface GoalOwnerContext {
   readonly actor: Actor;
@@ -853,7 +856,7 @@ async function publishGoalPendingItem(
 }
 /** Pins the typed proposal to native Plan lineage before the human sees either effect. */
 function captureGoalDomain(
-  input: OperationInput<'goal.plan.propose'>['goalDomain'],
+  input: GoalOperationInput<'goal.plan.propose'>['goalDomain'],
   goal: GoalRecord,
   version: GoalPlanVersion,
   context: GoalOwnerContext
@@ -1929,13 +1932,13 @@ export function applyControlGoalCommand(
 /** Executes the public Goal family, admitting external authority before one native Workspace tuple. */
 export async function executeGoalOperation<K extends GoalOperationId>(
   id: K,
-  value: OperationInput<K>,
+  value: GoalOperationInput<K>,
   context: GoalOwnerContext,
   store: FsStore,
   db: WorkspaceDb,
   services: GoalOwnerServices = {}
 ): Promise<GoalView> {
-  const parsed = GOAL_OPERATION_DEFINITIONS[id].inputSchema.safeParse(value);
+  const parsed = GOAL_NATIVE_COMMAND_INPUT_SCHEMAS[id].safeParse(value);
   if (!parsed.success)
     throw new GoalCommandError(
       'invalid_request',

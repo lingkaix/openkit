@@ -7,6 +7,7 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { MonthlyUtcScheduleSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 const selections = {
@@ -14,21 +15,12 @@ const selections = {
   profileId: z.string().min(1).optional(),
   modelId: z.string().min(1).optional(),
 };
-/** Complete bounded Gregorian monthly rule; all nominal instants use literal UTC and zero milliseconds. */
-export const MonthlyUtcScheduleSchema = z.object({
-  zone: z.literal('UTC'),
-  dayOfMonth: z.number().int().min(1).max(28),
-  hour: z.number().int().min(0).max(23),
-  minute: z.number().int().min(0).max(59),
-  second: z.number().int().min(0).max(59),
-});
-/** Authored monthly timing, independent of elapsed duration or local time. */
-export type MonthlyUtcSchedule = z.infer<typeof MonthlyUtcScheduleSchema>;
 
 const timing = {
   intervalSeconds: z.number().int().min(5).optional(),
   monthlyUtc: MonthlyUtcScheduleSchema.optional(),
 };
+
 function requireOneTiming(
   value: z.infer<z.ZodObject<typeof timing>>,
   context: z.RefinementCtx
@@ -39,10 +31,6 @@ function requireOneTiming(
       message: 'Exactly one intervalSeconds or monthlyUtc timing rule is required.',
     });
 }
-/** The two admitted timing shapes preserve fixed-interval retained data without an artificial monthly interval. */
-export const AutomationCadenceSchema = z.object(timing).superRefine(requireOneTiming);
-/** Validated fixed-interval or monthly UTC cadence fields. */
-export type AutomationCadence = z.infer<typeof AutomationCadenceSchema>;
 
 const editable = {
   name: z.string().min(1),
@@ -78,46 +66,10 @@ export const AutomationRecordSchema = AutomationRecordFieldsSchema.superRefine(r
 /** Workspace-authorized schedule collection. */
 export const ListAutomationsResponseSchema = z.object({ items: z.array(AutomationRecordSchema) });
 
-/** A new schedule is always paused and targets an existing Thread. */
-export const CreateAutomationRequestSchema = z
-  .object({
-    workspaceId: WorkspaceIdSchema,
-    ...editable,
-    monthlyUtc: MonthlyUtcScheduleSchema.strict().optional(),
-  })
-  .superRefine(requireOneTiming);
-
-/** Revision-checked edit or pause/resume; resume also requires an exact UTC instant. */
-export const UpdateAutomationRequestSchema = z
-  .object({
-    expectedRevision: z.number().int().positive(),
-    status: z.enum(['paused', 'active']).optional(),
-    scheduledAt: z.iso.datetime().optional(),
-    name: editable.name.optional(),
-    threadId: editable.threadId.optional(),
-    intervalSeconds: timing.intervalSeconds,
-    monthlyUtc: MonthlyUtcScheduleSchema.strict().optional(),
-    prompt: editable.prompt.optional(),
-    agentId: selections.agentId.unwrap().nullable().optional(),
-    profileId: selections.profileId.unwrap().nullable().optional(),
-    modelId: selections.modelId.unwrap().nullable().optional(),
-  })
-  .superRefine((value, context) => {
-    if (value.intervalSeconds !== undefined && value.monthlyUtc !== undefined)
-      context.addIssue({
-        code: 'custom',
-        message: 'A timing edit must supply only one complete cadence.',
-      });
-  });
-
 /** Fixed-interval or monthly UTC schedule returned by NanoCore. */
 export type AutomationRecord = z.infer<typeof AutomationRecordSchema>;
 /** Workspace-authorized collection response. */
 export type ListAutomationsResponse = z.infer<typeof ListAutomationsResponseSchema>;
-/** Authored paused definition. */
-export type CreateAutomationRequest = z.infer<typeof CreateAutomationRequestSchema>;
-/** Revision-checked schedule mutation. */
-export type UpdateAutomationRequest = z.infer<typeof UpdateAutomationRequestSchema>;
 
 /** Immutable authored request retained by occurrences and expired ranges. */
 export const AutomationDefinitionSnapshotSchema = AutomationRecordFieldsSchema.pick({
@@ -129,6 +81,7 @@ export const AutomationDefinitionSnapshotSchema = AutomationRecordFieldsSchema.p
   modelId: true,
   monthlyUtc: true,
 });
+
 /** Closed admission outcomes; dependency exception text never becomes public history. */
 export const AutomationAttemptCodeSchema = z.enum([
   'accepted',
@@ -144,6 +97,7 @@ export const AutomationAttemptCodeSchema = z.enum([
   'queue_full',
   'admission_failed',
 ]);
+
 /** Individual trigger history, with public selections and a current scheduler-status join. */
 export const AutomationOccurrenceSchema = z.object({
   id: RecurringOccurrenceIdSchema,
@@ -187,6 +141,7 @@ export const AutomationOccurrenceSchema = z.object({
   publicationIssue: z.enum(['turn_missing', 'turn_contradictory']).nullable(),
   publicationUncertainSince: z.iso.datetime().optional(),
 });
+
 /** Exact missed nominal coverage; reads return a range without expanding its occurrences. */
 export const AutomationExpiredRangeSchema = z
   .object({
@@ -204,6 +159,7 @@ export const AutomationExpiredRangeSchema = z
     terminalAt: z.iso.datetime(),
   })
   .superRefine(requireOneTiming);
+
 /** Bounded newest-first history cursor uses the last returned nominal instant. */
 export const AutomationHistoryRequestSchema = z.object({
   automationId: AutomationIdSchema,
@@ -211,6 +167,7 @@ export const AutomationHistoryRequestSchema = z.object({
   before: z.iso.datetime().optional(),
   includePublicationDiagnostics: z.literal(true).optional(),
 });
+
 /** Joined occurrence history and inert exact ranges; no backend or host path is exposed. */
 export const AutomationHistoryResponseSchema = z.object({
   items: z.array(
@@ -221,6 +178,7 @@ export const AutomationHistoryResponseSchema = z.object({
   ),
   nextBefore: z.iso.datetime().nullable(),
 });
+
 /** Public bounded history response. */
 export type AutomationHistoryResponse = z.infer<typeof AutomationHistoryResponseSchema>;
 /** Public occurrence with actual retained Turn availability, never a publication or retry grant. */

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/app-api-schemas';
+import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/protocol/retained';
 import { asc, eq } from 'drizzle-orm';
 import type { WorkspaceDb } from '../storage/lifecycle-commit-p03.js';
 import { workspaceInvitations, workspaceMembers } from '../storage/schema/workspace-membership.js';

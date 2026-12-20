@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { AuthorizedWorkspaceSummarySchema } from '@openkit/app-api-schemas';
+import { AuthorizedWorkspaceSummarySchema } from '@openkit/protocol/retained';
 import { sql } from 'drizzle-orm';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { type Actor, auditAuthenticationFromActor } from '../auth/identity-port.js';

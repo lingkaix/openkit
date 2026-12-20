@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import type { ThreadTaskInput } from '@openkit/app-api-schemas';
 import { compareCodeUnits, isSealedTurnTerminal, workspaceIdForOwner } from '@openkit/protocol';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
+import type { NativeProductReads } from '../lib/native-product-reads.js';
 import type { FsStore } from '../lib/store.js';
 import {
   listSchedulerAdmissionEntriesForWorkspace,
@@ -137,11 +138,12 @@ export interface ThreadMaterialTraceProjection {
 }
 
 /** Existing authorities required to derive one Thread's worker Context Package read state. */
-export interface WorkerContextProjectionInput {
+/** Narrow borrowed-read dependencies for cooperative thread Context Package trace verification. */
+export interface WorkerContextTraceStepsInput {
   /** Core scheduler and backend-session owner. */
   readonly coreDb: CoreDb;
-  /** Product Turn, Item, and AgentSession owner. */
-  readonly store: FsStore;
+  /** Product read capability for Thread, Turn, and Item authority. */
+  readonly store: NativeProductReads;
   /** Workspace-owned Goal, Material, package, and steering owner. */
   readonly workspaceDb: WorkspaceDb;
   /** Thread whose immutable traces are inspected. */
@@ -149,6 +151,12 @@ export interface WorkerContextProjectionInput {
   readonly readNativeBackendHandoff?: Parameters<
     typeof createWorkerContextPackageAuthorityStepReader
   >[0]['readNativeBackendHandoff'];
+}
+
+/** Host dependencies for synchronous and full-store Context Package projections. */
+export interface WorkerContextProjectionInput extends Omit<WorkerContextTraceStepsInput, 'store'> {
+  /** Product Turn, Item, and AgentSession owner. */
+  readonly store: FsStore;
 }
 
 /**
@@ -287,14 +295,14 @@ export async function readVerifiedThreadWorkerContextTraces(
  * and collection costs; one complete Thread or trace is not a bounded-step guarantee.
  */
 export function* readVerifiedThreadWorkerContextTraceSteps(
-  input: WorkerContextProjectionInput
+  input: WorkerContextTraceStepsInput
 ): Generator<void, VerifiedWorkerContextTrace[], void> {
   return yield* readVerifiedThreadWorkerContextTracesWithOwners(input, false);
 }
 
 /** Ordinary roots retain owner-local selections; native preparation uses released owners. */
 function* readVerifiedThreadWorkerContextTracesWithOwners(
-  input: WorkerContextProjectionInput,
+  input: WorkerContextTraceStepsInput,
   synchronousLeafReads: boolean
 ): Generator<void, VerifiedWorkerContextTrace[], void> {
   const workspaceId = input.workspaceDb.workspaceId;

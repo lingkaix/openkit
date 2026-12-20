@@ -1,4 +1,11 @@
 import { KnowledgeSourceIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  ApplyKnowledgeSchemaRequestSchema,
+  KnowledgeRetrievalResponseSchema,
+  PreviewKnowledgeSchemaRequestSchema,
+  RegisterKnowledgeSourceRequestSchema,
+  RetrieveKnowledgeRequestSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
   ReverseKnowledgeProposalRequestSchema,
@@ -25,12 +32,9 @@ import {
   KnowledgeManagerPrepareContextResponseSchema,
   KnowledgeManagerSuggestRepairRequestSchema,
   KnowledgeManagerSuggestRepairResponseSchema,
-  KnowledgeRetrievalResponseSchema,
   ListKnowledgeSourcesResponseSchema,
   ReadKnowledgeSourceResponseSchema,
-  RegisterKnowledgeSourceRequestSchema,
   RegisterKnowledgeSourceResponseSchema,
-  RetrieveKnowledgeRequestSchema,
 } from './knowledge-manager.js';
 import {
   CreateKnowledgeNotebookPageRequestSchema,
@@ -52,9 +56,7 @@ import {
   ReadKnowledgeProposalResponseSchema,
 } from './knowledge-proposal-preview.js';
 import {
-  ApplyKnowledgeSchemaRequestSchema,
   ApplyKnowledgeSchemaResponseSchema,
-  PreviewKnowledgeSchemaRequestSchema,
   PreviewKnowledgeSchemaResponseSchema,
 } from './knowledge-schema.js';
 import type { OperationDefinition } from './operation-contract.js';

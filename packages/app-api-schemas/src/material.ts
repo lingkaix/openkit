@@ -2,7 +2,6 @@ import {
   ArtifactIdSchema,
   ArtifactInlineContentSchema,
   ArtifactMediaTypeSchema,
-  ArtifactReviewIdSchema,
   ArtifactVersionRecordSchema,
   ArtifactVersionSchema,
   ItemIdSchema,
@@ -14,13 +13,8 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { ArtifactReviewViewSchema, JudgementRecordReaderSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { ArtifactReviewDecisionSchema } from './action-center.js';
-import { EvaluationNoteSchema } from './evaluation.js';
-import { JudgementRecordReaderSchema } from './evaluation-readers.js';
-import { ArtifactReviewRangeFeedbackSchema } from './material-range.js';
-
-export { ArtifactReviewRangeFeedbackSchema } from './material-range.js';
 
 /** Opaque non-empty identifier used by app-local Material contracts. */
 const opaqueIdSchema = z.string().min(1);
@@ -137,126 +131,6 @@ export const WorkspaceMaterialRevisionViewSchema = WorkspaceMaterialRevisionSumm
   judgements: z.array(JudgementRecordReaderSchema).default([]),
 }).strict();
 
-/** Immutable Material target and base captured by one Artifact Review. */
-export const ArtifactMaterialProposalSchema = z
-  .object({
-    materialId: MaterialIdSchema,
-    baseRevisionId: MaterialRevisionIdSchema,
-    baseContentDigest: contentDigestSchema,
-  })
-  .strict();
-
-/** Attributable choice view derived from select judgements on the exact version-owned Review. */
-export const ArtifactReviewCandidateSelectionSchema = z
-  .object({
-    actorId: opaqueIdSchema,
-    requestId: opaqueIdSchema,
-    reason: z.string().min(1).nullable(),
-    selectedAt: TimestampSchema,
-  })
-  .strict();
-
-/** Closed public projection of one version-keyed Artifact Review. */
-export const ArtifactReviewViewSchema = z
-  .object({
-    workspaceId: WorkspaceIdSchema,
-    reviewId: ArtifactReviewIdSchema,
-    artifactId: ArtifactIdSchema,
-    artifactVersion: z.number().int().positive(),
-    contentDigest: contentDigestSchema,
-    sourceThreadId: ThreadIdSchema.nullable(),
-    sourceTurnId: TurnIdSchema.nullable(),
-    sourceAgentId: opaqueIdSchema.nullable(),
-    materialProposal: ArtifactMaterialProposalSchema.nullable(),
-    decision: ArtifactReviewDecisionSchema.nullable(),
-    decisionActorId: opaqueIdSchema.nullable(),
-    feedback: z.string().min(1).nullable(),
-    rangeFeedback: ArtifactReviewRangeFeedbackSchema.nullable().optional(),
-    candidateSelections: z.array(ArtifactReviewCandidateSelectionSchema).default([]),
-    judgements: z.array(JudgementRecordReaderSchema).default([]),
-    decidedAt: TimestampSchema.nullable(),
-    followUpTurnId: TurnIdSchema.nullable(),
-    appliedMaterialRevisionId: MaterialRevisionIdSchema.nullable(),
-    createdAt: TimestampSchema,
-  })
-  .strict()
-  .superRefine((value, context) => {
-    const hasDecisionProof = value.decisionActorId !== null && value.decidedAt !== null;
-
-    /**
-     * Adds one Artifact Review tuple-coherence issue.
-     *
-     * @param message Human-readable validation failure.
-     * @param path Field that violates the tuple contract.
-     */
-    const addDecisionIssue = (message: string, path: string): void => {
-      context.addIssue({ code: 'custom', message, path: [path] });
-    };
-
-    if (value.rangeFeedback != null) {
-      const range = value.rangeFeedback;
-      const proposal = value.materialProposal;
-      if (
-        proposal === null ||
-        range.materialId !== proposal.materialId ||
-        range.revisionId !== proposal.baseRevisionId ||
-        range.contentDigest !== proposal.baseContentDigest
-      ) {
-        addDecisionIssue(
-          'Range feedback must identify the recorded Material proposal base.',
-          'rangeFeedback'
-        );
-      }
-      if (value.decision === null)
-        addDecisionIssue('Range feedback requires a decision.', 'rangeFeedback');
-    }
-
-    if (value.decision === null) {
-      if (
-        value.decisionActorId !== null ||
-        value.feedback !== null ||
-        value.decidedAt !== null ||
-        value.followUpTurnId !== null ||
-        value.appliedMaterialRevisionId !== null
-      ) {
-        addDecisionIssue(
-          'An unresolved Artifact Review cannot contain decision results.',
-          'decision'
-        );
-      }
-      return;
-    }
-
-    if (!hasDecisionProof) {
-      addDecisionIssue('A decided Artifact Review requires actor and timestamp proof.', 'decision');
-    }
-
-    if (value.decision === 'needs_refinement' || value.decision === 'redo') {
-      if (value.feedback === null || value.followUpTurnId === null) {
-        addDecisionIssue('Refinement and redo require feedback and a follow-up Turn.', 'decision');
-      }
-      if (value.appliedMaterialRevisionId !== null) {
-        addDecisionIssue('Refinement and redo cannot apply a Material revision.', 'decision');
-      }
-      return;
-    }
-
-    if (value.followUpTurnId !== null) {
-      addDecisionIssue('Only refinement and redo may create a follow-up Turn.', 'followUpTurnId');
-    }
-
-    if (value.decision === 'accepted' && value.materialProposal !== null) {
-      if (value.appliedMaterialRevisionId === null) {
-        addDecisionIssue(
-          'An accepted Material proposal requires its applied revision.',
-          'decision'
-        );
-      }
-    } else if (value.appliedMaterialRevisionId !== null) {
-      addDecisionIssue('Only an accepted Material proposal may apply a revision.', 'decision');
-    }
-  });
-
 /** Singular Material projection for one Thread. */
 export const ThreadMaterialViewSchema = z
   .object({
@@ -338,185 +212,15 @@ export const IntroduceWorkspaceArtifactResponseSchema = z
   })
   .strict();
 
-/** Request payload for deciding one version-keyed Artifact Review. */
-export const SubmitArtifactReviewDecisionRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    decision: ArtifactReviewDecisionSchema,
-    feedback: z.string().min(1).optional(),
-    rangeFeedback: ArtifactReviewRangeFeedbackSchema.optional(),
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (
-      (value.decision === 'needs_refinement' || value.decision === 'redo') &&
-      value.feedback === undefined
-    ) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Refinement and redo decisions require feedback.',
-        path: ['feedback'],
-      });
-    }
-  });
-
-/** Response payload after deciding one version-keyed Artifact Review. */
-export const SubmitArtifactReviewDecisionResponseSchema = z
-  .object({
-    reviewId: ArtifactReviewIdSchema,
-    artifactId: ArtifactIdSchema,
-    artifactVersion: z.number().int().positive(),
-    decision: ArtifactReviewDecisionSchema,
-    followUpTurnId: TurnIdSchema.nullable(),
-  })
-  .strict()
-  .superRefine((value, context) => {
-    const requiresFollowUp = value.decision === 'needs_refinement' || value.decision === 'redo';
-    if (requiresFollowUp !== (value.followUpTurnId !== null)) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Only refinement and redo decisions require a follow-up Turn.',
-        path: ['followUpTurnId'],
-      });
-    }
-  });
-
-/** Request payload for choosing one exact available Artifact candidate. */
-export const SelectArtifactReviewCandidateRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    contentDigest: contentDigestSchema,
-    reason: EvaluationNoteSchema.optional(),
-  })
-  .strict();
-
 /** Response payload retaining all choice facts on the same version-owned Review. */
 export const SelectArtifactReviewCandidateResponseSchema = z
   .object({ review: ArtifactReviewViewSchema })
   .strict();
 
-/** Exact Material source range retained with a Review decision. */
-export type ArtifactReviewRangeFeedback = z.infer<typeof ArtifactReviewRangeFeedbackSchema>;
-/** One attributable choice of the Review's exact Artifact candidate. */
-export type ArtifactReviewCandidateSelection = z.infer<
-  typeof ArtifactReviewCandidateSelectionSchema
->;
-/** Request for an exact candidate choice without starting work. */
-export type SelectArtifactReviewCandidateRequest = z.infer<
-  typeof SelectArtifactReviewCandidateRequestSchema
->;
 /** Updated existing Review after an exact candidate choice. */
 export type SelectArtifactReviewCandidateResponse = z.infer<
   typeof SelectArtifactReviewCandidateResponseSchema
 >;
-
-/** Request payload for creating one Workspace Material. */
-export const CreateWorkspaceMaterialRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    title: z.string().min(1),
-    kind: materialKindSchema,
-    sensitivity: materialSensitivitySchema,
-  })
-  .strict();
-
-/** Response payload after creating one Workspace Material. */
-export const CreateWorkspaceMaterialResponseSchema = z
-  .object({ materialId: MaterialIdSchema })
-  .strict();
-
-/** Request payload for saving one immutable Workspace Material revision. */
-export const SaveWorkspaceMaterialRevisionRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    expectedRevisionId: MaterialRevisionIdSchema.nullable(),
-    contentDigest: contentDigestSchema,
-    content: z
-      .string()
-      .refine((content) => new TextEncoder().encode(content).byteLength <= 16_777_216, {
-        message: 'Material content exceeds 16,777,216 UTF-8 bytes.',
-      }),
-  })
-  .strict();
-
-/** Response payload after saving one immutable Workspace Material revision. */
-export const SaveWorkspaceMaterialRevisionResponseSchema = z
-  .object({
-    materialId: MaterialIdSchema,
-    revisionId: MaterialRevisionIdSchema,
-  })
-  .strict();
-
-/** Request payload for binding one Material to a Thread. */
-export const BindThreadMaterialRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    expectedBindingState: z.enum(['not_bound']),
-  })
-  .strict();
-
-/** Response payload after binding one Material to a Thread. */
-export const BindThreadMaterialResponseSchema = z
-  .object({
-    materialId: MaterialIdSchema,
-    threadId: ThreadIdSchema,
-    outcome: z.literal('bound'),
-  })
-  .strict();
-
-/** Request payload for unbinding one Material from a Thread. */
-export const UnbindThreadMaterialRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    expectedBindingState: z.literal('bound'),
-  })
-  .strict();
-
-/** Response payload after unbinding one Material from a Thread. */
-export const UnbindThreadMaterialResponseSchema = z
-  .object({
-    materialId: MaterialIdSchema,
-    threadId: ThreadIdSchema,
-    outcome: z.literal('unbound'),
-  })
-  .strict();
-
-/** Request payload for excluding one bound Material from worker context. */
-export const ExcludeThreadMaterialRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    expectedBindingState: z.literal('bound'),
-    expectedInclusionState: z.literal('included'),
-    expectedQueuedRevisionId: MaterialRevisionIdSchema,
-  })
-  .strict();
-
-/** Response payload after excluding one bound Material from worker context. */
-export const ExcludeThreadMaterialResponseSchema = z
-  .object({
-    materialId: MaterialIdSchema,
-    threadId: ThreadIdSchema,
-    outcome: z.literal('excluded'),
-  })
-  .strict();
-
-/** Request payload for restoring one bound Material to worker context. */
-export const RestoreThreadMaterialRequestSchema = z
-  .object({
-    requestId: requestIdSchema,
-    expectedBindingState: z.literal('bound'),
-    expectedInclusionState: z.literal('excluded'),
-  })
-  .strict();
-
-/** Response payload after restoring one bound Material to worker context. */
-export const RestoreThreadMaterialResponseSchema = z
-  .object({
-    materialId: MaterialIdSchema,
-    threadId: ThreadIdSchema,
-    outcome: z.literal('included'),
-  })
-  .strict();
 
 /** Closed public projection of one Workspace Material. */
 export type WorkspaceMaterialView = z.infer<typeof WorkspaceMaterialViewSchema>;
@@ -526,10 +230,6 @@ export type WorkspaceMaterialRevisionSummary = z.infer<
 >;
 /** Closed public view of one immutable Workspace Material revision. */
 export type WorkspaceMaterialRevisionView = z.infer<typeof WorkspaceMaterialRevisionViewSchema>;
-/** Immutable Material target and base captured by one Artifact Review. */
-export type ArtifactMaterialProposal = z.infer<typeof ArtifactMaterialProposalSchema>;
-/** Closed public projection of one version-keyed Artifact Review. */
-export type ArtifactReviewView = z.infer<typeof ArtifactReviewViewSchema>;
 /** Singular Material projection for one Thread. */
 export type ThreadMaterialView = z.infer<typeof ThreadMaterialViewSchema>;
 /** App API response listing Workspace Materials. */
@@ -560,42 +260,6 @@ export type IntroduceWorkspaceArtifactRequest = z.infer<
 export type IntroduceWorkspaceArtifactResponse = z.infer<
   typeof IntroduceWorkspaceArtifactResponseSchema
 >;
-/** Request payload for deciding one version-keyed Artifact Review. */
-export type SubmitArtifactReviewDecisionRequest = z.infer<
-  typeof SubmitArtifactReviewDecisionRequestSchema
->;
-/** Response payload after deciding one version-keyed Artifact Review. */
-export type SubmitArtifactReviewDecisionResponse = z.infer<
-  typeof SubmitArtifactReviewDecisionResponseSchema
->;
-/** Request payload for creating one Workspace Material. */
-export type CreateWorkspaceMaterialRequest = z.infer<typeof CreateWorkspaceMaterialRequestSchema>;
-/** Response payload after creating one Workspace Material. */
-export type CreateWorkspaceMaterialResponse = z.infer<typeof CreateWorkspaceMaterialResponseSchema>;
-/** Request payload for saving one immutable Workspace Material revision. */
-export type SaveWorkspaceMaterialRevisionRequest = z.infer<
-  typeof SaveWorkspaceMaterialRevisionRequestSchema
->;
-/** Response payload after saving one immutable Workspace Material revision. */
-export type SaveWorkspaceMaterialRevisionResponse = z.infer<
-  typeof SaveWorkspaceMaterialRevisionResponseSchema
->;
-/** Request payload for binding one Material to a Thread. */
-export type BindThreadMaterialRequest = z.infer<typeof BindThreadMaterialRequestSchema>;
-/** Response payload after binding one Material to a Thread. */
-export type BindThreadMaterialResponse = z.infer<typeof BindThreadMaterialResponseSchema>;
-/** Request payload for unbinding one Material from a Thread. */
-export type UnbindThreadMaterialRequest = z.infer<typeof UnbindThreadMaterialRequestSchema>;
-/** Response payload after unbinding one Material from a Thread. */
-export type UnbindThreadMaterialResponse = z.infer<typeof UnbindThreadMaterialResponseSchema>;
-/** Request payload for excluding one bound Material from worker context. */
-export type ExcludeThreadMaterialRequest = z.infer<typeof ExcludeThreadMaterialRequestSchema>;
-/** Response payload after excluding one bound Material from worker context. */
-export type ExcludeThreadMaterialResponse = z.infer<typeof ExcludeThreadMaterialResponseSchema>;
-/** Request payload for restoring one bound Material to worker context. */
-export type RestoreThreadMaterialRequest = z.infer<typeof RestoreThreadMaterialRequestSchema>;
-/** Response payload after restoring one bound Material to worker context. */
-export type RestoreThreadMaterialResponse = z.infer<typeof RestoreThreadMaterialResponseSchema>;
 
 /** One paged, validated file member of a disposable exact-source ZIP snapshot. */
 export const ArtifactFolderEntrySchema = z

@@ -2,10 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  CorrectMaterialRangeRequestSchema,
-  RecordEvaluationJudgementRequestSchema,
-} from '@openkit/app-api-schemas';
+import { RecordEvaluationJudgementRequestSchema } from '@openkit/app-api-schemas';
+import { CorrectMaterialRangeRequestSchema } from '@openkit/protocol/retained';
 import { expect, it, onTestFinished } from 'vitest';
 import { createEvaluationJudgementOperationImplementations } from './evaluation-judgement-operations.js';
 import type { AdmittedOperationContext } from './operation-contract.js';

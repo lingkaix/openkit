@@ -1,10 +1,10 @@
+import { type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import {
   type CreateAutomationRequest,
   CreateAutomationRequestSchema,
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
-} from '@openkit/app-api-schemas';
-import { type AuditEvent, allocateEntityId } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import type {
   ControlAutomationScanner,

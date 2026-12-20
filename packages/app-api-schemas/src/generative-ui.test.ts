@@ -1,8 +1,6 @@
+import { GenerativeUiSourceSchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
-import {
-  GenerativeUiSourceSchema,
-  PublishGenerativePresentationRequestSchema,
-} from './generative-ui.js';
+import { PublishGenerativePresentationRequestSchema } from './generative-ui.js';
 
 const input = {
   threadId: 'th_00000000-0000-7000-8000-000000000001',

@@ -4,6 +4,13 @@ import {
   PolicyWriteProposalV1Schema,
   ThreadIdSchema,
 } from '@openkit/protocol';
+import {
+  NON_API_EXPOSURE_METADATA,
+  OPERATION_METADATA,
+  type OperationMetadata,
+  type RegisteredOperationId,
+  VAULT_OPERATION_IDS,
+} from '@openkit/protocol/operations';
 import { z } from 'zod';
 import { ACCESS_TOKEN_OPERATION_DEFINITIONS } from './access-token-operations.js';
 import { ACTION_OPERATION_DEFINITIONS } from './action-operations.js';
@@ -52,6 +59,7 @@ import {
   composeOperationTables,
   type NativeOperationDefinition,
   type OperationDefinition,
+  operationUsesBootstrapSecret,
 } from './operation-contract.js';
 import { PENDING_REQUEST_OPERATION_DEFINITIONS } from './pending-request-operations.js';
 import { PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS } from './provider-subscription-operations.js';
@@ -283,22 +291,17 @@ export const GoalTaskPolicyWriteOutputSchema = z
 const NATIVE_OPERATION_DEFINITIONS = {
   'policy.write': {
     stability: 'release-coupled',
-    binding: 'native',
+    binding: OPERATION_METADATA['policy.write'].binding,
     description:
       'Apply an exact human-confirmed Policy candidate or a bounded Goal Coordinator Task permission exception through the existing configuration owner.',
     inputSchema: z.union([PolicyWriteProposalV1Schema, GoalTaskPolicyWriteInputSchema]),
     outputSchema: z.union([PolicyWriteOutcomeV1Schema, GoalTaskPolicyWriteOutputSchema]),
-    policyOperation: 'workspace.configure',
-    crossings: ['administration'],
-    stages: ['propose', 'decide', 'commit', 'completed'],
-    modes: [],
-    participantKinds: [],
-    gateResults: [],
-    gateFailures: [],
+    policyOperation: OPERATION_METADATA['policy.write'].policyOperation,
+    ...OPERATION_METADATA['policy.write'].insertionPoints,
   } satisfies NativeOperationDefinition,
   'mcp.call-tool': {
     stability: 'release-coupled',
-    binding: 'native',
+    binding: OPERATION_METADATA['mcp.call-tool'].binding,
     description: 'Dispatch one admitted Worker MCP Tool call through its existing native owner.',
     inputSchema: z
       .object({
@@ -309,115 +312,132 @@ const NATIVE_OPERATION_DEFINITIONS = {
       .strict(),
     // The MCP owner validates its vendor result; this boundary carries a JSON value.
     outputSchema: z.json(),
-    policyOperation: 'tool.use',
-    crossings: ['dispatch'],
-    stages: ['propose', 'decide', 'commit', 'completed'],
-    modes: ['observe', 'advise', 'gate', 'transform'],
-    participantKinds: ['deterministic', 'agent'],
-    gateResults: ['allow', 'deny', 'escalate'],
-    gateFailures: ['error', 'escalate-to-human'],
+    policyOperation: OPERATION_METADATA['mcp.call-tool'].policyOperation,
+    ...OPERATION_METADATA['mcp.call-tool'].insertionPoints,
   } satisfies NativeOperationDefinition,
 } as const;
 
 type ExposedOperations<T> = {
   [K in keyof T]: T[K] & { readonly exposure: NonNullable<OperationDefinition['exposure']> };
 };
-// Recovery and current configuration retain their original independent authority.
-const independentOperations = new Set([
-  ...Object.keys(ADMINISTRATION_OPERATION_DEFINITIONS),
-  ...Object.keys(ACCESS_TOKEN_OPERATION_DEFINITIONS),
-  ...Object.keys(INBOUND_CREDENTIAL_OPERATION_DEFINITIONS),
-  ...Object.keys(CALLER_OPERATION_DEFINITIONS),
-  ...Object.keys(RUNTIME_CONFIG_OPERATION_DEFINITIONS),
-  ...Object.keys(RECOVERY_OPERATION_DEFINITIONS),
-  ...Object.keys(PENDING_REQUEST_OPERATION_DEFINITIONS),
-  ...Object.keys(SERVER_THREAD_OPERATION_DEFINITIONS),
-  'turn.interrupt',
-  'policy.write',
-]);
+
+function metadataValueEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== typeof right || left === null || right === null) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => metadataValueEqual(item, right[index]))
+    );
+  }
+  if (typeof left === 'object' && typeof right === 'object') {
+    const leftEntries = Object.entries(left as Record<string, unknown>);
+    const rightEntries = Object.entries(right as Record<string, unknown>);
+    return (
+      leftEntries.length === rightEntries.length &&
+      leftEntries.every(
+        ([key, value]) =>
+          Object.hasOwn(right, key) &&
+          metadataValueEqual(value, (right as Record<string, unknown>)[key])
+      )
+    );
+  }
+  return false;
+}
+
+/** Verifies exact parity between live App operation tables and schema-free protocol metadata. */
+export function assertOperationMetadataParity(
+  registry: Readonly<Record<string, OperationDefinition | NativeOperationDefinition>>,
+  vaultDefinitions: Readonly<Record<string, OperationDefinition>>,
+  metadata: Readonly<Record<string, OperationMetadata>> = OPERATION_METADATA,
+  vaultIds: readonly string[] = VAULT_OPERATION_IDS
+): void {
+  const registryKeys = Object.keys(registry);
+  const metadataKeys = Object.keys(metadata);
+  if (
+    registryKeys.length !== metadataKeys.length ||
+    registryKeys.some((id, index) => metadataKeys[index] !== id)
+  ) {
+    const missing = registryKeys.filter((id) => !Object.hasOwn(metadata, id));
+    const extra = metadataKeys.filter((id) => !Object.hasOwn(registry, id));
+    throw new Error(
+      `Operation metadata key mismatch (missing: ${missing.join(', ') || 'none'}; extra: ${extra.join(', ') || 'none'}).`
+    );
+  }
+  for (const id of registryKeys) {
+    const definition = registry[id]!;
+    const expected = metadata[id]!;
+    if (definition.binding !== expected.binding) {
+      throw new Error(`Operation metadata binding mismatch for ${id}.`);
+    }
+    if (definition.policyOperation !== expected.policyOperation) {
+      throw new Error(`Operation metadata policyOperation mismatch for ${id}.`);
+    }
+    if (!metadataValueEqual(definition.exposure, expected.exposure)) {
+      throw new Error(`Operation metadata exposure mismatch for ${id}.`);
+    }
+    if (definition.binding === 'native') {
+      if (expected.binding !== 'native') {
+        throw new Error(`Operation metadata native binding mismatch for ${id}.`);
+      }
+      const actualPoints = {
+        crossings: definition.crossings,
+        stages: definition.stages,
+        modes: definition.modes,
+        participantKinds: definition.participantKinds,
+        gateResults: definition.gateResults,
+        gateFailures: definition.gateFailures,
+      };
+      if (!metadataValueEqual(actualPoints, expected.insertionPoints)) {
+        throw new Error(`Operation metadata insertionPoints mismatch for ${id}.`);
+      }
+    } else {
+      if (expected.binding === 'native') {
+        throw new Error(`Operation metadata API binding mismatch for ${id}.`);
+      }
+      if (!metadataValueEqual(definition.scope, expected.scope)) {
+        throw new Error(`Operation metadata scope mismatch for ${id}.`);
+      }
+      if (definition.mutating !== expected.mutating) {
+        throw new Error(`Operation metadata mutating mismatch for ${id}.`);
+      }
+      if (operationUsesBootstrapSecret(definition) !== expected.usesBootstrapSecret) {
+        throw new Error(`Operation metadata usesBootstrapSecret mismatch for ${id}.`);
+      }
+      if (!metadataValueEqual(definition.insertionPoints, expected.insertionPoints)) {
+        throw new Error(`Operation metadata insertionPoints mismatch for ${id}.`);
+      }
+    }
+  }
+  const actualVaultIds = Object.keys(vaultDefinitions);
+  if (
+    actualVaultIds.length !== vaultIds.length ||
+    actualVaultIds.some((id, index) => vaultIds[index] !== id)
+  ) {
+    throw new Error('Vault operation metadata IDs do not match VAULT_OPERATION_DEFINITIONS.');
+  }
+}
 
 /** The shared registry includes native dispatch without publishing a transport binding. */
 export const OPERATION_REGISTRY = Object.fromEntries(
   Object.entries(
     composeOperationTables(API_OPERATION_DEFINITIONS, NATIVE_OPERATION_DEFINITIONS)
   ).map(([id, definition]) => {
-    const owner = id.slice(0, id.indexOf('.'));
-    const exposure = independentOperations.has(id)
-      ? { kind: 'independent' as const, owner }
-      : {
-          kind: 'switchable' as const,
-          owner,
-          group: id === 'mcp.call-tool' ? 'worker-mcp' : owner,
-        };
+    if (!Object.hasOwn(OPERATION_METADATA, id)) {
+      throw new Error(`Missing static operation metadata for ${id}.`);
+    }
+    const metadata = OPERATION_METADATA[id as RegisteredOperationId];
     // Native family invokers retain these same declaration objects.
-    return [id, Object.assign(definition, { exposure: Object.freeze(exposure) })];
+    return [id, Object.assign(definition, { exposure: metadata.exposure })];
   })
 ) as ExposedOperations<typeof API_OPERATION_DEFINITIONS & typeof NATIVE_OPERATION_DEFINITIONS>;
 
-function sourceExposure(owner: string, group?: string) {
-  return {
-    exposure: Object.freeze(
-      group === undefined
-        ? { kind: 'independent' as const, owner }
-        : { kind: 'switchable' as const, owner, group }
-    ),
-  };
-}
+assertOperationMetadataParity(OPERATION_REGISTRY, VAULT_OPERATION_DEFINITIONS);
 
 /** Source-only non-API descriptors; metadata never adds an operation or transport binding. */
-export const NON_API_EXPOSURE_DEFINITIONS = {
-  'GET /v1/models': {
-    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
-  },
-  'POST /v1/chat/completions': {
-    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
-  },
-  'POST /v1/responses': {
-    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
-  },
-  'ALL /*': sourceExposure('app'),
-  'ALL /api/*': sourceExposure('auth'),
-  'ALL /v1/*': sourceExposure('auth'),
-  'ALL /v1/chat/completions': sourceExposure('auth'),
-  'ALL /v1/responses': sourceExposure('auth'),
-  'ALL /api/workspaces/:workspaceId/threads/:threadId/events': sourceExposure('auth'),
-  'ALL /api/app/workspaces/:workspaceId/exports/:exportId/archive': sourceExposure('auth'),
-  'GET /api/workspaces/:workspaceId/threads/:threadId/events': sourceExposure('thread', 'thread'),
-  'ALL /mcp': sourceExposure('mcp', 'mcp'),
-  'ALL /api/auth/*': sourceExposure('auth'),
-  'POST /api/nanohost/transport/session/admit': sourceExposure('auth'),
-  'ALL /api/nanohost/transport/session/readiness': sourceExposure('auth'),
-  'GET /api/meta': sourceExposure('app'),
-  'GET /health': sourceExposure('app'),
-  'GET /api/health': sourceExposure('app'),
-  'GET /api/diagnostics': sourceExposure('diagnostics'),
-  'GET /api/openapi.json': sourceExposure('app'),
-  'POST /api/channels/discord/interactions': sourceExposure('discord', 'discord'),
-  'ALL /api/worker-control/*': sourceExposure('auth'),
-  'ALL /api/worker-control/credential-helper': sourceExposure('auth'),
-  'POST /api/worker-control/credential-helper': sourceExposure('worker', 'worker-control'),
-  'POST /api/worker-control/heartbeat': sourceExposure('worker', 'worker-control'),
-  'POST /api/worker-control/artifacts': sourceExposure('worker', 'worker-control'),
-  'POST /api/worker-control/events/append': sourceExposure('worker', 'worker-control'),
-  'POST /api/worker-control/final-status': sourceExposure('worker', 'worker-control'),
-  'POST /api/worker-control/supply-refresh-ack': sourceExposure('worker', 'worker-control'),
-  'POST /api/worker-control/capability-summary': sourceExposure('worker', 'worker-control'),
-  'ALL /api/worker-inference/*': sourceExposure('auth'),
-  'POST /api/worker-inference/v1/chat/completions': sourceExposure('llm', 'llm-gateway'),
-  'POST /api/worker-inference/v1/responses': sourceExposure('llm', 'llm-gateway'),
-  'ALL /api/worker-capabilities/*': sourceExposure('auth'),
-  'POST /api/worker-capabilities/mcp/_list-servers': sourceExposure('mcp', 'worker-mcp'),
-  'POST /api/worker-capabilities/mcp/:serverId': sourceExposure('mcp', 'worker-mcp'),
-  'POST /api/nanohost/transport/objects/exchange': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/objects/bytes/build-input': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/objects/bytes/import': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/objects/bytes/export': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/objects/bytes/collect-checks': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/objects/bytes/collect': sourceExposure('nanohost', 'nanohost'),
-} as const;
+export const NON_API_EXPOSURE_DEFINITIONS = NON_API_EXPOSURE_METADATA;
 
 /** Existing API projections are selected from the single composed registry. */
 export const OPERATION_DEFINITIONS = Object.fromEntries(

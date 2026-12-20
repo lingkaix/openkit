@@ -1,14 +1,16 @@
 import {
   GetWorkspaceSyncReviewResponseSchema,
   type SubmitWorkspaceSyncReviewDecisionResponse,
+} from '@openkit/app-api-schemas';
+import type { ActorRef } from '@openkit/protocol';
+import { compareCodeUnits } from '@openkit/protocol';
+import {
   type WorkspaceApplyPlan,
   WorkspaceApplyPlanSchema,
   type WorkspaceApplyResult,
   type WorkspaceSyncReviewDecision,
   type WorkspaceSyncReviewItem,
-} from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
-import { compareCodeUnits } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { listArtifactReviews } from '../artifact-reviews.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';

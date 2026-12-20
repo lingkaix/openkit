@@ -1,10 +1,10 @@
-import { type WorkspaceApplyPlan, WorkspaceApplyPlanSchema } from '@openkit/app-api-schemas';
 import {
   readRetainedV1,
   TimestampSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { type WorkspaceApplyPlan, WorkspaceApplyPlanSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { WorkspaceDb } from './db.js';
 import { WorkspaceApplyPlanConflictError } from './workspace-apply-plan-codecs.js';

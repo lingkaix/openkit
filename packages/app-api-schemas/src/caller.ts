@@ -1,7 +1,9 @@
 import { TimestampSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  OpenKitAccessTokenScopeSchema,
+  WorkspaceAccessRelationSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { OpenKitAccessTokenScopeSchema } from './auth.js';
-import { WorkspaceAccessRelationSchema } from './workspace-sharing.js';
 
 /** Exact optional Workspace selection for a content-free current-caller read. */
 export const ReadCallerRequestSchema = z

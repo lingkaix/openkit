@@ -6,18 +6,21 @@ import {
   formatReferenceUri,
   type RetrievalTraceReference,
   ThreadSchema,
+  type Turn,
   TurnSchema,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   readVerifiedThreadWorkerContextTraceSteps,
-  type WorkerContextProjectionInput,
   withWorkerContextHandoffs,
 } from '../context/worker-context-projection.js';
 import { resolveWorkspaceKnowledgeReferenceProofsSteps } from '../knowledge-source-authority.js';
-import type { FsStore } from '../lib/store.js';
+import type { NativeProductReads } from '../lib/native-product-reads.js';
 import { OperationError } from '../operation-error.js';
-import { type KnowledgeRetrievalAccess, threadReadable } from '../retrieval-knowledge-adapter.js';
+import {
+  type NativeKnowledgeRetrievalAccess,
+  threadReadable,
+} from '../retrieval-knowledge-adapter.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { assertKnowledgeRetrievalTraceReadableSteps } from '../storage/index-rebuild.js';
 import { readRetrievalTraceSteps } from '../storage/retrieval-traces.js';
@@ -51,11 +54,11 @@ interface WorkspaceSchemaPreviewInput extends Omit<ParametersShape, 'revalidate'
   readonly revalidate: () => void | Generator<void, void, void>;
   readonly dataRoot: string;
   readonly coreDb: CoreDb;
-  readonly store: FsStore;
+  readonly store: NativeProductReads;
   readonly workspaceDb: WorkspaceDb;
-  readonly access: KnowledgeRetrievalAccess;
+  readonly access: NativeKnowledgeRetrievalAccess;
   readonly readNativeBackendHandoff: NonNullable<
-    WorkerContextProjectionInput['readNativeBackendHandoff']
+    Parameters<typeof readVerifiedThreadWorkerContextTraceSteps>[0]['readNativeBackendHandoff']
   >;
   /** Admit both complete retained Proposal trees through the existing Notebook publication owner. */
   readonly admitProposal: (proposal: Proposal) => void | Generator<void, void, void>;
@@ -227,7 +230,7 @@ export function* previewWorkspaceSchemaSteps(
         try {
           // Metadata discovers maintenance and trace candidates without loading unrelated Item histories.
           input.store.getThread(input.workspaceId, thread.id);
-          const turns: ReturnType<FsStore['getTurnMetadata']>[] = [];
+          const turns: Omit<Turn, 'items'>[] = [];
           for (const page of readNativeProductPages(scope, 'turn')) {
             for (const row of page) {
               if (row.record.threadId !== thread.id) continue;

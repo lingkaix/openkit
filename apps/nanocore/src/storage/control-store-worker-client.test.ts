@@ -18,11 +18,7 @@ import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { Worker } from 'node:worker_threads';
-import type {
-  JsonOperationId,
-  LightAppSchemaInput,
-  ServerEvidenceBundleRecord,
-} from '@openkit/app-api-schemas';
+import type { JsonOperationId } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
   canonicalJsonText,
@@ -31,6 +27,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { LightAppSchemaInput, ServerEvidenceBundleRecord } from '@openkit/protocol/retained';
 import { HostObjectInventorySchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -1292,7 +1289,7 @@ describe('admitted Server work owner worker', () => {
       workspaceId: null,
       category: 'system',
       outcome: 'succeeded',
-      resource: 'evidence:' + containmentBundle.id,
+      resource: `evidence:${containmentBundle.id}`,
       summary: containmentBundle.summary,
       now: new Date(containmentBundle.createdAt),
       kernelEvidence: {
@@ -1304,7 +1301,7 @@ describe('admitted Server work owner worker', () => {
         contentDigests: [],
       },
     });
-    await f.writer.write('core:' + f.corePath, [prepareAuditEventStatement(audit)]);
+    await f.writer.write(`core:${f.corePath}`, [prepareAuditEventStatement(audit)]);
     const bound = await f.writer.bindServerWorkOwner(
       f.root,
       serverWorkReaders,
@@ -1360,7 +1357,7 @@ describe('admitted Server work owner worker', () => {
       state: 'ready',
       value: { state: 'published' },
     });
-    await f.writer.write('core:' + f.corePath, [
+    await f.writer.write(`core:${f.corePath}`, [
       {
         mode: 'run',
         sql: 'UPDATE audit_events SET summary=? WHERE audit_event_id=?',
@@ -1644,10 +1641,10 @@ function seedReadySandbox(
           id,
           nanoHostTarget.targetId,
           epoch,
-          fixture?.binding ?? 'binding-' + id,
-          fixture?.integration ?? 'integration-' + id,
+          fixture?.binding ?? `binding-${id}`,
+          fixture?.integration ?? `integration-${id}`,
           'd'.repeat(64),
-          'sha256:' + 'c'.repeat(64),
+          `sha256:${'c'.repeat(64)}`,
           nanoHostReady.observedAt,
           nanoHostReady.observedAt,
           '2026-11-21T00:05:00.000Z'

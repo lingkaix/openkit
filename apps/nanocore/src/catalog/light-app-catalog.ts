@@ -1,10 +1,5 @@
 import { createHash } from 'node:crypto';
 import {
-  LightAppAdmittedDefinitionSchema,
-  type LightAppSchemaInput,
-  LightAppSchemaInputSchema,
-} from '@openkit/app-api-schemas';
-import {
   type CatalogProducer,
   type LightAppDefinitionEntryRecord,
   LightAppDefinitionEntryRecordSchema,
@@ -16,6 +11,11 @@ import {
   ResourceCatalogIdSchema,
 } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
+import {
+  LightAppAdmittedDefinitionSchema,
+  type LightAppSchemaInput,
+  LightAppSchemaInputSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { admitLightAppDefinition } from '../generative-kernel/schema.js';
 import {

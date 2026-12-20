@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
-  ArtifactMaterialProposalSchema,
-  ArtifactReviewRangeFeedbackSchema,
-} from '@openkit/app-api-schemas';
-import {
   ArtifactIdSchema,
   ArtifactReviewIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  ArtifactMaterialProposalSchema,
+  ArtifactReviewRangeFeedbackSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Closed worker request used only by an accepted Artifact Review refinement or redo. */

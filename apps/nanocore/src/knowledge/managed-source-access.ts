@@ -7,7 +7,7 @@ import { readDefaultKnowledgeBaseId, readKnowledgeMounts } from '../config/knowl
 import { OperationError } from '../operation-error.js';
 import {
   admitKnowledgeRetrieval,
-  type KnowledgeRetrievalAccess,
+  type NativeKnowledgeRetrievalAccess,
 } from '../retrieval-knowledge-adapter.js';
 import { resolveScopedNotebookOwner, ScopedNotebookAccessError } from './scoped-notebook-owner.js';
 import { type SourcePointerOwner, sourceNotebookRoot } from './source-pointers.js';
@@ -19,8 +19,8 @@ export function deriveManagedSourceAccess(input: {
   readonly owner: SourcePointerOwner;
   readonly knowledgeBaseId: string;
   readonly mount: KnowledgeMount;
-  readonly access: Omit<KnowledgeRetrievalAccess, 'store'> & {
-    readonly store?: KnowledgeRetrievalAccess['store'];
+  readonly access: Omit<NativeKnowledgeRetrievalAccess, 'store'> & {
+    readonly store?: NativeKnowledgeRetrievalAccess['store'];
   };
   readonly consumer: 'native' | 'worker';
   readonly mode: 'read-only' | 'staged-write';

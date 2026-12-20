@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
+import { KnowledgeProposalPageIdSchema, KnowledgeSourceSchema } from '@openkit/protocol/retained';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
@@ -98,11 +99,7 @@ import {
 import { lstat as lstatAsync, readFile as readFileAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  type AgentEnvironmentPackageSnapshotRecord as AppApiAgentEnvironmentPackageSnapshotRecord,
-  KnowledgeProposalPageIdSchema,
-  KnowledgeSourceSchema,
-} from '@openkit/app-api-schemas';
+import type { AgentEnvironmentPackageSnapshotRecord as AppApiAgentEnvironmentPackageSnapshotRecord } from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
   RetainedAgentEnvironmentPackageSchema,

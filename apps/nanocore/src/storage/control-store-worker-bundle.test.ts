@@ -491,4 +491,24 @@ describe('shipped native worker bundle', () => {
     expect(stdout.trim()).toBe('compiled-selector-open-close-ok');
     expect(existsSync(databasePath)).toBe(true);
   }, 30_000);
+
+  it('excludes lib/store.ts and @openkit/app-api-schemas from both Storage Worker bundles', async () => {
+    const outRoot = mkdtempSync(join(tmpdir(), 'native-bundle-gate-'));
+    roots.push(outRoot);
+    const { buildControlStoreWorker, buildCoreWriteReadWorker } = await import(
+      new URL('../../scripts/build-control-store-worker.mjs', import.meta.url).href
+    );
+    const [writer, reader] = await Promise.all([
+      buildControlStoreWorker(join(outRoot, 'writer.bundle.mjs')),
+      buildCoreWriteReadWorker(join(outRoot, 'reader.bundle.mjs')),
+    ]);
+    for (const result of [writer, reader]) {
+      const inputs = Object.keys(result.metafile?.inputs ?? {});
+      expect(inputs.length).toBeGreaterThan(0);
+      expect(inputs.filter((p) => p.endsWith('/lib/store.ts') || p === 'src/lib/store.ts')).toEqual(
+        []
+      );
+      expect(inputs.filter((p) => p.includes('packages/app-api-schemas/'))).toEqual([]);
+    }
+  }, 30_000);
 });

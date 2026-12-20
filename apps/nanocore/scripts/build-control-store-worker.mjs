@@ -87,6 +87,14 @@ async function buildNativeWorkerBundle({ entryPoint, outfile, allowPdfDynamicImp
     if (inputPath.includes('models-dev-catalog')) {
       throw new Error(`Native worker bundle must not include models-dev-catalog: ${inputPath}`);
     }
+    if (inputPath.endsWith('/lib/store.ts') || inputPath === 'src/lib/store.ts') {
+      throw new Error(`Native worker bundle must not include lib/store.ts: ${inputPath}`);
+    }
+    if (inputPath.includes('packages/app-api-schemas/')) {
+      throw new Error(
+        `Native worker bundle must not include @openkit/app-api-schemas: ${inputPath}`
+      );
+    }
   }
   for (const output of Object.values(result.metafile.outputs)) {
     for (const dependency of output.imports) {

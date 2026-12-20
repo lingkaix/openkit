@@ -6,9 +6,9 @@ import {
   ImportWorkspaceArtifactResponseSchema,
   IntroduceWorkspaceArtifactResponseSchema,
   ListArtifactReviewsResponseSchema,
-  SubmitArtifactReviewDecisionResponseSchema,
 } from '@openkit/app-api-schemas';
 import { GetArtifactResponseSchema, ListArtifactsResponseSchema } from '@openkit/protocol';
+import { SubmitArtifactReviewDecisionResponseSchema } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   createArtifactReview,

@@ -1,5 +1,5 @@
-import { WorkspaceSyncReviewItemSchema } from '@openkit/app-api-schemas';
 import { AuditEventSchema, TimestampSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { WorkspaceSyncReviewItemSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { FilesystemSnapshotManifest } from '../runtime/filesystem-workspace-sync.js';
 import { StoredFilesystemSnapshotManifestV1Schema } from '../runtime/workspace-filesystem-staging.js';

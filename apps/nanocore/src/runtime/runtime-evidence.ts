@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   type RuntimeEvidenceRecord,
   RuntimeEvidenceRecordSchema,
   type WorkspaceMaterializationRecord,
-} from '@openkit/app-api-schemas';
-import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import type { TerminalTurnPublication } from '../lib/store.js';
 import { listWorkspaceExecutionIdsByWorkId } from '../storage/control-store-read-metadata.js';
 import type { WorkspaceDb } from '../storage/db.js';

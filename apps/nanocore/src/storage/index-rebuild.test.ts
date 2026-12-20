@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -16,8 +17,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { KnowledgeRetrievalTraceSchema } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
+import { KnowledgeRetrievalTraceSchema } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import type { KnowledgeNotebook } from '../knowledge/notebook.js';

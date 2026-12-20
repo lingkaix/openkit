@@ -1,6 +1,7 @@
-import type { LightAppAdmittedCollection } from '@openkit/app-api-schemas';
-import { LIGHT_APP_CAPABILITIES } from '@openkit/app-api-schemas';
-
+import {
+  LIGHT_APP_CAPABILITIES,
+  type LightAppAdmittedCollection,
+} from '@openkit/protocol/retained';
 import { KernelCommandError } from './errors.js';
 
 const TEXT_BYTE_LIMIT = LIGHT_APP_CAPABILITIES.maxTextBytes;

@@ -1,8 +1,8 @@
+import { TimestampSchema } from '@openkit/protocol';
 import {
   WorkspaceReconciliationRecordSchema,
   WorkspaceRecoveryDecisionSchema,
-} from '@openkit/app-api-schemas';
-import { TimestampSchema } from '@openkit/protocol';
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 const identity = { workspaceId: z.string().min(1), reconciliationRecordId: z.string().min(1) };

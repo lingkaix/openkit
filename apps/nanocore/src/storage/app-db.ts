@@ -10,7 +10,8 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/app-api-schemas';
+import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
+
 import Database from 'better-sqlite3';
 
 import { BootConfigError } from '../config/mode.js';

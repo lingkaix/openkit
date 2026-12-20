@@ -8,21 +8,12 @@ import {
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  InjectionVisibilitySchema,
+  VaultCredentialExposureClassSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
-
-/** Closed injection visibility classes shared by public, storage, and archive records. */
-export const InjectionVisibilitySchema = z.enum([
-  'gateway-only',
-  'backend-provider',
-  'runtime-file',
-  'runtime-env',
-  'runtime-token',
-  'external-handle',
-]);
-
-/** Injection visibility inferred from the shared closed schema. */
-export type InjectionVisibility = z.infer<typeof InjectionVisibilitySchema>;
 
 /** Non-secret workspace vault grant metadata exposed through the App API. */
 export const WorkspaceVaultGrantSchema = z
@@ -68,16 +59,6 @@ export const WorkspaceVaultInjectionPlanSchema = z
   })
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
-
-/** Closed classes of authority transferred by a credential delivery. */
-export const VaultCredentialExposureClassSchema = z.enum([
-  'mediated-handle',
-  'short-lived-token',
-  'guest-direct-bytes',
-]);
-
-/** Class of authority transferred by a credential delivery. */
-export type VaultCredentialExposureClass = z.infer<typeof VaultCredentialExposureClassSchema>;
 
 /** Non-secret workspace injection receipt metadata exposed through the App API. */
 export const WorkspaceVaultInjectionReceiptSchema = z

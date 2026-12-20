@@ -1,26 +1,25 @@
 import { ProductOperationSchema } from '@openkit/config-schema/product-policy';
 import {
-  AccessTokenIdSchema,
-  PendingRequestClaimSchema,
-  PendingRequestDispositionSchema,
-  PendingRequestResolutionSchema,
-  PendingRequestStateSchema,
   PolicyDelegationV1Schema,
   PolicyResourceV1Schema,
   RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
-  UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import {
+  GoalCommitmentSchema,
+  GoalCompletionCandidateSchema,
+  GoalViewSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { OpenKitAccessTokenScopeSchema } from './auth.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 /** Shared Goal identities and compare-and-set revisions. */
 const id = z.string().min(1).max(160);
 const revision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const text = z.string().trim().min(1).max(16_000);
+
 /** Authored domain bounds; native Goal capture supplies attribution, delegate and exact source. */
 export const GoalDomainProposalSchema = z
   .object({
@@ -81,148 +80,6 @@ export const GoalDomainProposalSchema = z
     lifetime: PolicyDelegationV1Schema.shape.lifetime,
   })
   .strict();
-/** The exact authorizing commitment; these historical revisions are not current-state fences. */
-export const GoalCommitmentSchema = z.object({
-  intentBasis: z.object({ revision, intent: text }),
-  cards: z
-    .array(z.object({ cardId: id, revision, description: text, priority: z.number().int() }))
-    .max(200),
-  permittedAdjustments: text,
-  completionEvidence: z.array(text).min(1).max(100),
-  boundaries: text,
-});
-/** Exact owner evidence named by a completion candidate. */
-export const GoalEvidenceSchema = z.object({
-  kind: z.enum(['item', 'artifact', 'capability-call', 'evidence-bundle', 'knowledge-source']),
-  id,
-  digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-});
-/** Captured accept-completion intent; unresolved work remains explicit. */
-export const GoalCompletionCandidateSchema = z.object({
-  intentRevision: revision,
-  intent: text,
-  planVersionId: id,
-  evidence: z.array(GoalEvidenceSchema).max(200),
-  unresolvedWork: z.array(text).max(100),
-  summary: text,
-});
-/** Terminal Goal disposition records the actual human decider. */
-export const GoalDispositionSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('cancelled'), reason: text, actorId: UserIdSchema, at: z.string() }),
-  z.object({
-    kind: z.literal('failed'),
-    reason: text,
-    actorId: UserIdSchema,
-    at: z.string(),
-    unresolvedIds: z.array(z.string()).optional(),
-  }),
-  z.object({
-    kind: z.literal('accepted'),
-    candidate: GoalCompletionCandidateSchema,
-    pendingRequestId: id,
-    actorId: UserIdSchema,
-    at: z.string(),
-  }),
-]);
-/** Non-secret originating credential identity, retained solely for current authority re-evaluation. */
-export const GoalActorContextSchema = z.object({
-  userId: UserIdSchema,
-  kind: z.enum(['local', 'session', 'token']),
-  tokenId: AccessTokenIdSchema.optional(),
-  tokenScope: OpenKitAccessTokenScopeSchema.optional(),
-  tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
-  adminTokenId: AccessTokenIdSchema.optional(),
-});
-/** Core-owned outcome, intent history, pointers, and the two-field wake marker. */
-export const GoalRecordSchema = z.object({
-  goalId: id,
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  responsibleUserId: UserIdSchema,
-  intent: text,
-  intentRevision: revision,
-  responsibleActorContext: GoalActorContextSchema,
-  intentHistory: z.array(
-    z.object({ revision, intent: text, actorId: UserIdSchema, at: z.string() })
-  ),
-  proposedPlanVersionId: id.nullable(),
-  activePlanVersionId: id.nullable(),
-  stopping: z
-    .object({
-      reason: text,
-      actorId: UserIdSchema,
-      at: z.string(),
-      target_terminal: z.enum(['Completed', 'Failed', 'Cancelled']).optional(),
-    })
-    .nullable()
-    .optional(),
-  disposition: GoalDispositionSchema.nullable(),
-  changeRevision: revision,
-  consideredRevision: revision,
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
-/** Desired contribution; observed Task state is projected separately. */
-export const GoalCardSchema = z.object({
-  cardId: id,
-  goalId: id,
-  description: text,
-  priority: z.number().int(),
-  revision,
-  cancelled: z.boolean(),
-  cancellationReason: text.nullable(),
-  stopping: z.object({ reason: text, at: z.string(), actorId: UserIdSchema }).nullable().optional(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
-/** Immutable commitment bytes and their fixed-format SHA-256 identity. */
-export const GoalPlanVersionSchema = z.object({
-  planVersionId: id,
-  goalId: id,
-  sequence: revision,
-  bytes: z.string(),
-  digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  commitment: GoalCommitmentSchema,
-  pendingRequestId: id,
-  createdAt: z.string(),
-});
-/** A retained ordinary Task association, with authority at its reservation boundary. */
-export const GoalTaskLinkSchema = z.object({
-  goalId: id,
-  cardId: id,
-  threadId: ThreadIdSchema,
-  planVersionId: id,
-  cardRevision: revision,
-});
-/** One read journey joins records without creating a second Task lifecycle. */
-export const GoalViewSchema = z.object({
-  goal: GoalRecordSchema.nullable(),
-  cards: z.array(GoalCardSchema),
-  versions: z.array(GoalPlanVersionSchema),
-  tasks: z.array(
-    GoalTaskLinkSchema.extend({
-      /** First ordinary Task Turn admission time; a reservation alone supplies no time. */
-      admittedAt: z.string().nullable(),
-      missing: z.boolean(),
-      turns: z.array(
-        z.object({ turnId: id, status: z.string(), completedAt: z.string().nullable() })
-      ),
-    })
-  ),
-  requests: z.array(
-    z.object({
-      requestId: id,
-      operation: z.string(),
-      state: PendingRequestStateSchema,
-      resolution: PendingRequestResolutionSchema.nullable(),
-      reason: z.string().nullable(),
-      decidingActorId: id.nullable(),
-      claim: PendingRequestClaimSchema,
-      disposition: PendingRequestDispositionSchema.nullable(),
-      exactIntent: z.record(z.string(), z.unknown()),
-    })
-  ),
-});
 
 const publicCredentials = [
   'local-user',
@@ -243,6 +100,7 @@ const write = {
   mutating: true,
   outputSchema: GoalViewSchema,
 } as const;
+
 /** Sole declarative contract for the ten Goal operations; all executable behavior stays with NanoCore. */
 export const GOAL_OPERATION_DEFINITIONS = {
   'goal.create': {
@@ -382,9 +240,3 @@ export const GOAL_OPERATION_DEFINITIONS = {
     outputSchema: GoalViewSchema,
   },
 } as const satisfies Record<string, OperationDefinition>;
-/** Types are inferred from the browser-safe owning shapes. */
-export type GoalRecord = z.infer<typeof GoalRecordSchema>;
-export type GoalCard = z.infer<typeof GoalCardSchema>;
-export type GoalPlanVersion = z.infer<typeof GoalPlanVersionSchema>;
-export type GoalCompletionCandidate = z.infer<typeof GoalCompletionCandidateSchema>;
-export type GoalView = z.infer<typeof GoalViewSchema>;

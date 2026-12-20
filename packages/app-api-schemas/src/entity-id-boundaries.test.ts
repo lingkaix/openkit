@@ -1,9 +1,21 @@
 import { WorkspaceImportedFromSchema } from '@openkit/protocol';
+import {
+  ArtifactMaterialProposalSchema,
+  ArtifactReviewRangeFeedbackSchema,
+  ArtifactReviewViewSchema,
+  ExcludeThreadMaterialRequestSchema,
+  KnowledgeProposalReviewSchema,
+  KnowledgeSourceSchema,
+  RegisterKnowledgeSourceRequestSchema,
+  SaveWorkspaceMaterialRevisionRequestSchema,
+  SaveWorkspaceMaterialRevisionResponseSchema,
+  SubmitArtifactReviewDecisionResponseSchema,
+  TransferWorkspaceOwnershipRequestSchema,
+} from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import {
   ArtifactReviewHumanAttentionSourceSchema,
   ExecutionAttemptHumanAttentionSourceSchema,
-  KnowledgeProposalReviewSchema,
   ReverseKnowledgeProposalRequestSchema,
   ReverseKnowledgeProposalResponseSchema,
 } from './action-center.js';
@@ -15,11 +27,7 @@ import {
 } from './auth.js';
 import { ChatModeHandoffSchema } from './chat-mode.js';
 import { DashboardArtifactSummarySchema, ThreadDashboardResponseSchema } from './dashboard.js';
-import {
-  KnowledgeSourceDerivedRepresentationSchema,
-  KnowledgeSourceSchema,
-  RegisterKnowledgeSourceRequestSchema,
-} from './knowledge-manager.js';
+import { KnowledgeSourceDerivedRepresentationSchema } from './knowledge-manager.js';
 import { KNOWLEDGE_OPERATION_DEFINITIONS } from './knowledge-operation-definitions.js';
 import * as material from './material.js';
 import {
@@ -40,14 +48,13 @@ import {
   WorkerEnvironmentStorageRefSchema,
 } from './worker-environment.js';
 import { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from './workspace-lifecycle-operations.js';
-import { TransferWorkspaceOwnershipRequestSchema } from './workspace-sharing.js';
 
 const uuid7 = '01890f3e-0000-7000-8000-000000000001';
 const uuid5 = '01890f3e-0000-5000-8000-000000000001';
 const fields = [
   {
     kind: 'mat',
-    schema: material.ArtifactReviewRangeFeedbackSchema.shape.materialId,
+    schema: ArtifactReviewRangeFeedbackSchema.shape.materialId,
     derived: true,
   },
   {
@@ -59,19 +66,19 @@ const fields = [
     material.WorkspaceMaterialViewSchema.shape.currentRevisionId,
     material.WorkspaceMaterialRevisionSummarySchema.shape.revisionId,
     material.WorkspaceMaterialRevisionSummarySchema.shape.parentRevisionId,
-    material.ArtifactMaterialProposalSchema.shape.baseRevisionId,
-    material.ArtifactReviewRangeFeedbackSchema.shape.revisionId,
-    material.ArtifactReviewViewSchema.shape.appliedMaterialRevisionId,
+    ArtifactMaterialProposalSchema.shape.baseRevisionId,
+    ArtifactReviewRangeFeedbackSchema.shape.revisionId,
+    ArtifactReviewViewSchema.shape.appliedMaterialRevisionId,
     material.ThreadMaterialViewSchema.shape.latestQueuedRevisionId,
     material.ThreadMaterialViewSchema.shape.lastWorkerSeenRevisionId,
     material.ThreadMaterialViewSchema.shape.currentTurnRevisionId,
-    material.SaveWorkspaceMaterialRevisionRequestSchema.shape.expectedRevisionId,
-    material.SaveWorkspaceMaterialRevisionResponseSchema.shape.revisionId,
-    material.ExcludeThreadMaterialRequestSchema.shape.expectedQueuedRevisionId,
+    SaveWorkspaceMaterialRevisionRequestSchema.shape.expectedRevisionId,
+    SaveWorkspaceMaterialRevisionResponseSchema.shape.revisionId,
+    ExcludeThreadMaterialRequestSchema.shape.expectedQueuedRevisionId,
   ].map((schema) => ({ kind: 'mrev', schema, derived: true })),
   ...[
-    material.ArtifactReviewViewSchema.shape.reviewId,
-    material.SubmitArtifactReviewDecisionResponseSchema.shape.reviewId,
+    ArtifactReviewViewSchema.shape.reviewId,
+    SubmitArtifactReviewDecisionResponseSchema.shape.reviewId,
   ].map((schema) => ({ kind: 'arev', schema, derived: true })),
 
   {
