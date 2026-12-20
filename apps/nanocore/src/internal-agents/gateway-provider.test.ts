@@ -42,6 +42,33 @@ import {
 } from '../vault/vault-references.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 
+const realSetTimeout = globalThis.setTimeout;
+const realHrtimeNs = process.hrtime.bigint.bind(process.hrtime);
+async function runFakeTimersUntilSettled<T>(pending: Promise<T>, maxWaitMs = 15_000): Promise<T> {
+  let settled = false;
+  pending.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    }
+  );
+  const deadlineNs = realHrtimeNs() + BigInt(maxWaitMs) * 1_000_000n;
+  for (let iteration = 0; !settled; iteration += 1) {
+    if (iteration >= 2_000 || realHrtimeNs() >= deadlineNs) {
+      throw new Error(
+        `Fake-timer pump exhausted after ${iteration} iterations (${maxWaitMs}ms real wall budget).`
+      );
+    }
+    await vi.runAllTimersAsync();
+    if (!settled) {
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
+    }
+  }
+  return pending;
+}
+
 const databases: WorkspaceDb[] = [];
 const roots: string[] = [];
 afterEach(async () => {
@@ -1068,8 +1095,9 @@ describe('internal Agent Gateway provider', () => {
         usageEndpoint: 'responses',
       });
       const pending = provider(request()).catch((error: unknown) => error);
-      await vi.runAllTimersAsync();
-      expect(await pending).toBeInstanceOf(LogicalModelRoutesExhaustedError);
+      expect(await runFakeTimersUntilSettled(pending)).toBeInstanceOf(
+        LogicalModelRoutesExhaustedError
+      );
       expect(createResponses).toHaveBeenCalledTimes(8);
       expect(log).toHaveBeenCalledTimes(1);
       expect(JSON.parse(String(log.mock.calls[0]![0]))).toEqual({
@@ -2111,8 +2139,7 @@ describe('internal role shares Gateway planning and replay rules', () => {
             (result) => ({ result }),
             (error) => ({ error })
           );
-          await vi.runAllTimersAsync();
-          const outcome = await pending;
+          const outcome = await runFakeTimersUntilSettled(pending);
           expect(calls.filter((id) => id === 'primary')).toHaveLength(primaryCalls);
           expect(calls.filter((id) => id === 'backup')).toHaveLength(
             autoFailover && advances ? 1 : 0
@@ -2279,8 +2306,7 @@ describe('Round 2 internal-role exhaustion cause', () => {
         usageEndpoint: 'responses',
       });
       const pending = provider(request()).catch((error: unknown) => error);
-      await vi.runAllTimersAsync();
-      const error = await pending;
+      const error = await runFakeTimersUntilSettled(pending);
       if (disabled || terminal) {
         expect(error).toHaveProperty('failure', primaryFailure.failure);
         expect(error).toHaveProperty('cause', primaryFailure);
@@ -2624,8 +2650,7 @@ describe('slice 1d round 2 internal lifecycle', () => {
     try {
       const before = Date.now();
       const pending = provider(request());
-      await vi.runAllTimersAsync();
-      await pending;
+      await runFakeTimersUntilSettled(pending);
       expect(createResponses.mock.calls.map(([p]) => p.id)).toEqual([
         'provider',
         'provider',

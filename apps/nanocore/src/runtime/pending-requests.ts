@@ -41,11 +41,9 @@ type Turn = import('zod').infer<typeof TurnSchema>;
 
 import type Database from 'better-sqlite3';
 import { assertControlProductWriter } from '../storage/control-product-writer.js';
+import { readPreparedControlEntry } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import {
-  type PreparedControlEntry,
-  readPreparedControlEntry,
-} from '../storage/control-store-products.js';
+import type { PreparedControlEntry } from '../storage/control-store-products.js';
 import {
   listExistingWorkspaceDatabaseScopes,
   openAdmittedWorkspaceReadDb,

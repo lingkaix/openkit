@@ -13,8 +13,6 @@ import {
   responsibleUserIdForActor,
   SseEventEnvelopeSchema,
   type Thread,
-  UserIdSchema,
-  WorkOwnerSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
 import type { StorageContent } from '@openkit/storage';
@@ -45,6 +43,13 @@ import {
   assertControlProductWriter,
   ControlProductPreconditionError,
 } from './control-product-writer.js';
+import {
+  assertImmutableItemAttribution,
+  ControlItemAppendError,
+  nativeUserDatabasePath,
+  preparedControlEntryPayloads as preparedPayloads,
+  readPreparedControlEntry,
+} from './control-store-input.js';
 import { prepareControlPendingCommands } from './control-store-pending.js';
 import {
   applyArtifactVersionCommit,
@@ -71,7 +76,6 @@ import {
 } from './control-store-publication-codecs.js';
 import { prepareControlReadMetadata } from './control-store-read-metadata.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
-import { userDbPath } from './fs-layout.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
   NativeThreadLoginSchema,
@@ -106,18 +110,26 @@ import {
   type WorkspaceAgentAdmission,
 } from './workspace-agent-native.js';
 import {
-  assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
   preserveDescriptiveRecord,
   writeWorkspaceProductRevision,
 } from './workspace-file-records.js';
 import { admitWorkspaceTask } from './workspace-task-native.js';
+import {
+  checkControlItemAppend,
+  eventAgreesWithSealedTurnOutcome,
+  eventConflictsWithSealedTurnOutcome,
+  terminalEventMatchesTerminal,
+  terminalSnapshotItemMatches,
+  terminalSnapshotMatchesRecord,
+} from './workspace-terminal-publication.js';
 
 export type {
   ControlItemAppend,
   ControlPublicationInput,
   ControlTerminalTransition,
 } from './control-store-publication-codecs.js';
+export { readPreparedControlEntry };
 
 /** Publishes a skipped service Turn born terminal inside its original admission transaction. */
 export function insertSkippedControlTurn(
@@ -234,16 +246,8 @@ export interface PreparedControlEntry {
   readonly referencedItemIds?: readonly string[];
 }
 
-// Prepared values are native-local capabilities, not trusted descriptors supplied over transport.
-const preparedPayloads = new WeakMap<PreparedControlEntry, unknown>();
 // Exact publication equality also preserves descriptive fields omitted by the known-core decoder.
 const preparedOriginals = new WeakMap<PreparedControlEntry, unknown>();
-
-/** Reads only an actual native-prepared payload so dependent SQL owners can validate its exact tuple before writing. */
-export function readPreparedControlEntry(entry: PreparedControlEntry): unknown {
-  if (isMainThread || !preparedPayloads.has(entry)) throw new ControlProductPreconditionError();
-  return preparedPayloads.get(entry);
-}
 /** Only absent decided fields can be filled after sealing; identity and populated outcomes never change. */
 const terminalFillableFields = new Set([
   'error',
@@ -1594,74 +1598,6 @@ async function assertControlItemDelta(
   assertItemDeltaSequence(data, actualItem, [...history, ...preceding]);
 }
 
-/** Carries an existing Store validation refusal, never a native SQL or filesystem diagnostic. */
-export class ControlItemAppendError extends Error {}
-
-/** Shares original Item identity, human attribution and post-terminal rules between native and in-memory Stores. */
-export function checkControlItemAppend(
-  item: z.infer<typeof ItemSchema>,
-  turn: Pick<
-    z.infer<typeof StoredTurnV1Schema>,
-    'id' | 'status' | 'threadId' | 'triggerActor' | 'owner'
-  >,
-  previous: z.infer<typeof ItemSchema> | undefined,
-  stored: readonly z.infer<typeof ItemSchema>[],
-  category?: ControlItemAppend['category']
-): boolean {
-  if (
-    !isDeepStrictEqual(item.owner, turn.owner) ||
-    item.threadId !== turn.threadId ||
-    item.turnId !== turn.id
-  )
-    throw new ControlItemAppendError(`Item has invalid turn lineage: ${item.id}`);
-  const sealed = !['pending', 'running'].includes(turn.status);
-  if (
-    item.type === 'user-input-request' &&
-    item.responsibleUserId !== responsibleUserIdForActor(turn.triggerActor)
-  )
-    throw new ControlItemAppendError(`User-input request has invalid responsible user: ${item.id}`);
-  if (item.type === 'user-input-response') {
-    const request = stored.find(
-      (value) =>
-        value.type === 'user-input-request' && value.userInputRequestId === item.userInputRequestId
-    );
-    if (request?.type === 'user-input-request' && request.responsibleUserId !== item.actor.id)
-      throw new ControlItemAppendError(
-        `User-input response has invalid responsible user: ${item.id}`
-      );
-  }
-  if (sealed && previous && isDeepStrictEqual(previous, item)) return true;
-  if (
-    sealed &&
-    (previous ||
-      !(
-        category === 'already-decided-publication' ||
-        (category === 'display-projection-refresh' && item.type === 'status')
-      ))
-  )
-    throw new ControlItemAppendError(
-      previous
-        ? `Turn ${item.turnId} is terminal and the publication conflicts with the already-decided record.`
-        : `Turn ${item.turnId} is terminal and does not admit this write.`
-    );
-  if (previous) {
-    if (
-      !isDeepStrictEqual(previous.owner, item.owner) ||
-      previous.threadId !== item.threadId ||
-      previous.turnId !== item.turnId ||
-      previous.type !== item.type ||
-      previous.createdAt !== item.createdAt
-    )
-      throw new ControlItemAppendError(`Item immutable identity cannot change: ${item.id}`);
-    try {
-      assertImmutableItemAttribution(previous, item);
-    } catch (cause) {
-      throw new ControlItemAppendError(`Item attribution cannot change: ${item.id}.`, { cause });
-    }
-  }
-  return false;
-}
-
 /** Verifies the existing Item revision log before a sealed replay can use its history. */
 async function readControlItemHistory(
   db: WorkspaceDb,
@@ -1853,130 +1789,29 @@ export async function prepareControlItemAppend(
     ...(stagedContent && !previous ? { stagedContent } : {}),
   };
 }
-/** Staged descriptor for an oversized Turn event body externalized before the R2 size cap (P3). */
-const StagedControlEventAppendSchema = z
-  .object({
-    capacityEligible: z.boolean(),
-    content: ControlProductEntrySchema.shape.content,
-    publication: ControlProductEntrySchema.shape.publication,
-  })
-  .strict();
-
 /** Complete event intent; native preparation owns its sequence and retained dependencies. */
-export const ControlEventAppendSchema = z.union([
-  z
-    .object({
-      turnId: z.string().min(1),
-      event: SseEventEnvelopeSchema.omit({
-        protocolVersion: true,
-        sequence: true,
-        timestamp: true,
-      }),
-      timestamp: SseEventEnvelopeSchema.shape.timestamp,
-      category: ControlPublicationInputSchema.shape.category.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      turnId: z.string().min(1),
-      stagedEvent: StagedControlEventAppendSchema,
-      timestamp: SseEventEnvelopeSchema.shape.timestamp,
-      category: ControlPublicationInputSchema.shape.category.optional(),
-    })
-    .strict(),
-]);
-export type ControlEventAppend = z.infer<typeof ControlEventAppendSchema>;
+export type ControlEventAppend =
+  | {
+      readonly turnId: string;
+      readonly event: Omit<
+        z.infer<typeof SseEventEnvelopeSchema>,
+        'protocolVersion' | 'sequence' | 'timestamp'
+      >;
+      readonly timestamp: string;
+      readonly category?: ControlPublicationInput['category'] | undefined;
+    }
+  | {
+      readonly turnId: string;
+      readonly stagedEvent: {
+        readonly capacityEligible: boolean;
+        readonly content: ControlProductEntry['content'];
+        readonly publication?: ControlProductEntry['publication'] | undefined;
+      };
+      readonly timestamp: string;
+      readonly category?: ControlPublicationInput['category'] | undefined;
+    };
 /** Acknowledged event envelope, including its native allocated sequence. */
 export type ControlEventAppendResult = z.infer<typeof SseEventEnvelopeSchema>;
-type EventTurn = Pick<
-  z.infer<typeof StoredTurnV1Schema>,
-  'id' | 'owner' | 'threadId' | 'status' | 'error'
->;
-
-/**
- * Returns whether an event payload is the sealed Turn's missing terminal publication.
- *
- * @param turn Sealed Turn.
- * @param event Candidate event input.
- * @returns True when the event publishes that Turn's sealed outcome, not merely names it.
- */
-export function eventAgreesWithSealedTurnOutcome(
-  turn: EventTurn,
-  event: Pick<Extract<ControlEventAppend, { event: unknown }>['event'], 'data'>
-): boolean {
-  const data = event.data as {
-    type?: unknown;
-    stopReason?: unknown;
-    turn?: {
-      id?: unknown;
-      owner?: unknown;
-      threadId?: unknown;
-      status?: unknown;
-      error?: unknown;
-    };
-  };
-  if (data.type !== 'turn-completed' && data.type !== 'turn-updated') {
-    return false;
-  }
-  const carried = data.turn;
-  if (!carried || typeof carried !== 'object') {
-    return false;
-  }
-  const owner = WorkOwnerSchema.safeParse(carried.owner);
-  if (
-    !owner.success ||
-    !isDeepStrictEqual(owner.data, turn.owner) ||
-    carried.id !== turn.id ||
-    carried.threadId !== turn.threadId ||
-    carried.status !== turn.status
-  ) {
-    return false;
-  }
-  if (
-    carried.error !== undefined &&
-    !isDeepStrictEqual(carried.error ?? null, turn.error ?? null)
-  ) {
-    return false;
-  }
-  if (data.stopReason !== undefined && !terminalStopReasonMatches(data.stopReason, turn.status)) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Returns whether an event payload names this Turn but disagrees with its decided outcome.
- *
- * @param turn Sealed Turn.
- * @param event Candidate event input.
- * @returns True when the event identifies this Turn and contradicts its sealed status, error, or stopReason.
- */
-export function eventConflictsWithSealedTurnOutcome(
-  turn: EventTurn,
-  event: Pick<Extract<ControlEventAppend, { event: unknown }>['event'], 'data'>
-): boolean {
-  const data = event.data as {
-    stopReason?: unknown;
-    turn?: { id?: unknown; status?: unknown; error?: unknown };
-  };
-  const carried = data.turn;
-  if (!carried || typeof carried !== 'object' || carried.id !== turn.id) {
-    return false;
-  }
-  if (carried.status !== undefined && carried.status !== turn.status) {
-    return true;
-  }
-  if (
-    carried.error !== undefined &&
-    !isDeepStrictEqual(carried.error ?? null, turn.error ?? null)
-  ) {
-    return true;
-  }
-  if (data.stopReason !== undefined && !terminalStopReasonMatches(data.stopReason, turn.status)) {
-    return true;
-  }
-  return false;
-}
 
 /** Resolves event replay, current lineage and sequence from the owning database before SQL. */
 export async function prepareControlEventAppend(
@@ -2591,96 +2426,6 @@ const terminalPreparations = new WeakMap<
   }
 >();
 
-/** A sealed snapshot remains immutable when an absent field is later filled in canonical metadata. */
-function terminalSnapshotFieldMatches(
-  field: string,
-  actual: unknown,
-  expected: unknown,
-  sealedTurn: Record<string, unknown> | undefined
-): boolean {
-  return (
-    isDeepStrictEqual(actual, expected) ||
-    (sealedTurn !== undefined && terminalFillableFields.has(field) && actual == null)
-  );
-}
-
-/**
- * The terminal tuple's snapshot proof: its completion snapshot names exactly the terminal record.
- * A sealed record may still fill only its fillable fields that the snapshot leaves empty.
- *
- * @param snapshot Turn carried by the completion event.
- * @param record Terminal Turn record of the same tuple.
- * @param sealedTurn The retained record when the Turn was already sealed.
- */
-export function terminalSnapshotMatchesRecord(
-  snapshot: Record<string, unknown>,
-  record: Record<string, unknown>,
-  sealedTurn: Record<string, unknown> | undefined
-): boolean {
-  // Transcript snapshots deliberately omit capture declarations; use that family's existing projection.
-  const snapshotMetadata = StoredTurnSnapshotV1Schema.parse({ ...snapshot, items: [] });
-  const terminalMetadata = StoredTurnSnapshotV1Schema.parse({ ...record, items: [] });
-  return Object.keys({ ...snapshotMetadata, ...terminalMetadata }).every((field) =>
-    terminalSnapshotFieldMatches(
-      field,
-      snapshotMetadata[field as keyof typeof snapshotMetadata],
-      terminalMetadata[field as keyof typeof terminalMetadata],
-      sealedTurn
-    )
-  );
-}
-
-/**
- * The terminal tuple's Item proof: the completion snapshot carries the public Item payload.
- * The retained row's private disposition stays a CAS dependency, not part of this comparison.
- */
-export function terminalSnapshotItemMatches(payload: unknown, snapshotItem: unknown): boolean {
-  return isDeepStrictEqual(
-    StoredItemPayloadV1Schema.parse(payload),
-    StoredItemPayloadV1Schema.parse(snapshotItem)
-  );
-}
-
-/**
- * The terminal tuple's completion-envelope rule: a terminal event names its tuple's terminal Turn
- * and carries that Turn's status, error and completion time, and a completion's stop reason maps
- * to that status. A sealed record may still fill a fillable field that the event leaves empty.
- *
- * @param data Decoded payload of one terminal event.
- * @param turnId Turn that the event entry is addressed to.
- * @param terminal Terminal Turn record of the same tuple, absent when the post carries none.
- * @param sealedTurn The retained record when the Turn was already sealed.
- */
-export function terminalEventMatchesTerminal(
-  data: object & { readonly type: string },
-  turnId: string,
-  terminal: Record<string, unknown> | undefined,
-  sealedTurn: Record<string, unknown> | undefined
-): boolean {
-  if (!terminal || terminal.id !== turnId || !('turn' in data)) return false;
-  const turn = data.turn as { status?: unknown; error?: unknown; completedAt?: unknown };
-  return (
-    turn.status === terminal.status &&
-    terminalSnapshotFieldMatches('error', turn.error, terminal.error, sealedTurn) &&
-    terminalSnapshotFieldMatches(
-      'completedAt',
-      turn.completedAt,
-      terminal.completedAt,
-      sealedTurn
-    ) &&
-    (data.type !== 'turn-completed' ||
-      terminalStopReasonMatches((data as { stopReason?: unknown }).stopReason, terminal.status))
-  );
-}
-
-/** Keeps the existing sealed outcome mapping, including bounded successful stopping conditions. */
-function terminalStopReasonMatches(reason: unknown, status: unknown): boolean {
-  if (status === 'completed')
-    return ['completed', 'length', 'budget_exhausted'].includes(String(reason));
-  if (status === 'failed') return reason === 'error';
-  return (status === 'cancelled' || status === 'interrupted') && reason === 'aborted';
-}
-
 /** The existing canonical User physical owner, shared by its typed native families. */
 export function nativeUserDb(
   owner: {
@@ -2695,15 +2440,6 @@ export function nativeUserDb(
   const db = { scope: 'user' as const, sqlite: owner.sqlite, dataRoot, userId };
   nativeUserDatabasePath(db);
   return db;
-}
-
-/** Checks the existing User physical binding without introducing a retained product owner. */
-export function nativeUserDatabasePath(db: UserDb): string {
-  if (db.scope !== 'user' || !UserIdSchema.safeParse(db.userId).success)
-    throw new ControlProductPreconditionError();
-  const path = userDbPath(db.dataRoot, db.userId);
-  if (resolve(db.sqlite.name) !== path) throw new ControlProductPreconditionError();
-  return path;
 }
 
 /** Resolves the physical SQL owner from the supplied same-connection domain handle. */

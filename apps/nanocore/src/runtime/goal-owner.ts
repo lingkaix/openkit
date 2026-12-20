@@ -56,20 +56,20 @@ import {
   type ControlReceiptWriters,
   type ScopedAgentStopOwner,
 } from '../storage/control-product-writer.js';
-import { prepareControlPendingCommands } from '../storage/control-store-pending.js';
+import { readPreparedControlEntry } from '../storage/control-store-input.js';
+import type { prepareControlPendingCommands } from '../storage/control-store-pending.js';
 import {
   type ControlProductContentMount,
   ControlProductEntrySchema,
   openControlStoreProductReadHandle,
   readProduct,
 } from '../storage/control-store-product-records.js';
-import type { ControlContentPreparation } from '../storage/control-store-products.js';
-import {
+import type {
   applyControlProducts,
-  type PreparedControlEntry,
+  ControlContentPreparation,
+  PreparedControlEntry,
   prepareControlEntries,
   prepareRetainedControlEntries,
-  readPreparedControlEntry,
 } from '../storage/control-store-products.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
@@ -543,12 +543,25 @@ export interface PreparedControlGoalCommand {
     readonly contradictory: boolean;
   };
 }
+/** Native worker writers injected from the worker graph; keeps Main free of worker-only writers. */
+export interface ControlGoalProductPreparation {
+  readonly prepareControlEntries: typeof prepareControlEntries;
+  readonly prepareRetainedControlEntries: typeof prepareRetainedControlEntries;
+  readonly prepareControlPendingCommands: typeof prepareControlPendingCommands;
+}
+
+/** Native worker product applier injected from the worker graph; keeps Main free of worker-only writers. */
+export interface ControlGoalProductApplier {
+  readonly applyControlProducts: typeof applyControlProducts;
+}
+
 /** Verifies actual immutable references before the caller enters its SQL savepoint; never runs file I/O inside SQL. */
 export async function prepareControlGoalCommand(
   db: WorkspaceDb,
   input: ControlGoalInput,
-  mount?: ControlProductContentMount,
-  newDirectories?: ControlContentPreparation
+  mount: ControlProductContentMount | undefined,
+  newDirectories: ControlContentPreparation | undefined,
+  writers: ControlGoalProductPreparation
 ): Promise<PreparedControlGoalCommand> {
   if (db.sqlite.inTransaction)
     throw new GoalCommandError('invalid_request', 'Goal content preparation must precede SQL.');
@@ -571,7 +584,7 @@ export async function prepareControlGoalCommand(
   for (const evidence of candidate?.evidence ?? [])
     if (evidence.kind === 'item') ids.add(evidence.id);
   const binding = mount ?? (input.pendingItem || ids.size > 0 ? goalContentMount(db) : undefined);
-  const entries = await prepareControlEntries(
+  const entries = await writers.prepareControlEntries(
     owner,
     binding,
     input.pendingItem ? [input.pendingItem.entry] : [],
@@ -589,7 +602,7 @@ export async function prepareControlGoalCommand(
         expectedRevision: descriptor.revision - 1,
         content: JSON.parse(descriptor.contentJson),
       });
-      const [retained] = await prepareRetainedControlEntries(db, binding, [entry]);
+      const [retained] = await writers.prepareRetainedControlEntries(db, binding, [entry]);
       const item = readRetainedV1(readPreparedControlEntry(retained!), (value) =>
         ItemSchema.parse(value)
       );
@@ -627,7 +640,7 @@ export async function prepareControlGoalCommand(
         'invalid_request',
         'Pending admission requires the exact proposal Turn.'
       );
-    pendingAdmission = await prepareControlPendingCommands(
+    pendingAdmission = await writers.prepareControlPendingCommands(
       db,
       input.pendingAdmission.pending,
       binding,
@@ -705,7 +718,8 @@ function raiseIntent(
   prepared: PreparedControlGoalCommand,
   exact: Readonly<Record<string, unknown>>,
   requestId: string,
-  title: string
+  title: string,
+  writers: ControlGoalProductApplier
 ): void {
   const turn =
     coordinatorTurn(input.context, db, goal) ??
@@ -760,7 +774,7 @@ function raiseIntent(
       "SELECT max(sequence) AS sequence FROM control_product_entries WHERE kind='item' AND turn_id=?"
     )
     .get(turn.id) as { sequence: number | null };
-  applyControlProducts(
+  writers.applyControlProducts(
     db.sqlite,
     { kind: 'workspace', workspaceId: goal.workspaceId },
     [],
@@ -1163,6 +1177,7 @@ function applyNativeGoalMutation(
   nativeInput: ControlGoalCommandInput,
   prepared: PreparedControlGoalCommand,
   receiptWriters: Pick<ControlReceiptWriters, 'recordDurableOriginalCommitInTransaction'>,
+  writers: ControlGoalProductApplier,
   workOwner?: ScopedAgentStopOwner
 ): GoalView {
   const id = nativeInput.command.operation;
@@ -1191,7 +1206,7 @@ function applyNativeGoalMutation(
         'recovery_required',
         'The Coordinator Turn requires complete native pending-outcome admission.'
       );
-    applyControlProducts(
+    writers.applyControlProducts(
       db.sqlite,
       owner,
       [
@@ -1247,7 +1262,7 @@ function applyNativeGoalMutation(
     });
     const workspace = readProduct(db.sqlite, owner, 'workspace', input.workspaceId);
     if (!workspace) throw new GoalCommandError('not_found', 'Workspace not found.', 404);
-    applyControlProducts(
+    writers.applyControlProducts(
       db.sqlite,
       owner,
       [
@@ -1504,7 +1519,8 @@ function applyNativeGoalMutation(
           goalDomain,
         },
         version.pendingRequestId,
-        'Approve Goal Plan'
+        'Approve Goal Plan',
+        writers
       );
     } else if (id === 'goal.cancel' && 'reason' in input) {
       checkRevision(goal.changeRevision, input.expectedRevision);
@@ -1540,7 +1556,8 @@ function applyNativeGoalMutation(
           candidate: StoredGoalCompletionCandidateV1Schema.parse(input.candidate),
         },
         `ap_${commandInput.requestId}`,
-        'Accept exact Goal completion'
+        'Accept exact Goal completion',
+        writers
       );
     } else if (
       (id === 'goal.plan.approve' || id === 'goal.completion.accept') &&
@@ -1628,7 +1645,8 @@ export function applyControlGoalCommand(
   value: ControlGoalInput,
   receiptWriters: ControlReceiptWriters,
   prepared: PreparedControlGoalCommand = { entries: [], items: [] },
-  workOwner?: ScopedAgentStopOwner
+  workOwner?: ScopedAgentStopOwner,
+  writers?: ControlGoalProductApplier
 ): ControlGoalCommandResult {
   assertControlProductWriter(db.sqlite);
   const input = ControlGoalInputSchema.parse(value);
@@ -1787,7 +1805,8 @@ export function applyControlGoalCommand(
     ? new Map(readNativeGoalView(db, goalId).cards.map((card) => [card.cardId, card]))
     : new Map<string, GoalCard>();
   try {
-    view = applyNativeGoalMutation(db, input, prepared, receiptWriters, workOwner);
+    if (!writers) throw new ControlProductPreconditionError();
+    view = applyNativeGoalMutation(db, input, prepared, receiptWriters, writers, workOwner);
   } catch (error) {
     if (!(error instanceof GoalCommandError) || error.code !== 'grant_conflict') throw error;
     return {

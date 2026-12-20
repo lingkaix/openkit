@@ -493,7 +493,30 @@ export function readThreadDashboard(input: {
   threadId: string;
   administratorEligible: boolean;
 }) {
-  return readBoundedThreadDashboard(input);
+  return readBoundedThreadDashboard(
+    input,
+    async (dataRoot, workspaceId, threadId, turnId, turnStatus, userIds) => {
+      const activeTurnId = turnStatus === 'pending' || turnStatus === 'running' ? turnId : null;
+      if (activeTurnId === null && userIds.length === 0) {
+        return {
+          turnId,
+          turnStatus,
+          admission: null,
+          queuePosition: null,
+          userDisplayNames: {},
+        };
+      }
+      const reply = await getControlStoreWorkerClient().readCoreSnapshotAtRoot(
+        dataRoot,
+        'core.thread-dashboard-facts',
+        { workspaceId, threadId, turnId: activeTurnId, userIds }
+      );
+      if (reply.state !== 'value') {
+        throw new Error(`Unable to read Core thread dashboard facts (${reply.state}).`);
+      }
+      return { turnId, turnStatus, ...reply.value };
+    }
+  );
 }
 
 /** Owner-local navigation read failure; invocation preserves its published message, code and status. */
@@ -665,6 +688,31 @@ export async function readConversationNavigation({
       const scope = workspaceDb
         ? readGoalAttentionScope(workspaceDb, thread.id)
         : { threadIds: [thread.id], more: false };
+      let prefetchedReceipts:
+        | NonNullable<
+            Parameters<typeof readScopedHumanAttention>[0]['navigationProof']
+          >['prefetchedReceipts']
+        | undefined;
+      if (coreDb && workspaceDb) {
+        const receiptReply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+          coreDb.dataRoot,
+          workspaceId,
+          'workspace.pending-proof-receipts',
+          {
+            workspaceId,
+            threadIds: scope.threadIds,
+            pendingLimit: 33,
+            remainingItems: 64,
+            remainingBytes: 65_536,
+          }
+        );
+        if (receiptReply.state !== 'value') {
+          throw new Error(
+            `Navigation attention canonical receipt proof is unavailable (${receiptReply.state}).`
+          );
+        }
+        prefetchedReceipts = receiptReply.value.receiptsByRequestId;
+      }
       const attention = readScopedHumanAttention({
         store,
         coreDb,
@@ -679,6 +727,7 @@ export async function readConversationNavigation({
           remainingItems: 64,
           approvalAllowed,
           turnAllowed,
+          ...(prefetchedReceipts ? { prefetchedReceipts } : {}),
         },
       });
       if (

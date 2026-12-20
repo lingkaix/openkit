@@ -1,9 +1,6 @@
 import { AuditEventIdSchema, ItemDeltaEventSchema, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import {
-  type KnowledgeProposalReview,
-  KnowledgeProposalReviewSchema,
-} from '@openkit/protocol/retained';
+import { KnowledgeProposalReviewSchema } from '@openkit/protocol/retained';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
   contextInfluenceWasCleared,
@@ -121,7 +118,6 @@ import {
 import type {
   IntroduceWorkspaceArtifactResponse,
   KnowledgeManagerDraftProposalRequest,
-  KnowledgeManagerDraftProposalResponse,
   KnowledgeProposalApplication,
   ReadArtifactVersionResponse,
   SubmitKnowledgeProposalDecisionRequest,
@@ -285,7 +281,11 @@ import {
   ControlAdmissionSchema,
 } from '../storage/control-store-admission-codecs.js';
 import type { ControlMcpItemCall } from '../storage/control-store-capability.js';
-import { commandInputHash } from '../storage/control-store-input.js';
+import {
+  assertImmutableItemAttribution,
+  ControlItemAppendError,
+  commandInputHash,
+} from '../storage/control-store-input.js';
 import type { ControlPendingTransition } from '../storage/control-store-pending.js';
 import {
   type ControlPendingPlanGroup,
@@ -308,18 +308,10 @@ import {
   type readProductSelector,
   workspaceHistoryWrites,
 } from '../storage/control-store-product-records.js';
-import {
-  type ControlItemAppend,
-  ControlItemAppendError,
-  type ControlPublicationInput,
-  type ControlTerminalTransition,
-  checkControlItemAppend,
-  eventAgreesWithSealedTurnOutcome,
-  eventConflictsWithSealedTurnOutcome,
-  loadControlTerminalOwners,
-  terminalEventMatchesTerminal,
-  terminalSnapshotItemMatches,
-  terminalSnapshotMatchesRecord,
+import type {
+  ControlItemAppend,
+  ControlPublicationInput,
+  ControlTerminalTransition,
 } from '../storage/control-store-products.js';
 import {
   type ControlStorePublicationGuard,
@@ -380,13 +372,16 @@ import { storageRequestId } from '../storage/storage-owner.js';
 import type { UserScope } from '../storage/user-memory-records.js';
 import {
   assertCanonicalDirectory,
-  assertImmutableItemAttribution,
   assertSafeWorkspacePathSegment,
   assertTurnEventPayloadLineage,
   type CaptureCoverageBinding,
   CaptureCoverageBindingSchema,
   completeProductRead,
+  type KnowledgeProposalRecord,
   KnowledgeProposalRecordSchema,
+  type KnowledgeProposalReviewRecord,
+  type KnowledgeSourceKind,
+  type KnowledgeSourceRecord,
   listDirectoryNames,
   listNativeProducts,
   loadWorkspace,
@@ -433,7 +428,16 @@ import {
   writeWorkspaceFileRecords,
 } from '../storage/workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
-import { publishNativeTerminalTurn } from '../storage/workspace-terminal-publication.js';
+import {
+  checkControlItemAppend,
+  eventAgreesWithSealedTurnOutcome,
+  eventConflictsWithSealedTurnOutcome,
+  loadControlTerminalProofOwners,
+  publishNativeTerminalTurn,
+  terminalEventMatchesTerminal,
+  terminalSnapshotItemMatches,
+  terminalSnapshotMatchesRecord,
+} from '../storage/workspace-terminal-publication.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 import {
   findNativeProductOwnerSteps,
@@ -534,14 +538,12 @@ export interface CommandRequestRecordInput {
   expiresAt?: string;
 }
 
-/** Immutable create-only Knowledge Proposal stored before human review. */
-export type KnowledgeProposalRecord = Omit<
-  KnowledgeManagerDraftProposalResponse['proposal'],
-  'status'
->;
-
-/** Append-only human decision row for one Knowledge Proposal. */
-export type KnowledgeProposalReviewRecord = KnowledgeProposalReview;
+export type {
+  KnowledgeProposalRecord,
+  KnowledgeProposalReviewRecord,
+  KnowledgeSourceKind,
+  KnowledgeSourceRecord,
+};
 
 /** Input used to create one deterministic immutable Knowledge Proposal. */
 export interface CreateKnowledgeProposalInput extends KnowledgeManagerDraftProposalRequest {
@@ -581,39 +583,6 @@ export interface RecordKnowledgeProposalReviewDecisionInput
   actor: ActorRef;
   /** Canonical decision timestamp. */
   decidedAt: string;
-}
-
-/** Knowledge source kind tracked by the first source registry slice. */
-export type KnowledgeSourceKind = 'upload' | 'url' | 'document' | 'transcript' | 'code';
-
-/**
- * Stored workspace source identity record.
- */
-export interface KnowledgeSourceRecord {
-  /** Stable source id. */
-  id: string;
-  /** Workspace that owns the source. */
-  workspaceId: string;
-  /** Source material category. */
-  kind: KnowledgeSourceKind;
-  /** Human-readable source title. */
-  title: string;
-  /** External or workspace URI when one exists. */
-  uri: string | null;
-  /** Stable digest for the captured source bytes or text. */
-  contentDigest: string;
-  /** Thread that originated the source capture, when applicable. */
-  originatingThreadId: string | null;
-  /** Turn that originated the source capture, when applicable. */
-  originatingTurnId: string | null;
-  /** File id from the originating turn input, when applicable. */
-  originatingFileId: string | null;
-  /** ISO timestamp when the source was captured. */
-  capturedAt: string;
-  /** ISO timestamp for creation. */
-  createdAt: string;
-  /** ISO timestamp for latest update. */
-  updatedAt: string;
 }
 
 interface TurnStreamState {
@@ -4133,7 +4102,7 @@ export class FsStore {
       input,
       true
     );
-    const { task, observations } = await loadControlTerminalOwners();
+    const { task, observations } = await loadControlTerminalProofOwners();
     const db = openWorkspaceReadDb(this.dataRoot, workspaceId);
     try {
       task.readTaskThreadGoal(db, threadId);
@@ -4159,7 +4128,7 @@ export class FsStore {
    */
   public async proveTaskThreadGoal(workspaceId: string, threadId: string): Promise<void> {
     if (!this.dataRoot) return;
-    const { task } = await loadControlTerminalOwners();
+    const { task } = await loadControlTerminalProofOwners();
     const db = openWorkspaceReadDb(this.dataRoot, workspaceId);
     try {
       task.readTaskThreadGoal(db, threadId);
@@ -6529,7 +6498,7 @@ export class FsStore {
       workspaceTerminalTurnRecord(history.metadata, patch, turn),
       owner
     );
-    const { observations, task } = await loadControlTerminalOwners();
+    const { observations, task } = await loadControlTerminalProofOwners();
     const db = openWorkspaceReadDb(this.dataRoot, workspaceId);
     try {
       // The reap dependency, and the serialized reap row on the observation owner's bound.

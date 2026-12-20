@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Item, ServerTurnEventEnvelope, Thread, Turn } from '@openkit/protocol';
 import type { z } from 'zod';
+import { assertImmutableItemAttribution } from './control-store-input.js';
 import {
   admitServerWorkProductReader,
   type ControlStoreProductReadHandle,
@@ -17,7 +18,6 @@ import { serverWorkUnavailable } from './server-work-command.js';
 import { readServerTurnAdmission } from './server-work-intents.js';
 import { serverWorkProductScope } from './server-work-product-reads.js';
 import {
-  assertImmutableItemAttribution,
   type CaptureCoverageBindingSchema,
   listNativeProducts,
   readNativeProduct,

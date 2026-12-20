@@ -287,7 +287,12 @@
             "hashNanoHostRecoveryObservation",
             "presentControlFacts",
             "workerCollectionLossKind",
-            "workerCollectionOperations"
+            "workerCollectionOperations",
+            "ControlItemAppendError",
+            "assertImmutableItemAttribution",
+            "nativeUserDatabasePath",
+            "preparedControlEntryPayloads",
+            "readPreparedControlEntry"
           ]
         },
         {
@@ -1119,7 +1124,16 @@
         {
           "id": "P49",
           "path": "apps/nanocore/src/storage/workspace-terminal-publication.ts",
-          "exports": ["publishNativeTerminalTurn"]
+          "exports": [
+            "publishNativeTerminalTurn",
+            "checkControlItemAppend",
+            "eventAgreesWithSealedTurnOutcome",
+            "eventConflictsWithSealedTurnOutcome",
+            "terminalEventMatchesTerminal",
+            "terminalSnapshotItemMatches",
+            "terminalSnapshotMatchesRecord",
+            "loadControlTerminalProofOwners"
+          ]
         },
         {
           "id": "P52",
@@ -1154,7 +1168,7 @@
         {
           "id": "P144",
           "path": "apps/nanocore/src/storage/control-store-products.ts",
-          "exports": ["nativeUserDb"]
+          "exports": ["nativeUserDb", "prepareRetainedControlEntries", "remapControlThreadOwners"]
         },
         {
           "id": "P156",

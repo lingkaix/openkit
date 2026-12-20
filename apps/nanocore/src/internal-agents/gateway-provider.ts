@@ -36,12 +36,10 @@ import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { serverWorkUnavailable, withServerWorkProducer } from '../storage/server-work-command.js';
-import {
-  ObservationCollectionStoppedError,
-  readAdmittedObservationCutoff,
-} from '../storage/work-observations.js';
+import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
 import type {
   AgentAssistantMessage,
   AgentMessage,
@@ -146,7 +144,22 @@ export function createInternalAgentGatewayProvider(
     const requireObservationAdmission = async () => {
       const cutoff =
         workspaceDb.scope === 'workspace'
-          ? readAdmittedObservationCutoff(workspaceDb, lineage)
+          ? await (async () => {
+              const reply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+                workspaceDb.dataRoot,
+                workspaceDb.workspaceId,
+                'workspace.observation-cutoff',
+                {
+                  workspaceId: workspaceDb.workspaceId,
+                  threadId: lineage.threadId,
+                  turnId: lineage.turnId,
+                }
+              );
+              if (reply.state !== 'value') {
+                throw new Error(`Unable to read Workspace observation cutoff (${reply.state}).`);
+              }
+              return reply.value ?? undefined;
+            })()
           : await serverCapture!.readCutoff();
       if (!cutoff) return;
       const error = new ObservationCollectionStoppedError('closed', cutoff);

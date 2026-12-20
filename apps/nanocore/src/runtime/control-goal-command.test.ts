@@ -68,6 +68,7 @@ async function fixture() {
       const storage = await import(${JSON.stringify(dbUrl)});
       const migrations = await import(${JSON.stringify(migrationsUrl)});
       const products = await import(${JSON.stringify(productsUrl)});
+      const pending = await import(${JSON.stringify(new URL('../storage/control-store-pending.ts', import.meta.url).href)});
       let db = storage.openWorkspaceDb(workerData.root, workerData.workspaceId);
       migrations.applyScopedMigrations(db);
       const owner = { kind: 'workspace', workspaceId: workerData.workspaceId };
@@ -86,8 +87,12 @@ async function fixture() {
           else if (command === 'reopen') { db.sqlite.close(); db = storage.openWorkspaceDb(workerData.root, workerData.workspaceId); }
           else {
             const admitted = ControlGoalInputSchema.parse(input);
-            const prepared = await goal.prepareControlGoalCommand(db, admitted, workerData.mount);
-            result = db.sqlite.transaction(() => goal.applyControlGoalCommand(db, admitted, CONTROL_RECEIPT_WRITERS, prepared, createWorkLifecycleOwner()))();
+            const prepared = await goal.prepareControlGoalCommand(db, admitted, workerData.mount, undefined, {
+              prepareControlEntries: products.prepareControlEntries,
+              prepareRetainedControlEntries: products.prepareRetainedControlEntries,
+              prepareControlPendingCommands: pending.prepareControlPendingCommands,
+            });
+            result = db.sqlite.transaction(() => goal.applyControlGoalCommand(db, admitted, CONTROL_RECEIPT_WRITERS, prepared, createWorkLifecycleOwner(), { applyControlProducts: products.applyControlProducts }))();
           }
           parentPort.postMessage({ id, result });
         } catch (error) { parentPort.postMessage({ id, error: { code: error.code, message: error.message, status: error.status } }); }

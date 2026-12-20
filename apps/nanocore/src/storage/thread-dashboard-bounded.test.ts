@@ -9,7 +9,10 @@ import { raiseRecordedPendingRequest } from '../runtime/pending-request-flow.js'
 import { listOpenThreadPendingRequests, readPendingRequest } from '../runtime/pending-requests.js';
 import * as runtimeEvidenceOwner from '../runtime/runtime-evidence.js';
 import { importWorkspaceRuntimeEvidence } from '../runtime/runtime-evidence.js';
-import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import {
+  cancelSchedulerAdmissionEntry,
+  createSchedulerAdmissionEntry,
+} from '../scheduler-records.js';
 import {
   createTestAgentSetup,
   recordTestAgentEnvironmentPackage,
@@ -20,7 +23,10 @@ import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
-import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from './db.js';
 
 const roots: string[] = [];
@@ -712,4 +718,69 @@ it('keeps exact approval effects when they fit and refuses oversized detail with
   } finally {
     db.sqlite.close();
   }
+});
+
+it('MT-08b A1: never reports a cancelled Turn with a stale queue position or admission model across Core/Workspace interleaving', async () => {
+  const f = await fixture('Cancelled turn interleaving');
+  const turn = await f.store.createTurn(
+    DEMO_WORKSPACE_ID,
+    f.thread.id,
+    'Queued work to cancel',
+    f.actor,
+    null,
+    { status: 'pending' }
+  );
+  const queueEntryId = crypto.randomUUID();
+  createSchedulerAdmissionEntry(f.coreDb, {
+    queueEntryId,
+    backendId: 'fixture-backend',
+    workspaceId: DEMO_WORKSPACE_ID,
+    threadId: f.thread.id,
+    turnId: turn.id,
+    inputRef: schedulerFixtureInput(DEMO_WORKSPACE_ID, turn.id, 'Queued work to cancel'),
+    triggerActor: f.actor,
+    requestedAgentId: 'agent_demo',
+    modelId: 'recorded-model',
+  });
+
+  const before = await f.read();
+  expect(before.response.status).toBe(200);
+  expect(before.body.now).toMatchObject({ status: 'pending', queuePosition: 1 });
+  expect(before.body.environment.model).toMatchObject({ id: 'recorded-model' });
+
+  const client = getControlStoreWorkerClient();
+  const originalReadCore = client.readCoreSnapshotAtRoot.bind(client);
+  let interleaved = false;
+  vi.spyOn(client, 'readCoreSnapshotAtRoot').mockImplementation((async (
+    dataRoot: string,
+    queryName: Parameters<typeof client.readCoreSnapshotAtRoot>[1],
+    params: Parameters<typeof client.readCoreSnapshotAtRoot>[2],
+    timeoutMs?: number
+  ) => {
+    const reply = await originalReadCore(dataRoot, queryName, params, timeoutMs);
+    if (!interleaved && queryName === 'core.thread-dashboard-facts') {
+      interleaved = true;
+      const cancelled = cancelSchedulerAdmissionEntry(f.coreDb, {
+        queueEntryId,
+        workspaceId: DEMO_WORKSPACE_ID,
+      });
+      expect(cancelled?.status).toBe('cancelled');
+      await f.store.completeTurn(turn.id, {
+        status: 'cancelled',
+        completedAt: new Date().toISOString(),
+      });
+    }
+    return reply;
+  }) as typeof client.readCoreSnapshotAtRoot);
+
+  const during = await f.read();
+  expect(interleaved).toBe(true);
+  expect(during.response.status).toBe(200);
+  expect(during.body.now).toMatchObject({ status: 'cancelled', queuePosition: null });
+  expect(during.body.environment.model).toBeNull();
+
+  const after = await f.read();
+  expect(after.response.status).toBe(200);
+  expect(after.body.now).toMatchObject({ status: 'cancelled', queuePosition: null });
+  expect(after.body.environment.model).toBeNull();
 });

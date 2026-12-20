@@ -1,7 +1,20 @@
 import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
 import { types } from 'node:util';
-import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
+import { isMainThread } from 'node:worker_threads';
+import {
+  AutomationIdSchema,
+  canonicalJsonText,
+  compareCodeUnits,
+  type Item,
+  ItemIdSchema,
+  UserIdSchema,
+  WorkOwnerSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
+import { ControlProductPreconditionError } from './control-product-writer.js';
+import type { UserDb } from './db.js';
+import { userDbPath } from './fs-layout.js';
 
 export { McpToolDefinitionSchema as WorkerCapabilityMcpToolSchema } from '@openkit/config-schema/mcp-credentials';
 
@@ -188,4 +201,86 @@ export function dealiasPlainTurnInput<T>(value: T): T {
     return out;
   };
   return visit(value, 0, new Set()) as T;
+}
+
+/** Carries an existing Store validation refusal, never a native SQL or filesystem diagnostic. */
+export class ControlItemAppendError extends Error {}
+
+/** Fixed retained actor accountability fields, stripping unknown descriptive additions. */
+const RetainedActorIdentitySchema = z.union([
+  z.object({ kind: z.literal('user'), id: UserIdSchema }),
+  z.object({
+    kind: z.enum(['agent', 'integration', 'system']),
+    id: z.string().min(1),
+    responsibleUserId: UserIdSchema.nullable(),
+  }),
+  z.object({
+    kind: z.literal('automation'),
+    id: AutomationIdSchema,
+    responsibleUserId: UserIdSchema.nullable(),
+  }),
+]);
+
+/**
+ * Rejects a valid revision that rewrites immutable human attribution.
+ *
+ * @param previousRecord Previous canonical Item revision.
+ * @param nextRecord Proposed later revision for the same Item.
+ * @throws Error when owner, actor, responsible user, or command causation changes.
+ */
+export function assertImmutableItemAttribution(previousRecord: Item, nextRecord: Item): void {
+  const previous = previousRecord;
+  const next = nextRecord;
+  ItemIdSchema.parse(previous.id);
+  ItemIdSchema.parse(next.id);
+  const previousOwner = WorkOwnerSchema.parse(previous.owner);
+  const nextOwner = WorkOwnerSchema.parse(next.owner);
+  const actorChanged =
+    ((previous.type === 'user-message' && next.type === 'user-message') ||
+      (previous.type === 'approval-decision' && next.type === 'approval-decision') ||
+      (previous.type === 'user-input-response' && next.type === 'user-input-response')) &&
+    JSON.stringify(RetainedActorIdentitySchema.parse(previous.actor)) !==
+      JSON.stringify(RetainedActorIdentitySchema.parse(next.actor));
+  const responsibleUserChanged =
+    previous.type === 'user-input-request' &&
+    next.type === 'user-input-request' &&
+    previous.responsibleUserId !== next.responsibleUserId;
+  const causationChanged =
+    ((previous.type === 'approval-decision' && next.type === 'approval-decision') ||
+      (previous.type === 'user-input-response' && next.type === 'user-input-response')) &&
+    previous.causationId !== next.causationId;
+
+  const ownerChanged =
+    previousOwner.kind !== nextOwner.kind ||
+    (previousOwner.kind === 'workspace' &&
+      nextOwner.kind === 'workspace' &&
+      previousOwner.workspaceId !== nextOwner.workspaceId);
+  if (
+    ownerChanged ||
+    actorChanged ||
+    responsibleUserChanged ||
+    causationChanged ||
+    previous.ingress !== next.ingress
+  ) {
+    throw new Error(`Item attribution cannot change: ${next.id}.`);
+  }
+}
+
+/** Checks the existing User physical binding without introducing a retained product owner. */
+export function nativeUserDatabasePath(db: UserDb): string {
+  if (db.scope !== 'user' || !UserIdSchema.safeParse(db.userId).success)
+    throw new ControlProductPreconditionError();
+  const path = userDbPath(db.dataRoot, db.userId);
+  if (resolve(db.sqlite.name) !== path) throw new ControlProductPreconditionError();
+  return path;
+}
+
+// Prepared values are native-local capabilities, not trusted descriptors supplied over transport.
+export const preparedControlEntryPayloads = new WeakMap<object, unknown>();
+
+/** Reads only an actual native-prepared payload so dependent SQL owners can validate its exact tuple before writing. */
+export function readPreparedControlEntry(entry: object): unknown {
+  if (isMainThread || !preparedControlEntryPayloads.has(entry))
+    throw new ControlProductPreconditionError();
+  return preparedControlEntryPayloads.get(entry);
 }

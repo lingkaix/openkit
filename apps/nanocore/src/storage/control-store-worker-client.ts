@@ -204,6 +204,7 @@ import {
   commandInputHash,
   frameControlScalarText,
   hashNanoHostRecoveryObservation,
+  nativeUserDatabasePath,
 } from './control-store-input.js';
 import type { ControlPendingTransition } from './control-store-pending.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
@@ -211,16 +212,17 @@ import type {
   ControlProductEntry,
   ControlProductTransition,
 } from './control-store-product-records.js';
+import type {
+  ControlItemAppend,
+  ControlPublicationInput,
+  ControlTerminalResult,
+  ControlTerminalTransition,
+} from './control-store-products.js';
 import {
   type ControlEventAppend,
   type ControlEventAppendResult,
   ControlEventAppendSchema,
-  type ControlItemAppend,
-  type ControlPublicationInput,
-  type ControlTerminalResult,
-  type ControlTerminalTransition,
-  nativeUserDatabasePath,
-} from './control-store-products.js';
+} from './control-store-publication-codecs.js';
 import type {
   ControlRecoveryCaptureInput,
   ControlRecoveryCapturePinInput,

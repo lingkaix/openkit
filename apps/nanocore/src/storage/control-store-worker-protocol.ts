@@ -127,12 +127,10 @@ import type {
   ControlProductOwner,
   ControlProductTransition,
 } from './control-store-product-records.js';
-import type {
-  ControlEventAppend,
-  ControlEventAppendResult,
-  ControlTerminalResult,
-} from './control-store-products.js';
+import type { ControlTerminalResult } from './control-store-products.js';
 import {
+  type ControlEventAppend,
+  type ControlEventAppendResult,
   type ControlItemAppend,
   type ControlPendingTransition,
   type ControlPublicationInput,

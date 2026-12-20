@@ -1,9 +1,14 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
-import { KnowledgeProposalPageIdSchema, KnowledgeSourceSchema } from '@openkit/protocol/retained';
+import {
+  KnowledgeProposalPageIdSchema,
+  type KnowledgeProposalReview,
+  KnowledgeSourceSchema,
+} from '@openkit/protocol/retained';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
+import { assertImmutableItemAttribution } from './control-store-input.js';
 import { readActiveThreadTurnSnapshot } from './control-store-product-records.js';
 import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import { reserveMainScopeReadAcquisition } from './main-read-handles.js';
@@ -99,7 +104,10 @@ import {
 import { lstat as lstatAsync, readFile as readFileAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AgentEnvironmentPackageSnapshotRecord as AppApiAgentEnvironmentPackageSnapshotRecord } from '@openkit/app-api-schemas';
+import type {
+  AgentEnvironmentPackageSnapshotRecord as AppApiAgentEnvironmentPackageSnapshotRecord,
+  KnowledgeManagerDraftProposalResponse,
+} from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
   RetainedAgentEnvironmentPackageSchema,
@@ -154,11 +162,6 @@ import {
   validateOpenKitKnowledgeProfile,
 } from '../knowledge/okf.js';
 import { decodeSourcePointer, readSourcePointers } from '../knowledge/source-pointers.js';
-import type {
-  KnowledgeProposalRecord,
-  KnowledgeProposalReviewRecord,
-  KnowledgeSourceRecord,
-} from '../lib/store.js';
 import {
   publishWorkspaceArtifactVersion,
   readArtifactVersionRecord,
@@ -312,44 +315,46 @@ export function listUnresolvedUserInputRequestItemIds(itemRevisions: readonly It
     .sort();
 }
 
-/**
- * Rejects a valid revision that rewrites immutable human attribution.
- *
- * @param previousRecord Previous canonical Item revision.
- * @param nextRecord Proposed later revision for the same Item.
- * @throws Error when owner, actor, responsible user, or command causation changes.
- */
-export function assertImmutableItemAttribution(previousRecord: Item, nextRecord: Item): void {
-  const previous = ItemReaderSchema.parse(previousRecord);
-  const next = ItemReaderSchema.parse(nextRecord);
-  const actorChanged =
-    ((previous.type === 'user-message' && next.type === 'user-message') ||
-      (previous.type === 'approval-decision' && next.type === 'approval-decision') ||
-      (previous.type === 'user-input-response' && next.type === 'user-input-response')) &&
-    JSON.stringify(previous.actor) !== JSON.stringify(next.actor);
-  const responsibleUserChanged =
-    previous.type === 'user-input-request' &&
-    next.type === 'user-input-request' &&
-    previous.responsibleUserId !== next.responsibleUserId;
-  const causationChanged =
-    ((previous.type === 'approval-decision' && next.type === 'approval-decision') ||
-      (previous.type === 'user-input-response' && next.type === 'user-input-response')) &&
-    previous.causationId !== next.causationId;
+/** Immutable create-only Knowledge Proposal stored before human review. */
+export type KnowledgeProposalRecord = Omit<
+  KnowledgeManagerDraftProposalResponse['proposal'],
+  'status'
+>;
 
-  const ownerChanged =
-    previous.owner.kind !== next.owner.kind ||
-    (previous.owner.kind === 'workspace' &&
-      next.owner.kind === 'workspace' &&
-      previous.owner.workspaceId !== next.owner.workspaceId);
-  if (
-    ownerChanged ||
-    actorChanged ||
-    responsibleUserChanged ||
-    causationChanged ||
-    previous.ingress !== next.ingress
-  ) {
-    throw new Error(`Item attribution cannot change: ${next.id}.`);
-  }
+/** Append-only human decision row for one Knowledge Proposal. */
+export type KnowledgeProposalReviewRecord = KnowledgeProposalReview;
+
+/** Knowledge source kind tracked by the first source registry slice. */
+export type KnowledgeSourceKind = 'upload' | 'url' | 'document' | 'transcript' | 'code';
+
+/**
+ * Stored workspace source identity record.
+ */
+export interface KnowledgeSourceRecord {
+  /** Stable source id. */
+  id: string;
+  /** Workspace that owns the source. */
+  workspaceId: string;
+  /** Source material category. */
+  kind: KnowledgeSourceKind;
+  /** Human-readable source title. */
+  title: string;
+  /** External or workspace URI when one exists. */
+  uri: string | null;
+  /** Stable digest for the captured source bytes or text. */
+  contentDigest: string;
+  /** Thread that originated the source capture, when applicable. */
+  originatingThreadId: string | null;
+  /** Turn that originated the source capture, when applicable. */
+  originatingTurnId: string | null;
+  /** File id from the originating turn input, when applicable. */
+  originatingFileId: string | null;
+  /** ISO timestamp when the source was captured. */
+  capturedAt: string;
+  /** ISO timestamp for creation. */
+  createdAt: string;
+  /** ISO timestamp for latest update. */
+  updatedAt: string;
 }
 
 /**

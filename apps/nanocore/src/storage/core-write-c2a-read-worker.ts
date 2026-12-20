@@ -46,7 +46,12 @@ import {
   readWorkspaceCollection,
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
-import { getCommandRequestRecordFromDb } from './command-request-records.js';
+import {
+  type CommandRequestRecord,
+  getCommandRequestRecordFromDb,
+  readNavigationPendingReceiptSizes,
+  readPendingCommandRequestRecords,
+} from './command-request-records.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
 import {
@@ -122,7 +127,10 @@ import {
 } from './thread-read-membership-native.js';
 import { readOriginalTurnRun } from './turn-launch-records.js';
 import { userProductQueries } from './user-memory-records.js';
-import { readControlWorkObservationTurnBinding } from './work-observations.js';
+import {
+  readAdmittedObservationCutoff,
+  readControlWorkObservationTurnBinding,
+} from './work-observations.js';
 import {
   AgentEnvironmentSnapshotReadError,
   readWorkspaceProductProjectionInWorker,
@@ -285,6 +293,55 @@ export type OwnerReadQueries = {
   readonly 'workspace.product-projection': {
     readonly params: WorkspaceProductProjectionInput;
     readonly result: WorkspaceProductProjectionResult;
+  };
+  readonly 'core.thread-dashboard-facts': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string | null;
+      readonly userIds: readonly string[];
+    };
+    readonly result: {
+      readonly admission: {
+        readonly status: string;
+        readonly modelId: string | null;
+        readonly enqueuedAt: string;
+        readonly queueEntryId: string;
+      } | null;
+      readonly queuePosition: number | null;
+      readonly userDisplayNames: Readonly<Record<string, string>>;
+    };
+  };
+  readonly 'workspace.pending-proof-receipts': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly threadIds: readonly string[];
+      readonly pendingLimit: number;
+      readonly remainingItems: number;
+      readonly remainingBytes: number;
+    };
+    readonly result: {
+      readonly receiptsByRequestId: Readonly<
+        Record<
+          string,
+          {
+            readonly receipts: readonly CommandRequestRecord[];
+            readonly itemCount: number;
+            readonly byteLength: number;
+            readonly boundExceeded?: true | undefined;
+          }
+        >
+      >;
+    };
+  };
+  readonly 'workspace.observation-cutoff': {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly launchId?: string | null;
+    };
+    readonly result: ReturnType<typeof readAdmittedObservationCutoff> | null;
   };
 };
 
@@ -955,6 +1012,183 @@ function executeSnapshot(
           value: readWorkspaceProductProjectionInWorker(root, sqlite, params, reviewArtifactIds),
         };
       }
+    );
+  }
+  if (request.queryName === 'core.thread-dashboard-facts') {
+    const params = request.params as CoreWriteReadQueryMap['core.thread-dashboard-facts']['params'];
+    const root = opening.dataRoot;
+    if (!root || opening.path !== coreDbPath(root)) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid Core thread dashboard binding.',
+      };
+    }
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const db = drizzle(sqlite);
+        const admissionRow =
+          params.turnId !== null
+            ? (db.get<{
+                status: string;
+                modelId: string | null;
+                enqueuedAt: string;
+                queueEntryId: string;
+              }>(sql`
+                SELECT status,
+                       model_id AS modelId,
+                       enqueued_at AS enqueuedAt,
+                       queue_entry_id AS queueEntryId
+                FROM scheduler_admission_entries
+                WHERE workspace_id = ${params.workspaceId}
+                  AND thread_id = ${params.threadId}
+                  AND turn_id = ${params.turnId}
+                  AND status IN ('queued', 'admitted')
+                LIMIT 1
+              `) ?? null)
+            : null;
+        const queuePosition =
+          admissionRow?.status === 'queued'
+            ? (db.get<{ position: number }>(sql`
+                SELECT count(*) + 1 AS position
+                FROM scheduler_admission_entries
+                WHERE status = 'queued'
+                  AND (enqueued_at < ${admissionRow.enqueuedAt}
+                    OR (enqueued_at = ${admissionRow.enqueuedAt}
+                      AND queue_entry_id < ${admissionRow.queueEntryId}))
+              `)?.position ?? null)
+            : null;
+        const userDisplayNames: Record<string, string> = {};
+        const uniqueUserIds = [...new Set(params.userIds)].slice(0, 16);
+        for (const userId of uniqueUserIds) {
+          const row = db.get<{ name: string | null }>(sql`
+            SELECT display_name AS name FROM users WHERE id = ${userId} LIMIT 1
+          `);
+          if (row?.name) userDisplayNames[userId] = row.name;
+        }
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: {
+            admission: admissionRow,
+            queuePosition,
+            userDisplayNames,
+          },
+        };
+      }
+    );
+  }
+  if (request.queryName === 'workspace.pending-proof-receipts') {
+    const params =
+      request.params as CoreWriteReadQueryMap['workspace.pending-proof-receipts']['params'];
+    const root = opening.dataRoot;
+    if (!root || opening.path !== workspaceDbPath(root, params.workspaceId)) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid pending proof receipt Workspace binding.',
+      };
+    }
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => {
+        const db = drizzle(sqlite);
+        const receiptsByRequestId: Record<
+          string,
+          {
+            readonly receipts: readonly CommandRequestRecord[];
+            readonly itemCount: number;
+            readonly byteLength: number;
+            readonly boundExceeded?: true | undefined;
+          }
+        > = {};
+        const limit = Math.max(1, Math.min(params.pendingLimit, 65));
+        const seen = new Set<string>();
+        let totalItems = 0;
+        let totalBytes = 0;
+        for (const threadId of [...new Set(params.threadIds)].slice(0, 65)) {
+          const rows = db.all<{ requestId: string }>(sql`
+            SELECT request_id AS requestId
+            FROM pending_requests
+            WHERE workspace_id = ${params.workspaceId}
+              AND thread_id = ${threadId}
+              AND state = 'pending'
+            ORDER BY request_id ASC
+            LIMIT ${limit}
+          `);
+          for (const { requestId } of rows) {
+            if (seen.has(requestId)) continue;
+            seen.add(requestId);
+            const sizes = readNavigationPendingReceiptSizes(
+              sqlite,
+              requestId,
+              params.remainingItems
+            );
+            const byteLength = sizes.reduce((sum, row) => {
+              if (!Number.isSafeInteger(row.bytes) || row.bytes < 0)
+                throw new Error('Invalid canonical Pending receipt size.');
+              return sum + row.bytes;
+            }, 0);
+            if (
+              sizes.length > params.remainingItems ||
+              byteLength > params.remainingBytes ||
+              totalItems + sizes.length > params.remainingItems ||
+              totalBytes + byteLength > params.remainingBytes
+            ) {
+              receiptsByRequestId[requestId] = {
+                receipts: [],
+                itemCount: sizes.length,
+                byteLength,
+                boundExceeded: true,
+              };
+              continue;
+            }
+            totalItems += sizes.length;
+            totalBytes += byteLength;
+            receiptsByRequestId[requestId] = {
+              receipts: readPendingCommandRequestRecords(sqlite, requestId),
+              itemCount: sizes.length,
+              byteLength,
+            };
+          }
+        }
+        return {
+          state: 'value' as const,
+          openingGeneration: opening.openingGeneration,
+          readerGeneration,
+          value: { receiptsByRequestId },
+        };
+      }
+    );
+  }
+  if (request.queryName === 'workspace.observation-cutoff') {
+    const params =
+      request.params as CoreWriteReadQueryMap['workspace.observation-cutoff']['params'];
+    const root = opening.dataRoot;
+    if (!root || opening.path !== workspaceDbPath(root, params.workspaceId)) {
+      return {
+        state: 'failed-verification' as const,
+        reason: 'Invalid observation cutoff Workspace binding.',
+      };
+    }
+    return runInVerifiedShortSnapshot(
+      opening,
+      request.expectedOpeningGeneration,
+      request.deadline,
+      (sqlite) => ({
+        state: 'value' as const,
+        openingGeneration: opening.openingGeneration,
+        readerGeneration,
+        value:
+          readAdmittedObservationCutoff(
+            bindWorkspaceSqlite(sqlite, root, params.workspaceId),
+            params
+          ) ?? null,
+      })
     );
   }
   if (request.queryName === 'workspace.control-package') {

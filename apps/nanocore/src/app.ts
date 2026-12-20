@@ -105,7 +105,11 @@ import {
   fetchWorkerWorkspaceMembershipSnapshots,
   withWorkerWorkspaceMembership,
 } from './auth/workspace-membership-worker-read.js';
-import { createBootReadinessSnapshot, scopeAdmissionFailures } from './bootstrap/readiness.js';
+import {
+  assertScopeAdmitted,
+  createBootReadinessSnapshot,
+  scopeAdmissionFailures,
+} from './bootstrap/readiness.js';
 import { restoreWorkspaceRetirementAdmission } from './bootstrap/workspace-recovery.js';
 import { composeWorkspaceMcpCatalog } from './catalog/resource-catalog.js';
 import {
@@ -332,10 +336,7 @@ import {
 } from './storage/server-work-command.js';
 import { publishContainmentEvidenceHandoff } from './storage/server-work-evidence.js';
 import type { StorageResult, StorageUnavailable } from './storage/storage-owner.js';
-import {
-  readAdmittedObservationCutoff,
-  readWorkspaceObservationCutoff,
-} from './storage/work-observations.js';
+import { readAdmittedObservationCutoff } from './storage/work-observations.js';
 import { createWorkspaceSnapshotOperationImplementations } from './storage/workspace-backup.js';
 import { readFinishedDeletedWorkspaceRecovery } from './storage/workspace-recovery-journal.js';
 import { registerWorkspaceTransferRoutes } from './storage/workspace-transfer-routes.js';
@@ -737,6 +738,18 @@ export function createDefaultWorkerControlGateway(
             payload.record.event.type !== 'observation.recorded')
         )
           throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        let observationCutoffReached = Boolean(omitObservation);
+        if (payload.operation === 'event_append' && !observationCutoffReached) {
+          assertScopeAdmitted(coreDb.dataRoot, 'workspace', coordinates.lineage.workspaceId);
+          const cutoffReply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+            coreDb.dataRoot,
+            coordinates.lineage.workspaceId,
+            'workspace.observation-cutoff',
+            coordinates.lineage
+          );
+          if (cutoffReply.state !== 'value') return requireWorkerControlStorage();
+          observationCutoffReached = cutoffReply.value !== null;
+        }
         const accepted = await owner.workerControlRecord({
           ...coordinates,
           payload: {
@@ -744,9 +757,7 @@ export function createDefaultWorkerControlGateway(
             operation: payload.operation,
             sequence: payload.sequence,
             fingerprint,
-            ...(payload.operation === 'event_append' &&
-            (omitObservation ||
-              readWorkspaceObservationCutoff(coreDb.dataRoot, coordinates.lineage))
+            ...(payload.operation === 'event_append' && observationCutoffReached
               ? { requireContinuous: true }
               : {}),
           },

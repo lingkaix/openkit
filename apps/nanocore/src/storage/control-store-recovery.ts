@@ -58,9 +58,9 @@ import {
 } from './command-request-records.js';
 import { ControlProductPreconditionError } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
-import {
+import type {
   applyControlPendingTransition,
-  type ControlPendingTransition,
+  ControlPendingTransition,
   prepareControlPendingCommands,
 } from './control-store-pending.js';
 import {
@@ -68,11 +68,11 @@ import {
   openControlStoreProductReadHandle,
   readProduct,
 } from './control-store-product-records.js';
-import {
+import type {
   applyControlTerminal,
-  type ControlContentPreparation,
-  type ControlTerminalTransition,
-  type PreparedControlTerminal,
+  ControlContentPreparation,
+  ControlTerminalTransition,
+  PreparedControlTerminal,
   prepareControlTerminal,
   remapControlThreadOwners,
 } from './control-store-products.js';
@@ -438,7 +438,8 @@ export async function prepareControlRecoveryCleanup(
 /** Applies existing recovery owners together; only the native covering commit acknowledges them. */
 export function applyControlRecoveryCleanup(
   db: WorkspaceDb,
-  input: ControlRecoveryCleanupInput
+  input: ControlRecoveryCleanupInput,
+  remapThreadOwners: typeof remapControlThreadOwners
 ): void {
   if (db.scope !== 'workspace' || db.workspaceId !== input.workspaceId || !db.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
@@ -447,7 +448,7 @@ export function applyControlRecoveryCleanup(
     const pairs = new Map(
       input.preparation.memberMappings.map((pair) => [pair.sourceAccountId, pair.targetAccountId])
     );
-    remapControlThreadOwners(db, pairs);
+    remapThreadOwners(db, pairs);
   }
   pauseRestoredSchedules(db);
   makeVaultHistoryInert(db.sqlite);
@@ -698,12 +699,25 @@ export type PreparedControlRecoveryHistory =
       readonly prepared: PreparedControlPendingCommand;
     };
 
+/** Worker-injected history preparation hooks; keeps Main free of worker-only History writers. */
+export interface ControlRecoveryHistoryPreparation {
+  readonly prepareControlTerminal: typeof prepareControlTerminal;
+  readonly prepareControlPendingCommands: typeof prepareControlPendingCommands;
+}
+
+/** Worker-injected history apply hooks; keeps Main free of worker-only History writers. */
+export interface ControlRecoveryHistoryApplier {
+  readonly applyControlTerminal: typeof applyControlTerminal;
+  readonly applyControlPendingTransition: typeof applyControlPendingTransition;
+}
+
 /** Prepares one captured history transition without calling a worker client or holding SQL across byte awaits. */
 export async function prepareControlRecoveryHistory(
   db: WorkspaceDb,
   workspaceId: string,
   root: string,
-  directories: ControlContentPreparation
+  directories: ControlContentPreparation,
+  writers: ControlRecoveryHistoryPreparation
 ): Promise<PreparedControlRecoveryHistory> {
   if (db.workspaceId !== workspaceId || db.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
@@ -782,7 +796,7 @@ export async function prepareControlRecoveryHistory(
     return {
       kind: 'terminal',
       input,
-      prepared: await prepareControlTerminal(db, input, mount, directories),
+      prepared: await writers.prepareControlTerminal(db, input, mount, directories),
     };
   }
   const selected = db.sqlite
@@ -822,7 +836,7 @@ export async function prepareControlRecoveryHistory(
     return {
       kind: 'pending',
       input,
-      prepared: await prepareControlPendingCommands(
+      prepared: await writers.prepareControlPendingCommands(
         db,
         [command],
         mount,
@@ -933,7 +947,7 @@ export async function prepareControlRecoveryHistory(
   return {
     kind: 'terminal',
     input,
-    prepared: await prepareControlTerminal(db, input, mount, directories),
+    prepared: await writers.prepareControlTerminal(db, input, mount, directories),
   };
 }
 
@@ -943,6 +957,7 @@ export function applyControlRecoveryHistory(
   prepared: PreparedControlRecoveryHistory,
   receiptWriters: import('./control-product-writer.js').ControlReceiptWriters,
   applyAdmission: import('./control-product-writer.js').ControlAdmissionApplier,
+  writers: ControlRecoveryHistoryApplier,
   workOwner?: Parameters<typeof applyControlTerminal>[5]
 ): boolean {
   if (!db.sqlite.inTransaction) throw new ControlProductPreconditionError();
@@ -952,7 +967,14 @@ export function applyControlRecoveryHistory(
     return true;
   }
   if (prepared.kind === 'terminal') {
-    applyControlTerminal(db, prepared.input, prepared.prepared, receiptWriters, false, workOwner);
+    writers.applyControlTerminal(
+      db,
+      prepared.input,
+      prepared.prepared,
+      receiptWriters,
+      false,
+      workOwner
+    );
     const request = prepared.input.pending?.[0];
     if (request?.action === 'closeout') {
       const after = readPendingRequest(db.sqlite, request.expected![0]!.requestId);
@@ -960,7 +982,7 @@ export function applyControlRecoveryHistory(
         throw new ControlProductPreconditionError();
     }
   } else {
-    const result = applyControlPendingTransition(
+    const result = writers.applyControlPendingTransition(
       db,
       prepared.input,
       prepared.prepared,

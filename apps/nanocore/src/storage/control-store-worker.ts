@@ -264,7 +264,11 @@ import {
   prepareControlCapabilityCommand,
 } from './control-store-capability.js';
 import { closeColdVaultUser } from './control-store-cold-vault-close.js';
-import { commandInputHash, readControlScalarText } from './control-store-input.js';
+import {
+  ControlItemAppendError,
+  commandInputHash,
+  readControlScalarText,
+} from './control-store-input.js';
 import {
   applyControlPendingTransition,
   prepareControlPendingArchive,
@@ -289,7 +293,6 @@ import {
   applyControlPublication,
   applyControlTerminal,
   type ControlContentPreparation,
-  ControlItemAppendError,
   type ControlPublicationInput,
   type ControlTerminalTransition,
   nativeUserDb,
@@ -301,6 +304,8 @@ import {
   prepareControlItemAppend,
   prepareControlPublication,
   prepareControlTerminal,
+  prepareRetainedControlEntries,
+  remapControlThreadOwners,
 } from './control-store-products.js';
 import {
   applyControlRecoveryCapture,
@@ -4754,7 +4759,8 @@ const transactionHandlers: {
       request.input,
       CONTROL_RECEIPT_WRITERS,
       request.preparedGoal,
-      workLifecycleOwner
+      workLifecycleOwner,
+      { applyControlProducts }
     );
     return {
       version: CONTROL_WORKER_VERSION,
@@ -4790,7 +4796,8 @@ const transactionHandlers: {
       owner.scopeDb,
       request.input,
       CONTROL_RECEIPT_WRITERS,
-      request.preparedReview
+      request.preparedReview,
+      { applyControlProducts }
     );
     return {
       version: CONTROL_WORKER_VERSION,
@@ -5846,6 +5853,7 @@ const transactionHandlers: {
       request.preparedRecoveryHistory,
       CONTROL_RECEIPT_WRITERS,
       applyControlAdmission,
+      { applyControlTerminal, applyControlPendingTransition },
       workLifecycleOwner
     );
     return {
@@ -5886,7 +5894,7 @@ const transactionHandlers: {
   'recovery-capture-pin': applyRecoveryCaptureState,
   'recovery-cleanup'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-    applyControlRecoveryCleanup(owner.scopeDb, request.input);
+    applyControlRecoveryCleanup(owner.scopeDb, request.input, remapControlThreadOwners);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -9263,7 +9271,8 @@ function receive(value: unknown, privateResultPort = false): void {
                 owner.scopeDb,
                 value.workspaceId,
                 dirname(dirname(owner.path)),
-                newDirectories
+                newDirectories,
+                { prepareControlTerminal, prepareControlPendingCommands }
               );
             }
             if (value.operation === 'recovery-cleanup') {
@@ -9428,7 +9437,8 @@ function receive(value: unknown, privateResultPort = false): void {
                 value.input,
                 owner.contentMount,
                 newDirectories,
-                stagedRequestId
+                stagedRequestId,
+                { prepareControlEntries }
               );
             }
             if (value.operation === 'goal') {
@@ -9437,7 +9447,12 @@ function receive(value: unknown, privateResultPort = false): void {
                 owner.scopeDb,
                 value.input,
                 owner.contentMount,
-                newDirectories
+                newDirectories,
+                {
+                  prepareControlEntries,
+                  prepareRetainedControlEntries,
+                  prepareControlPendingCommands,
+                }
               );
             }
             if (

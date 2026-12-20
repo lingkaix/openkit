@@ -44,6 +44,7 @@ import {
   bootWorkspaceWrite,
   withinBootWorkspaceBoundary,
 } from './bootstrap/boot-workspace-walk.js';
+import { assertScopeAdmitted } from './bootstrap/readiness.js';
 import { listWorkspaceTurnCapabilityCalls } from './capability/usage-ledger.js';
 import {
   type RuntimeConfigManager,
@@ -220,11 +221,7 @@ import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { requireNanoHostSnapshot } from './storage/nanohost-observation.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
-
-import {
-  ObservationCollectionStoppedError,
-  readWorkspaceObservationCutoff,
-} from './storage/work-observations.js';
+import { ObservationCollectionStoppedError } from './storage/work-observations.js';
 import { verifyTurnFileInputs } from './storage/workspace-file-records.js';
 
 /** Shared absolute deadline for an ordinary Assistant run, including summaries and its answer. */
@@ -2907,13 +2904,27 @@ export async function recoverWorkspaceAssistantTurns(
           ) {
             continue;
           }
-          const cutoff =
-            dataRoot &&
-            readWorkspaceObservationCutoff(dataRoot, {
-              workspaceId,
-              threadId: thread.id,
-              turnId: activeTurn.id,
-            });
+          const cutoff = dataRoot
+            ? await (async () => {
+                assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+                const cutoffReply = await getControlStoreWorkerClient().readWorkspaceSnapshotAtRoot(
+                  dataRoot,
+                  workspaceId,
+                  'workspace.observation-cutoff',
+                  {
+                    workspaceId,
+                    threadId: thread.id,
+                    turnId: activeTurn.id,
+                  }
+                );
+                if (cutoffReply.state !== 'value') {
+                  throw new Error(
+                    `Unable to read Workspace observation cutoff (${cutoffReply.state}).`
+                  );
+                }
+                return cutoffReply.value ?? undefined;
+              })()
+            : undefined;
           orphans.push({
             threadId: thread.id,
             turnId: activeTurn.id,

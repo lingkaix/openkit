@@ -178,7 +178,6 @@ import {
 } from './control-product-writer.js';
 import { commandInputHash, readWorkerCollectionLoss } from './control-store-input.js';
 import { readProduct } from './control-store-product-records.js';
-import { terminalEventMatchesTerminal } from './control-store-products.js';
 import {
   type ControlCoreIdleDeleteResult,
   type ControlCoreImageResult,
@@ -273,6 +272,7 @@ import {
   requireCompleteBackendWorkspaceHandleHandoff,
 } from './workspace-handoff-read.js';
 import { findWorkspaceQueueInputRef } from './workspace-queue-inputs.js';
+import { terminalEventMatchesTerminal } from './workspace-terminal-publication.js';
 
 function requireNanoHostEvidence<T>(result: StorageResult<'nanohost', T> | undefined): T {
   if (result?.state !== 'ready')

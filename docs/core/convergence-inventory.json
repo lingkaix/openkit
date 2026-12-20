@@ -1608,8 +1608,8 @@
           "kind": "typescript-schema",
           "symbol": "lossSchema",
           "path": "apps/nanocore/src/storage/control-store-input.ts",
-          "lineStart": 91,
-          "lineEnd": 91
+          "lineStart": 104,
+          "lineEnd": 104
         }
       ],
       "tests": [

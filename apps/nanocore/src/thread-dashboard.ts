@@ -20,26 +20,115 @@ import {
 import type { PendingRequestRecord } from './runtime/pending-requests.js';
 import { readPendingRequest } from './runtime/pending-requests.js';
 import { readLatestThreadRuntimeObservation } from './runtime/runtime-evidence.js';
-import { findSchedulerAdmissionForTurn } from './scheduler-records.js';
 import type { MemoryUser } from './storage/user-memory-records.js';
 import { readPublishedTurnRun } from './storage/work-turn-admission-read.js';
 import { hasWorkspaceReviewArtifact } from './storage/workspace-review-records.js';
 import { projectTimelineItem } from './thread-timeline.js';
 import { projectProductTurn } from './turn-error-presentation.js';
 
+interface ThreadDashboardCoreFacts {
+  readonly turnId: string | null;
+  readonly turnStatus: string | null;
+  readonly admission: {
+    readonly status: string;
+    readonly modelId: string | null;
+    readonly enqueuedAt: string;
+    readonly queueEntryId: string;
+  } | null;
+  readonly queuePosition: number | null;
+  readonly userDisplayNames: Readonly<Record<string, string>>;
+}
+
+function peekDashboardCoreLookup(input: Parameters<typeof readThreadDashboard>[0]): {
+  readonly turnId: string | null;
+  readonly turnStatus: string | null;
+  readonly userIds: readonly string[];
+} {
+  return input.store.readThreadTimelineSnapshot(input.workspaceId, input.threadId, (snapshot) => {
+    const activeTurn = snapshot.activeTurn();
+    const current =
+      activeTurn ??
+      snapshot.turns({
+        upper: snapshot.upperOrder,
+        direction: 'before',
+        limit: 1,
+      })[0];
+    const record = current?.record;
+    if (!record) return { turnId: null, turnStatus: null, userIds: [] };
+    const turnId = typeof record.id === 'string' ? record.id : null;
+    const turnStatus = typeof record.status === 'string' ? record.status : null;
+    const triggerActor = record.triggerActor as { kind?: unknown; id?: unknown } | undefined;
+    const userIds =
+      triggerActor?.kind === 'user' && typeof triggerActor.id === 'string' ? [triggerActor.id] : [];
+    return { turnId, turnStatus, userIds };
+  });
+}
+
+type ReadThreadDashboardCoreFacts = (
+  dataRoot: string,
+  workspaceId: string,
+  threadId: string,
+  turnId: string | null,
+  turnStatus: string | null,
+  userIds: readonly string[]
+) => Promise<ThreadDashboardCoreFacts>;
+
 /** Current bounded dashboard joins each source only after its own admission. */
-export async function readBoundedThreadDashboard(input: Parameters<typeof readThreadDashboard>[0]) {
-  // Never hold a timeline transaction or borrowed Workspace read over a User snapshot.
+export async function readBoundedThreadDashboard(
+  input: Parameters<typeof readThreadDashboard>[0],
+  readCoreFacts: ReadThreadDashboardCoreFacts
+) {
+  // Never hold a timeline transaction or borrowed Workspace read over a Core or User snapshot.
+  let coreFacts: ThreadDashboardCoreFacts | null = null;
+  if (input.coreDb) {
+    const lookup = peekDashboardCoreLookup(input);
+    coreFacts = await readCoreFacts(
+      input.coreDb.dataRoot,
+      input.workspaceId,
+      input.threadId,
+      lookup.turnId,
+      lookup.turnStatus,
+      lookup.userIds
+    );
+    const postCoreLookup = peekDashboardCoreLookup(input);
+    if (
+      postCoreLookup.turnId !== lookup.turnId ||
+      postCoreLookup.turnStatus !== lookup.turnStatus
+    ) {
+      coreFacts = await readCoreFacts(
+        input.coreDb.dataRoot,
+        input.workspaceId,
+        input.threadId,
+        postCoreLookup.turnId,
+        postCoreLookup.turnStatus,
+        postCoreLookup.userIds
+      );
+    }
+  }
   const pending: PendingRequestRecord[] = [];
-  const view = projectThreadDashboard(input, null, pending);
+  const view = projectThreadDashboard(input, null, coreFacts, pending);
   if (!input.coreDb || !pending.length) return view;
   const memoryUser = await prepareApprovalEvidence(pending[0]!, input.coreDb, input.actor);
-  return projectThreadDashboard(input, memoryUser);
+  const refreshedLookup = peekDashboardCoreLookup(input);
+  const refreshedCoreFacts =
+    refreshedLookup.turnId === coreFacts?.turnId &&
+    refreshedLookup.turnStatus === coreFacts?.turnStatus
+      ? coreFacts
+      : await readCoreFacts(
+          input.coreDb.dataRoot,
+          input.workspaceId,
+          input.threadId,
+          refreshedLookup.turnId,
+          refreshedLookup.turnStatus,
+          refreshedLookup.userIds
+        );
+  return projectThreadDashboard(input, memoryUser, refreshedCoreFacts);
 }
 
 function projectThreadDashboard(
   input: Parameters<typeof readThreadDashboard>[0],
   memoryUser: MemoryUser | null,
+  coreFacts: ThreadDashboardCoreFacts | null,
   pending?: PendingRequestRecord[]
 ) {
   const { store, coreDb, workspaceId, threadId, actor, administratorEligible } = input;
@@ -146,21 +235,16 @@ function projectThreadDashboard(
             snapshot
           )
         : null;
-      const admission =
-        coreDb && turnId
-          ? findSchedulerAdmissionForTurn(coreDb, { workspaceId, threadId, turnId })
+      const matchingActiveFacts =
+        coreDb &&
+        turnId &&
+        active &&
+        coreFacts?.turnId === turnId &&
+        coreFacts.turnStatus === latest?.status
+          ? coreFacts
           : null;
-      const queuePosition =
-        admission?.status === 'queued'
-          ? (
-              coreDb!.sqlite
-                .prepare(`SELECT count(*)+1 AS position FROM scheduler_admission_entries
-        WHERE status='queued' AND (enqueued_at<? OR (enqueued_at=? AND queue_entry_id<?))`)
-                .get(admission.enqueuedAt, admission.enqueuedAt, admission.queueEntryId) as {
-                position: number;
-              }
-            ).position
-          : null;
+      const admission = matchingActiveFacts ? matchingActiveFacts.admission : null;
+      const queuePosition = matchingActiveFacts ? matchingActiveFacts.queuePosition : null;
       const scope = workspaceDb
         ? readGoalAttentionScope(workspaceDb, threadId)
         : { threadIds: [threadId], more: false };
@@ -300,11 +384,9 @@ function projectThreadDashboard(
       const participants = [
         ...new Map(actors.map((entry) => [`${entry.kind}:${entry.id}`, entry])).values(),
       ].map((entry) => {
-        const user =
+        const userName =
           entry.kind === 'user' && coreDb && (workspaceRead || entry.id === actor.userId)
-            ? (coreDb.sqlite
-                .prepare('SELECT display_name AS name FROM users WHERE id=?')
-                .get(entry.id) as { name: string } | undefined)
+            ? coreFacts?.userDisplayNames[entry.id]
             : undefined;
         const agent =
           workspaceRead && entry.kind === 'agent'
@@ -315,7 +397,7 @@ function projectThreadDashboard(
         return {
           kind: entry.kind,
           id: entry.id,
-          displayName: boundedJsonText(user?.name || agent?.displayName || entry.id, 256),
+          displayName: boundedJsonText(userName || agent?.displayName || entry.id, 256),
         };
       });
       const internal = record?.internalExecution as { logicalModelId?: string } | undefined;

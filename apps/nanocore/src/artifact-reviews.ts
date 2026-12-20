@@ -45,16 +45,16 @@ import {
   assertControlProductWriter,
   type ControlReceiptWriters,
 } from './storage/control-product-writer.js';
+import { readPreparedControlEntry } from './storage/control-store-input.js';
 import {
   type ControlProductContentMount,
   readProduct,
 } from './storage/control-store-product-records.js';
-import type { ControlContentPreparation } from './storage/control-store-products.js';
-import {
+import type {
   applyControlProducts,
-  type PreparedControlEntry,
+  ControlContentPreparation,
+  PreparedControlEntry,
   prepareControlEntries,
-  readPreparedControlEntry,
 } from './storage/control-store-products.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { WorkspaceDb } from './storage/db.js';
@@ -1178,13 +1178,24 @@ export function assertArtifactReviewPublication(
   return toView(row);
 }
 
+/** Native worker entry preparation injected from the worker graph; keeps Main free of worker writers. */
+export interface ControlReviewProductPreparation {
+  readonly prepareControlEntries: typeof prepareControlEntries;
+}
+
+/** Native worker entry applier injected from the worker graph; keeps Main free of worker writers. */
+export interface ControlReviewProductApplier {
+  readonly applyControlProducts: typeof applyControlProducts;
+}
+
 /** Synchronizes and verifies the complete submitted reference and event payloads before SQL starts. */
 export async function prepareControlReviewCommand(
   db: WorkspaceDb,
   value: ControlReviewCommandInput,
   mount: ControlProductContentMount | undefined,
-  newDirectories?: ControlContentPreparation,
-  stagedRequestId?: string
+  newDirectories: ControlContentPreparation | undefined,
+  stagedRequestId: string | undefined,
+  products: ControlReviewProductPreparation
 ): Promise<PreparedControlReviewCommand> {
   const input = ControlReviewCommandInputSchema.parse(value);
   if (input.mode === 'decide' && input.input.artifactOriginal) {
@@ -1279,7 +1290,7 @@ export async function prepareControlReviewCommand(
     input.transition.products.length !== 0
   )
     throw reviewError('invalid_request', 'Artifact submission authority is invalid.');
-  const entries = await prepareControlEntries(
+  const entries = await products.prepareControlEntries(
     owner,
     mount,
     input.transition.entries,
@@ -1341,7 +1352,8 @@ export function applyControlReviewCommand(
   db: WorkspaceDb,
   value: ControlReviewCommandInput,
   receiptWriters: ControlReceiptWriters,
-  prepared: PreparedControlReviewCommand = { entries: [] }
+  prepared: PreparedControlReviewCommand = { entries: [] },
+  products?: ControlReviewProductApplier
 ): ControlReviewCommandResult {
   assertControlProductWriter(db.sqlite);
   const input = ControlReviewCommandInputSchema.parse(value);
@@ -1436,7 +1448,9 @@ export function applyControlReviewCommand(
         versionCommit.version !== 1
       )
         throw reviewError('invalid_request', 'Artifact version acceptance is contradictory.');
-      applyControlProducts(db.sqlite, owner, input.transition.products, prepared.entries);
+      if (!products)
+        throw reviewError('recovery_required', 'Review product writer is unavailable.');
+      products.applyControlProducts(db.sqlite, owner, input.transition.products, prepared.entries);
       createArtifactReview(db, publication);
     }
     responseId = artifact.id;

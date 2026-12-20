@@ -1,4 +1,9 @@
-import { AuditEventSchema, ItemSchema, RequestIdSchema } from '@openkit/protocol';
+import {
+  AuditEventSchema,
+  ItemSchema,
+  RequestIdSchema,
+  SseEventEnvelopeSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { CommandRequestName } from '../lib/store.js';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
@@ -92,6 +97,42 @@ export const ControlItemAppendSchema = z.union([
     .strict(),
 ]);
 export type ControlItemAppend = z.infer<typeof ControlItemAppendSchema>;
+
+/** Staged descriptor for an oversized Turn event body externalized before the R2 size cap (P3). */
+export const StagedControlEventAppendSchema = z
+  .object({
+    capacityEligible: z.boolean(),
+    content: ControlProductEntrySchema.shape.content,
+    publication: ControlProductEntrySchema.shape.publication,
+  })
+  .strict();
+
+/** Complete event intent; native preparation owns its sequence and retained dependencies. */
+export const ControlEventAppendSchema = z.union([
+  z
+    .object({
+      turnId: z.string().min(1),
+      event: SseEventEnvelopeSchema.omit({
+        protocolVersion: true,
+        sequence: true,
+        timestamp: true,
+      }),
+      timestamp: SseEventEnvelopeSchema.shape.timestamp,
+      category: ControlPublicationInputSchema.shape.category.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      turnId: z.string().min(1),
+      stagedEvent: StagedControlEventAppendSchema,
+      timestamp: SseEventEnvelopeSchema.shape.timestamp,
+      category: ControlPublicationInputSchema.shape.category.optional(),
+    })
+    .strict(),
+]);
+export type ControlEventAppend = z.infer<typeof ControlEventAppendSchema>;
+/** Acknowledged event envelope, including its native allocated sequence. */
+export type ControlEventAppendResult = z.infer<typeof SseEventEnvelopeSchema>;
 
 /** Closed original command partitions whose terminal publication can own their receipt. */
 const terminalReceiptSchema = z

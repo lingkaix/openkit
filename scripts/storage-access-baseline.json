@@ -74,7 +74,6 @@
   "sites": {
     "apps/nanocore/scripts/generate-openapi.ts\tfs:mkdirSync\td11f7a3df7a18a6d06379849c2a08aa71595c3ba3d218f4f5d1a49d5517953b8": 1,
     "apps/nanocore/scripts/generate-openapi.ts\tfs:writeFileSync\t16381d4d840ae1942074f9bfcbb255e6541326d7cc89f2f943ba706df7f5beaa": 1,
-    "apps/nanocore/src/action-center.ts\tquery:transaction\t7cdb1d9d53dcd89603deca71a20740a90c6aea77bb580d156950585108015ec0": 1,
     "apps/nanocore/src/administrator-cleanup-operations.ts\tquery:prepare\t302d480c3a0d655130899568b26866c4d1f60cba352b9e8ffc5bedd745263602": 1,
     "apps/nanocore/src/administrator-cleanup-operations.ts\tquery:prepare\t7f77cb908932e25a9385727c79b830e0531f15f91f8efbed98213dbbb1125f3a": 1,
     "apps/nanocore/src/administrator-cleanup-operations.ts\tquery:prepare\t905a904a464d46bea1d44217fbf440ad977b029afc3e3098bdbc9e5f4473410a": 1,
@@ -1776,8 +1775,6 @@
     "apps/nanocore/src/storage/workspace-transfer-routes.ts\tquery:prepare\tbf5e46b75a8dabfd02d6cef2f723c62d852b24bdde866d59f0a175aa9dbf4a15": 1,
     "apps/nanocore/src/storage/workspace-transfer-routes.ts\tquery:prepare\td267c5acde7a47fb8325e860314f0f76d068f11c868e2aca6d2d24fa394c9ded": 1,
     "apps/nanocore/src/storage/workspace-transfer-routes.ts\tquery:transaction\td2a9c00250e9a6afdb396d2e26a317dd726f534ffe0f282fce64432844dd9bd3": 1,
-    "apps/nanocore/src/thread-dashboard.ts\tquery:prepare\t0fde6e07ad64c0da9d31c6367c4768c840860d5a9cf545dd152d7a85da222b9c": 1,
-    "apps/nanocore/src/thread-dashboard.ts\tquery:prepare\tea09f59b24b561d057d229b63bc76fae8fd5a6bf57579b23845bb4bcb590a9f9": 1,
     "apps/nanocore/src/thread-timeline-attributes.ts\tquery:transaction\td00357b631d3f8c6f73c5986a2d7ac4b1271cf02e489b06b22c2dd95d18b2651": 1,
     "apps/nanocore/src/vault/vault-admin-audit-events.ts\tquery:prepare\t5ecd51d5e7b24f8739923c1b521064fad5f6a815c92da9f9ff1a8434aef6d9bc": 1,
     "apps/nanocore/src/vault/vault-encrypted-file-backend.ts\tfs:rmSync\tea877d83f5a6954e4084b241ee3ee3b2bcd108825964666e8f3a6196d33991fa": 1,

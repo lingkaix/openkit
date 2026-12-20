@@ -35,7 +35,7 @@ import {
   listSchedulerAdmissionEntriesForWorkspace,
 } from './scheduler-records.js';
 import {
-  readNavigationPendingReceiptSizes,
+  type CommandRequestRecord,
   readPendingCommandRequestRecords,
 } from './storage/command-request-records.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -58,6 +58,17 @@ interface BuildHumanAttentionRowsInput {
     remainingItems: number;
     approvalAllowed: boolean;
     turnAllowed: boolean;
+    prefetchedReceipts?: Readonly<
+      Record<
+        string,
+        {
+          readonly receipts: readonly CommandRequestRecord[];
+          readonly itemCount: number;
+          readonly byteLength: number;
+          readonly boundExceeded?: true | undefined;
+        }
+      >
+    >;
   };
   reviewCandidates?: ReturnType<typeof listArtifactReviews>;
   /** Authenticated actor requesting the projection. */
@@ -517,24 +528,22 @@ export function readScopedHumanAttention(
   };
 }
 
-/** Preflight and decode share a read cut; an oversized canonical source is never treated as absent. */
+/** Preflight and decode share an off-Main read cut; an oversized canonical source is never treated as absent. */
 function pendingProofReceipts(input: BuildHumanAttentionRowsInput, requestId: string) {
   const sqlite = input.workspaceDb!.sqlite;
   if (!input.navigationProof) return readPendingCommandRequestRecords(sqlite, requestId);
   const proof = input.navigationProof;
-  return sqlite.transaction(() => {
-    const sizes = readNavigationPendingReceiptSizes(sqlite, requestId, proof.remainingItems);
-    const bytes = sizes.reduce((sum, row) => {
-      if (!Number.isSafeInteger(row.bytes) || row.bytes < 0)
-        throw new Error('Invalid canonical Pending receipt size.');
-      return sum + row.bytes;
-    }, 0);
-    if (sizes.length > proof.remainingItems || bytes > proof.remainingBytes)
-      throw new Error('Navigation attention canonical receipt proof exceeds its bound.');
-    proof.remainingItems -= sizes.length;
-    proof.remainingBytes -= bytes;
-    return readPendingCommandRequestRecords(sqlite, requestId);
-  })();
+  const entry = proof.prefetchedReceipts?.[requestId];
+  if (!entry) throw new Error('Navigation attention canonical receipt proof is unavailable.');
+  if (
+    entry.boundExceeded ||
+    entry.itemCount > proof.remainingItems ||
+    entry.byteLength > proof.remainingBytes
+  )
+    throw new Error('Navigation attention canonical receipt proof exceeds its bound.');
+  proof.remainingItems -= entry.itemCount;
+  proof.remainingBytes -= entry.byteLength;
+  return [...entry.receipts];
 }
 
 /** Called after Workspace admission. A human can deny their own request without being its grant issuer. */
