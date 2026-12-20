@@ -221,7 +221,6 @@ async fn first_grant(cancel: bool) {
     let (mut kernel, _, stop) = release(false);
     let exec = stop_attempt(std::slice::from_ref(&stop), DEADLINE);
     let mut runtime = stop_session(&root, &host, native);
-    let start = Instant::now();
     let budget = if cancel { DEADLINE } else { 250 };
     let pending = r5::WriterPause::held(&runtime).await;
     let grant = start_stop(&mut runtime, remaining(stop, budget));
@@ -233,7 +232,8 @@ async fn first_grant(cancel: bool) {
     if cancel {
         expire(&mut runtime, &grant, t22(&mut kernel));
     } else {
-        wait_until(start, budget + 1).await;
+        let expired = grant.deadline_at + Duration::from_millis(1);
+        tokio::time::sleep_until(tokio::time::Instant::from_std(expired)).await;
     }
     pending.resume(&runtime).await;
     let event = tokio::select! {
