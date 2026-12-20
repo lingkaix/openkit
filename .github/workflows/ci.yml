@@ -842,6 +842,7 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["web-e2e","release-gate","full"]'), inputs.gate))
     needs: test-image
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: read
