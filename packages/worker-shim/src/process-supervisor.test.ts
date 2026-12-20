@@ -44,6 +44,7 @@ vi.mock('node:fs', async (importOriginal) => {
     ...actual,
     readFileSync: vi.fn(actual.readFileSync),
     readdirSync: vi.fn(actual.readdirSync),
+    lstatSync: vi.fn(actual.lstatSync),
   };
 });
 
@@ -338,6 +339,280 @@ os.read(0, 1)
       expectDescendantAbsent(recorded.pid, recorded.startTimeTicks);
     }
   );
+
+  it('W9 fails closed with proc_unavailable when a descendant stat is unreadable from its first census read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w9-'));
+    cleanupPaths.push(dir);
+    const pidFile = join(dir, 'grandchild.json');
+    const grandchildScript = [
+      `const fs = require('node:fs');`,
+      `const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');`,
+      `const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+    const bashCmd = `set -m; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(grandchildScript)} >/dev/null 2>&1 </dev/null &`;
+    const leaderScript = [
+      `const { spawn } = require('node:child_process');`,
+      `spawn('bash', ['-c', ${JSON.stringify(bashCmd)}], { stdio: ['ignore', 'inherit', 'ignore'] });`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+
+    const proc = await startSupervisedProcess({
+      command: process.execPath,
+      args: ['-e', leaderScript],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+
+    try {
+      for (let i = 0; i < 80 && !existsSync(pidFile); i++) await delay(25);
+      await delay(40);
+      expect(existsSync(pidFile)).toBe(true);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+        pid: number;
+        startTimeTicks: string;
+      };
+      trackedSurvivors.push(recorded);
+
+      // The reparented grandchild is a real session member, but every read of
+      // its stat fails with EIO from the first census onward, so it can never
+      // be verified. If any implementation queried the directory owner instead,
+      // it would observe a foreign uid — the fail-closed outcome must not
+      // depend on ownership.
+      const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      const statPath = `/proc/${recorded.pid}/stat`;
+      const dirPath = `/proc/${recorded.pid}`;
+      let denials = 0;
+      vi.mocked(fs.readFileSync).mockImplementation(((
+        path: fs.PathOrFileDescriptor,
+        ...args: never[]
+      ) => {
+        if (path === statPath) {
+          denials += 1;
+          throw Object.assign(new Error('injected I/O error for this grandchild only'), {
+            code: 'EIO',
+          });
+        }
+        return (actualFs.readFileSync as typeof fs.readFileSync)(path, ...args);
+      }) as typeof fs.readFileSync);
+      vi.mocked(fs.lstatSync).mockImplementation(((path: fs.PathLike, ...args: never[]) => {
+        if (path === dirPath) return { uid: 65534 } as fs.Stats;
+        return (actualFs.lstatSync as typeof fs.lstatSync)(path, ...args);
+      }) as typeof fs.lstatSync);
+
+      try {
+        const result = await proc.stop({
+          deadline: new LifecycleDeadline(2_000, 1_000),
+          termGraceMs: 150,
+        });
+        expect(denials).toBeGreaterThan(0);
+        expect(result.stopProved).toBe(false);
+        expect(result.reason).toBe('proc_unavailable');
+        expect(result.survivorPids).toEqual([]);
+        expect(proc.state()).toBe('unknown');
+      } finally {
+        vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+        vi.mocked(fs.lstatSync).mockImplementation(actualFs.lstatSync);
+        // Independent check: the fail-closed result was justified by a real
+        // survivor, not by the seam itself. The cleanup is unconditional —
+        // record the observation, clean up, then assert what was seen.
+        const survivor = readRealProcStat(recorded.pid);
+        killVerifiedSurvivor(recorded.pid, recorded.startTimeTicks);
+        expect(survivor?.startTimeTicks).toBe(recorded.startTimeTicks);
+        expect(['Z', 'X', 'x']).not.toContain(survivor?.state);
+      }
+    } finally {
+      await proc.stop({ deadline: new LifecycleDeadline(2_000, 1_000), termGraceMs: 0 });
+    }
+  });
+
+  it('W10 fails closed with proc_unavailable when the procfs view can hide members', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w10-'));
+    cleanupPaths.push(dir);
+    const pidFile = join(dir, 'grandchild.json');
+    const grandchildScript = [
+      `const fs = require('node:fs');`,
+      `const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');`,
+      `const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+    const bashCmd = `set -m; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(grandchildScript)} >/dev/null 2>&1 </dev/null &`;
+    const leaderScript = [
+      `const { spawn } = require('node:child_process');`,
+      `spawn('bash', ['-c', ${JSON.stringify(bashCmd)}], { stdio: ['ignore', 'inherit', 'ignore'] });`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+
+    const proc = await startSupervisedProcess({
+      command: process.execPath,
+      args: ['-e', leaderScript],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+
+    try {
+      for (let i = 0; i < 80 && !existsSync(pidFile); i++) await delay(25);
+      await delay(40);
+      expect(existsSync(pidFile)).toBe(true);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+        pid: number;
+        startTimeTicks: string;
+      };
+      trackedSurvivors.push(recorded);
+
+      // The seam presents a hidepid=2 proc mount: the grandchild is a real
+      // session member with a readable self stat, yet enumeration omits it
+      // entirely. No scan of such a view can certify absence, so the census
+      // must fail closed before trusting the empty enumeration.
+      const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      let mountinfoReads = 0;
+      const hiddenPid = String(recorded.pid);
+      vi.mocked(fs.readFileSync).mockImplementation(((
+        path: fs.PathOrFileDescriptor,
+        ...args: never[]
+      ) => {
+        if (path === '/proc/self/mountinfo') {
+          mountinfoReads += 1;
+          return '52 44 0:23 / /proc rw,nosuid,nodev,noexec,relatime shared:11 - proc proc rw,hidepid=2\n';
+        }
+        return (actualFs.readFileSync as typeof fs.readFileSync)(path, ...args);
+      }) as typeof fs.readFileSync);
+      vi.mocked(fs.readdirSync).mockImplementation(((path: fs.PathLike, ...args: never[]) => {
+        const entries = (actualFs.readdirSync as typeof fs.readdirSync)(path, ...args);
+        if (path === '/proc' && Array.isArray(entries) && entries.includes(hiddenPid)) {
+          return entries.filter((entry) => entry !== hiddenPid);
+        }
+        return entries;
+      }) as typeof fs.readdirSync);
+
+      try {
+        const result = await proc.stop({
+          deadline: new LifecycleDeadline(2_000, 1_000),
+          termGraceMs: 150,
+        });
+        // The visibility gate fires before enumeration, so the omission is
+        // not exercised on the fixed census — its evidence is the survivor
+        // still being alive below. On the unfixed census the same omission
+        // lets the empty scan certify absence, so the pairing fails at the
+        // result assertions before the gate-consumption count.
+        expect(result.stopProved).toBe(false);
+        expect(result.reason).toBe('proc_unavailable');
+        expect(result.survivorPids).toEqual([]);
+        expect(proc.state()).toBe('unknown');
+        expect(mountinfoReads).toBeGreaterThan(0);
+      } finally {
+        vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+        vi.mocked(fs.readdirSync).mockImplementation(actualFs.readdirSync);
+        // Independent check: a real survivor existed the whole time.
+        const survivor = readRealProcStat(recorded.pid);
+        killVerifiedSurvivor(recorded.pid, recorded.startTimeTicks);
+        expect(survivor?.startTimeTicks).toBe(recorded.startTimeTicks);
+        expect(['Z', 'X', 'x']).not.toContain(survivor?.state);
+      }
+    } finally {
+      await proc.stop({ deadline: new LifecycleDeadline(2_000, 1_000), termGraceMs: 0 });
+    }
+  });
+
+  it('W11 fails closed when the leader is invisible from launch under a hiding procfs view', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w11-'));
+    cleanupPaths.push(dir);
+    const pidFile = join(dir, 'grandchild.json');
+    const grandchildScript = [
+      `const fs = require('node:fs');`,
+      `const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');`,
+      `const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+    const bashCmd = `set -m; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(grandchildScript)} >/dev/null 2>&1 </dev/null &`;
+    const leaderScript = [
+      `const { spawn } = require('node:child_process');`,
+      `spawn('bash', ['-c', ${JSON.stringify(bashCmd)}], { stdio: ['ignore', 'inherit', 'ignore'] });`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+
+    // The hiding view is installed before launch: every /proc/<pid>/stat read
+    // in this process except the supervisor's own returns ENOENT, as a
+    // restricted procfs does for tasks it hides. The leader is therefore
+    // invisible from spawn, pinnedRoot stays null, and the empty-success
+    // census result must not be reachable while the view can hide members.
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    let mountinfoReads = 0;
+    let leaderDenials = 0;
+    const selfStatPath = `/proc/${process.pid}/stat`;
+    vi.mocked(fs.readFileSync).mockImplementation(((
+      path: fs.PathOrFileDescriptor,
+      ...args: never[]
+    ) => {
+      if (path === '/proc/self/mountinfo') {
+        mountinfoReads += 1;
+        return '52 44 0:23 / /proc rw,nosuid,nodev,noexec,relatime shared:11 - proc proc rw,hidepid=2\n';
+      }
+      if (typeof path === 'string' && path !== selfStatPath && /^\/proc\/\d+\/stat$/.test(path)) {
+        leaderDenials += 1;
+        throw Object.assign(new Error('unobservable hidden task'), { code: 'ENOENT' });
+      }
+      return (actualFs.readFileSync as typeof fs.readFileSync)(path, ...args);
+    }) as typeof fs.readFileSync);
+
+    let proc: Awaited<ReturnType<typeof startSupervisedProcess>>;
+    try {
+      proc = await startSupervisedProcess({
+        command: process.execPath,
+        args: ['-e', leaderScript],
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      });
+    } catch (error) {
+      vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+      throw error;
+    }
+
+    try {
+      try {
+        for (let i = 0; i < 80 && !existsSync(pidFile); i++) await delay(25);
+        await delay(40);
+        expect(existsSync(pidFile)).toBe(true);
+        const recorded = JSON.parse(
+          (actualFs.readFileSync as typeof fs.readFileSync)(pidFile, 'utf8')
+        ) as { pid: number; startTimeTicks: string };
+        trackedSurvivors.push(recorded);
+
+        const result = await proc.stop({
+          deadline: new LifecycleDeadline(2_000, 1_000),
+          termGraceMs: 150,
+        });
+        // Pairing note: on the unfixed census the leader is invisible from
+        // spawn, pinnedRoot stays null, and the empty-success return certifies
+        // absence before the visibility check runs — the stop result asserts
+        // first so the pairing fails at the meaningful assertion.
+        expect(result.stopProved).toBe(false);
+        expect(result.reason).toBe('proc_unavailable');
+        expect(result.survivorPids).toEqual([]);
+        expect(proc.state()).toBe('unknown');
+        expect(leaderDenials).toBeGreaterThan(0);
+        expect(mountinfoReads).toBeGreaterThan(0);
+      } finally {
+        vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+      }
+      // Independent observation with the real reader after the mock is
+      // removed: the grandchild that the hiding view concealed is a live
+      // session member, which is why an empty scan of such a view can never
+      // certify absence.
+      if (existsSync(pidFile)) {
+        const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+          pid: number;
+          startTimeTicks: string;
+        };
+        const survivor = readRealProcStat(recorded.pid);
+        killVerifiedSurvivor(recorded.pid, recorded.startTimeTicks);
+        expect(survivor?.startTimeTicks).toBe(recorded.startTimeTicks);
+        expect(['Z', 'X', 'x']).not.toContain(survivor?.state);
+      }
+    } finally {
+      await proc.stop({ deadline: new LifecycleDeadline(2_000, 1_000), termGraceMs: 0 });
+    }
+  });
 
   it('W2 enforces PID-reuse-safe startTimeTicks before child walks, individual signals, or non-leader group kills', async () => {
     const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');

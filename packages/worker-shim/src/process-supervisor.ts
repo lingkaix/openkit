@@ -224,6 +224,39 @@ function readProcStat(
   }
 }
 
+// A non-binding census proves absence only when the procfs view cannot hide
+// possible members. hidepid=invisible/2 or ptraceable/4 omit tasks from
+// enumeration entirely, so no scan can certify closure, and an
+// undeterminable view fails closed the same way. hidepid=noaccess/1 stays
+// admissible: its entries still enumerate and unreadable stats already fail
+// the scan. The check runs per census because mount options can change.
+function procfsCanHideMembers(): boolean {
+  let text: string;
+  try {
+    text = readFileSync('/proc/self/mountinfo', 'utf8');
+  } catch {
+    return true;
+  }
+  let sawProcMount = false;
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const dash = line.indexOf(' - ');
+    if (dash < 0) continue;
+    const fields = line.slice(0, dash).split(' ');
+    const post = line.slice(dash + 3).split(' ');
+    if (fields[4] !== '/proc' || post[0] !== 'proc') continue;
+    sawProcMount = true;
+    const optionSets = [...(fields[5] ?? '').split(','), ...(post[2] ?? '').split(',')];
+    for (const option of optionSets) {
+      if (!option.startsWith('hidepid=')) continue;
+      const value = option.slice('hidepid='.length);
+      if (value === '0' || value === 'off' || value === '1' || value === 'noaccess') continue;
+      return true;
+    }
+  }
+  return !sawProcMount;
+}
+
 function isDeadTaskState(state: string): boolean {
   return state === 'Z' || state === 'X' || state === 'x';
 }
@@ -627,6 +660,13 @@ export async function startSupervisedProcess(
     if (reaper && rootExited && exitCode === null && exitSignal === null) {
       return { ok: false };
     }
+    // The visibility gate precedes every census result, including the
+    // empty-success return: a leader invisible since spawn leaves pinnedRoot
+    // null, and a restricted procfs can report ENOENT for a hidden task.
+    // Synthetic peers and the binding reaper keep their own proofs.
+    if (!reaper && isRealChildProcess && procfsCanHideMembers()) {
+      return { ok: false };
+    }
     if (!pinnedRoot) {
       return { ok: true, wrapped: false, members: [] };
     }
@@ -644,7 +684,13 @@ export async function startSupervisedProcess(
       return { ok: false };
     }
 
+    // An unreadable stat is not evidence of absence: the task may be a live
+    // descendant that cannot be classified. Any enumerated pid left
+    // unclassified — pinned root, verified member, or first observation —
+    // makes the scan incomplete, and the failed census precedes any
+    // knownMembers pruning so the next scan keeps its identity knowledge.
     const statsByPid = new Map<number, ProcStatRecord>();
+    let scanIncomplete = false;
     for (const entry of entries) {
       if (!/^\d+$/u.test(entry)) continue;
       const numericPid = Number(entry);
@@ -652,8 +698,11 @@ export async function startSupervisedProcess(
       const read = readProcStat(numericPid);
       if (read.kind === 'ok') {
         statsByPid.set(numericPid, read.stat);
+      } else if (read.kind === 'unavailable') {
+        scanIncomplete = true;
       }
     }
+    if (scanIncomplete) return { ok: false };
 
     // Verify every seed's `(pid, startTimeTicks)` BEFORE walking its children (BENCH-139 r3 / W2).
     const verifiedSeeds = new Map<number, ProcStatRecord>();
