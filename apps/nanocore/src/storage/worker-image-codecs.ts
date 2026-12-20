@@ -3,7 +3,7 @@ import { z } from 'zod';
 import {
   WorkerImageSettlementIdentitySchema,
   WorkerImageSettlementSchema,
-} from '../runtime/worker-image-settlements-records.js';
+} from '../runtime/worker-image-settlements-codecs.js';
 /** Exact existing image publication stages, never a general journal or SQL command. */
 export const ControlWorkerImageInputSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('settlement'), value: WorkerImageSettlementSchema }).strict(),

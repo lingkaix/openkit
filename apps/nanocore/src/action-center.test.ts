@@ -20,10 +20,7 @@ import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import { upsertWorkerCheckpoint } from './runtime/worker-checkpoints.js';
 import * as workerRecovery from './runtime/worker-recovery.js';
 import { recordWorkspaceReconciliationRecord } from './runtime/workspace-reconciliation-records.js';
-import {
-  recordWorkspaceSyncReview,
-  updateWorkspaceSyncReviewDecision,
-} from './runtime/workspace-sync-records.js';
+import { updateWorkspaceSyncReviewDecision } from './runtime/workspace-sync-records.js';
 import { createSchedulerAdmissionEntry, denySchedulerAdmissionEntry } from './scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import {
@@ -35,6 +32,7 @@ import {
 } from './storage/db.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
 import { type createApp, createAppWithWorkspaceAuthority } from './test-support/app.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';

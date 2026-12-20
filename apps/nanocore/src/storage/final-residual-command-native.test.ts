@@ -24,10 +24,7 @@ import { commandInputHash } from '../runtime/idempotent-command.js';
 import { listWorkspaceApplyPlans } from '../runtime/workspace-apply-plans.js';
 import { listWorkspaceApplyResults } from '../runtime/workspace-apply-results.js';
 import { recordFilesystemWorkspaceStagingRoot } from '../runtime/workspace-filesystem-staging.js';
-import {
-  getWorkspaceSyncReview,
-  recordWorkspaceSyncReview,
-} from '../runtime/workspace-sync-records.js';
+import { getWorkspaceSyncReview } from '../runtime/workspace-sync-records.js';
 import {
   createSchedulerAdmissionEntry,
   denySchedulerAdmissionEntry,
@@ -43,6 +40,7 @@ import { recordTestWorkspaceReviewMaterialization } from '../test-support/worksp
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations } from './migrate.js';
+import { recordWorkspaceSyncReview } from './workspace-stage-review-records.js';
 
 // Core Storage's original independent commits; no fabricated SQL/product result or ACK.
 const observation = vi.hoisted(() => ({

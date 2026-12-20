@@ -3,10 +3,8 @@ import { createHash } from 'node:crypto';
 import { ListHumanAttentionResponseSchema } from '@openkit/app-api-schemas';
 import { describe, expect, it } from 'vitest';
 import { createArtifactReview } from './artifact-reviews.js';
-import {
-  getWorkspaceSyncReview,
-  recordWorkspaceSyncReview,
-} from './runtime/workspace-sync-records.js';
+import { getWorkspaceSyncReview } from './runtime/workspace-sync-records.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import {

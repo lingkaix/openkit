@@ -144,10 +144,7 @@ import {
 } from './runtime/workspace-materializer.js';
 import { recordWorkspaceQuarantineRecord } from './runtime/workspace-quarantine-records.js';
 import { recordWorkspaceReconciliationRecord } from './runtime/workspace-reconciliation-records.js';
-import {
-  getWorkspaceSyncReview,
-  recordWorkspaceSyncReview,
-} from './runtime/workspace-sync-records.js';
+import { getWorkspaceSyncReview } from './runtime/workspace-sync-records.js';
 import {
   createSchedulerAdmissionEntry,
   denySchedulerAdmissionEntry,
@@ -172,6 +169,7 @@ import { readNanoHostRecoveryLease } from './storage/nanohost-recovery-native.js
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import { StoredProductRetrievalTraceV1Schema } from './storage/retrieval-trace-retained-v1.js';
 import { verifyWorkspaceExportTree } from './storage/workspace-export.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { hintTaskRetirement } from './storage/workspace-task-native.js';
 import {
   assertAdmittedNanoHostReady,

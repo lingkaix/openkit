@@ -9,10 +9,10 @@ import type { CreateAppOptions, createApp as createNanoCoreApp } from '../app.js
 import type { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import type { recordWorkspaceSyncReview } from '../runtime/workspace-sync-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import type { recordWorkspaceSyncReview } from '../storage/workspace-stage-review-records.js';
 import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
 import { createTestAgentSetup } from './agent-environment.js';
 import { createAppWithWorkspaceAuthority, createApp as createDeterministicTestApp } from './app.js';

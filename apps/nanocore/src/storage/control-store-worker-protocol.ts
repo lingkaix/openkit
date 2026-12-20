@@ -66,7 +66,7 @@ import {
   type ControlWorkerRejectedEvidence,
   ControlWorkerRejectedEvidenceSchema,
 } from '../runtime/worker-control-rejected-evidence-codecs.js';
-import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
+import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-codecs.js';
 import type {
   ControlMaterialCommandResult,
   ControlMaterialWireInput,

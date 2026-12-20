@@ -8,18 +8,16 @@ import {
   type WorkerImageSettlementIdentity,
   WorkerImageSettlementIdentitySchema,
   WorkerImageSettlementSchema,
-} from './worker-image-settlements-records.js';
+} from './worker-image-settlements-codecs.js';
 
 export {
-  readAdmittedWorkerImageEnvironment,
-  readWorkerImageSettlement,
   type WorkerImageSettlement,
   WorkerImageSettlementConflict,
   WorkerImageSettlementDeferred,
   type WorkerImageSettlementIdentity,
   WorkerImageSettlementIdentitySchema,
   WorkerImageSettlementSchema,
-} from './worker-image-settlements-records.js';
+} from './worker-image-settlements-codecs.js';
 
 /** Retains the exact existing producer until the physical owner returns its covering FULL acknowledgement. */
 async function publishWorkerImage(db: CoreDb, input: ControlWorkerImageInput): Promise<void> {

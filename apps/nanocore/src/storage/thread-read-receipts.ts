@@ -3,8 +3,6 @@ import type { UserDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 import { ThreadReadItemIdsSchema } from './thread-read-membership-codecs.js';
 
-export { readThreadReadReceipt } from './thread-read-membership-native.js';
-
 /**
  * Inserts exact displayed identities under the User database's existing native FIFO and FULL ACK.
  * Reads of an empty selection do not create a row or return history. Admission is rechecked on

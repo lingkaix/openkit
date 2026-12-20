@@ -9,13 +9,11 @@ import {
   createFilesystemSnapshotManifest,
 } from '../runtime/filesystem-workspace-sync.js';
 import { stageWorkspaceChangeSet } from '../runtime/workspace-materializer.js';
-import {
-  getWorkspaceSyncReview,
-  recordWorkspaceSyncReview,
-} from '../runtime/workspace-sync-records.js';
+import { getWorkspaceSyncReview } from '../runtime/workspace-sync-records.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { openWorkspaceDb } from './db.js';
 import { applyScopedMigrations } from './migrate.js';
+import { recordWorkspaceSyncReview } from './workspace-stage-review-records.js';
 
 const timestamp = '2026-07-08T00:00:00.000Z';
 

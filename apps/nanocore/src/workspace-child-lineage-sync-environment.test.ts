@@ -6,10 +6,8 @@ import {
   listWorkspaceReconciliationRecords,
   recordWorkspaceReconciliationRecord,
 } from './runtime/workspace-reconciliation-records.js';
-import {
-  getWorkspaceSyncReview,
-  recordWorkspaceSyncReview,
-} from './runtime/workspace-sync-records.js';
+import { getWorkspaceSyncReview } from './runtime/workspace-sync-records.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from './test-support/local-user.js';
 import {
   openTestTaskApp,

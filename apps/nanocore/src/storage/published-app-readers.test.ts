@@ -30,7 +30,7 @@ import { openCoreDb, openUserReadDb } from './db.js';
 import { userDbPath, workspaceDbPath } from './fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations } from './migrate.js';
-import { readThreadReadReceipt } from './thread-read-receipts.js';
+import { readThreadReadReceipt } from './thread-read-membership-native.js';
 
 // Storage65/79 and Durable Execution589 require actual query-only readers and native acknowledgement.
 // This L2 App composition observes the physical responsibility that public success alone cannot prove.

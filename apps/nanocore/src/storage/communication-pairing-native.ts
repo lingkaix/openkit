@@ -18,7 +18,10 @@ import type {
   PairingChange,
 } from './communication-port.js';
 import { hasOriginalReceiptDigest } from './communication-receipt.js';
+import { PairingAuditIntentSchema } from './communication-writer-codecs.js';
 import { storageRequestId } from './storage-owner.js';
+
+export { PairingAuditIntentSchema };
 
 const Digest = z.string().regex(/^[a-f0-9]{64}$/);
 const UserId = z.string().refine(isUserId);
@@ -28,17 +31,6 @@ const Binding = z.object({
   userId: UserId,
   revision: RequestIdSchema,
   pairedAt: Instant,
-});
-/** Original version-1 pairing Audit relay identity. */
-export const PairingAuditIntentSchema = z.strictObject({
-  deploymentId: z.string().min(1),
-  sourceOwner: z.literal('communication'),
-  verb: z.literal('relay-pairing-audit'),
-  occurrenceKey: z.string().min(1),
-  requestId: RequestIdSchema,
-  target: z.strictObject({ eventId: AuditEventIdSchema }),
-  expectedGeneration: RequestIdSchema,
-  inputDigest: Digest,
 });
 
 const PairingAuditActorV1 = z.strictObject({ kind: z.literal('user'), id: UserId });

@@ -1,10 +1,8 @@
 // Contract: docs/core/work-model.md (Workspace review and apply records) and docs/core/storage.md (Workspace sync records): reviews list and read from review artifacts, and a durable decision wins over an older artifact snapshot.
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import {
-  recordWorkspaceSyncReview,
-  updateWorkspaceSyncReviewDecision,
-} from './runtime/workspace-sync-records.js';
+import { updateWorkspaceSyncReviewDecision } from './runtime/workspace-sync-records.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import {

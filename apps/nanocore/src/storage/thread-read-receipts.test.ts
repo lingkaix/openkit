@@ -14,8 +14,11 @@ import {
 import { openUserDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
-import { readThreadReadReceiptByteSize } from './thread-read-membership-native.js';
-import { advanceThreadReadReceipt, readThreadReadReceipt } from './thread-read-receipts.js';
+import {
+  readThreadReadReceipt,
+  readThreadReadReceiptByteSize,
+} from './thread-read-membership-native.js';
+import { advanceThreadReadReceipt } from './thread-read-receipts.js';
 
 const userId = 'usr_019a0000-0000-7000-8000-000000000001';
 const workspaceId = 'ws_019a0000-0000-7000-8000-000000000002';

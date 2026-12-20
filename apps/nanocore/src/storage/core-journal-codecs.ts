@@ -18,7 +18,7 @@ import {
   CoreIdleDeleteReceiptSchema,
   type ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
-import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
+import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-codecs.js';
 import {
   KernelExecutionGrantSchema,
   KernelExecutionProofIntentSchema,

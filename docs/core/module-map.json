@@ -24,6 +24,7 @@
         "packages/config-schema/**",
         "packages/protocol/**",
         "packages/worker-protocol/**",
+        "apps/nanocore/src/runtime/worker-image-settlements-codecs.ts",
         "apps/nanocore/src/storage/sandbox-turn-admission-codecs.ts"
       ],
       "ports": [
@@ -36,6 +37,18 @@
           "id": "P45",
           "path": "apps/nanocore/src/storage/sandbox-turn-admission-codecs.ts",
           "exports": ["SandboxTurnAdmissionSchema", "SandboxTurnAdmission"]
+        },
+        {
+          "id": "P174",
+          "path": "apps/nanocore/src/runtime/worker-image-settlements-codecs.ts",
+          "exports": [
+            "WorkerImageSettlement",
+            "WorkerImageSettlementConflict",
+            "WorkerImageSettlementDeferred",
+            "WorkerImageSettlementIdentity",
+            "WorkerImageSettlementIdentitySchema",
+            "WorkerImageSettlementSchema"
+          ]
         }
       ]
     },
@@ -520,7 +533,10 @@
             "CommandRequestScope",
             "ConversationCommandReceiptMetadata",
             "SchedulerCredentialRefSchema",
-            "commandRequestOwner"
+            "commandRequestOwner",
+            "VaultEpochPlacementSchema",
+            "VaultEpochPlacement",
+            "NanoHostEpochInvalidationSchema"
           ]
         },
         {
@@ -1992,6 +2008,7 @@
         "apps/nanocore/src/storage/communication-port.ts",
         "apps/nanocore/src/storage/communication-receipt.ts",
         "apps/nanocore/src/storage/communication-retention-native.ts",
+        "apps/nanocore/src/storage/communication-writer-codecs.ts",
         "apps/nanocore/src/storage/communication-writer.ts"
       ],
       "ports": [
@@ -2029,6 +2046,11 @@
             "readPairingChallengeUser",
             "readPendingPairingAuditInDb"
           ]
+        },
+        {
+          "id": "P173",
+          "path": "apps/nanocore/src/storage/communication-writer-codecs.ts",
+          "exports": ["CommunicationWriterCommandSchema", "CommunicationWriterReplySchema"]
         }
       ]
     },

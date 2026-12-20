@@ -20,7 +20,7 @@ import {
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import { waitForNanoHostTargetPublicationHelper } from '../runtime/turn-nanohost-target-read.js';
-import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
+import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { mutateAdmittedTestNanoHost, readTestEvidence } from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';

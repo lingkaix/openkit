@@ -1,25 +1,19 @@
-import { RequestIdSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { z } from 'zod';
+import type { z } from 'zod';
 import {
   claimAttentionAttemptInDb,
   completeAttentionAttemptInDb,
 } from '../notifications/attention.js';
-import {
-  AttentionAttemptClaimSchema,
-  AttentionClaimedDeliverySchema,
-} from '../notifications/attention-codecs.js';
+import { AttentionClaimedDeliverySchema } from '../notifications/attention-codecs.js';
 import { AttentionError } from '../notifications/attention-error.js';
 import {
   type ControlAttentionAttemptCompletion,
   ControlAttentionAttemptCompletionSchema,
 } from './attention-attempt-completion-codecs.js';
 import { readCommunicationBinding } from './communication-pairing-native.js';
+import { CommunicationAttentionClaimSchema } from './communication-writer-codecs.js';
 
-export const CommunicationAttentionClaimSchema = AttentionAttemptClaimSchema.extend({
-  channel: z.literal('discord'),
-  bindingRevision: RequestIdSchema,
-});
+export { CommunicationAttentionClaimSchema };
 
 /** Claims the original attempt while the selected communication binding is still current. */
 export function claimCommunicationAttentionInDb(

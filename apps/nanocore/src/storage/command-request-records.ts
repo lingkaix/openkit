@@ -29,10 +29,12 @@ import {
   type CommandRequestOwner,
   commandRequestOwner,
   commandRequestValues,
+  NanoHostEpochInvalidationSchema,
   normalizeCommandRequestResponse,
   parseCommandScope,
   parseStoredCommandScope,
   readCommandResponseMetadata,
+  type VaultEpochPlacement,
 } from './command-request-codecs.js';
 import type {
   ChannelInboundEnvelope,
@@ -81,10 +83,6 @@ import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import type { StorageReceiptLookup } from './storage-owner.js';
 import { storageReceipt, storageRequestId } from './storage-owner.js';
-import {
-  NanoHostEpochInvalidationSchema,
-  type VaultEpochPlacement,
-} from './vault-native-codecs.js';
 import type { ControlWorkspaceDeletionInput } from './workspace-deletion-codecs.js';
 
 /** Raw SQLite row for one command idempotency request. */

@@ -10,7 +10,6 @@ import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';
 import { executeGoalOperation } from '../runtime/goal-owner.js';
 import { recordWorkspaceReconciliationRecord } from '../runtime/workspace-reconciliation-records.js';
-import { recordWorkspaceSyncReview } from '../runtime/workspace-sync-records.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
@@ -19,6 +18,7 @@ import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { openWorkspaceDb } from './db.js';
+import { recordWorkspaceSyncReview } from './workspace-stage-review-records.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 const now = '2026-11-13T01:00:00.000Z';

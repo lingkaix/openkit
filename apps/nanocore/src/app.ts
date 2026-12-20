@@ -272,7 +272,7 @@ import { createWorkerEnvironmentRuntimeEffects } from './runtime/worker-environm
 import {
   WorkerImageSettlementConflict,
   WorkerImageSettlementDeferred,
-} from './runtime/worker-image-settlements-records.js';
+} from './runtime/worker-image-settlements-codecs.js';
 import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
@@ -295,7 +295,7 @@ import { relayNextPairingAudit } from './storage/communication-pairing-relay.js'
 import {
   CommunicationWriterCommandSchema,
   CommunicationWriterReplySchema,
-} from './storage/communication-writer.js';
+} from './storage/communication-writer-codecs.js';
 import {
   resolveCurrentServerWorkActor,
   verifyOrdinaryServerGatewayAuthority,

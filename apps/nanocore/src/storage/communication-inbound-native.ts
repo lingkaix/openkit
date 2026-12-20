@@ -11,10 +11,13 @@ import type {
 } from './communication-port.js';
 import { hasOriginalReceiptDigest } from './communication-receipt.js';
 
+import {
+  ChannelNativeInputHashSchema,
+  ChannelRefusalCodeSchema,
+} from './communication-writer-codecs.js';
 import { storageRequestId } from './storage-owner.js';
 
-export const ChannelNativeInputHashSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-export const ChannelRefusalCodeSchema = z.string().regex(/^[a-z0-9_-]{1,80}$/);
+export { ChannelNativeInputHashSchema, ChannelRefusalCodeSchema };
 
 export interface ChannelOriginClaim {
   readonly origin: ChannelInboundOrigin;

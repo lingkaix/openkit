@@ -13,6 +13,10 @@ import {
   readWorkspaceInputSnapshotsSteps,
   readWorkspaceMaterializationRecordsSteps,
 } from '../storage/workspace-handoff-read.js';
+import {
+  recordWorkerOutputManifest,
+  recordWorkspaceSyncReview,
+} from '../storage/workspace-stage-review-records.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { listWorkspaceRuntimeEvidence } from './runtime-evidence.js';
@@ -26,10 +30,8 @@ import {
   listWorkspaceChangeSets,
   listWorkspaceInputSnapshots,
   listWorkspaceMaterializationRecords,
-  recordWorkerOutputManifest,
   recordWorkspaceInputSnapshots,
   recordWorkspaceMaterializationRecords,
-  recordWorkspaceSyncReview,
   updateBackendWorkspaceHandleCleanupStatus,
   updateWorkspaceSyncReviewDecision,
 } from './workspace-sync-records.js';

@@ -125,7 +125,7 @@ import type {
 } from '../runtime/worker-backend-cleanup-projection.js';
 
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
-import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
+import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-codecs.js';
 import {
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -222,7 +222,6 @@ import {
   type ControlTerminalTransition,
   nativeUserDatabasePath,
 } from './control-store-products.js';
-
 import type {
   ControlRecoveryCaptureInput,
   ControlRecoveryCapturePinInput,

@@ -589,3 +589,28 @@ export function commandRequestKey(
 export function commandRequestExpiresAt(createdAt: string): string {
   return new Date(new Date(createdAt).getTime() + COMMAND_REQUEST_RETENTION_MS).toISOString();
 }
+
+/** Native placement retained from reservation before a physical writer can receive material. */
+export const VaultEpochPlacementSchema = z.strictObject({
+  deploymentId: z.string().min(1).max(128),
+  runtimeTargetId: z.string().min(1).max(512),
+  physicalEpoch: z.string().min(1).max(512),
+  generation: z.string().min(1).max(512),
+});
+
+export type VaultEpochPlacement = z.infer<typeof VaultEpochPlacementSchema>;
+
+export const NanoHostEpochInvalidationSchema = z.strictObject({
+  deploymentId: VaultEpochPlacementSchema.shape.deploymentId,
+  sourceOwner: z.literal('nanohost'),
+  verb: z.literal('fence-vault-epoch'),
+  occurrenceKey: z.string().min(1).max(4096),
+  requestId: z.uuid(),
+  expectedGeneration: VaultEpochPlacementSchema.shape.generation,
+  inputDigest: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/),
+  target: z.strictObject({
+    runtimeTargetId: VaultEpochPlacementSchema.shape.runtimeTargetId,
+    physicalEpoch: VaultEpochPlacementSchema.shape.physicalEpoch,
+    holderReceiptIds: z.array(z.string().min(1).max(4096)).max(4096),
+  }),
+});

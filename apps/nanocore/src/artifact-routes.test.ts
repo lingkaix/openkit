@@ -22,10 +22,7 @@ import { listSchedulerExecutionAttemptsForTurn } from './runtime/execution-attem
 import * as productTurnStart from './runtime/product-turn-start.js';
 import { readScheduledAdmissionText } from './runtime/scheduler-dispatch-input.js';
 import { getWorkerCheckpoint } from './runtime/worker-checkpoints.js';
-import {
-  recordWorkspaceSyncReview,
-  updateWorkspaceSyncReviewDecision,
-} from './runtime/workspace-sync-records.js';
+import { updateWorkspaceSyncReviewDecision } from './runtime/workspace-sync-records.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from './scheduler-records.js';
 import { artifactFilePayloadPath } from './storage/artifacts/file-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -33,6 +30,7 @@ import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority as createApp } from './test-support/app.js';
 import { createDemoStore, retainSharedAssistantTurn } from './test-support/demo-store.js';

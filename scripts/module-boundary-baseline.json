@@ -326,7 +326,6 @@
       "apps/nanocore/src/runtime/worker-control-rebuild.ts|rebuildWorkerControlGatewaySessions": 1,
       "apps/nanocore/src/runtime/worker-control-records.ts|prepareWorkerControlObservation": 1,
       "apps/nanocore/src/runtime/worker-environment-runtime-effects.ts|createWorkerEnvironmentRuntimeEffects": 1,
-      "apps/nanocore/src/runtime/worker-image-settlements-records.ts|WorkerImageSettlementConflict": 1,
       "apps/nanocore/src/runtime/worker-mcp-gateway.ts|WorkerMcpGateway": 1,
       "apps/nanocore/src/runtime/worker-mcp-gateway.ts|createDefaultWorkerMcpGateway": 1,
       "apps/nanocore/src/runtime/worker-raw-output.ts|WorkerRawOutputAuthorityError": 1,
@@ -338,8 +337,6 @@
       "apps/nanocore/src/storage/communication-discord.ts|createCommunicationDiscord": 1,
       "apps/nanocore/src/storage/communication-inbound.ts|requireChannelStorage": 1,
       "apps/nanocore/src/storage/communication-pairing-relay.ts|relayNextPairingAudit": 1,
-      "apps/nanocore/src/storage/communication-writer.ts|CommunicationWriterCommandSchema": 1,
-      "apps/nanocore/src/storage/communication-writer.ts|CommunicationWriterReplySchema": 1,
       "apps/nanocore/src/storage/control-store-server-work-authority.ts|verifyOrdinaryServerGatewayAuthority": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|CommunicationOwnerBinding": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStorePublicationGuard": 1,
@@ -3546,8 +3543,6 @@
       "apps/nanocore/src/storage/nanohost-port.ts|NanoHostEpochReceipt": 1,
       "apps/nanocore/src/storage/server-work-port.ts|ServerWorkIntent": 1,
       "apps/nanocore/src/storage/server-work-port.ts|ServerWorkReceipt": 1,
-      "apps/nanocore/src/storage/vault-native-codecs.ts|NanoHostEpochInvalidationSchema": 1,
-      "apps/nanocore/src/storage/vault-native-codecs.ts|VaultEpochPlacement": 1,
       "apps/nanocore/src/storage/workspace-deletion-codecs.ts|ControlWorkspaceDeletionInput": 1
     },
     "apps/nanocore/src/storage/communication-discord.ts": {
@@ -3889,7 +3884,6 @@
       "apps/nanocore/src/runtime/worker-backend-cleanup-projection.ts|ProjectWorkerBackendCleanupInput": 1,
       "apps/nanocore/src/runtime/worker-backend-cleanup-projection.ts|WorkerBackendCleanupProjectionResult": 1,
       "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts|ControlWorkerRejectedEvidence": 1,
-      "apps/nanocore/src/runtime/worker-image-settlements-records.ts|WorkerImageSettlementConflict": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|WorkerStorageBinding": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|WorkerStorageBindingError": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WriteNanoHostStorageAttachment": 1,
@@ -4084,7 +4078,6 @@
       "apps/nanocore/src/runtime/worker-backend-cleanup-projection.ts|WorkerBackendCleanupProjectionResult": 1,
       "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts|ControlWorkerRejectedEvidence": 1,
       "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts|ControlWorkerRejectedEvidenceSchema": 1,
-      "apps/nanocore/src/runtime/worker-image-settlements-records.ts|WorkerImageSettlementSchema": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|WorkerStorageBinding": 3,
       "apps/nanocore/src/storage/access-token-verification-codecs.ts|ControlAccessTokenVerification": 1,
       "apps/nanocore/src/storage/access-token-verification-codecs.ts|ControlAccessTokenVerificationResult": 1,
@@ -4728,8 +4721,7 @@
     },
     "apps/nanocore/src/storage/nanohost-epoch-kernel-codecs.ts": {
       "apps/nanocore/src/storage/storage-owner.ts|StorageDecision": 1,
-      "apps/nanocore/src/storage/storage-owner.ts|StorageReceiptLookup": 1,
-      "apps/nanocore/src/storage/vault-native-codecs.ts|NanoHostEpochInvalidationSchema": 1
+      "apps/nanocore/src/storage/storage-owner.ts|StorageReceiptLookup": 1
     },
     "apps/nanocore/src/storage/nanohost-port.ts": {
       "apps/nanocore/src/storage/control-kernel-port.ts|ExecutionGrant": 1,
@@ -7827,7 +7819,6 @@
       "apps/nanocore/src/storage/nanohost-epoch-invalidation.ts": 1,
       "apps/nanocore/src/storage/nanohost-port.ts": 1,
       "apps/nanocore/src/storage/server-work-port.ts": 1,
-      "apps/nanocore/src/storage/vault-native-codecs.ts": 1,
       "apps/nanocore/src/storage/workspace-deletion-codecs.ts": 1
     },
     "apps/nanocore/src/storage/communication-attention.ts": {
@@ -7985,7 +7976,6 @@
       "apps/nanocore/src/runtime/scheduler-capacity-wake.ts": 1,
       "apps/nanocore/src/runtime/worker-backend-cleanup-projection.ts": 1,
       "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts": 1,
-      "apps/nanocore/src/runtime/worker-image-settlements-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts": 1,
       "apps/nanocore/src/runtime/workspace-collect-wire.ts": 1,
@@ -8077,7 +8067,6 @@
       "apps/nanocore/src/runtime/worker-backend-cleanup-codecs.ts": 1,
       "apps/nanocore/src/runtime/worker-backend-cleanup-projection.ts": 1,
       "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts": 1,
-      "apps/nanocore/src/runtime/worker-image-settlements-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1,
       "apps/nanocore/src/storage/access-token-verification-codecs.ts": 1,
       "apps/nanocore/src/storage/admin-recovery-codecs.ts": 1,
@@ -8431,9 +8420,6 @@
     "apps/nanocore/src/storage/nanohost-desired-objects-native.ts": {
       "apps/nanocore/src/storage/host-desired-obligations.ts": 1
     },
-    "apps/nanocore/src/storage/nanohost-epoch-kernel-codecs.ts": {
-      "apps/nanocore/src/storage/vault-native-codecs.ts": 1
-    },
     "apps/nanocore/src/storage/nanohost-observation.ts": {
       "apps/nanocore/src/operation-error.ts": 1
     },
@@ -8552,8 +8538,7 @@
       "apps/nanocore/src/generative-kernel/uuid.ts": 1
     },
     "apps/nanocore/src/storage/thread-read-receipts.ts": {
-      "apps/nanocore/src/storage/thread-read-membership-codecs.ts": 1,
-      "apps/nanocore/src/storage/thread-read-membership-native.ts": 1
+      "apps/nanocore/src/storage/thread-read-membership-codecs.ts": 1
     },
     "apps/nanocore/src/storage/user-memory-records.ts": {
       "apps/nanocore/src/audit-events.ts": 1

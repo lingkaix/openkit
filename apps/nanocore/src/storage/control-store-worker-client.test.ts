@@ -186,7 +186,8 @@ import {
   readNanoHostStorageAndSandboxRows,
   readNanoHostWorkerControlRecords,
 } from './test-support/control-store-worker-client.fixture.js';
-import { advanceThreadReadReceipt, readThreadReadReceipt } from './thread-read-receipts.js';
+import { readThreadReadReceipt } from './thread-read-membership-native.js';
+import { advanceThreadReadReceipt } from './thread-read-receipts.js';
 import type { ControlVaultMainInputMap } from './vault-native-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 

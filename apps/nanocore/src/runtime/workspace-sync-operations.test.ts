@@ -39,6 +39,7 @@ import { createOperationInvocation } from '../operation-composition.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { recordWorkspaceSyncReview } from '../storage/workspace-stage-review-records.js';
 import { createApp } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -64,11 +65,7 @@ import {
 } from './workspace-reconciliation-records.js';
 import * as workspaceReviewApplication from './workspace-review-application.js';
 import { decideWorkspaceSyncReview } from './workspace-review-application.js';
-import {
-  getWorkspaceSyncReview,
-  listWorkerOutputManifests,
-  recordWorkspaceSyncReview,
-} from './workspace-sync-records.js';
+import { getWorkspaceSyncReview, listWorkerOutputManifests } from './workspace-sync-records.js';
 
 const routes = [
   {

@@ -1,34 +1,21 @@
-import {
-  RequestIdSchema,
-  ThreadIdSchema,
-  UserIdSchema,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { DiscordSnowflakeSchema } from '../channels/discord-snowflake.js';
 import { OperationError } from '../operation-error.js';
+import {
+  type CommunicationDisclosureKey,
+  type CommunicationDisclosureWrite,
+  CommunicationDisclosureWriteSchema,
+  CommunicationDisclosureSchema as Disclosure,
+  CommunicationDisclosureKeySchema as DisclosureKey,
+} from './communication-writer-codecs.js';
 
-const Digest = z.string().regex(/^[a-f0-9]{64}$/);
+export {
+  type CommunicationDisclosureKey,
+  type CommunicationDisclosureWrite,
+  CommunicationDisclosureWriteSchema,
+};
+
 const Instant = z.number().int().nonnegative().safe();
-const DisclosureKey = z.object({
-  tokenDigest: Digest,
-  externalAccountId: DiscordSnowflakeSchema,
-  bindingRevision: RequestIdSchema,
-  userId: UserIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  pendingRequestId: z.string().min(1),
-});
-const Disclosure = z.object({
-  kind: z.enum(['approval', 'user-input']),
-  contentDigest: Digest,
-  expiresAt: Instant,
-});
-export const CommunicationDisclosureWriteSchema = DisclosureKey.extend(Disclosure.shape).strict();
-
-export type CommunicationDisclosureKey = z.infer<typeof DisclosureKey>;
-export type CommunicationDisclosureWrite = z.infer<typeof CommunicationDisclosureWriteSchema>;
 
 /** Reads only the current exact disclosure and its still-active binding revision. */
 export function readCommunicationDisclosure(

@@ -17,11 +17,7 @@ import {
   listWorkspaceMaterializationRecords,
 } from '../storage/workspace-handoff-read.js';
 
-export {
-  type RecordWorkspaceSyncReviewInput,
-  recordWorkerOutputManifest,
-  recordWorkspaceSyncReview,
-} from '../storage/workspace-stage-review-records.js';
+export type { RecordWorkspaceSyncReviewInput } from '../storage/workspace-stage-review-records.js';
 
 import {
   recordWorkspaceInputSnapshot,

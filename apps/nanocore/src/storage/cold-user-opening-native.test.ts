@@ -51,7 +51,7 @@ import {
   applyScopedMigrations,
   listAppliedNativeMigrationIds,
 } from './migrate.js';
-import { readThreadReadReceipt } from './thread-read-receipts.js';
+import { readThreadReadReceipt } from './thread-read-membership-native.js';
 import type { MemoryUser } from './user-memory-records.js';
 
 const fault = vi.hoisted(() => ({

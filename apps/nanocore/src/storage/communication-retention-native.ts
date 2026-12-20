@@ -1,45 +1,30 @@
-import {
-  AuditEventSchema,
-  canonicalJsonText,
-  RequestIdSchema,
-  UserIdSchema,
-} from '@openkit/protocol';
+import { AuditEventSchema, canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
-import { DiscordSnowflakeSchema } from '../channels/discord-snowflake.js';
 import { OperationError } from '../operation-error-core.js';
+import {
+  type DiscordRetentionAck,
+  DiscordRetentionAckSchema,
+  type DiscordRetentionCommand,
+  DiscordRetentionCommandSchema,
+  type DiscordRetentionSelection,
+  DiscordRetentionSelectionSchema,
+  DiscordRetentionCountsSchema as RetentionCounts,
+} from './communication-writer-codecs.js';
+
+export {
+  type DiscordRetentionAck,
+  DiscordRetentionAckSchema,
+  type DiscordRetentionCommand,
+  DiscordRetentionCommandSchema,
+  type DiscordRetentionSelection,
+  DiscordRetentionSelectionSchema,
+};
 
 const Instant = z.number().int().nonnegative().safe();
 const DiscordRetentionAgeSchema = z.number().int().positive().safe();
-const DeleteAccount = z.strictObject({
-  kind: z.literal('delete-account'),
-  externalAccountId: DiscordSnowflakeSchema,
-});
-export const DiscordRetentionSelectionSchema = z.discriminatedUnion('kind', [
-  DeleteAccount,
-  z.strictObject({ kind: z.literal('expire') }),
-]);
-export const DiscordRetentionCommandSchema = z.strictObject({
-  requestId: RequestIdSchema,
-  userId: UserIdSchema,
-  action: DiscordRetentionSelectionSchema,
-});
-export type DiscordRetentionCommand = z.infer<typeof DiscordRetentionCommandSchema>;
-export type DiscordRetentionSelection = z.infer<typeof DiscordRetentionSelectionSchema>;
-
-const RetentionCounts = z.strictObject({
-  bindings: Instant,
-  challenges: Instant,
-  disclosures: Instant,
-  redactedInbound: Instant,
-  heldInbound: Instant,
-});
-export const DiscordRetentionAckSchema = RetentionCounts.extend({
-  auditEventId: AuditEventSchema.shape.id,
-});
-export type DiscordRetentionAck = z.infer<typeof DiscordRetentionAckSchema>;
 
 const retainedAudit = z.object({
   schemaVersion: z.literal(1),

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { NanoHostEpochInvalidationSchema as intent } from './command-request-codecs.js';
 import type {
   NanoHostCoveredReadinessClose,
   NanoHostEpochPlacement,
@@ -6,7 +7,6 @@ import type {
 import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import type { StorageDecision, StorageReceiptLookup } from './storage-owner.js';
-import { NanoHostEpochInvalidationSchema as intent } from './vault-native-codecs.js';
 
 const text = z.string().min(1);
 const holderIds = z.array(text).max(4096);

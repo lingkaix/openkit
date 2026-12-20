@@ -33,6 +33,7 @@ import type { ControlWorkerRequest } from '../storage/control-store-worker-proto
 import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { recordWorkspaceSyncReview } from '../storage/workspace-stage-review-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
   ensureLocalUser,
@@ -68,7 +69,6 @@ import {
 } from './workspace-snapshot-chain.js';
 import {
   getWorkspaceSyncReview,
-  recordWorkspaceSyncReview,
   updateWorkspaceSyncReviewDecision,
 } from './workspace-sync-records.js';
 

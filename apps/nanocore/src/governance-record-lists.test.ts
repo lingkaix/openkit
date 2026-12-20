@@ -13,7 +13,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { describe, expect, it } from 'vitest';
 import { updateWorkerCheckpoint, upsertWorkerCheckpoint } from './runtime/worker-checkpoints.js';
-import { recordWorkspaceSyncReview } from './runtime/workspace-sync-records.js';
+import { recordWorkspaceSyncReview } from './storage/workspace-stage-review-records.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';

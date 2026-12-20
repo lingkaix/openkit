@@ -13,7 +13,7 @@ import {
   type DiscordRetentionCommand,
   type DiscordRetentionSelection,
   DiscordRetentionSelectionSchema,
-} from './communication-retention-native.js';
+} from './communication-writer-codecs.js';
 import { freezeEntry } from './core-write-ports.js';
 import type { StorageResult, StorageStatus, StorageUnavailable } from './storage-owner.js';
 

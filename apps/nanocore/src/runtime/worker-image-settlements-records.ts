@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { ArtifactIdSchema, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   canonicalNativeEnvironment,
   NativeEnvironmentRecordSchema,
@@ -7,7 +7,6 @@ import {
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import type { CoreDb } from '../storage/db.js';
@@ -21,48 +20,26 @@ import {
   writeExecutionJournalIntent,
 } from './execution-journal.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+import {
+  type WorkerImageSettlement,
+  WorkerImageSettlementConflict,
+  WorkerImageSettlementDeferred,
+  type WorkerImageSettlementIdentity,
+  WorkerImageSettlementIdentitySchema,
+  WorkerImageSettlementSchema,
+} from './worker-image-settlements-codecs.js';
+
+export {
+  type WorkerImageSettlement,
+  WorkerImageSettlementConflict,
+  WorkerImageSettlementDeferred,
+  type WorkerImageSettlementIdentity,
+  WorkerImageSettlementIdentitySchema,
+  WorkerImageSettlementSchema,
+};
 
 /** An admitted connection to the image records, independent of Core journal authority. */
 type WorkerImageSettlementDb = { readonly sqlite: Database.Database };
-
-const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-/** Private immutable candidate lineage carried in process, never on the Host wire. */
-export const WorkerImageSettlementIdentitySchema = z
-  .object({
-    authoredArtifactId: ArtifactIdSchema,
-    authoredArtifactVersion: z.literal(1),
-    authoredContentDigest: digest,
-    inputDigest: digest,
-  })
-  .strict();
-/** Non-authorizing provenance for one preparation image result. */
-export type WorkerImageSettlementIdentity = z.infer<typeof WorkerImageSettlementIdentitySchema>;
-/** Exact completed result retained independently of a live Workspace or user credential. */
-export const WorkerImageSettlementSchema = WorkerImageSettlementIdentitySchema.extend({
-  requestId: z.string().regex(/^[0-9a-f]{64}$/),
-  operation: z.enum(['image.acquire', 'image.build']),
-  outcome: z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('success'), imageDigest: digest }).strict(),
-    z.object({ kind: z.literal('failure'), failureCode: z.literal('effect_failed') }).strict(),
-  ]),
-}).strict();
-/** Durable validated image outcome without commands or dispatch authority. */
-export type WorkerImageSettlement = z.infer<typeof WorkerImageSettlementSchema>;
-/** Contradictory immutable settlement; it must never become retryable storage deferral. */
-export class WorkerImageSettlementConflict extends Error {
-  readonly status = 409;
-  constructor() {
-    super('Worker image settlement conflicts with its immutable result.');
-  }
-}
-/** Delivery deferral for local persistence failure, distinct from a rejected Host result. */
-export class WorkerImageSettlementDeferred extends Error {
-  readonly status = 503;
-  readonly code = 'recovery_required';
-  constructor() {
-    super('Worker image settlement persistence is deferred.');
-  }
-}
 
 /** Reads one exact private settlement; storage errors remain errors, never absence. */
 export function readWorkerImageSettlement(
@@ -400,7 +377,7 @@ export function readAdmittedWorkerImageEnvironment(
   owner: WorkerImageSettlementDb,
   imageDigest: string
 ) {
-  digest.parse(imageDigest);
+  WorkerImageSettlementIdentitySchema.shape.authoredContentDigest.parse(imageDigest);
   const rows = owner.sqlite
     .prepare(
       `SELECT schema_version AS schemaVersion, native_environment_json AS environment FROM worker_image_settlements WHERE image_digest = ? AND outcome = 'success' AND native_environment_json IS NOT NULL`

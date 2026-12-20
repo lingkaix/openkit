@@ -47,7 +47,7 @@ import type { CoreDb } from '../storage/vault-homes.js';
 import {
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
-} from './worker-image-settlements-records.js';
+} from './worker-image-settlements-codecs.js';
 
 // A replacement connection can arrive while its predecessor still delivers a committed handoff.
 // Serialize the complete Sync round for each Core target across connections and exchange instances.

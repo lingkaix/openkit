@@ -26,7 +26,7 @@ import {
 import { openCoreDb, openUserReadDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
-import { readThreadReadReceipt } from './thread-read-receipts.js';
+import { readThreadReadReceipt } from './thread-read-membership-native.js';
 
 type Frame = { worker: NativeWorker; message: Record<string, unknown>; order: number };
 type Handle = { ref: WeakRef<Database.Database>; file: string; readonly: boolean; order: number };

@@ -18,7 +18,7 @@ import {
   type SettleNanoHostPreparedImage,
 } from '../runtime/nanohost-session-dispatch.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
-import { readWorkerImageSettlement } from '../runtime/worker-image-settlements.js';
+import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
