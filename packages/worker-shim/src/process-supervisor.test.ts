@@ -107,6 +107,29 @@ function processIsGone(pid: number): boolean {
   }
 }
 
+// Strict descendant-absence observation: absence is proved only by
+// ENOENT/ESRCH, a validated different start time (the pid was reused), or
+// the same identity in a dead task state. A live state, an unreadable stat,
+// or a malformed field all fail the witness — lack of proof is not absence.
+function expectDescendantAbsent(pid: number, startTimeTicks: string): void {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return;
+    expect.fail(`absence unproved: /proc/${pid}/stat unreadable (${code ?? String(error)})`);
+  }
+  const parsed = parseProcStatText(raw);
+  if (!parsed || !/^\d+$/u.test(parsed.startTimeTicks) || !/^[A-Za-z]$/u.test(parsed.state)) {
+    expect.fail(`absence unproved: malformed /proc/${pid}/stat`);
+  }
+  if (parsed.startTimeTicks !== startTimeTicks) return;
+  if (!['Z', 'X', 'x'].includes(parsed.state)) {
+    expect.fail(`descendant survives: /proc/${pid}/stat state ${parsed.state}`);
+  }
+}
+
 class FakeWorkerClock implements WorkerClock {
   #nowMs = 1_000;
   #epochMs = 1_700_000_000_000;
@@ -308,7 +331,11 @@ os.read(0, 1)
       expect(stopped.pipesDrained).toBe(true);
       expect(stopped.survivorPids).toEqual([]);
       expect(proc.state()).toBe('absent');
-      expect(processIsGone(recorded.pid)).toBe(true);
+      // The custody fact is no surviving descendant. The reparented
+      // grandchild is init's to reap, so a zombie husk in a dead task state
+      // still proves death; a live state, an unreadable stat or a malformed
+      // field means absence is unproved and the witness must fail.
+      expectDescendantAbsent(recorded.pid, recorded.startTimeTicks);
     }
   );
 

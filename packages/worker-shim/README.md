@@ -297,6 +297,8 @@ The shim asks the reaper to signal the native group on escalation. On any host e
 
 Non-binding utilities keep their separate POSIX session and pin `(pid, startTimeTicks)` before yielding. They recheck identity before signaling and use the existing session census and bounded pipe drain. `createOwnedDirectory` pins `(dev, ino, uid)` via `lstat` and escapes `.git` ancestors for prefix-created temporary roots; `cleanupOwnedDirectory` deletes only when `stopProved` is true and `(dev, ino)` still matches, retaining exact Turn directories in place on unproved settlement and renaming unproved prefix directories outside the nearest `openkit-vitest-*` temporary ancestor so Vitest global teardown does not wipe active subdirectories.
 
+`src/process-supervisor.test.ts` is the copyable example for this owner: its witnesses pin process exit, pipe drain, descendant cleanup and cancellation as separate facts; the file-backed witnesses create their own isolated temporary roots.
+
 ## Worker input processing evidence
 
 The authenticated inference loopback passes the active request to the adapter reader after decoding and runtime metadata validation. The reader checks only the current user message, including the original lease's submission identity and the rendered navigation. It hashes the exact observed text and appends one sequenced `input.consumed` event. Duplicate requests share that publication. A resident handle, intake receipt, earlier message or generated reply supplies no evidence.
