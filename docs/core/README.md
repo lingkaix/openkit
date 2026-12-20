@@ -63,7 +63,7 @@ Use these layers when deciding where content belongs:
 - Structured contracts under `docs/core/*.json` contain exact machine-readable data that a Core aspect owns.
 - `docs/app-api.md` is a platform reference containing calibrated App API judgments and direct owner and generated-projection link indexes; concrete endpoints, read models, and gateway APIs remain with their accepted specifications and executable owners.
 - `temp/research/` contains temporary external research evidence packages that are not committed. Durable findings must be promoted into specs, core docs, change records, or other canonical project documents with stable source citations.
-- `docs/decisions/` contains post-reset decision records. A Core document links the record beside the rule it supports.
+- `docs/decisions/` contains post-reset decision records. A Core document links the record beside the rule it supports. An author writing one reads the checked heading list `DECISION_HEADINGS` in `scripts/validate-doc-model.mjs` — the validator enforces those exact level-two headings in order, and guidance does not copy the list — and follows one accepted record, `docs/decisions/20261220-vault_review_projection.md`.
 
 ## Canonical Definition Rules
 
