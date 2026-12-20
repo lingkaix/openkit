@@ -11,6 +11,7 @@ import {
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { readMemoryUser } from '../knowledge/memory-lifecycle.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   initializeScopedNotebook,
@@ -23,6 +24,11 @@ import {
 import { FsStore } from '../lib/store.js';
 import { commandInputHash, type InflightIdempotentCommand } from '../runtime/idempotent-command.js';
 import { createTestSessionActor } from '../test-support/app.js';
+import {
+  controlWorkerReply,
+  controlWorkerRequest,
+  expectOnlyReattachAndReads,
+} from '../test-support/control-native-transport.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
@@ -46,7 +52,7 @@ const faults = vi.hoisted(() => ({
   maintenanceCommand: undefined as string | undefined,
   gate: new SharedArrayBuffer(6 * Int32Array.BYTES_PER_ELEMENT),
   request: new SharedArrayBuffer(36),
-  open: undefined as undefined | { reached: () => void; deliver?: () => void },
+  open: undefined as undefined | { database: string; reached: () => void; deliver?: () => void },
   messages: [] as Array<{
     id?: number;
     operation?: string;
@@ -54,6 +60,7 @@ const faults = vi.hoisted(() => ({
     workerIndex?: number;
     receiptStage?: string;
     receiptUserId?: string;
+    receiptCoreId?: string;
   }>,
   replies: [] as Array<{
     id?: number;
@@ -85,7 +92,7 @@ vi.mock('node:worker_threads', async (load) => {
             const request = Buffer.from(workerData.scopedSqlRequest).toString('ascii');
             if (!this.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_events'").get()) return result;
             const rows = this.prepare('SELECT action FROM audit_events WHERE request_id=?').all(request);
-            const receipts = this.prepare('SELECT request_id FROM idempotency_requests WHERE request_id=?').all(request);
+            const receipts = this.prepare('SELECT request_id,command_name FROM idempotency_requests WHERE request_id=?').all(request);
             const admitted = rows.some(row => row.action === 'knowledge.notebook.admit');
             const completed = rows.some(row => row.action === 'knowledge.notebook.update');
             const initialized = rows.some(row => row.action === 'knowledge.notebook.initialize');
@@ -95,7 +102,7 @@ vi.mock('node:worker_threads', async (load) => {
               || (stage === 2 && admitted && completed && receipts.length === 0)
               || (stage === 3 && admitted && completed && receipts.length === 1)
               || (stage === 4 && admitted && !initialized && receipts.length === 0)
-              || (stage === 5 && admitted && initialized && receipts.length === 0)
+              || (stage === 5 && admitted && initialized && (receipts.length === 0 || (receipts.length === 1 && receipts[0].command_name === 'knowledge.notebook.create')))
               || (stage === 6 && admitted && !captured && receipts.length === 0)
               || (stage === 7 && admitted && captured && receipts.length === 0)
               || (stage === 8 && captured && receipts.length === 1)
@@ -125,27 +132,26 @@ vi.mock('node:worker_threads', async (load) => {
         faults.workers.push(this);
       }
       override postMessage(...args: Parameters<NativeWorker['postMessage']>) {
-        const posted = args[0] as {
-          operation?: string;
-          database?: string;
-          transition?: { kind?: string };
-          content?: ArrayBuffer;
-        };
+        const posted = controlWorkerRequest(args[0]);
         // Observe the real frame before transfer detaches it; SQL COMMIT and the original receipt remain the fault oracle.
         const admission =
-          posted.operation === 'transition' &&
+          posted?.operation === 'transition' &&
           posted.transition?.kind === 'command-receipt' &&
           posted.content instanceof ArrayBuffer
             ? JSON.parse(new TextDecoder().decode(posted.content))
             : undefined;
         faults.messages.push({
           ...args[0],
+          ...(posted ? { id: posted.id } : {}),
+          operation: posted?.operation,
+          database: posted && 'database' in posted ? posted.database : undefined,
           workerIndex: faults.workers.indexOf(this),
           receiptStage: admission?.stage,
           receiptUserId: admission?.scope?.userId,
+          receiptCoreId: admission?.scope?.coreId,
         });
         if (
-          posted.operation === 'transition' &&
+          posted?.operation === 'transition' &&
           posted.database === faults.maintenanceDatabase &&
           admission?.stage === 'maintenance' &&
           typeof admission.scope?.userId === 'string'
@@ -154,7 +160,7 @@ vi.mock('node:worker_threads', async (load) => {
         return super.postMessage(...args);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const reply = args[0];
+        const reply = controlWorkerReply(args[0]);
         if (event === 'message' && reply && typeof reply === 'object' && 'id' in reply)
           faults.replies.push({ ...reply, workerIndex: faults.workers.indexOf(this) });
         const hold = faults.open;
@@ -165,7 +171,14 @@ vi.mock('node:worker_threads', async (load) => {
           reply &&
           typeof reply === 'object' &&
           'operation' in reply &&
-          reply.operation === 'open'
+          reply.operation === 'open' &&
+          faults.messages.some(
+            (frame) =>
+              frame.workerIndex === faults.workers.indexOf(this) &&
+              frame.operation === 'open' &&
+              frame.id === reply.id &&
+              frame.database === hold.database
+          )
         ) {
           hold.deliver = () => super.emit(event, ...args);
           hold.reached();
@@ -353,6 +366,27 @@ async function fixture(kind: Kind, fresh = false) {
   };
 }
 
+// A lost FULL reply can reopen each original database once on one replacement writer.
+function expectOnlyReattachment(posts: number, workers: number, gate: Int32Array) {
+  const lost = Atomics.load(gate, 5);
+  const original = faults.messages
+    .slice(0, posts)
+    .filter((frame) => frame.workerIndex === lost)
+    .map((frame) => {
+      const request = controlWorkerRequest(frame);
+      if (request?.operation !== 'open') return frame;
+      // The first handoff reserves the unscoped file. Reattachment uses the retained opening.
+      const { unscopedFile, ...command } = request;
+      if (unscopedFile) expect(unscopedFile).toMatchObject({ path: request.path });
+      return { ...frame, command };
+    });
+  const after = faults.messages.slice(posts);
+  expectOnlyReattachAndReads([...original, ...after], original.length);
+  const opens = after.filter((frame) => frame.operation === 'open');
+  for (const frame of opens) expect(frame.workerIndex).toBe(workers);
+  expect(faults.workers).toHaveLength(workers + Number(opens.length > 0));
+}
+
 /** Start handling a rejection before the Worker can lose its actual reply. */
 function observed<T>(promise: Promise<T>) {
   return promise.then(
@@ -497,7 +531,8 @@ it.each(['user', 'server'] as const)(
   'preserves every original %s prefix when an actual FULL reply is lost, without retry',
   async (kind) => {
     // This loop is sequential: each stage needs a fresh isolated owner and request.
-    for (const stage of [1, 2, 3] as const) {
+    // On User storage the completion Audit and receipt share one commit.
+    for (const stage of kind === 'user' ? ([1, 3] as const) : ([1, 2, 3] as const)) {
       const f = await fixture(kind);
       f.queryOnly();
       const hold = await held(f, stage);
@@ -514,8 +549,7 @@ it.each(['user', 'server'] as const)(
       const workers = faults.workers.length;
       await faults.workers[Atomics.load(hold.gate, 5)]!.terminate();
       expect(await hold.result).toMatchObject({ ok: false, error: { commit: 'unknown' } });
-      expect(faults.messages).toHaveLength(posts);
-      expect(faults.workers).toHaveLength(workers);
+      expectOnlyReattachment(posts, workers, hold.gate);
       expect(f.rows()).toEqual(prefix);
       expect(f.notebook.publishedRevision()).toBe(head);
       await shutdownControlStoreWorkerClient();
@@ -577,7 +611,7 @@ it.each(['user', 'server'] as const)(
     const waiting = new Promise<void>((resolve) => {
       reached = resolve;
     });
-    faults.open = { reached };
+    faults.open = { database: f.database, reached };
     const result = observed(publishScopedNotebook(f.input, f.request));
     // Existing tests use the same 5000 ms explicit native hold bound.
     await vi.waitFor(() => expect(faults.open?.deliver).toBeTypeOf('function'), { timeout: 5000 });
@@ -591,7 +625,8 @@ it.each(['user', 'server'] as const)(
     });
     expect(f.notebook.publishedRevision()).toBe(f.base);
     expect(f.rows()).toEqual({ audits: [], receipts: [] });
-    expect(faults.messages).toHaveLength(posts);
+    // No loss and no prior openings in this suffix. Only reads can follow denial.
+    expectOnlyReattachAndReads(faults.messages.slice(posts), 0);
   }
 );
 
@@ -943,7 +978,7 @@ it.each(['user', 'server'] as const)(
       expect((await observed(publish())).ok).toBe(false);
       const prefix = f.rows();
       expect(prefix.audits.map((row) => (row as { action: string }).action)).toEqual(
-        stage === 'completion'
+        stage === 'completion' || kind === 'user'
           ? ['knowledge.notebook.admit']
           : ['knowledge.notebook.admit', 'knowledge.source.register']
       );
@@ -1070,7 +1105,10 @@ it.each(['user', 'server'] as const)(
     const { readServerKnowledgeSource } = await import('../knowledge/server-knowledge-owner.js');
     expect(
       kind === 'user'
-        ? await readUserKnowledgeSource({ ...f.input, userDb: f.userDb }, source.id)
+        ? await readUserKnowledgeSource(
+            { ...f.input, userDb: await readMemoryUser(f.root, f.userDb.userId) },
+            source.id
+          )
         : await readServerKnowledgeSource(f.input, source.id)
     ).toEqual({ source, content: request.content });
     const prefix = f.rows();
@@ -1098,7 +1136,10 @@ it.each(['user', 'server'] as const)(
       ).rejects.toThrow('requestId');
       expect(
         kind === 'user'
-          ? await readUserKnowledgeSource(cold, source.id)
+          ? await readUserKnowledgeSource(
+              { ...cold, userDb: await readMemoryUser(f.root, coldUser.userId) },
+              source.id
+            )
           : await readServerKnowledgeSource(cold, source.id)
       ).toEqual({ source, content: request.content });
       expect(f.rows()).toEqual(prefix);
@@ -1109,6 +1150,22 @@ it.each(['user', 'server'] as const)(
     }
   }
 );
+
+function expectInitialization(f: Awaited<ReturnType<typeof fixture>>, kind: Kind, stage: 4 | 5) {
+  const prefix = f.rows();
+  expect(prefix.audits).toHaveLength(stage === 4 ? 1 : 2);
+  if (kind === 'user' && stage === 5) {
+    expect(prefix.receipts).toMatchObject([
+      {
+        command_name: 'knowledge.notebook.create',
+        request_id: f.request.requestId,
+        response_kind: 'knowledge_notebook_revision',
+        response_id: f.notebook.publishedRevision(),
+      },
+    ]);
+  } else expect(prefix.receipts).toEqual([]);
+  return prefix;
+}
 
 it.each(['user', 'server'] as const)(
   'fences later fresh %s initialization stages at each original FULL ACK and retains cold prefixes after ACK loss',
@@ -1146,9 +1203,7 @@ it.each(['user', 'server'] as const)(
         })
       );
       expect(settled).toBe(false);
-      const prefix = f.rows();
-      expect(prefix.audits).toHaveLength(stage === 4 ? 1 : 2);
-      expect(prefix.receipts).toEqual([]);
+      const prefix = expectInitialization(f, kind, stage);
       expect(existsSync(join(f.owner.notebookRoot, 'schema', 'scope-schema.yaml'))).toBe(false);
       if (stage === 4) expect(() => f.notebook.publishedRevision()).toThrow();
       else
@@ -1160,8 +1215,7 @@ it.each(['user', 'server'] as const)(
       await faults.workers[Atomics.load(hold.gate, 5)]!.terminate();
       expect((await hold.result).ok).toBe(false);
       expect(settled).toBe(true);
-      expect(faults.messages).toHaveLength(posts);
-      expect(faults.workers).toHaveLength(workers);
+      expectOnlyReattachment(posts, workers, hold.gate);
       expect(f.rows()).toEqual(prefix);
       expect(existsSync(join(f.owner.notebookRoot, 'schema', 'scope-schema.yaml'))).toBe(false);
       await shutdownControlStoreWorkerClient();
@@ -1179,7 +1233,7 @@ it.each(['user', 'server'] as const)(
           cold.sqlite
             .prepare('SELECT * FROM idempotency_requests WHERE request_id=?')
             .all(f.request.requestId)
-        ).toEqual([]);
+        ).toEqual(prefix.receipts);
       } finally {
         cold.sqlite.close();
       }
@@ -1217,6 +1271,7 @@ it.each(['user', 'server'] as const)(
             });
       f.queryOnly();
       const hold = await held(f, stage, start);
+      const prefix = expectInitialization(f, kind, stage);
       f.revoke();
       release();
       expect((await hold.result).ok).toBe(false);
@@ -1225,8 +1280,7 @@ it.each(['user', 'server'] as const)(
         expect(
           f.notebook.inspectRevision(f.notebook.publishedRevision()).parentRevision
         ).toBeNull();
-      expect(f.rows().audits).toHaveLength(stage === 4 ? 1 : 2);
-      expect(f.rows().receipts).toEqual([]);
+      expect(f.rows()).toEqual(prefix);
       expect(existsSync(join(f.owner.notebookRoot, 'schema', 'scope-schema.yaml'))).toBe(false);
     }
   }
@@ -1241,7 +1295,8 @@ it.each(['user', 'server'] as const)(
     const { registerServerKnowledgeSource } = await import(
       '../knowledge/server-knowledge-owner.js'
     );
-    for (const stage of [6, 7, 8] as const) {
+    // Only Server Source publication has a separate completion-only commit.
+    for (const stage of kind === 'user' ? ([6, 8] as const) : ([6, 7, 8] as const)) {
       const f = await fixture(kind);
       const request = {
         requestId: f.request.requestId,
@@ -1271,8 +1326,7 @@ it.each(['user', 'server'] as const)(
       await faults.workers[Atomics.load(hold.gate, 5)]!.terminate();
       expect((await hold.result).ok).toBe(false);
       expect(settled).toBe(true);
-      expect(faults.messages).toHaveLength(posts);
-      expect(faults.workers).toHaveLength(workers);
+      expectOnlyReattachment(posts, workers, hold.gate);
       expect(f.rows()).toEqual(prefix);
       expect(f.notebook.publishedRevision()).toBe(head);
       await shutdownControlStoreWorkerClient();
@@ -1315,7 +1369,7 @@ it.each(['maintain', 'tell'] as const)(
     });
     const dependencies = {
       coreDb: f.coreDb,
-      userDb: f.userDb,
+      userDb: await readMemoryUser(f.root, f.userDb.userId),
       store: f.input.store,
       runtimeConfigManager: f.input.runtimeConfigManager,
       inflightCommands: f.input.inflightCommands,
@@ -1356,10 +1410,11 @@ it.each(['maintain', 'tell'] as const)(
       privateOwnerUserId: f.userDb.userId,
     });
     const posts = faults.messages.length;
+    const workers = faults.workers.length;
     await faults.workers[Atomics.load(hold.gate, 5)]!.terminate();
     expect(await hold.result).toMatchObject({ ok: false, error: { commit: 'unknown' } });
     expect(run).not.toHaveBeenCalled();
-    expect(faults.messages).toHaveLength(posts);
+    expectOnlyReattachment(posts, workers, hold.gate);
     expect(f.rows().receipts).toEqual(prefix);
     await shutdownControlStoreWorkerClient();
     release();
@@ -1608,18 +1663,29 @@ it.each(['user', 'server'] as const)(
         ? registerUserKnowledgeSource({ ...f.input, userDb: f.userDb }, request)
         : registerServerKnowledgeSource(f.input, request);
     f.queryOnly();
-    const hold = await held(f, 7, start);
+    const hold = await held(f, kind === 'user' ? 8 : 7, start);
     const head = f.notebook.publishedRevision();
     expect(head).not.toBe(f.base);
     const pointers = f.notebook.readSourcePointers(head);
     const sourceId = Object.keys(pointers)[0]!;
     expect(Object.keys(pointers)).toHaveLength(1);
     expect(f.rows().audits).toHaveLength(2);
-    expect(f.rows().receipts).toEqual([]);
+    const original = f.rows().receipts;
+    if (kind === 'user')
+      expect(original).toMatchObject([
+        {
+          command_name: 'knowledge.source.register',
+          request_id: request.requestId,
+          response_kind: 'knowledge_source',
+          response_id: sourceId,
+        },
+      ]);
+    else expect(original).toEqual([]);
     f.revoke();
     release();
     const outcome = await hold.result;
     // Historical settlement must survive later revocation; it grants no new disclosure authority.
+    if (kind === 'user') expect(f.rows().receipts).toEqual(original);
     expect(f.rows().receipts).toHaveLength(1);
     expect(f.rows().receipts[0]).toMatchObject({
       command_name: 'knowledge.source.register',
@@ -1721,6 +1787,7 @@ it.each(['user', 'server'] as const)(
       title: 'Completed before maintenance',
       content: 'Exact fresh Source bytes.\r\nΩ 雪.\n',
     };
+    const beforeRegistration = faults.messages.length;
     const outcome = await observed(
       kind === 'user'
         ? registerUserKnowledgeSource({ ...f.input, userDb: f.userDb }, request)
@@ -1735,12 +1802,17 @@ it.each(['user', 'server'] as const)(
       response_kind: 'knowledge_source',
     });
     expect(outcome.ok).toBe(false);
-    const maintenance = faults.messages.findLast(
-      (message) =>
-        message.operation === 'transition' &&
-        message.database === f.database &&
-        message.receiptStage === 'maintenance'
-    );
+    const maintenance = faults.messages
+      .slice(beforeRegistration)
+      .findLast(
+        (message) =>
+          message.operation === 'transition' &&
+          message.database === f.database &&
+          message.receiptStage === 'maintenance' &&
+          (kind === 'user'
+            ? message.receiptUserId === f.userDb.userId
+            : message.receiptCoreId === 'server')
+      );
     const nativePruneTriggerReached =
       maintenance !== undefined &&
       faults.replies.some(
@@ -1753,6 +1825,7 @@ it.each(['user', 'server'] as const)(
       );
     // Original Main or actual native maintenance must reach the real SQLite trigger, never a routing refusal.
     expect(mainPruneTriggerReached || nativePruneTriggerReached).toBe(true);
+    expect(nativePruneTriggerReached).toBe(true);
     expect(prefix.audits).toHaveLength(2);
     expect(
       f.db.sqlite
@@ -1764,7 +1837,10 @@ it.each(['user', 'server'] as const)(
     expect(Object.keys(f.notebook.readSourcePointers(head))).toHaveLength(2);
     expect(
       kind === 'user'
-        ? await readUserKnowledgeSource({ ...f.input, userDb: f.userDb }, sourceId)
+        ? await readUserKnowledgeSource(
+            { ...f.input, userDb: await readMemoryUser(f.root, f.userDb.userId) },
+            sourceId
+          )
         : await readServerKnowledgeSource(f.input, sourceId)
     ).toMatchObject({ content: request.content });
     // A cold replay returns the original committed Source; it must not retry failed maintenance.
@@ -1786,7 +1862,10 @@ it.each(['user', 'server'] as const)(
       expect(replay.id).toBe(sourceId);
       expect(
         kind === 'user'
-          ? await readUserKnowledgeSource(cold, sourceId)
+          ? await readUserKnowledgeSource(
+              { ...cold, userDb: await readMemoryUser(f.root, coldUser.userId) },
+              sourceId
+            )
           : await readServerKnowledgeSource(cold, sourceId)
       ).toMatchObject({ content: request.content });
       expect(f.notebook.publishedRevision()).toBe(head);
@@ -1815,7 +1894,7 @@ it.each(['maintain', 'tell'] as const)(
     });
     const dependencies = {
       coreDb: f.coreDb,
-      userDb: f.userDb,
+      userDb: await readMemoryUser(f.root, f.userDb.userId),
       store: f.input.store,
       runtimeConfigManager: f.input.runtimeConfigManager,
       inflightCommands: f.input.inflightCommands,
@@ -1851,11 +1930,13 @@ it.each(['maintain', 'tell'] as const)(
         );
       });
     expect(maintenancePosts()).toHaveLength(1);
+    expect(maintenancePosts()[0]?.workerIndex).toBe(Atomics.load(hold.gate, 5));
     const posts = faults.messages.length;
+    const workers = faults.workers.length;
     await faults.workers[Atomics.load(hold.gate, 5)]!.terminate();
     expect(await hold.result).toMatchObject({ ok: false, error: { commit: 'unknown' } });
     expect(run).not.toHaveBeenCalled();
-    expect(faults.messages).toHaveLength(posts);
+    expectOnlyReattachment(posts, workers, hold.gate);
     expect(f.rows().receipts).toEqual(prefix);
     await shutdownControlStoreWorkerClient();
     release();
