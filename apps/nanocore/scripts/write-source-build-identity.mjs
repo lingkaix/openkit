@@ -34,14 +34,25 @@ export function writeSourceBuildIdentity(
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
-    if (realpathSync(git('rev-parse', '--show-toplevel')) !== realpathSync(repoRoot)) return false;
-    sourceCommit = git('rev-parse', '--verify', 'HEAD');
-    if (
-      !/^[a-f0-9]{40}$/.test(sourceCommit) ||
-      git('status', '--porcelain', '--untracked-files=normal')
-    )
+    if (realpathSync(git('rev-parse', '--show-toplevel')) !== realpathSync(repoRoot)) {
+      process.stderr.write(
+        'write-source-build-identity: skipped; the build root is not the Git worktree top level.\n'
+      );
       return false;
+    }
+    sourceCommit = git('rev-parse', '--verify', 'HEAD');
+    const dirty = git('status', '--porcelain', '--untracked-files=normal');
+    if (!/^[a-f0-9]{40}$/.test(sourceCommit) || dirty) {
+      const untracked = dirty.split('\n').filter((line) => line.startsWith('??')).length;
+      process.stderr.write(
+        `write-source-build-identity: skipped; dirty tree (${untracked} untracked ${untracked === 1 ? 'entry' : 'entries'}), the build stays unidentified.\n`
+      );
+      return false;
+    }
   } catch {
+    process.stderr.write(
+      'write-source-build-identity: skipped; Git provenance check failed, the build stays unidentified.\n'
+    );
     return false;
   }
   ensureCanonicalDirectory(dirname(outputPath));

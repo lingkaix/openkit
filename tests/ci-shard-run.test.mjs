@@ -146,6 +146,7 @@ test('a 64-byte file write still exits 153 and keeps the complete marker', () =>
     'import os, resource, signal, sys',
     'signal.signal(signal.SIGXFSZ, signal.SIG_DFL)',
     'resource.setrlimit(resource.RLIMIT_FSIZE, (28, 28))',
+    'resource.setrlimit(resource.RLIMIT_CORE, (0, 0))',
     'os.chdir(sys.argv[1])',
     'os.execv(sys.argv[2], sys.argv[2:])',
   ].join('\n');

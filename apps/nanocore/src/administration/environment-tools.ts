@@ -191,6 +191,13 @@ function safeOperationFailure(code: unknown): { readonly code: string; readonly 
   if (code === 'unavailable') {
     return { code, message: 'The Worker environment dependency is unavailable.' };
   }
+  if (code === 'worker_release_incompatible') {
+    return {
+      code,
+      message:
+        'Worker build identity is absent, invalid or different from the running Core release.',
+    };
+  }
   if (code === 'workspace_access_denied') {
     return { code, message: 'Workspace access denied.' };
   }
