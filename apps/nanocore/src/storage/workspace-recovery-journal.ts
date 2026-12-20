@@ -13,6 +13,8 @@ import {
   writeCanonicalFileAtomic,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
@@ -113,19 +115,57 @@ export function unresolvedRecoveryExecutions(
   return listRecoveryExecutions(core, workspaceId).filter(isUnresolvedRecoveryExecution);
 }
 
+/**
+ * Shared identity-and-linked-steps SQL predicate classifying NanoHost retirement inspections
+ * stored under `core-workspace-recovery/v1`. Uses distinct inner aliases (`ri_h`, `ri_s`) and
+ * never mirrors Host desired-object transitions (`want`, `settled_at`, `forgotten_at`).
+ */
+export const RETIREMENT_INSPECTION_RECOVERY_SQL_PREDICATE = `(
+  e.definition_version = 'core-workspace-recovery/v1'
+  AND e.id = 'storage-inspect:' || e.work_id
+  AND length(e.work_id) = 64
+  AND e.work_id NOT GLOB '*[^0-9a-f]*'
+  AND EXISTS (
+    SELECT 1 FROM host_desired_objects ri_h
+    WHERE ri_h.object_id = e.work_id
+      AND ri_h.kind = 'storage'
+      AND json_extract(ri_h.spec_json, '$.operation') = 'inspect'
+      AND json_extract(ri_h.settlement_meta_json, '$.retirementInspection') = 1
+  )
+  AND EXISTS (
+    SELECT 1 FROM control_execution_steps ri_s
+    WHERE ri_s.execution_id = e.id
+    GROUP BY ri_s.execution_id
+    HAVING count(*) IN (1, 2)
+      AND sum(json_extract(ri_s.control_json, '$.definitionVersion') = e.definition_version) = count(*)
+      AND sum(json_extract(ri_s.control_json, '$.workId') = e.work_id) = count(*)
+      AND sum(json_extract(ri_s.invocation_json, '$.carriage.operation') = 'storage.inspect') = count(*)
+      AND sum(json_extract(ri_s.invocation_json, '$.carriage.requestId') = e.work_id) = count(*)
+      AND sum(json_extract(ri_s.control_json, '$.kind') = 'inspect-cleanup'
+        AND ri_s.step_id = 'effect:' || e.work_id AND ri_s.inspected_execution_id IS NULL) = 1
+      AND (
+        count(*) = 1
+        OR sum(json_extract(ri_s.control_json, '$.kind') = 'consume-receipt'
+          AND ri_s.step_id = 'effect:' || e.work_id || ':consume'
+          AND ri_s.inspected_execution_id = e.id AND ri_s.inspected_step_id = 'effect:' || e.work_id) = 1
+      )
+  )
+)`;
+
 /** Uses the existing Core selection for both predecessor discovery and exclusive recovery ownership. */
 export function listRecoveryExecutions(
   core: CoreDb,
   workspaceId?: string,
   state?: 'prepared' | 'terminal'
 ): RecoveryExecution[] {
-  const ids = core.sqlite
-    .prepare(`SELECT DISTINCT json_extract(s.invocation_json,'$.carriage.requestId') AS id
+  const workspaceFilter = workspaceId === undefined ? sql`` : sql`AND e.work_id = ${workspaceId}`;
+  const ids = drizzle(core.sqlite).all<{ id: string }>(sql`
+    SELECT DISTINCT json_extract(s.invocation_json,'$.carriage.requestId') AS id
     FROM control_executions e JOIN control_execution_steps s ON s.execution_id=e.id
     WHERE (e.definition_version GLOB 'core-workspace-recovery/*'
       OR json_extract(s.control_json,'$.definitionVersion') GLOB 'core-workspace-recovery/*')
-    ${workspaceId === undefined ? '' : 'AND e.work_id=?'}`)
-    .all(...(workspaceId === undefined ? [] : [workspaceId])) as { id: string }[];
+    AND NOT ${sql.raw(RETIREMENT_INSPECTION_RECOVERY_SQL_PREDICATE)}
+    ${workspaceFilter}`);
   // Validate the complete owner census before applying a lifecycle predicate.
   return ids
     .map(({ id }) => readRecoveryExecution(core, id)!)

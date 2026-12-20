@@ -14,6 +14,7 @@ import {
   isUnresolvedRecoveryExecution,
   listRecoveryExecutions,
   openRecoveryDatabase,
+  RETIREMENT_INSPECTION_RECOVERY_SQL_PREDICATE,
   type RecoveryExecution,
   readFinishedDeletedWorkspaceRecovery,
   readRecoveryExecution,
@@ -107,31 +108,11 @@ export function restoreWorkspaceRecoveryAdmission(core: CoreDb): void {
   }
   // Root namespaces are refusal addresses, never recovery or serving authority.
   // NanoHost retirement inspections share the v1 definition but use their request ID as
-  // work_id. Exclude only a settled, forgotten inspection with its exact linked receipt.
+  // work_id. Exclude them by inspection identity and linked steps, not Host transition state.
   const namespaces = drizzle(core.sqlite).all<{ workspaceId: string }>(sql`
       SELECT DISTINCT e.work_id AS workspaceId FROM control_executions e
       WHERE e.definition_version GLOB 'core-workspace-recovery/*'
-        AND NOT EXISTS (
-          SELECT 1 FROM control_execution_steps s
-          JOIN host_desired_objects h ON h.object_id = e.work_id
-          WHERE e.definition_version = 'core-workspace-recovery/v1' AND e.phase = 'closed'
-            AND e.id = 'storage-inspect:' || e.work_id
-            AND length(e.work_id) = 64 AND e.work_id NOT GLOB '*[^0-9a-f]*'
-            AND h.kind = 'storage' AND h.want = 'forget'
-            AND h.settled_at IS NOT NULL AND h.forgotten_at IS NOT NULL
-            AND s.execution_id = e.id
-          GROUP BY s.execution_id
-          HAVING count(*) = 2 AND sum(s.state = 'completed') = 2
-            AND sum(json_extract(s.control_json, '$.definitionVersion') = e.definition_version) = 2
-            AND sum(json_extract(s.control_json, '$.workId') = e.work_id) = 2
-            AND sum(json_extract(s.invocation_json, '$.carriage.operation') = 'storage.inspect') = 2
-            AND sum(json_extract(s.invocation_json, '$.carriage.requestId') = e.work_id) = 2
-            AND sum(json_extract(s.control_json, '$.kind') = 'inspect-cleanup'
-              AND s.step_id = 'effect:' || e.work_id AND s.inspected_execution_id IS NULL) = 1
-            AND sum(json_extract(s.control_json, '$.kind') = 'consume-receipt'
-              AND s.step_id = 'effect:' || e.work_id || ':consume'
-              AND s.inspected_execution_id = e.id AND s.inspected_step_id = 'effect:' || e.work_id) = 1
-        )`);
+        AND NOT ${sql.raw(RETIREMENT_INSPECTION_RECOVERY_SQL_PREDICATE)}`);
   const rows: RecoveryExecution[] = [];
   const opaque = new Set<string>();
   for (const { workspaceId } of namespaces) {
