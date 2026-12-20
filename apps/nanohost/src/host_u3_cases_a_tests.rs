@@ -759,6 +759,11 @@ async fn r1_h12_rejected_publication_cleans_up_off_loop() {
     s.handle_owner_msg(msg, None, None).unwrap();
     let after = observed.is_wiped();
     join(&mut s).await;
+    timeout(LIMIT, async {
+        while s.cleanup_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .expect("off-loop scrub task joined");
     assert!(observed.is_wiped());
     assert_eq!(s.control.provider_material_count(ID), 0);
     assert_eq!(

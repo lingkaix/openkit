@@ -1042,6 +1042,11 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     let exit = timeout(LIMIT, fixture::next_exit(&mut s))
         .await
         .expect("publication joined");
+    timeout(LIMIT, async {
+        while s.cleanup_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .expect("off-loop scrub task joined");
     let mut activations = 0;
     while let Ok(method) = calls.try_recv() {
         if method == "CreateProvider" {
