@@ -98,7 +98,7 @@ A Worker Turn names its run. The original T1 admission identifies the Agent, lau
 
 Turn replaces the need for default `AgentRun` or `TaskRun` objects. Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Evidence](evidence.md#telemetry)).
 
-A Turn is created only after its input and exact Thread are accepted while that Thread has no Turn in flight. Its updates are its ordered Items and lifecycle changes. A terminal Turn is immutable and never reopened: retry, recovery, redo, and refinement create a new Turn, preserving the prior Turn and its Items. Missing dependencies block creation; stale, replayed, conflicting, or wrong-Thread commands MUST NOT create, retarget, or update a Turn. The lifecycle contract owns the durable lifecycle states, Core Workspace Runtime owns their transitions, and Protocol owns interruption behavior and externally observable terminal proof.
+A Turn is created inside an accepted Thread while that Thread has no Turn in flight, and its updates are its ordered Items and lifecycle changes. Stale, replayed, conflicting, or wrong-Thread commands MUST NOT update a Turn. Redo and refinement create a new Turn rather than modifying prior history. The lifecycle contract owns the durable lifecycle states, Core Workspace Runtime owns their transitions, and [Protocol](protocol.md#turn-semantics) owns Turn admission and dependency refusal, refusal of stale, replayed, conflicting, or wrong-owner commands that would create, retarget, duplicate, or terminalize a Turn, the no-reopen rule for terminal Turns (including retry and recovery), interruption behavior, and externally observable terminal proof.
 
 ### Cardinalities
 

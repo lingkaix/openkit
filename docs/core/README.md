@@ -208,10 +208,8 @@ Discuss and promote the core docs in this order:
 
 ## Promotion And Retirement Rules
 
-All core aspect files are accepted as current doctrine for their aspect. Treat each file as authoritative for its aspect at the current design stage.
+Document families, authority layers, single-home rules, and keeping history in Git are owned by [Repository Agent Rules](../../AGENTS.md) (section DM and T-6). Local updates to the required aspect set, canonical term index, and reading order when adding, removing, splitting, or merging a Core aspect are owned by [Core Docs rules](AGENTS.md).
 
-Promote an idea into `docs/core/` only when the concept is clear enough to become part of the stable model and has an identified aspect owner.
+All core aspect files are accepted as current doctrine for their aspect. Promote a concept into `docs/core/` only when it passes the keep test above and has an identified aspect owner; keep implementation-specific details in structured contracts, package guides, or code.
 
-Do not promote implementation-specific fields before the abstract model is agreed. Keep adapter-native, provider-native, route-specific, schema-specific, database-specific, and UI-specific details in accepted specifications, package guides, generated OpenAPI artifacts, or implementation docs unless they need a stable core abstraction.
-
-An engineer-approved decision or accepted surviving authority must authorize a Core retirement before execution. Retirement deletes the ended document in the change that lands its replacement or removal, after every canonical term, principle, invariant, related specification, and inbound link has an explicit disposition. Git retains history; no `docs/core/retired/` directory, terminal status, archive metadata, or byte freeze applies. The retirement change updates the required aspect set, term index, reading order, and inbound references in the same change.
+An engineer-approved decision or accepted surviving authority must authorize a Core aspect retirement before execution. Retirement deletes the ended Core document in the change that lands its replacement or removal, after every canonical term, principle, invariant, related specification, and inbound link has an explicit disposition, and updates inbound references in the same change. Rely on Git for history rather than adding a `docs/core/retired/` directory, terminal status, archive metadata, or byte freeze.

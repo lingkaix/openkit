@@ -28,6 +28,16 @@ const freeText = z.string();
 const nonEmptyText = z.string().trim().min(1);
 const dateText = z.string().regex(DATE_PATTERN);
 const acceptedStatusValue = z.string().pipe(z.enum(['Accepted']));
+const tokenTree = z.lazy(() =>
+  z
+    .record(z.string().min(1), z.union([nonEmptyText, tokenTree]))
+    .refine((value) => Object.keys(value).length > 0, {
+      message: 'token mapping must not be empty',
+    })
+);
+const NESTED_MAPPING_FIELDS_BY_TYPE = {
+  'design-standard': new Set(['tokens']),
+};
 
 // Core model, role contract, intent, platform reference, and manual documents share one row of
 // the per-type table, as do audit records, findings reports, cookbooks, external
@@ -117,6 +127,15 @@ export const fieldSchemas = {
     'superseded-by': nonEmptyText.optional(),
     supersedes: nonEmptyText.optional(),
   }),
+  'design-standard': z.strictObject({
+    canonical: nonEmptyText,
+    kind: z.literal('design.md'),
+    name: nonEmptyText,
+    sources: z.array(nonEmptyText).min(1),
+    status: acceptedStatusValue,
+    tokens: tokenTree,
+    updated: dateText,
+  }),
   'platform-reference': acceptedStatusFields,
   index: z.strictObject({}),
   intent: acceptedStatusFields,
@@ -153,9 +172,10 @@ const VOCABULARY = new Set(
  * with no frontmatter block returns an explicit absent result.
  *
  * @param {string} content Markdown document content.
+ * @param {{type?: string}} [options] Optional document type for type-owned nested mappings.
  * @returns {ParsedFields} Typed read result; never throws on bad input.
  */
-export function parseFrontmatter(content) {
+export function parseFrontmatter(content, options = {}) {
   const lines = content.split('\n');
 
   if (lines[0].trim() !== FRONTMATTER_DELIMITER) {
@@ -180,7 +200,13 @@ export function parseFrontmatter(content) {
   // Preserve the final line ending so YAML receives a complete LF or CRLF block.
   const blockStart = offsetAfterLine(lines, 0);
   const blockEnd = offsetAfterLine(lines, closing - 1);
-  const { errors, fields } = readFrontmatterBlock(content.slice(blockStart, blockEnd));
+  const nestedMappingFields = options.type
+    ? NESTED_MAPPING_FIELDS_BY_TYPE[options.type]
+    : undefined;
+  const { errors, fields } = readFrontmatterBlock(
+    content.slice(blockStart, blockEnd),
+    nestedMappingFields
+  );
 
   if (errors.length > 0) {
     return { bodyOffset: 0, errors, fields: {}, kind: 'invalid' };
@@ -192,13 +218,16 @@ export function parseFrontmatter(content) {
 /**
  * Parses one frontmatter block and enforces the allowed value subset.
  *
- * The subset is flat scalars and arrays of strings. A construct outside it is
- * legal YAML, so it is reported by name rather than as a syntax failure.
+ * The subset is flat scalars and arrays of strings, plus nested string-mapping
+ * trees only on fields owned by a document type in `NESTED_MAPPING_FIELDS_BY_TYPE`.
+ * A construct outside it is legal YAML, so it is reported by name rather than as
+ * a syntax failure.
  *
  * @param {string} block YAML text between the delimiters.
+ * @param {Set<string>} [nestedMappingFields] Top-level field names permitted to carry nested string mappings.
  * @returns {{fields: Record<string, unknown>, errors: string[]}} Parse result.
  */
-function readFrontmatterBlock(block) {
+function readFrontmatterBlock(block, nestedMappingFields) {
   const documents = parseAllDocuments(block);
 
   if (documents.length > 1) {
@@ -248,7 +277,11 @@ function readFrontmatterBlock(block) {
     const key = pair.key.value;
 
     if (isMap(pair.value)) {
-      errors.push(outsideSubset(`a nested mapping at \`${key}\``));
+      if (nestedMappingFields?.has(key)) {
+        fields[key] = readNestedStringMap(pair.value, key, errors);
+      } else {
+        errors.push(outsideSubset(`a nested mapping at \`${key}\``));
+      }
     } else if (isSeq(pair.value)) {
       if (pair.value.items.some((item) => isMap(item))) {
         errors.push(outsideSubset(`an array of mappings at \`${key}\``));
@@ -271,6 +304,40 @@ function readFrontmatterBlock(block) {
   }
 
   return errors.length > 0 ? { errors, fields: {} } : { errors, fields };
+}
+
+/**
+ * Reads a nested YAML mapping whose keys and leaf values are strings.
+ *
+ * @param {import('yaml').YAMLMap} mapNode Parsed YAML mapping node.
+ * @param {string} path Dotted field path for diagnostics.
+ * @param {string[]} errors Mutable validation error list.
+ * @returns {Record<string, unknown>} Plain nested mapping of string values.
+ */
+function readNestedStringMap(mapNode, path, errors) {
+  /** @type {Record<string, unknown>} */
+  const result = {};
+
+  for (const pair of mapNode.items) {
+    if (!isScalar(pair.key) || typeof pair.key.value !== 'string') {
+      errors.push(outsideSubset(`a non-string field name in \`${path}\``));
+      continue;
+    }
+
+    const childPath = `${path}.${pair.key.value}`;
+
+    if (isMap(pair.value)) {
+      result[pair.key.value] = readNestedStringMap(pair.value, childPath, errors);
+    } else if (isScalar(pair.value) && typeof pair.value.value === 'string') {
+      result[pair.key.value] = pair.value.value;
+    } else if (isSeq(pair.value)) {
+      errors.push(outsideSubset(`an array inside the nested mapping at \`${childPath}\``));
+    } else {
+      errors.push(outsideSubset(`a non-string scalar at \`${childPath}\``));
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -353,12 +420,26 @@ export function validateFields(type, fields) {
     if (value === undefined) {
       messages.push(`\`${key}\` is required.`);
     } else if (issue.code === 'invalid_type') {
-      messages.push(
-        `\`${key}\` must be a string; received ${valueType(value)} ` +
-          `\`${JSON.stringify(value)}\`. Quote the value in the document.`
-      );
+      if (issue.expected === 'array') {
+        messages.push(
+          `\`${key}\` must be an array of non-empty strings; received ${valueType(value)}.`
+        );
+      } else if (issue.expected === 'record' || issue.expected === 'object') {
+        messages.push(
+          `\`${key}\` must be a mapping of non-empty string values; received ${valueType(value)}.`
+        );
+      } else {
+        messages.push(
+          `\`${key}\` must be a string; received ${valueType(value)} ` +
+            `\`${JSON.stringify(value)}\`. Quote the value in the document.`
+        );
+      }
     } else if (issue.code === 'invalid_format') {
       messages.push(`\`${key}\` must use YYYY-MM-DD; found "${value}".`);
+    } else if (issue.code === 'too_small' && Array.isArray(value)) {
+      messages.push(`\`${key}\` must contain at least one non-empty string.`);
+    } else if (issue.code === 'custom') {
+      messages.push(`\`${key}\` ${issue.message}.`);
     } else {
       messages.push(`\`${key}\` must use one canonical value; found "${value}".`);
     }

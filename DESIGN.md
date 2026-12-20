@@ -622,7 +622,7 @@ The rebuilt `apps/web` is React + Vite, with **React Aria Components** for acces
 - Implementation stack + token bridge — [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md)
 - Product-surface projection / traceability — [`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md)
 - Deferred Web surfaces — [Web delivery](https://github.com/lingkaix/openkit/issues/954)
-- Design→code workflow — [`docs/cookbooks/claude-design-web-ui-loop.md`](docs/cookbooks/claude-design-web-ui-loop.md)
+- Design→code workflow — [`legacy:docs/cookbooks/claude-design-web-ui-loop.md`](legacy:docs/cookbooks/claude-design-web-ui-loop.md)
 - Decision record (rationale, internalized) — §18 of this guide
 - Living visual canvas — Claude Design project `7579f69f-4474-492b-bf09-b85e2ac9f56c`
 - Adobe Spectrum — https://spectrum.adobe.com/ · React Aria — https://react-spectrum.adobe.com/react-aria/ · A2UI — https://a2ui.org/

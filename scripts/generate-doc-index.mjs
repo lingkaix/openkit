@@ -11,6 +11,7 @@ const SECTIONS = [
   { title: 'Role Contracts', types: ['role'] },
   { title: 'Intent', types: ['intent'] },
   { title: 'Core Model', types: ['core'] },
+  { title: 'Design Standard', types: ['design-standard'] },
   {
     pointer:
       'Decision records are not indexed. Owners link them; list `docs/decisions/` to see them.',
@@ -80,7 +81,7 @@ export function generateDocIndex(repoRoot) {
  */
 function formatEntry(repoRoot, entry) {
   const content = readFileSync(join(repoRoot, entry.path), 'utf8');
-  const metadata = parseFrontmatter(content);
+  const metadata = parseFrontmatter(content, { type: entry.type });
 
   if (metadata.kind === 'invalid') {
     throw new Error(`${entry.path}: ${metadata.errors.join(' ')}`);

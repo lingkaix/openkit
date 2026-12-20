@@ -27,6 +27,7 @@ const SNAPSHOT_FILES = new Set([
   'docs/okf-spec-v0.2-snapshot.md',
 ]);
 const INDEX_FILE = 'docs/INDEX.md';
+const DESIGN_STANDARD_FILE = 'DESIGN.md';
 const MANUAL_FILE_PATTERN = /^.+\.(?:en|zh)\.md$/u;
 const MANUAL_CANONICAL_LANGUAGE = 'en';
 const AUDIT_FILE_PATTERN = /^20\d{6}-[a-z0-9_]+\.md$/;
@@ -89,6 +90,10 @@ export function classifyDocuments(repoRoot) {
     }
   }
 
+  if (lstatSync(join(repoRoot, DESIGN_STANDARD_FILE), { throwIfNoEntry: false })?.isFile()) {
+    documents.push({ path: DESIGN_STANDARD_FILE, type: classifyPath(DESIGN_STANDARD_FILE) });
+  }
+
   return documents.sort((a, b) => a.path.localeCompare(b.path));
 }
 
@@ -104,6 +109,9 @@ function classifyPath(path) {
 
   if (name === 'README.md' || name === 'AGENTS.md') {
     return 'local-guide';
+  }
+  if (path === DESIGN_STANDARD_FILE) {
+    return 'design-standard';
   }
   if (path === INDEX_FILE) {
     return 'index';
@@ -175,7 +183,7 @@ export function validateDocModel(repoRoot, options = {}) {
 
     validateDocumentationLinkExistence(repoRoot, path, links, errors, guidePaths);
 
-    const metadata = parseFrontmatter(content);
+    const metadata = parseFrontmatter(content, { type });
     const fieldErrors =
       metadata.kind === 'invalid' ? metadata.errors : validateFields(type, metadata.fields);
 

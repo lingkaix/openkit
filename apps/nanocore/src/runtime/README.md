@@ -1,5 +1,7 @@
 # Runtime
 
+[Core Sandbox](../../../../docs/core/sandbox.md#shared-sandbox-lifecycle-and-failure) (`A-SBX-27`–`A-SBX-33`) and [Lifecycle Contract](../../../../docs/core/lifecycle-contract.json) own Sandbox lifecycle and conformance truth; this guide records module entry points and implementation boundaries only.
+
 The scheduler record owner compares queued or admitted status inside the original Core attempt transaction. The Native backend-session owner compares the prior recovery bytes or exact state and clock on the original attempt. Sandbox, Harness and Session-binding writes remain in the Harness record owner after their existing binding, physical Epoch and idle-occupancy checks.
 
 In rc2 a Sandbox incarnation admits at most one live AgentSession participant. The next participant waits. The original claim is committed with the shim launch command; launch attribution uses the sole verified binding at carriage. A group locator is not process evidence. Only the existing exact S6 whole Stop proves physical disposal. Concurrent participants and positive per-member process attribution are deferred to [#1053](https://github.com/lingkaix/openkit/issues/1053).

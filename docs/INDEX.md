@@ -49,6 +49,10 @@ listed here.
 - `docs/core/vault.md` — Owns Vault references, Vault grants, Vault injection with its plan and receipt records, the evidence of Vault use, rotation and revocation, and the rule that…
 - `docs/core/work-model.md` — Owns how OpenKit work appears to users and product surfaces and the Core workflow mechanisms used to coordinate worker-agent work.
 
+## Design Standard
+
+- `DESIGN.md` — This is the durable, canonical design guide for the OpenKit Web UI.
+
 ## Decision Records
 
 Decision records are not indexed. Owners link them; list `docs/decisions/` to see them.

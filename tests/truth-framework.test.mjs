@@ -89,6 +89,64 @@ test('generated file check is byte equality and fails when the public output is 
   assert.match(stale.stderr, /not current/u);
 });
 
+test('generated truth-index Markdown tracks convergence-inventory.json and fails --check when stale', () => {
+  const root = fixture();
+  write(
+    root,
+    'docs/core/convergence-inventory.json',
+    JSON.stringify(
+      {
+        concepts: [
+          {
+            id: 'sample_concept',
+            atomicObject: 'A1',
+            ownerModule: 'M2',
+            spec: { heading: 'Sample', path: 'docs/core/vault.md', lineStart: 1, lineEnd: 1 },
+            schemaTypes: [
+              {
+                kind: 'typescript-schema',
+                symbol: 'sampleSchema',
+                path: 'apps/core/contract.test.ts',
+                lineStart: 1,
+                lineEnd: 1,
+              },
+            ],
+            tests: [],
+          },
+        ],
+        duplicates: [
+          {
+            id: 'duplicate-sample',
+            summary: 'Sample duplicate.',
+            places: [{ label: 'Vault', path: 'docs/core/vault.md', lineStart: 1, lineEnd: 1 }],
+          },
+        ],
+        stale: [],
+        orphans: [],
+      },
+      null,
+      2
+    )
+  );
+  const generated = run('generate-truth-index.mjs', ['--root', root]);
+  assert.equal(generated.status, 0, generated.stderr);
+  const markdown = readFileSync(join(root, 'docs/core/truth-index.md'), 'utf8');
+  assert.match(markdown, /\| `duplicates` \| 1 \|/u);
+  assert.match(markdown, /\| `stale` \| 0 \|/u);
+  assert.match(markdown, /\| `conceptsWithoutTest` \| 1 \|/u);
+  assert.match(markdown, /\| `sample_concept` \| A1 \| M2 \|/u);
+  assert.match(
+    markdown,
+    /- `duplicate-sample` — Sample duplicate\. Places: Vault `docs\/core\/vault\.md:1`\./u
+  );
+  assert.equal(run('generate-truth-index.mjs', ['--root', root, '--check']).status, 0);
+
+  writeFileSync(join(root, 'docs/core/truth-index.md'), '# stale\n');
+  const stale = run('generate-truth-index.mjs', ['--root', root, '--check']);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /docs\/core\/truth-index\.md is not current/u);
+});
+
 test('checker resolves comma and slash test tags and reports a dangling target through the public command', () => {
   const root = fixture();
   assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);

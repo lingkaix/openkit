@@ -125,6 +125,7 @@ These have no authority: decision records, evidence (runs, reviews, audit report
 | Rules | this file; `docs/roles/*.md`; local `AGENTS.md` files (path rules only) | Primary with an independent check; L2 by the engineer |
 | Core | `docs/core/*.md` | Primary; anchors L2 |
 | Contract | layer 3 above | Owner of the module; one owner per contract |
+| Design standard | `DESIGN.md` (repository root) | Web surface owner; presentation design authority only |
 | Decision records | `docs/decisions/YYYYMMDD-short_name.md`, restarting with `docs/decisions/20261205-legacy_reset.md`; a record stays, and only its links may be retargeted | The changer, in the same change |
 | Evidence | `docs/audits/` (kept, append-only, neutral wording); `release-notes/<tag>.md` (reviewed input before a tag); all other evidence stays outside the repository | Auditor; release owner |
 | Reference | `skills/openkit-ops/references/` (installed manuals), `docs/manual/`, `docs/cookbooks/`, `docs/deployment.md`, `docs/toolchain.md`, `docs/app-api.md`, `docs/glossary.md`, external snapshots, local `README.md` files | Surface owner; no design authority |

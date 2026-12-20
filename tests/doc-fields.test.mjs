@@ -29,6 +29,36 @@ describe('documentation frontmatter parser', () => {
       assert.equal(parseFrontmatter(`---\n${block}---\n`).kind, 'invalid', block);
     }
   });
+
+  it('allows nested string mappings only on type-owned design-standard tokens', () => {
+    const valid = parseFrontmatter(
+      '---\ntokens:\n  color-roles:\n    accent: "--accent"\n  appearance:\n    mode:\n      dark: "dark"\n---\n',
+      { type: 'design-standard' }
+    );
+    assert.equal(valid.kind, 'frontmatter');
+    assert.deepEqual(valid.fields, {
+      tokens: {
+        'color-roles': { accent: '--accent' },
+        appearance: { mode: { dark: 'dark' } },
+      },
+    });
+    assert.equal(
+      parseFrontmatter('---\nother:\n  nested: value\n---\n', { type: 'design-standard' }).kind,
+      'invalid'
+    );
+    assert.equal(
+      parseFrontmatter('---\ntokens:\n  bad: 42\n---\n', { type: 'design-standard' }).kind,
+      'invalid'
+    );
+    assert.equal(
+      parseFrontmatter('---\ntokens:\n  bad:\n    - item\n---\n', { type: 'design-standard' }).kind,
+      'invalid'
+    );
+    assert.equal(
+      parseFrontmatter('---\ntokens:\n  accent: "--accent"\n---\n', { type: 'core' }).kind,
+      'invalid'
+    );
+  });
 });
 
 describe('documentation field schemas', () => {
@@ -38,6 +68,7 @@ describe('documentation field schemas', () => {
       'cookbook',
       'core',
       'decision',
+      'design-standard',
       'index',
       'intent',
       'local-guide',
@@ -46,6 +77,34 @@ describe('documentation field schemas', () => {
       'role',
       'snapshot',
     ]);
+  });
+
+  it('accepts the root design-standard field set and rejects invalid values', () => {
+    const valid = {
+      name: 'OpenKit Web UI',
+      kind: 'design.md',
+      status: 'Accepted',
+      updated: '2026-10-09',
+      canonical: 'this file (repo root) is the single source of truth',
+      sources: ['docs/product-vision.md'],
+      tokens: { 'color-roles': { accent: '--accent' } },
+    };
+    assert.deepEqual(validateFields('design-standard', valid), []);
+    assert.ok(
+      validateFields('design-standard', { ...valid, kind: 'other' }).some((m) =>
+        m.includes('canonical value')
+      )
+    );
+    assert.ok(
+      validateFields('design-standard', { ...valid, sources: [] }).some((m) =>
+        m.includes('at least one non-empty string')
+      )
+    );
+    assert.ok(
+      validateFields('design-standard', { ...valid, tokens: {} }).some((m) =>
+        m.includes('token mapping must not be empty')
+      )
+    );
   });
 
   it('accepts the reset decision field set', () => {

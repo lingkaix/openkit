@@ -61,6 +61,24 @@ Use the reset form.
 The reset form names its question, choice, and effects directly.
 `;
 
+const designStandard = `---
+name: OpenKit Web UI
+kind: design.md
+status: Accepted
+updated: 2026-10-09
+canonical: this file (repo root) is the single source of truth for OpenKit Web UI design
+sources:
+  - docs/product-vision.md
+tokens:
+  color-roles:
+    accent: "--accent-background-color-default"
+---
+
+# OpenKit — Design Guide (DESIGN.md)
+
+This is the durable, canonical design guide for the OpenKit Web UI.
+`;
+
 function write(root, path, content) {
   const target = join(root, path);
   mkdirSync(resolve(target, '..'), { recursive: true });
@@ -237,6 +255,49 @@ describe('documentation model validator', () => {
     write(root, 'docs/core/model.md', '---\nstatus: Accepted\n---\n# Model\n\n## Rules\n\nRule.\n');
     errors = validateDocModel(root);
     assert.ok(!errors.some((error) => error.startsWith('apps/README.md:')), errors.join('\n'));
+  });
+  it('admits root DESIGN.md as design-standard without adding a general root-file mechanism', () => {
+    const committed = classifyDocuments(repoRoot);
+    assert.ok(
+      committed.some(
+        (document) => document.path === 'DESIGN.md' && document.type === 'design-standard'
+      )
+    );
+
+    const root = fixture();
+    write(root, 'DESIGN.md', designStandard);
+    write(root, 'OTHER.md', '# Unclassified Root\n');
+    writeDocIndex(root);
+    assert.deepEqual(validateDocModel(root), []);
+    const classified = classifyDocuments(root);
+    assert.ok(
+      classified.some(
+        (document) => document.path === 'DESIGN.md' && document.type === 'design-standard'
+      )
+    );
+    assert.equal(
+      classified.some((document) => document.path === 'OTHER.md'),
+      false
+    );
+    const index = generateDocIndex(root);
+    assert.ok(index.includes('## Design Standard'));
+    assert.ok(
+      index.includes(
+        '- `DESIGN.md` — This is the durable, canonical design guide for the OpenKit Web UI.'
+      )
+    );
+
+    write(root, 'docs/DESIGN.md', designStandard);
+    assert.ok(
+      validateDocModel(root).some(
+        (error) =>
+          error.startsWith('docs/DESIGN.md:') && error.includes('unknown documentation type')
+      )
+    );
+    rmSync(join(root, 'docs/DESIGN.md'));
+
+    write(root, 'DESIGN.md', '# Missing Frontmatter\n');
+    assert.ok(validateDocModel(root).some((error) => error.startsWith('DESIGN.md:')));
   });
 });
 

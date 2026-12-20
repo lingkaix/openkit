@@ -5,10 +5,10 @@
     "truth-index": {
       "checkerCommit": "a10c63d56c073dbe7ab41eba54c68739918ff955",
       "counts": {
-        "duplicates": 8,
-        "stale": 3,
+        "duplicates": 1,
+        "stale": 0,
         "orphans": 0,
-        "conceptsWithoutTest": 1
+        "conceptsWithoutTest": 0
       }
     },
     "test-governance": {
