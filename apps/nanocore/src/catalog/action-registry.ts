@@ -1,12 +1,5 @@
 import { createHash } from 'node:crypto';
-import {
-  ACTION_OPERATION_DEFINITIONS,
-  isJsonOperationId,
-  OPERATION_DEFINITIONS,
-  type OperationInput,
-  type OperationView,
-  operationMcpEligible,
-} from '@openkit/app-api-schemas';
+import type { OperationInput } from '@openkit/app-api-schemas';
 import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import {
   type ActionField,
@@ -226,35 +219,10 @@ function connectorStillBound(
   );
 }
 
-/** Combine eligible static definitions and current Workspace Actions before filtering. */
-function* operationView<T extends { key: { origin: 'connector' | 'app' } }>(
-  actions: Iterable<T>,
-  visible: (entry: OperationView<T>) => boolean,
-  includeCore = true
-): Generator<OperationView<T>> {
-  if (includeCore)
-    for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
-      if (
-        !isJsonOperationId(id) ||
-        Object.hasOwn(ACTION_OPERATION_DEFINITIONS, id) ||
-        !operationMcpEligible(definition) ||
-        !definition.credentials.some((credential) => credential === 'user-bearer')
-      )
-        continue;
-      const entry = { origin: 'core' as const, id, definition };
-      if (visible(entry)) yield entry;
-    }
-  for (const descriptor of actions) {
-    const entry = { origin: descriptor.key.origin, descriptor };
-    if (visible(entry)) yield entry;
-  }
-}
-
 /** The scoped catalog binds these operations to its authoritative reader and publisher. */
 export const actionRegistry = {
   compileConnector,
   connectorActions,
   resolveConnectorAction,
   connectorStillBound,
-  operationView,
 };

@@ -1,8 +1,13 @@
-import type {
-  CONNECTOR_OPERATION_DEFINITIONS,
-  OperationInput,
-  OperationOutput,
-  SERVER_MCP_OPERATION_DEFINITIONS,
+import {
+  ACTION_OPERATION_DEFINITIONS,
+  type CONNECTOR_OPERATION_DEFINITIONS,
+  isJsonOperationId,
+  OPERATION_DEFINITIONS,
+  type OperationInput,
+  type OperationOutput,
+  type OperationView,
+  operationMcpEligible,
+  type SERVER_MCP_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import { digestMcpConfig, McpHttpDeclarationSchema } from '@openkit/config-schema';
 import type {
@@ -965,9 +970,33 @@ function describeConnector({
   };
 }
 
+/** Combine eligible static definitions and current Workspace Actions before filtering. */
+function* operationView<T extends { key: { origin: 'connector' | 'app' } }>(
+  actions: Iterable<T>,
+  visible: (entry: OperationView<T>) => boolean,
+  includeCore = true
+): Generator<OperationView<T>> {
+  if (includeCore)
+    for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS)) {
+      if (
+        !isJsonOperationId(id) ||
+        Object.hasOwn(ACTION_OPERATION_DEFINITIONS, id) ||
+        !operationMcpEligible(definition) ||
+        !definition.credentials.some((credential) => credential === 'user-bearer')
+      )
+        continue;
+      const entry = { origin: 'core' as const, id, definition };
+      if (visible(entry)) yield entry;
+    }
+  for (const descriptor of actions) {
+    const entry = { origin: descriptor.key.origin, descriptor };
+    if (visible(entry)) yield entry;
+  }
+}
+
 /** Project connector metadata only after discovery admission. Never release a Connection. */
 export const actionDiscovery = {
-  operationView: connectorCatalog.operationView,
+  operationView,
   *connectors(
     dataRoot: string,
     workspaceId: string,

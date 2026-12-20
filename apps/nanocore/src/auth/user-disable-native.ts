@@ -11,16 +11,16 @@ import {
 import { commandInputHash, presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
 import { recordControlCommandRequestRecordInDb } from '../storage/receipt-table-writes.js';
-import type {
-  ControlCoreSharing,
-  ControlCoreSharingResult,
-} from '../storage/workspace-sharing-codecs.js';
 import {
   accessDenied,
   recordLifecycleAudit,
   requireDisabledUser,
   requireNoLifecycleAudit,
-} from '../workspace-sharing-operations.js';
+} from '../storage/workspace-lifecycle-receipts.js';
+import type {
+  ControlCoreSharing,
+  ControlCoreSharingResult,
+} from '../storage/workspace-sharing-codecs.js';
 import { isCurrentDeploymentAdministrator } from './operation-authorizer.js';
 import { disableCanonicalUser } from './user-lifecycle.js';
 

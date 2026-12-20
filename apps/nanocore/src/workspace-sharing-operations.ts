@@ -28,15 +28,12 @@ import {
   WorkspaceRetirementResponseSchema,
 } from '@openkit/app-api-schemas';
 import { z } from 'zod';
-import { recordServerAuditEvent } from './audit-events.js';
 import type { Actor } from './auth/identity.js';
 import { lookupCanonicalUser } from './auth/identity-port.js';
 import {
   currentWorkspaceAuthority,
-  DeploymentAdminRequiredError,
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
-  requireAdministratorOperation,
 } from './auth/operation-authorizer.js';
 import type { DisabledCanonicalUser } from './auth/user-lifecycle.js';
 import { refuseScope, scopeAdmissionFailures } from './bootstrap/readiness.js';
@@ -60,25 +57,26 @@ import {
   getCommandRequestRecordFromDb,
 } from './storage/command-request-records.js';
 import {
-  assertControlProductWriter,
-  type ControlReceiptWriters,
-} from './storage/control-product-writer.js';
-import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
 import { isWorkspaceMutationGateClosed } from './storage/server-owner-bindings.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
+import {
+  accessDenied,
+  CORE_RECEIPT_OWNER,
+  recoveryRequired,
+  requireDisabledUser,
+  requireNoRetirementDeletion,
+  requireRetirableRegistryVersion,
+  requireRetirementAdministrator,
+} from './storage/workspace-lifecycle-receipts.js';
 import { quickChatWorkspaceIdForUser } from './storage/workspace-owner-records.js';
 import {
   ControlCoreSharingSchema,
   type CoreSharingDraft,
 } from './storage/workspace-sharing-codecs.js';
-import {
-  isTerminalWorkspaceDeletionRequest,
-  listWorkspaceDeletionRequests,
-} from './workspace-deletion-request.js';
 import {
   getWorkspaceAccessRecoveryState,
   getWorkspaceInvitation,
@@ -88,11 +86,7 @@ import {
   listMyWorkspaceInvitations,
   listWorkspaceInvitations,
   listWorkspaceMembers,
-  retireQuarantinedWorkspaceRegistry,
 } from './workspace-sharing.js';
-
-/** Stable Core scope selector shared by every Stage 5 lifecycle receipt. */
-const CORE_RECEIPT_OWNER = { coreId: 'server' } as const;
 
 /** Runs one Workspace-owned sharing command with in-flight collapse while delegating durable receipt authority to the Workspace DB transaction on the Storage Worker. */
 async function runWorkspaceSharingIdempotentCommand<T>(options: {
@@ -775,71 +769,6 @@ export function createWorkspaceSharingOperationImplementations(
   >;
 }
 
-/** Applies the original whole retirement tuple after actual-post quarantine and target closure admission. */
-export function applyControlWorkspaceRetirement(
-  coreDb: CoreDb,
-  actor: Actor,
-  request: RetireQuarantinedWorkspaceRequest,
-  receiptWriters: Pick<ControlReceiptWriters, 'recordControlCommandRequestRecordInDb'>
-): WorkspaceRetirementResponse {
-  assertControlProductWriter(coreDb.sqlite);
-  requireRetirementAdministrator(coreDb, actor);
-  requireRetirableRegistryVersion(coreDb, request);
-  requireNoRetirementDeletion(coreDb, request);
-  requireNoLifecycleAudit(coreDb, {
-    action: 'workspace.retire-quarantined',
-    actorId: actor.userId,
-    requestId: request.requestId,
-    workspaceId: request.workspaceId,
-  });
-  const registry = retireQuarantinedWorkspaceRegistry({
-    coreDb,
-    workspaceId: request.workspaceId,
-    expectedRegistryRevision: request.expectedRegistryRevision,
-  });
-  const result = WorkspaceRetirementResponseSchema.parse({
-    retirement: { ...registry, dataRetained: true, storageReclaimed: false },
-  });
-  recordLifecycleAudit(coreDb, {
-    action: 'workspace.retire-quarantined',
-    actorId: actor.userId,
-    requestId: request.requestId,
-    resource: `workspace:${request.workspaceId}`,
-    resourceRevision: registry.registryRevision,
-    subjectId: registry.ownerUserId,
-    workspaceId: request.workspaceId,
-    summary: 'Quarantined Workspace retired. Data retained; no storage reclaimed.',
-  });
-  const scope = { ...CORE_RECEIPT_OWNER, actorId: actor.userId };
-  const createdAt = new Date().toISOString();
-  receiptWriters.recordControlCommandRequestRecordInDb(coreDb, {
-    key: commandRequestKey('workspace.retire-quarantined', request.requestId, scope),
-    command: 'workspace.retire-quarantined',
-    requestId: request.requestId,
-    scope,
-    inputHash: commandInputHash(request),
-    response: { kind: 'workspace', id: request.workspaceId },
-    createdAt,
-    expiresAt: commandRequestExpiresAt(createdAt),
-  });
-  return result;
-}
-
-/** Rechecks current administrator authority without consulting Workspace content. */
-function requireRetirementAdministrator(coreDb: CoreDb, actor: Actor): void {
-  try {
-    requireAdministratorOperation(coreDb, actor, 'deployment.recover');
-  } catch (error) {
-    if (!(error instanceof DeploymentAdminRequiredError)) throw error;
-    throw new OperationError(
-      'deployment_admin_required',
-      'Current deployment administrator authority is required.',
-      403,
-      { cause: error }
-    );
-  }
-}
-
 /** Validates exact active registry, attributable quarantine and absence of another deletion owner. */
 function requireRetirableRegistry(
   coreDb: CoreDb,
@@ -855,36 +784,6 @@ function requireRetirableRegistry(
   );
   if (!quarantined) throw recoveryRequired();
   requireNoRetirementDeletion(coreDb, request);
-}
-
-/** Repeats only current native Core registry facts; process-local quarantine stays with actual posting. */
-function requireRetirableRegistryVersion(
-  coreDb: CoreDb,
-  request: RetireQuarantinedWorkspaceRequest
-): void {
-  const registry = getWorkspaceRegistryLifecycleFact(coreDb, request.workspaceId);
-  if (!registry || registry.status !== 'active') throw recoveryRequired();
-  if (registry.registryRevision !== request.expectedRegistryRevision) {
-    throw new OperationError('revision_conflict', 'Workspace registry revision changed.', 409);
-  }
-}
-
-/** A deletion descriptor remains a separate owner even after the target has drained. */
-function requireNoRetirementDeletion(
-  coreDb: CoreDb,
-  request: RetireQuarantinedWorkspaceRequest
-): void {
-  if (
-    listWorkspaceDeletionRequests(coreDb.dataRoot, request.workspaceId).some(
-      (record) => !isTerminalWorkspaceDeletionRequest(record)
-    )
-  ) {
-    throw new OperationError(
-      'workspace_deletion_in_progress',
-      'Another deletion request owns this Workspace.',
-      409
-    );
-  }
 }
 
 /** Reads only the original Core receipt, registry and matching AuditEvent; no unavailable Workspace is opened. */
@@ -1131,11 +1030,6 @@ function projectWorkspaceRelation(
   };
 }
 
-/** Creates the existing uniform family denial for caller admission and native publication. */
-export function accessDenied(): OperationError {
-  return new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
-}
-
 /** Requires exact current Core child lineage for one member operation. */
 function assertMemberLineage(coreDb: CoreDb, workspaceId: string, userId: string): void {
   const member = getWorkspaceMember(coreDb, workspaceId, userId);
@@ -1153,81 +1047,6 @@ function authorizedWorkspaceSummary(
   return AuthorizedWorkspaceSummarySchema.parse({
     ...projectWorkspaceRelation(coreDb, userId, workspaceId, administratorEligible),
     workspace: store.getWorkspace(workspaceId),
-  });
-}
-
-/** Fails closed when a request-owned lifecycle effect exists without its Core receipt. */
-export function requireNoLifecycleAudit(
-  coreDb: CoreDb,
-  input: {
-    readonly action: string;
-    readonly actorId: string;
-    readonly requestId: string;
-    readonly resource?: string;
-    readonly workspaceId?: string;
-  }
-): void {
-  const predicates = ['request_id = ?', 'action = ?', "outcome = 'succeeded'"];
-  const values: string[] = [input.requestId, input.action];
-  if (input.resource) {
-    predicates.push('resource = ?');
-    values.push(input.resource);
-  }
-  if (input.workspaceId) {
-    predicates.push('workspace_id = ?');
-    values.push(input.workspaceId);
-  }
-  const rows = coreDb.sqlite
-    .prepare(`SELECT * FROM audit_events WHERE ${predicates.join(' AND ')}`)
-    .all(...values);
-  const found = rows
-    .map(readAuditEventRowV1)
-    .some(({ actor }) => actor?.kind === 'user' && actor.id === input.actorId);
-  if (found) {
-    throw new OperationError(
-      'recovery_required',
-      'The command effect exists without its matching receipt.',
-      409
-    );
-  }
-}
-
-/** Input for one immutable Core lifecycle audit record. */
-interface LifecycleAuditInput {
-  /** Stable lifecycle action. */
-  readonly action: string;
-  /** Authenticated user actor. */
-  readonly actorId: string;
-  /** Exact request id. */
-  readonly requestId: string;
-  /** Redacted resource identity. */
-  readonly resource: string;
-  /** Positive resulting authority revision when applicable. */
-  readonly resourceRevision?: number;
-  /** Affected user when different from the actor. */
-  readonly subjectId?: string;
-  /** Redacted result summary. */
-  readonly summary: string;
-  /** Affected Workspace when applicable. */
-  readonly workspaceId?: string;
-}
-
-/** Records one successful Core-owned lifecycle mutation. */
-export function recordLifecycleAudit(coreDb: CoreDb, input: LifecycleAuditInput): void {
-  recordServerAuditEvent({
-    action: input.action,
-    actor: { id: input.actorId, kind: 'user' },
-    category: 'command',
-    coreDb,
-    outcome: 'succeeded',
-    requestId: input.requestId,
-    resource: input.resource,
-    ...(input.resourceRevision ? { resourceRevision: input.resourceRevision } : {}),
-    ...(input.subjectId && input.subjectId !== input.actorId
-      ? { subject: { id: input.subjectId, kind: 'user' as const } }
-      : {}),
-    summary: input.summary,
-    ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
   });
 }
 
@@ -1253,33 +1072,6 @@ function requireRecoveryState(
     throw recoveryRequired();
   }
   return recovery;
-}
-
-/** Reads one disabled-user projection for central receipt replay. */
-export function requireDisabledUser(
-  coreDb: CoreDb,
-  userId: string
-): z.infer<typeof DisableUserResponseSchema>['user'] {
-  const row = coreDb.sqlite
-    .prepare('SELECT id AS userId, status, disabled_at AS disabledAt FROM users WHERE id = ?')
-    .get(userId) as
-    | { readonly disabledAt: string | null; readonly status: string; readonly userId: string }
-    | undefined;
-  if (!row || row.status !== 'disabled' || !row.disabledAt) {
-    throw recoveryRequired();
-  }
-  return DisableUserResponseSchema.parse({
-    user: { disabledAt: row.disabledAt, status: 'disabled', userId: row.userId },
-  }).user;
-}
-
-/** Returns the uniform missing-receipt recovery failure. */
-function recoveryRequired(): OperationError {
-  return new OperationError(
-    'recovery_required',
-    'The command outcome cannot be proven from its current durable owners.',
-    409
-  );
 }
 
 /** Preserves typed refusals and the former sharing-specific unexpected failure outcome. */

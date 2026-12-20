@@ -12,12 +12,12 @@ export {
   NanoHostHarnessOutageError,
   NanoHostPhysicalAuthorityUnavailableError,
   type NanoHostRuntimeTargetRecord,
-  type NanoHostRuntimeTargetStatusObservation,
   type RecordNanoHostRuntimeTargetConnectionCloseInput,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
   type UpsertNanoHostRuntimeTargetInput,
 } from './nanohost-runtime-target-records.js';
+export type { NanoHostRuntimeTargetStatusObservation } from './nanohost-runtime-target-status.js';
 
 /** Captures exact coordinates before posting to the existing physical Core owner. */
 async function publishRuntimeTarget(db: CoreDb, input: ControlRuntimeTargetInput) {

@@ -15,10 +15,8 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import {
-  type NanoHostRuntimeTargetRecord,
-  readConfiguredNanoHostRuntimeTargetStatusAsync,
-} from '../runtime/nanohost-runtime-target-records.js';
+import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
+import { readConfiguredNanoHostRuntimeTargetStatusAsync } from '../runtime/nanohost-runtime-target-status.js';
 import type { StorageResult } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';

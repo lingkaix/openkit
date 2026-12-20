@@ -872,7 +872,8 @@
             "DeploymentAdminRequiredError",
             "currentScheduledTurnWorkspaceAuthority",
             "currentWorkerLineageWorkspaceAuthority",
-            "readCurrentWorkspacePolicy"
+            "readCurrentWorkspacePolicy",
+            "requireAdministratorOperation"
           ]
         },
         {
@@ -1187,6 +1188,7 @@
         "apps/nanocore/src/runtime/nanohost-compatibility.ts",
         "apps/nanocore/src/runtime/nanohost-object-exchange.ts",
         "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+        "apps/nanocore/src/runtime/nanohost-runtime-target-status.ts",
         "apps/nanocore/src/runtime/nanohost-runtime-target.ts",
         "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
         "apps/nanocore/src/storage/nanohost-epoch-invalidation-codecs.ts",
@@ -1269,9 +1271,16 @@
           "exports": [
             "NanoHostRuntimeTargetRecord",
             "getNanoHostRuntimeTarget",
-            "readConfiguredNanoHostRuntimeTargetStatusAsync",
             "requireStoredNanoHostPhysicalEpoch",
             "requireNanoHostPhysicalEpoch"
+          ]
+        },
+        {
+          "id": "P178",
+          "path": "apps/nanocore/src/runtime/nanohost-runtime-target-status.ts",
+          "exports": [
+            "NanoHostRuntimeTargetStatusObservation",
+            "readConfiguredNanoHostRuntimeTargetStatusAsync"
           ]
         },
         {
@@ -1770,6 +1779,7 @@
         "apps/nanocore/src/storage/workspace-restore-inventory.ts",
         "apps/nanocore/src/storage/workspace-restore.ts",
         "apps/nanocore/src/storage/workspace-sharing-codecs.ts",
+        "apps/nanocore/src/storage/workspace-lifecycle-receipts.ts",
         "apps/nanocore/src/storage/workspace-sharing-native.ts",
         "apps/nanocore/src/storage/workspace-storage-migration.ts",
         "apps/nanocore/src/storage/workspace-takeover-codecs.ts",
@@ -1822,6 +1832,16 @@
             "assertPublishedPersonalWorkspaceOwner",
             "beginWorkspaceInitialization",
             "quickChatWorkspaceIdForUser"
+          ]
+        },
+        {
+          "id": "P179",
+          "path": "apps/nanocore/src/storage/workspace-lifecycle-receipts.ts",
+          "exports": [
+            "accessDenied",
+            "recordLifecycleAudit",
+            "requireDisabledUser",
+            "requireNoLifecycleAudit"
           ]
         },
         {
@@ -2492,7 +2512,7 @@
         {
           "id": "P53",
           "path": "apps/nanocore/src/audit-events.ts",
-          "exports": ["recordWorkspaceAuditEvent", "auditEventFromRow"]
+          "exports": ["recordWorkspaceAuditEvent", "recordServerAuditEvent", "auditEventFromRow"]
         },
         {
           "id": "P34",
@@ -2518,7 +2538,7 @@
         {
           "id": "P107",
           "path": "apps/nanocore/src/config/mode.ts",
-          "exports": ["BootConfigError"]
+          "exports": ["BootConfigError", "CoreMode"]
         },
         {
           "id": "P176",
@@ -3167,6 +3187,36 @@
       "to": "Entry",
       "importers": ["apps/nanocore/src/workspace/repository-supply.ts"],
       "targets": ["apps/nanocore/src/config/workspace-config-lookup.ts"]
+    },
+    {
+      "from": "Hosts",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/runtime/nanohost-runtime-target-status.ts"],
+      "targets": ["apps/nanocore/src/config/mode.ts"]
+    },
+    {
+      "from": "Hosts",
+      "to": "Execution",
+      "importers": ["apps/nanocore/src/runtime/nanohost-runtime-target-status.ts"],
+      "targets": ["apps/nanocore/src/storage/core-write-reads.ts"]
+    },
+    {
+      "from": "Workspace",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/storage/workspace-lifecycle-receipts.ts"],
+      "targets": ["apps/nanocore/src/audit-events.ts", "apps/nanocore/src/operation-error.ts"]
+    },
+    {
+      "from": "Identity",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/auth/user-disable-native.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-lifecycle-receipts.ts"]
+    },
+    {
+      "from": "Execution",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/storage/control-store-admission.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-lifecycle-receipts.ts"]
     }
   ],
   "bridgeFiles": [

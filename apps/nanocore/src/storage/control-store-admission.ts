@@ -35,7 +35,6 @@ import {
   denySchedulerAdmissionEntry,
   retryDeniedSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
-import { accessDenied } from '../workspace-sharing-operations.js';
 import { parseStoredCommandScope } from './command-request-codecs.js';
 import {
   assertCommandRequestDbOwner,
@@ -119,6 +118,7 @@ import {
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { type StorageDecision, storageReceipt, storageRequestId } from './storage-owner.js';
+import { accessDenied } from './workspace-lifecycle-receipts.js';
 import { quickChatWorkspaceIdForUser } from './workspace-owner-records.js';
 import { hasCommittedWorkspaceQueueInput } from './workspace-queue-inputs.js';
 

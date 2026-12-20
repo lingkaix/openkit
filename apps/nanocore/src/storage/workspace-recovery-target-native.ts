@@ -28,7 +28,6 @@ import {
   getWorkspaceRegistryLifecycleFact,
   recoverDeletedWorkspaceRegistry,
 } from '../workspace-sharing.js';
-import { accessDenied } from '../workspace-sharing-operations.js';
 import { notExistsIdempotencyReceiptSql } from './command-request-records.js';
 import {
   assertControlProductWriter,
@@ -40,6 +39,7 @@ import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { insertWorkspaceStorageReceiptRow } from './receipt-table-writes.js';
 import type { WorkspaceBackupManifest } from './workspace-backup-bundle.js';
+import { accessDenied } from './workspace-lifecycle-receipts.js';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
 import {
   recordWorkspaceOwnerMembership,

@@ -1,16 +1,9 @@
-import {
-  type NanoHostRuntimeTargetStatusResponse,
-  NanoHostRuntimeTargetStatusResponseSchema,
-} from '@openkit/app-api-schemas';
-import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import type { CoreMode } from '../config/mode.js';
 import {
   assertControlProductWriter,
   type ControlReceiptWriters,
 } from '../storage/control-product-writer.js';
-import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import {
   readDurableOriginalCommitByKey,
   runSingleFileTransaction,
@@ -79,20 +72,6 @@ export interface NanoHostRuntimeTargetRecord {
   /** Admitted Host capacity; an older readiness announcement grants one slot. */
   readonly slotCount: number;
 }
-
-/** Fail-closed configured NanoHost RuntimeTarget observation shared by App API and administration. */
-export type NanoHostRuntimeTargetStatusObservation =
-  | { readonly ok: true; readonly status: NanoHostRuntimeTargetStatusResponse }
-  | {
-      readonly ok: false;
-      readonly code:
-        | 'nanohost_transport_admin_server_mode_required'
-        | 'nanohost_transport_storage_unavailable'
-        | 'nanohost_transport_config_unavailable'
-        | 'nanohost_runtime_target_not_found';
-      readonly message: string;
-      readonly httpStatus: 404 | 503;
-    };
 
 /** Input for recording current configured NanoHost readiness. */
 export interface UpsertNanoHostRuntimeTargetInput {
@@ -842,87 +821,6 @@ export function getNanoHostRuntimeTarget(
 ): NanoHostRuntimeTargetRecord | null {
   const row = selectNanoHostRuntimeTarget(owner, targetId);
   return row ? mapNanoHostRuntimeTargetRow(row) : null;
-}
-
-/**
- * Independent async off-Main status observation (W6): never waits on `TargetPublicationBarrier`
- * and never fabricates absence from `unavailable` or `failed-verification`.
- */
-export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
-  readonly readSnapshot?: (
-    targetId: string
-  ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
-  readonly mode: CoreMode;
-  readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'>;
-}): Promise<NanoHostRuntimeTargetStatusObservation> {
-  if (input.mode !== 'server') {
-    return {
-      ok: false,
-      code: 'nanohost_transport_admin_server_mode_required',
-      httpStatus: 404,
-      message: 'NanoHost transport administration is only available in server mode.',
-    };
-  }
-  const unavailable = {
-    ok: false,
-    code: 'nanohost_transport_storage_unavailable',
-    httpStatus: 503,
-    message: 'NanoHost transport token storage is unavailable.',
-  } as const;
-  if (!input.nanoHostConfig) {
-    return {
-      ok: false,
-      code: 'nanohost_transport_config_unavailable',
-      httpStatus: 503,
-      message: 'NanoHost deployment configuration is unavailable.',
-    };
-  }
-  if (!input.readSnapshot) return unavailable;
-  const observed = await input.readSnapshot(input.nanoHostConfig.identityId);
-  switch (observed.state) {
-    case 'unavailable':
-    case 'failed-verification':
-      return unavailable;
-    case 'proved-absent':
-      return {
-        ok: false,
-        code: 'nanohost_runtime_target_not_found',
-        httpStatus: 404,
-        message: 'Configured NanoHost RuntimeTarget is unavailable.',
-      };
-    case 'value': {
-      const target = observed.value;
-      if (
-        !target ||
-        target.identityId !== input.nanoHostConfig.identityId ||
-        target.deploymentId !== input.nanoHostConfig.deploymentId
-      ) {
-        return {
-          ok: false,
-          code: 'nanohost_runtime_target_not_found',
-          httpStatus: 404,
-          message: 'Configured NanoHost RuntimeTarget is unavailable.',
-        };
-      }
-      return {
-        ok: true,
-        status: NanoHostRuntimeTargetStatusResponseSchema.parse({
-          connectionGeneration: target.connectionGeneration,
-          deploymentId: target.deploymentId,
-          freshEmpty: target.freshEmpty,
-          identityId: target.identityId,
-          observedAt: target.observedAt,
-          physicalEpoch: target.physicalEpoch,
-          predecessorFenced: target.predecessorFenced,
-          ready: target.ready,
-        }),
-      };
-    }
-    default: {
-      const exhaustive: never = observed;
-      throw new Error(`Unhandled AsyncReadResult state: ${String(exhaustive)}`);
-    }
-  }
 }
 
 /** A nonempty manifest can grant carriage only on the already admitted physical Epoch. */

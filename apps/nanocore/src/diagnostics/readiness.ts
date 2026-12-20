@@ -3,7 +3,7 @@ import { observeAppUpdatePreflight } from '../app-update/preflight.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { OperationError } from '../operation-error.js';
 
-import { readConfiguredNanoHostRuntimeTargetStatusAsync } from '../runtime/nanohost-runtime-target-records.js';
+import { readConfiguredNanoHostRuntimeTargetStatusAsync } from '../runtime/nanohost-runtime-target-status.js';
 
 /** Projects independent readiness dimensions without claiming helper eligibility or a live host probe. */
 export async function observeOperationalReadiness(

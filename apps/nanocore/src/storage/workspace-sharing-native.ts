@@ -41,7 +41,6 @@ import {
   revokeWorkspaceInvitation,
   transferWorkspaceOwnership,
 } from '../workspace-sharing.js';
-import { accessDenied, applyControlWorkspaceRetirement } from '../workspace-sharing-operations.js';
 import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
 import {
   assertControlProductWriter,
@@ -51,6 +50,7 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import type { CoreDb } from './db.js';
 import { openWorkspaceGenerationSqliteForWorker, readWorkspaceLifecycle } from './db.js';
 import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
+import { accessDenied, applyControlWorkspaceRetirement } from './workspace-lifecycle-receipts.js';
 import { quickChatWorkspaceIdForUser } from './workspace-owner-records.js';
 import {
   type ControlCoreSharing,

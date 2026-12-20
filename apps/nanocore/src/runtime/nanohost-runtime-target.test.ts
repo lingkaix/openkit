@@ -44,7 +44,7 @@ import {
   type RecordNanoHostRuntimeTargetConnectionCloseInput,
   type UpsertNanoHostRuntimeTargetInput,
 } from './nanohost-runtime-target.js';
-import { readConfiguredNanoHostRuntimeTargetStatusAsync } from './nanohost-runtime-target-records.js';
+import { readConfiguredNanoHostRuntimeTargetStatusAsync } from './nanohost-runtime-target-status.js';
 
 const targetId = 'runtime-target-test';
 const physicalEpochA = 'hepoch_019af584-0000-7abc-8123-456789abcdef';

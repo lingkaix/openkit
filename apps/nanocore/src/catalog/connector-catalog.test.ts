@@ -10,6 +10,7 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, it, onTestFinished } from 'vitest';
+import { actionDiscovery } from '../administration/server-mcp-operations.js';
 import { listServerAuditEvents } from '../audit-events.js';
 import { createOperationInvocation } from '../operation-composition.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -36,13 +37,9 @@ import {
   resourceCatalogDocumentPath,
 } from './resource-catalog.js';
 
-const {
-  publishConnector,
-  connectorActions,
-  connectorStillBound,
-  operationView,
-  resolveConnectorAction,
-} = connectorCatalog;
+const { publishConnector, connectorActions, connectorStillBound, resolveConnectorAction } =
+  connectorCatalog;
+const { operationView } = actionDiscovery;
 const workspaceId = testEntityId('ws', 'food-chain');
 const connection = {
   connectionId: 'group',
