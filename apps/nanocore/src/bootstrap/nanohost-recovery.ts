@@ -11,8 +11,8 @@ import {
 } from '../runtime/execution-attempts.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
+import type { CreateReceiptSubject } from '../runtime/nanohost-create-evidence.js';
 import {
-  type CreateReceiptSubject,
   retainCreateEpochHold,
   retirePreGrantCreate,
 } from '../runtime/nanohost-create-settlement.js';

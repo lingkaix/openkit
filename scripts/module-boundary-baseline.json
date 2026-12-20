@@ -7267,8 +7267,7 @@
       "apps/nanocore/src/runtime/nanohost-effect-identity.ts": 1
     },
     "apps/nanocore/src/runtime/nanohost-create-settlement.ts": {
-      "apps/nanocore/src/lib/store.ts": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1
+      "apps/nanocore/src/lib/store.ts": 1
     },
     "apps/nanocore/src/runtime/nanohost-harness-records.ts": {
       "apps/nanocore/src/operation-contract.ts": 1,

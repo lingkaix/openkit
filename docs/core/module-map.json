@@ -1361,6 +1361,7 @@
         "apps/nanocore/src/runtime/nanohost-attempt-records.ts",
         "apps/nanocore/src/runtime/nanohost-attempt-recovery.ts",
         "apps/nanocore/src/runtime/nanohost-capture-anchors.ts",
+        "apps/nanocore/src/runtime/nanohost-create-evidence.ts",
         "apps/nanocore/src/runtime/nanohost-create-journal.ts",
         "apps/nanocore/src/runtime/nanohost-create-receipt.ts",
         "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
@@ -3103,6 +3104,12 @@
       "to": "Workspace",
       "importers": ["apps/nanocore/src/storage/control-store-admission.ts"],
       "targets": ["apps/nanocore/src/storage/workspace-owner-records.ts"]
+    },
+    {
+      "from": "Execution",
+      "to": "Supply",
+      "importers": ["apps/nanocore/src/runtime/nanohost-create-evidence.ts"],
+      "targets": ["apps/nanocore/src/runtime/aep-snapshot-ledger.ts"]
     }
   ],
   "bridgeFiles": [
