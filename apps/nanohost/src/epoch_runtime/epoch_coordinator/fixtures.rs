@@ -79,7 +79,9 @@ impl EpochCoordinator {
         policy: SandboxPolicy,
         mounts: &[StorageMount],
     ) -> Result<ReservedCreate, &'static str> {
-        self.create_reserved_incarnation_inner(request, spec, policy, mounts)
+        tokio::task::block_in_place(|| {
+            self.create_reserved_incarnation_inner(request, spec, policy, mounts)
+        })
     }
 
     pub(crate) fn stop_incarnation(
@@ -88,7 +90,7 @@ impl EpochCoordinator {
         origin: &str,
         name: &str,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        self.stop_incarnation_inner(id, origin, name)
+        tokio::task::block_in_place(|| self.stop_incarnation_inner(id, origin, name))
     }
 
     /// Builds admitted metadata and a ready identity projection without a deployed Sandbox.
@@ -464,7 +466,7 @@ impl EpochCoordinator {
         &self,
         command: &crate::durable_store::CollectCommand,
     ) -> Result<crate::durable_store::CollectionWorktree, &'static str> {
-        self.resolve_collection_inner(command)
+        tokio::task::block_in_place(|| self.resolve_collection_inner(command))
     }
 
     pub(crate) fn provider_capture_check_values(
@@ -500,7 +502,7 @@ impl EpochCoordinator {
         name: &str,
         deletion_timeout: Duration,
     ) -> Result<(), EpochFault> {
-        self.delete_sandbox_inner(name, deletion_timeout)
+        tokio::task::block_in_place(|| self.delete_sandbox_inner(name, deletion_timeout))
     }
 
     pub(crate) fn execute_lifecycle_effect(
@@ -511,13 +513,15 @@ impl EpochCoordinator {
         storage_mounts: Vec<StorageMount>,
         worker_bootstrap: Option<WorkerBootstrapRequest>,
     ) -> Result<LifecycleEffectOutput, LifecycleEffectError> {
-        self.execute_lifecycle_effect_inner(
-            request,
-            create_spec,
-            create_policy,
-            storage_mounts,
-            worker_bootstrap,
-        )
+        tokio::task::block_in_place(|| {
+            self.execute_lifecycle_effect_inner(
+                request,
+                create_spec,
+                create_policy,
+                storage_mounts,
+                worker_bootstrap,
+            )
+        })
     }
 
     // Boundary-test fixture helpers for the six Epoch scenarios in boundary_tests/epoch_scenario_tests.rs.
@@ -562,7 +566,7 @@ impl EpochCoordinator {
     }
 
     pub(crate) fn fixture_remove_credentials_after_absence(&mut self) -> Result<(), EpochFault> {
-        self.remove_credentials_after_absence()
+        tokio::task::block_in_place(|| self.remove_credentials_after_absence())
     }
 
     pub(crate) fn fixture_clear_current_sandbox(&mut self) {

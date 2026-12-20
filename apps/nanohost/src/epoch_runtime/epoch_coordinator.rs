@@ -2251,7 +2251,7 @@ impl EpochCoordinator {
             let mut rows = [self.incarnation_row(incarnation)];
             let address = BoundAddress::from_rows(scope, &mut rows, &incarnation.id)
                 .map_err(|_| "sandbox Create original address conflicts")?;
-            tokio::task::block_in_place(|| {
+            {
                 self.runtime.block_on(race_cancel_deadline(
                     self.client.create_projected_incarnation(
                         &address,
@@ -2264,7 +2264,7 @@ impl EpochCoordinator {
                     create_deadline,
                     cancel,
                 ))
-            })
+            }
             .map_err(|_| "sandbox Create interrupted after contact")?
         };
         let sandbox = match result {
@@ -2330,7 +2330,7 @@ impl EpochCoordinator {
             .and_then(|row| row.credentials.as_ref())
             .is_some_and(|carrier| {
                 let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
-                tokio::task::block_in_place(|| {
+                {
                     self.runtime
                         .block_on(crate::observe::observe_credential_mounts(
                             &obs_ctx,
@@ -2338,7 +2338,7 @@ impl EpochCoordinator {
                             &sandbox.id,
                             &sandbox.name,
                         ))
-                })
+                }
                 .ok_or("credential mount proof unavailable")
                 .and_then(|rows| carrier.verify_mounts(&rows))
                 .is_err()
@@ -2414,13 +2414,13 @@ impl EpochCoordinator {
         let mut rows = [self.incarnation_row(incarnation)];
         let address = BoundAddress::from_rows(scope, &mut rows, id)?;
         let effective = deadline.min(Instant::now() + Duration::from_secs(5));
-        let observed = tokio::task::block_in_place(|| {
+        let observed = {
             self.runtime.block_on(async {
                 race_cancel_deadline(self.client.inspect_incarnation(&address), effective, cancel)
                     .await
                     .map_err(|_| AddressError::Unknown)?
             })
-        })?;
+        }?;
         let observed = observed.ok_or(AddressError::Unknown)?;
         if observed.phase != openshell_sdk::SandboxPhase::Ready || observed.name != sandbox.name {
             return Err(AddressError::Conflict);
@@ -2619,7 +2619,7 @@ impl EpochCoordinator {
             return Err("Sandbox source projections unavailable".into());
         }
         // Closing is the first native cut and is monotonic across retries.
-        let admitted = tokio::task::block_in_place(|| {
+        let admitted = {
             let mut joined = ingress.close(name)?;
             while joined.is_none()
                 && Instant::now() < deadline
@@ -2634,7 +2634,7 @@ impl EpochCoordinator {
                 joined = ingress.close(name)?;
             }
             joined.ok_or("original Docker mutations remain unproved")
-        })?;
+        }?;
         let native = original.native_id.as_deref();
         if native.is_none() && (!rejected_create_absent || !admitted.is_empty()) {
             return Err("original native Sandbox identity unavailable".into());
@@ -2644,7 +2644,7 @@ impl EpochCoordinator {
         if let Some(resources) = resources {
             resources.bridge.take();
         }
-        let containers = tokio::task::block_in_place(|| {
+        let containers = {
             self.runtime.block_on(async {
                 race_cancel_deadline(
                     super::StopContainers::observe(
@@ -2661,13 +2661,13 @@ impl EpochCoordinator {
                 .await
                 .map_err(|_| "original Sandbox stop allowance ended")?
             })
-        })?;
+        }?;
         let resource_summary = native.and_then(|native| {
             if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
                 return None;
             }
             let obs_ctx = self.test_observe_ctx(deadline.saturating_duration_since(Instant::now()));
-            tokio::task::block_in_place(|| {
+            {
                 self.runtime.block_on(async {
                     race_cancel_deadline(
                         observe_sandbox_before_stop(
@@ -2689,7 +2689,7 @@ impl EpochCoordinator {
                     .ok()
                     .flatten()
                 })
-            })
+            }
         });
         containers.freeze(deadline)?;
         if let Some(sources) = sources {
@@ -2702,9 +2702,7 @@ impl EpochCoordinator {
         containers.kill_join(deadline)?;
         if let Some(resources) = resources {
             if let Some(monitor) = resources.bootstrap.take() {
-                let _ = tokio::task::block_in_place(|| {
-                    self.runtime.block_on(monitor.stop_and_join(deadline))
-                });
+                let _ = self.runtime.block_on(monitor.stop_and_join(deadline));
             }
             if let Some(carrier) = &mut resources.credentials {
                 carrier.remove_after_absence()?;
@@ -2716,13 +2714,13 @@ impl EpochCoordinator {
             sources.require_absent(name)?;
             sources.require_carrier_absent(&self.run_root, name)?;
         }
-        tokio::task::block_in_place(|| {
+        {
             self.runtime.block_on(async {
                 race_cancel_deadline(containers.remove_and_prove(deadline), deadline, cancel)
                     .await
                     .map_err(|_| "original Sandbox stop allowance ended")?
             })
-        })?;
+        }?;
         if Instant::now() >= deadline {
             return Err("original Sandbox stop allowance ended".into());
         }
@@ -2732,7 +2730,7 @@ impl EpochCoordinator {
         if let Some(row) = self.live_sandboxes.get_mut(&original.id)
             && !row.providers.is_empty()
         {
-            tokio::task::block_in_place(|| {
+            {
                 self.runtime.block_on(async {
                     race_cancel_deadline(
                         self.client.remove_static_providers(&row.providers),
@@ -2743,7 +2741,7 @@ impl EpochCoordinator {
                     .map_err(|_| "Sandbox Provider cleanup unproved")?
                     .map_err(|_| "Sandbox Provider cleanup unproved")
                 })
-            })?;
+            }?;
             row.providers.clear();
         }
         if Instant::now() >= deadline {
@@ -2788,7 +2786,7 @@ impl EpochCoordinator {
             sources.require_carrier_absent(&self.run_root, name)?;
         }
         let native = original.native_id.as_deref();
-        tokio::task::block_in_place(|| {
+        {
             self.runtime.block_on(async {
                 race_cancel_deadline(
                     async {
@@ -2828,7 +2826,7 @@ impl EpochCoordinator {
                 .await
                 .map_err(|_| "original Sandbox stop re-proof allowance ended")?
             })
-        })?;
+        }?;
         self.persistent_volumes
             .require_stopped_writer_detached(name, &original.storage)
     }
@@ -2972,7 +2970,7 @@ impl EpochCoordinator {
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn remove_credentials_after_absence(&mut self) -> Result<(), EpochFault> {
         if !self.static_provider_bindings.is_empty() {
-            let result = tokio::task::block_in_place(|| {
+            let result = {
                 self.runtime.block_on(async {
                     crate::exec_core::ExecDeadline::from_std_deadline(
                         Instant::now() + Duration::from_secs(90),
@@ -2984,7 +2982,7 @@ impl EpochCoordinator {
                     .await
                     .map_err(|_| EpochFault::DeleteOutcomeUncertain)?
                 })
-            });
+            };
             self.settle(result)?;
             self.static_provider_bindings.clear();
         }
@@ -3122,13 +3120,13 @@ impl EpochCoordinator {
         else {
             return self.settle(Err(EpochFault::IdentityMismatch));
         };
-        let result = tokio::task::block_in_place(|| {
+        let result = {
             self.runtime.block_on(self.client.delete_sandbox(
                 name,
                 Some(&sandbox.id),
                 deletion_timeout,
             ))
-        });
+        };
         self.settle(result)?;
         self.settle_definite_sandbox_deletion(name)
     }
@@ -3201,7 +3199,7 @@ impl EpochCoordinator {
             worker_bootstrap
         };
         let lifecycle_timeout = Duration::from_secs(120);
-        let (result, resource_summary) = tokio::task::block_in_place(|| {
+        let (result, resource_summary) = {
             self.runtime.block_on(async {
                 let operation_deadline = tokio::time::Instant::now() + lifecycle_timeout;
                 let client = &self.client;
@@ -3253,7 +3251,7 @@ impl EpochCoordinator {
                     (dispatch(None).await, None)
                 }
             })
-        });
+        };
         let result = self.settle(result)?;
         let state = match result {
             LifecycleEffectResult::SandboxCreateFailed => {
@@ -3269,7 +3267,7 @@ impl EpochCoordinator {
                         .map_err(Into::into);
                 }
                 if let Some(carrier) = &self.credential_carrier
-                    && tokio::task::block_in_place(|| {
+                    && {
                         let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
                         self.runtime
                             .block_on(crate::observe::observe_credential_mounts(
@@ -3278,7 +3276,7 @@ impl EpochCoordinator {
                                 &sandbox.id,
                                 &sandbox.name,
                             ))
-                    })
+                    }
                     .ok_or("credential mount proof unavailable")
                     .and_then(|rows| carrier.verify_mounts(&rows))
                     .is_err()
@@ -3435,7 +3433,7 @@ impl EpochCoordinator {
             format!("{} {}\n", request.sha256, request.byte_length)
         };
         let mut acknowledgement = Vec::new();
-        let result = tokio::task::block_in_place(|| {
+        let result = {
             self.runtime.block_on(self.client.exec_sandbox_interactive(
                 &sandbox.name,
                 &command,
@@ -3444,7 +3442,7 @@ impl EpochCoordinator {
                 &mut acknowledgement,
                 expected.len(),
             ))
-        });
+        };
         match result {
             Ok(result) if result.exit_status == 0 && acknowledgement == expected.as_bytes() => {
                 let carriage = EffectCarriage::reference(
@@ -3531,7 +3529,7 @@ impl EpochCoordinator {
             row.credential_view = Some(carrier.mount_view());
             mount
         };
-        let rows = tokio::task::block_in_place(|| {
+        let rows = {
             let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
             self.runtime
                 .block_on(crate::observe::observe_credential_mounts(
@@ -3540,7 +3538,7 @@ impl EpochCoordinator {
                     &sandbox.id,
                     &sandbox.name,
                 ))
-        })
+        }
         .ok_or("credential mount proof unavailable")?;
         self.live_sandboxes
             .get(&id)
@@ -3560,7 +3558,7 @@ impl EpochCoordinator {
             .map_err(|_| "credential import integrity unavailable")?;
         let expected = b"OPENKIT_CREDENTIAL_MOUNT_V1\n";
         let mut acknowledgement = Vec::new();
-        let result = tokio::task::block_in_place(|| {
+        let result = {
             self.runtime.block_on(self.client.exec_sandbox_interactive(
                 &sandbox.name,
                 &command,
@@ -3569,7 +3567,7 @@ impl EpochCoordinator {
                 &mut acknowledgement,
                 expected.len(),
             ))
-        })
+        }
         .map_err(|_| "credential mount view unavailable")?;
         if result.exit_status != 0 || acknowledgement != expected {
             return Err("credential mount view unavailable");
@@ -3624,7 +3622,7 @@ impl EpochCoordinator {
             crate::exec_core::FileStage::create(&self.file_staging_root, request.byte_length, 0)
                 .map_err(|_| "file.export capacity unavailable")?;
         let mut empty = std::io::empty();
-        let result = tokio::task::block_in_place(|| {
+        let result = {
             self.runtime.block_on(self.client.exec_sandbox_interactive(
                 &sandbox.name,
                 &command,
@@ -3633,7 +3631,7 @@ impl EpochCoordinator {
                 &mut stage,
                 request.byte_length as usize,
             ))
-        });
+        };
         match result {
             Ok(result) if result.exit_status == 0 => {
                 let retained = stage_export(request, stage, terminal_barrier_proved);

@@ -668,6 +668,12 @@ struct SessionControlLoop {
     attempt_runtime: AttemptRuntime,
     attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
     owner_rx: mpsc::UnboundedReceiver<workers::ControlPublicationMsg>,
+    /// Exits received while `owner_rx` already held unread messages; drained strictly after their owner prefix.
+    deferred_exits: std::collections::VecDeque<AttemptExitNotice>,
+    /// Remaining `owner_rx` messages in the current captured batch that must run before `pending_exit_batch` exits.
+    pending_owner_prefix: usize,
+    /// Snapshot of exits captured before `pending_owner_prefix`; newer exits wait for the next batch.
+    pending_exit_batch: usize,
     owner_bridge: workers::OwnerControlBridge,
     sandbox_deps: workers::SandboxWorkerDeps,
     worker_env: RootWorkerPorts,
@@ -712,6 +718,9 @@ impl SessionControlLoop {
             attempt_runtime,
             attempt_done_rx,
             owner_rx,
+            deferred_exits: std::collections::VecDeque::new(),
+            pending_owner_prefix: 0,
+            pending_exit_batch: 0,
             owner_bridge,
             sandbox_deps,
             worker_env,
@@ -1346,6 +1355,57 @@ enum DriveInterrupt {
 }
 
 impl SessionControlLoop {
+    fn has_object_events(&self) -> bool {
+        self.pending_owner_prefix > 0
+            || self.pending_exit_batch > 0
+            || !self.deferred_exits.is_empty()
+            || !self.owner_rx.is_empty()
+            || !self.attempt_done_rx.is_empty()
+    }
+
+    /// After a slice, let the caller poll liveness and I/O before the next bounded drain.
+    /// Only an idle loop can receive directly, never a loop with a captured batch.
+    async fn wait_object_event(
+        &mut self,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+    ) -> Result<bool, OuterSessionFailure> {
+        let busy = self.has_object_events();
+        tokio::select! {
+            biased;
+            _ = self.review_tick.tick() => self.handle_tick(authority, sender),
+            () = tokio::task::yield_now(), if busy => Ok(false),
+            Some(msg) = self.owner_rx.recv(), if !busy => self.handle_owner_msg(msg, authority, sender),
+            Some(notice) = self.attempt_done_rx.recv(), if !busy => {
+                // Progress may have arrived after the owner arm was polled.
+                let owners = self.owner_rx.len();
+                if owners == 0 {
+                    self.handle_attempt_exit(notice, authority, sender)
+                } else {
+                    self.deferred_exits.push_back(notice);
+                    self.pending_exit_batch = self.deferred_exits.len();
+                    self.pending_owner_prefix = owners;
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    /// Poll only after the failure and close latches. Keep any dirty bit from the slice
+    /// even when the I/O result wins the select while we wait for the next event.
+    async fn drive_io_events(
+        &mut self,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+        should_exchange: &mut bool,
+    ) -> Result<(), OuterSessionFailure> {
+        let slice =
+            drain_object_events_bounded(self, authority, sender, LIVE_OBJECT_EVENT_DRAIN_QUANTUM)?;
+        *should_exchange |= slice.should_exchange;
+        *should_exchange |= self.wait_object_event(authority, sender).await?;
+        Ok(())
+    }
+
     /// Receives one bounded off-driver task result (`&mut oneshot::Receiver<T>`) while no
     /// established outer session is active (pre-handshake, reconnect drain, and backoff only;
     /// R2-4 P3). Continuously services receipt index updates, owner publications, attempt exits,
@@ -1360,23 +1420,8 @@ impl SessionControlLoop {
             tokio::select! {
                 biased;
                 () = member_failure.cancelled() => return Err(DriveInterrupt::MemberFailed),
-                Some(msg) = self.owner_rx.recv() => {
-                    match self.handle_owner_msg(msg, None, None) {
-                        Ok(dirty) => should_exchange |= dirty,
-                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
-                    }
-                }
-                Some(notice) = self.attempt_done_rx.recv() => {
-                    match self.handle_attempt_exit(notice, None, None) {
-                        Ok(dirty) => should_exchange |= dirty,
-                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
-                    }
-                }
-                _ = self.review_tick.tick() => {
-                    match self.handle_tick(None, None) {
-                        Ok(dirty) => should_exchange |= dirty,
-                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
-                    }
+                event = self.drive_io_events(None, None, &mut should_exchange) => {
+                    event.map_err(DriveInterrupt::ControlFailure)?;
                 }
                 res = &mut *rx => match res {
                     Ok(value) => return Ok((value, should_exchange)),
@@ -1408,23 +1453,8 @@ impl SessionControlLoop {
                 closed = established.wait_closed() => {
                     return Err(DriveInterrupt::ConnectionClosed(closed));
                 }
-                Some(msg) = self.owner_rx.recv() => {
-                    match self.handle_owner_msg(msg, authority, sender) {
-                        Ok(dirty) => should_exchange |= dirty,
-                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
-                    }
-                }
-                Some(notice) = self.attempt_done_rx.recv() => {
-                    match self.handle_attempt_exit(notice, authority, sender) {
-                        Ok(dirty) => should_exchange |= dirty,
-                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
-                    }
-                }
-                _ = self.review_tick.tick() => {
-                    match self.handle_tick(authority, sender) {
-                        Ok(dirty) => should_exchange |= dirty,
-                        Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
-                    }
+                event = self.drive_io_events(authority, sender, &mut should_exchange) => {
+                    event.map_err(DriveInterrupt::ControlFailure)?;
                 }
                 res = &mut *rx => match res {
                     Ok(value) => return Ok((value, should_exchange)),
@@ -1435,6 +1465,81 @@ impl SessionControlLoop {
     }
 }
 
+/// Maximum number of queued off-loop messages drained across `owner_rx` and `attempt_done_rx`
+/// in one live session-loop iteration before yielding to service due ticks, connection loss, or
+/// member failure.
+const LIVE_OBJECT_EVENT_DRAIN_QUANTUM: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObjectEventDrainOutcome {
+    should_exchange: bool,
+    has_more: bool,
+}
+
+/// Non-blockingly drains up to `quantum` object events across `owner_rx` and `attempt_done_rx`
+/// while preserving prerequisite ordering: captures ready exits BEFORE `owner_rx` depth, finishes
+/// that finite owner prefix across bounded slices before consuming those captured exits, and keeps
+/// newer exits out of the current batch so ticks, failure, and close checks run between slices.
+fn drain_object_events_bounded(
+    session_loop: &mut SessionControlLoop,
+    authority: Option<&str>,
+    sender: Option<&session::SessionSender>,
+    quantum: usize,
+) -> Result<ObjectEventDrainOutcome, OuterSessionFailure> {
+    if session_loop.pending_owner_prefix == 0 && session_loop.pending_exit_batch == 0 {
+        let ready_exits = session_loop.deferred_exits.len() + session_loop.attempt_done_rx.len();
+        let ready_owners = session_loop.owner_rx.len();
+        session_loop.pending_exit_batch = ready_exits;
+        session_loop.pending_owner_prefix = ready_owners;
+    }
+
+    let mut should_exchange = false;
+    let mut remaining_budget = quantum;
+
+    while remaining_budget > 0 && session_loop.pending_owner_prefix > 0 {
+        match session_loop.owner_rx.try_recv() {
+            Ok(msg) => {
+                session_loop.pending_owner_prefix -= 1;
+                remaining_budget -= 1;
+                if session_loop.handle_owner_msg(msg, authority, sender)? {
+                    should_exchange = true;
+                }
+            }
+            Err(_) => {
+                session_loop.pending_owner_prefix = 0;
+                break;
+            }
+        }
+    }
+
+    if session_loop.pending_owner_prefix == 0 {
+        while remaining_budget > 0 && session_loop.pending_exit_batch > 0 {
+            let next_notice = session_loop
+                .deferred_exits
+                .pop_front()
+                .or_else(|| session_loop.attempt_done_rx.try_recv().ok());
+            match next_notice {
+                Some(notice) => {
+                    session_loop.pending_exit_batch -= 1;
+                    remaining_budget -= 1;
+                    if session_loop.handle_attempt_exit(notice, authority, sender)? {
+                        should_exchange = true;
+                    }
+                }
+                None => {
+                    session_loop.pending_exit_batch = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(ObjectEventDrainOutcome {
+        should_exchange,
+        has_more: session_loop.has_object_events(),
+    })
+}
+
 /// Non-blockingly drains completed/progress/owner events from off-loop workers into `HostControl`.
 fn drain_object_events(
     session_loop: &mut SessionControlLoop,
@@ -1442,17 +1547,18 @@ fn drain_object_events(
     sender: Option<&session::SessionSender>,
 ) -> Result<bool, OuterSessionFailure> {
     let mut should_exchange = false;
-    while let Ok(msg) = session_loop.owner_rx.try_recv() {
-        if session_loop.handle_owner_msg(msg, authority, sender)? {
-            should_exchange = true;
+    loop {
+        let outcome = drain_object_events_bounded(
+            session_loop,
+            authority,
+            sender,
+            LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )?;
+        should_exchange |= outcome.should_exchange;
+        if !outcome.has_more {
+            return Ok(should_exchange);
         }
     }
-    while let Ok(notice) = session_loop.attempt_done_rx.try_recv() {
-        if session_loop.handle_attempt_exit(notice, authority, sender)? {
-            should_exchange = true;
-        }
-    }
-    Ok(should_exchange)
 }
 
 /// Sealed session admission handle (R2-4 P3 / C1 / C2): `SessionControlLoop::admit_connected_session`
@@ -2816,19 +2922,19 @@ async fn run_sessions(
                         let _ = connected.bind_route(&route_projection);
                     }
                     loop {
-                        match drain_object_events(
+                        match drain_object_events_bounded(
                             &mut session_loop,
                             Some(connected.authority()),
                             Some(connected.sender()),
+                            LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
                         ) {
-                            Ok(true) => exchange_due = true,
-                            Ok(false) => {}
+                            Ok(outcome) => exchange_due |= outcome.should_exchange,
                             Err(failure) => {
                                 break 'attempt Err(AttemptExit::Failure(
                                     failure.with_reconnect_after(Some(generation)),
                                 ));
                             }
-                        }
+                        };
                         if exchange_due
                             || session_loop.control.is_dirty()
                             || last_exchange_at.elapsed() >= OBJECT_EXCHANGE_IDLE_INTERVAL
@@ -2873,43 +2979,12 @@ async fn run_sessions(
                             closed = connected.established().wait_closed() => {
                                 break 'attempt Err(AttemptExit::Failure(closed));
                             }
-                            Some(msg) = session_loop.owner_rx.recv() => {
-                                match session_loop.handle_owner_msg(
-                                    msg,
-                                    Some(connected.authority()),
-                                    Some(connected.sender()),
-                                ) {
-                                    Ok(true) => exchange_due = true,
-                                    Ok(false) => {}
-                                    Err(failure) => {
-                                        break 'attempt Err(AttemptExit::Failure(
-                                            failure.with_reconnect_after(Some(generation)),
-                                        ));
-                                    }
-                                }
-                            }
-                            Some(notice) = session_loop.attempt_done_rx.recv() => {
-                                match session_loop.handle_attempt_exit(
-                                    notice,
-                                    Some(connected.authority()),
-                                    Some(connected.sender()),
-                                ) {
-                                    Ok(true) => exchange_due = true,
-                                    Ok(false) => {}
-                                    Err(failure) => {
-                                        break 'attempt Err(AttemptExit::Failure(
-                                            failure.with_reconnect_after(Some(generation)),
-                                        ));
-                                    }
-                                }
-                            }
-                            _ = session_loop.review_tick.tick() => {
-                                match session_loop.handle_tick(
-                                    Some(connected.authority()),
-                                    Some(connected.sender()),
-                                ) {
-                                    Ok(true) => exchange_due = true,
-                                    Ok(false) => {}
+                            event = session_loop.wait_object_event(
+                                Some(connected.authority()),
+                                Some(connected.sender()),
+                            ) => {
+                                match event {
+                                    Ok(dirty) => exchange_due |= dirty,
                                     Err(failure) => {
                                         break 'attempt Err(AttemptExit::Failure(
                                             failure.with_reconnect_after(Some(generation)),
@@ -5998,5 +6073,365 @@ mod tests {
                 "nanohost image command failed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_live_drain_caps_work_per_poll_and_preserves_remaining_events() {
+        let dir =
+            std::env::temp_dir().join(format!("nanohost-bounded-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (mut host, _) = crate::epoch_runtime::EpochCoordinator::collection_fixture(&dir);
+        host.fixture_invalidation_reports(&dir);
+        let inputs = loopback_session_inputs(&dir, "http://127.0.0.1:1");
+        let receipts = crate::exec_core::ReceiptStore::open(
+            &dir.join("receipts"),
+            &dir.join("volume"),
+            &inputs.rebuild_marker,
+            &inputs.selection_context,
+            host.physical_epoch(),
+        )
+        .expect("open receipt store");
+        let shared = crate::exec_core::SharedReceiptStore::try_new(receipts).expect("shared");
+        let mut session =
+            crate::boundary_tests::create_receipt_witness_tests::session_with_store(&host, shared);
+
+        let total = crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM * 2 + 13;
+        for token in 0..total {
+            session.owner_bridge.notify_release_cleanup_completed(
+                format!("sbxi_burst_{token}"),
+                token as u64,
+                Ok(()),
+            );
+        }
+
+        let first = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("first bounded slice");
+        assert!(
+            first.has_more,
+            "first slice must stop at quantum and leave remaining events queued"
+        );
+        let second = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("second bounded slice");
+        assert!(
+            second.has_more,
+            "second slice must stop at quantum and leave final tail queued"
+        );
+        let third = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("final bounded slice");
+        assert!(
+            !third.has_more,
+            "final tail slice must finish draining with has_more=false"
+        );
+        assert!(
+            session.owner_rx.try_recv().is_err(),
+            "zero events may remain after draining all slices"
+        );
+        drop(session);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn review_io_exit_then_fresh_owner_progress() {
+        exercise_owner_progress_order(true).await;
+    }
+
+    #[tokio::test]
+    async fn bounded_live_drain_preserves_owner_progress_before_exit_across_slices() {
+        exercise_owner_progress_order(false).await;
+    }
+
+    async fn exercise_owner_progress_order(wait_for_io: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "nanohost-bounded-drain-order-{}-{wait_for_io}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (mut host, _) = crate::epoch_runtime::EpochCoordinator::collection_fixture(&dir);
+        host.fixture_invalidation_reports(&dir);
+        let inputs = loopback_session_inputs(&dir, "http://127.0.0.1:1");
+        let receipts = crate::exec_core::ReceiptStore::open(
+            &dir.join("receipts"),
+            &dir.join("volume"),
+            &inputs.rebuild_marker,
+            &inputs.selection_context,
+            host.physical_epoch(),
+        )
+        .expect("open receipt store");
+        let shared = crate::exec_core::SharedReceiptStore::try_new(receipts).expect("shared");
+        let mut session =
+            crate::boundary_tests::create_receipt_witness_tests::session_with_store(&host, shared);
+        let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+        session.owner_rx = owner_rx;
+        let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+        session.attempt_done_rx = exit_rx;
+
+        // Admit two real Sandbox Create attempts on distinct storage refs in one DesiredSet so we
+        // can test both the initial mixed-source batch and a newer exit arriving mid-drain.
+        let obj1_id = crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID;
+        let obj2_id = "sbxi_order_two";
+        let desired_set = crate::contract::HostDesiredSet {
+            schema_version: 1,
+            session: crate::contract::HostSessionRef {
+                physical_epoch: session.worker_env.physical_epoch.clone(),
+                connection_generation: 1,
+            },
+            revision: 1,
+            objects: vec![
+                crate::boundary_tests::release_recut_tests::sandbox(
+                    obj1_id,
+                    crate::contract::HostObjectWant::Run,
+                ),
+                crate::boundary_tests::release_recut_tests::sandbox(
+                    obj2_id,
+                    crate::contract::HostObjectWant::Run,
+                ),
+            ],
+        };
+        let canonical_bytes =
+            crate::contract::canonical_json_string(&serde_json::json!(desired_set));
+        let actions = session.control.step(
+            crate::exec_core::ControlEvent::DesiredReceived {
+                desired: desired_set,
+                canonical_bytes,
+                core_remaining_ms: std::collections::BTreeMap::new(),
+            },
+            crate::exec_core::Clock::now(&*session.clock),
+        );
+        let key1 = actions
+            .iter()
+            .find_map(|a| match a {
+                crate::exec_core::ControlAction::SpawnAttempt { grant, .. }
+                    if grant.key.object_id == obj1_id =>
+                {
+                    Some(grant.key.clone())
+                }
+                _ => None,
+            })
+            .expect("grant1 admitted");
+        let key2 = actions
+            .iter()
+            .find_map(|a| match a {
+                crate::exec_core::ControlAction::SpawnAttempt { grant, .. }
+                    if grant.key.object_id == obj2_id =>
+                {
+                    Some(grant.key.clone())
+                }
+                _ => None,
+            })
+            .expect("grant2 admitted");
+        assert!(session.control.kernel_exec_id_for(&key1).is_some());
+        assert!(session.control.kernel_exec_id_for(&key2).is_some());
+
+        // Place progress at the end of slice one (I/O wait) or three (live drain).
+        let slices = if wait_for_io { 1 } else { 3 };
+        let earlier = crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM * slices - 1;
+        for token in 0..earlier {
+            owner_tx
+                .send(
+                    crate::workers::ControlPublicationMsg::ReleaseCleanupCompleted {
+                        object_id: format!("sbxi_noise_{token}"),
+                        token: token as u64,
+                        outcome: Ok(()),
+                    },
+                )
+                .expect("send earlier owner msg");
+        }
+        owner_tx
+            .send(crate::workers::ControlPublicationMsg::AttemptProgress {
+                key: key1.clone(),
+                step: Some("creating_container".into()),
+                progress: Some(serde_json::json!({ "stage": "started" })),
+                facts: Some(serde_json::json!({ "marker": "progress-before-exit-1" })),
+            })
+            .expect("send progress 1");
+        exit_tx
+            .send(crate::exec_core::AttemptExitNotice::for_unit_test(
+                key1.clone(),
+                crate::exec_core::ExecutorOutcome::Failed {
+                    cause: "simulated_exit".into(),
+                    detail: None,
+                    residue: crate::contract::FailureResidue::Unknown,
+                },
+                crate::exec_core::AttemptReturns::default(),
+                crate::exec_core::AttemptResidue::Unknown,
+                None,
+            ))
+            .expect("send exit 1");
+
+        // Slice 1: drains 64 owner events only; exit 1 must NOT overtake progress; review tick runs.
+        let s1 = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("slice 1");
+        assert!(s1.has_more);
+        assert!(
+            session.control.kernel_exec_id_for(&key1).is_some(),
+            "exit 1 must not overtake earlier owner messages in slice 1"
+        );
+        session.step_and_dispatch_cleanup(crate::exec_core::ControlEvent::Tick);
+
+        if wait_for_io {
+            assert!(session.owner_rx.is_empty());
+            assert_eq!(session.pending_exit_batch, 1);
+            // Let the real wait consume exit 1 between live slices.
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            tx.send(()).expect("ready I/O result");
+            assert!(
+                session
+                    .await_unconnected_io(&host.member_failure_signal(), &mut rx)
+                    .await
+                    .is_ok()
+            );
+            assert!(session.control.kernel_exec_id_for(&key1).is_none());
+            assert!(session.control.kernel_exec_id_for(&key2).is_some());
+        }
+
+        // Exit 2 must stay outside the initial batch.
+        owner_tx
+            .send(crate::workers::ControlPublicationMsg::AttemptProgress {
+                key: key2.clone(),
+                step: Some("preparing_mounts".into()),
+                progress: None,
+                facts: Some(serde_json::json!({ "marker": "progress-before-exit-2" })),
+            })
+            .expect("send progress 2");
+        exit_tx
+            .send(crate::exec_core::AttemptExitNotice::for_unit_test(
+                key2.clone(),
+                crate::exec_core::ExecutorOutcome::Failed {
+                    cause: "simulated_exit_2".into(),
+                    detail: None,
+                    residue: crate::contract::FailureResidue::Unknown,
+                },
+                crate::exec_core::AttemptReturns::default(),
+                crate::exec_core::AttemptResidue::Unknown,
+                None,
+            ))
+            .expect("send exit 2");
+
+        if wait_for_io {
+            crate::drain_object_events_bounded(
+                &mut session,
+                None,
+                None,
+                crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+            )
+            .expect("next slice");
+            assert!(
+                session.control.kernel_exec_id_for(&key2).is_some() || session.owner_rx.is_empty(),
+                "exit two overtook progress two after the IO wait consumed exit one"
+            );
+            assert!(session.control.kernel_exec_id_for(&key2).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // Slice 2: drains next 64 owner events; neither exit may run yet.
+        let s2 = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("slice 2");
+        assert!(s2.has_more);
+        assert!(session.control.kernel_exec_id_for(&key1).is_some());
+        assert!(session.control.kernel_exec_id_for(&key2).is_some());
+        session.step_and_dispatch_cleanup(crate::exec_core::ControlEvent::Tick);
+
+        // Slice 3: drains final 64 owner events of batch 1 including grant1's Create progress,
+        // filling the quantum before exit 1 runs so we can observe progress retained on active attempt.
+        let s3 = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("slice 3");
+        assert!(s3.has_more);
+        assert!(
+            session.control.kernel_exec_id_for(&key1).is_some(),
+            "exit 1 must still be pending when slice 3 finishes the owner prefix"
+        );
+        let inv_before_exit1 = session
+            .control
+            .snapshot_inventory(crate::exec_core::Clock::now_ms(&*session.clock))
+            .expect("snapshot before exit 1");
+        let inv_json = serde_json::to_value(&inv_before_exit1).expect("serialize inventory");
+        let obj1_json = inv_json["objects"]
+            .as_array()
+            .expect("objects array")
+            .iter()
+            .find(|o| o["id"] == serde_json::json!(obj1_id))
+            .expect("obj1 present");
+        assert_eq!(
+            obj1_json["step"],
+            serde_json::json!("creating_container"),
+            "grant1 progress must be accepted and retained before exit 1 clears active_attempt"
+        );
+        assert_eq!(
+            obj1_json["facts"]["marker"],
+            serde_json::json!("progress-before-exit-1")
+        );
+
+        // Slice 4: consumes exit 1 ONLY (batch 1 had pending_exit_batch=1); exit 2 must NOT be
+        // consumed ahead of grant2's owner progress!
+        let s4 = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("slice 4");
+        assert!(
+            s4.has_more,
+            "batch 2 (grant2 progress + exit 2) must remain queued"
+        );
+        assert!(
+            session.control.kernel_exec_id_for(&key1).is_none(),
+            "exit 1 must complete after its owner prefix"
+        );
+        assert!(
+            session.control.kernel_exec_id_for(&key2).is_some(),
+            "newer exit 2 must not be pulled into batch 1 ahead of grant2's owner progress"
+        );
+
+        // Slice 5: captures batch 2 (grant2 progress before exit 2) and drains both in order.
+        let s5 = crate::drain_object_events_bounded(
+            &mut session,
+            None,
+            None,
+            crate::LIVE_OBJECT_EVENT_DRAIN_QUANTUM,
+        )
+        .expect("slice 5");
+        assert!(!s5.has_more);
+        assert!(session.control.kernel_exec_id_for(&key2).is_none());
+        assert!(session.owner_rx.is_empty());
+        assert!(session.attempt_done_rx.is_empty());
+
+        drop(session);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

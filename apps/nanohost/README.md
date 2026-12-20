@@ -226,10 +226,12 @@ Line 36 of the persistent Worker environments plan in Git revision `17c878fed` r
 
 Format checks must invoke the pinned toolchain from `apps/nanohost/mise.toml`, for example `rustfmt +1.100.0 --edition 2024 --check <files>` (or `cargo +1.100.0 fmt --check`), because the default `stable` toolchain on remote build hosts such as `a2` omits `rustfmt`.
 
+The session loop processes queued owner messages and attempt exits in bounded slices, including while waiting for I/O. It applies the owner messages already queued when it observes an exit before applying that exit. Run `cargo test --locked --bin nanohost -- bounded_live_drain review_io_exit_then_fresh_owner_progress` to check both paths.
+
 On Linux, the slow-pull test runs the NanoHost session loop against a native NanoCore H2 listener and the production dispatcher. Build the peer dependencies from the repository root with `pnpm --filter '@openkit/nanocore^...' run build`. The default test serves the manifest immediately. To hold it for 75 seconds against the default 60-second Host lease, run this command from `apps/nanohost`.
 
 ```bash
-OPENKIT_SLOW_PULL=1 cargo test --locked --bin nanohost slow_pull_tests::image_pull_keeps_the_session_responsive -- --exact --nocapture --test-threads=1
+OPENKIT_SLOW_PULL=1 cargo test --locked --bin nanohost boundary_tests::slow_pull_tests::image_pull_keeps_the_session_responsive -- --exact --nocapture --test-threads=1
 ```
 
 The registry fixture signals the start of a cold pull. Core then requests a sibling Sandbox Stop and a Create receipt lookup. The test measures command poll gaps at Host send and Core ingress, counts missed 10 ms ticks on the session owner, and checks the original result and `prepareImage` outcome. The slow case requires a 204, one delivery, continued readiness and progress during the pull. The registry, Docker and Gateway are fixtures. This test does not qualify a deployed image import or the public prepare operation.
