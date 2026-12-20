@@ -27,7 +27,11 @@ import {
   readExecutionJournalRoot,
   readRetainedExecutionJournalIntent,
 } from './execution-journal.js';
-import type { ExecutionJournalIntent } from './execution-step-journal.js';
+import type {
+  EndedExecutionStep,
+  ExecutionJournalIntent,
+  ExecutionJournalSettlement,
+} from './execution-step-journal.js';
 import {
   type CreateOccurrence,
   type CreateReceiptSubject,
@@ -644,7 +648,13 @@ export async function readWorkerTurnJournal(
 }
 
 export async function endWorkerTurnJournalStep(
-  store: FsStore,
+  store: {
+    settleWorkspaceExecutionJournalStep(
+      workspaceId: string,
+      input: ExecutionJournalSettlement,
+      consumeIntent?: ExecutionJournalIntent
+    ): Promise<EndedExecutionStep>;
+  },
   workspaceScope: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
   intent: ExecutionJournalIntent,
   state: 'completed' | 'failed' | 'unknown' | 'cancelled',
@@ -701,7 +711,7 @@ export async function endWorkerTurnJournalStep(
     (observedCommand || acknowledgedHarnessWait)
       ? { control, parent, carriage, inspectedStep }
       : undefined;
-  const settlement: Parameters<FsStore['settleWorkspaceExecutionJournalStep']>[1] = {
+  const settlement: ExecutionJournalSettlement = {
     ref,
     expectedExecutionRevision: root.revision,
     state,

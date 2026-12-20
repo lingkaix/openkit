@@ -1472,6 +1472,7 @@
         "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
         "apps/nanocore/src/runtime/worker-storage-bindings.ts",
         "apps/nanocore/src/runtime/worker-turn-failure.ts",
+        "apps/nanocore/src/runtime/worker-turn-journal.ts",
         "apps/nanocore/src/runtime/worker-turn-loop.ts",
         "apps/nanocore/src/scheduler-records.ts",
         "apps/nanocore/src/storage/automation-definition-native.ts",
