@@ -104,7 +104,7 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         )
       );
 
-      const samplesMs: number[] = [];
+      const samples: { seq: number; ms: number; at: number }[] = [];
       for (let seq = 2; seq <= 31; seq += 1) {
         const inventory = HostObjectInventorySchema.parse({
           schemaVersion: 1,
@@ -131,11 +131,18 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         const body = Buffer.from(JSON.stringify(inventory), 'utf8');
         const start = performance.now();
         await exchange.exchange(conn, body);
-        samplesMs.push(performance.now() - start);
+        samples.push({ seq, ms: performance.now() - start, at: Date.now() });
       }
-      samplesMs.sort((a, b) => a - b);
-      const p99 = samplesMs[Math.min(samplesMs.length - 1, Math.floor(samplesMs.length * 0.99))]!;
-      console.info('Host exchange clock', JSON.stringify({ samplesMs, p99 }));
+      // FL2: sequence identity is the flake-attribution surface; sorting in place destroyed it.
+      // Sort a copy, name the slowest sequence and carry wall-clock times so an outlier can be
+      // correlated with worker timing observations where they exist. Unattributed time is unknown.
+      const sortedMs = samples.map((sample) => sample.ms).sort((a, b) => a - b);
+      const p99 = sortedMs[Math.min(sortedMs.length - 1, Math.floor(sortedMs.length * 0.99))]!;
+      const slowest = samples.reduce((a, b) => (b.ms > a.ms ? b : a));
+      console.info(
+        'Host exchange clock',
+        JSON.stringify({ samples, p99, maxSeq: slowest.seq, maxMs: slowest.ms })
+      );
       expect(p99).toBeLessThanOrEqual(20);
     } finally {
       closeTestCoreDb(coreDb);
