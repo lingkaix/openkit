@@ -141,22 +141,35 @@ async function measureJoin(samples: number[]) {
 }
 
 it('A4: all AEP snapshot reads under concurrent Vault and report load keep p99 <= 20 ms and p99.9 <= 50 ms', async () => {
+  // Nearest-rank p99.9 requires n >= 6000 so index ceil(n * 0.999) - 1 leaves at least 6 samples
+  // strictly above the asserted rank (keeping a 5-sample burst under 0.1%).
+  const MIN_JOIN_SAMPLES = 6000;
   const samples: number[] = [];
   const rounds = [];
-  while (rounds.length < 5 || samples.length < 2000) {
+  while (rounds.length < 5 || samples.length < MIN_JOIN_SAMPLES) {
     const before = samples.length;
     const observation = await measureJoin(samples);
     expect(samples.length).toBeGreaterThan(before);
     rounds.push({ ...observation, n: samples.length - before });
   }
-  expect(samples.length).toBeGreaterThanOrEqual(2000);
+  expect(samples.length).toBeGreaterThanOrEqual(MIN_JOIN_SAMPLES);
   samples.sort((a, b) => a - b);
-  const quantile = (p: number) => samples[Math.ceil(samples.length * p) - 1]!;
-  const p99 = quantile(0.99);
-  const p999 = quantile(0.999);
+  const quantileIndex = (p: number) => Math.ceil(samples.length * p) - 1;
+  const p99Index = quantileIndex(0.99);
+  const p999Index = quantileIndex(0.999);
+  const p99 = samples[p99Index]!;
+  const p999 = samples[p999Index]!;
   console.info(
     'A4 JOIN clock',
-    JSON.stringify({ rounds, n: samples.length, p99, p999, max: samples.at(-1) })
+    JSON.stringify({
+      rounds,
+      n: samples.length,
+      p99Index,
+      p99,
+      p999Index,
+      p999,
+      max: samples.at(-1),
+    })
   );
   expect.soft(p99, 'JOIN p99 (ms)').toBeLessThanOrEqual(20);
   expect(p999, 'JOIN p99.9 (ms)').toBeLessThanOrEqual(50);

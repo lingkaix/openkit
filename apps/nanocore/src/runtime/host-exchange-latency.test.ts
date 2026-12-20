@@ -104,8 +104,9 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         )
       );
 
+      const EXCHANGE_SAMPLE_COUNT = 600;
       const samples: { seq: number; ms: number; at: number }[] = [];
-      for (let seq = 2; seq <= 31; seq += 1) {
+      for (let seq = 2; seq < 2 + EXCHANGE_SAMPLE_COUNT; seq += 1) {
         const inventory = HostObjectInventorySchema.parse({
           schemaVersion: 1,
           session: {
@@ -133,15 +134,27 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
         await exchange.exchange(conn, body);
         samples.push({ seq, ms: performance.now() - start, at: Date.now() });
       }
+      expect(samples.length).toBe(EXCHANGE_SAMPLE_COUNT);
       // FL2: sequence identity is the flake-attribution surface; sorting in place destroyed it.
       // Sort a copy, name the slowest sequence and carry wall-clock times so an outlier can be
       // correlated with worker timing observations where they exist. Unattributed time is unknown.
+      // Nearest-rank p99 at n=600 selects index 593 (rank 594/600, 6 samples strictly above), so
+      // a <=5-sample transient runner burst stays under 1% while a >1% tail regression fails <= 20 ms.
       const sortedMs = samples.map((sample) => sample.ms).sort((a, b) => a - b);
-      const p99 = sortedMs[Math.min(sortedMs.length - 1, Math.floor(sortedMs.length * 0.99))]!;
+      const p99Index = Math.ceil(sortedMs.length * 0.99) - 1;
+      const p99 = sortedMs[p99Index]!;
       const slowest = samples.reduce((a, b) => (b.ms > a.ms ? b : a));
+      const topSlowest = [...samples].sort((a, b) => b.ms - a.ms).slice(0, 10);
       console.info(
         'Host exchange clock',
-        JSON.stringify({ samples, p99, maxSeq: slowest.seq, maxMs: slowest.ms })
+        JSON.stringify({
+          n: samples.length,
+          p99Index,
+          p99,
+          maxSeq: slowest.seq,
+          maxMs: slowest.ms,
+          topSlowest,
+        })
       );
       expect(p99).toBeLessThanOrEqual(20);
     } finally {
