@@ -381,6 +381,10 @@ async function reopenCopiedMcpStore(dataRoot: string): Promise<FsStore> {
   }
   return store;
 }
+function actorFor(via: string, id: string, user: string) {
+  const bearer = via === 'bearer' || via === 'nonmember administrator';
+  return bearer ? { kind: 'integration', id, responsibleUserId: user } : { kind: 'user', id: user };
+}
 
 describe('worker MCP routes', () => {
   it.each(['$ref', 'after-header-mismatch'] as const)(
@@ -2406,7 +2410,7 @@ describe('worker MCP routes', () => {
           workspaceId,
           threadId,
           turnId: caller.id,
-          triggerActor: { kind: 'user', id: callerUserId },
+          triggerActor: actorFor(audience, issued.tokenId, callerUserId),
         });
         expect(
           findSchedulerAdmissionForTurn(coreDb, { workspaceId, threadId, turnId: caller.id })
@@ -5111,7 +5115,7 @@ describe('worker MCP routes', () => {
         expect(environmentPackage.scope).toMatchObject({ workspaceId, threadId, turnId: turn.id });
         const firstAdmission = findSchedulerAdmissionForTurn(coreDb, environmentPackage.scope);
         expect(firstAdmission?.serverAdminTokenId === issued.tokenId).toBe(true);
-        expect(firstAdmission?.triggerActor).toEqual({ kind: 'user', id: user.id });
+        expect(firstAdmission?.triggerActor).toEqual(actorFor(credential, issued.tokenId, user.id));
         expect(resolveWorkspaceMembershipRelation(coreDb, workspaceId, user.id)).toBeNull();
         // Start this authority scenario after its own original native submit completes.
         const firstAttempt = listSchedulerExecutionAttemptsForTurn(
@@ -5257,7 +5261,7 @@ describe('worker MCP routes', () => {
         expect(secondPackage.scope).toMatchObject({ workspaceId, threadId, turnId: secondTurn.id });
         const secondAdmission = findSchedulerAdmissionForTurn(coreDb, secondPackage.scope);
         expect(secondAdmission?.serverAdminTokenId === fresh.tokenId).toBe(true);
-        expect(secondAdmission?.triggerActor).toEqual({ kind: 'user', id: user.id });
+        expect(secondAdmission?.triggerActor).toEqual(actorFor('bearer', fresh.tokenId, user.id));
         expect(resolveWorkspaceMembershipRelation(coreDb, workspaceId, user.id)).toBeNull();
         await lineageClient.connect(transport('echo'));
         expect((await lineageClient.listTools()).tools.map((tool) => tool.name)).toContain('echo');

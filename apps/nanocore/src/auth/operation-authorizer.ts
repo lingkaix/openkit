@@ -498,6 +498,36 @@ export function withSchedulerLaunchAuthority<T>(
 }
 
 /**
+ * Projects the exact credential presented at Turn admission for live Knowledge checks.
+ * A Web session records its selected administrator credential separately. An integration
+ * must match the presenting credential and its original responsible User.
+ */
+export function admittedServerKnowledgeActor(
+  admission: Pick<
+    CoreSchedulerQueueEntry,
+    'triggerActor' | 'credentialRef' | 'serverAdminTokenId'
+  > | null,
+  triggerActor: ActorRef
+): Actor | undefined {
+  if (!admission?.serverAdminTokenId || !sameActorRef(admission.triggerActor, triggerActor))
+    return undefined;
+  const { credentialRef, serverAdminTokenId } = admission;
+  if (credentialRef?.kind === 'token' && credentialRef.id !== serverAdminTokenId) return undefined;
+  if (
+    triggerActor.kind !== 'user' &&
+    !(
+      triggerActor.kind === 'integration' &&
+      credentialRef?.kind === 'token' &&
+      triggerActor.id === serverAdminTokenId
+    )
+  )
+    return undefined;
+  const userId = responsibleUserIdForActor(triggerActor);
+  if (!userId) return undefined;
+  return { kind: 'token', tokenScope: 'server-admin', tokenId: serverAdminTokenId, userId };
+}
+
+/**
  * Rechecks one durable admission's exact initiating credential before a scheduler or Worker effect.
  *
  * @param coreDb Core Workspace and Token authority.

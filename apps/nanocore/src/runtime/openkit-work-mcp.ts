@@ -20,7 +20,10 @@ import {
 import type { z } from 'zod';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
 import { assertArtifactReviewPublication } from '../artifact-reviews.js';
-import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  admittedServerKnowledgeActor,
+  currentSchedulerAdmissionWorkspaceAuthority,
+} from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { searchPdfSourceSnapshot } from '../context/pdf-source-representation.js';
 import { readCurrentWorkerContextTrace } from '../context/worker-context-projection.js';
@@ -204,16 +207,7 @@ export async function dispatchOpenkitWorkTool(
       launchId: scope.launchId,
       packageSnapshotId: input.environmentPackage.snapshotId,
     });
-    // Reuse the admitted real bearer lineage; Workspace authority alone cannot grant Server access.
-    const serverKnowledgeActor =
-      admission?.serverAdminTokenId && admission.triggerActor.kind === 'user'
-        ? {
-            kind: 'token' as const,
-            userId: admission.triggerActor.id,
-            tokenId: admission.serverAdminTokenId,
-            tokenScope: 'server-admin' as const,
-          }
-        : undefined;
+    const serverKnowledgeActor = admittedServerKnowledgeActor(admission, scope.triggerActor);
     const signal = input.signal ?? new AbortController().signal;
     const result =
       toolId === 'knowledge.ask'

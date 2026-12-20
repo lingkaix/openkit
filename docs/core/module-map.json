@@ -866,6 +866,7 @@
             "isCurrentDeploymentAdministrator",
             "canPublishScheduledEvent",
             "currentSchedulerAdmissionWorkspaceAuthority",
+            "admittedServerKnowledgeActor",
             "withSchedulerLaunchAuthority",
             "DeploymentAdminRequiredError",
             "currentScheduledTurnWorkspaceAuthority",

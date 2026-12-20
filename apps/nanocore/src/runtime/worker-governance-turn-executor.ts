@@ -32,6 +32,7 @@ import { readSupportedAgentSetupFeatures } from '../agents/setup-resolver.js';
 import { publishedErrorMessage } from '../api-errors.js';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
 import {
+  admittedServerKnowledgeActor,
   currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
   readCurrentWorkspacePolicy,
@@ -441,15 +442,7 @@ export async function prepareWorkerTurnContextPackage(
   };
 
   const sourceAdmission = coreDb ? findSchedulerAdmissionForTurn(coreDb, input) : null;
-  const serverKnowledgeActor =
-    sourceAdmission?.serverAdminTokenId && sourceAdmission.triggerActor.kind === 'user'
-      ? {
-          kind: 'token' as const,
-          tokenId: sourceAdmission.serverAdminTokenId,
-          tokenScope: 'server-admin' as const,
-          userId: sourceAdmission.triggerActor.id,
-        }
-      : undefined;
+  const serverKnowledgeActor = admittedServerKnowledgeActor(sourceAdmission, turn.triggerActor);
   const knowledgeOverview = await prepareKnowledgeOverview({
     store,
     coreDb,

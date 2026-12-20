@@ -513,6 +513,8 @@ For external-event pull acceptance, use the [persistent live recipe](../../docs/
 
 ## Server Mode Auth
 
+Worker Context preparation and Knowledge tools use the administrator credential recorded at Turn admission. An integration must match the admitted client, responsible User and credential. The Knowledge owner checks current authority on each read. A replacement credential cannot restore an earlier Turn’s access.
+
 For a new account, use `user.registration-invite` and have the recipient complete registration before signing in. The [operator guide](../../skills/openkit-ops/references/nanocore-operations.en.md) describes delivery.
 
 Use a User-scoped integration credential for remote MCP. It follows current membership, permits Workspace creation and own invitation acceptance, and conveys no deployment administration. For administrator delegation and Web limits see [authentication](src/auth/README.md).
