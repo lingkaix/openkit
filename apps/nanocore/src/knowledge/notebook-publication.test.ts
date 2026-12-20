@@ -621,7 +621,14 @@ describe('Notebook publication through existing Audit and command receipts', () 
     f.workspaceDb.sqlite.exec(
       "CREATE TRIGGER reject_head BEFORE UPDATE ON knowledge_notebook_heads BEGIN SELECT RAISE(ABORT, 'test head fault'); END"
     );
-    await expect(publishWorkspaceNotebook(dependencies, input)).rejects.toThrow();
+    await expect(publishWorkspaceNotebook(dependencies, input)).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'constraint',
+      commit: 'not-committed',
+      classified: {
+        stages: [{ stage: 'workspace-sql', disposition: 'proved-not-committed' }],
+      },
+    });
     expect(currentFixtureRevision(f)).toBe(f.initial);
     expect(
       f.workspaceDb.sqlite.prepare('SELECT count(*) AS count FROM audit_events').get()
@@ -647,7 +654,14 @@ describe('Notebook publication through existing Audit and command receipts', () 
     f.workspaceDb.sqlite.exec(
       "CREATE TRIGGER reject_head BEFORE UPDATE ON knowledge_notebook_heads BEGIN SELECT RAISE(ABORT, 'test head fault'); END"
     );
-    await expect(f.publish()).rejects.toThrow();
+    await expect(f.publish()).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'constraint',
+      commit: 'not-committed',
+      classified: {
+        stages: [{ stage: 'workspace-sql', disposition: 'proved-not-committed' }],
+      },
+    });
     expect(currentFixtureRevision(f)).toBe(f.initial);
     expect(
       f.workspaceDb.sqlite.prepare('SELECT count(*) AS count FROM audit_events').get()
