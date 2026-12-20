@@ -502,12 +502,12 @@ export function validateTestGovernance(root) {
         errors.push(finding(path, source, node, access.message));
       }
     });
-    if (relativePath.startsWith(`${NANOCORE_ROOT}/`)) {
-      const lines = physicalLines(text);
-      const allowed = Math.max(NANOCORE_TEST_MAX_LINES, baseline.oversizedTests[relativePath] ?? 0);
-      if (lines > allowed) {
+    const caseBaseline = baseline.mixedContractTestCases[relativePath];
+    if (caseBaseline !== undefined) {
+      const cases = countTestCases(source);
+      if (cases > caseBaseline) {
         errors.push(
-          `${path}:1: test file has ${lines} lines; the limit is ${NANOCORE_TEST_MAX_LINES}${allowed > NANOCORE_TEST_MAX_LINES ? ` and its shrink-only baseline is ${allowed}` : ''}. Put new cases in a file named after their contract fact`
+          `${path}:1: mixed-contract test file has ${cases} cases; its shrink-only baseline is ${caseBaseline}. Put new cases in a file named after their contract fact`
         );
       }
     }
@@ -545,12 +545,84 @@ function physicalLines(text) {
 /** Reads the shrink-only governance allowances of one root; an absent file allows nothing. */
 function readGovernanceBaseline(root) {
   const path = join(root, GOVERNANCE_BASELINE);
-  if (!existsSync(path)) return { supportStorageAccess: {}, oversizedTests: {} };
+  if (!existsSync(path)) return { supportStorageAccess: {}, mixedContractTestCases: {} };
   const value = JSON.parse(readFileSync(path, 'utf8'));
   return {
     supportStorageAccess: value.supportStorageAccess ?? {},
-    oversizedTests: value.oversizedTests ?? {},
+    mixedContractTestCases: value.mixedContractTestCases ?? {},
   };
+}
+
+/** Test-case declaration callees that group or hook rather than declare a case. */
+const NON_CASE_MEMBERS = new Set([
+  'describe',
+  'beforeAll',
+  'beforeEach',
+  'afterAll',
+  'afterEach',
+  'step',
+]);
+
+/**
+ * Counts test-case declarations in one parsed test source: call expressions whose callee chain
+ * roots at the identifier `it` or `test` and whose shape carries a case: a leading case-name
+ * literal, or two or more arguments (name plus body, either inline or named, plus any timeout).
+ * Member variants (`it.skip`, `test.only`, `test.concurrent`) count once each; grouping and hook
+ * members (`describe`, `beforeEach`, `step`, …) do not. The two-argument shape counts inline and
+ * named callbacks alike (`it(name, () => body)` and `it(name, body)`), while the bare
+ * parameterized matrix application (`it.each(matrix)` in `it.each(matrix)(name, body)`) carries
+ * one argument and is not a second declaration. The count is a deterministic ratchet measure,
+ * not a runtime case total: one parameterized declaration counts once.
+ */
+export function countTestCases(source) {
+  let count = 0;
+  visit(source, (node) => {
+    if (!ts.isCallExpression(node)) return;
+    let callee = node.expression;
+    while (ts.isCallExpression(callee)) callee = callee.expression;
+    const members = [];
+    while (ts.isPropertyAccessExpression(callee)) {
+      members.unshift(callee.name.text);
+      callee = callee.expression;
+    }
+    if (!ts.isIdentifier(callee)) return;
+    if (callee.text !== 'it' && callee.text !== 'test') return;
+    if (members.some((member) => NON_CASE_MEMBERS.has(member))) return;
+    const [first] = node.arguments;
+    const namedFirst =
+      first &&
+      (ts.isStringLiteral(first) ||
+        ts.isNoSubstitutionTemplateLiteral(first) ||
+        ts.isTemplateExpression(first));
+    if (!namedFirst && node.arguments.length < 2) return;
+    count += 1;
+  });
+  return count;
+}
+
+/**
+ * Measures the non-blocking test-file size trend: NanoCore test files over NANOCORE_TEST_MAX_LINES
+ * and their total excess lines. File size alone is not a violation — the owner rule prefers a
+ * larger cohesive file over arbitrary splitting; the cohesion ratchet on mixed-contract files is
+ * the blocking instrument. This count exists so the debt shape stays visible as it shrinks.
+ *
+ * @param {string} root Repository or fixture root.
+ * @returns {{ files: number, excessLines: number }} Trend counts.
+ */
+export function testFileLineTrend(root) {
+  const resolvedRoot = resolve(root);
+  let files = 0;
+  let excessLines = 0;
+  for (const path of testFiles(resolvedRoot)) {
+    const relativePath = relative(resolvedRoot, path).split('\\').join('/');
+    if (!relativePath.startsWith(`${NANOCORE_ROOT}/`)) continue;
+    const excess = physicalLines(readFileSync(path, 'utf8')) - NANOCORE_TEST_MAX_LINES;
+    if (excess > 0) {
+      files += 1;
+      excessLines += excess;
+    }
+  }
+  return { files, excessLines };
 }
 
 /**
@@ -1403,6 +1475,12 @@ function main(argv) {
   }
   const root = resolve(argv[0] ?? process.cwd());
   const errors = validateTestGovernance(root);
+  const trend = testFileLineTrend(root);
+  // Stdout is the convergence ratchet's one-JSON-object protocol, so the trend line goes to
+  // stderr: visible in check:repo and CI logs, never parsed as a count.
+  process.stderr.write(
+    `test-lines: ${trend.files} NanoCore test files over ${NANOCORE_TEST_MAX_LINES} lines, ${trend.excessLines} excess lines (non-blocking trend)\n`
+  );
   report(errors);
   if (errors.length === 0) {
     process.stdout.write(

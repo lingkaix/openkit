@@ -253,13 +253,13 @@ client.prepare('request UPDATE status');
 });
 
 // Contract: S1 (sprint-proposals-1217.md S1, item 4) and T-TEST-VALUE: no new NanoCore test support reads
-// storage around its owner, and no NanoCore test file grows past 3,000 lines; existing debt only shrinks.
+// storage around its owner; existing debt only shrinks.
 test('validateTestGovernance ratchets storage access in NanoCore test support by path, with no filename filter', async () => {
   const { validateTestGovernance } = await loadGovernance();
   const read = "const rows = sqlite.prepare('SELECT * FROM sandbox_runtime_records').all();";
   const owned = 'export const ready = (owner) => owner.readSnapshot("nanohost.available", []);';
   const baseline = (allowed) =>
-    JSON.stringify({ supportStorageAccess: allowed, oversizedTests: {} });
+    JSON.stringify({ supportStorageAccess: allowed, mixedContractTestCases: {} });
   const table = [
     { id: 'new-support-read', path: 'apps/nanocore/src/test-support/new-read.ts', source: read },
     // The historical miss: a nested worker module of test support, not named like a test.
@@ -329,33 +329,88 @@ test('validateTestGovernance ratchets storage access in NanoCore test support by
   }
 });
 
-test('validateTestGovernance refuses NanoCore test files over 3,000 lines unless a shrink-only baseline holds them', async () => {
-  const { validateTestGovernance } = await loadGovernance();
+// Contract: T-TEST-VALUE (files split by cohesion) and cohesion-survey-1220.md — file size alone is not a
+// violation (apps/nanocore/AGENTS.md prefers a larger cohesive file over arbitrary splitting), so
+// line counts are a non-blocking trend; the blocking instrument is the case-count ratchet on the
+// enumerated mixed-contract files.
+test('testFileLineTrend measures NanoCore test files over 3,000 lines without blocking them', async () => {
+  const { validateTestGovernance, testFileLineTrend } = await loadGovernance();
   const path = 'apps/nanocore/src/runtime/large.test.ts';
   const body = (lines) => "it('x', () => {});\n".repeat(lines);
+  const root = writeFixtureRepo({
+    [path]: body(3400),
+    'apps/nanocore/src/runtime/exactly-at-limit.test.ts': body(3000),
+    'packages/x/src/large.test.ts': body(4000),
+  });
+  try {
+    assert.deepEqual(validateTestGovernance(root), []);
+    assert.deepEqual(testFileLineTrend(root), { files: 1, excessLines: 400 });
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('validateTestGovernance ratchets case counts in enumerated mixed-contract test files', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const path = 'apps/nanocore/src/runtime/mixed.test.ts';
+  const cases = (n) => Array.from({ length: n }, (_, i) => `it('case ${i}', () => {});`).join('\n');
   const table = [
-    { id: 'at-limit', allowed: true, lines: 3000 },
-    { id: 'over-limit', lines: 3001 },
-    { id: 'within-baseline', allowed: true, lines: 3400, baseline: 3500 },
-    { id: 'past-baseline', lines: 3501, baseline: 3500 },
-    { id: 'outside-nanocore', allowed: true, lines: 3001, path: 'packages/x/src/large.test.ts' },
+    { id: 'at-baseline', allowed: true, cases: 3, baseline: 3 },
+    { id: 'below-baseline', allowed: true, cases: 2, baseline: 3 },
+    { id: 'past-baseline', cases: 4, baseline: 3 },
+    { id: 'unlisted-file-unlimited', allowed: true, cases: 40, baseline: undefined },
+    {
+      id: 'hooks-and-groups-are-not-cases',
+      allowed: true,
+      cases: 3,
+      baseline: 3,
+      extra: "describe('group', () => {\nbeforeEach(() => {});\nafterAll(() => {});\n});\n",
+    },
+    {
+      id: 'named-callback-counts-like-inline',
+      allowed: true,
+      cases: 3,
+      baseline: 4,
+      extra: "function verify() {}\nit('case named', verify);\n",
+    },
+    {
+      id: 'named-callback-past-baseline',
+      cases: 4,
+      baseline: 4,
+      extra: "function verify() {}\nit('case named', verify);\n",
+    },
+    {
+      id: 'parameterized-matrix-counts-once',
+      allowed: true,
+      cases: 2,
+      baseline: 3,
+      extra: "const matrix = [['a'], ['b'], ['c']];\nit.each(matrix)('case %s', () => {});\n",
+    },
+    {
+      id: 'computed-name-declaration-counts',
+      allowed: true,
+      cases: 3,
+      baseline: 4,
+      extra: "for (const label of ['a']) {\nit(label, async () => {});\n}\n",
+    },
   ];
   const roots = [];
   try {
     const observed = table.map((row) => {
-      const file = row.path ?? path;
       const root = writeFixtureRepo({
-        [file]: body(row.lines),
+        [path]: `${cases(row.cases)}\n${row.extra ?? ''}`,
         'scripts/test-governance-baseline.json': JSON.stringify({
           supportStorageAccess: {},
-          oversizedTests: row.baseline ? { [file]: row.baseline } : {},
+          mixedContractTestCases: row.baseline === undefined ? {} : { [path]: row.baseline },
         }),
       });
       roots.push(root);
       const errors = validateTestGovernance(root);
       return [
         row.id,
-        row.allowed ? errors : errors.some((error) => error.includes(file) && /3000/.test(error)),
+        row.allowed
+          ? errors
+          : errors.some((error) => error.includes(path) && /mixed-contract/.test(error)),
       ];
     });
     assert.deepEqual(
