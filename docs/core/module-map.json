@@ -437,7 +437,9 @@
             "readReceiptResponsesByRequestId",
             "readArtifactReviewDecisionReceipts",
             "readWorkerEnvironmentActivateReceiptArtifactIds",
-            "readAppliedNanoHostPhysicalEpochFence"
+            "readAppliedNanoHostPhysicalEpochFence",
+            "commandRequestKey",
+            "commandRequestExpiresAt"
           ]
         },
         {
@@ -667,6 +669,11 @@
             "readSourceEvidence",
             "userProductQueries"
           ]
+        },
+        {
+          "id": "P172",
+          "path": "apps/nanocore/src/lib/store-errors.ts",
+          "exports": ["StoreRecordNotFoundError"]
         }
       ]
     },
@@ -3061,6 +3068,18 @@
       "to": "History",
       "importers": ["apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts"],
       "targets": ["apps/nanocore/src/storage/control-store-product-records.ts"]
+    },
+    {
+      "from": "History",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/runtime/goal-owner.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-owner-records.ts"]
+    },
+    {
+      "from": "Execution",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/storage/control-store-admission.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-owner-records.ts"]
     }
   ],
   "bridgeFiles": [

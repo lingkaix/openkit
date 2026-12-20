@@ -40,14 +40,8 @@ import {
 } from './auth/operation-authorizer.js';
 import type { DisabledCanonicalUser } from './auth/user-lifecycle.js';
 import { refuseScope, scopeAdmissionFailures } from './bootstrap/readiness.js';
-import {
-  type CommandRequestRecord,
-  type CommandRequestScope,
-  commandRequestExpiresAt,
-  commandRequestKey,
-  type FsStore,
-  StoreRecordNotFoundError,
-} from './lib/store.js';
+import type { CommandRequestRecord, CommandRequestScope, FsStore } from './lib/store.js';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { OperationImplementations } from './operation-contract.js';
 import { publicOperationActor } from './operation-contract.js';
@@ -60,7 +54,11 @@ import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
-import { getCommandRequestRecordFromDb } from './storage/command-request-records.js';
+import {
+  commandRequestExpiresAt,
+  commandRequestKey,
+  getCommandRequestRecordFromDb,
+} from './storage/command-request-records.js';
 import {
   assertControlProductWriter,
   type ControlReceiptWriters,

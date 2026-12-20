@@ -26,7 +26,6 @@ import {
 
 registerWorkspaceMembershipNativeWorker();
 
-import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import {
   acceptWorkspaceInvitation,
@@ -43,7 +42,7 @@ import {
   transferWorkspaceOwnership,
 } from '../workspace-sharing.js';
 import { accessDenied, applyControlWorkspaceRetirement } from '../workspace-sharing-operations.js';
-import { getCommandRequestRecordFromDb } from './command-request-records.js';
+import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,

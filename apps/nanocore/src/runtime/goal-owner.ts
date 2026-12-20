@@ -40,12 +40,13 @@ import {
 import { readThreadPolicyAncestors, readThreadPolicyFacts } from '../auth/thread-visibility.js';
 import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { listWorkspaceEvidenceBundles } from '../evidence-bundles.js';
-import { commandRequestKey, type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import type { FsStore } from '../lib/store.js';
 import { scheduleThreadTitle } from '../llm/thread-title-schedule.js';
 import { type GoalDomainPolicyService, goalDomainSupportError } from '../policy/goal-domains.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import {
+  commandRequestKey,
   mapCommandRequestRow,
   readCommandRequestRecordsFromSqlite,
   readRawCommandRequestRowByKey,
@@ -78,6 +79,7 @@ import { prepareRetainedProductJson } from '../storage/immutable-content.js';
 import { readPendingItemAssociations } from '../storage/thread-dashboard-records.js';
 import { agentScopeKey } from '../storage/workspace-agent-native.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { quickChatWorkspaceIdForUser } from '../storage/workspace-owner-records.js';
 import {
   beginWorkspaceTaskStop,
   captureTaskWorkspaceObligations,

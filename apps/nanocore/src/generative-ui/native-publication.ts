@@ -4,9 +4,11 @@ import { deriveEntityId, type Item, ItemSchema, writeRetainedV1 } from '@openkit
 import { sha256Hex } from '@openkit/protocol/digest';
 import { prepareAuditEvent, prepareAuditEventStatement } from '../audit-events.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
-import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
-import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
+import {
+  commandRequestKey,
+  getCommandRequestRecordFromDb,
+} from '../storage/command-request-records.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,

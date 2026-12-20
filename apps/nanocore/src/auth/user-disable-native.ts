@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
-import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
+import {
+  commandRequestKey,
+  getCommandRequestRecordFromDb,
+} from '../storage/command-request-records.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,

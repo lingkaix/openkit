@@ -17,11 +17,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../auth/operation-authorizer.js';
 import { NotebookError } from '../knowledge/notebook.js';
-import {
-  type CommandRequestResponse,
-  type FsStore,
-  quickChatWorkspaceIdForUser,
-} from '../lib/store.js';
+import type { CommandRequestResponse, FsStore } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { GoalCommandError } from '../runtime/goal-error.js';
 import { advanceGoalRevision } from '../runtime/goal-native.js';
@@ -123,6 +119,7 @@ import {
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { type StorageDecision, storageReceipt, storageRequestId } from './storage-owner.js';
+import { quickChatWorkspaceIdForUser } from './workspace-owner-records.js';
 import { hasCommittedWorkspaceQueueInput } from './workspace-queue-inputs.js';
 
 /** Appends the original pairing event and receipt in the same native transaction. */

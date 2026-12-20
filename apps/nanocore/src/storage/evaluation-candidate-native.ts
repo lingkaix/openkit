@@ -5,9 +5,8 @@ import {
   CandidateSetRecordSchema,
   EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS,
 } from '@openkit/app-api-schemas';
-import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
-import { getCommandRequestRecordFromDb } from './command-request-records.js';
+import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
