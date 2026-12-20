@@ -486,7 +486,7 @@ jobs:
           restore-keys: pnpm-store-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Measure JOIN and Host exchange serially
+      - name: Measure the nanoCoreLatencyFiles serially
         run: |
           printf 'revision=%s run_id=%s attempt=%s job=%s workers=1 coverage=false\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB"
           chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}" "/pnpm/store" "/usr/local/cargo" "/usr/local/rustup"

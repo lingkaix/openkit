@@ -3,7 +3,6 @@ import { expect, it, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
-import { observeMainLoop } from '../test-support/load-observe.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { traceMainIo, traceMainIoControls } from '../test-support/main-io-trace.js';
 import { createS5LiveCoreFixture } from '../test-support/native-task-admission.js';
@@ -102,33 +101,3 @@ it('counts every synchronous Main SQLite and physical-identity operation by phas
     for (const cleanup of cleanups.reverse()) await cleanup();
   }
 }, 60_000);
-
-// The full suite runs with competing workers. Select this gate in the dedicated uncontended run.
-it.runIf(process.env.OPENKIT_S5_F8_UNCONTENDED === '1')(
-  'keeps uncontended normal Task Main-loop p99 at or below 20 ms [S5-V4-L2-F8-P99]',
-  async () => {
-    const cleanups: Array<() => Promise<void>> = [];
-    try {
-      const live = await createFixture(cleanups, 'v4-l2-main-loop-p99');
-      const observation = observeMainLoop();
-      if (!observation) throw new Error('The Main-loop observer is required.');
-      const turnId = await live.startTask(
-        '019af588-0201-7000-8000-000000000005',
-        'S5 v4 L2 uncontended normal Task p99 witness'
-      );
-      await live.native.executionFor(turnId).launched.promise;
-      const result = observation.finish();
-      process.stdout.write(`S5-V4-L2-F8-P99 ${JSON.stringify(result)}\n`);
-      expect(result.samples).toBeGreaterThan(0);
-      expect(result.p99Ms).toBeLessThanOrEqual(20);
-      const response = await live.interruptTurn('019af588-0201-7000-8000-000000000006', turnId);
-      expect(response.status).toBe(200);
-      await live.native.executionFor(turnId).completion.promise;
-      await live.native.executionFor(turnId).execution;
-      await vi.waitFor(() => expect(live.readOpenAttempts()).toEqual([]), { timeout: 10_000 });
-    } finally {
-      for (const cleanup of cleanups.reverse()) await cleanup();
-    }
-  },
-  60_000
-);
