@@ -150,7 +150,8 @@ vi.mock('node:worker_threads', async (load) => {
           const Database = require(workerData.databaseModule);
           const original = Database.prototype.exec;
           Database.prototype.exec = function(sql) {
-            if (this.name === workerData.commitPath && /^COMMIT$/i.test(sql)) {
+            // Snapshot reads also commit on this path before the heartbeat enters its writer.
+            if (!this.readonly && this.name === workerData.commitPath && /^COMMIT$/i.test(sql)) {
               const mode = Atomics.exchange(workerData.gate, 0, 0);
               if (mode !== 0) Atomics.add(workerData.gate, 1, 1);
               if (mode === 1) throw new Error('injected heartbeat native COMMIT failure');
@@ -402,6 +403,21 @@ const routeNanoHostStorage = new Map<
   string,
   Awaited<ReturnType<typeof openAdmittedTestNanoHost>>
 >();
+
+// The admission Worker runs on its own clock. Forward the test time or a one-shot fault time.
+function useHeartbeatClock(
+  storage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>,
+  faultTimes: string[] = []
+) {
+  const { owner } = storage.value;
+  const publish = owner.workerControlHeartbeat.bind(owner);
+  const call = vi.spyOn(owner, 'workerControlHeartbeat').mockImplementation((input) => {
+    const acceptedAt = faultTimes.shift() ?? input.payload.acceptedAt ?? new Date().toISOString();
+    return publish({ ...input, payload: { ...input.payload, acceptedAt } });
+  });
+  onTestFinished(() => call.mockRestore());
+  return call;
+}
 
 /** Opens the fixture root's admitted NanoHost owner once, as Boot does for the server. */
 async function admittedRouteNanoHost(coreDb: CoreDb) {
@@ -735,6 +751,7 @@ describe('worker control routes', () => {
       fixture.lineage,
       'diagnostic_gap'
     );
+    useHeartbeatClock(await admittedRouteNanoHost(coreDb));
     const gateway = await durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(
       gateway,
@@ -2794,19 +2811,7 @@ describe('worker control routes', () => {
         },
         method: 'POST',
       });
-    const originalHeartbeat = storage.value.owner.workerControlHeartbeat.bind(storage.value.owner);
-    const ownerCall = vi
-      .spyOn(storage.value.owner, 'workerControlHeartbeat')
-      .mockImplementation((input) =>
-        originalHeartbeat({
-          ...input,
-          payload: {
-            ...input.payload,
-            acceptedAt: input.payload.acceptedAt ?? new Date().toISOString(),
-          },
-        })
-      );
-    onTestFinished(() => ownerCall.mockRestore());
+    const ownerCall = useHeartbeatClock(storage);
     await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec(`
         CREATE TRIGGER reject_second_heartbeat_acceptance
@@ -3892,23 +3897,8 @@ describe('worker control routes', () => {
         const committedLease = () =>
           readCommittedNative((sqlite) => readNanoHostRecoveryLease(sqlite, original).attempt);
         const storage = await admittedRouteNanoHost(coreDb);
-        const originalHeartbeat = storage.value.owner.workerControlHeartbeat.bind(
-          storage.value.owner
-        );
-        let faultAcceptedAt: string | undefined;
-        let injectFaultAcceptedAt = false;
-        const ownerCall = vi
-          .spyOn(storage.value.owner, 'workerControlHeartbeat')
-          .mockImplementation((input) => {
-            const acceptedAt = injectFaultAcceptedAt
-              ? faultAcceptedAt!
-              : (input.payload.acceptedAt ?? new Date().toISOString());
-            injectFaultAcceptedAt = false;
-            return originalHeartbeat({
-              ...input,
-              payload: { ...input.payload, acceptedAt },
-            });
-          });
+        const faultTimes: string[] = [];
+        const ownerCall = useHeartbeatClock(storage, faultTimes);
         // The submitted lease already holds its launched Native anchor with the Workspace handoff complete.
         let gateway = await durableWorkerControlGateway(coreDb);
         const registration = registerDurableWorkerControlSession(
@@ -3963,7 +3953,7 @@ describe('worker control routes', () => {
           registerDurableWorkerControlSession(gateway, environmentPackage, binding);
         }
         const before = await requireNanoHostExecutionAttempt(coreDb, attemptId);
-        faultAcceptedAt = new Date(
+        const faultAcceptedAt = new Date(
           Date.parse(before.lastAcceptedHeartbeatAt!) + 1_000
         ).toISOString();
         // Both proofs hash their decoded bytes; the route digest is hex and the process digest is base64url.
@@ -3993,7 +3983,7 @@ describe('worker control routes', () => {
           ...heartbeatEnvelope(lineage, 2, 'running', 'After the fault.'),
           ...(kind === 'reconnect' ? { reconnectKey } : {}),
         };
-        injectFaultAcceptedAt = true;
+        faultTimes.push(faultAcceptedAt);
         await mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.exec(`
           CREATE TRIGGER reject_native_heartbeat_acceptance
@@ -4033,11 +4023,13 @@ describe('worker control routes', () => {
           },
           { interval: 10, timeout: 10_000 }
         );
+        const callsBeforeCommitFault = ownerCall.mock.calls.length;
         armHeartbeatNativeCommit(gate, 1);
         await expect(gateway.recordHeartbeat(request)).rejects.toMatchObject({
           code: 'worker_observation_storage_unavailable',
           status: 503,
         });
+        expect(ownerCall).toHaveBeenCalledTimes(callsBeforeCommitFault + 1);
         await expect(ownerCall.mock.results.at(-1)!.value).rejects.toMatchObject({
           code: 'commit-unknown',
           commit: 'unknown',
