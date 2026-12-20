@@ -392,8 +392,8 @@ export function createNanoHostOperationImplementations({
         );
 
       try {
-        const actorUserId = context.actorRef.id;
         const requestActor = nanoHostTransportAdminFacts(publicOperationActor(context));
+        const actorUserId = requestActor.userId;
         const tokenId = allocateEntityId('nhtok');
         const secret = createOpenKitAccessTokenSecret();
         const sink = configuredSink(config, input.targetSlot);

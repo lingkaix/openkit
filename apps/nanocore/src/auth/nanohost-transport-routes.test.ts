@@ -64,6 +64,8 @@ import {
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
+import { createBetterAuth } from './better-auth.js';
+import { ensureServerBootstrapToken } from './bootstrap-token.js';
 import type { BetterAuthServer } from './middleware.js';
 import * as nanoHostOperations from './nanohost-operations.js';
 import transportRevision from './nanohost-transport-revision.json' with { type: 'json' };
@@ -709,6 +711,86 @@ describe('NanoHost transport App API safe-sink routes', () => {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
     }
+  });
+
+  /** Create a fresh server and use its first administrator credential for both operations. */
+  async function bootstrapEnrollment() {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-bootstrap-'));
+    const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-bootstrap-slots-'));
+    const coreDb = openCoreDb(dataRoot);
+
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
+      rmSync(slotRoot, { recursive: true, force: true });
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+
+    applyMigrations(coreDb);
+    const nanoHostStorage = await admitTransportFixture(coreDb);
+    const bootstrap = ensureServerBootstrapToken(coreDb)!;
+    const app = createApp({
+      auth: createBetterAuth(coreDb),
+      coreDb,
+      dataRoot,
+      mode: 'server',
+      nanoHostStorage,
+      enableNanoHostEnrollment: true,
+      openKitConfig: { nanohost: configuredNanoHost(slotRoot, dataRoot) },
+    });
+    const ownerUserId = 'usr_0190f4c8-0000-7000-8000-000000000603';
+    const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+    const consumed = await app.request('/api/app/operations/bootstrap.consume', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        token: bootstrap.token,
+        ownerUserId,
+        displayName: 'Owner',
+        email: 'owner@example.invalid',
+        password: randomUUID(),
+        tokenExpiresAt: expiresAt,
+      }),
+    });
+    expect(consumed.status).toBe(201);
+    const admin = (await consumed.json()) as { record: { tokenId: string }; token: string };
+    const headers = { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' };
+    const enroll = () =>
+      app.request('/api/app/operations/nanohost.enroll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ targetSlot: 'A', expiresAt }),
+      });
+    return { app, enroll, headers, ownerUserId, slotRoot, tokenId: admin.record.tokenId };
+  }
+
+  // A-POL-60 and nanohost.enroll require current administrator authority.
+  it("a fresh install's bootstrap administrator can enroll a NanoHost", async () => {
+    const { enroll, ownerUserId } = await bootstrapEnrollment();
+    const enrolled = await enroll();
+    expect(enrolled.status).toBe(201);
+    expect(await enrolled.json()).toMatchObject({
+      record: { responsibleServerAdminActorId: ownerUserId },
+      targetSlot: 'A',
+      slotResult: { slot: 'A', status: 'written', issuanceGeneration: 1 },
+    });
+  });
+
+  it('refuses NanoHost enrollment after the same bootstrap Token is delegated', async () => {
+    const { app, enroll, headers, slotRoot, tokenId } = await bootstrapEnrollment();
+    const delegated = await app.request('/api/app/operations/token.set-delegation', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tokenId, enabled: true }),
+    });
+    expect(delegated.status).toBe(200);
+    expect(await delegated.json()).toMatchObject({ tokenId, enabled: true });
+
+    const refused = await enroll();
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ code: 'workspace_access_denied' });
+    expect(existsSync(join(slotRoot, 'A.token'))).toBe(false);
+    expect(existsSync(join(slotRoot, 'A.meta'))).toBe(false);
   });
 
   it('enrolls with a proved named-slot write and returns no raw okt_ secret', async () => {

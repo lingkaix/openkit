@@ -7,6 +7,7 @@ import type {
 import { OPERATION_DEFINITIONS, operationUsesBootstrapSecret } from '@openkit/app-api-schemas';
 import { HTTPException } from 'hono/http-exception';
 import { accessTokenActor, getOpenKitAccessTokenRecord } from './auth/access-token-store.js';
+import { readBootstrapAuthority } from './auth/administrator-delegation.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import {
   authorizedWorkspaceSet,
@@ -252,9 +253,12 @@ export async function admitOperation(
   }
   const { coreDb, store } = dependencies;
   let token: ReturnType<typeof getOpenKitAccessTokenRecord> = null;
+  let ceremony: ReturnType<typeof readBootstrapAuthority> | undefined;
   if (coreDb && entry.kind !== 'worker' && entry.actor.kind === 'token' && entry.actor.tokenId) {
     try {
       token = getOpenKitAccessTokenRecord(coreDb, entry.actor.tokenId);
+      if (definition === OPERATION_DEFINITIONS['nanohost.enroll'])
+        ceremony = readBootstrapAuthority(coreDb, entry.actor);
     } catch (error) {
       // Binding selection reads the same Server authority as the later primary admission.
       if (definition.scope.kind === 'server' && (isSqliteError(error) || !coreDb.sqlite.open))
@@ -669,6 +673,7 @@ export async function admitOperation(
               : null,
       principal: actorRef.kind + ':' + actorRef.id,
       delegated: token?.principalRef?.delegation === 'operations',
+      ...(ceremony ? { ceremony } : {}),
     })
   )
     throw denied();

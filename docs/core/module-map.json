@@ -818,6 +818,11 @@
           "exports": ["revokeOpenKitAccessTokenRecord", "accessTokenActor"]
         },
         {
+          "id": "P182",
+          "path": "apps/nanocore/src/auth/administrator-delegation.ts",
+          "exports": ["readBootstrapAuthority"]
+        },
+        {
           "id": "P111",
           "path": "apps/nanocore/src/auth/workspace-membership-context.ts",
           "exports": ["registerWorkspaceMembershipReader", "workspaceMemberReadColumns"]

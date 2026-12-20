@@ -313,7 +313,7 @@ export interface EntryFacts {
   readonly delegated: boolean;
   readonly actor: PresentedCredential | null;
   readonly principal: string;
-  /** Final native write binds the owner to the original bootstrap ceremony. */
+  /** Identity binds the owner and exact Token to the original bootstrap ceremony. */
   readonly ceremony?: { owner: boolean; bootstrap: boolean };
 }
 
@@ -340,7 +340,14 @@ export function entryClasses({
   if (supply.has(definition) || runtimeSupply) {
     classes.push(['administrator', administratorBearer], ['supply', delegated]);
   }
-  if (identity.has(definition)) classes.push(['identity', human]);
+  if (identity.has(definition)) {
+    const bootstrapEnrollment =
+      definition === OPERATION_DEFINITIONS['nanohost.enroll'] &&
+      administratorBearer &&
+      !delegated &&
+      ceremony?.bootstrap === true;
+    classes.push(['identity', human || bootstrapEnrollment]);
+  }
   // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
   if (definition === OPERATION_DEFINITIONS['vault.binding-deliver'])
     classes.push(['delivery', human || modelRole === 'worker']);

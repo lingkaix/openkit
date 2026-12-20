@@ -144,4 +144,6 @@ The Core-confirmed Login quarantine Kernel rule retains the actual Worker creden
 
 Conversation authorization applies the actual Thread context to every current issuer Kernel as well as the credential owner. Each leg uses its own current User and membership facts, so an issuer cannot delegate another human's private context merely by choosing that human as the Token owner. This uses the same mandatory context class and original online credential lineage.
 
+For `nanohost.enroll` only, the original bootstrap administrator Token can enroll the configured NanoHost while it remains current and undelegated. The administrator session path remains available. Core records the authenticated User as the responsible administrator. Other Tokens of that User and operations delegation do not confer this access.
+
 NanoHost enrollment uses the deployment ID from the Data Root marker. If the authored App configuration asserts a different ID, `nanohost.enroll` refuses before any slot, Native, or enrollment Audit write.
