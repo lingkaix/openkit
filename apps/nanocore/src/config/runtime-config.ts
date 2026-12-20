@@ -82,6 +82,7 @@ import {
   unknownConfigKeyMessage,
   unknownConfigKeys,
 } from './unknown-config-keys.js';
+import { findWorkspaceConfig, type LoadedWorkspaceConfig } from './workspace-config-lookup.js';
 
 /** Shared truthful refusal for source kinds outside the release's work-slot importer. */
 export const WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE =
@@ -132,18 +133,6 @@ interface RuntimeConfigSource {
     | 'workspace-mcp-server-catalogs';
   /** Source path or glob-like description. */
   path: string;
-}
-
-/**
- * Parsed workspace config loaded from its canonical Workspace path.
- */
-interface LoadedWorkspaceConfig {
-  /** Workspace id that owns this config. */
-  workspaceId: string;
-  /** Absolute source path loaded from disk. */
-  path: string;
-  /** Parsed workspace config. */
-  config: WorkspaceConfig;
 }
 
 /** Parsed User preference config loaded from its canonical User path. */
@@ -1686,20 +1675,6 @@ export function diffRuntimeConfig(
     requiresRestart,
     ...runtimeConfigPlanDiagnostics(next),
   };
-}
-
-/**
- * Finds a parsed workspace config in one runtime snapshot.
- *
- * @param snapshot Runtime config snapshot to search.
- * @param workspaceId Workspace id to find.
- * @returns Loaded workspace config, or null when no file exists.
- */
-export function findWorkspaceConfig(
-  snapshot: RuntimeConfigSnapshot,
-  workspaceId: string
-): LoadedWorkspaceConfig | null {
-  return snapshot.workspaceConfigs.find((config) => config.workspaceId === workspaceId) ?? null;
 }
 
 /**

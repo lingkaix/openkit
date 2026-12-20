@@ -27,7 +27,7 @@ import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';

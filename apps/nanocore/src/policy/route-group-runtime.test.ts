@@ -29,7 +29,7 @@ import { createAdministrationConfiguration } from '../config/administration-conf
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import {

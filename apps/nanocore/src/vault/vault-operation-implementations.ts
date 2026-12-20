@@ -36,7 +36,7 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import {
   type InterceptionDecision,
   type InterceptionInput,

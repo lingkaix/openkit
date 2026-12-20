@@ -37,7 +37,8 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isScopeAdmitted, refuseScope, scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import { createRuntimeConfigManager, findWorkspaceConfig } from '../config/runtime-config.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';
 import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';

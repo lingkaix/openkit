@@ -41,11 +41,8 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
-import {
-  preparePolicyConfiguration,
-  readAdmittedPolicyDocument,
-  recordPolicyWriteDecision,
-} from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
+import { preparePolicyConfiguration, recordPolicyWriteDecision } from '../policy/configuration.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import {
   type InflightIdempotentCommand,

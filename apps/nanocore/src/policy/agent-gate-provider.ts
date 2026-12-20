@@ -26,7 +26,7 @@ import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js
 import type { ProviderCredentialConfigured } from '../providers/registry.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { CoreDb } from '../storage/db.js';
-import { readAdmittedPolicyDocument } from './configuration.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import type { AgentPolicyParticipant } from './interception.js';
 import type { PolicyProposal } from './statements.js';
 

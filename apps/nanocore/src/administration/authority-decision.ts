@@ -3,7 +3,7 @@ import type { PolicyBindingV1, PolicySubjectV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { isCurrentServerPolicyAuthor } from '../auth/operation-authorizer.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import {
   type RecordPermissionDecisionInput,
   recordPermissionDecision,

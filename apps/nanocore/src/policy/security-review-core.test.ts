@@ -47,8 +47,8 @@ import {
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import { createAgentPolicyParticipant } from './agent-gate-provider.js';
-import { readAdmittedPolicyDocument } from './configuration.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import { PolicyInterception } from './interception.js';
 import { listExportableWorkspacePermissionDecisions } from './permission-decisions.js';

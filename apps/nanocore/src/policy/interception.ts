@@ -24,10 +24,9 @@ import { readVaultRequesterAuthority } from '../runtime/worker-credential-author
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import type { PermissionDecisionResult } from '../storage/schema/permission-decisions.js';
 import type { UserScope } from '../storage/user-memory-records.js';
 import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
-import { readAdmittedPolicyDocument } from './configuration.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import {
   type PolicyUseDecision,
@@ -49,6 +48,8 @@ import {
 } from './statements.js';
 import type { GoalTaskAccessResult } from './workspace-access.js';
 import { compilePolicyGraph } from './workspace-access.js';
+
+type PermissionDecisionResult = RecordProductPermissionDecisionInput['result'];
 
 const GateOutput = z.object({ decision: z.enum(['allow', 'deny', 'escalate']) }).strict();
 const ObservationOutput = z.object({ observed: z.literal(true) }).strict();

@@ -5,7 +5,7 @@ import { createAdministrationConfiguration } from '../config/administration-conf
 import { createRuntimeConfigManager, type RuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 
 /** Explicit fixture-human review/confirm through the original Policy candidate, native writer and reload. */

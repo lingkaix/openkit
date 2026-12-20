@@ -13,15 +13,12 @@ import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import {
-  findWorkspaceConfig,
-  type RuntimeConfigSnapshot,
-  resolveDefaultAgentId,
-} from '../config/runtime-config.js';
+import { type RuntimeConfigSnapshot, resolveDefaultAgentId } from '../config/runtime-config.js';
 import {
   type RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,

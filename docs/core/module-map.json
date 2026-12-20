@@ -837,6 +837,7 @@
       "responsibility": "Decide whether this subject may perform this operation now.",
       "pathGlobs": [
         "apps/nanocore/src/administration/authority-decision.ts",
+        "apps/nanocore/src/auth/goal-domain-support.ts",
         "apps/nanocore/src/auth/operation-access.ts",
         "apps/nanocore/src/auth/operation-authorizer.ts",
         "apps/nanocore/src/auth/policy-port.ts",
@@ -898,6 +899,16 @@
           "id": "P119",
           "path": "apps/nanocore/src/policy/permission-decisions.ts",
           "exports": ["readPolicyStatementUseCount"]
+        },
+        {
+          "id": "P175",
+          "path": "apps/nanocore/src/policy/admitted-document.ts",
+          "exports": ["readAdmittedPolicyDocument"]
+        },
+        {
+          "id": "P177",
+          "path": "apps/nanocore/src/auth/goal-domain-support.ts",
+          "exports": ["goalDomainSupportError"]
         }
       ]
     },
@@ -1567,7 +1578,8 @@
             "CoreJournalRefusal",
             "CoreJournalWorkerHooks",
             "isNanoHostResultCoreJournalKind",
-            "ControlNanoHostFirstSubmissionInputSchema"
+            "ControlNanoHostFirstSubmissionInputSchema",
+            "SECURITY_CONTAINMENT_LIMITS"
           ]
         },
         {
@@ -2425,6 +2437,7 @@
         "apps/nanocore/src/config/runtime-config-operation-implementations.ts",
         "apps/nanocore/src/config/runtime-config.ts",
         "apps/nanocore/src/config/unknown-config-keys.ts",
+        "apps/nanocore/src/config/workspace-config-lookup.ts",
         "apps/nanocore/src/conversation-file-routes.ts",
         "apps/nanocore/src/conversation-operation-implementations.ts",
         "apps/nanocore/src/diagnostics/**",
@@ -2506,6 +2519,11 @@
           "id": "P107",
           "path": "apps/nanocore/src/config/mode.ts",
           "exports": ["BootConfigError"]
+        },
+        {
+          "id": "P176",
+          "path": "apps/nanocore/src/config/workspace-config-lookup.ts",
+          "exports": ["findWorkspaceConfig"]
         }
       ]
     }
@@ -3110,6 +3128,45 @@
       "to": "Supply",
       "importers": ["apps/nanocore/src/runtime/nanohost-create-evidence.ts"],
       "targets": ["apps/nanocore/src/runtime/aep-snapshot-ledger.ts"]
+    },
+    {
+      "from": "Policy",
+      "to": "Execution",
+      "importers": ["apps/nanocore/src/policy/admitted-document.ts"],
+      "targets": [
+        "apps/nanocore/src/runtime/execution-journal.ts",
+        "apps/nanocore/src/storage/core-journal-codecs.ts"
+      ]
+    },
+    {
+      "from": "Knowledge",
+      "to": "Entry",
+      "importers": [
+        "apps/nanocore/src/internal-agents/knowledge-manager-agent.ts",
+        "apps/nanocore/src/knowledge-operations.ts",
+        "apps/nanocore/src/knowledge/knowledge-agent-maintenance.ts",
+        "apps/nanocore/src/knowledge/notebook-workspace-owner.ts",
+        "apps/nanocore/src/storage/knowledge-package/operations.ts"
+      ],
+      "targets": ["apps/nanocore/src/config/workspace-config-lookup.ts"]
+    },
+    {
+      "from": "History",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/runtime/goal-coordinator.ts"],
+      "targets": ["apps/nanocore/src/config/workspace-config-lookup.ts"]
+    },
+    {
+      "from": "Execution",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/runtime/turn-workspace-context.ts"],
+      "targets": ["apps/nanocore/src/config/workspace-config-lookup.ts"]
+    },
+    {
+      "from": "Supply",
+      "to": "Entry",
+      "importers": ["apps/nanocore/src/workspace/repository-supply.ts"],
+      "targets": ["apps/nanocore/src/config/workspace-config-lookup.ts"]
     }
   ],
   "bridgeFiles": [

@@ -41,7 +41,7 @@ import {
 } from './capability/usage-ledger.js';
 import { normalizeCapabilityRequestId } from './capability/usage-ledger-native.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
-import { findWorkspaceConfig } from './config/runtime-config.js';
+import { findWorkspaceConfig } from './config/workspace-config-lookup.js';
 import { createKnowledgeAgentOperations } from './knowledge/knowledge-agent-operations.js';
 import { NotebookError } from './knowledge/notebook.js';
 import { createNotebookHistoryOperations } from './knowledge/notebook-history.js';

@@ -20,7 +20,7 @@ import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { openCommunicationFixture } from '../storage/communication-worker.test-support.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';

@@ -46,11 +46,11 @@ import {
 } from './bootstrap/boot-workspace-walk.js';
 import { listWorkspaceTurnCapabilityCalls } from './capability/usage-ledger.js';
 import {
-  findWorkspaceConfig,
   type RuntimeConfigManager,
   type RuntimeConfigSnapshot,
   resolveDefaultAgentId,
 } from './config/runtime-config.js';
+import { findWorkspaceConfig } from './config/workspace-config-lookup.js';
 import { uuidv5 } from './generative-kernel/uuid.js';
 import {
   type AssistantCommandResult,

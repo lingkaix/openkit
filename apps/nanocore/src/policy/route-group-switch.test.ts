@@ -43,7 +43,7 @@ import {
   disposeTestStore,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { readAdmittedPolicyDocument } from './configuration.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import { listServerPermissionDecisions } from './permission-decisions.js';
 import { preparePolicyDocument, validatePolicyDocument } from './statements.js';
 

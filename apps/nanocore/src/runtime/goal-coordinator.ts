@@ -21,7 +21,8 @@ import {
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import { findWorkspaceConfig, type RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import {

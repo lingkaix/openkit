@@ -23,10 +23,10 @@ import {
 import { isThreadVisible } from '../auth/thread-visibility.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import type { CoreMode } from '../config/mode.js';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig, type RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { type AgentMessage, runInternalAgentLoop } from '../internal-agents/internal-agent-loop.js';

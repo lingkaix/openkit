@@ -7,10 +7,10 @@ import {
 
 import type { AgentManifest } from '../agents/manifest.js';
 import {
-  findWorkspaceConfig,
   type RuntimeConfigSnapshot,
   WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE,
 } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { FsStore } from '../lib/store.js';
 import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import {

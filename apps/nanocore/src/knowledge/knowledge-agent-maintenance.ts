@@ -12,7 +12,8 @@ import {
 import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import { findWorkspaceConfig, type RuntimeConfigManager } from '../config/runtime-config.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { createAssistantHistory } from '../internal-agents/assistant-history.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { readInternalContextEvidence } from '../internal-agents/internal-context-evidence.js';

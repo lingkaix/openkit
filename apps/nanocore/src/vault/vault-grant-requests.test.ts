@@ -2485,7 +2485,7 @@ describe('governed User Login Workspace sharing', () => {
         '../policy/permission-decisions.js'
       );
       const { listSqliteAuditEvents } = await import('../audit-events.js');
-      const { readAdmittedPolicyDocument } = await import('../policy/configuration.js');
+      const { readAdmittedPolicyDocument } = await import('../policy/admitted-document.js');
       const { policyDigest } = await import('@openkit/protocol/digest');
       const userDb = openUserDb(f.dataRoot, f.owner.id);
       try {
@@ -2777,7 +2777,7 @@ async function readReviewedIssueDecisions(db: ReturnType<typeof openWorkspaceDb>
 
 /** Derives the actual admitted document revision through the existing Policy owner. */
 async function admittedReviewedIssuePolicyDigest(f: ReturnType<typeof fixture>) {
-  const { readAdmittedPolicyDocument } = await import('../policy/configuration.js');
+  const { readAdmittedPolicyDocument } = await import('../policy/admitted-document.js');
   const { policyDigest } = await import('@openkit/protocol/digest');
   return policyDigest(
     readAdmittedPolicyDocument(
@@ -3279,7 +3279,7 @@ describe('reviewed grant issue concurrent approved-intent consumption', () => {
           expect(finalAllows).toHaveLength(1);
           expect(grants[0]!.policyDecisionId).toBe(finalAllows[0]!.decisionId);
           if ('userId' in db) {
-            const { readAdmittedPolicyDocument } = await import('../policy/configuration.js');
+            const { readAdmittedPolicyDocument } = await import('../policy/admitted-document.js');
             const { policyDigest } = await import('@openkit/protocol/digest');
             const statement = readAdmittedPolicyDocument(
               f.coreDb,

@@ -7,7 +7,8 @@ import {
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { findWorkspaceConfig, type RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import { resolveLogicalModelSupply } from '../llm/logical-models.js';
 import { withTurnModelCapture } from '../llm/model-capture.js';

@@ -19,7 +19,8 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { readAdmittedPolicyDocument, recordPolicyWriteDecision } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
+import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
   listExportableWorkspacePermissionDecisions,

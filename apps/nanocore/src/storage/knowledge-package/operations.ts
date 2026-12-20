@@ -19,7 +19,7 @@ import {
   readKnowledgeMounts,
 } from '../../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../../config/runtime-config.js';
-import { findWorkspaceConfig } from '../../config/runtime-config.js';
+import { findWorkspaceConfig } from '../../config/workspace-config-lookup.js';
 import { DEFAULT_NOTEBOOK_INDEX, NotebookError } from '../../knowledge/notebook.js';
 import { publishWorkspaceNotebook } from '../../knowledge/notebook-publication.js';
 import {

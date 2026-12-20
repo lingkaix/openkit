@@ -27,8 +27,9 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import { createAgentPolicyParticipant } from './agent-gate-provider.js';
-import { readAdmittedPolicyDocument, recordPolicyWriteDecision } from './configuration.js';
+import { recordPolicyWriteDecision } from './configuration.js';
 import { type PolicyProposal, preparePolicyDocument } from './statements.js';
 
 const cleanup: (() => void)[] = [];

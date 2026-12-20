@@ -27,8 +27,9 @@ import {
   createTestStore,
   createTestWorkspaceDb,
 } from '../test-support/store.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import { createAgentPolicyParticipant } from './agent-gate-provider.js';
-import { readAdmittedPolicyDocument, recordPolicyWriteDecision } from './configuration.js';
+import { recordPolicyWriteDecision } from './configuration.js';
 import { type PolicyProposal, preparePolicyDocument } from './statements.js';
 
 const cleanup: (() => void)[] = [];

@@ -88,7 +88,7 @@ Human Tool conditions use the canonical statement selector, `selectHumanToolCond
 
 The agent Policy provider derives prompt-cache and call addressing from the admitted Turn's explicit Workspace owner. It uses the canonical Work record family; Server work supplies no Workspace selector or membership.
 
-`goalDomainSupportError` shares the native action, resource-reference, and Goal-anchor support predicate between proposal capture and publication. Proposal checks grant no authority; publication still checks the deciding credential, lifetime, and current Plan.
+`goalDomainSupportError` (in `auth/goal-domain-support.ts`) shares the native action, resource-reference, and Goal-anchor support predicate between proposal capture and publication. Proposal checks grant no authority; publication still checks the deciding credential, lifetime, and current Plan. `readAdmittedPolicyDocument` (in `policy/admitted-document.ts`) owns server Policy revision proof and bounded quarantine peeling separately from live Policy configuration preparation.
 
 Current retained human Policy authorship evaluates the actual human and current membership or administrator facts through the common Kernel authorizer for `workspace.configure`. Server-root authors use the Server target; Workspace resource authors use the exact Workspace target. It does not manufacture a request session or lend an unpresented credential to a live effect. Lost author authority keeps the existing mandatory boundary closed.
 

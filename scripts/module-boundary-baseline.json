@@ -762,7 +762,6 @@
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/lib/store.ts|quickChatWorkspaceIdForUser": 1,
       "apps/nanocore/src/policy/configuration.ts|preparePolicyConfiguration": 1,
-      "apps/nanocore/src/policy/configuration.ts|readAdmittedPolicyDocument": 1,
       "apps/nanocore/src/policy/configuration.ts|recordPolicyWriteDecision": 1,
       "apps/nanocore/src/policy/workspace-access.ts|evaluatePolicyKernel": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|InflightIdempotentCommand": 1,
@@ -1346,7 +1345,6 @@
     },
     "apps/nanocore/src/internal-agents/knowledge-manager-agent.ts": {
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigSnapshot": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/internal-agents/builtin-prompts.ts|assembleBuiltInSystemPrompt": 1,
       "apps/nanocore/src/internal-agents/compacting-context.ts|createCompactingInternalAgentProvider": 1,
       "apps/nanocore/src/internal-agents/gateway-provider.ts|createInternalAgentGatewayProvider": 1,
@@ -1410,7 +1408,6 @@
       "apps/nanocore/src/capability/usage-ledger.ts|finishCapabilityCall": 1,
       "apps/nanocore/src/capability/usage-ledger.ts|recordUsage": 1,
       "apps/nanocore/src/capability/usage-ledger.ts|startCapabilityCall": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/lib/store.ts|KnowledgeProposalAuthorityError": 1,
       "apps/nanocore/src/lib/store.ts|StoreRecordNotFoundError": 1,
@@ -1441,7 +1438,6 @@
     "apps/nanocore/src/knowledge/knowledge-agent-maintenance.ts": {
       "apps/nanocore/src/auth/identity.ts|Actor": 1,
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigManager": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/internal-agents/assistant-history.ts|createAssistantHistory": 1,
       "apps/nanocore/src/internal-agents/internal-agent-loop.ts|AgentTool": 1,
       "apps/nanocore/src/internal-agents/internal-context-evidence.ts|readInternalContextEvidence": 1,
@@ -1542,7 +1538,6 @@
     "apps/nanocore/src/knowledge/notebook-workspace-owner.ts": {
       "apps/nanocore/src/auth/identity.ts|Actor": 1,
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigManager": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1
     },
     "apps/nanocore/src/knowledge/notebook-workspace-selection.ts": {
@@ -2326,8 +2321,7 @@
       "apps/nanocore/src/runtime/openkit-generative-supply.ts|OPENKIT_GENERATIVE_MCP_ID": 1,
       "apps/nanocore/src/runtime/openkit-generative-supply.ts|OPENKIT_GENERATIVE_TOOLS": 1,
       "apps/nanocore/src/runtime/openkit-work-supply.ts|OPENKIT_WORK_MCP_ID": 1,
-      "apps/nanocore/src/runtime/openkit-work-supply.ts|OPENKIT_WORK_TOOLS": 1,
-      "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_CONTAINMENT_LIMITS": 1
+      "apps/nanocore/src/runtime/openkit-work-supply.ts|OPENKIT_WORK_TOOLS": 1
     },
     "apps/nanocore/src/policy/goal-domains.ts": {
       "apps/nanocore/src/auth/identity.ts|Actor": 1,
@@ -2392,9 +2386,6 @@
       "apps/nanocore/src/runtime/pending-requests.ts|RaisePendingRequestInput": 1,
       "apps/nanocore/src/runtime/pending-requests.ts|preflightPendingRequest": 1,
       "apps/nanocore/src/workspace-sharing.ts|resolveWorkspaceMembershipRelation": 1
-    },
-    "apps/nanocore/src/policy/statements.ts": {
-      "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_CONTAINMENT_LIMITS": 1
     },
     "apps/nanocore/src/policy/workspace-access.ts": {
       "apps/nanocore/src/auth/access-token-store.ts|OpenKitAccessTokenRecord": 1,
@@ -2600,7 +2591,6 @@
       "apps/nanocore/src/auth/operation-authorizer.ts|authorizeWorkspace": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|isThreadIdVisible": 1,
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigSnapshot": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/internal-agents/builtin-prompts.ts|assembleBuiltInSystemPrompt": 1,
       "apps/nanocore/src/internal-agents/gateway-provider.ts|createInternalAgentGatewayProvider": 1,
       "apps/nanocore/src/internal-agents/internal-agent-loop.ts|AgentTool": 1,
@@ -2634,7 +2624,6 @@
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/llm/thread-title-schedule.ts|scheduleThreadTitle": 1,
       "apps/nanocore/src/policy/goal-domains.ts|GoalDomainPolicyService": 1,
-      "apps/nanocore/src/policy/goal-domains.ts|goalDomainSupportError": 1,
       "apps/nanocore/src/policy/workspace-access.ts|evaluatePolicyKernel": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|IdempotencyKeyConflictError": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|InflightIdempotentCommand": 1,
@@ -3085,7 +3074,6 @@
       "apps/nanocore/src/agents/manifest.ts|AgentManifest": 1,
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigSnapshot": 1,
       "apps/nanocore/src/config/runtime-config.ts|WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/runtime/workspace-source-admission.ts|assertSupportedWorkspaceSourceInputs": 1,
       "apps/nanocore/src/runtime/workspace-source-admission.ts|blockedWorkspaceSource": 1,
@@ -3472,7 +3460,6 @@
       "apps/nanocore/src/runtime/core-journal-owner.ts|publishCoreJournal": 1,
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionInvocation": 1,
       "apps/nanocore/src/runtime/types.ts|TurnExecutor": 1,
-      "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_CONTAINMENT_LIMITS": 1,
       "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_OBSERVATION_LIMITS": 1
     },
     "apps/nanocore/src/server-thread-operations.ts": {
@@ -4687,7 +4674,6 @@
     "apps/nanocore/src/storage/knowledge-package/operations.ts": {
       "apps/nanocore/src/config/jsonc.ts|parseJsoncObject": 1,
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigManager": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|InflightIdempotentCommand": 1,
       "apps/nanocore/src/storage/canonical-write-capacity.ts|withCanonicalFileWriteAdmission": 1,
@@ -4875,7 +4861,6 @@
     "apps/nanocore/src/storage/security-canary-audit-native.ts": {
       "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
       "apps/nanocore/src/scheduler-records.ts|requireSchedulerExecutionAttemptAdmissionContext": 1,
-      "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_CONTAINMENT_LIMITS": 1,
       "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_OBSERVATION_LIMITS": 1,
       "apps/nanocore/src/storage/standalone-audit-codecs.ts|ControlStandaloneAuditInput": 1,
       "apps/nanocore/src/storage/standalone-audit-codecs.ts|ControlStandaloneAuditInputSchema": 1,
@@ -5616,7 +5601,6 @@
       "apps/nanocore/src/operation-contract.ts|AdmittedOperationContext": 1,
       "apps/nanocore/src/operation-contract.ts|FamilyImplementations": 1,
       "apps/nanocore/src/operation-contract.ts|publicOperationActor": 1,
-      "apps/nanocore/src/policy/configuration.ts|readAdmittedPolicyDocument": 1,
       "apps/nanocore/src/policy/interception.ts|InterceptionDecision": 1,
       "apps/nanocore/src/policy/interception.ts|InterceptionInput": 1,
       "apps/nanocore/src/policy/interception.ts|PolicyInterception": 1,
@@ -5713,7 +5697,6 @@
       "apps/nanocore/src/knowledge/notebook-workspace-selection.ts|readWorkspaceNotebookSelection": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/pending-request-operations.ts|preflightPendingToolRequest": 1,
-      "apps/nanocore/src/policy/configuration.ts|readAdmittedPolicyDocument": 1,
       "apps/nanocore/src/policy/interception.ts|InterceptionDecision": 1,
       "apps/nanocore/src/policy/interception.ts|InterceptionInput": 1,
       "apps/nanocore/src/policy/interception.ts|PolicyInterception": 1,
@@ -5858,7 +5841,6 @@
       "apps/nanocore/src/config/runtime-config-files.ts|RuntimeConfigFileService": 1,
       "apps/nanocore/src/config/runtime-config-files.ts|RuntimeConfigFileServiceError": 1,
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigSnapshot": 1,
-      "apps/nanocore/src/config/runtime-config.ts|findWorkspaceConfig": 1,
       "apps/nanocore/src/config/runtime-config.ts|resolveDefaultAgentId": 1,
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 1,
       "apps/nanocore/src/operation-contract.ts|AdmittedOperationContext": 1,
@@ -6599,7 +6581,6 @@
       "apps/nanocore/src/bootstrap/readiness.ts": 1,
       "apps/nanocore/src/capability/usage-ledger-native.ts": 1,
       "apps/nanocore/src/capability/usage-ledger.ts": 1,
-      "apps/nanocore/src/config/runtime-config.ts": 1,
       "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/operation-composition.ts": 1,
       "apps/nanocore/src/operation-contract.ts": 1,
@@ -7007,11 +6988,9 @@
       "apps/nanocore/src/config/jsonc.ts": 1,
       "apps/nanocore/src/config/runtime-config-files.ts": 1,
       "apps/nanocore/src/lib/store.ts": 1,
-      "apps/nanocore/src/runtime/execution-journal.ts": 1,
       "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts": 1,
       "apps/nanocore/src/runtime/openkit-generative-supply.ts": 1,
-      "apps/nanocore/src/runtime/openkit-work-supply.ts": 1,
-      "apps/nanocore/src/storage/core-journal-codecs.ts": 1
+      "apps/nanocore/src/runtime/openkit-work-supply.ts": 1
     },
     "apps/nanocore/src/policy/goal-domains.ts": {
       "apps/nanocore/src/config/jsonc.ts": 1,
@@ -9062,10 +9041,6 @@
     "apps/nanocore/src/material-range-corrections.ts": {
       "apps/nanocore/src/workspace-materials.ts": 1
     },
-    "apps/nanocore/src/policy/goal-domains.ts": {
-      "apps/nanocore/src/runtime/goal-owner.ts": 1,
-      "apps/nanocore/src/runtime/goal-task-policy-context.ts": 1
-    },
     "apps/nanocore/src/policy/permission-decisions.ts": {
       "apps/nanocore/src/runtime/pending-requests.ts": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1
@@ -9084,12 +9059,6 @@
     },
     "apps/nanocore/src/runtime/execution-attempt-records.ts": {
       "apps/nanocore/src/auth/operation-authorizer.ts": 1
-    },
-    "apps/nanocore/src/runtime/goal-owner.ts": {
-      "apps/nanocore/src/policy/goal-domains.ts": 1
-    },
-    "apps/nanocore/src/runtime/goal-task-policy-context.ts": {
-      "apps/nanocore/src/runtime/goal-owner.ts": 1
     },
     "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts": {
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1

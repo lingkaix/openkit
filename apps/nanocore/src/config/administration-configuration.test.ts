@@ -26,7 +26,7 @@ import { createMcpConfig, updateMcpBinding } from '../catalog/resource-catalog.j
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { listServerPermissionDecisions } from '../policy/permission-decisions.js';
 import { selectHumanToolConditions } from '../policy/statements.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';

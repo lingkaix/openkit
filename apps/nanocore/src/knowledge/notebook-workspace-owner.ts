@@ -7,7 +7,8 @@ import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience } from '../auth/thread-visibility.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import { findWorkspaceConfig, type RuntimeConfigManager } from '../config/runtime-config.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import {
   verifyKnowledgeProposalWorkHistory,
   verifyKnowledgeProposalWorkHistorySteps,

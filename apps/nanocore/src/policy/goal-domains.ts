@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { OpenKitConfigSchema, PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
+import { OpenKitConfigSchema, type PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import {
   allocateEntityId,
   isSealedTurnTerminal,
@@ -9,17 +9,17 @@ import {
   PolicyPermissionV1Schema,
   type PolicySubjectV1Schema,
   PolicyWriteProposalV1Schema,
-  workspaceIdForOwner,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { goalDomainSupportError } from '../auth/goal-domain-support.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
   evaluateProductAuthorization,
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
-import { isThreadIdVisible, type ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
+import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
@@ -37,7 +37,7 @@ import {
 import { readPendingRequest } from '../runtime/pending-requests.js';
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import { readAdmittedPolicyDocument } from './configuration.js';
+import { readAdmittedPolicyDocument } from './admitted-document.js';
 import {
   type PolicyUseDecision,
   policyStatementUsedByDecision,
@@ -109,66 +109,6 @@ const CapturedDomain = z
     digest: PolicyDigestV1Schema,
   })
   .strict();
-
-/** Returns a safe repair instruction for unsupported native proposal semantics; grants no authority. */
-export function goalDomainSupportError(input: {
-  readonly statement: Pick<GoalDomainStatement, 'scope' | 'lifetime'>;
-  readonly workspaceId: string;
-  readonly goalId: string;
-  readonly store: GoalDomainPolicyDependencies['store'];
-  readonly actor: Actor;
-  readonly administratorEligible: boolean;
-}): string | null {
-  const { statement, workspaceId, goalId, store, actor, administratorEligible } = input;
-  const anchor = statement.lifetime.anchor;
-  if (
-    anchor.owner.kind !== 'workspace' ||
-    anchor.owner.workspaceId !== workspaceId ||
-    anchor.kind !== 'goal' ||
-    anchor.id !== goalId
-  )
-    return 'goalDomain.lifetime.anchor must reference this exact Workspace and Goal.';
-  if (
-    statement.scope.actions.some(
-      (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
-    )
-  )
-    return 'goalDomain.scope.actions must use registered product operations, such as knowledge.read.';
-  for (const resource of statement.scope.resources) {
-    if (resource.kind === 'mcp-tool') {
-      if (resource.workspaceId !== workspaceId)
-        return 'goalDomain.scope.resources must reference this exact Workspace.';
-      continue;
-    }
-    const container = resource.container;
-    if (container.owner.kind !== 'workspace' || container.owner.workspaceId !== workspaceId)
-      return 'goalDomain.scope.resources.container.owner must reference this exact Workspace.';
-    let valid =
-      (container.kind === 'goal' && container.id === goalId) ||
-      (container.kind === 'workspace' && container.id === workspaceId);
-    if (container.kind === 'thread')
-      valid = isThreadIdVisible(
-        store,
-        workspaceId,
-        container.id,
-        actor.userId,
-        administratorEligible
-      );
-    if (container.kind === 'turn') {
-      try {
-        const turn = store.getTurnById(container.id);
-        valid =
-          workspaceIdForOwner(turn.owner) === workspaceId &&
-          isThreadIdVisible(store, workspaceId, turn.threadId, actor.userId, administratorEligible);
-      } catch {
-        valid = false;
-      }
-    }
-    if (!valid)
-      return 'goalDomain.scope.resources.container must reference this Goal, Workspace, or a currently visible Thread or Turn.';
-  }
-  return null;
-}
 
 /** Shared read bodies retain current approval, Policy, credential and original-use predicates. */
 function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {

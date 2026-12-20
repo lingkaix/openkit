@@ -86,7 +86,7 @@ import {
   restoreControlCapabilityFailure,
 } from './operation-error.js';
 import { preflightPendingToolRequest } from './pending-request-operations.js';
-import { readAdmittedPolicyDocument } from './policy/configuration.js';
+import { readAdmittedPolicyDocument } from './policy/admitted-document.js';
 import {
   type InterceptionDecision,
   type InterceptionInput,

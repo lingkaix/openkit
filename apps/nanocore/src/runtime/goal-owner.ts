@@ -30,6 +30,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { ZodError, type z } from 'zod';
+import { goalDomainSupportError } from '../auth/goal-domain-support.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
@@ -42,7 +43,7 @@ import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { listWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import type { FsStore } from '../lib/store.js';
 import { scheduleThreadTitle } from '../llm/thread-title-schedule.js';
-import { type GoalDomainPolicyService, goalDomainSupportError } from '../policy/goal-domains.js';
+import type { GoalDomainPolicyService } from '../policy/goal-domains.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import {

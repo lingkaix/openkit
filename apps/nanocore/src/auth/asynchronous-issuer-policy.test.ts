@@ -12,7 +12,8 @@ import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
-import { readAdmittedPolicyDocument, recordPolicyWriteDecision } from '../policy/configuration.js';
+import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
+import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import { preparePolicyDocument } from '../policy/statements.js';
 import { findSchedulerAdmissionForTurn } from '../scheduler-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
