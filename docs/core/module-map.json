@@ -263,6 +263,7 @@
         "apps/nanocore/src/storage/user-memory-records.ts",
         "apps/nanocore/src/storage/user-notebook-stage.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
+        "apps/nanocore/src/storage/workspace-mutation-admission.ts",
         "apps/nanocore/src/storage/join-r3-main-sync-baseline.json"
       ],
       "ports": [

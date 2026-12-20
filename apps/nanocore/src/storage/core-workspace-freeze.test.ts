@@ -186,3 +186,22 @@ it('ORACLE S7 retains the logical Core target and its distinct original parent t
     rmSync(dataRoot, { recursive: true, force: true });
   }
 }, 120_000);
+
+it('rejects a Proxy recovery origin as a Promise rather than throwing synchronously', async () => {
+  const client = getControlStoreWorkerClient();
+  const proxyOrigin = new Proxy(
+    { captureId: 'c' } as unknown as {
+      readonly kind: 'restore';
+      readonly restoreId: string;
+    },
+    {}
+  );
+  let returned: Promise<unknown>;
+  expect(() => {
+    returned = client.tryResumeWorkspaceRecovery('.', 'ws', proxyOrigin, () => []);
+  }).not.toThrow();
+  await expect(returned!).rejects.toMatchObject({
+    name: 'CoreWriteEntryError',
+    code: 'accessor_or_proxy',
+  });
+});
