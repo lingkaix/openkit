@@ -2537,6 +2537,9 @@ describe('first-release worker faults (real Core crossings)', () => {
       const schedulerWrites = order === 'intake wins while scheduler closes';
       const cancellation = order === 'cancellation final still eligible';
       const schedulerFault = Promise.withResolvers<never>();
+      // Hold the first completion read until this schedule arms the fault on a running Turn.
+      const readGate =
+        order === 'close times out before commit' ? Promise.withResolvers<void>() : undefined;
       let unavailable = false;
       let readsRefused = 0;
       const wait = records.waitForWorkerControlFinalStatus;
@@ -2545,6 +2548,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         .spyOn(records, 'waitForWorkerControlFinalStatus')
         .mockImplementation((db, input, read) =>
           wait(db, input, (async (queryName, params, signal) => {
+            if (readGate) await readGate.promise;
             if (unavailable) {
               unavailable = false;
               readsRefused += 1;
@@ -2686,7 +2690,8 @@ describe('first-release worker faults (real Core crossings)', () => {
           schedulerFault.reject(new Error('Scheduler-side completion observation failed'));
         else {
           unavailable = true;
-          await vi.advanceTimersByTimeAsync(200);
+          if (readGate) readGate.resolve();
+          else await vi.advanceTimersByTimeAsync(200);
         }
         await Promise.race([
           entered.promise,
@@ -2789,6 +2794,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           expect(f.effects.map(({ kind }) => kind)).not.toContain('sandbox.delete');
         }
       } finally {
+        readGate?.resolve();
         decide.resolve();
         reply.resolve();
         allowPost.resolve();
